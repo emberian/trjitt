@@ -100,7 +100,7 @@ def Left (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray) (
   (st.vm.pc < prog.numSlots ∧ prog.isLeader st.vm.pc = true ∧
     Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (K st.vm.pc) st 0 s) ∨
   (prog.numSlots ≤ st.vm.pc ∧ ¬ st.vm.cu ≤ 0 ∧ Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (off mc.overrunStubTgt) st 0 s) ∨
-  (prog.numSlots ≤ st.vm.pc ∧ st.vm.cu ≤ 0 ∧ HaltRel a .outOfCompute st.vm s)
+  (prog.numSlots ≤ st.vm.pc ∧ st.vm.cu ≤ 0 ∧ Told a 0 .outOfCompute st.vm s)
 
 /-- **The jump to a slot.** -/
 theorem mid_jump (X : MidImage arch prog H img off n core pool tl ts epi mc dict bias j hh K) (hpc : st.vm.pc < 2 ^ 64)
@@ -127,14 +127,14 @@ theorem mid_step (X : MidImage arch prog H img off n core pool tl ts epi mc dict
     X64Arch.OReach arch H s (fun s' => match stepPackedIr prog sys st with
       | .cont st' => st'.coldMidBlock = !prog.isLeader st'.vm.pc ∧ (AtSlot arch a prog img off n pool mc vmE bias ret thunk st' s' ∨
           Left arch a prog img off mc vmE bias ret thunk K st' s')
-      | .halt code vm => HaltRel a code vm s'
+      | .halt code vm => Told a 0 code vm s'
       | _ => False) := by
   obtain ⟨⟨hlt, hl⟩, e, he, htok, hblank, hw⟩ := h
   have trap : TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) (packColdWord coldOpcEmpty 0 0 0 0, none) → ¬ st.vm.cu ≤ 0 →
-      X64Arch.OReach arch H s (HaltRel a .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) := fun hT hcu => by
+      X64Arch.OReach arch H s (Told a 0 .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) := fun hT hcu => by
     have hW := hT.word
     rw [unpack_packColdWord _ _ _ _ _ zero16 zero16] at hW
-    exact lift_exec (empty_mid X.image X.halts X.cases rfl hcu hW hw)
+    exact lift_exec ((empty_mid X.image X.halts X.cases rfl hcu hW hw).mono fun _ => told_of_halt (units_left hcu).2)
   rcases hp with hb | ⟨hne, i, hi, hcase⟩
   · by_cases hcu : st.vm.cu ≤ 0
     · rw [stepPackedIr_cu_le_zero prog sys st hcu]

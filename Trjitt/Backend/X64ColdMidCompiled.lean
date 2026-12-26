@@ -25,7 +25,7 @@ open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64SliceS
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64CallKit
 open Trjitt.Backend.X64ColdSim hiding sOoc
-open Trjitt.Backend.X64ColdOoc (land land_fixed as_list l_alu32rr l_mov32ri jmp_as_list)
+open Trjitt.Backend.X64ColdOoc (as_list l_alu32rr l_mov32ri jmp_as_list)
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -106,14 +106,14 @@ theorem compiled_mid (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg) (
     (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hn : ir.numSlots < 2 ^ 31) (h0 : 0 < ir.numSlots) {K : Nat → Nat}
     (hT : MidTable ir (compileX64 ir plan).code (finalAt ir plan (ir.numSlots + 17)) (finalAt ir plan (ir.numSlots + 7)) a.codeBase K) :
     MidImage arch ir H (compileX64 ir plan).code (land ir plan) (coreN ir plan) (ir.numSlots + 16).toUInt32 (ir.numSlots + 17).toUInt32
-      (ir.numSlots + 1).toUInt32 (ir.numSlots + 2).toUInt32 (ir.numSlots + 0).toUInt32 (midCfg ir plan) (endPool ir plan).words.size
+      (ir.numSlots + 1).toUInt32 (ir.numSlots + 2).toUInt32 (ir.numSlots + 20).toUInt32 (midCfg ir plan) (endPool ir plan).words.size
       (x64FrameBias ir plan.cfg) (lid (coreN ir plan) (midEnd (some (midCfg ir plan)) + 2)) (lid (coreN ir plan) (midEnd (some (midCfg ir plan)) + 2 + 1)) K := by
   have hc : HasCore ir plan := by unfold HasCore; rw [show (drvInp plan).info.hasCallReg = true from hcr, Bool.or_true]
   have I := compiled_coldImage (H := H) h hc hS (hcfg ▸ hgap) himg
   obtain ⟨P, Q⟩ := core_placed h hc
   obtain ⟨c1, c3, c2⟩ := mid_of_listed (midConfig_eq hcr) P Q
   rw [midConfig_eq hcr] at I
-  have e : ∀ {k : Nat}, k < 20 → land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := fun hk' => land_fixed h hk'
+  have e : ∀ {k : Nat}, k < 21 → land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := fun hk' => land_fixed h hk'
   rw [hcfg] at I
   exact {
     abi := hwf

@@ -1,12 +1,10 @@
 import Trjitt.Backend.X64DriverHelpers
 
 /-!
-# Which descriptor a block's debit branches to
+# The plan of a program, for the driver
 
-The driver maps block ids to out-of-compute targets through `oocMap`. For a plan of
-`buildMachPlan` block `i` has id `i`, and every block that charges compute units has exactly one
-descriptor, with the block's own bounds and charge. So the debit of block `i` branches to the
-descriptor of block `i` (`planned_ooc`), whose code is placed by `compiled_ooc`.
+In a plan of `buildMachPlan` block `i` has id `i`, starts where a block starts (`planned_starts`), and has one cold descriptor if it charges units
+(`planned_descs`). Relaxation does not grow the code (`finalize_size_le`), which gives `DriverFits` from the size of the image.
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
@@ -25,64 +23,6 @@ open Trjitt.Backend.MachPlanSliceProofs
 
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 8192
-
-/-! ## The map -/
-
-theorem oocMap_spec (ir : PackedIrProg) (inp : X64Stream.Input) :
-    (oocMap ir inp).size = inp.headers.size ∧ ∀ x, x < inp.headers.size →
-      ((oocMap ir inp)[x]! = 0xFFFFFFFF ∧
-        ∀ j, j < inp.info.coldOocDescs.size → inp.info.coldOocDescs[j]!.blockId.toNat ≠ x) ∨
-      ∃ j, j < inp.info.coldOocDescs.size ∧ inp.info.coldOocDescs[j]!.blockId.toNat = x ∧
-        (oocMap ir inp)[x]! = oocId ir inp j := by
-  let step : Nat → Array UInt32 → Array UInt32 := fun i arr =>
-    if inp.info.coldOocDescs[i]!.blockId.toNat < arr.size then
-      arr.set! inp.info.coldOocDescs[i]!.blockId.toNat (oocId ir inp i) else arr
-  let g : Nat → Array UInt32 := fun k => Nat.rec (Array.replicate inp.headers.size 0xFFFFFFFF)
-    (fun i a => step i a) k
-  have hg : oocMap ir inp = g inp.info.coldOocDescs.size := by
-    unfold oocMap
-    simp only [Id.run_bind, Id.run_pure]
-    refine forIn_range_states inp.info.coldOocDescs.size g _ fun i _ => ?_
-    change _ = pure (ForInStep.yield (step i (g i)))
-    simp only [step]
-    split <;> rfl
-  have key : ∀ k, (g k).size = inp.headers.size ∧ ∀ x, x < inp.headers.size →
-      ((g k)[x]! = 0xFFFFFFFF ∧ ∀ j, j < k → inp.info.coldOocDescs[j]!.blockId.toNat ≠ x) ∨
-      ∃ j, j < k ∧ inp.info.coldOocDescs[j]!.blockId.toNat = x ∧ (g k)[x]! = oocId ir inp j := by
-    intro k
-    induction k with
-    | zero =>
-      refine ⟨Array.size_replicate, fun x hx => Or.inl ⟨?_, fun j hj => absurd hj (Nat.not_lt_zero j)⟩⟩
-      change (Array.replicate inp.headers.size (0xFFFFFFFF : UInt32))[x]! = _
-      rw [getElem!_pos _ x (by rw [Array.size_replicate]; exact hx), Array.getElem_replicate]
-    | succ k ih =>
-      obtain ⟨h1, h2⟩ := ih
-      have e : g (k + 1) = step k (g k) := rfl
-      rw [e]
-      simp only [step]
-      split
-      · rename_i hlt
-        refine ⟨by rw [set!_size]; exact h1, fun x hx => ?_⟩
-        by_cases hd : inp.info.coldOocDescs[k]!.blockId.toNat = x
-        · right
-          exact ⟨k, by omega, hd, by rw [← hd, set!_get!_eq _ hlt]⟩
-        · rw [set!_get!_ne _ hd]
-          rcases h2 x hx with ⟨a, b⟩ | ⟨j, a, b, c⟩
-          · exact Or.inl ⟨a, fun j hj => by
-              by_cases hjk : j = k
-              · subst hjk; exact hd
-              · exact b j (by omega)⟩
-          · exact Or.inr ⟨j, by omega, b, c⟩
-      · rename_i hlt
-        refine ⟨h1, fun x hx => ?_⟩
-        rcases h2 x hx with ⟨a, b⟩ | ⟨j, a, b, c⟩
-        · exact Or.inl ⟨a, fun j hj => by
-            by_cases hjk : j = k
-            · subst hjk; omega
-            · exact b j (by omega)⟩
-        · exact Or.inr ⟨j, by omega, b, c⟩
-  rw [hg]
-  exact key _
 
 /-! ## Descriptors of a planned program -/
 
@@ -190,62 +130,8 @@ theorem planned_index_le (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrW
     have h := (buildMachPlan_wf ir cfg hir hn).blocks_cov b hb
     omega
 
-/-- **The debit of a charging block branches to its own descriptor.** -/
-theorem planned_ooc (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)
-    (h : DriverFits ir (buildMachPlan ir cfg)) {i : Nat}
-    (hi : i < (buildMachPlan ir cfg).blocks.size)
-    (hc : 0 < (buildMachPlan ir cfg).blocks[i]!.blockMaxCu.toNat) :
-    ∃ j, j < (buildMachPlan ir cfg).coldOocDescs.size ∧
-      oocTgtAt ir (X64Stream.ofPlan (buildMachPlan ir cfg)) i =
-        some (oocId ir (X64Stream.ofPlan (buildMachPlan ir cfg)) j) ∧
-      (buildMachPlan ir cfg).coldOocDescs[j]! =
-        X64Stream.header (buildMachPlan ir cfg).blocks[i]! := by
-  have hf := fixedIds_lt h
-  have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
-  have D := planned_descs ir cfg
-  have hw := (buildMachPlan_wf ir cfg hir hn).blocks_cov _ (Array.getElem_mem_toList hi)
-  rw [← getElem!_pos _ i hi] at hw
-  have hle := planned_index_le ir cfg hir hn
-  have hbid : (buildMachPlan ir cfg).blocks[i]!.blockId.toNat = i := by
-    rw [D.id i hi]; exact toUInt32_toNat_of_lt (by omega)
-  have hblk : ((X64Stream.ofPlan (buildMachPlan ir cfg)).block i).blockId.toNat = i := by
-    rw [ofPlan_block _ i hi]; exact hbid
-  obtain ⟨hsz, hspec⟩ := oocMap_spec ir (X64Stream.ofPlan (buildMachPlan ir cfg))
-  have hi' : i < (X64Stream.ofPlan (buildMachPlan ir cfg)).headers.size := by
-    rw [ofPlan_headers_size]; exact hi
-  have hraw : oocRawAt ir (X64Stream.ofPlan (buildMachPlan ir cfg)) i =
-      (oocMap ir (X64Stream.ofPlan (buildMachPlan ir cfg)))[i]! := by
-    unfold oocRawAt
-    rw [hblk, ite_eq_left (by rw [hsz]; exact hi')]
-  rcases hspec i hi' with ⟨_, hno⟩ | ⟨j, hj, hjb, he⟩
-  · obtain ⟨j, hj, e⟩ := D.full i hi hc
-    refine absurd ?_ (hno j hj)
-    change (buildMachPlan ir cfg).coldOocDescs[j]!.blockId.toNat = i
-    rw [e]; exact hbid
-  · have hj' : j < (buildMachPlan ir cfg).coldOocDescs.size := hj
-    refine ⟨j, hj', ?_, ?_⟩
-    · unfold oocTgtAt
-      rw [hraw, he, ite_eq_right]
-      intro hb
-      have hv := congrArg UInt32.toNat (beq_iff_eq.mp hb)
-      rw [oocId_toNat ir _ hf hj] at hv
-      change ir.numSlots + 20 + j = 4294967295 at hv
-      change ir.numSlots + 20 + (buildMachPlan ir cfg).coldOocDescs.size < 2 ^ 32 at hf
-      omega
-    · obtain ⟨k, hk, e⟩ := D.sound j hj'
-      have hkb : (buildMachPlan ir cfg).coldOocDescs[j]!.blockId.toNat = i := hjb
-      rw [e] at hkb
-      have hk2 : (buildMachPlan ir cfg).blocks[k]!.blockId.toNat = i := hkb
-      rw [D.id k hk] at hk2
-      have hkw := (buildMachPlan_wf ir cfg hir hn).blocks_cov _ (Array.getElem_mem_toList hk)
-      rw [← getElem!_pos _ k hk] at hkw
-      rw [toUInt32_toNat_of_lt (by omega)] at hk2
-      rw [e, hk2]
-
-#trjitt_verify_axioms oocMap_spec
-#trjitt_verify_axioms planned_descs
 #trjitt_verify_axioms planned_starts
-#trjitt_verify_axioms planned_ooc
+#trjitt_verify_axioms planned_index_le
 
 /-! ## Relaxation does not grow the code -/
 
@@ -409,123 +295,9 @@ theorem DriverFits.image {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits i
 #trjitt_verify_axioms DriverFits.of_code
 #trjitt_verify_axioms DriverFits.image
 
-/-! ## The covered block, with nothing left to assume about the driver -/
-
-section Payoff
-
-open ZellicX86
-open Trjitt.Tactics
-open Trjitt.Tactics.ZellicX86Sim
-open Trjitt.Emit.X64Step
-open Trjitt.Emit.X64Stepper
-open Trjitt.Emit.X64Encoder
-open Trjitt.Backend.CodeSep
-open Trjitt.Backend.X64SliceSim
-open Trjitt.Backend.X64LayoutProofs
-open Trjitt.Backend.X64Proofs
-open Trjitt.Backend.X64Rel
-open Trjitt.Backend.CfgTraceSim
-
 /-- The offset of a target id in the relaxed image. -/
 def finalAt (ir : PackedIrProg) (plan : MachPlan) (tid : Nat) : Nat :=
   x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
     (compileX64CodeBuf ir plan).2[tid]!.toNat
-
-/-- **A funded entry into a covered block of a planned program.** `coveredBlock_trace_compiled_wf`
-    at the driver's own state, kind, routes and target ids for block `i`. Control starts at the
-    offset the final table binds to the block's pc and ends at the one it binds to the jump's
-    target. What remains are facts about the block (no vector state to clear,
-    covered slots ending in `ja`) and the size of the program. -/
-theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
-    (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)
-    (h : DriverFits ir (buildMachPlan ir cfg))
-    {i : Nat}
-    (hi : i < (buildMachPlan ir cfg).blocks.size) {pcJ cuJ len : Nat} {off : Int16}
-    (sys : SyscallHandler)
-    {entry : PackedIrState → X64Arch.MachineState → Prop}
-    {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
-    (hclear : clearAt ir (drvInp (buildMachPlan ir cfg)) i = 0)
-    (hpro : proIdAt ir (drvInp (buildMachPlan ir cfg)) i = none)
-    (hs : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty = true)
-    (hrun : Run (coveredIn (buildMachPlan ir cfg)) ir
-      (blockEnv (hotPlan (drvInp (buildMachPlan ir cfg)))
-        ((drvInp (buildMachPlan ir cfg)).block i) (drvXmm ir (drvInp (buildMachPlan ir cfg))))
-      (buildMachPlan ir cfg).blocks[i]!.startPc.toNat 0 pcJ cuJ len)
-    (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < (buildMachPlan ir cfg).blocks[i]!.endPc.toNat)
-    (hend : (buildMachPlan ir cfg).blocks[i]!.endPc.toNat ≤ pcJ + 1)
-    (hcostLo : len + 1 ≤ (buildMachPlan ir cfg).blocks[i]!.blockMaxCu.toNat)
-    (hcost31 : (buildMachPlan ir cfg).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
-    {st : PackedIrState} {ms : X64Arch.MachineState}
-    (hpc : st.vm.pc = (buildMachPlan ir cfg).blocks[i]!.startPc.toNat)
-    (hcold : st.coldMidBlock = false)
-    (hfund : ((buildMachPlan ir cfg).blocks[i]!.blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
-    (hat : X64At a.profile.feat base (compileX64 ir (buildMachPlan ir cfg)).code
-      (finalAt ir (buildMachPlan ir cfg) (buildMachPlan ir cfg).blocks[i]!.startPc.toNat) ms.1)
-    (hI : Inv a.profile.feat L st ms.1)
-    (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState),
-      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false → X64Boundary mt.1 st' 0 →
-      X64At a.profile.feat base (compileX64 ir (buildMachPlan ir cfg)).code
-        (finalAt ir (buildMachPlan ir cfg) (jumpId ir (jumpTargetPc pcJ off))) mt.1 →
-      Inv a.profile.feat L st' mt.1 → entry st' mt) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      CfgTrace a.machine Bnd ir (buildMachPlan ir cfg) sys entry halt
-        (buildMachPlan ir cfg).blocks[i]!.blockMaxCu.toNat st mt := by
-  have hf := fixedIds_lt h
-  have hn : ir.numSlots < 2 ^ 32 := by unfold fixedIds at hf; omega
-  have hsw := planned_starts ir cfg hir hn
-  have hi' : i < (drvInp (buildMachPlan ir cfg)).headers.size := by
-    rw [ofPlan_headers_size]; exact hi
-  have hblk := ofPlan_block (buildMachPlan ir cfg) i hi
-  have eS : ((drvInp (buildMachPlan ir cfg)).block i).startPc =
-      (buildMachPlan ir cfg).blocks[i]!.startPc := by rw [hblk]; rfl
-  have eE : ((drvInp (buildMachPlan ir cfg)).block i).endPc =
-      (buildMachPlan ir cfg).blocks[i]!.endPc := by rw [hblk]; rfl
-  have eC : ((drvInp (buildMachPlan ir cfg)).block i).blockMaxCu =
-      (buildMachPlan ir cfg).blocks[i]!.blockMaxCu := by rw [hblk]; rfl
-  obtain ⟨j, hj, hooc, _⟩ := planned_ooc ir cfg hir h hi (by omega)
-  have LB := compiled_block h hsw hi'
-  have LO := compiled_ooc h (i := j) hj
-  have hl := labelSt_eq ir (drvInp (buildMachPlan ir cfg)) hclear hpro
-  rw [hl] at LB
-  have hT : ((est ir (drvInp (buildMachPlan ir cfg)) i).markTargetHere
-      ((drvInp (buildMachPlan ir cfg)).block i).startPc).targets =
-      drvTargets ir (drvInp (buildMachPlan ir cfg)) := by
-    rw [markTargetHere_targets]
-    exact (walk_blockIn ir _ 0 i _).targets.trans (hot_ok ir _ i).targets
-  have hJ := compiled_jump h (jumpTargetPc pcJ off)
-  have hId := jumpId_eq h hT (jumpTargetPc pcJ off)
-  have hB := compiled_bound h hsw hi' (jumpTargetPc pcJ off)
-  rw [hl] at hB
-  have hcov := (buildMachPlan_wf ir cfg hir hn).blocks_cov _ (Array.getElem_mem_toList hi)
-  rw [← getElem!_pos _ i hi] at hcov
-  have hext : X64Ext (emitX64Block ir (hotPlan (drvInp (buildMachPlan ir cfg)))
-      (est ir (drvInp (buildMachPlan ir cfg)) i) i ((drvInp (buildMachPlan ir cfg)).block i)
-      (nextPcAt ir (drvInp (buildMachPlan ir cfg)) i)
-      (some (oocId ir (drvInp (buildMachPlan ir cfg)) j))
-      (kindAt ir (drvInp (buildMachPlan ir cfg)) i) (hot ir (drvInp (buildMachPlan ir cfg)) i).2
-      (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)
-      (drvXmm ir (drvInp (buildMachPlan ir cfg)))).cb
-      (compileX64CodeBuf ir (buildMachPlan ir cfg)).1 := by
-    rw [← hooc, ← hpro]; exact LB.ext
-  rw [← eS] at hrun hpc hat
-  rw [← eE] at hpcJ hend
-  rw [← eC] at hcostLo hcost31 hfund ⊢
-  refine coveredBlock_trace_compiled_wf a base L ir (hotPlan (drvInp (buildMachPlan ir cfg)))
-    (buildMachPlan ir cfg) (est ir (drvInp (buildMachPlan ir cfg)) i) i
-    ((drvInp (buildMachPlan ir cfg)).block i) (nextPcAt ir (drvInp (buildMachPlan ir cfg)) i)
-    (oocId ir (drvInp (buildMachPlan ir cfg)) j) (kindAt ir (drvInp (buildMachPlan ir cfg)) i)
-    (hot ir (drvInp (buildMachPlan ir cfg)) i).2
-    (routeAt ir (drvInp (buildMachPlan ir cfg)) i (hot ir (drvInp (buildMachPlan ir cfg)) i).1)
-    (drvXmm ir (drvInp (buildMachPlan ir cfg))) sys hclear hs hrun hja hpcJ hend
-    (by rw [eE] at hpcJ; omega) hcostLo hcost31 LB.wf hext h.bytes h.image LO.lt LO.valid LO.inside
-    (by rw [hId]; exact hJ.1) (by rw [hId]; exact hJ.2.1) ?_ (by rw [hId]; exact hJ.2.2)
-    hpc hcold hfund hrel (by rw [← LB.offset]; exact hat) hI (by rw [hId]; exact hentry)
-  rw [boundOffset_get _ _ (by rw [hT]; rfl), hId]
-  exact hB
-
-#trjitt_verify_axioms coveredBlock_compiled
-
-end Payoff
 
 end Trjitt.Backend.X64DriverTotal

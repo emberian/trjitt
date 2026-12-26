@@ -140,7 +140,7 @@ theorem compiled_head (h : DriverFits ir plan) :
   have gE : Grew (hotStart ir (drvInp plan)).cb (sEnd ir (drvInp plan)).cb :=
     (frontW ir (drvInp plan)).cb.trans (grew_fault h)
   have hsE := h.small.2
-  have h18 := fixedId_lt h (show 18 ≤ 18 by decide)
+  have h18 := fixedId_lt h (show 18 ≤ 20 by decide)
   have g4 : Grew (headCb ir (drvInp plan)) (hotStart ir (drvInp plan)).cb := by
     rw [hcb]
     unfold emitX64Entry emitX64EmptyEntry
@@ -235,8 +235,8 @@ theorem compiled_prologue (h : DriverFits ir plan) (he : (ir.getSlot ir.entryPc 
         (compileX64CodeBuf ir plan).2.size := by
       rw [ej]; unfold jumpId
       split
-      · have := fixedId_lt h (show 0 ≤ 18 by decide); omega
-      · have := fixedId_lt h (show 9 ≤ 18 by decide); omega
+      · have := fixedId_lt h (show 0 ≤ 20 by decide); omega
+      · have := fixedId_lt h (show 9 ≤ 20 by decide); omega
     have xH := ext_compiled h wH gE
     rw [ecb] at xH
     have J := jmpSite (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable) w3 wf xH hlt
@@ -259,7 +259,7 @@ theorem prologue_live {prof : Profile} {a : X64Abi} {vm : VmState} {s : State} {
   obtain ⟨pr1, pr2, pr3, -⟩ := compiled_head h
   have hTin := (compiled_refresh h).inside
   have hreach := hwf.codeReach
-  refine (prologue_enters prof a (compileX64 ir plan).code (emptyCb ir (drvInp plan)) (sOocPure ir (drvInp plan)).cb
+  refine (prologue_enters prof a (compileX64 ir plan).code (emptyCb ir (drvInp plan)) (sFaultShared ir (drvInp plan)).cb
     ir.version ir.cfg (ir.numSlots + 18).toUInt32 (x64FrameBias ir plan.cfg) 0 (finalAt ir plan (ir.numSlots + 18)) _ vm s
     ret thunk entry fall hwf
     (Nat.lt_of_le_of_lt (x64FrameBias_bound _ _) (by decide)) pr1 pr2 pr3
@@ -340,7 +340,7 @@ end Compiled
     syscall left. `FrameSafe` programs are those without a movable frame pointer; only they have unchecked
     frame accesses. -/
 theorem framePos_of_live {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : AgaveConfig} {vmE : VmState}
-    {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {k n : Nat} {s : State}
+    {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {k : Nat} {n : Int} {s : State}
     {p : PackedIrProg} (hp : FrameSafe p) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     {vm0 : VmState} {st : PackedIrState} (h0 : EntryState p vm0) (hw : vm0.mem.stack.writable = true)
     (hcov : StackCovers p.version p.cfg FrameGuest.stackBase.toNat vm0.mem.stack.data.size (vm0.getReg 10))

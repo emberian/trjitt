@@ -46,7 +46,7 @@ open Trjitt.Backend.X64ConstDivSeq
 open Trjitt.Backend.X64OpSimDivMacro
 open Trjitt.Backend.X64FusedTest (low32_toUInt64)
 open Trjitt.Emit.ConstDiv
-open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg cu_refund_step)
+open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg)
 open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot guest_alu64Imm)
 
 /-! ## Reading the source operand from the middle of a run -/
@@ -54,7 +54,7 @@ open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot guest_alu64Imm
 /-- Appending what `resolveGuestSrc` emits to a run that has not moved `rsp` or, for a source in
     `r0..r9`, that source's register. -/
 theorem Run.src {a : X64Arch} {base : Addr} {img : ByteArray} {st : PackedIrState}
-    {ms : X64Arch.MachineState} {n k off : Nat} {G : Gprs} {src : Sbpf.Reg}
+    {ms : X64Arch.MachineState} {n : Int} {k off : Nat} {G : Gprs} {src : Sbpf.Reg}
     (h : Run a.profile base ms.1 k off G) (scratch : X64Reg)
     (hsrc : SrcOk a.profile.feat ms.1 st.vm src) (hrel : X64Boundary ms.1 st n)
     (hload : CodeBuf.LoadedX64 a.profile.feat ms.1 base img)
@@ -424,7 +424,7 @@ end Seqs
     differ from the start only in scratch registers the footprint allows; the sequence `is` and
     the window reload finish the slot. -/
 theorem slot_of_tail (a : X64Arch) (base : Addr) {b1 b2 cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n next k : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {n : Int} {next k : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {v : UInt64} {G : Gprs}
     (c0 c1 w0 w1 : Bool) (is : List (RegInsn a.profile))
     (hrel : X64Boundary ms.1 st (n + 1))
@@ -460,7 +460,7 @@ theorem resolve_ext (b : CodeBuf) (src : Sbpf.Reg) (scratch : X64Reg) {cb : Code
 
 /-- **A register-operand slot**: the source operand through `rax`, then a sequence reading it. -/
 theorem slot_of_src (a : X64Arch) (base : Addr) {b b2 cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {src : Sbpf.Reg} {v : UInt64}
     (c0 c1 w0 w1 : Bool) (is : List (RegInsn a.profile))
     (hsrc : SrcOk a.profile.feat ms.1 st.vm src)
@@ -599,7 +599,7 @@ theorem alu64Reg_hiForm (b : CodeBuf) {op : AluOp} (hhi : isHiMul op = true) (d 
 
 /-- **A high multiply by a register**, `r0..r10`. -/
 theorem hiMul_slot (a : X64Arch) (base : Addr) {b b2 cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {src : Sbpf.Reg} {v : UInt64}
     (w0 w1 : Bool) (is : List (RegInsn a.profile))
     (hsrc : SrcOk a.profile.feat ms.1 st.vm src)
@@ -658,20 +658,20 @@ theorem withReload_of {p : CodeBuf × Bool × Bool} {c0 c1 : Bool} (h : p.2 = (c
 /-- **Every ALU slot that cannot trap, `lddw` and `endian`, at the bytes `emitX64Op` emits**, for
     any block debit, consumed-debit count, spill flags, slow-window mode and redirect. -/
 theorem alu_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat} {w0 w1 slow : Bool}
-    {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool}
+    {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {op : IrOpView} (hs : AluSlot op)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = op)
     (hsrc : ∀ src, aluSrc op = some src → SrcOk a.profile.feat ms.1 st.vm src)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (WinsKept a.profile.feat (opClobbersWinRegs op).1 (opClobbersWinRegs op).2 w0 w1)
       base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms n (st.vm.pc + op.slotSpan)
       (x64RemapOff cb offs
-        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   cases hs with
   | reg64 aop d src hok =>
     obtain ⟨v, hv⟩ := pureAlu64Reg_some ir.version aop hok (st.vm.getReg d.val.toUInt8)
@@ -770,7 +770,7 @@ theorem alu_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array
         (alu32ImmSeq_val a.profile ir.version hok d imm _ v hv _ (hrel.1.2.2 d)) hw wf ext hat)
   | lddw d imm =>
     have guest := Arm64SliceSim.guest_lddw (sys := sys) hcu hpc hcold hop
-    have hf : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.lddw d.val.toUInt8 imm) bmax cuB w0 w1 slow
+    have hf : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.lddw d.val.toUInt8 imm) paid cuB w0 w1 slow
         redirect).cb = reloadWindows (emitImm64Compact b (hostReg d) imm) false false w0 w1 := by
       rw [emitX64Op_lddw]
       simp only [emitX64Lddw, fin10_lt10 d, ↓reduceIte, hostRegOf_fin10, reload_ff]

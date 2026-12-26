@@ -107,10 +107,10 @@ theorem GuardedOp.meta (h : GuardedOp ir fast F xmm gs pc op) : op.slotStride = 
 theorem sliceOp_guarded {env : SliceEnv} {pc cu : Nat} (s : EmitState) (hlt : pc < env.endPc)
     (hslow : env.forceSlowWin = false) (h : GuardedOp ir fast F env.xmm gs pc (ir.getSlot pc)) :
     sliceOp ir env pc cu s.toEmitTasks s.cb =
-      emitX64Op ir env.plan s pc (ir.getSlot pc) env.blockMaxCu cu env.win0Spilled env.win1Spilled false none := by
+      emitX64Op ir env.plan s pc (ir.getSlot pc) env.paid cu env.win0Spilled env.win1Spilled false none := by
   generalize hop : ir.getSlot pc = op at h
   have block : BlockOp fast F env.xmm pc op → sliceOp ir env pc cu s.toEmitTasks s.cb =
-      emitX64Op ir env.plan s pc op env.blockMaxCu cu env.win0Spilled env.win1Spilled false none := fun hb => by
+      emitX64Op ir env.plan s pc op env.paid cu env.win0Spilled env.win1Spilled false none := fun hb => by
     rw [← hop] at hb ⊢; exact sliceOp_block (cu := cu) s hlt hslow hb
   cases h with
   | alu h hs => exact block (.run (.alu h hs) (by cases h <;> trivial))
@@ -355,7 +355,7 @@ theorem Holds.step {HL : HostLayout} {w0 w1 : Bool} {g : WindowGuardPlan} {st st
 section Step
 variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {cb : CodeBuf} {offs : Array UInt32}
   {tid : UInt32} {L : X64Site} {top F : Nat} {fast : Bool} {st : PackedIrState} {ms : X64Arch.MachineState}
-  {ir : PackedIrProg} {plan : MachPlan} {bmax cuB n : Nat} {w0 w1 : Bool} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan}
+  {ir : PackedIrProg} {plan : MachPlan} {paid n : Int} {cuB : Nat} {w0 w1 : Bool} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan}
   {HL : HostLayout}
 
 theorem guarded_r10 {pc : Nat} {op : IrOpView} (h : GuardedOp ir fast F xmm gs pc op) : movesR10 op = false := by
@@ -370,17 +370,17 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     (hg : ir.cfg.enableStackFrameGaps = false) (hver : ir.version = ver) (hbias : tk.targets.frameBias = L.bias)
     (hb : L.bias ≤ 3968) (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
     (hv : PackedIrStateValid st) (hca : Cacheless ir st) (hcold : st.coldMidBlock = false) (hpc : st.vm.pc < ir.numSlots)
-    (hfund : ((n + opCuMax (ir.getSlot st.vm.pc) : Nat) : Int) ≤ st.vm.cu.toInt)
+    (hfund : (opCuMax (ir.getSlot st.vm.pc) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + opCuMax (ir.getSlot st.vm.pc)))
     (hM : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1) (hF : fast = true → FramePos F st)
     (hW : ∀ g ∈ gs, Holds HL w0 w1 g st ms.1) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 false none).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 false none).cb cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
     ∃ (c : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys c st st' ∧ StepN a.machine k ms mt ∧
       st'.vm.pc = st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ∧ st'.coldMidBlock = false ∧
       st.vm.cu.toInt - opCuMax (ir.getSlot st.vm.pc) ≤ st'.vm.cu.toInt ∧ X64Boundary mt.1 st' n ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs
-        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 false none).cb.bytes.size) mt.1 ∧
+        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 false none).cb.bytes.size) mt.1 ∧
       MemInv ver ir.cfg a.profile.feat env HL L top st' mt.1 ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1 := by
   subst hver
   have hcost := hop.meta.2.1
@@ -446,7 +446,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
   | pair hn g hg' d1 d2 r3 ws t a0 a1 off delta hin ho hs hd =>
     have hc : opCuMax (.macroOp .winLoadPair64 2 2 2 g.winSlot d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) = 2 := rfl
     rw [hc] at hfund hrel ⊢
-    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ := sim_winLoadPair (sys := sys) (plan := plan) (tk := tk) (bmax := bmax) (cuB := cuB) (w0 := w0) (w1 := w1)
+    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ := sim_winLoadPair (sys := sys) (plan := plan) (tk := tk) (paid := paid) (cuB := cuB) (w0 := w0) (w1 := w1)
       (redirect := none) (a := a) (wf := ⟨g.baseReg, g.minOff, g.span, g.writable⟩) (wr := g.writable) hopv hin hg hv
       ⟨fun lw e => (by rw [hca.getWin hn] at e; cases e), (hW g hg').ptr⟩ ho hs hd hM hcu hpc hcold (by omega) hrel hw wf ext hat
     have k0 : ∀ d : Fin 10, rdx ≠ hostReg d ∧ rcx ≠ hostReg d := by decide
@@ -459,7 +459,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
   | storePair hn g hg' r1 r2 h1 h2 r3 ws t a0 a1 off delta hin ho hs hd hlow hwr =>
     have hc : opCuMax (.macroOp .winStorePair64 2 2 2 g.winSlot r1 r2 r3 a0 a1) = 2 := rfl
     rw [hc] at hfund hrel ⊢
-    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ := sim_winStorePair (sys := sys) (plan := plan) (tk := tk) (bmax := bmax) (cuB := cuB) (w0 := w0) (w1 := w1)
+    obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ := sim_winStorePair (sys := sys) (plan := plan) (tk := tk) (paid := paid) (cuB := cuB) (w0 := w0) (w1 := w1)
       (redirect := none) (a := a) (wf := ⟨g.baseReg, g.minOff, g.span, g.writable⟩) (off1 := Int16.ofInt (off.toInt - 8)) h1 h2 hopv hin hg hv
       ⟨fun lw e => (by rw [hca.getWin hn] at e; cases e), hwr ▸ (hW g hg').ptr⟩ hwr (by rw [hlow]; omega) (by rw [hlow]; show g.minOff.toInt + _ = _; omega) hs hd hM hcu hpc hcold
       (by omega) hrel hw wf hlen ext hat
@@ -489,7 +489,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     refine ⟨_, _, ms, 0, hstep, .zero _, rfl, rfl, Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm, ⟨x64SimRel_of_regs hrel.1 rfl, ?_⟩, hat,
       hM.sameMem rfl rfl rfl rfl hp.ac hM.df hp.shstk rfl rfl rfl, rfl, fun _ => rfl, fun _ => rfl, fun _ h => h, fun _ h => h⟩
     rw [hrel.2]
-    exact X64OpSim.cu_span_step st.vm.cu n (Nat.max 1 c.toNat)
+    exact cu_debit_steps st.vm.cu n (Nat.max 1 c.toNat)
   | window ws wr base mo span hws =>
     have h1 : opCuMax (.checkedWindow ws wr base mo span) = 1 := rfl
     rw [h1] at hrel
@@ -497,17 +497,17 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
       obtain ⟨⟨e1, rfl, -⟩, -⟩ := e
       exact ⟨e1, rfl, fun _ => rfl, fun _ => rfl, fun _ h => h, fun _ h => h⟩
   | frameLoad w d off hf hfit hx =>
-    have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameLoad w d.val.toUInt8 off) bmax cuB w0 w1 false none).cb =
+    have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameLoad w d.val.toUInt8 off) paid cuB w0 w1 false none).cb =
         emitX64FastFrameLoad b w d.val.toUInt8 (x64FrameDisp L.bias off) := by rw [← hbias]; rfl
     rw [e] at ext ⊢
     exact one rfl (.inl rfl) (sim_fastFrameLoad hopv hg hfit hb (hF hf) hM hcu hpc hcold hrel hw wf ext hat) (mem (nd d).1 (nd d).2)
   | frameStoreReg w r off hr hf hfit hx =>
-    have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameStoreReg w r off) bmax cuB w0 w1 false none).cb =
+    have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameStoreReg w r off) paid cuB w0 w1 false none).cb =
         emitX64FastFrameStoreReg b w r (x64FrameDisp L.bias off) := by rw [← hbias]; rfl
     rw [e] at ext ⊢
     exact one rfl (.inl rfl) (sim_fastFrameStoreReg hr hopv hg hfit hb (hF hf) hM hcu hpc hcold hrel hw wf hlen ext hat) (mem na.1 na.2)
   | frameStoreImm w off imm hf hfit =>
-    have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameStoreImm w off imm) bmax cuB w0 w1 false none).cb =
+    have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameStoreImm w off imm) paid cuB w0 w1 false none).cb =
         emitX64FastFrameStoreImm b w (x64FrameDisp L.bias off) imm := by rw [← hbias]; rfl
     rw [e] at ext ⊢
     exact one rfl (.inl rfl) (sim_fastFrameStoreImm hopv hg hfit hb (hF hf) hM hcu hpc hcold hrel hw wf hlen ext hat) (mem na.1 na.2)

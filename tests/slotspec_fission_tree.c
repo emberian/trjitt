@@ -257,9 +257,11 @@ static int compare(World *w, const uint8_t *in, int64_t cu, TrjittHybridRoute *r
     const int spoken = n_said == before + w->env.n_said || (n_said < before && w->env.n_said == 0U);
     const int stack_ok = same_stack(w), logs_ok = spoken && (n_said <= before || memcmp(said + before, w->env.said, (n_said - before) * sizeof(*said)) == 0);
     if (a.exit_code == 0U) w->codes[a.regs[0] < 127U ? a.regs[0] : 127U]++;
-    if (ra != rb || a.exit_code != b.exit_code || a.cu != b.cu || a.halt_pc != b.halt_pc || (a.exit_code == 0U && a.regs[0] != b.regs[0]) ||
-        logs != w->env.log_calls || lost != w->env.lost || memcmp(w->buf, w->want, w->len) != 0 || !stack_ok || !logs_ok ||
-        memcmp(w->heap, w->wheap, w->heap_len) != 0) {
+    /* Out of units, an image answers for the code, the meter and its system calls alone. */
+    const int state = a.exit_code != TRJITT_HOST_EXIT_OOC && (a.halt_pc != b.halt_pc || memcmp(w->buf, w->want, w->len) != 0 || !stack_ok ||
+                                                             memcmp(w->heap, w->wheap, w->heap_len) != 0);
+    if (ra != rb || a.exit_code != b.exit_code || a.cu != b.cu || (a.exit_code == 0U && a.regs[0] != b.regs[0]) ||
+        logs != w->env.log_calls || lost != w->env.lost || !logs_ok || state) {
         fail("%s, %s, cu %" PRId64 ", route %d: rc %" PRId64 "/%" PRId64 " exit %u/%u cu %" PRId64 "/%" PRId64 " r0 %" PRIx64 "/%" PRIx64
              " pc %" PRIu64 "/%" PRIu64 " accounts %d stack %d heap %d logs %d", w->name, what, cu, (int)*route, ra, rb, a.exit_code, b.exit_code, a.cu, b.cu,
              a.regs[0], b.regs[0], a.halt_pc, b.halt_pc, memcmp(w->buf, w->want, w->len), !stack_ok, memcmp(w->heap, w->wheap, w->heap_len), !logs_ok);

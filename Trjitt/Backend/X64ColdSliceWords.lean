@@ -1,4 +1,5 @@
-import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64ColdBlockRun
+import Trjitt.Backend.X64ColdTakes
 
 /-!
 # The words of a replayed slice
@@ -23,8 +24,8 @@ open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64SliceS
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimTrap
 open Trjitt.Backend.X64ColdSim hiding sOoc
-open Trjitt.Backend.X64ColdOoc (land land_fixed as_list l_mov32ri emitItems_append)
-open Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ColdMacro
+open Trjitt.Backend.X64ColdOoc (as_list l_mov32ri emitItems_append)
+open Trjitt.Backend.X64ColdCompiled Trjitt.Backend.X64ColdMacro
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000

@@ -57,17 +57,17 @@ theorem fork_took {op : IrOpView} (h : ForkSlot op) {p : PackedIrProg} {sys : Sy
 
 /-- **A conditional macro at the bytes `emitX64Op` appends for it.** The guest pays `c`, and the host has the rest of the dearer price back. -/
 theorem fork_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     (hop : ForkSlot (ir.getSlot st.vm.pc)) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : ((opCuMax (ir.getSlot st.vm.pc) : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + opCuMax (ir.getSlot st.vm.pc))) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
     ∃ c, c ≤ opCuMax (ir.getSlot st.vm.pc) ∧
       SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-        (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+        (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   have le : ∀ (t : Bool) (x y : UInt8), (if t then decodeMacroCu x else decodeMacroCu y) ≤ max (decodeMacroCu x) (decodeMacroCu y) := fun t x y => by
     cases t
     · exact Nat.le_max_right _ _

@@ -73,6 +73,16 @@ structure StoreTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) 
   serv  : L.Servable feat env m s → L'.Servable feat env m s'
   trans : Translated ver feat cfg env L' m w addr v res s'
 
+/-- The store helper's other answer: the store would need the host, and the meter is below 0. Nobody was asked, and the
+    guest's memory and the layout are as they were. -/
+structure StoreRefused (ver : Version) (feat : Features) (env : HostEnv) (L L' : HostLayout) (m : GuestMem)
+    (res : BitVec 64) (s s' : State) : Prop where
+  low    : (s.cpu.gpr.get Trjitt.Emit.X64Encoder.r15).toInt < 0
+  zero   : res = 0
+  layout : L' = L
+  serv   : L.Servable feat env m s → L.Servable feat env m s'
+  mapped : GuestMapped ver feat env L m s'
+
 /-- The host serves every store fault the guest semantics accepts, given spare memory for the
     pending entries. -/
 def ServesFaults {ver : Version} {prof : Profile} {env : HostEnv} {sys : SyscallHandler}

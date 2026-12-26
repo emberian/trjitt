@@ -167,24 +167,21 @@ theorem costs_core (b : CodeBuf) (o : Array UInt32) (pool tl ts epi : UInt32) (d
     Costs b (emitX64ColdStepperCore b o pool tl ts epi none dict bias).1 65536 := by
   unfold emitX64ColdStepperCore; dsimp only [Option.isSome]; exact Costs.mono inferInstance (by decide)
 
-theorem costs_oocEntry (b : CodeBuf) (t : UInt32) : Costs b (emitX64ColdOocEntry b t) 256 := by
-  unfold emitX64ColdOocEntry; dsimp only; exact Costs.mono inferInstance (by decide)
-
-theorem costs_deoptEntry (b : CodeBuf) (t : UInt32) : Costs b (emitX64ColdDeoptEntry b t) 256 := by
-  unfold emitX64ColdDeoptEntry; dsimp only; exact Costs.mono inferInstance (by decide)
+theorem costs_deoptEntry (b : CodeBuf) (t : UInt32) : Costs b (emitDeoptEntry b t) 256 := by
+  unfold emitDeoptEntry; dsimp only; exact Costs.mono inferInstance (by decide)
 
 theorem costs_epilogue (b : CodeBuf) : Costs b (emitX64EpilogueCommon b) 1024 := by
   unfold emitX64EpilogueCommon; dsimp only; exact Costs.mono inferInstance (by decide)
 
-theorem costs_faultShared (b : CodeBuf) (T : FixedTargets) : Costs b (emitX64FaultShared b T) 1024 := by
+theorem costs_faultShared (b : CodeBuf) (T : FixedTargets) (epi : UInt32) : Costs b (emitX64FaultShared b T epi) 1024 := by
   unfold emitX64FaultShared; dsimp only; exact Costs.mono inferInstance (by decide)
 
-theorem costs_oocPure (b : CodeBuf) (T : FixedTargets) : Costs b (emitX64OocPureShared b T) 1024 := by
-  unfold emitX64OocPureShared; dsimp only; exact Costs.mono inferInstance (by decide)
+theorem costs_oocExit (b : CodeBuf) : Costs b (emitOocExit b) 256 := by
+  unfold emitOocExit; dsimp only; exact Costs.mono inferInstance (by decide)
 
-/-- A transfer to the stepper's entries. -/
-theorem costs_transfer (b : CodeBuf) (pc cu s w : UInt32) : Costs b (emitColdTransfer b pc cu s w) 64 := by
-  unfold emitColdTransfer; simp only [Bool.false_eq_true, ↓reduceIte]; exact Costs.mono inferInstance (by decide)
+/-- A replay's transfer to the stepper's entries. -/
+theorem costs_deoptTransfer (b : CodeBuf) (pc : UInt32) (refund : Int) (s w : UInt32) : Costs b (emitDeoptTransfer b pc refund s w) 64 := by
+  unfold emitDeoptTransfer; split <;> exact Costs.mono inferInstance (by decide)
 
 #trjitt_verify_axioms costs_core
 

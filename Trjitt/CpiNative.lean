@@ -89,11 +89,13 @@ inductive Shown (a : X64Abi) (m : HostedState) : Ended → Prop
   | ok (l : Left) (code : readExitCode a m.1.1 = 0) (h : Reads a l m) : Shown a m (.ok l)
   | failed (code : readExitCode a m.1.1 ≠ 0) : Shown a m (.failed (readRemCu a m.1.1))
 
-/-- The runtime has just called an image: the ABI, the return data it keeps, and a guest stack of the configured size. -/
+/-- The runtime has just called an image: the ABI, the return data it keeps, a guest stack of the configured size, and units in the range an
+    image counts in. -/
 structure Called (arch : X64Arch) (a : X64Abi) (p : Program) (vm : VmState) (m : HostedState) : Prop where
   call  : AbiCall arch.profile a (p.image 2).code p.text.ver p.text.cfg vm m.1.1
   side  : m.2 = .of vm
   stack : StackOk p.text.ver p.text.cfg vm
+  units : UnitsOk vm
 
 section
 variable {γ : Type} (arch : X64Arch) (X : γ → Program) (K : Runtime γ)
@@ -115,7 +117,8 @@ def Gives (c : γ) (a : X64Abi) (L : HostLayout) (vm : VmState) (h : UInt32) (o 
 
 /-- **What the runtime does at the callback** of invocation `c`, placed at `a`, when calls may go `d` deep: `s` and `g` are the state at the callback and what
     the runtime keeps for itself, `t` and `g'` those after its return. A syscall that calls a program is answered by what a run of that program's image leaves
-    in the machine it ran on. -/
+    in the machine it ran on. Units outside the range an image counts in (`UnitsOk`: a transaction has 1,400,000 at most) start no image, and such a call is answered as
+    the reference interpreter answers it. No call has fewer units than none or more than its caller. -/
 def answers (R : Hosts arch X K) : Nat → γ → X64Abi → State → HostSide → State → HostSide → Prop
   | 0, c, a => fun s g t g' =>
     (¬ Invokes K a s → (R 0 c a).call s g t g') ∧
@@ -126,8 +129,8 @@ def answers (R : Hosts arch X K) : Nat → γ → X64Abi → State → HostSide 
       match K.ask c h vm with
       | .refuse cu => Gives arch X c a L vm h (.halt .syscallAbort { vm with cu := cu }) s t g'
       | .answer vm' => Gives arch X c a L vm h (.cont vm') s t g'
-      | .run c' v => ∃ (a' : X64Abi) (m0 m1 : HostedState) (k : Nat) (e : Ended), Called arch a' (X c') v m0 ∧
-          StepN (machineOf arch a' (answers R d c' a')) k m0 m1 ∧ atCleanReturn a' m1.1.1 ∧ Shown a' m1 e ∧ Gives arch X c a L vm h (K.settle c h vm c' e) s t g')
+      | .run c' v => (¬ UnitsOk v → Gives arch X c a L vm h (cpi (progs X) K (d + 1) c h vm) s t g') ∧ (UnitsOk v → ∃ (a' : X64Abi) (m0 m1 : HostedState) (k : Nat) (e : Ended), Called arch a' (X c') v m0 ∧
+          StepN (machineOf arch a' (answers R d c' a')) k m0 m1 ∧ atCleanReturn a' m1.1.1 ∧ Shown a' m1 e ∧ Gives arch X c a L vm h (K.settle c h vm c' e) s t g'))
 
 /-- **The machine that runs invocation `c`**, with calls at most `d` deep. -/
 abbrev machine (R : Hosts arch X K) (d : Nat) (c : γ) (a : X64Abi) : HostMachine HostedState := machineOf arch a (answers arch X K R d c a)
@@ -196,9 +199,9 @@ theorem result_congr {ver : Version} {feat : Features} {env : HostEnv} {sys sys'
   unfold SyscallResult at r ⊢
   rw [e] at r; exact r
 
-/-- **Calls to depth `d` run right**: on every state the runtime starts a program on, its image comes back and shows the end the interpreter computes. -/
+/-- **Calls to depth `d` run right**: on every state the runtime starts a program on, with units in range, its image comes back and shows the end the interpreter computes. -/
 def Right (arch : X64Arch) (X : γ → Program) (K : Runtime γ) (R : Hosts arch X K) (d : Nat) : Prop :=
-  ∀ (c : γ) (v : VmState), Begins (X c).text v → ∃ (a : X64Abi) (m0 m1 : HostedState) (k : Nat), Called arch a (X c) v m0 ∧
+  ∀ (c : γ) (v : VmState), Begins (X c).text v → UnitsOk v → ∃ (a : X64Abi) (m0 m1 : HostedState) (k : Nat), Called arch a (X c) v m0 ∧
     StepN (machine arch X K R d c a) k m0 m1 ∧ atCleanReturn a m1.1.1 ∧ Shown a m1 (.of (runFuel (progs X c) (cpi (progs X) K d c) (enough v) v))
 
 /-- The runtime can give every outcome of a syscall of `cpi`. -/
@@ -252,13 +255,15 @@ theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts arch X K} (d : Nat) (ih 
   | succ d =>
     unfold answers
     refine ⟨fun h => absurd hi h, fun _ => ⟨L, vm, hash, he, rfl, ?_⟩⟩
+    have h3 := h2
     unfold cpi at h2; rw [ite_eq_left hc] at h2
     cases ha : K.ask c hash vm with
     | refuse cu => rw [ha] at h2; exact h2
     | answer vm' => rw [ha] at h2; exact h2
     | run c' v =>
       rw [ha] at h2
-      obtain ⟨a', m0, m1, k, r1, r2, r3, r4⟩ := ih d rfl c' v (S ha)
+      refine ⟨fun _ => h3, fun hu => ?_⟩
+      obtain ⟨a', m0, m1, k, r1, r2, r3, r4⟩ := ih d rfl c' v (S ha) hu
       exact ⟨a', m0, m1, k, _, r1, r2, r3, r4, h2⟩
 
 theorem StepN.mono {M M' : HostMachine HostedState} (h : ∀ s t, M.step s t → M'.step s t) {k : Nat} {s t : HostedState} (r : StepN M k s t) : StepN M' k s t := by
@@ -280,13 +285,13 @@ structure Setting (arch : X64Arch) (X : γ → Program) (K : Runtime γ) (R : Ho
   small   : ∀ c, 3 * ((X c).image 2).code.size < 2 ^ 31
 
 /-- **An image can be placed and called** on every state its program may begin on. -/
-theorem enter (arch : X64Arch) (p : Program) (small : 3 * (p.image 2).code.size < 2 ^ 31) {v : VmState} (B : Begins p.text v) :
+theorem enter (arch : X64Arch) (p : Program) (small : 3 * (p.image 2).code.size < 2 ^ 31) {v : VmState} (B : Begins p.text v) (hu : UnitsOk v) :
     ∃ (a : X64Abi) (m : HostedState), AbiWf a ∧ X64OpSimCall.StackRoom a p.text.cfg ∧ (p.image 2).code.size ≤ a.codeLen ∧ a.answers = false ∧ Called arch a p v m := by
   have hc : (p.image 2).code.size < 2 ^ 31 - 4096 := by omega
   have A := X64EntryLive.txEntry_call (prof := arch.profile) B.mem
     (X64EntryLive.txPlacement_wf p.text.hcfg.callDepth_lt B.mem fun _ => false) (img := (p.image 2).code) hc
   exact ⟨_, ((X64EntryLive.txEntry (X64EntryLive.txPlacement p.text.cfg.maxCallDepth v.mem fun _ => false) (p.image 2).code v, 0), .of v),
-    A.wf, A.room, A.pre.env.imgFits, rfl, A, rfl, B.stack⟩
+    A.wf, A.room, A.pre.env.imgFits, rfl, A, rfl, B.stack, hu⟩
 
 /-- One image, once the calls it makes run right. -/
 theorem one {R : Hosts arch X K} (Z : Setting arch X K R) (d : Nat) (ih : ∀ e, d = e + 1 → Right arch X K R e) (c : γ) {a : X64Abi} (wf : AbiWf a)
@@ -299,7 +304,7 @@ theorem one {R : Hosts arch X K} (Z : Setting arch X K R) (d : Nat) (ih : ∀ e,
   obtain ⟨N, h1, h2⟩ := contract Z.runtime Z.starts d ih c a
   obtain ⟨hq, hb, -⟩ := cpi_units (P := progs X) Z.runtime d c
   let host : Host ⟨arch, a⟩ ((X c).image 2) (X c).text.ver (X c).text.cfg (cpi (progs X) K d c) := ⟨N, h1 (Z.serves d c a), wf, room, fits, mem⟩
-  rcases image_x64_ends (X c).text (X c).opt (Z.small c) (cpi_targetWf Z.runtime d c) host hvm ⟨hm.call, hm.side, hm.stack⟩ hrun with ⟨k, m', r1, r2, r3, r4, r5⟩ | ⟨h3, h4⟩
+  rcases image_x64_ends (X c).text (X c).opt (Z.small c) (cpi_targetWf Z.runtime d c) host hvm ⟨hm.call, hm.side, hm.stack, hm.units⟩ hrun with ⟨k, m', r1, r2, r3, r4, r5, -⟩ | ⟨h3, h4⟩
   · refine ⟨k, m', r1, StepN.mono (fun s t hs => ?_) r2, r3, r4, fun e => r5 e hq⟩
     rcases hs with hs | ⟨hs, hs', hs''⟩
     · exact .inl hs
@@ -315,9 +320,9 @@ theorem right {R : Hosts arch X K} (Z : Setting arch X K R) : ∀ d, Right arch 
   | zero => exact go 0 (fun e h => by cases h)
   | succ d ih => exact go (d + 1) (fun e h => by cases h; exact ih)
 where
-  go (d : Nat) (ih : ∀ e, d = e + 1 → Right arch X K R e) : Right arch X K R d := fun c v B => by
+  go (d : Nat) (ih : ∀ e, d = e + 1 → Right arch X K R e) : Right arch X K R d := fun c v B hu => by
     obtain ⟨code, w, h1, -⟩ := run_enough (p := progs X c) (cpi_units (P := progs X) Z.runtime d c).1 (cpi_units (P := progs X) Z.runtime d c).2.1 (enough v) v (by unfold enough; omega)
-    obtain ⟨a, m0, wf, room, fits, quiet, C⟩ := enter arch (X c) (Z.small c) B
+    obtain ⟨a, m0, wf, room, fits, quiet, C⟩ := enter arch (X c) (Z.small c) B hu
     obtain ⟨k, m1, -, r1, r2, r3, r4⟩ := one Z d ih c wf room fits (fun h => by rw [quiet] at h; cases h) B.start C (by unfold enough; omega) h1
     exact ⟨a, m0, m1, k, C, r1, r2, by rw [h1]; exact shown_of r3 r4⟩
 

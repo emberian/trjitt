@@ -1,5 +1,6 @@
-import Trjitt.Backend.X64DriverInstance
+import Trjitt.Backend.X64DriverPlan
 import Trjitt.Backend.X64CallKit
+import Trjitt.Backend.EmittedAt
 
 /-!
 # From emitted code to items of the image
@@ -30,6 +31,7 @@ open Trjitt.Backend.X64BranchSites
 open Trjitt.Backend.X64LayoutProofs
 open Trjitt.Backend.X64DriverWalk
 open Trjitt.Backend.X64CallKit
+open Trjitt.Backend.X64Proofs (EmittedAt)
 open ZellicX86 (Byte)
 
 set_option maxHeartbeats 1000000
@@ -199,8 +201,48 @@ theorem items_label {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits ir pla
   exact (items_final _ _ (wf_compiled h) is b L.wf (by rw [← hb]; exact L.ext)
     fun opc t hm => ⟨ht opc t hm, (compiled_valid h _ (ht opc t hm)).1⟩).1
 
+/-- Where a target id lands in the compiled image. -/
+abbrev land (ir : PackedIrProg) (plan : MachPlan) : UInt32 → Nat :=
+  landing (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+
+theorem land_fixed {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits ir plan) {k : Nat}
+    (hk : k < 21) :
+    land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := by
+  unfold land landing finalAt
+  rw [fixed_toNat ir (drvInp plan) (fixedIds_lt h) hk]
+
+theorem epilogue_fixups (b : CodeBuf) : (emitX64EpilogueCommon b).fixups = b.fixups := by
+  have f1 : ∀ (b : CodeBuf) d s k, (emitMov64rm b d s k).fixups = b.fixups := by
+    intro b _ _ _; rcases b with ⟨_, _, _⟩; rfl
+  have f2 : ∀ (b : CodeBuf) d k s, (emitMov64mr b d k s).fixups = b.fixups := by
+    intro b _ _ _; rcases b with ⟨_, _, _⟩; rfl
+  have f3 : ∀ (b : CodeBuf) d k s, (emitMov32mr b d k s).fixups = b.fixups := by
+    intro b _ _ _; rcases b with ⟨_, _, _⟩; rfl
+  have f4 : ∀ (b : CodeBuf) o d i, (emitAlu64ri32 b o d i).fixups = b.fixups := by
+    intro b _ _ _; rcases b with ⟨_, _, _⟩; rfl
+  have f5 : ∀ (b : CodeBuf) r, (emitPop64 b r).fixups = b.fixups := by
+    intro b _; rcases b with ⟨_, _, _⟩; rfl
+  have f6 : ∀ b : CodeBuf, (emitRet b).fixups = b.fixups := by
+    intro b; rcases b with ⟨_, _, _⟩; rfl
+  unfold emitX64EpilogueCommon
+  dsimp only
+  simp only [f1, f2, f3, f4, f5, f6]
+
+theorem epilogueAt_compiled {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits ir plan) :
+    EmittedAt (sOocPure ir (drvInp plan)).cb
+      (emitX64EpilogueCommon (sOocPure ir (drvInp plan)).cb) (compileX64 ir plan).code
+      (land ir plan (ir.numSlots + 0).toUInt32) := by
+  have L0 := compiled_epilogue h
+  rw [land_fixed h (by decide)]
+  unfold finalAt
+  rw [L0.offset]
+  exact (emittedAt_final _ (mkFixedTargets ir.numSlots).pcTable L0.wf (epilogue_fixups _)
+    (inferInstance : Trjitt.Backend.X64DriverWalk.Grew _ _).le L0.ext (wf_compiled h)).1
+
 #trjitt_verify_axioms rel_final
 #trjitt_verify_axioms items_final
 #trjitt_verify_axioms items_label
+#trjitt_verify_axioms land_fixed
+#trjitt_verify_axioms epilogueAt_compiled
 
 end Trjitt.Backend.X64DriverTotal

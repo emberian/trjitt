@@ -203,7 +203,7 @@ theorem chain_run (X : Setting ir plan H base fb) {owed : Bool} {st : PackedIrSt
         Live ir plan env base sp ra fb st1 (if owed then N - blockCuSum ir a e else 0) (chainWord (chainRun ir (fid plan (entryId owed)) t a e M)) u) := by
     intro s1 HL' rf mc rd u hq eL hmc hc hleft
     rw [hq] at ov
-    obtain ⟨st1, wi, ev, c1'⟩ := ov
+    obtain ⟨st1, -, wi, ev, c1'⟩ := ov
     obtain ⟨_, p⟩ := wi.path
     have Rn := X64ColdSim.runToks_ran sys hcold hq
     have side := runToks_side sys hcold hq
@@ -220,7 +220,8 @@ theorem chain_run (X : Setting ir plan H base fb) {owed : Bool} {st : PackedIrSt
         (wordOf (fin ir plan).2 (lid (coreN ir plan) j)) u → Go u (fun u => ∃ code vm, Fated ir sys code vm st ∧ Failed env sp ra code vm u) := by
     intro code vm HL' m' rf mc rd j u hq hj hmd hcu hc
     rw [hq] at ov
-    obtain ⟨vm', hd, al⟩ := ov
+    obtain ⟨_, _, vm', pp, -, hh, al⟩ := ov
+    have hd := fated_behind pp.path (.now hh)
     refine Go.trans (halt_run halts g1 hj hmd hcu hc) fun u9 h9 => ?_
     have hcode : code = .outOfCompute ∨ code = .divByZeroOrOverflow ∨ code = .accessViolation := by
       rcases hj with ⟨a, -⟩ | ⟨a, -⟩ | ⟨a, -⟩
@@ -269,7 +270,7 @@ theorem chain_run (X : Setting ir plan H base fb) {owed : Bool} {st : PackedIrSt
       · -- out of compute behind the last word: the guest halts at the next operation
         rw [ite_eq_left hz] at hc8
         rw [hq] at ov
-        obtain ⟨st1, wi, ev, c1'⟩ := ov
+        obtain ⟨st1, -, wi, ev, c1'⟩ := ov
         obtain ⟨_, p⟩ := wi.path
         have hd : Fated ir sys .outOfCompute st1.vm st := fated_behind p (.now (.now (stepPackedIr_cu_le_zero ir sys st1 (by rw [← ev]; exact hz))))
         refine ((Go.trans (halt_run halts g1 (.inl ⟨rfl, rfl⟩) (fun _ => by decide) (paid_other (by decide)).symm hc8) fun u9 h9 => ?_).mono fun u h => .inr h).lift

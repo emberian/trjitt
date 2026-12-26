@@ -22,19 +22,28 @@ open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.SlotSimSpec
 open Trjitt.Backend.X64Emit Trjitt.Backend.X64Adequacy
 open Trjitt.EndToEnd
 
-/-- What the C caller reads after the native code returns, against a guest result. -/
+/-- What the C caller reads after the native code returns, against a guest result.
+    On out-of-compute, the halt PC is unspecified (0 on the shared OOC exit); every other
+    exit code reports the exact interpreter halt PC, and every exit code reports exact exit
+    code, remaining CU, and `r0` on `ok`. -/
 structure Observed (abi : X64Abi) (code : ExitCode) (vm : VmState) (s : ZellicX86.State) : Prop where
   clean  : atCleanReturn abi s
   exit   : code ≠ .syscallAbort → readExitCode abi s = code.toUInt32
   abort  : code = .syscallAbort → readExitCode abi s ≠ 0
   cu     : readRemCu abi s = vm.cu
-  haltPc : readHaltPc abi s = vm.pc.toUInt64
+  haltPc : code ≠ .outOfCompute → readHaltPc abi s = vm.pc.toUInt64
   r0     : code = .ok → readRetR0 abi s = vm.getReg 0
 
 theorem Observed.of_haltRel {abi : X64Abi} {code : ExitCode} {vm : VmState} {s : ZellicX86.State}
     (h : HaltRel abi code vm s) : Observed abi code vm s := by
   obtain ⟨h1, h2, h3, h4, h5, h6⟩ := haltRel_observes abi code vm s h
-  exact ⟨h1, h2, h3, h4, h5, h6⟩
+  exact ⟨h1, h2, h3, h4, fun _ => h5, h6⟩
+
+theorem Observed.of_ooc {abi : X64Abi} {vm vm' : VmState} {s : ZellicX86.State}
+    (h : HaltRel abi .outOfCompute vm' s) (hcu : vm'.cu = vm.cu) :
+    Observed abi .outOfCompute vm s := by
+  obtain ⟨h1, h2, h3, h4, -, -⟩ := haltRel_observes abi .outOfCompute vm' s h
+  exact ⟨h1, h2, h3, h4.trans hcu, fun hn => absurd rfl hn, fun he => by cases he⟩
 
 /-- A slot simulation of `ir` by the image `compileX64 ir plan` placed by `abi`. -/
 structure X64Sim (a : X64Arch) (abi : X64Abi) (ir : PackedIrProg) (plan : MachPlan)
@@ -112,7 +121,7 @@ theorem sbpf_compileX64_e2e_sound
     rcases (x.run fuel vm0 ms0 hentry hrun).2 with ⟨k, ms', hk, steps, o⟩ | ⟨hc, hncu⟩
     · refine .inl ⟨k, ms', hk, steps, ⟨o.clean, o.exit, o.abort, ?_, ?_, ?_⟩⟩
       · rw [o.cu, hcu]
-      · rw [o.haltPc, hpc]
+      · intro hne; rw [o.haltPc hne, hpc]
       · intro hok
         rw [o.r0 hok, hr0 hok]
     · exact .inr ⟨hc, by rw [← hcu]; exact hncu⟩
@@ -125,6 +134,7 @@ theorem cabi_image_operandWf (ver : Version) (cfg : AgaveConfig) (text : ByteArr
 
 #trjitt_verify_axioms cabi_image_operandWf
 #trjitt_verify_axioms Observed.of_haltRel
+#trjitt_verify_axioms Observed.of_ooc
 #trjitt_verify_axioms X64Sim.run
 #trjitt_verify_axioms sbpf_compileX64_e2e_sound
 

@@ -33,7 +33,6 @@ open Trjitt.Backend.X64StoreFault (Is St wr64 wr32 Keep Translated Returned Load
 open Trjitt.Backend.X64Lazy (memLoadWidth memStoreWidth emitMemLoadWidth_bytes
   emitMemStoreWidth_bytes)
 open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot)
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 
 /-! ## 1. Tracked one-step rules for the narrow accesses -/
 
@@ -506,7 +505,7 @@ section Slot
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site} {top : Nat}
   {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {img : ByteArray} {ir : PackedIrProg}
-  {sys : SyscallHandler} {n off : Nat}
+  {sys : SyscallHandler} {n : Int} {off : Nat}
 
 /-- **A load slot of one instruction** `dst := zext (w bytes at [base + disp])`. -/
 theorem slot_load {w : MemWidth} {d : Fin 10} {base : X64Reg} {disp : Int32} {sp : HostSpan}
@@ -575,7 +574,7 @@ theorem slot_stored {m' : GuestMem} {sp : HostSpan} {w : MemWidth}
   · refine ⟨⟨hs.tf, hrel.1.2.1, fun i => ?_⟩, ?_⟩
     · rw [hreg _ (hostReg_ne_rax i) (hostReg_ne_rcx i) (hostReg_ne_rdx i)]; exact hrel.1.2.2 i
     · rw [hreg x64Cu (by decide) (by decide) (by decide), hrel.2]
-      exact cu_refund_step st.vm.cu n
+      exact cu_debit_step st.vm.cu n
   · exact hI.stored S.exts S.owns hw
       (S.done mt.1 hs.mem hs.pkru)
       (hreg _ (by decide) (by decide) (by decide)) (hreg _ (by decide) (by decide) (by decide))
@@ -622,7 +621,7 @@ section FrameSlots
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site} {top F : Nat}
   {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {ir : PackedIrProg}
-  {sys : SyscallHandler} {n : Nat} {b b' cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
+  {sys : SyscallHandler} {n : Int} {b b' cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
 
 /-- An in-frame access hits the stack region, and the emitted address is its host byte. -/
 theorem frame_access {w : MemWidth} {off : Int16}
@@ -1164,7 +1163,7 @@ theorem sim_bump {delta : Int32}
     exact congrArg UInt64.toBitVec (vmState_getReg_setReg_ne _ 10 _ _ (by
       revert i; decide)).symm
   · rw [hg x64Cu (by decide) (by decide), hrel.2]
-    exact cu_refund_step st.vm.cu n
+    exact cu_debit_step st.vm.cu n
   · rw [hs.rip, hoff, hsz, addr_add_add]
     simp only [List.length_append, i1, i2, i3, i4, Nat.add_assoc]
   · intro i hil
@@ -1414,7 +1413,7 @@ section WinSlots
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site} {top : Nat}
   {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {ir : PackedIrProg}
-  {sys : SyscallHandler} {n : Nat} {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
+  {sys : SyscallHandler} {n : Int} {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
   {ws : UInt8} {w : MemWidth} {base : Sbpf.Reg} {origOff : Int16} {delta : UInt16}
   {minOff : Int} {span : Nat} {wr : Bool}
 

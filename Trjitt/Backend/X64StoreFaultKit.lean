@@ -587,6 +587,61 @@ theorem jcc8_taken (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (cc 
   simp only [hsext]
   rw [← hkt, ← hnext]
 
+/-- `TEST r, r; JGE rel8`: taken unless the register is below 0. -/
+theorem test_jge8 (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (r : X64Reg) (off : Int8)
+    (k1 k' kt : Nat)
+    (hc : ∀ s1 : State, s1.proc.mm.mem = s.proc.mm.mem → s1.cpu.pkru = s.cpu.pkru →
+      BytesAt prof.feat s1 (Addr.add e k) (Trjitt.Emit.X64Encoder.test64rr r r) ∧
+      BytesAt prof.feat s1 (Addr.add e k1) (jccRel8 .ge off))
+    (hkt : Addr.add e k' + off.toBitVec.signExtend 64 = Addr.add e kt)
+    (hcan : Addr.canonical prof.feat.la57 (Addr.add e kt) = true)
+    (hk1 : k + 3 = k1 := by rfl) (hk : k1 + 2 = k' := by rfl) :
+    ExecSteps prof 2 s (fun s' => Is pk df s'
+      ⟨Addr.add e (if (g.get r).toInt < 0 then k' else kt), g, mem, vec, false,
+        g.get r &&& g.get r == 0⟩) := by
+  kit_open h
+  have hc1 := (hc s rfl rfl).1
+  rw [← hrip] at hc1
+  refine ExecSteps.trans (n2 := 1) (step_test64rr prof s r r htf hc1) fun s1 h1 => ?_
+  obtain ⟨af, hf⟩ := h1.flags
+  have hb := h1.base
+  have hrip1 : s1.cpu.rip = Addr.add e k1 := hb.rip_eq.trans (rip_step hrip hk1)
+  have hc2 := (hc s1 (by rw [hb.proc_eq]) hb.pkru_eq).2
+  rw [← hrip1] at hc2
+  refine ExecSteps.one_of_bytesAt hb.tf_false hc2 (fun f => decode_jccRel8 prof.feat f .ge off) ?_
+  have hsext : BitVec.ofNat 64 (Decode.sext 8 64 off.toUInt8.toNat) = off.toBitVec.signExtend 64 :=
+    decode_sext8_64_toNat off.toBitVec
+  have hcond : ({ s1.cpu.rflags with rf := false } : Rflags).cond X64Cond.ge.code =
+      !decide ((s.cpu.gpr.get r).toInt < 0) := by
+    rw [hf]
+    show ((s.cpu.gpr.get r &&& s.cpu.gpr.get r).msb == false) = _
+    rw [BitVec.and_self, BitVec.msb_eq_toInt]
+    cases decide ((s.cpu.gpr.get r).toInt < 0) <;> rfl
+  have hnext : Addr.add s1.cpu.rip 2 = Addr.add e k' := rip_step hrip1 hk
+  have hcan' : Addr.canonical prof.feat.la57
+      (Addr.add s1.cpu.rip 2 + off.toBitVec.signExtend 64) = true := by
+    rw [hnext, hkt]; exact hcan
+  have hrest : ∀ rip s', s' = { s1 with cpu := { s1.cpu with rip := rip, rflags := { s1.cpu.rflags with rf := false } } } →
+      rip = Addr.add e (if (s.cpu.gpr.get r).toInt < 0 then k' else kt) →
+      Is s.cpu.pkru s.cpu.rflags.df s' ⟨Addr.add e (if (s.cpu.gpr.get r).toInt < 0 then k' else kt), s.cpu.gpr,
+        s.proc.mm.mem, s.cpu.vec, false, s.cpu.gpr.get r &&& s.cpu.gpr.get r == 0⟩ := by
+    rintro rip s' rfl hr
+    exact ⟨hr, hb.gprs_eq, by rw [hb.proc_eq], hb.vec_eq, by rw [hf]; rfl, by rw [hf]; rfl, hb.tf_false,
+      by rw [hf]; exact hac, by rw [hf]; rfl, hb.pkru_eq, by rw [hb.thread_eq]; exact hss⟩
+  trjitt_x86_req
+  by_cases hneg : (s.cpu.gpr.get r).toInt < 0
+  · have hcond' := hcond.trans (by rw [decide_eq_true hneg]; rfl : _ = false)
+    simp only [hcond', Bool.false_eq_true, ↓reduceIte]
+    trjitt_x86_req
+    exact ⟨_, rfl, hrest _ _ rfl (by rw [if_pos hneg]; exact hnext)⟩
+  · have hcond' := hcond.trans (by rw [decide_eq_false hneg]; rfl : _ = true)
+    simp only [hcond', hsext, hcan', Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    trjitt_x86_req
+    refine ⟨_, rfl, hrest _ _ rfl ?_⟩
+    rw [if_neg hneg]
+    simp only [hsext]
+    rw [← hkt, ← hnext]
+
 /-- `Jcc rel32`, not taken. -/
 theorem jcc32_fall (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (cc : X64Cond) (off : Int32)
     (k' : Nat)
@@ -1126,6 +1181,7 @@ end K
 #trjitt_verify_axioms K.ret
 #trjitt_verify_axioms K.jcc8_fall
 #trjitt_verify_axioms K.jcc8_taken
+#trjitt_verify_axioms K.test_jge8
 #trjitt_verify_axioms K.jcc32_fall
 #trjitt_verify_axioms K.jcc32_taken
 #trjitt_verify_axioms K.jmp32

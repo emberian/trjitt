@@ -1,11 +1,10 @@
-import Trjitt.Backend.X64NativeLadder
+import Trjitt.Backend.X64ProgramDefs
 
 /-!
-# The operations of the copy
+# The operations of an unguarded copy
 
-Behind its debit an operation of the copy is what the hot code emits for it in a block of its own price (`slot_step`). Accesses through the
-frame pointer or a window go to memory like ordinary ones: `mem_end` simulates them as the access they stand for, in a program that has it
-in the slot.
+`op_end_at`: one operation of a slice that is written out again without its guards. Accesses through the frame pointer or a window go to
+memory like ordinary ones: they are simulated as the access they stand for, in a program that has it in the slot (`withSlot`).
 -/
 
 namespace Trjitt.Backend.X64Native
@@ -55,8 +54,8 @@ def nearOp (op : IrOpView) : IrOpView := match slotInsn op with
   | some i => IrOpView.ofInsn i
   | none => op
 
-theorem far_emit {ir ir' : PackedIrProg} {p : MachPlan} (s : EmitState) (pc bmax cu : Nat) {op : IrOpView} (h : farOp op = true) :
-    emitX64Op ir p s pc op bmax cu false false true = emitX64Op ir' p s pc (nearOp op) bmax cu false false false none := by
+theorem far_emit {ir ir' : PackedIrProg} {p : MachPlan} (s : EmitState) (pc : Nat) (paid : Int) (cu : Nat) {op : IrOpView} (h : farOp op = true) :
+    emitX64Op ir p s pc op paid cu false false true = emitX64Op ir' p s pc (nearOp op) paid cu false false false none := by
   cases op <;> first
     | (cases h; done)
     | rfl
@@ -117,8 +116,8 @@ theorem RunOp.any {op : IrOpView} {fast : Bool} {F G : Nat} (h : RunOp false F o
   | stImm w d off imm hd => exact .stImm w d off imm hd
   | frameLoad _ _ _ hf | frameStoreReg _ _ _ _ hf | frameStoreImm _ _ _ hf => cases hf
 
-theorem run_emit {ir : PackedIrProg} {p : MachPlan} (s : EmitState) (pc bmax cu : Nat) {op : IrOpView} (h : RunOp false 0 op ∨ ∃ off, JccOp op off ∨ op = .ja off) :
-    emitX64Op ir p s pc op bmax cu false false true = emitX64Op ir p s pc op bmax cu false false false none := by
+theorem run_emit {ir : PackedIrProg} {p : MachPlan} (s : EmitState) (pc : Nat) (paid : Int) (cu : Nat) {op : IrOpView} (h : RunOp false 0 op ∨ ∃ off, JccOp op off ∨ op = .ja off) :
+    emitX64Op ir p s pc op paid cu false false true = emitX64Op ir p s pc op paid cu false false false none := by
   rcases h with h | ⟨off, h | rfl⟩
   · cases h with
     | alu h _ => cases h <;> rfl
@@ -128,30 +127,79 @@ theorem run_emit {ir : PackedIrProg} {p : MachPlan} (s : EmitState) (pc bmax cu 
   · cases h <;> rfl
   · rfl
 
-/-- The block's copy names no debit. For one unit that is the emission behind a debit of one. -/
-theorem copy_meter {ir : PackedIrProg} {p : MachPlan} (s : EmitState) (pc : Nat) {op : IrOpView} (h : CopyOp op) :
-    emitX64Op ir p s pc op 0 0 false false true = emitX64Op ir p s pc op 1 0 false false true := by
+theorem copyOp_unit {op : IrOpView} (h : CopyOp op) : opCuMax op = 1 ∧ op ≠ .empty ∧ op.slotStride = op.slotSpan := by
+  cases h with
+  | run h => exact ⟨X64BlockRun.RunOp.cost h, (by rintro rfl; cases h <;> rename_i h _ <;> cases h), (by
+      cases h with
+      | alu h _ => cases h <;> rfl
+      | div h _ => cases h <;> rfl
+      | _ => rfl)⟩
+  | far hf => cases op <;> first | (cases hf; done) | exact ⟨rfl, by simp, rfl⟩
+  | jcc h => cases h <;> exact ⟨rfl, by simp, rfl⟩
+  | ja => exact ⟨rfl, by simp, rfl⟩
+
+theorem copyOp_local {op : IrOpView} (h : CopyOp op) : Local op := by
   cases h with
   | run h => cases h with
-    | alu h _ => cases h <;> rfl
-    | div h _ => cases h <;> rfl
-    | ldx | stx | stImm => rfl
-    | frameLoad _ _ _ hf | frameStoreReg _ _ _ _ hf | frameStoreImm _ _ _ hf => cases hf
-  | far hf => cases op <;> first | (cases hf; done) | rfl
-  | jcc h => cases h <;> rfl
-  | ja => rfl
+    | alu h _ => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
+    | div h _ => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
+    | _ => exact ⟨by simp, by simp, by simp, by simp⟩
+  | far hf => cases op <;> first | (cases hf; done) | exact ⟨by simp, by simp, by simp, by simp⟩
+  | jcc h => cases h <;> exact ⟨by simp, by simp, by simp, by simp⟩
+  | ja => exact ⟨by simp, by simp, by simp, by simp⟩
+
+theorem strides_next {ir : PackedIrProg} {x y : Nat} (h : Strides ir x y) (hlt : x < y) : Strides ir (x + (ir.getSlot x).slotStride) y := by
+  cases h with
+  | refl => omega
+  | step h => exact h
 
 section Sim
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
-  {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {vm0 vmE : VmState} {j : Nat} {L : List Nat}
+  {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {vmE : VmState}
   {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s : EmitState}
 
-/-- `SlotEnd` for a slot of the copy. -/
-abbrev CopyEnd (H : HostCallContract ir.version arch.profile (oracleEnv a) sys) (plan : MachPlan) (fast : Bool) (vmE : VmState) (j : Nat)
-    (e : EmitState) (n pcN pc : Nat) (st : PackedIrState) (m : X64Arch.MachineState × HostSide) : Prop :=
-  SlotEnd H (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a)
-    fast ir.cfg.stackFrameSize (copyS1 ir plan j) (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
-    (drvTargets ir (drvInp plan)) ir (offAt ir plan e) n pcN pc st m.1 m.2
+/-- The host at offset `off` for the guest state `st` with `n` units outstanding. -/
+abbrev Host (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (vmE : VmState) (off : Nat) (n : Int)
+    (st : PackedIrState) (s : State) : Prop :=
+  HostAt ir.version ir.cfg arch.profile.feat (oracleEnv a)
+    (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) fast
+    ir.cfg.stackFrameSize (compileX64 ir plan).code off n st s
+
+/-- Only registers, memory, frames and the meter balance of the guest count. -/
+theorem recount {off : Nat} {n n' : Int} {st st' : PackedIrState} {t : State} (C : Host arch a ir plan fast vmE off n st t)
+    (h1 : st'.vm.regs = st.vm.regs) (h2 : st'.vm.mem = st.vm.mem) (h3 : st'.vm.frames = st.vm.frames)
+    (h4 : st'.vm.cu.toBitVec - BitVec.ofInt 64 n' = st.vm.cu.toBitVec - BitVec.ofInt 64 n) : Host arch a ir plan fast vmE off n' st' t := by
+  obtain ⟨HL, hI⟩ := C.inv.mem
+  have hp := hI.inv.proc
+  have h10 : st'.vm.getReg 10 = st.vm.getReg 10 := by unfold VmState.getReg; rw [h1]
+  have hM := hI.sameMem (st' := st') rfl rfl rfl rfl hp.ac hI.df hp.shstk h2 h3 h10
+  exact ⟨⟨x64SimRel_of_regs C.rel.1 h1, by rw [C.rel.2, h4]⟩, C.at_, ⟨HL, hM⟩, fun hf => framePos_of hI hM h10 (C.inv.frame hf)⟩
+
+/-- **The guest halts at this slot, or the meter ends at it, and the host is back in the C caller**, for a guest with `β` units more than the meter. -/
+def Fails (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) {sys : SyscallHandler} (H : HostCallContract ir.version arch.profile (oracleEnv a) sys)
+    (β : Int) (st : PackedIrState) (m : X64Arch.MachineState × HostSide) : Prop :=
+  ∃ (mt : X64Arch.MachineState) (k : Nat), StepN (arch.oracleMachine H) k m (mt, m.2) ∧
+    ((∃ code vm vm', HaltsAt ir sys code vm' st ∧ Alike code vm vm' ∧ code ≠ .ok ∧ code ≠ .syscallAbort ∧ X64ColdSim.Told a β code vm mt.1) ∨
+      (Short ir sys β st ∧ ∃ vm : VmState, HaltRel a .outOfCompute { vm with cu := 0, pc := 0 } mt.1))
+
+/-- From a slot's trap stub to the C caller, in any program that has the image's numbers. -/
+theorem told_of_halt (X : Setting arch a ir plan fast H) {β : Int} {T : EmitState} (hT : TasksLe T (sExit ir (drvInp plan))) {ir1 : PackedIrProg}
+    (hn : ir1.numSlots = ir.numSlots) (hcu : 1 ≤ st.vm.cu.toInt) (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62)
+    (hh : RunHalt arch H ir.cfg (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) T
+      (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable ir1 β st m.1 m.2) :
+    ∃ (code : ExitCode) (vm' : VmState) (mt : X64Arch.MachineState) (k : Nat), stepPackedIr ir1 sys st = .halt code vm' ∧
+      StepN (arch.oracleMachine H) k m (mt, m.2) ∧ code ≠ .syscallAbort ∧ X64ColdSim.Told a β code vm' mt.1 := by
+  obtain ⟨code, vm', mt, k, h1, h2, h3⟩ := runHalt_haltRel X.cov.fits X.abi X.room X.img hT hcu hv hh hn
+  obtain ⟨code1, vm1, -, -, -, -, h4, -, ⟨-, -, hab⟩, -, ⟨r1, -, r3⟩, -⟩ := hh
+  rw [h1] at h4
+  cases h4
+  have e : vm'.cu.toInt = st.vm.cu.toInt - 1 := by rw [r3, pred_toInt hcu]
+  refine ⟨code, vm', mt, k, h1, h2, hab, ?_⟩
+  unfold X64ColdSim.Told
+  rw [e]
+  split at h3 <;> rename_i hs
+  · rw [ite_eq_left hs]; exact h3
+  · rw [ite_eq_right hs]; exact haltRel_of_regs h3 r1 rfl rfl
 
 theorem near_ok {ver : Version} {n pc : Nat} {op : IrOpView} (hf : farOp op = true) (hw : op.operandOk ver n pc = true) :
     (nearOp op).operandOk ver n pc = true := by
@@ -172,31 +220,32 @@ theorem withSlot_wf {ir : PackedIrProg} (hw : PackedIrWf ir) (hop : OperandWf ir
   · subst e; rw [withSlot_self hw hpc h]; exact ho
   · rw [withSlot_ne e]; exact hop q hq
 
-/-- **An operation of a copy**, at `cu` of the `bmax` units its code was debited, wherever the copy lies. -/
+/-- **An operation of a copy**, for a guest with `β` units more than the meter, wherever the copy lies: `paid` is
+    the debit of its block and `cu` what the slots in front of it cost. -/
 theorem op_end_at (X : Setting arch a ir plan fast H) (hv : PackedIrStateValid st) {S0 S1 : EmitState}
     (P : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) S0 S1)
-    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {bmax cu : Nat} (hb : bmax < 2 ^ 31) (hcost : cu + 1 ≤ bmax) {op : IrOpView} (hop : ir.getSlot st.vm.pc = op)
-    {e : EmitState} (he : e = emitX64Op ir (drvInp plan).info s st.vm.pc op bmax cu false false true) (wU : Walk (fixedIds ir (drvInp plan)) e S1)
-    (h : CopyOp op) (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hfund : ((bmax - cu : Nat) : Int) ≤ st.vm.cu.toInt)
-    (C : Host arch a ir plan fast vmE (offAt ir plan s) (bmax - cu) st m.1.1) :
+    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {paid : Int} {cu : Nat} {c : Nat} {β : Int} (hb : paid.natAbs < 2 ^ 29) (hcuB : cu < 2 ^ 28) (hcost : 1 ≤ c) {op : IrOpView} (hop : ir.getSlot st.vm.pc = op)
+    {e : EmitState} (he : e = emitX64Op ir (drvInp plan).info s st.vm.pc op paid cu false false true) (wU : Walk (fixedIds ir (drvInp plan)) e S1)
+    (h : CopyOp op) (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hfund : (c : Int) ≤ st.vm.cu.toInt)
+    (C : Host arch a ir plan fast vmE (offAt ir plan s) (paid - cu + β) st m.1.1) :
     SlotEnd H (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a)
       fast ir.cfg.stackFrameSize S1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
-      (drvTargets ir (drvInp plan)) ir (offAt ir plan e) (bmax - (cu + 1)) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st.vm.pc st m.1 m.2 := by
+      (drvTargets ir (drvInp plan)) ir (offAt ir plan e) (paid - (cu + 1) + β) (c - 1) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st.vm.pc β st m.1 m.2 := by
   have ctx : ∀ {ir' : PackedIrProg}, ir'.version = ir.version → ir'.cfg = ir.cfg → OperandWf ir' →
       BlockCtx ir.version ir' (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase))
-        (drvTargets ir (drvInp plan)) bmax := fun e1 e2 e3 => ⟨e3, by rw [e2]; exact X.cov.wf.noGaps, e1, rfl, x64FrameBias_bound _ _, hb⟩
+        (drvTargets ir (drvInp plan)) paid := fun e1 e2 e3 => ⟨e3, by rw [e2]; exact X.cov.wf.noGaps, e1, rfl, x64FrameBias_bound _ _, hb⟩
   have plain : BlockOp fast ir.cfg.stackFrameSize #[] st.vm.pc op → opCuMax op = 1 →
-      emitX64Op ir (drvInp plan).info s st.vm.pc op bmax cu false false true = emitX64Op ir (drvInp plan).info s st.vm.pc op bmax cu false false false none →
+      emitX64Op ir (drvInp plan).info s st.vm.pc op paid cu false false true = emitX64Op ir (drvInp plan).info s st.vm.pc op paid cu false false false none →
       SlotEnd H (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a)
         fast ir.cfg.stackFrameSize S1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
-        (drvTargets ir (drvInp plan)) ir (offAt ir plan e) (bmax - (cu + 1)) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st.vm.pc st m.1 m.2 :=
+        (drvTargets ir (drvInp plan)) ir (offAt ir plan e) (paid - (cu + 1) + β) (c - 1) (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st.vm.pc β st m.1 m.2 :=
       fun hbo h1 he' => by
-    have he : e = slotOut ir (drvInp plan).info bmax false false st.vm.pc cu s := by
+    have he : e = slotOut ir (drvInp plan).info paid false false st.vm.pc cu s := by
       unfold slotOut; rw [hop]; exact he.trans he'
     rw [he] at wU ⊢
     have := slot_step (g := m.2) (ms := m.1) (cu := cu) (xmm := #[]) (ctx rfl rfl X.cov.wf.operands) X.image P w wU (by rw [hop]; exact hbo) hlt
-      (by rw [hop, h1]; exact hcost) ⟨rfl, hcold, hfund, C.rel, C.at_, C.inv⟩
+      (by rw [hop, h1]; exact hcost) (by rw [hop, h1]; omega) ⟨rfl, hcold, hfund, C.rel, C.at_, C.inv⟩
     rw [show opCuMax (ir.getSlot st.vm.pc) = 1 by rw [hop, h1]] at this
     exact this
   cases h with
@@ -221,22 +270,22 @@ theorem op_end_at (X : Setting arch a ir plan fast H) (hv : PackedIrStateValid s
     obtain ⟨ir1, e1, e2, e3, hn, hw1, S⟩ : ∃ ir1 : PackedIrProg, ir1.version = ir.version ∧ ir1.cfg = ir.cfg ∧ ir1.numSlots = ir.numSlots ∧
         ir1.getSlot st.vm.pc = nearOp op ∧ OperandWf ir1 ∧ OutSame (stepPackedIr ir1 sys st) (stepPackedIr ir sys st) :=
       ⟨withSlot ir st.vm.pc (nearOp op), rfl, rfl, rfl, hn, hw1, S⟩
-    have he : e = slotOut ir1 (drvInp plan).info bmax false false st.vm.pc cu s := by
+    have he : e = slotOut ir1 (drvInp plan).info paid false false st.vm.pc cu s := by
       unfold slotOut; rw [hn]; exact he.trans (far_emit s _ _ _ hf)
     have R := slot_step (g := m.2) (ms := m.1) (H := H) (cu := cu) (xmm := #[]) (ir := ir1) (top := entryTop a) (F := ir.cfg.stackFrameSize) (fast := fast)
       (st := st) (pc := st.vm.pc) (ctx e1 e2 hw1) (by rw [e2]; exact X.image) P w (by rw [← he]; exact wU)
       (by rw [hn]; exact .run (RunOp.any h) (by cases op <;> first | (cases hf; done) | trivial)) (by rw [e3]; exact hlt)
-      (by rw [hn, hspan.2]; exact hcost) (by rw [e2]; exact ⟨rfl, hcold, hfund, C.rel, C.at_, C.inv⟩)
+      (by rw [hn, hspan.2]; exact hcost) (by rw [hn, hspan.2]; omega) (by rw [e2]; exact ⟨rfl, hcold, hfund, C.rel, C.at_, C.inv⟩)
     unfold SlotEnd at R ⊢
     rw [hn, hspan.2, hspan.1, ← he, e2] at R
     rw [hop]
-    rcases R with ⟨c, st1, mt, k, r1, r2, -, r4, -⟩ | ⟨_, tgt, _, _, _, _, _, r3, _⟩ | ⟨code, vm', refund, id, mt, k, r1, r2⟩
+    rcases R with ⟨c, st1, mt, k, r1, r2, -, r4, -⟩ | ⟨_, tgt, _, _, _, _, _, r3, _⟩ | ⟨code, vm', refund, id, mt, k, r1, r2⟩ | hl
     · rcases r1 with ⟨r1, rfl⟩ | ⟨_, r1, _⟩ <;> rw [r1] at S
       · cases ht : stepPackedIr ir sys st with
         | cont st' =>
           rw [ht] at S
           obtain ⟨e, -, c2⟩ : SameVm st1 st' := S
-          have H1 := recount (st' := st') (n' := bmax - (cu + 1)) (C := (⟨r4.rel, r4.at_, r4.inv⟩ : Host arch a ir plan fast vmE _ (bmax - (cu + 1)) st1 mt.1))
+          have H1 := recount (st' := st') (n' := paid - (cu + 1) + β) (C := (⟨r4.rel, r4.at_, r4.inv⟩ : Host arch a ir plan fast vmE _ (paid - (cu + 1) + β) st1 mt.1))
             (by rw [e]) (by rw [e]) (by rw [e]) (by rw [e])
           refine .inl ⟨1, st', mt, k, .inl ⟨ht, rfl⟩, r2, by cases op <;> first | (cases hf; done) | trivial,
             ⟨by rw [← e]; exact r4.pc, c2, by rw [← e]; exact r4.fund, H1.rel, H1.at_, H1.inv⟩, fun hb => ?_⟩
@@ -249,28 +298,18 @@ theorem op_end_at (X : Setting arch a ir plan fast H) (hv : PackedIrStateValid s
       · exact S.elim
     · cases op <;> first | (cases hf; done) | exact r3.elim
     · rw [e3] at r2
-      refine .inr (.inr ⟨code, vm', refund, id, mt, k, ?_, r2⟩)
+      refine .inr (.inr (.inl ⟨code, vm', refund, id, mt, k, ?_, r2⟩))
       rw [r1] at S
       cases ht : stepPackedIr ir sys st with
       | halt c v => rw [ht] at S; obtain ⟨rfl, rfl⟩ : code = c ∧ vm' = v := S; rfl
       | cont => rw [ht] at S; exact S.elim
       | contSpan => rw [ht] at S; exact S.elim
       | haltSpan => rw [ht] at S; exact S.elim
-
-/-- **An operation behind its debit.** -/
-theorem op_end (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs.size) (hv : PackedIrStateValid st)
-    (w : Walk (fixedIds ir (drvInp plan)) (copyS0 ir plan j) s) (U : Upto ir plan j L (slowOp ir (drvInp plan).info s st.vm.pc))
-    {op : IrOpView} (hop : ir.getSlot st.vm.pc = op) (h : CopyOp op) (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hcu : ¬ st.vm.cu ≤ 0)
-    (C : Host arch a ir plan fast vmE (offAt ir plan s) 1 st m.1.1) :
-    CopyEnd H plan fast vmE j (slowOp ir (drvInp plan).info s st.vm.pc) 0 (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) st.vm.pc st m :=
-  op_end_at (bmax := 1) (cu := 0) X hv (placed_ooc X.cov.fits X.starts hj) w (by decide) (Nat.le_refl 1) hop
-    (by unfold slowOp; rw [hop]; exact copy_meter s _ h) U.walk h hlt hcold
-    (by rw [Int64.le_iff_toInt_le] at hcu; have : ¬ st.vm.cu.toInt ≤ 0 := hcu; omega) C
+    · exact .inr (.inr (.inr hl))
 
 end Sim
 
 #trjitt_verify_axioms far_same
 #trjitt_verify_axioms op_end_at
-#trjitt_verify_axioms op_end
 
 end Trjitt.Backend.X64Native

@@ -335,10 +335,10 @@ def loadPairBuf (b : CodeBuf) (ws r1 r2 : UInt8) (a0 : UInt32) : CodeBuf :=
     (winHostReg ws) (Int32.ofInt a0.toNat + 8)
 
 theorem emit_winLoadPair {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf}
-    {pc bmax cuB : Nat} {w0 w1 : Bool} {redirect : Option (UInt32 × Bool)} {span cuT cuA ws r3 : UInt8}
+    {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 : Bool} {redirect : Option (UInt32 × Bool)} {span cuT cuA ws r3 : UInt8}
     {d1 d2 : Fin 10} {a0 a1 : UInt32} :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winLoadPair64 span cuT cuA ws d1.val.toUInt8
-      d2.val.toUInt8 r3 a0 a1) bmax cuB w0 w1 false redirect).cb =
+      d2.val.toUInt8 r3 a0 a1) paid cuB w0 w1 false redirect).cb =
       loadPairBuf b ws d1.val.toUInt8 d2.val.toUInt8 a0 := by
   have h : emitX64MacroStraightLine b .winLoadPair64 cuT cuA ws d1.val.toUInt8 d2.val.toUInt8 r3 a0
       a1 = (loadPairBuf b ws d1.val.toUInt8 d2.val.toUInt8 a0, false, false) := by
@@ -353,8 +353,8 @@ section Slots
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site}
   {top : Nat} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {ir : PackedIrProg}
-  {sys : SyscallHandler} {n : Nat} {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
-  {plan : MachPlan} {tk : EmitTasks} {bmax cuB : Nat} {w0 w1 : Bool}
+  {sys : SyscallHandler} {n : Int} {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32}
+  {plan : MachPlan} {tk : EmitTasks} {paid : Int} {cuB : Nat} {w0 w1 : Bool}
   {redirect : Option (UInt32 × Bool)}
 
 /-- **`winLoadPair64`**: two loads off the window register. Under the macro's own window facts the
@@ -372,13 +372,13 @@ theorem sim_winLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 : 
     (hfund : (2 : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + 2)) (hw : CodeBufFixupsWf b) (wf' : X64RelaxFixupsWf cb)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .winLoadPair64 2 cuT cuA ws
-      d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) bmax cuB w0 w1 false redirect).cb cb)
+      d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) paid cuB w0 w1 false redirect).cb cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SpanStep a (MemEff ver cfg a.profile.feat env HL L top [hostReg d1, hostReg d2]) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms 2 n (st.vm.pc + 2)
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .winLoadPair64 2 cuT cuA ws
-        d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) bmax cuB w0 w1 false redirect).cb.bytes.size) := by
+        d1.val.toUInt8 d2.val.toUInt8 r3 a0 a1) paid cuB w0 w1 false redirect).cb.bytes.size) := by
   rw [emit_winLoadPair] at ext ⊢
   obtain ⟨v1, l1, g1, p1, m1⟩ := win_word (cfg := ir.cfg) hW hV hI.mapped hg (k := a0.toNat)
     (off := off2.toInt - 8) (by omega) (by omega)
@@ -443,9 +443,7 @@ theorem sim_winLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 : 
     ⟨x64SimRel_of_regs r2 rfl, ?_⟩,
     ⟨s2.rip, loadedX64_of_same_mem_pkru hat.2 s2.mem s2.pkru⟩, ?_, ?_, ?_⟩
   · rw [keep _ (hostReg_ne_x64Cu d1).symm (hostReg_ne_x64Cu d2).symm, hrel.2]
-    show _ = (st.vm.cu - 2).toBitVec - BitVec.ofNat 64 n
-    rw [Int64.toBitVec_sub, BitVec.sub_sub, BitVec.ofNat_add, BitVec.add_comm]
-    rfl
+    exact X64Rel.cu_debit_steps st.vm.cu n 2
   · exact hI.sameMem s2.mem s2.pkru
       (keep _ (X64IsaLemmas.hostReg_ne_rsp d1).symm (X64IsaLemmas.hostReg_ne_rsp d2).symm)
       (keep _ (X64IsaLemmas.hostReg_ne_rbp d1).symm (X64IsaLemmas.hostReg_ne_rbp d2).symm)
@@ -490,13 +488,13 @@ theorem storeAt_ext (b : CodeBuf) (ws r : UInt8) (disp : Int32) :
 
 theorem emit_winStorePair {ir : PackedIrProg} {span cuT cuA ws r1 r2 r3 : UInt8} {a0 a1 : UInt32}
     {pc : Nat} :
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winStorePair64 span cuT cuA ws r1 r2 r3 a0 a1) bmax cuB
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winStorePair64 span cuT cuA ws r1 r2 r3 a0 a1) paid cuB
       w0 w1 false redirect).cb =
       storeAtBuf (storeAtBuf b ws r1 (Int32.ofInt a0.toNat)) ws r2 (Int32.ofInt a0.toNat + 8) := rfl
 
 /-- **One store of the pair.** The machine side is a store slot; the guest side is the memory that
     store leaves, one unit charged. -/
-theorem store_half (sys : SyscallHandler) {ws r : UInt8} {k n : Nat} {disp : Int32} {off : Int16} {wf : WinFact}
+theorem store_half (sys : SyscallHandler) {ws r : UInt8} {k : Nat} {n : Int} {disp : Int32} {off : Int16} {wf : WinFact}
     (hr : r.toNat < 11) (hg : cfg.enableStackFrameGaps = false) (hV : PackedIrStateValid st)
     (hW : WinHere HL st ms.1 ws wf true) (hwr : wf.writable = true)
     (hoff : wf.minOff.toInt + (k : Int) = off.toInt) (hk : k + 8 ≤ wf.span.toNat)
@@ -553,19 +551,19 @@ theorem sim_winStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32} {o
     (hrel : X64Boundary ms.1 st (n + 2)) (hw : CodeBufFixupsWf b) (wf' : X64RelaxFixupsWf cb)
     (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .winStorePair64 2 cuT cuA ws r1 r2 r3
-      a0 a1) bmax cuB w0 w1 false redirect).cb cb)
+      a0 a1) paid cuB w0 w1 false redirect).cb cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SpanStep a (MemEff ver ir.cfg a.profile.feat env HL L top [rax]) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms 2 n (st.vm.pc + 2)
       (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .winStorePair64 2 cuT cuA ws
-        r1 r2 r3 a0 a1) bmax cuB w0 w1 false redirect).cb.bytes.size) := by
+        r1 r2 r3 a0 a1) paid cuB w0 w1 false redirect).cb.bytes.size) := by
   rw [emit_winStorePair] at ext ⊢
   have x1 := storeAt_ext b ws r1 (Int32.ofInt a0.toNat)
   have x2 := storeAt_ext (storeAtBuf b ws r1 (Int32.ofInt a0.toNat)) ws r2 (Int32.ofInt a0.toNat + 8)
   obtain ⟨m1, s1, j1, l1, w1', run1, bd1, at1, eff1, hV1, hW1⟩ := store_half sys
     (n := n + 1) (off := off1) (k := a0.toNat) hr1 hg hV hW hwr hoff (by omega)
-    (fun p => disp_nat (by omega)) hI hcu hcold hrel hw wf' hlen (x2.1.trans ext) hat
+    (fun p => disp_nat (by omega)) hI hcu hcold (by rwa [show n + 1 + 1 = n + 2 by omega]) hw wf' hlen (x2.1.trans ext) hat
   have hcu1 : ¬ (storedTo st m1).vm.cu ≤ 0 := by
     have h := int64_sub_nat_toInt_exact st.vm.cu 1 (by omega)
     intro hle
@@ -597,20 +595,18 @@ theorem sim_winStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32} {o
 def addMeter (b : CodeBuf) (k : Nat) : CodeBuf :=
   if k == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt k)
 
-/-- What `emitX64Op` appends for `pubkeyEqBranch` in a guarded slice up to the branch, with `exitR`
-    the debit left after the macro. -/
-def pubkeyJcc (b : CodeBuf) (wsA wsB cuT cuA r2 : UInt8) (a0 : UInt32) (exitR : Nat)
+/-- What `emitX64Op` appends for `pubkeyEqBranch` in a guarded slice up to the branch. -/
+def pubkeyJcc (b : CodeBuf) (wsA wsB cuT cuA r2 : UInt8) (a0 : UInt32)
     (tid target : UInt32) : CodeBuf :=
   emitBranchWithOptionalRefund (emitSsePubkey b wsA wsB a0.toUInt16 (a0 >>> 16).toUInt16)
     (some (if r2 != 0 then .ne else .e)) tid
-    (exitR + (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT)) target
+    (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT) target
 
 theorem emit_pubkey {b : CodeBuf} {pc : Nat} {span cuT cuA wsA wsB r2 r3 : UInt8} {a0 a1 : UInt32}
     (hsp : (span == 0) = false) :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .pubkeyEqBranch span cuT cuA wsA wsB r2 r3 a0 a1)
-      bmax cuB w0 w1 false redirect).cb =
+      paid cuB w0 w1 false redirect).cb =
     addMeter (pubkeyJcc b wsA wsB cuT cuA r2 a0
-        (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
         (resolveJumpTarget tk.targets (pkTarget pc span a1))
         (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (pkTarget pc span a1))))
       (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuA) := by
@@ -694,10 +690,10 @@ theorem winHost_low (ws : UInt8) : (winHostReg ws).val < 8 := by
   · split <;> decide
 
 /-- **`pubkeyEqBranch`** in a guarded slice: the SSE2 compare of the two 32-byte windows, the
-    branch, and the return of the debit the outcome did not use. The guest charges the cost of the
-    outcome; the host is at the bound target with no debit left, or at the end of the slot. -/
+    branch, and the return of the difference of the two prices. The guest charges the cost of the
+    outcome; the host is at the bound target or at the end of the slot with debit `d`. -/
 theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32}
-    {offA offB : Int16} {dA dB : UInt16} {wfA wfB : WinFact} {wrA wrB : Bool}
+    {offA offB : Int16} {dA dB : UInt16} {wfA wfB : WinFact} {wrA wrB : Bool} {d : Int}
     (hsp : (span == 0) = false)
     (hop : ir.getSlot st.vm.pc = .macroOp .pubkeyEqBranch span cuT cuA wsA wsB r2 r3 a0 a1)
     (hinA : ir.getSlot (st.vm.pc + 3) = .fastWinLoad wa .b8 ta wfA.baseReg offA dA)
@@ -710,36 +706,31 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) : Nat) ≤ st.vm.cu.toInt)
-    (hbmax : bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
-      max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) < 2 ^ 31)
-    (hrel : X64Boundary ms.1 st (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT)
-      (Ir.decodeMacroCu cuA)) + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
+    (hrel : X64Boundary ms.1 st (d + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .pubkeyEqBranch span cuT cuA wsA wsB
-      r2 r3 a0 a1) bmax cuB w0 w1 false redirect).cb cb)
+      r2 r3 a0 a1) paid cuB w0 w1 false redirect).cb cb)
     (ht : TargetOk cb offs tid (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1))
       (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1))))
     (hnext : x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .pubkeyEqBranch span
-      cuT cuA wsA wsB r2 r3 a0 a1) bmax cuB w0 w1 false redirect).cb.bytes.size <
+      cuT cuA wsA wsB r2 r3 a0 a1) paid cuB w0 w1 false redirect).cb.bytes.size <
       (finalizeX64CodeBuf cb offs tid).1.size)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     ∃ tkn : Bool, SpanStep a (WinEff ver cfg a.profile.feat env HL L top [x64Cu]) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
-      (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA)
-      (if tkn then 0 else bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
+      (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA) d
       (if tkn then pkTarget st.vm.pc span a1 else st.vm.pc + span.toNat)
       (if tkn then x64RemapOff cb offs offs[(resolveJumpTarget tk.targets
           (pkTarget st.vm.pc span a1)).toNat]!.toNat
        else x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.macroOp .pubkeyEqBranch span
-        cuT cuA wsA wsB r2 r3 a0 a1) bmax cuB w0 w1 false redirect).cb.bytes.size) := by
+        cuT cuA wsA wsB r2 r3 a0 a1) paid cuB w0 w1 false redirect).cb.bytes.size) := by
   rw [emit_pubkey hsp] at ext hnext ⊢
   have hct := macroCu_lt cuT
   have hca := macroCu_lt cuA
   have hmT := Nat.le_max_left (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)
   have hmA := Nat.le_max_right (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)
   generalize hmx : max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) = mx at *
-  generalize hex : bmax - min bmax (cuB + mx) = ex at *
   -- the guest
   obtain ⟨x, lx, gx, mx'⟩ := win_words32 (cfg := ir.cfg) hA hV hI.mapped hg sA
     (off := offA.toInt - 8) (by omega)
@@ -755,7 +746,7 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
   -- the layout
   have hb1 := emitSsePubkey_bytes b wsA wsB a0.toUInt16 (a0 >>> 16).toUInt16
   have hf1 := emitSsePubkey_fixups b wsA wsB a0.toUInt16 (a0 >>> 16).toUInt16
-  have x2 : X64Ext (pubkeyJcc b wsA wsB cuT cuA r2 a0 ex
+  have x2 : X64Ext (pubkeyJcc b wsA wsB cuT cuA r2 a0
       (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1))
       (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1)))) cb := by
     refine X64Ext.trans ?_ ext
@@ -769,7 +760,7 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
     (emitSsePubkey b wsA wsB a0.toUInt16 (a0 >>> 16).toUInt16)
     (some (if r2 != 0 then X64Cond.ne else X64Cond.e))
     (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1))
-    (ex + (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT))
+    (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT)
     (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1)))).ext
     (Nat.lt_of_le_of_lt hsz2 (by omega))
   have hw1 : CodeBufFixupsWf (emitSsePubkey b wsA wsB a0.toUInt16 (a0 >>> 16).toUInt16) :=
@@ -810,17 +801,16 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
       (if r2 != 0 then X64Cond.ne else X64Cond.e) tkn :=
     ExecSteps.zero ⟨⟨rfl, rfl, h1.rip, h1.tf, h1.gpr, rfl, rfl, rfl⟩, hcond⟩
   -- the end of the slot, from any run after the compare that moves only the meter
-  have fin : ∀ {k off' n' next back c : Nat} {G : Gprs},
+  have fin : ∀ {k off' : Nat} {next back c : Nat} {G : Gprs},
       Run a.profile env.code.base m1.1 k off' G →
       (∀ r, r ≠ x64Cu → G.get r = ms.1.cpu.gpr.get r) →
-      G.get x64Cu = ms.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 back → back ≤ ex + mx - c → c ≤ mx →
-      n' = ex + mx - c - back →
+      G.get x64Cu = ms.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 back → c + back = mx →
       (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA) = c →
       (if tkn then pkTarget st.vm.pc span a1
         else st.vm.pc + (if false then 1 else span.toNat)) = next →
       SpanStep a (WinEff ver cfg a.profile.feat env HL L top [x64Cu]) env.code.base
-        (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n' next off' := by
-    intro k off' n' next back c G hrun hG hcuG hback hc hn hcost' hnext'
+        (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c d next off' := by
+    intro k off' next back c G hrun hG hcuG hsum hcost' hnext'
     rw [hcost', hnext'] at gstep
     obtain ⟨mt, run2, h2⟩ := a.of_execSteps hrun m1.2
     have hmem : mt.1.proc.mm.mem = ms.1.proc.mm.mem := by rw [h2.proc_eq]; exact h1.mem
@@ -832,8 +822,9 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
       ⟨h2.rip_eq, loadedX64_of_same_mem_pkru hat.2 hmem hpk⟩, ?_, ?_, ?_⟩
     · rw [hgp _ (hostReg_ne_x64Cu i)]
       exact hrel.1.2.2 i
-    · rw [h2.gprs_eq, hcuG, hrel.2, show ex + mx = ex + mx - c + c by omega,
-        X64OpSimLatch.meter_back st.vm.cu c (ex + mx - c) back hback, hn]
+    · rw [h2.gprs_eq, hcuG, hrel.2, show d + (mx : Int) = (d + (back : Int)) + c by omega,
+        X64Rel.cu_debit_steps st.vm.cu (d + back) c, BitVec.ofInt_add,
+        ← BitVec.sub_sub, ← X64Rel.ofInt_nat back, BitVec.sub_add_cancel]
       rfl
     · refine hI.sameMem hmem hpk (hgp _ (by decide)) (hgp _ (by decide)) (h2.ac_eq.trans h1.ac) ?_
         (by rw [h2.thread_eq]; exact h1.shstk) rfl rfl rfl
@@ -841,10 +832,10 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
     · exact fun r hr => hgp r (fun h => hr (by simp [h]))
     · rw [h2.vec_eq, h1.vec]
       exact hvec
-  have hw2' : CodeBufFixupsWf (pubkeyJcc b wsA wsB cuT cuA r2 a0 ex
+  have hw2' : CodeBufFixupsWf (pubkeyJcc b wsA wsB cuT cuA r2 a0
       (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1))
       (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1)))) := hw2
-  have hnext2 : x64RemapOff cb offs (pubkeyJcc b wsA wsB cuT cuA r2 a0 ex
+  have hnext2 : x64RemapOff cb offs (pubkeyJcc b wsA wsB cuT cuA r2 a0
       (resolveJumpTarget tk.targets (pkTarget st.vm.pc span a1))
       (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets
         (pkTarget st.vm.pc span a1)))).bytes.size < (finalizeX64CodeBuf cb offs tid).1.size := by
@@ -860,13 +851,13 @@ theorem sim_pubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UIn
   refine ⟨tkn, ?_⟩
   cases tkn with
   | true =>
-    exact fin (c := Ir.decodeMacroCu cuT) (back := ex + (mx - Ir.decodeMacroCu cuT)) run2 hG2
-      (by rw [hc2, ← hmx]; rfl) (by omega) hmT (by show 0 = _; omega) rfl rfl
+    exact fin (c := Ir.decodeMacroCu cuT) (back := mx - Ir.decodeMacroCu cuT) run2 hG2
+      (by rw [hc2, ← hmx]; rfl) (by omega) rfl rfl
   | false =>
     obtain ⟨k3, G3, run3, hG3, hc3⟩ := addMeter_run (offs := offs) (tid := tid) hw2' wf ext hload1
       (by omega) run2
     exact fin (c := Ir.decodeMacroCu cuA) (back := mx - Ir.decodeMacroCu cuA) run3 (fun r hr => (hG3 r hr).trans (hG2 r hr))
-      (by rw [hc3, hc2]; simp) (by omega) hmA (by show ex = _; omega) rfl rfl
+      (by rw [hc3, hc2]; simp) (by omega) rfl rfl
 
 end Slots
 

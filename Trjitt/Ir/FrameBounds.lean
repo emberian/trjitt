@@ -392,7 +392,7 @@ private theorem stepPackedIr_keeps {p : PackedIrProg} (hp : FrameSafe p) {sys : 
   · exact stepOpView_keeps p sys hp.fixed hsys hsys10 _ (hp.operands _ hpc')
       (hp.frameOps _ hpc') (st := { st with coldMidBlock := false }) false h
 
-/-- States a packed program can reach. -/
+/-- States a packed program can reach, when the units may be set to any value on the way. -/
 inductive PackedReach (p : PackedIrProg) (sys : SyscallHandler) (st0 : PackedIrState) :
     PackedIrState → Prop
   | refl : PackedReach p sys st0 st0
@@ -400,6 +400,7 @@ inductive PackedReach (p : PackedIrProg) (sys : SyscallHandler) (st0 : PackedIrS
       PackedReach p sys st0 st'
   | contSpan {st st' n sv} : PackedReach p sys st0 st → stepPackedIr p sys st = .contSpan n st' sv →
       PackedReach p sys st0 st'
+  | units {st} (c : Int64) : PackedReach p sys st0 st → PackedReach p sys st0 { st with vm := { st.vm with cu := c } }
 
 theorem stepPackedIr_raw {p : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} (hc : MayRunRaw p st) :
     (∀ st', stepPackedIr p sys st = .cont st' → MayRunRaw p st') ∧ ∀ n st' sv, stepPackedIr p sys st = .contSpan n st' sv → MayRunRaw p st' := by
@@ -427,6 +428,7 @@ theorem PackedReach.frameInv {p : PackedIrProg} (hp : FrameSafe p) {sys : Syscal
     | refl => exact ⟨h0, fun h => (by rw [hc] at h; cases h)⟩
     | cont _ hs ih => exact ⟨(stepPackedIr_keeps hp hsys hsys10 ih.2 ih.1).1 _ hs, (stepPackedIr_raw ih.2).1 _ hs⟩
     | contSpan _ hs ih => exact ⟨(stepPackedIr_keeps hp hsys hsys10 ih.2 ih.1).2 _ _ _ hs, (stepPackedIr_raw ih.2).2 _ _ _ hs⟩
+    | units _ _ ih => exact ⟨⟨ih.1.regs, ih.1.r10, ih.1.saved, ih.1.depth⟩, ih.2⟩
   exact key.1
 
 /-! ## 3. The host contract and the bound -/

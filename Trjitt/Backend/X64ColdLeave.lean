@@ -160,16 +160,30 @@ def frameFacts (a : X64Abi) (p : Nat) (m sp : BitVec 64) : List Fact :=
 theorem exitWord_of {ec : ExitCode} (h : ec ≠ .syscallAbort) : ExitWord ec ec.toUInt32.toBitVec :=
   ⟨fun _ => rfl, fun e => absurd e h⟩
 
-/-- **From the epilogue to the caller.** -/
+/-- What the C caller is told at a halt of a guest that has `β` units more than the meter: the halt itself if the guest paid without them, and
+    that it ran out if not. -/
+def Told (a : X64Abi) (β : Int) (ec : ExitCode) (vm : VmState) (s : State) : Prop :=
+  if 0 ≤ vm.cu.toInt - β then HaltRel a ec { vm with cu := Int64.ofInt (vm.cu.toInt - β) } s
+  else HaltRel a .outOfCompute { vm with cu := 0, pc := 0 } s
+
+theorem told_zero {ec : ExitCode} {vm : VmState} (h : Told a 0 ec vm s) (hcu : 0 ≤ vm.cu.toInt) : HaltRel a ec vm s := by
+  unfold Told at h
+  rw [Int.sub_zero, ite_eq_left hcu, Int64.ofInt_toInt] at h
+  exact h
+
+/-- The C caller is told that the guest ran out, whatever it was doing; `v` is what it had left. -/
+def Dead (a : X64Abi) (v : Int) (s : State) : Prop := v < 0 ∧ ∃ vm : VmState, HaltRel a .outOfCompute { vm with cu := 0, pc := 0 } s
+
+/-- **From the meter test in front of the epilogue to the caller.** -/
 theorem cold_haltRel (hwf : AbiWf a) {p : Nat} (B : Base prof a img p s0) (h : CS a lo hi c s0 k g F s)
-    (hhi : hi ≤ p + 40) {vm : VmState} {ec : ExitCode} {R : Nat → UInt64} {bE : CodeBuf}
-    (hem : EmittedAt bE (emitX64EpilogueCommon bE) img k) (hec : ec ≠ .syscallAbort)
+    (hhi : hi ≤ p + 40) {vm : VmState} {ec : ExitCode} {R : Nat → UInt64} {bE : CodeBuf} {tested ooc epi : UInt32} {β : Int}
+    (hT : TestedEpiAt img off tested ooc epi bE) (hk : k = off tested) (hrng : -2 ^ 63 ≤ vm.cu.toInt - β ∧ vm.cu.toInt - β < 2 ^ 63) (hec : ec ≠ .syscallAbort)
     (hregs : ∀ i : Fin 10, g.get (hostReg i) = (R i.val).toBitVec) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i)
-    (hcu : g.r15 = vm.cu.toBitVec) (hrax : g.rax = ec.toUInt32.toBitVec.setWidth 64) (hrcx : g.rcx = BitVec.ofNat 64 vm.pc)
+    (hcu : g.r15 = BitVec.ofInt 64 (vm.cu.toInt - β)) (hrax : g.rax = ec.toUInt32.toBitVec.setWidth 64) (hrcx : g.rcx = BitVec.ofNat 64 vm.pc)
     (hrsp : g.rsp = a.stackBase.add p) (hctx : Fact.w64 (.stk (p + 8)) a.ctx ∈ F)
     (hr10 : Fact.w64 (.stk (p + 32)) (R 10).toBitVec ∈ F)
     (hentry : load64 s0.proc.mm.mem (a.stackBase.add (p + 48)) = a.frameBase) :
-    ExecSteps prof 25 s (HaltRel a ec vm) := by
+    ExecReach prof s (Told a β ec vm) := by
   have hfit := B.fits
   have hD := hwf.stackRoom
   have z : RunIn prof a img hi s0 := ⟨hwf, B.env, by omega⟩
@@ -177,16 +191,10 @@ theorem cold_haltRel (hwf : AbiWf a) {p : Nat} (B : Base prof a img p s0) (h : C
   have w : ∀ o, p + 40 ≤ o → o + 8 ≤ a.stackDepth + 8 → _ := fun o h1 h2 =>
     zone_stack (o := o) hwf h.wrote (by omega) h2
   have hs := B.saved
-  refine epilogue_haltRel prof a img bE k ec vm p s hwf hem h.rip {
+  have x : ExitSite prof a img vm (vm.cu.toInt - (s.cpu.gpr.get x64Cu).toInt) p s := {
     env := h.env z
     regs := fun i => by rw [hg, hregs i, ← hvm i.val (by omega)]
-    cu := by rw [hg]; exact hcu
-    exit := by
-      rw [hg]
-      show ExitWord ec (g.rax.setWidth 32)
-      rw [hrax, X64ColdOoc.setWidth_round]
-      exact exitWord_of hec
-    haltPc := by rw [hg]; exact hrcx
+    cu := meter_any _ _
     sp := by rw [hg]; exact hrsp
     spFits := by omega
     slotCtx := (h.held _ hctx).2
@@ -199,6 +207,14 @@ theorem cold_haltRel (hwf : AbiWf a) {p : Nat} (B : Base prof a img p s0) (h : C
       (w _ (by omega) (by omega)).trans hs.r13, (w _ (by omega) (by omega)).trans hs.r12,
       (w _ (by omega) (by omega)).trans hs.rbp, (w _ (by omega) (by omega)).trans hs.rbx,
       (w _ (by omega) (by omega)).trans hs.ret⟩ }
+  have z' : RunIn prof a img p s := ⟨hwf, x.env, by omega⟩
+  have hs0 := CS.start (lo := p) (c := true) (F := []) z' (h.rip.trans (by rw [hk])) (fun _ hf => nomatch hf)
+  refine (epilogueTested_haltRel (ec := ec) hwf x (Nat.le_refl _) hs0 (fun _ => rfl) rfl (by rw [hg]; exact hcu) hrng (by
+    rw [hg, hrax, X64ColdOoc.setWidth_round]; exact exitWord_of hec) (by rw [hg]; exact hrcx) hT).mono fun t ht => ?_
+  unfold Told
+  split at ht <;> rename_i h0
+  · rw [ite_eq_left h0]; exact ht
+  · rw [ite_eq_right h0]; exact ht
 
 #trjitt_verify_axioms cold_haltRel
 

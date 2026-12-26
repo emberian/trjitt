@@ -28,7 +28,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 /-- What x86-64 asks of the text behind an indirect call is what ARM64 asks. -/
 theorem textOk_of_mid {plan : MachPlan} (M : MidOk ir plan) : TextOk ir plan := by
   have hsz := (X64PlannerCover.targets_size plan).symm.trans M.targets.size
-  refine ⟨⟨hsz, M.small, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_⟩, fun pc hpc hc => (back_split (M.calls pc hpc hc)).1, fun pc hpc hl he i hi => ?_⟩
+  refine ⟨⟨hsz, by have := M.small; omega, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_⟩, fun pc hpc hc => (back_split (M.calls pc hpc hc)).1, fun pc hpc hl he i hi => ?_⟩
   · have h := M.targets.empty pc hpc hl he
     rw [X64PlannerCover.targets_at _ (by omega)] at h
     revert h

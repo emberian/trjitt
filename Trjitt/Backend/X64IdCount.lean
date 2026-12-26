@@ -25,7 +25,7 @@ set_option maxHeartbeats 2000000
 set_option maxRecDepth 8192
 set_option linter.unusedSimpArgs false
 
-attribute [local irreducible] sHot sDeopt sOoc sMid sShared sExit sFault sOverrun sEpilogue sFaultShared sOocPure
+attribute [local irreducible] sHot sDeopt sMid sDoors sShared sExit sFault sOverrun sTested sOocPure sEpilogue sFaultShared
   sRefresh sLoad sStore sSyscall sExtLoad sExtStore sRunEntry sMidEntry sCore sFaultTable sPool sEnd hotStart hot
 
 section Count
@@ -34,7 +34,7 @@ variable (ir : PackedIrProg) (inp : X64Stream.Input)
 /-- **The ids of a program are paid for by its bytes.** -/
 theorem ids_le (hfit : fixedIds ir inp + inp.headers.size < 0xFFFFFFFF) :
     (sEnd ir inp).targetOffs.size ≤
-      fixedIds ir inp + inp.headers.size + (sEnd ir inp).cb.bytes.size + 400 := by
+      fixedIds ir inp + 2 * inp.headers.size + (sEnd ir inp).cb.bytes.size + 400 := by
   have h1 := ids_fault ir inp hfit
   have f1 := flat_front ir inp
   have k1 : (sCore ir inp).targets.skip = 0 := by
@@ -46,7 +46,7 @@ theorem ids_le (hfit : fixedIds ir inp + inp.headers.size < 0xFFFFFFFF) :
     unfold sPool; exact .of (reach_pool _ k2) (by unfold poolPhase; exact label_size _ _ _)
   have k3 : (sPool ir inp).targets.skip = 0 := by rw [a2.targets]; exact k2
   have a3 : Flat (sPool ir inp) (sEnd ir inp) := by
-    unfold sEnd; exact .of (reach_pcTable _ _ _ k3) (by
+    unfold sEnd; exact .of (reach_pcTable _ _ _ _ k3) (by
     unfold pcTablePhase
     dsimp only
     split
@@ -63,14 +63,14 @@ theorem ids_le (hfit : fixedIds ir inp + inp.headers.size < 0xFFFFFFFF) :
 
 end Count
 
-/-- **The id half of `DriverFits` follows from the byte half**, for a plan of fewer than `2 ^ 30` slots,
-    blocks and descriptors together. -/
+/-- **The id half of `DriverFits` follows from the byte half**, for a plan of fewer than `2 ^ 30` slots and
+    blocks together. -/
 theorem DriverFits.of_bytes {ir : PackedIrProg} {plan : MachPlan}
     (hb : (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 31)
-    (hn : ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30) : DriverFits ir plan := by
+    (hn : ir.numSlots + 2 * plan.blocks.size < 2 ^ 30) : DriverFits ir plan := by
   refine ⟨hb, ?_⟩
   have e3 : (drvInp plan).headers.size = plan.blocks.size := MachPlanSliceProofs.ofPlan_headers_size plan
-  have e4 : fixedIds ir (drvInp plan) = ir.numSlots + 20 + plan.coldOocDescs.size := rfl
+  have e4 : fixedIds ir (drvInp plan) = ir.numSlots + 21 := rfl
   have h := ids_le ir (drvInp plan) (by omega)
   have e1 : (compileX64CodeBuf ir plan).2.size = (sEnd ir (drvInp plan)).targetOffs.size := by
     rw [compiled_offs]; exact (finalOffs_spec ir _ _).1
@@ -81,38 +81,11 @@ theorem DriverFits.of_bytes {ir : PackedIrProg} {plan : MachPlan}
 
 /-! ## Planned programs -/
 
-theorem planned_descs_le (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
-    ∀ rem i blks oocs faults d, oocs.size ≤ blks.size →
-      (buildMachBlocksLoop ir cfg live rem i blks oocs faults d).2.1.size ≤
-        (buildMachBlocksLoop ir cfg live rem i blks oocs faults d).1.size
-  | 0, _, _, _, _, _, h => h
-  | rem + 1, i, blks, oocs, faults, d, h => by
-    unfold buildMachBlocksLoop
-    split
-    · dsimp only
-      split
-      · refine planned_descs_le ir cfg live rem (i + 1) _ _ _ _ ?_
-        rw [Array.size_push]
-        show (if _ then oocs.push _ else oocs).size ≤ _
-        split
-        · rw [Array.size_push]; omega
-        · omega
-      · exact planned_descs_le ir cfg live rem (i + 1) _ _ _ _ h
-    · exact h
-
-/-- A planned program has no more blocks, and no more descriptors, than slots. -/
-theorem planned_sizes (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir) (hn : ir.numSlots < 2 ^ 32) :
-    (buildMachPlan ir cfg).blocks.size ≤ ir.numSlots ∧
-      (buildMachPlan ir cfg).coldOocDescs.size ≤ (buildMachPlan ir cfg).blocks.size := by
-  refine ⟨?_, planned_descs_le (Reach.directView ir) (directBounds (Reach.directView ir) cfg) _ _ 0 #[] #[] #[] 0
-    (Nat.le_refl _)⟩
-  exact planned_index_le ir cfg hir hn
-
 /-- **`DriverFits` for a planned program**, from its slot count and the size of its final code. -/
 theorem DriverFits.of_planned_code (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIrWf ir)
     (hn : 3 * ir.numSlots < 2 ^ 30) (hcode : 3 * (compileX64 ir (buildMachPlan ir cfg)).code.size < 2 ^ 31) :
     DriverFits ir (buildMachPlan ir cfg) := by
-  obtain ⟨h1, h2⟩ := planned_sizes ir cfg hir (by omega)
+  have h1 : (buildMachPlan ir cfg).blocks.size ≤ ir.numSlots := planned_index_le ir cfg hir (by omega)
   refine .of_bytes ?_ (by omega)
   have h3 := finalize_size_ge (compileX64CodeBuf ir (buildMachPlan ir cfg)).1
     (compileX64CodeBuf ir (buildMachPlan ir cfg)).2 (mkFixedTargets ir.numSlots).pcTable

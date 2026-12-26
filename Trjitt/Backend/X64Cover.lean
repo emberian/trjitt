@@ -73,38 +73,6 @@ def rangeAll (ir : PackedIrProg) (P : IrOpView → Bool) : Nat → Nat → Bool
   | 0, _ => true
   | n + 1, pc => P (ir.getSlot pc) && rangeAll ir P n (pc + 1)
 
-/-- `MacroIn`: slot `q` is one instruction, or a macro that is its words and ends in front of `e`. -/
-def wholeB (ir : PackedIrProg) (e q : Nat) : Bool :=
-  unitSlot (ir.getSlot q) || match X64ColdMacro.macroToks ir q with
-    | some toks => decide (q + toks.length ≤ e)
-    | none => false
-
-def wholeAll (ir : PackedIrProg) (e : Nat) : Nat → Nat → Bool
-  | 0, _ => true
-  | n + 1, pc => wholeB ir e pc && wholeAll ir e n (pc + 1)
-
-/-- `ColdSlot`: a slot the cold path of a block goes over. -/
-def coldB (ir : PackedIrProg) (q : Nat) : Bool :=
-  unitSlot (ir.getSlot q) || ((X64ColdMacro.macroToks ir q).isSome || (X64ColdMacro.fusedTok ir q).isSome)
-
-def coldAll (ir : PackedIrProg) : Nat → Nat → Bool
-  | 0, _ => true
-  | n + 1, pc => coldB ir pc && coldAll ir n (pc + 1)
-
-/-- A slot that ends the copy: an empty one or a call. -/
-def closesB : IrOpView → Bool
-  | .empty | .callImm _ | .callSyscall _ | .callReg _ => true
-  | _ => false
-
-/-- `NativeSlot`, given that the operands are admissible. -/
-def nativeB : IrOpView → Bool
-  | .alu64Imm op d _ => wregOk d || (op == .add && d == 10)
-  | .alu64Reg .. | .alu32Imm .. | .alu32Reg .. | .endian .. | .lddw .. | .ldx .. | .stx .. | .stImm .. | .ja .. | .exit
-  | .jcc64Imm .. | .jcc64Reg .. | .jcc32Imm .. | .jcc32Reg .. | .fastFrameLoad .. | .fastFrameStoreReg .. | .fastFrameStoreImm ..
-  | .fastWinLoad .. | .fastWinStoreReg .. | .fastWinStoreImm .. | .frameBump _ | .checkedWindow .. | .fusedCmpBranch .. => true
-  | .nop c => decide (c.toNat ≤ 1)
-  | op => macroB op && decide (op.maxCu ≤ op.slotSpan)
-
 /-- The access of a lone slice behind guard `g`. -/
 def loneOpB (g : WindowGuardPlan) : IrOpView → Bool
   | .fastWinLoad ws w d base off delta =>

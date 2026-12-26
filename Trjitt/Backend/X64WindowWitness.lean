@@ -23,7 +23,7 @@ open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64O
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64DriverWalk
 open Trjitt.Backend.X64EntryLive Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64WholeSim
 open Trjitt.Backend.X64ColdOoc Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.ColdOp
-open Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64ColdFits Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64CoverCheck
+open Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64ColdFits Trjitt.Backend.X64CoverCheck
 
 set_option maxRecDepth 8192
 
@@ -55,7 +55,7 @@ def guard : WindowGuardPlan := ⟨0, false, 1, 0, 3, false, 0⟩
 
 abbrev inp : X64Stream.Input := drvInp plan
 
-theorem shape : ir.numSlots = 7 ∧ plan.blocks.size = 3 ∧ plan.hasCallReg = false ∧ plan.hasSyscalls = false ∧ plan.coldOocDescs.size = 3 ∧
+theorem shape : ir.numSlots = 7 ∧ plan.blocks.size = 3 ∧ plan.hasCallReg = false ∧ plan.hasSyscalls = false ∧
     ir.entryPc = 0 ∧ plan.hasInternalCalls = false := by decide +kernel
 
 /-- **The first block hands its check to the second**, whose first slice has the private label. -/
@@ -67,29 +67,27 @@ theorem shares : routedAt ir inp 0 = true ∧ routedAt ir inp 1 = false ∧ guar
 def sl0 (i : Nat) : MachSlice := (inp.block i).slices[0]!
 def sl1 (i : Nat) : MachSlice := (inp.block i).slices[1]!
 def g (i : Nat) : WindowGuardPlan := (guardsOf (kindAt ir inp i))[0]!
-def ooc (i : Nat) : UInt32 := oocId ir inp i
 
-/-- Behind the debit of block `i`, emitted from `x`. -/
+/-- Behind the meter's part of block `i`, emitted from `x`. -/
 def debitOf (i : Nat) (x : EmitState) : EmitState :=
-  (blockOpen ir (hotPlan inp) (blockIn ir inp i x) (clearAt ir inp i) (inp.block i).startPc (proIdAt ir inp i)).withCb fun b =>
-    emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 (inp.block i).blockMaxCu)) .l (ooc i)
+  Meter.emit (blockOpen ir (hotPlan inp) (blockIn ir inp i x) (clearAt ir inp i) (inp.block i).startPc (proIdAt ir inp i)) (meterAt ir plan i)
 
 /-- The state a guarded slice asks for its stub in. -/
 def asking (D : EmitState) : EmitState := armed D
 
 /-- A guarded slice emitted from `D`, given what the table of stubs answers. -/
-def sliceWith (i : Nat) (w1 : Bool) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (D : EmitState)
+def sliceWith (i : Nat) (w1 : Bool) (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (D : EmitState)
     (p : EmitState × UInt32) : EmitState :=
   let m := p.1.withCb fun b => emitJccFixup (emitCallFixup (emitX64WinStart b x64Win0 (g i).baseReg (g i).minOff) p.2) .e D.allocTarget.2
-  let B := emitX64SliceBody ir (hotPlan inp) (bodyMark m body) (sl0 i).startPc.toNat (sl0 i).endPc.toNat (inp.block i).blockMaxCu.toNat
+  let B := emitX64SliceBody ir (hotPlan inp) (bodyMark m body) (sl0 i).startPc.toNat (sl0 i).endPc.toNat (meterAt ir plan i).paid
     (sl0 i).cuConsumedBefore.toNat false w1 false (drvXmm ir inp)
   ((emitCoveredEdge ir (hotPlan inp) B (sl0 i).endPc.toNat route).markTargetHere D.allocTarget.1.allocTarget.2).pushColdDeopt
-    { targetId := D.allocTarget.2, blockEndPc := (inp.block i).endPc, blockMaxCu := (inp.block i).blockMaxCu, startPc := (sl0 i).startPc,
+    { targetId := D.allocTarget.2, blockEndPc := (inp.block i).endPc, paid := (meterAt ir plan i).paid, startPc := (sl0 i).startPc,
       endPc := (sl0 i).endPc, cuConsumedBefore := (sl0 i).cuConsumedBefore, rejoinTgt := D.allocTarget.1.allocTarget.2 }
 
 /-- The branch behind a guarded slice, and the end of the block. -/
 def closing (i : Nat) (x : EmitState) : EmitState :=
-  blockTail ir plan i (emitX64Slice ir (hotPlan inp) x (inp.block i) { sl1 i with kind := .plain } none none (drvXmm ir inp))
+  blockTail ir plan i (emitX64Slice ir (hotPlan inp) x (inp.block i) { sl1 i with kind := .plain } (meterAt ir plan i).paid none none (drvXmm ir inp))
 
 /-- The stub of both blocks. -/
 def key : SharedStub := .window 0 false 3
@@ -108,7 +106,7 @@ def X2 (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) : EmitState :=
   closing 1 (sliceWith 1 w2 ((routeAt ir inp 0 (hot ir inp 0).1).map Prod.fst) none (D1 w1 m) (asking (D1 w1 m), id0))
 /-- The state behind the last block. -/
 def X3 (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) : EmitState :=
-  blockTail ir plan 2 (goE ir (blockEnv (hotPlan inp) (inp.block 2) (drvXmm ir inp)) (inp.block 2).startPc.toNat 0
+  blockTail ir plan 2 (goE ir (blockEnv (hotPlan inp) (inp.block 2) (meterAt ir plan 2).paid (drvXmm ir inp)) (inp.block 2).startPc.toNat 0
     ((inp.block 2).endPc.toNat - (inp.block 2).startPc.toNat + 1) (debitOf 2 (X2 w1 w2 m)).toEmitTasks (debitOf 2 (X2 w1 w2 m)).cb)
 
 /-- What the size of the image asks of the state behind the hot code. -/
@@ -152,7 +150,7 @@ theorem slices_mem {i : Nat} {Q : Nat → IrOpView → Prop} {fast : Bool} {l : 
 /-- What the planner guarantees of the slices of block `i`. -/
 theorem slices_ok {i : Nat} (hi : i < plan.blocks.size) (hne : (inp.block i).slices.isEmpty = false) :
     SlicesOk ir plan i (X64Safe.fastOf ir) (SlotQ ir plan (X64Safe.fastOf ir)) (inp.block i).slices.toList (inp.block i).startPc.toNat 0 :=
-  ((X64PlannedCover.block_ok (cfg := FastFrontend.buildBlockBoundsCfg ir) wf (wf.heads (by decide +kernel)) hi).1.body.resolve_left fun h => by
+  ((X64PlannedCover.block_ok (cfg := FastFrontend.buildBlockBoundsCfg ir) wf (wf.heads (by decide +kernel)) hi).body.resolve_left fun h => by
     have h1 : (inp.block i).slices.isEmpty = true := h.1
     rw [hne] at h1; cases h1).2
 
@@ -206,24 +204,20 @@ theorem list2 : (inp.block 2).slices.isEmpty = true := by kernel_rfl
 
 /-- What ties a block to its emission. -/
 def blockFacts (i : Nat) : Bool :=
-  decide ((inp.block i).endPc.toNat ≤ ir.numSlots) && (oocTgtAt ir inp i == some (ooc i) &&
-    (!(inp.block i).slices.isEmpty && decide (0 < (inp.block i).blockMaxCu.toNat)))
+  decide ((inp.block i).endPc.toNat ≤ ir.numSlots) && !(inp.block i).slices.isEmpty
 
 theorem facts : blockFacts 0 = true ∧ blockFacts 1 = true := by decide +kernel
-
-theorem facts2 : 0 < (inp.block 2).blockMaxCu.toNat ∧ oocTgtAt ir inp 2 = some (ooc 2) := by
-  decide +kernel
 
 theorem block_eq {i : Nat} (hi : i < plan.blocks.size) (h : blockFacts i = true) : (hot ir inp (i + 1)).1 =
     blockTail ir plan i ((inp.block i).slices.toList.foldl (emitSl ir plan i) (debitOf i (hot ir inp i).1)) := by
   simp only [blockFacts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true'] at h
-  obtain ⟨h1, h2, h4, h5⟩ := h
-  exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h2 h4 h5
+  obtain ⟨h1, h4⟩ := h
+  exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h4
     (slices_ok hi h4)).2
 
 /-- A plain slice binds no label and goes nowhere of its own. -/
 theorem plain_eq {i : Nat} {sl : MachSlice} (h : slKind ir plan i sl = .plain) (x : EmitState) : emitSl ir plan i x sl =
-    emitX64Slice ir (hotPlan inp) x (inp.block i) { sl with kind := .plain } none none (drvXmm ir inp) := by
+    emitX64Slice ir (hotPlan inp) x (inp.block i) { sl with kind := .plain } (meterAt ir plan i).paid none none (drvXmm ir inp) := by
   rw [emitSl_eq, h]; rfl
 
 theorem later_kind {i : Nat} {sl : MachSlice} (h : sl.startPc ≠ (inp.block i).startPc) (hk : sl.kind = .plain) : slKind ir plan i sl = .plain := by
@@ -242,7 +236,6 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   obtain ⟨p1, p3, p5, p6⟩ := parts0
   obtain ⟨q1, q3, q5, q6⟩ := parts1
   obtain ⟨f0, f1⟩ := facts
-  obtain ⟨c2, o2⟩ := facts2
   obtain ⟨r0, r1, -⟩ := shares
   have n0 : 0 < plan.blocks.size := by rw [shape.2.1]; decide
   have n1 : 1 < plan.blocks.size := by rw [shape.2.1]; decide
@@ -268,7 +261,7 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   refine ⟨w1, w2, ?_⟩
   have e : inp.headers.size = 3 := by rw [ofPlan_headers_size]; exact shape.2.1
   unfold sHot
-  rw [e, hot_door, o2, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ list2 c2]
+  rw [e, hot_door, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ list2]
   unfold X3
   rw [← h2]
   rfl
@@ -276,18 +269,18 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
 /-! ## The image -/
 
 /-- The replays the slices queue, and what the pool and the vector plan say of them. -/
-def taskKey (t : ColdDeoptTask) : Nat × Nat := (t.startPc.toNat, t.endPc.toNat)
+def taskKey (t : ColdDeoptTask) : Bool × Nat × Nat := (t.look.isSome, t.startPc.toNat, t.endPc.toNat)
 
 theorem tasks_eq (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) :
-    (X3 w1 w2 m).coldDeopts.toList.map taskKey = [(0, 2), (3, 5)] := by
+    (X3 w1 w2 m).coldDeopts.toList.map taskKey = [(false, 0, 2), (false, 3, 5)] := by
   cases w1 <;> cases w2 <;> kernel_rfl
 
 /-- `taskOk`, of what `taskKey` keeps. -/
-def keyOk (k : Nat × Nat) : Bool :=
-  linearDeoptEnd ir k.1 k.2 == k.2 && (runTakes ir k.1 k.2 0 &&
-    ((X64Xmm.hint (drvXmm ir inp) k.1).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) k.1).repair.isEmpty))
+def keyOk (k : Bool × Nat × Nat) : Bool :=
+  k.1 || (linearDeoptEnd ir k.2.1 k.2.2 == k.2.2 && (X64ColdBroke.runTakes ir k.2.1 k.2.2 0 &&
+    ((X64Xmm.hint (drvXmm ir inp) k.2.1).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) k.2.1).repair.isEmpty)))
 
-theorem keys_ok : [(0, 2), (3, 5)].all keyOk = true := by decide +kernel
+theorem keys_ok : [(false, 0, 2), (false, 3, 5)].all keyOk = true := by decide +kernel
 
 theorem tasks_ok (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) :
     ((X3 w1 w2 m).coldDeopts.toList.all fun t => taskOk ir inp t) = true := by
@@ -298,18 +291,14 @@ theorem tasks_ok (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) :
 theorem hot_all (w1 w2 : Bool) (m : Std.HashMap SharedStub UInt32) : hotOk (X3 w1 w2 m) = true := by
   cases w1 <;> cases w2 <;> kernel_rfl
 
-theorem descs : (∀ j, j < 3 → descOk ir plan.coldOocDescs[j]! = true) ∧ descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20 := by
-  decide +kernel
-
 theorem front : ColdFront ir plan := by
   obtain ⟨w1, w2, e⟩ := hot_eq
-  obtain ⟨n, s, a, -, d, -, -⟩ := shape
+  obtain ⟨n, s, a, -⟩ := shape
   have h := hot_all w1 w2 table
   rw [← e] at h
   simp only [hotOk, Bool.and_eq_true, decide_eq_true_eq] at h
   obtain ⟨h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
-  refine front_of_hot a h1 ?_ ⟨h2, h3, h4⟩ ⟨h5, h6⟩ (by rw [e]; exact tasks_ok w1 w2 table) ⟨h8, h9⟩ (fun j hj => descs.1 j (by rw [← d]; exact hj)) descs.2 (by rw [d]; decide)
-    (by rw [n, s, d]; decide)
+  refine front_of_hot a h1 ?_ ⟨h2, h3, h4⟩ ⟨h5, h6⟩ (by rw [e]; exact tasks_ok w1 w2 table) ⟨h8, h9⟩ (by rw [n, s]; decide)
   rw [e, keeps]
   refine Nat.le_trans Std.HashMap.size_insert_le ?_
   rw [Std.HashMap.size_empty]; decide
@@ -317,7 +306,7 @@ theorem front : ColdFront ir plan := by
 theorem fits : DriverFits ir plan := fits_of_cold front
 
 /-- **The program is covered**, shared check included. -/
-theorem covered : X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+theorem covered : X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) :=
   X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt).laid (by decide +kernel) fits
 
 theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
@@ -360,7 +349,7 @@ def Returns (arch : X64Arch) (cu : Int64) (x : UInt64) (code : ExitCode) (cu' : 
 
 theorem returns_of {cu : Int64} {x : UInt64} {code : ExitCode} {cu' : Int64} {pc : Nat} (arch : X64Arch)
     (h : haltsAt code cu' pc (packedSemantics.runFuel ir defaultSyscallHandler 10 (entry cu x)) = true)
-    (hout : code = .outOfCompute → cu' ≤ 0) : Returns arch cu x code cu' pc := by
+    (hout : code = .outOfCompute → cu' ≤ 0) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^ 62) : Returns arch cu x code cu' pc := by
   cases hr : packedSemantics.runFuel ir defaultSyscallHandler 10 (entry cu x) with
   | halt c vmF =>
     rw [hr] at h
@@ -368,19 +357,19 @@ theorem returns_of {cu : Int64} {x : UInt64} {code : ExitCode} {cu' : Int64} {pc
     obtain ⟨rfl, h2, h3⟩ := h
     refine ⟨vmF, h2, h3, hr, fun pos => ?_⟩
     rcases windowed_run arch defaultSyscallHandler_registerSyscalls defaultSyscallHandler_targetWf 10 (vm := entry cu x) (vmF := vmF) (code := c)
-      ⟨⟨by unfold RegsWf entry; simp, shape.2.2.2.2.2.1.symm, rfl⟩, rfl, rfl⟩ pos hr with h | ⟨h5, h6⟩
+      ⟨⟨by unfold RegsWf entry; simp, shape.2.2.2.2.1.symm, rfl⟩, rfl, rfl, hu⟩ pos hr with h | ⟨h5, h6⟩
     · exact h
     · exact absurd (by rw [h2]; exact hout h5) h6
   | cont => rw [hr] at h; cases h
 
 /-- On the zeroed stack both branches fall through: the second block is entered behind its check. -/
-theorem over_the_edge (arch : X64Arch) : Returns arch 10 0x200000000 .ok 3 6 := returns_of arch (by decide +kernel) (by decide)
+theorem over_the_edge (arch : X64Arch) : Returns arch 10 0x200000000 .ok 3 6 := returns_of arch (by decide +kernel) (by decide) (by decide)
 
-/-- Four units pay for the first block and one load of the second: the debit on the edge fails, and the shared stepper runs that load. -/
-theorem short_on_the_edge (arch : X64Arch) : Returns arch 4 0x200000000 .outOfCompute 0 4 := returns_of arch (by decide +kernel) (by decide)
+/-- Four units pay for the first block and one load of the second: the guest runs out behind that load. -/
+theorem short_on_the_edge (arch : X64Arch) : Returns arch 4 0x200000000 .outOfCompute 0 4 := returns_of arch (by decide +kernel) (by decide) (by decide)
 
 /-- No region holds address 0: the check fails for good, and the replay reports the first load. -/
-theorem no_window (arch : X64Arch) : Returns arch 10 0 .accessViolation 9 0 := returns_of arch (by decide +kernel) (by decide)
+theorem no_window (arch : X64Arch) : Returns arch 10 0 .accessViolation 9 0 := returns_of arch (by decide +kernel) (by decide) (by decide)
 
 #trjitt_verify_axioms hot_eq
 #trjitt_verify_axioms covered

@@ -25,9 +25,8 @@ open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimTrap
-open Trjitt.Backend.X64ColdSim hiding sOoc
-open Trjitt.Backend.X64ColdOoc (land land_fixed as_list l_alu64rr l_alu32rr jmp_as_list unpack_items unpackItems emitItems_append
-  epilogueAt_compiled)
+open Trjitt.Backend.X64ColdSim
+open Trjitt.Backend.X64ColdOoc (as_list l_alu64rr l_alu32rr jmp_as_list emitItems_append testedEpi_compiled)
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -41,9 +40,6 @@ theorem pool_withCb (s : EmitState) (f : CodeBuf → CodeBuf) : (s.withCb f).col
 
 theorem pool_mark (s : EmitState) (t : UInt32) : (s.markTargetHere t).coldRawPool = s.coldRawPool :=
   (mark_tasks s t).2.2.2.2.2
-
-theorem pool_unpack (s : EmitState) (a b : UInt32) : (unpackColdArgs s a b).coldRawPool = s.coldRawPool := by
-  unfold unpackColdArgs; simp only [pool_withCb, pool_mark]
 
 theorem pool_core (ir : PackedIrProg) (inp : X64Stream.Input) (r : Bool) (s : EmitState) :
     (corePhase ir inp r s).coldRawPool = s.coldRawPool := by
@@ -68,30 +64,32 @@ theorem pool_tail (ir : PackedIrProg) (inp : X64Stream.Input) : (sFaultTable ir 
     (sMidEntry ir inp).coldRawPool = (sFault ir inp).coldRawPool ∧ (sExtStore ir inp).coldRawPool = (sFault ir inp).coldRawPool := by
   have o1 : (sOverrun ir inp).coldRawPool = (sFault ir inp).coldRawPool := by
     unfold sOverrun overrunPhase; rw [pool_withCb, pool_mark]
-  have o2 : (sEpilogue ir inp).coldRawPool = (sOverrun ir inp).coldRawPool := by
+  have o2 : (sTested ir inp).coldRawPool = (sOverrun ir inp).coldRawPool := by
+    unfold sTested testedPhase; rw [pool_withCb, pool_mark]
+  have o3 : (sOocPure ir inp).coldRawPool = (sTested ir inp).coldRawPool := by
+    unfold sOocPure oocPurePhase; rw [pool_withCb, pool_mark]
+  have o4 : (sEpilogue ir inp).coldRawPool = (sOocPure ir inp).coldRawPool := by
     unfold sEpilogue epiloguePhase; rw [pool_withCb, pool_mark]
-  have o3 : (sFaultShared ir inp).coldRawPool = (sEpilogue ir inp).coldRawPool := by
+  have o4' : (sFaultShared ir inp).coldRawPool = (sEpilogue ir inp).coldRawPool := by
     unfold sFaultShared faultSharedPhase; rw [pool_withCb, pool_mark]
-  have o4 : (sOocPure ir inp).coldRawPool = (sFaultShared ir inp).coldRawPool := by
-    unfold sOocPure oocPurePhase; rw [pool_withCb, pool_unpack]
-  have o5 : (sRefresh ir inp).coldRawPool = (sOocPure ir inp).coldRawPool := by
+  have o5 : (sRefresh ir inp).coldRawPool = (sFaultShared ir inp).coldRawPool := by
     unfold sRefresh refreshPhase; rw [pool_withCb, pool_mark]
   have o6 : (sLoad ir inp).coldRawPool = (sRefresh ir inp).coldRawPool := by
     unfold sLoad loadPhase; rw [pool_withCb, pool_mark]
   have o7 : (sStore ir inp).coldRawPool = (sLoad ir inp).coldRawPool := by
     unfold sStore storePhase; rw [pool_withCb, pool_mark]
   have o8 : (sSyscall ir inp).coldRawPool = (sStore ir inp).coldRawPool := by
-    unfold sSyscall syscallPhase; exact pool_if (by rw [pool_withCb, pool_mark]) rfl
+    unfold sSyscall syscallPhase; exact pool_if (by rw [pool_withCb, pool_mark, pool_withCb]) rfl
   have o9 : (sExtLoad ir inp).coldRawPool = (sSyscall ir inp).coldRawPool := by
     unfold sExtLoad extLoadPhase; exact pool_if (by rw [pool_withCb, pool_mark]) rfl
   have o10 : (sExtStore ir inp).coldRawPool = (sExtLoad ir inp).coldRawPool := by
     unfold sExtStore extStorePhase; exact pool_if (by rw [pool_withCb, pool_mark]) rfl
   have o11 : (sRunEntry ir inp).coldRawPool = (sExtStore ir inp).coldRawPool := by
-    unfold sRunEntry runEntryPhase; exact pool_if (by rw [pool_withCb, pool_mark, pool_withCb, pool_unpack]) rfl
+    unfold sRunEntry runEntryPhase; exact pool_if (by rw [pool_withCb, pool_mark]) rfl
   have o12 : (sMidEntry ir inp).coldRawPool = (sRunEntry ir inp).coldRawPool := by
     unfold sMidEntry midEntryPhase; exact pool_if (by rw [pool_withCb, pool_mark]) rfl
   have hE : (sExtStore ir inp).coldRawPool = (sFault ir inp).coldRawPool := by
-    rw [o10, o9, o8, o7, o6, o5, o4, o3, o2, o1]
+    rw [o10, o9, o8, o7, o6, o5, o4', o4, o3, o2, o1]
   have hM : (sMidEntry ir inp).coldRawPool = (sFault ir inp).coldRawPool := by rw [o12, o11, hE]
   refine ⟨?_, hM, hE⟩
   unfold sFaultTable faultTablePhase
@@ -111,23 +109,16 @@ theorem pool_start : (hotStart ir (drvInp plan)).coldRawPool = ColdPool.init ir.
   unfold hotStart
   rw [pool_withCb]
 
-/-- From the state in front of a descriptor to the image. -/
-theorem pool_ooc {j : Nat} (hj : j ≤ (drvInp plan).info.coldOocDescs.size) :
-    PoolLe (sOoc ir (drvInp plan) j).coldRawPool (endPool ir plan) := by
-  have h1 := (oocW ir (drvInp plan) j ((drvInp plan).info.coldOocDescs.size - j)).tasks.pool
-  rw [Nat.add_sub_cancel' hj] at h1
-  have h2 := (restW ir (drvInp plan)).tasks.pool
+/-- From behind the replays to the image. -/
+theorem pool_deopt : PoolLe (sDeopt ir (drvInp plan)).coldRawPool (endPool ir plan) := by
   rw [show endPool ir plan = _ from (pool_tail ir (drvInp plan)).1]
-  exact h1.trans h2
+  exact (restW ir (drvInp plan)).tasks.pool
 
-theorem pool_front (j : Nat) : PoolLe (ColdPool.init ir.numSlots) (sOoc ir (drvInp plan) j).coldRawPool := by
+theorem pool_front : PoolLe (ColdPool.init ir.numSlots) (sDeopt ir (drvInp plan)).coldRawPool := by
   have h1 := (hotW ir (drvInp plan) 0 (drvInp plan).headers.size).tasks.pool
   rw [Nat.zero_add] at h1
-  have h2 := (deoptW ir (drvInp plan)).tasks.pool
-  have h3 := (oocW ir (drvInp plan) 0 j).tasks.pool
-  rw [Nat.zero_add] at h3
   rw [← pool_start (plan := plan)]
-  exact (h1.trans h2).trans h3
+  exact h1.trans (deoptW ir (drvInp plan)).tasks.pool
 
 /-! ## The pool in the image -/
 
@@ -144,7 +135,7 @@ theorem st_faultTable : Stage ir (drvInp plan) (sFaultTable ir (drvInp plan)) :=
   (st_core h).next ir _ (r_faultTable ir _ hf hk) (small_of_reach (t_faultTable ir _ hf hk).reach h.small).2
 
 /-- A fixed id has an entry in the final table. -/
-theorem fixed_lt {k : Nat} (hk' : k < 20) : (ir.numSlots + k).toUInt32.toNat < (compileX64CodeBuf ir plan).2.size := by
+theorem fixed_lt {k : Nat} (hk' : k < 21) : (ir.numSlots + k).toUInt32.toNat < (compileX64CodeBuf ir plan).2.size := by
   rw [fixed_toNat ir (drvInp plan) hf hk', final_size]
   have h1 := (stage_fault h).base
   have h2 := (tail_all h).reach.tab.size
@@ -167,7 +158,7 @@ theorem pool_small : (endPool ir plan).words.size + (endPool ir plan).refs.size 
   omega
 
 theorem endDict : Dict (endPool ir plan) :=
-  (((pool_front (ir := ir) (plan := plan) 0).trans (pool_ooc (Nat.zero_le _))).dict
+  (((pool_front (ir := ir) (plan := plan)).trans pool_deopt).dict
     (by have := pool_small h; omega)) (dict_init _)
 
 theorem words_pos : 0 < (endPool ir plan).words.size := by
@@ -267,7 +258,7 @@ abbrev coreO (ir : PackedIrProg) (plan : MachPlan) : Array UInt32 :=
 
 /-- The listed stepper of a program. -/
 abbrev coreList (ir : PackedIrProg) (plan : MachPlan) : List L :=
-  coreL (coreN ir plan) (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32 (ir.numSlots + 2).toUInt32 (ir.numSlots + 0).toUInt32
+  coreL (coreN ir plan) (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32 (ir.numSlots + 2).toUInt32 (ir.numSlots + 20).toUInt32
     (midConfig ir (drvInp plan)) (endPool ir plan).words.size (x64FrameBias ir plan.cfg)
 
 /-- The program has cold machinery: runs, or indirect calls. -/
@@ -277,7 +268,7 @@ def HasCore (ir : PackedIrProg) (plan : MachPlan) : Prop :=
 omit h in
 theorem core_state (hc : HasCore ir plan) : ((sCore ir (drvInp plan)).cb, (sCore ir (drvInp plan)).targetOffs) =
     emitX64ColdStepperCore (sMidEntry ir (drvInp plan)).cb (coreO ir plan) (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32
-      (ir.numSlots + 2).toUInt32 (ir.numSlots + 0).toUInt32 (midConfig ir (drvInp plan)) (endPool ir plan).words.size
+      (ir.numSlots + 2).toUInt32 (ir.numSlots + 20).toUInt32 (midConfig ir (drvInp plan)) (endPool ir plan).words.size
       (x64FrameBias ir plan.cfg) := by
   have hp : (endPool ir plan).words = ((sMidEntry ir (drvInp plan)).markTargetHere (drvTargets ir (drvInp plan)).coldStepCore).coldRawPool.words := by
     rw [pool_mark, show endPool ir plan = _ from (pool_tail ir (drvInp plan)).1, (pool_tail ir (drvInp plan)).2.1]
@@ -295,13 +286,13 @@ theorem core_emitted (hc : HasCore ir plan) : EmL (coreN ir plan) ((sMidEntry ir
     ((sCore ir (drvInp plan)).cb, (sCore ir (drvInp plan)).targetOffs) (coreList ir plan) := by
   have hn : (coreO ir plan).size = coreN ir plan := mark_size _ _
   obtain ⟨c, hE⟩ := core_el (sMidEntry ir (drvInp plan)).cb (coreO ir plan) (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32
-    (ir.numSlots + 2).toUInt32 (ir.numSlots + 0).toUInt32 (midConfig ir (drvInp plan)) (endPool ir plan).words.size
+    (ir.numSlots + 2).toUInt32 (ir.numSlots + 20).toUInt32 (midConfig ir (drvInp plan)) (endPool ir plan).words.size
     (x64FrameBias ir plan.cfg)
   rw [← core_state hc, hn] at hE
   exact hE.out
 
-theorem coreN_ge : ir.numSlots + 20 ≤ coreN ir plan := by
-  show ir.numSlots + 20 ≤ (sMidEntry ir (drvInp plan)).targetOffs.size
+theorem coreN_ge : ir.numSlots + 21 ≤ coreN ir plan := by
+  show ir.numSlots + 21 ≤ (sMidEntry ir (drvInp plan)).targetOffs.size
   have := (st_midEntry h).base
   unfold fixedIds at this
   omega
@@ -379,12 +370,12 @@ theorem core_placed (hc : HasCore ir plan) :
   have hfin : (sCore ir (drvInp plan)).targetOffs.size ≤ (compileX64CodeBuf ir plan).2.size := by
     rw [final_size]; exact T.reach.tab.size
   obtain ⟨a1, a2⟩ := core_allocs (coreN ir plan) (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32
-    (ir.numSlots + 2).toUInt32 (ir.numSlots + 0).toUInt32 (midConfig ir (drvInp plan)) (endPool ir plan).words.size (x64FrameBias ir plan.cfg)
+    (ir.numSlots + 2).toUInt32 (ir.numSlots + 20).toUInt32 (midConfig ir (drvInp plan)) (endPool ir plan).words.size (x64FrameBias ir plan.cfg)
   have own : ∀ k, k < allocs (labs (coreList ir plan)) → (lid (coreN ir plan) k).toNat < (compileX64CodeBuf ir plan).2.size := fun k hk' => by
     rw [lid_toNat (by have := hS.1; omega)]; omega
   have aims := aims_core (P := fun t => t.toNat < (compileX64CodeBuf ir plan).2.size) (n := coreN ir plan)
     (pool := (ir.numSlots + 17).toUInt32) (tl := (ir.numSlots + 1).toUInt32) (ts := (ir.numSlots + 2).toUInt32)
-    (epi := (ir.numSlots + 0).toUInt32) (mid := midConfig ir (drvInp plan)) (endPool ir plan).words.size (x64FrameBias ir plan.cfg)
+    (epi := (ir.numSlots + 20).toUInt32) (mid := midConfig ir (drvInp plan)) (endPool ir plan).words.size (x64FrameBias ir plan.cfg)
     (fun k hk' => own k (Nat.lt_of_lt_of_le hk' a1)) (fun mc hm k hk' => own k (Nat.lt_of_lt_of_le hk' (a2 mc hm)))
     (fixed_lt h (by decide)) (fixed_lt h (by decide)) (fixed_lt h (by decide)) (fixed_lt h (by decide)) (fun mc hm => by
       unfold midConfig at hm
@@ -399,7 +390,7 @@ theorem core_placed (hc : HasCore ir plan) :
     exact ⟨h1, (compiled_valid h _ h1).1⟩
   have g2 : ∀ j, coreN ir plan ≤ j → j < (sCore ir (drvInp plan)).targetOffs.size →
       (compileX64CodeBuf ir plan).2[j]! = (sCore ir (drvInp plan)).targetOffs[j]! := fun j h1 h2 => by
-    have hj : ir.numSlots + 20 ≤ j := Nat.le_trans hge h1
+    have hj : ir.numSlots + 21 ≤ j := Nat.le_trans hge h1
     rw [final_get (Or.inl (by omega)), tail_keep T h2 (not_at_ge (by decide) hj)]
   have g3 : chk 0 [] (labs (coreList ir plan)) = true := core_chk _ _ _ _ _ _ _ _
   have wf := wf_compiled h
@@ -414,24 +405,23 @@ theorem compiled_coldImage (hc : HasCore ir plan) {arch : X64Arch} {a : X64Abi} 
     {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} (hS : ServesFaults H)
     (hgap : plan.cfg.enableStackFrameGaps = false) (himg : (compileX64 ir plan).code.size ≤ a.codeLen) :
     ColdImage arch H plan.cfg (compileX64 ir plan).code (land ir plan) (coreN ir plan) (ir.numSlots + 16).toUInt32
-      (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32 (ir.numSlots + 2).toUInt32 (ir.numSlots + 0).toUInt32
+      (ir.numSlots + 17).toUInt32 (ir.numSlots + 1).toUInt32 (ir.numSlots + 2).toUInt32 (ir.numSlots + 20).toUInt32
       (midConfig ir (drvInp plan)) (endPool ir plan).words.size (x64FrameBias ir plan.cfg) := by
   obtain ⟨c1, c2⟩ := core_placed h hc
   have hsz : (compileX64 ir plan).code.size < 2 ^ 31 :=
     Nat.lt_of_le_of_lt (finalize_size_le (wf_compiled h) _ _) h.bytes
   have hl := X64CompiledHelpers.compiled_loadsAt (H := H) h hgap himg hsz
   have hs := X64CompiledHelpers.compiled_storesAt h hS hgap himg hsz
-  have e : ∀ {k : Nat}, k < 20 → land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := fun hk' => land_fixed h hk'
+  have e : ∀ {k : Nat}, k < 21 → land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := fun hk' => land_fixed h hk'
   exact {
     at_ := by rw [e (by decide)]; exact coreAt_of_listed c1 c2
     coreIn := by rw [e (by decide)]; exact (core_label h hc).inside
     poolIn := by rw [e (by decide)]; exact (compiled_pool h).inside
     tlIn := by rw [e (by decide)]; exact (compiled_translateLoad h).inside
     tsIn := by rw [e (by decide)]; exact (compiled_translateStore h).inside
-    epiIn := by rw [e (by decide)]; exact (compiled_epilogue h).inside
     biasLt := Nat.lt_of_le_of_lt (x64FrameBias_bound _ _) (by decide)
     dictLt := by have := pool_small h; omega
-    epil := ⟨_, epilogueAt_compiled h⟩
+    epil := ⟨_, _, _, testedEpi_compiled h⟩
     loads := by rw [e (by decide)]; exact hl
     stores := by rw [e (by decide)]; exact hs }
 

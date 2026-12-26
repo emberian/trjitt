@@ -5,7 +5,7 @@ import Trjitt.Backend.TextImage
 # The driver theorem on a compiled program
 
 A program compiled by the production pipeline whose first block is covered and ends in `ja`,
-with every premise of `coveredBlock_compiled` about the program discharged. The part of the
+with every premise of the block theorems about the program discharged. The part of the
 driver that depends on the program is evaluated; the shared helpers behind it are a constant
 number of bytes, bounded encoder by encoder (`Costs`).
 -/
@@ -397,7 +397,7 @@ theorem label_facts_of {s t : EmitState} {tid : UInt32} {f : CodeBuf → CodeBuf
     t.hasWinExtStore = s.hasWinExtStore ∧ t.coldRawPool = s.coldRawPool ∧
     t.faultDescs = s.faultDescs := by rw [ht]; exact label_facts s tid f
 
-attribute [local irreducible] sFault sOverrun sEpilogue sFaultShared sOocPure sRefresh sLoad
+attribute [local irreducible] sFault sOverrun sTested sOocPure sEpilogue sFaultShared sRefresh sLoad
   sStore sSyscall sExtLoad sExtStore sRunEntry sMidEntry sCore sFaultTable sPool sEnd
 
 theorem faultTable_size (fds : Array FaultDesc) (b : CodeBuf) :
@@ -419,16 +419,16 @@ theorem faultTable_size (fds : Array FaultDesc) (b : CodeBuf) :
     helpers is small. -/
 theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallReg = false)
     (hsy : plan.hasSyscalls = false)
-    (h1 : (sOocPure ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20)
-    (h2 : (sOocPure ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20)
-    (h3 : (sOocPure ir (drvInp plan)).hasWinExtLoad = false)
-    (h4 : (sOocPure ir (drvInp plan)).hasWinExtStore = false)
-    (h5 : (sOocPure ir (drvInp plan)).coldRawPool.refs.isEmpty = true)
-    (h6 : (sOocPure ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20)
-    (h7 : (sOocPure ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) :
+    (h1 : (sFaultShared ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20)
+    (h2 : (sFaultShared ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20)
+    (h3 : (sFaultShared ir (drvInp plan)).hasWinExtLoad = false)
+    (h4 : (sFaultShared ir (drvInp plan)).hasWinExtStore = false)
+    (h5 : (sFaultShared ir (drvInp plan)).coldRawPool.refs.isEmpty = true)
+    (h6 : (sFaultShared ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20)
+    (h7 : (sFaultShared ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) :
     (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 24 ∧ (compileX64CodeBuf ir plan).2.size < 2 ^ 32 := by
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := label_facts_of (t := sRefresh ir (drvInp plan))
-    (s := sOocPure ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
+    (s := sFaultShared ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
     (f := fun b => emitRet (emitX64InitRegionTables
       ir.version plan.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi))
     (by unfold sRefresh refreshPhase; rfl)
@@ -474,7 +474,7 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
   have k : sEnd ir (drvInp plan) = (sPool ir (drvInp plan)).markTargetHere
       (drvTargets ir (drvInp plan)).pcTable := by
     unfold sEnd pcTablePhase; dsimp only; rw [hcr']; rfl
-  have q1 := (costs_refresh ir.version plan.cfg (sOocPure ir (drvInp plan)).cb rdi rsi
+  have q1 := (costs_refresh ir.version plan.cfg (sFaultShared ir (drvInp plan)).cb rdi rsi
     frameOffRoWinTbl frameOffWrWinTbl).le
   have q2 := (costs_extFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16)).le
   have q3 := (costs_translate ir.version plan.cfg false
@@ -491,11 +491,11 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
   replace g1 := congrArg (fun b : CodeBuf => b.bytes.size) g1
 
   rw [faultTable_size, c6, b6, a6] at e1
-  have hrefs : (sOocPure ir (drvInp plan)).coldRawPool.refs.size = 0 := by
+  have hrefs : (sFaultShared ir (drvInp plan)).coldRawPool.refs.size = 0 := by
     simpa [ByteArray.isEmpty] using h5
   have g1' : (sPool ir (drvInp plan)).cb.bytes.size = (sFaultTable ir (drvInp plan)).cb.bytes.size +
-      (sOocPure ir (drvInp plan)).coldRawPool.words.size +
-      (sOocPure ir (drvInp plan)).coldRawPool.refs.size := by
+      (sFaultShared ir (drvInp plan)).coldRawPool.words.size +
+      (sFaultShared ir (drvInp plan)).coldRawPool.refs.size := by
     rw [g1, e5, c5, b5, a5]
     generalize (sFaultTable ir (drvInp plan)).cb = b
     rcases b with ⟨x, _, _⟩
@@ -510,13 +510,13 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
     evaluated size of everything in front of the window-table refresh. -/
 theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallReg = false)
     (hsy : plan.hasSyscalls = false)
-    (h1 : (sOocPure ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20)
-    (h2 : (sOocPure ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20)
-    (h3 : (sOocPure ir (drvInp plan)).hasWinExtLoad = false)
-    (h4 : (sOocPure ir (drvInp plan)).hasWinExtStore = false)
-    (h5 : (sOocPure ir (drvInp plan)).coldRawPool.refs.isEmpty = true)
-    (h6 : (sOocPure ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20)
-    (h7 : (sOocPure ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) : DriverFits ir plan :=
+    (h1 : (sFaultShared ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20)
+    (h2 : (sFaultShared ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20)
+    (h3 : (sFaultShared ir (drvInp plan)).hasWinExtLoad = false)
+    (h4 : (sFaultShared ir (drvInp plan)).hasWinExtStore = false)
+    (h5 : (sFaultShared ir (drvInp plan)).coldRawPool.refs.isEmpty = true)
+    (h6 : (sFaultShared ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20)
+    (h7 : (sFaultShared ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20) : DriverFits ir plan :=
   let ⟨h, h'⟩ := size_of_small ir plan hcr hsy h1 h2 h3 h4 h5 h6 h7
   ⟨Nat.lt_trans h (by decide), h'⟩
 
@@ -567,13 +567,13 @@ theorem shape : plan.blocks.size = 2 ∧ plan.blocks[0]!.startPc.toNat = 0 ∧
     ir.getSlot 2 = .ja 1 := by decide +kernel
 
 /-- The driver's state in front of the shared helpers, evaluated. -/
-theorem front : (sOocPure ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20 ∧
-    (sOocPure ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20 ∧
-    (sOocPure ir (drvInp plan)).hasWinExtLoad = false ∧
-    (sOocPure ir (drvInp plan)).hasWinExtStore = false ∧
-    (sOocPure ir (drvInp plan)).coldRawPool.refs.isEmpty = true ∧
-    (sOocPure ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20 ∧
-    (sOocPure ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20 := by decide +kernel
+theorem front : (sFaultShared ir (drvInp plan)).cb.bytes.size ≤ 2 ^ 20 ∧
+    (sFaultShared ir (drvInp plan)).targetOffs.size ≤ 2 ^ 20 ∧
+    (sFaultShared ir (drvInp plan)).hasWinExtLoad = false ∧
+    (sFaultShared ir (drvInp plan)).hasWinExtStore = false ∧
+    (sFaultShared ir (drvInp plan)).coldRawPool.refs.isEmpty = true ∧
+    (sFaultShared ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 20 ∧
+    (sFaultShared ir (drvInp plan)).faultDescs.size ≤ 2 ^ 20 := by decide +kernel
 
 theorem fits : DriverFits ir plan := by
   obtain ⟨_, _, _, _, _, h1, h2, _⟩ := shape
@@ -587,71 +587,6 @@ theorem block0 : clearAt ir (drvInp plan) 0 = 0 ∧ proIdAt ir (drvInp plan) 0 =
 
 theorem wf : PackedIrWf ir :=
   cabiOptPass.wf _ (verifyProgramWithConfig_liftWithRaw_wf _ _ _ _ _ verified)
-
-open ZellicX86 in
-/-- **`coveredBlock_compiled` applies to this program**: from a funded state at the image offset
-    of pc 0, the machine runs block 0 to the image offset of pc 4. No premise about the
-    program, its plan or the driver is left; what remains is the state relation at entry and
-    what the caller wants at the exit. -/
-theorem trace (a : X64Arch) (base : Addr) (L : X64Site) (sys : SyscallHandler)
-    {entry : PackedIrState → X64Arch.MachineState → Prop}
-    {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
-    {st : PackedIrState} {ms : X64Arch.MachineState} (hpc : st.vm.pc = 0)
-    (hcold : st.coldMidBlock = false) (hfund : 3 ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
-    (hat : X64At a.profile.feat base (compileX64 ir plan).code (finalAt ir plan 0) ms.1)
-    (hI : Inv a.profile.feat L st ms.1)
-    (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState),
-      st'.vm.pc = 4 → st'.coldMidBlock = false → X64Boundary mt.1 st' 0 →
-      X64At a.profile.feat base (compileX64 ir plan).code (finalAt ir plan 4) mt.1 →
-      Inv a.profile.feat L st' mt.1 → entry st' mt) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      CfgTraceSim.CfgTrace a.machine Bnd ir plan sys entry halt 3 st mt := by
-  obtain ⟨s1, s2, s3, s4, s5, _, _, o0, o1, o2⟩ := shape
-  obtain ⟨b1, b2, b3, e0, e1, e2⟩ := block0
-  have hid : jumpId ir 4 = 4 := by unfold jumpId; rw [s5]; rfl
-  have run1 : Run (coveredIn plan) ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block 0)
-      (drvXmm ir (drvInp plan))) 1 1 2 2 1 := by
-    have h := Run.cons (frag := coveredIn plan) (ir := ir)
-      (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block 0) (drvXmm ir (drvInp plan)))
-      (pc := 1) (cu := 1) (pcEnd := 2) (cuEnd := 2) (len := 0)
-      (by change 1 < ((drvInp plan).block 0).endPc.toNat; rw [e2]; decide) (by rw [s5]; decide)
-      ⟨by rw [o1]; exact .alu64Reg .add 0 1 trivial trivial, e1⟩
-    rw [o1] at h
-    exact h (.nil 2 2)
-  have run0 : Run (coveredIn plan) ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block 0)
-      (drvXmm ir (drvInp plan))) 0 0 2 2 2 := by
-    have h := Run.cons (frag := coveredIn plan) (ir := ir)
-      (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block 0) (drvXmm ir (drvInp plan)))
-      (pc := 0) (cu := 0) (pcEnd := 2) (cuEnd := 2) (len := 1)
-      (by change 0 < ((drvInp plan).block 0).endPc.toNat; rw [e2]; decide) (by rw [s5]; decide)
-      ⟨by rw [o0]; exact .mov64Imm 0 7, e0⟩
-    rw [o0] at h
-    exact h run1
-  have h := coveredBlock_compiled a base L ir cfg wf fits (i := 0) (by
-      change 0 < plan.blocks.size; rw [s1]; decide)
-    (pcJ := 2) (cuJ := 2) (len := 2) (off := 1) sys (entry := entry) (halt := halt) (st := st)
-    (ms := ms) b1 b2 b3
-    (by change Run _ _ _ plan.blocks[0]!.startPc.toNat 0 2 2 2; rw [s2]; exact run0) o2
-    (by change 2 < plan.blocks[0]!.endPc.toNat; rw [s3]; decide)
-    (by change plan.blocks[0]!.endPc.toNat ≤ 3; rw [s3]; decide)
-    (by change 3 ≤ plan.blocks[0]!.blockMaxCu.toNat; rw [s4]; decide)
-    (by change plan.blocks[0]!.blockMaxCu.toNat < _; rw [s4]; decide)
-    (by change _ = plan.blocks[0]!.startPc.toNat; rw [s2]; exact hpc) hcold
-    (by change (plan.blocks[0]!.blockMaxCu.toNat : Int) ≤ _; rw [s4]; exact hfund) hrel
-    (by
-      change X64At _ _ (compileX64 ir plan).code
-        (finalAt ir plan plan.blocks[0]!.startPc.toNat) _
-      rw [s2]; exact hat) hI
-    (fun st' mt h1 h2 h3 h4 h5 => hentry st' mt h1 h2 h3
-      (by
-        change X64At _ _ (compileX64 ir plan).code (finalAt ir plan (jumpId ir 4)) _ at h4
-        rw [hid] at h4; exact h4) h5)
-  change ∃ k mt, _ ∧ CfgTraceSim.CfgTrace _ _ _ _ _ _ _ plan.blocks[0]!.blockMaxCu.toNat _ _ at h
-  rw [s4] at h
-  exact h
-
-#trjitt_verify_axioms trace
 
 end Covered
 

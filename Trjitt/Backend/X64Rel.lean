@@ -31,15 +31,29 @@ open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64IsaLemmas
 open Trjitt.Backend.X64Emit (heldRegs)
 open Trjitt.Backend.X64Adequacy (load64 load64_congr)
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (wrote charged)
 
 /-! ## Meter and guest registers -/
 
 /-- Guest `r0..r9` sit in their host registers and the meter holds the guest's compute units
-    less the `refund` units of the block debit not yet consumed. -/
-def X64Boundary (s : ZellicX86.State) (st : PackedIrState) (refund : Nat) : Prop :=
-  X64SimRel st.vm s ∧ s.cpu.gpr.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 refund
+    less `debit`: what was taken in front of the guest's slot and is not yet used, or, below 0, what is still to be taken. -/
+def X64Boundary (s : ZellicX86.State) (st : PackedIrState) (debit : Int) : Prop :=
+  X64SimRel st.vm s ∧ s.cpu.gpr.get x64Cu = st.vm.cu.toBitVec - BitVec.ofInt 64 debit
+
+/-- One unit used is one less outstanding. -/
+theorem cu_debit_step (cu : Int64) (n : Int) : cu.toBitVec - BitVec.ofInt 64 (n + 1) = (cu - 1).toBitVec - BitVec.ofInt 64 n := by
+  rw [Int64.toBitVec_sub, BitVec.ofInt_add, BitVec.sub_sub, BitVec.add_comm]; rfl
+
+theorem cu_debit_steps (cu : Int64) (n : Int) (c : Nat) :
+    cu.toBitVec - BitVec.ofInt 64 (n + c) = (cu - Int64.ofInt c).toBitVec - BitVec.ofInt 64 n := by
+  rw [Int64.toBitVec_sub, BitVec.ofInt_add, BitVec.sub_sub, BitVec.add_comm]; rfl
+
+theorem ofInt_nat (n : Nat) : BitVec.ofInt 64 (n : Int) = BitVec.ofNat 64 n := BitVec.ofInt_natCast 64 n
+
+/-- **The meter does not see how a sum is split** between the guest's units and what is outstanding. -/
+theorem boundary_shift {s : ZellicX86.State} {st st' : PackedIrState} {n n' : Int} (h : X64Boundary s st n) (hr : st'.vm.regs = st.vm.regs)
+    (hc : st'.vm.cu.toBitVec - BitVec.ofInt 64 n' = st.vm.cu.toBitVec - BitVec.ofInt 64 n) : X64Boundary s st' n' :=
+  ⟨⟨h.1.1, by rw [hr]; exact h.1.2.1, fun i => by rw [h.1.2.2 i]; simp only [VmState.getReg, hr]⟩, h.2.trans hc.symm⟩
 
 /-- `X64SimRel` reads only the register file. -/
 theorem x64SimRel_of_regs {vm vm' : VmState} {s : ZellicX86.State} (h : X64SimRel vm s)
@@ -48,30 +62,30 @@ theorem x64SimRel_of_regs {vm vm' : VmState} {s : ZellicX86.State} (h : X64SimRe
   rw [h.2.2 i]
   simp only [VmState.getReg, hr]
 
-theorem boundaryReg {s : ZellicX86.State} {st : PackedIrState} {n : Nat}
+theorem boundaryReg {s : ZellicX86.State} {st : PackedIrState} {n : Int}
     (h : X64Boundary s st n) (i : Fin 10) :
     s.cpu.gpr.get (hostReg i) = (st.vm.getReg i.val.toUInt8).toBitVec :=
   h.1.2.2 i
 
 /-- After a slot that wrote `dst`: the host relates to the written register file and left the
     meter alone. -/
-theorem boundary_wrote {s t : ZellicX86.State} {st : PackedIrState} {n next : Nat}
+theorem boundary_wrote {s t : ZellicX86.State} {st : PackedIrState} {n : Int} {next : Nat}
     {dst : Sbpf.Reg} {v : UInt64}
     (hrel : X64Boundary s st (n + 1)) (hsim : X64SimRel (st.vm.setReg dst v) t)
     (hcu : t.cpu.gpr.get x64Cu = s.cpu.gpr.get x64Cu) :
     X64Boundary t (wrote st dst v next) n := by
   refine ⟨x64SimRel_of_regs hsim rfl, ?_⟩
   rw [hcu, hrel.2]
-  exact cu_refund_step st.vm.cu n
+  exact cu_debit_step st.vm.cu n
 
 /-- After a slot that wrote no register. -/
-theorem boundary_charged {s t : ZellicX86.State} {st : PackedIrState} {n next : Nat}
+theorem boundary_charged {s t : ZellicX86.State} {st : PackedIrState} {n : Int} {next : Nat}
     (hrel : X64Boundary s st (n + 1)) (hsim : X64SimRel st.vm t)
     (hcu : t.cpu.gpr.get x64Cu = s.cpu.gpr.get x64Cu) :
     X64Boundary t (charged st next) n := by
   refine ⟨x64SimRel_of_regs hsim rfl, ?_⟩
   rw [hcu, hrel.2]
-  exact cu_refund_step st.vm.cu n
+  exact cu_debit_step st.vm.cu n
 
 /-! ## Host state outside the boundary -/
 
@@ -178,7 +192,7 @@ def savedVal (L : X64Site) (cf : CallFrame) (r : X64Reg) : BitVec 64 :=
 /-- What a call of kind `k` left above the callee's `rsp = p` for the guest frame `cf`:
     the return IP at `[p+104]`, the registers the frame holds from `[p+96]` down, and for `.mid`, the
     guest return pc in the caller's header at `[p+128]`. What it does not hold the callee leaves alone
-    (`FrameSaves.kept_of_runs`). -/
+    (`FrameSaves.kept_of_nearly`). -/
 structure X64Saved (L : X64Site) (m : ZellicX86.Memory) (k : CallKind) (p : Addr)
     (cf : CallFrame) : Prop where
   thunk : L.thunk k (load64 m (p.add 104))
@@ -469,7 +483,7 @@ def Inv (feat : Features) (L : X64Site) : PackedIrState → ZellicX86.State → 
 
 /-- The full block-boundary relation with `n` units of the block debit still to consume. -/
 def X64Rel (feat : Features) (L : X64Site) (s : ZellicX86.State) (st : PackedIrState)
-    (n : Nat) : Prop :=
+    (n : Int) : Prop :=
   X64Boundary s st n ∧ Inv feat L st s
 
 theorem inv_frame {feat : Features} {zones : ZoneMap} {L : X64Site} {st : PackedIrState}

@@ -18,7 +18,7 @@ structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
     PackedSegmentSimSpec host.machine packedSemantics ir sys
   units : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) (pc : Nat),
     (sim s host hsys).endsUnit pc = true
-  nonvacuous : ∀ (s : Site) {sys : SyscallHandler} {vm : VmState}, SiteWf s → RegisterSyscalls sys →
+  nonvacuous : ∀ (s : Site) {sys : SyscallHandler} {vm : VmState}, SiteWf s → RegisterSyscalls sys → UnitsOk vm →
     vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize) →
     vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64 → ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20 →
     art.code.size < 2 ^ 20 → ∃ (host : Host s art ir.version ir.cfg sys) (m : HostedState), Entered host vm m
@@ -30,11 +30,13 @@ structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
     {code : ExitCode} {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel code vm m →
     atCleanReturn s.abi m.1.1 ∧ (code ≠ .syscallAbort → readExitCode s.abi m.1.1 = code.toUInt32) ∧
     (code = .syscallAbort → readExitCode s.abi m.1.1 ≠ 0) ∧ readRemCu s.abi m.1.1 = vm.cu ∧
-    readHaltPc s.abi m.1.1 = vm.pc.toUInt64 ∧ (code = .ok → readRetR0 s.abi m.1.1 = vm.getReg 0)
+    (code ≠ .outOfCompute → readHaltPc s.abi m.1.1 = vm.pc.toUInt64) ∧ (code = .ok → readRetR0 s.abi m.1.1 = vm.getReg 0)
   final : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
     {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel .ok vm m → X64ProgramMem.HostReads s.abi vm.mem m.1.1 ∧ m.2 = .of vm
+  calls : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
+    {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel .outOfCompute vm m → m.2 = .of vm ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w
 
 def SafeImage.ofAdequate {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : SafeImage ir (compileX64 ir plan) :=
-  ⟨A.sim, A.units, A.nonvacuous, A.accepts, A.loads, A.observes, A.final⟩
+  ⟨A.sim, A.units, A.nonvacuous, A.accepts, A.loads, A.observes, A.final, A.calls⟩
 
 end Trjitt.Backend.X64Safe

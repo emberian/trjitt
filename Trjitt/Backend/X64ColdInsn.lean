@@ -79,9 +79,8 @@ structure Ready (arch : X64Arch) {ver : Version} {a : X64Abi} {sys : SyscallHand
   poolIn : off pool < img.size
   tlIn   : off tl < img.size
   tsIn   : off ts < img.size
-  epiIn  : off epi < img.size
   biasLt : bias < 2 ^ 31
-  epil   : ∃ bE, EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)
+  epil   : ∃ bE ooc com, TestedEpiAt img off epi ooc com bE
   loads  : LoadsAt arch H cfg img (off tl)
   stores : StoresAt arch H cfg img (off ts)
 
@@ -98,30 +97,54 @@ theorem pay_back (md rf cu : BitVec 64) : backCu md (payRf md rf) (payCu md cu) 
   · simp only [BitVec.sub_eq_add_neg, BitVec.add_assoc]
   · rfl
 
-/-- What one word leaves: the invariant for the guest's next state, or the caller. -/
+/-- The meter with a unit less. -/
+theorem ofInt_pred (v : Int) : BitVec.ofInt 64 v - 1#64 = BitVec.ofInt 64 (v - 1) := (X64OpSimCall.ofInt_sub64 v 1).symm
+
+/-- What one word leaves: the invariant for the guest's next state, or the caller. The guest has `β` units more than the meter, and `v`
+    is what the meter is worth behind the word: below 0, a store may be refused. -/
 def Stepped (arch : X64Arch) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (p : Nat) (G : List Fact)
-    (E : State) (HL : HostLayout) (md rf cu rd : BitVec 64) (k : Nat) (o : PackedStepOutcome) (s' : State) : Prop :=
-  match o with
+    (E : State) (HL : HostLayout) (md rf cu rd : BitVec 64) (k : Nat) (β v : Int) (o : PackedStepOutcome) (s' : State) : Prop :=
+  (match o with
   | .cont st' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧
       Cold ver cfg arch.profile a img p G E HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md rf cu rd k s'
-  | .halt code vm => HaltRel a code vm s'
-  | _ => False
+  | .halt code vm => Told a β code vm s'
+  | _ => False) ∨ Dead a v s'
 
 theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias k0 kD p G E) {prog : PackedIrProg}
     (hver : prog.version = ver) (hcfg : prog.cfg = cfg) {i : Insn} (hi : RegsIn i) {tok : Token}
     (he : encodeColdInsn ver i = some tok) {st : PackedIrState} (hsz : 11 ≤ st.vm.regs.size) (cold : Bool)
     {k : Nat} {s0 : State}
     (h : Cold ver cfg arch.profile a img p G E HL st.vm.mem (regOf st.vm) st.vm.pc md rf cu rd k s0)
-    (hcu : backCu md rf cu = st.vm.cu.toBitVec) {rd' : BitVec 64} {q : Nat} (hT : TokAt img q tok)
+    {β : Int} (hpos : 1 ≤ st.vm.cu.toInt) (hrng : -2 ^ 62 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β < 2 ^ 63)
+    (hcu : backCu md rf cu = BitVec.ofInt 64 (st.vm.cu.toInt - β)) {rd' : BitVec 64} {q : Nat} (hT : TokAt img q tok)
     (hdec : AtDecode a p s0 off n (coldF HL G (regOf st.vm)) st.vm.pc md rf cu rd' q (unpackColdWord tok.1).opc s) :
-    X64Arch.OReach arch H s (Stepped arch ver cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28))
+    X64Arch.OReach arch H s (Stepped arch ver cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) β (st.vm.cu.toInt - 1 - β)
       (stepOpView prog sys (IrOpView.ofInsn i) st cold)) := by
   subst hver hcfg
-  obtain ⟨P, hE, hG, hGc, C, HC, hpool, htl, hts, hepi, hb, ⟨bE, hem⟩, hLd, hSt⟩ := Rd
+  obtain ⟨P, hE, hG, hGc, C, HC, hpool, htl, hts, hb, ⟨bE, ooc, com, hem⟩, hLd, hSt⟩ := Rd
   obtain ⟨w, lit⟩ := tok
   have hW := hT.word
-  have hpay : ∀ vm' : VmState, vm'.cu = st.vm.cu - 1 → backCu md (payRf md rf) (payCu md cu) = vm'.cu.toBitVec := by
-    intro vm' e; rw [pay_back, hcu, e]; rfl
+  have hpay : ∀ vm' : VmState, vm'.cu = st.vm.cu - 1 →
+      backCu md (payRf md rf) (payCu md cu) = BitVec.ofInt 64 (vm'.cu.toInt - β) := by
+    intro vm' e
+    rw [pay_back, hcu, e, Arm64SliceSim.cu_pred_toInt hpos, ofInt_pred]
+    exact congrArg _ (by omega)
+  have hrg : ∀ vm' : VmState, vm'.cu = st.vm.cu - 1 → -2 ^ 63 ≤ vm'.cu.toInt - β ∧ vm'.cu.toInt - β < 2 ^ 63 := by
+    intro vm' e; rw [e, Arm64SliceSim.cu_pred_toInt hpos]; omega
+  -- a load or store the host refused
+  have lost : ∀ {av : Nat} (hav : av = 14 ∨ av = 15) {s' : State}, (backCu md (payRf md rf) (payCu md cu)).toInt < 0 → (∃ HL', HL'.flatPtr = HL.flatPtr ∧
+      Cold prog.version prog.cfg arch.profile a img p G E HL' st.vm.mem (regOf st.vm) st.vm.pc md (payRf md rf) (payCu md cu) rd'
+        (off (lid n av)) s') → ExecReach arch.profile s' (Dead a (st.vm.cu.toInt - 1 - β)) := by
+    rintro av hav s' hl ⟨HL', -, h1⟩
+    have hb1 := hpay { st.vm with cu := st.vm.cu - 1 } rfl
+    have hb2 := hrg { st.vm with cu := st.vm.cu - 1 } rfl
+    dsimp only at hb1 hb2
+    rw [Arm64SliceSim.cu_pred_toInt hpos] at hb1 hb2
+    rw [hb1, BitVec.toInt_ofInt, Int.bmod_eq_of_le (by omega) (by omega)] at hl
+    refine (av_haltRel (β := β) (vm := { st.vm with cu := st.vm.cu - 1 }) P hE hG hGc HC hav (C.inside 16 (by decide) (by decide)) h1 rfl
+      (hpay _ rfl) (hrg _ rfl) (fun i hi => regOf_num st.vm hi) hb hem).mono fun t ht => ⟨hl, { st.vm with cu := st.vm.cu - 1 }, ?_⟩
+    unfold Told at ht
+    rwa [ite_eq_right (by dsimp only; rw [Arm64SliceSim.cu_pred_toInt hpos]; omega)] at ht
   have i13 := C.inside 13 (by decide) (by decide)
   have i16 := C.inside 16 (by decide) (by decide)
   -- the ALU family
@@ -131,20 +154,21 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
           o = .cont st' ∧ st'.vm.mem = st.vm.mem ∧ regOf st'.vm = upd (regOf st.vm) d.toNat v ∧ st'.vm.pc = st.vm.pc + 1) →
         (aluEval prog.version w32 op imm (regOf st.vm d.toNat) y = none → ∃ vm : VmState, o = .halt .divByZeroOrOverflow vm ∧
           vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ vm.regs = st.vm.regs) →
-      X64Arch.OReach arch H s (Stepped arch prog.version prog.cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) o) := by
+      X64Arch.OReach arch H s (Stepped arch prog.version prog.cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28))
+        β (st.vm.cu.toInt - 1 - β) o) := by
     intro w32 imm op d y hf hd hs hy o hsome hnone
     refine lift_exec (ExecReach.trans (alu_step P hG C h hW hf hd hs hy hdec) fun s1 h1 => ?_)
     cases hv : aluEval prog.version w32 op imm (regOf st.vm d.toNat) y with
     | some v =>
       rw [hv] at h1
       obtain ⟨st', rfl, e1, e2, e3⟩ := hsome v hv
-      refine ExecReach.refl ⟨HL, rfl, ?_⟩
+      refine ExecReach.refl (Or.inl ⟨HL, rfl, ?_⟩)
       rw [e1, e2, e3]; exact h1
     | none =>
       rw [hv] at h1
       obtain ⟨vm, rfl, e1, e2, e3⟩ := hnone hv
       obtain ⟨j, hj, hc⟩ := h1
-      exact div_haltRel P hE hG hGc HC hj i13 hc e1 (hpay vm e2) (fun i hi => by rw [regOf_num vm hi]; unfold regOf; rw [e3]) hb hepi hem
+      refine ExecReach.mono (div_haltRel P hE hG hGc HC hj i13 hc e1 (hpay vm e2) (hrg vm e2) (fun i hi => by rw [regOf_num vm hi]; unfold regOf; rw [e3]) hb hem) fun _ h => Or.inl h
   cases i with
   | alu64Imm op d im =>
     have hd : d.toNat < 11 := hi
@@ -213,7 +237,7 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
     have hW' := hW
     rw [hf] at hW'
     rw [show (unpackColdWord (w, some v).1).opc = coldOpcLddw by rw [show unpackColdWord (w, some v).1 = _ from hf]] at hdec
-    refine lift_exec ((lddw_step P hG C h hW' hd (hT.lit v rfl) hdec).mono fun s1 h1 => ⟨HL, rfl, ?_⟩)
+    refine lift_exec ((lddw_step P hG C h hW' hd (hT.lit v rfl) hdec).mono fun s1 h1 => Or.inl ⟨HL, rfl, ?_⟩)
     have e : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
     exact e ▸ h1
   | endian kd d =>
@@ -222,7 +246,7 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
     have hW' := hW
     rw [hf] at hW'
     rw [show (unpackColdWord (w, lit).1).opc = endTag kd by rw [show unpackColdWord (w, lit).1 = _ from hf]] at hdec
-    refine lift_exec ((endian_step P hG C h hW' hd hdec).mono fun s1 h1 => ⟨HL, rfl, ?_⟩)
+    refine lift_exec ((endian_step P hG C h hW' hd hdec).mono fun s1 h1 => Or.inl ⟨HL, rfl, ?_⟩)
     have e : regOf (st.vm.setReg d (evalEndian kd (regOf st.vm d.toNat))) = upd (regOf st.vm) d.toNat _ := regOf_upd hd hsz _
     exact e ▸ h1
   | ldx wd d r o =>
@@ -232,6 +256,9 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
     rw [hf] at hW'
     rw [show (unpackColdWord (w, lit).1).opc = ldxTag wd ||| coldFlagReg by rw [show unpackColdWord (w, lit).1 = _ from hf]] at hdec
     refine X64Arch.OReach.trans (load_step H P hE hG hGc C htl hLd h hW' hd hr hdec) fun s1 h1 => ?_
+    rcases h1 with h1 | ⟨hl, h1⟩
+    rotate_left
+    · exact lift_exec ((lost (Or.inl rfl) hl h1).mono fun _ h => Or.inr h)
     simp only [IrOpView.ofInsn, stepOpView]
     cases hv : st.vm.mem.loadWithCfg prog.cfg wd (coldAddr (regOf st.vm) r.toNat o) with
     | some v =>
@@ -239,12 +266,13 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
       obtain ⟨HL', hflat, h1⟩ := h1
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } r + sextInt64 o.toInt) = some v from hv]
       have e : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
-      exact X64Arch.OReach.refl ⟨HL', hflat, e ▸ h1⟩
+      exact X64Arch.OReach.refl (Or.inl ⟨HL', hflat, e ▸ h1⟩)
     | none =>
       rw [hv] at h1
       obtain ⟨HL', -, h1⟩ := h1
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } r + sextInt64 o.toInt) = none from hv]
-      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inl rfl) i16 h1 rfl (hpay _ rfl) (fun i hi => regOf_num st.vm hi) hb hepi hem)
+      refine X64Arch.OReach.mono (P := fun s' => Told a β _ _ s') ?_ fun _ h => Or.inl h
+      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inl rfl) i16 h1 rfl (hpay _ rfl) (hrg _ rfl) (fun i hi => regOf_num st.vm hi) hb hem)
   | stx wd d r o =>
     obtain ⟨hd, hr⟩ : d.toNat < 11 ∧ r.toNat < 11 := hi
     have hf := fields_stx (by omega) (by omega) he
@@ -255,17 +283,21 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
       (by rw [show unpackColdWord (w, lit).1 = _ from hf]) hd (fun _ => by rw [show unpackColdWord (w, lit).1 = _ from hf]; exact hr)
       (by rw [show unpackColdWord (w, lit).1 = _ from hf]; unfold rhsOf; dsimp only; rw [ht.2, ite_eq_right (by decide)]) hdec)
       fun s1 h1 => ?_
+    rcases h1 with h1 | ⟨hl, h1⟩
+    rotate_left
+    · exact lift_exec ((lost (Or.inr rfl) hl h1).mono fun _ h => Or.inr h)
     simp only [IrOpView.ofInsn, stepOpView]
     cases hv : st.vm.mem.storeWithCfg prog.cfg wd (coldAddr (regOf st.vm) d.toNat o) (regOf st.vm r.toNat) with
     | some m' =>
       rw [hv] at h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (VmState.getReg { st.vm with cu := st.vm.cu - 1 } r) = some m' from hv]
-      exact X64Arch.OReach.refl h1
+      exact X64Arch.OReach.refl (Or.inl h1)
     | none =>
       rw [hv] at h1
       obtain ⟨HL', -, h1⟩ := h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (VmState.getReg { st.vm with cu := st.vm.cu - 1 } r) = none from hv]
-      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inr rfl) i16 h1 rfl (hpay _ rfl) (fun i hi => regOf_num st.vm hi) hb hepi hem)
+      refine X64Arch.OReach.mono (P := fun s' => Told a β _ _ s') ?_ fun _ h => Or.inl h
+      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inr rfl) i16 h1 rfl (hpay _ rfl) (hrg _ rfl) (fun i hi => regOf_num st.vm hi) hb hem)
   | stImm wd d o im =>
     have hd : d.toNat < 11 := hi
     have hf := fields_stImm (by omega) he
@@ -276,17 +308,21 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
         rw [show unpackColdWord (w, lit).1 = _ from hf] at hne; exact absurd (by simpa using ht.2) hne)
       (by rw [show unpackColdWord (w, lit).1 = _ from hf]; unfold rhsOf; dsimp only; rw [ht.2, ite_eq_left rfl]) hdec)
       fun s1 h1 => ?_
+    rcases h1 with h1 | ⟨hl, h1⟩
+    rotate_left
+    · exact lift_exec ((lost (Or.inr rfl) hl h1).mono fun _ h => Or.inr h)
     simp only [IrOpView.ofInsn, stepOpView]
     cases hv : st.vm.mem.storeWithCfg prog.cfg wd (coldAddr (regOf st.vm) d.toNat o) (sext32To64 im) with
     | some m' =>
       rw [hv] at h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (sext32To64 im) = some m' from hv]
-      exact X64Arch.OReach.refl h1
+      exact X64Arch.OReach.refl (Or.inl h1)
     | none =>
       rw [hv] at h1
       obtain ⟨HL', -, h1⟩ := h1
       rw [show st.vm.mem.storeWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } d + sextInt64 o.toInt) (sext32To64 im) = none from hv]
-      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inr rfl) i16 h1 rfl (hpay _ rfl) (fun i hi => regOf_num st.vm hi) hb hepi hem)
+      refine X64Arch.OReach.mono (P := fun s' => Told a β _ _ s') ?_ fun _ h => Or.inl h
+      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inr rfl) i16 h1 rfl (hpay _ rfl) (hrg _ rfl) (fun i hi => regOf_num st.vm hi) hb hem)
   | _ => exact absurd he (by simp [encodeColdInsn])
 
 #trjitt_verify_axioms insn_step

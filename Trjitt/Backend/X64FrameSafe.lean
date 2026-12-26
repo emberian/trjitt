@@ -1,15 +1,13 @@
-import Trjitt.Backend.X64ColdOocSim
+import Trjitt.Backend.X64ColdOoc
 import Trjitt.Backend.X64RunSlots
 import Trjitt.Ir.FrameBounds
 
 /-!
-# Frame loads of an underfunded block succeed
+# Frame loads succeed
 
-`pure_block_ooc` asks that the frame loads of a block succeed from the frame at its entry
-(`X64ColdOoc.FrameSafe`), since a block that cannot pay never runs them natively. The host contract
-gives that: `framePos_of_reach` puts `r10` a whole frame inside the stack at every reachable state of a
-fixed-frame program, and `frameSafe_of_pos` turns it into the hypothesis. `pure_block_ooc_framed` is
-`pure_block_ooc` with the hypothesis discharged.
+A guest that is sent out of a block for want of units never runs the block's frame loads natively, so they must not fault
+(`X64ColdOoc.FrameSafe`). The host contract gives that: `framePos_of_reach` puts `r10` a whole frame inside the stack at every reachable
+state of a fixed-frame program, and `frameSafe_of_pos` turns it into the hypothesis.
 -/
 
 namespace Trjitt.Backend.X64ColdOoc
@@ -71,8 +69,7 @@ theorem frameSafe_of_pos {p : PackedIrProg} (hp : Ir.FrameSafe p) (hg : p.cfg.en
     (by simp only [frameFits, Bool.and_eq_true, decide_eq_true_eq]; exact ⟨h3, h4⟩) hv hF.lo hF.hi
   rw [load_stack hg h]; rfl
 
-/-- The invariant of the straight-line slots has both facts `frameSafe_of_pos` asks of the state: a block
-    entered from `compiled_block_run` needs nothing else for its out-of-compute path. -/
+/-- The invariant of the straight-line slots has both facts `frameSafe_of_pos` asks of the state. -/
 theorem frameSafe_of_runInv {ver : Version} {cfg : AgaveConfig} {feat : ZellicX86.Features} {env : HostEnv}
     {L : X64Site} {top : Nat} {p : PackedIrProg} (hp : Ir.FrameSafe p) (hg : p.cfg.enableStackFrameGaps = false)
     {st : PackedIrState} {t : ZellicX86.State} (h : RunInv ver cfg feat env L top true p.cfg.stackFrameSize st t)
@@ -82,40 +79,8 @@ theorem frameSafe_of_runInv {ver : Version} {cfg : AgaveConfig} {feat : ZellicX8
   have hv : st.vm.mem.stack.vaddr = stackBase := hM.mapped.flat_vaddr .stack (by decide)
   exact ⟨hv, frameSafe_of_pos hp hg hv (h.frame rfl) he⟩
 
-/-- **An underfunded entry into a pure block, with nothing assumed of its frame loads**: `pure_block_ooc` for
-    a fixed-frame program whose current frame lies in the stack. -/
-theorem pure_block_ooc_framed {a : X64Abi} {ir : PackedIrProg} {arch : X64Arch} (cfgS : CfgSummary)
-    (hir : PackedIrWf ir) (h : DriverFits ir (buildMachPlan ir cfgS)) {i : Nat}
-    (hi : i < (buildMachPlan ir cfgS).blocks.size)
-    (hpure : isPureFixedSlotOocBlock ir (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat
-      (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat = true)
-    (hcost : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat =
-      (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat - (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat)
-    (hinner : ∀ pc, (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat ≤ pc →
-      pc + 1 < (buildMachPlan ir cfgS).blocks[i]!.endPc.toNat → Inner (ir.getSlot pc))
-    (hc31 : (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat < 2 ^ 31)
-    {vmE : VmState} {cfg : AgaveConfig} {bias : Nat} {ret : Nat → Addr → Prop}
-    {thunk : CallKind → Addr → Prop} (sys : SyscallHandler) {st : PackedIrState}
-    {ms : X64Arch.MachineState} (hwf : AbiWf a) (hroom : StackRoom a cfg)
-    (himg : (compileX64 ir (buildMachPlan ir cfgS)).code.size ≤ a.codeLen)
-    (hpc : st.vm.pc = (buildMachPlan ir cfgS).blocks[i]!.startPc.toNat)
-    (hcold : st.coldMidBlock = false)
-    (hunder : st.vm.cu.toInt < (buildMachPlan ir cfgS).blocks[i]!.blockMaxCu.toNat)
-    (hp : Ir.FrameSafe ir) (hg : ir.cfg.enableStackFrameGaps = false)
-    (hv : st.vm.mem.stack.vaddr = stackBase) (hF : FramePos ir.cfg.stackFrameSize st)
-    (hb : Between arch.profile a (compileX64 ir (buildMachPlan ir cfgS)).code ir.version cfg vmE
-      bias ret thunk (doorAt ir (buildMachPlan ir cfgS) i) st 0 ms.1) :
-    ∃ vm, Doomed ir sys st vm ∧
-      ∃ k t, 1 ≤ k ∧ StepN arch.machine k ms t ∧ X64WholeSim.Observed a .outOfCompute vm t.1 := by
-  have hf := fixedIds_lt h
-  have hcov := (buildMachPlan_wf ir cfgS hir (by unfold fixedIds at hf; omega)).blocks_cov _ (Array.getElem_mem_toList hi)
-  rw [← getElem!_pos _ i hi] at hcov
-  exact pure_block_ooc cfgS hir h hi hpure hcost hinner hc31 sys hwf hroom himg hpc hcold hunder
-    (frameSafe_of_pos hp hg hv hF (by omega)) hb
-
 #trjitt_verify_axioms framePos_of_reach
 #trjitt_verify_axioms frameSafe_of_pos
 #trjitt_verify_axioms frameSafe_of_runInv
-#trjitt_verify_axioms pure_block_ooc_framed
 
 end Trjitt.Backend.X64ColdOoc

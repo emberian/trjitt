@@ -117,8 +117,20 @@ theorem walk_blockIn (B i : Nat) (s : EmitState) : Walk B s (blockIn ir inp i s)
 /-- Facts about a state of the hot loop that need no size bound. -/
 structure HotOk (s : EmitState) (body : Option UInt32) : Prop where
   targets  : s.targets = drvTargets ir inp
-  proBase  : proBound ir inp ≤ s.targetOffs.size
-  bodyPro  : ∀ id, body = some id → Small s → DynId (proBound ir inp) s id
+  doorBase : doorBound ir inp ≤ s.targetOffs.size
+  bodyDoor : ∀ id, body = some id → Small s → DynId (doorBound ir inp) s id
+
+variable {ir inp} in
+theorem HotOk.proBase {s : EmitState} {body : Option UInt32} (h : HotOk ir inp s body) :
+    proBound ir inp ≤ s.targetOffs.size := by
+  have := h.doorBase; unfold doorBound at this; omega
+
+variable {ir inp} in
+theorem HotOk.bodyPro {s : EmitState} {body : Option UInt32} (h : HotOk ir inp s body) :
+    ∀ id, body = some id → Small s → DynId (proBound ir inp) s id := fun id hb hS => by
+  have h1 := h.bodyDoor id hb hS
+  have hle : proBound ir inp ≤ doorBound ir inp := by unfold doorBound; omega
+  exact ⟨Nat.le_trans hle h1.1, h1.2⟩
 
 variable {ir inp} in
 theorem HotOk.base {s : EmitState} {body : Option UInt32} (h : HotOk ir inp s body) :
@@ -225,10 +237,10 @@ theorem walk_block (i : Nat) (h : HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
 
 theorem hotStart_ok : HotOk ir inp (hotStart ir inp) none where
   targets := rfl
-  proBase := by
-    change _ ≤ (Array.replicate (proBound ir inp) (0 : UInt32)).size
+  doorBase := by
+    change _ ≤ (Array.replicate (doorBound ir inp) (0 : UInt32)).size
     rw [Array.size_replicate]; exact Nat.le_refl _
-  bodyPro := fun _ h => by cases h
+  bodyDoor := fun _ h => by cases h
 
 theorem hot_ok : ∀ i, HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
   | 0 => hotStart_ok ir inp
@@ -241,7 +253,7 @@ theorem hot_ok : ∀ i, HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
     have w3 := walk_block ir inp i h
     have hle : (est ir inp i).targetOffs.size ≤ (hot ir inp (i + 1)).1.targetOffs.size := by
       have := w3.size; rw [mark_size] at this; exact Nat.le_trans w2.size this
-    refine ⟨?_, Nat.le_trans h.proBase (Nat.le_trans w1.size hle), fun id hid hS => ?_⟩
+    refine ⟨?_, Nat.le_trans h.doorBase (Nat.le_trans w1.size hle), fun id hid hS => ?_⟩
     · rw [w3.targets, markTargetHere_targets, w2.targets, w1.targets, h.targets]
     · change (routeAt ir inp i (hot ir inp i).1).map Prod.fst = some id at hid
       unfold routeAt at hid
@@ -250,7 +262,7 @@ theorem hot_ok : ∀ i, HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
       · rename_i hr
         cases hid
         simp only [hr, ↓reduceIte] at hle
-        exact dynId_alloc_ge ir inp h.targets h.proBase (by rw [alloc_size] at hle; exact hle) hS
+        exact dynId_alloc_ge ir inp h.targets h.doorBase (by rw [alloc_size] at hle; exact hle) hS
       · cases hid
 
 theorem walk_labelSt (i : Nat) : Walk (fixedIds ir inp) (est ir inp i) (labelSt ir inp i) :=
@@ -276,7 +288,7 @@ theorem hotStart_good (hS : Small (hotStart ir inp)) :
     Good (fixedIds ir inp) (hotStart ir inp) := by
   have hg : Grew (CodeBuf.emptyWithCapacity 0 0 0) (hotStart ir inp).cb := by
     unfold hotStart; dsimp only; infer_instance
-  have ho : (hotStart ir inp).targetOffs = Array.replicate (proBound ir inp) 0 := rfl
+  have ho : (hotStart ir inp).targetOffs = Array.replicate (doorBound ir inp) 0 := rfl
   have noStub : ∀ (k : SharedStub) (v : UInt32), (hotStart ir inp).sharedStubs[k]? ≠ some v := fun k v hv => by
     change (({} : Std.HashMap SharedStub UInt32))[k]? = some v at hv
     rw [Std.HashMap.getElem?_empty] at hv
@@ -293,44 +305,38 @@ theorem hotStart_good (hS : Small (hotStart ir inp)) :
   · exact absurd hd (Array.not_mem_empty d)
   · exact absurd hv (noStub k v)
 
-/-! ## Cold descriptors and stubs -/
+/-! ## Cold deopts, doors and stubs -/
 
 theorem deoptW : Walk (fixedIds ir inp) (sHot ir inp) (sDeopt ir inp) := walk_deoptPhase _ ir inp _
 
-/-- One descriptor binds its own label and nothing else below `fixedIds`. -/
-theorem walkM_ooc (i : Nat) : WalkM (fixedIds ir inp) (· = (oocId ir inp i).toNat)
-    (sOoc ir inp i) (sOoc ir inp (i + 1)) :=
-  (walkM_label _ _ _).trans (walk_emitX64ColdOocDesc _ ir inp.info _ _ _).toM
+/-- Behind the deopt slices, up to the trap stubs, only the depth-fault label is bound. -/
+theorem doorBound_le_sMid : doorBound ir inp ≤ (sMid ir inp).1.targetOffs.size := by
+  have h1 := (hot_ok ir inp inp.headers.size).doorBase
+  have h2 := (deoptW ir inp).size
+  have h3 := (walk_midPhase 0 ir inp (sDeopt ir inp)).size
+  unfold sHot at h2; unfold sMid; omega
 
-theorem oocW (i : Nat) : ∀ d, WalkM (fixedIds ir inp)
-    (fun t => ∃ k, i ≤ k ∧ k < i + d ∧ t = (oocId ir inp k).toNat) (sOoc ir inp i)
-      (sOoc ir inp (i + d))
-  | 0 => (Walk.refl _ _).toM
-  | d + 1 => ((oocW i d).mono fun t ⟨k, h1, h2, h3⟩ => ⟨k, h1, by omega, h3⟩).trans
-      ((walkM_ooc ir inp (i + d)).mono fun t ht => ⟨i + d, by omega, by omega, ht⟩)
-
-/-- Behind the descriptors, up to the trap stubs, only the depth-fault label is bound. -/
 theorem exitW : WalkM (fixedIds ir inp) (· = (drvTargets ir inp).directDepthFault.toNat)
-    (sOoc ir inp inp.info.coldOocDescs.size) (sExit ir inp) := by
-  have h1 := (walk_midPhase (fixedIds ir inp) ir inp (sOoc ir inp inp.info.coldOocDescs.size)).trans
-    (walk_sharedStubs _ (sMid ir inp).1)
+    (sDeopt ir inp) (sExit ir inp) := by
+  have h1 := ((walk_midPhase (fixedIds ir inp) ir inp (sDeopt ir inp)).trans
+    (walk_doorsPhase (fixedIds ir inp) ir inp (sMid ir inp).1 (by unfold proBound; omega) (doorBound_le_sMid ir inp))).trans
+    (walk_sharedStubs _ ir inp (sDoors ir inp).1)
   have h2 : Walk (fixedIds ir inp)
-      (((stubList (sMid ir inp).1).foldl (fun s kt => sharedNext kt.1 kt.2 s)
-        (sMid ir inp).1).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
+      (((stubList (sDoors ir inp).1).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s)
+        (sDoors ir inp).1).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
     unfold sShared sharedPhase; dsimp only; infer_instance
   exact ((h1.toM.trans (walkM_label _ _ _)).trans h2.toM).trans (walk_exitPhase _ ir inp _).toM
 
 /-- The same, up to the shared code. -/
 theorem restW : WalkM (fixedIds ir inp) (· = (drvTargets ir inp).directDepthFault.toNat)
-    (sOoc ir inp inp.info.coldOocDescs.size) (sFault ir inp) :=
+    (sDeopt ir inp) (sFault ir inp) :=
   (exitW ir inp).trans (walk_faultPhase _ ir inp _).toM
 
 /-- Every phase in front of the shared code. -/
 theorem frontW : WalkM (fixedIds ir inp) (fun _ => True) (hotStart ir inp) (sFault ir inp) := by
   have h1 := (hotW ir inp 0 inp.headers.size).mono (N := fun _ => True) fun _ _ => trivial
-  have h2 := (oocW ir inp 0 inp.info.coldOocDescs.size).mono (N := fun _ => True) fun _ _ => trivial
-  rw [Nat.zero_add] at h1 h2
-  exact ((h1.trans (deoptW ir inp).toM).trans h2).trans
+  rw [Nat.zero_add] at h1
+  exact (h1.trans (deoptW ir inp).toM).trans
     ((restW ir inp).mono fun _ _ => trivial)
 
 /-! ## The ids of the prologues (`proBound`) -/
@@ -339,7 +345,7 @@ theorem hotStart_good_pro (hS : Small (hotStart ir inp)) :
     Good (proBound ir inp) (hotStart ir inp) := by
   have hg : Grew (CodeBuf.emptyWithCapacity 0 0 0) (hotStart ir inp).cb := by
     unfold hotStart; dsimp only; infer_instance
-  have ho : (hotStart ir inp).targetOffs = Array.replicate (proBound ir inp) 0 := rfl
+  have ho : (hotStart ir inp).targetOffs = Array.replicate (doorBound ir inp) 0 := rfl
   have noStub : ∀ (k : SharedStub) (v : UInt32), (hotStart ir inp).sharedStubs[k]? ≠ some v := fun k v hv => by
     change (({} : Std.HashMap SharedStub UInt32))[k]? = some v at hv
     rw [Std.HashMap.getElem?_empty] at hv
@@ -435,26 +441,121 @@ theorem hotW_pro (i : Nat) : ∀ d, WalkM (proBound ir inp)
   | d + 1 => ((hotW_pro i d).mono fun t ⟨k, h1, h2, h3⟩ => ⟨k, h1, by omega, h3⟩).trans
       ((walkM_block_pro ir inp (i + d)).mono fun t ht => ⟨i + d, by omega, by omega, ht⟩)
 
-theorem oocW_pro (i : Nat) : ∀ d, WalkM (proBound ir inp)
-    (fun t => ∃ k, i ≤ k ∧ k < i + d ∧ t = (oocId ir inp k).toNat) (sOoc ir inp i)
-      (sOoc ir inp (i + d))
-  | 0 => (Walk.refl _ _).toM
-  | d + 1 => ((oocW_pro i d).mono fun t ⟨k, h1, h2, h3⟩ => ⟨k, h1, by omega, h3⟩).trans
-      (((walkM_label (B := proBound ir inp) _ _).trans
-        (walk_emitX64ColdOocDesc (proBound ir inp) ir inp.info _ _ _).toM).mono fun t ht =>
-        ⟨i + d, by omega, by omega, ht⟩)
-
 theorem restW_pro : WalkM (proBound ir inp) (· = (drvTargets ir inp).directDepthFault.toNat)
-    (sOoc ir inp inp.info.coldOocDescs.size) (sFault ir inp) := by
-  have h1 := (walk_midPhase (proBound ir inp) ir inp (sOoc ir inp inp.info.coldOocDescs.size)).trans
-    (walk_sharedStubs _ (sMid ir inp).1)
+    (sDeopt ir inp) (sFault ir inp) := by
+  have h1 := ((walk_midPhase (proBound ir inp) ir inp (sDeopt ir inp)).trans
+    (walk_doorsPhase (proBound ir inp) ir inp (sMid ir inp).1 (Nat.le_refl _) (doorBound_le_sMid ir inp))).trans
+    (walk_sharedStubs _ ir inp (sDoors ir inp).1)
   have h2 : Walk (proBound ir inp)
-      (((stubList (sMid ir inp).1).foldl (fun s kt => sharedNext kt.1 kt.2 s)
-        (sMid ir inp).1).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
+      (((stubList (sDoors ir inp).1).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s)
+        (sDoors ir inp).1).markTargetHere (drvTargets ir inp).directDepthFault) (sShared ir inp) := by
     unfold sShared sharedPhase; dsimp only; infer_instance
   exact (((h1.toM.trans (walkM_label (B := proBound ir inp) _ _)).trans h2.toM).trans
     (walk_exitPhase (proBound ir inp) ir inp _).toM).trans
     (walk_faultPhase (proBound ir inp) ir inp _).toM
+
+
+/-! ## The ids behind the doors (`doorBound`) -/
+
+theorem hotStart_good_door (hS : Small (hotStart ir inp)) :
+    Good (doorBound ir inp) (hotStart ir inp) := by
+  have hg : Grew (CodeBuf.emptyWithCapacity 0 0 0) (hotStart ir inp).cb := by
+    unfold hotStart; dsimp only; infer_instance
+  have ho : (hotStart ir inp).targetOffs = Array.replicate (doorBound ir inp) 0 := rfl
+  have noStub : ∀ (k : SharedStub) (v : UInt32), (hotStart ir inp).sharedStubs[k]? ≠ some v := fun k v hv => by
+    change (({} : Std.HashMap SharedStub UInt32))[k]? = some v at hv
+    rw [Std.HashMap.getElem?_empty] at hv
+    cases hv
+  refine ⟨rfl, (hotStart_ok ir inp).doorBase, (hg.ext hS.2 (CodeBufFixupsWf.emptyWithCapacity 0 0 0)).2,
+    fun i hi => ?_, ⟨fun d hd => ?_, fun d hd => ?_, fun d hd => ?_, fun k v hv => ?_, List.Pairwise.nil,
+      List.Pairwise.nil, fun e he => absurd he (Array.not_mem_empty e), fun k _ v hv => absurd hv (noStub k v),
+      fun k v hv => absurd hv (noStub k v), fun k v hv => absurd hv (noStub k v)⟩⟩
+  · rw [ho, Array.size_replicate] at hi
+    rw [ho, getElem!_pos _ i (by rw [Array.size_replicate]; exact hi), Array.getElem_replicate]
+    exact valid_zero _
+  · exact absurd hd (Array.not_mem_empty d)
+  · exact absurd hd (Array.not_mem_empty d)
+  · exact absurd hd (Array.not_mem_empty d)
+  · exact absurd hv (noStub k v)
+
+theorem walk_block_door (i : Nat) (h : HotOk ir inp (hot ir inp i).1 (hot ir inp i).2) :
+    Walk (doorBound ir inp) ((labelSt ir inp i).markTargetHere (inp.block i).startPc)
+      (hot ir inp (i + 1)).1 := by
+  have w1 : Walk (fixedIds ir inp) (hot ir inp i).1 (est ir inp i) := walk_blockIn ir inp _ i _
+  have w2 : Walk (fixedIds ir inp) (est ir inp i) (labelSt ir inp i) := walk_labelSt ir inp i
+  have hT : (est ir inp i).targets = drvTargets ir inp := w1.targets.trans h.targets
+  have hsz : (hot ir inp i).1.targetOffs.size ≤ (labelSt ir inp i).targetOffs.size :=
+    Nat.le_trans w1.size w2.size
+  change Walk _ _ (hotNext ir inp i (hot ir inp i)).1
+  unfold hotNext
+  dsimp only
+  rw [emitX64Block_split]
+  have hbody : BodyAt (doorBound ir inp)
+      ((labelSt ir inp i).markTargetHere (inp.block i).startPc) (hot ir inp i).2 := by
+    intro id hid hS _
+    have hS' := small_mark hS
+    exact (h.bodyDoor id hid ((w1.trans w2).small hS')).mono (by rw [mark_size]; exact hsz)
+  have hopen : Walk (doorBound ir inp) ((labelSt ir inp i).markTargetHere (inp.block i).startPc)
+      (blockOpen ir (hotPlan inp) (est ir inp i) (clearAt ir inp i) (inp.block i).startPc (proIdAt ir inp i)) := by
+    unfold blockOpen
+    dsimp only
+    cases hc : clearAt ir inp i == 0 with
+    | true => simp only [↓reduceIte, labelSt]; infer_instance
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hd : DynAt (doorBound ir inp)
+          ((labelSt ir inp i).markTargetHere (inp.block i).startPc)
+          (est ir inp i).allocTarget.2 := by
+        refine ⟨fun hS _ => ?_⟩
+        refine dynId_alloc_ge ir inp hT (Nat.le_trans h.doorBase w1.size) ?_ hS
+        rw [mark_size]
+        unfold labelSt blockHead
+        simp only [hc, Bool.false_eq_true, ↓reduceIte]
+        cases proIdAt ir inp i <;> simp only [withCb_tasks, mark_size, alloc_size] <;> omega
+      haveI := hd.all
+      change Walk _ _ ((clearWindows (((labelSt ir inp i).markTargetHere _).withCb _) _).markTargetHere _)
+      infer_instance
+  exact walk_blockRest (h := hopen) ir _ _ _ _ _ _ _ _ _ hbody
+
+theorem walkM_labelSt_door (i : Nat) :
+    WalkM (doorBound ir inp) (fun t => ∃ pid, proIdAt ir inp i = some pid ∧ t = pid.toNat)
+      (est ir inp i) (labelSt ir inp i) := by
+  unfold labelSt blockHead
+  dsimp only
+  cases hp : proIdAt ir inp i with
+  | none =>
+    dsimp only
+    exact (inferInstance : Walk (doorBound ir inp) _ _).toM
+  | some pid =>
+    dsimp only
+    cases clearAt ir inp i == 0 with
+    | true =>
+      simp only [↓reduceIte]
+      exact ((walkM_label (B := doorBound ir inp) (est ir inp i) pid).trans
+        (inferInstance : Walk (doorBound ir inp) _ _).toM).mono fun _ h => ⟨pid, rfl, h⟩
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have w1 : Walk (doorBound ir inp) (est ir inp i)
+          ((est ir inp i).allocTarget.1.withCb fun b => emitJmpRelaxFixup b (est ir inp i).allocTarget.2) :=
+        inferInstance
+      exact ((w1.toM.trans (walkM_label (B := doorBound ir inp) _ pid)).trans
+        (inferInstance : Walk (doorBound ir inp) _ _).toM).mono fun _ h => ⟨pid, rfl, h⟩
+
+theorem walkM_block_door (i : Nat) :
+    WalkM (doorBound ir inp)
+      (fun t => t = (inp.block i).startPc.toNat ∨ ∃ pid, proIdAt ir inp i = some pid ∧ t = pid.toNat)
+      (hot ir inp i).1 (hot ir inp (i + 1)).1 :=
+  ((((walk_blockIn ir inp _ i _).toM.trans (walkM_labelSt_door ir inp i)).mono fun _ h => Or.inr h).trans
+    ((walkM_label (B := doorBound ir inp) _ _).mono fun _ h => Or.inl h)).trans
+    (walk_block_door ir inp i (hot_ok ir inp i)).toM
+
+theorem hotW_door (i : Nat) : ∀ d, WalkM (doorBound ir inp)
+    (fun t => ∃ k, i ≤ k ∧ k < i + d ∧
+      (t = (inp.block k).startPc.toNat ∨ ∃ pid, proIdAt ir inp k = some pid ∧ t = pid.toNat))
+    (hot ir inp i).1 (hot ir inp (i + d)).1
+  | 0 => (Walk.refl _ _).toM
+  | d + 1 => ((hotW_door i d).mono fun t ⟨k, h1, h2, h3⟩ => ⟨k, h1, by omega, h3⟩).trans
+      ((walkM_block_door ir inp (i + d)).mono fun t ht => ⟨i + d, by omega, by omega, ht⟩)
 
 end Chain
 
@@ -462,7 +563,6 @@ end Chain
 #trjitt_verify_axioms hot_ok
 #trjitt_verify_axioms hotW
 #trjitt_verify_axioms hotStart_good
-#trjitt_verify_axioms oocW
 #trjitt_verify_axioms exitW
 #trjitt_verify_axioms restW
 #trjitt_verify_axioms frontW

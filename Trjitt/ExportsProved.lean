@@ -27,13 +27,14 @@ structure Reads (e : UInt32) (c : Int64) (h r : UInt64) (code : ExitCode) (vm : 
   exit   : code ≠ .syscallAbort → e = code.toUInt32
   abort  : code = .syscallAbort → e ≠ 0
   cu     : c = vm.cu
-  haltPc : h = vm.pc.toUInt64
+  /-- A run that ends for want of units is told no place. -/
+  haltPc : code ≠ .outOfCompute → h = vm.pc.toUInt64
   r0     : code = .ok → r = vm.getReg 0
 
 theorem Reads.of_obs {e : UInt32} {c : Int64} {h r : UInt64} {code : ExitCode} {v w : VmState} (R : Reads e c h r code v) (o : Trjitt.EndToEnd.VmExitObsEq code v w) :
     Reads e c h r code w := by
   obtain ⟨o1, o2, -, -, o3⟩ := o
-  exact ⟨R.exit, R.abort, R.cu.trans o2, by rw [← o1]; exact R.haltPc, fun k => (R.r0 k).trans (o3 k)⟩
+  exact ⟨R.exit, R.abort, R.cu.trans o2, fun hc => by rw [← o1]; exact R.haltPc hc, fun k => (R.r0 k).trans (o3 k)⟩
 
 /-- A text and what it verifies to. -/
 structure Text where
@@ -52,11 +53,8 @@ variable (T : Text) (o : OptPreset)
 /-- The program the backends get. -/
 abbrev Text.ir : PackedIrProg := o.pass.run (liftVerifiedProgramWithRaw T.prog T.text)
 
-theorem Text.wf : TargetIrWf (T.ir o) := by
-  have h := verifyProgramWithConfig_targetIrWf _ _ _ _ T.hcfg _ T.ok T.small
-  cases o with
-  | full => exact optimizePackedFusedFull_targetIrWf _ h (fresh_lifted T.prog T.text)
-  | quick => exact optimizePackedQuick_targetIrWf _ h (fresh_lifted T.prog T.text)
+theorem Text.wf : TargetIrWf (T.ir o) :=
+  optPreset_targetIrWf o _ (verifyProgramWithConfig_targetIrWf _ _ _ _ T.hcfg _ T.ok T.small) (fresh_lifted T.prog T.text)
 
 theorem Text.header : (T.ir o).version = T.ver ∧ (T.ir o).cfg = T.cfg ∧ (T.ir o).entryPc = T.prog.entryPc := by
   obtain ⟨h1, h2, -, -⟩ := verifyProgramWithConfig_raw_operandOk T.ok
@@ -85,12 +83,13 @@ theorem Text.runs {sys : SyscallHandler} (hsys : TargetSyscallWf sys) {fuel : Na
   | cont _ => exact fun h => h.elim
   | halt c v => rintro ⟨rfl, hs⟩; exact ⟨v, rfl, hs⟩
 
-/-- It leaves the same return data. -/
-theorem Text.returns {sys : SyscallHandler} (hsys : TargetSyscallWf sys) (hq : SyscallsMetered sys) {fuel : Nat} {vm vmF v : VmState} (h : T.Starts vm)
-    (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt .ok vmF) (hv : packedSemantics.runFuel (T.ir o) sys fuel vm = .halt .ok v) : HostSide.of v = .of vmF := by
-  have e : packedSemantics.runFuel (liftVerifiedProgramWithRaw T.prog T.text) sys fuel vm = .halt .ok vmF :=
+/-- It leaves the same return data, after `ok` and when the units ran out. -/
+theorem Text.returns {sys : SyscallHandler} (hsys : TargetSyscallWf sys) (hq : SyscallsMetered sys) {fuel : Nat} {vm vmF v : VmState} {code : ExitCode}
+    (hk : ReturnData.Asked code) (h : T.Starts vm)
+    (hrun : Sbpf.runFuel T.prog sys fuel vm = .halt code vmF) (hv : packedSemantics.runFuel (T.ir o) sys fuel vm = .halt code v) : HostSide.of v = .of vmF := by
+  have e : packedSemantics.runFuel (liftVerifiedProgramWithRaw T.prog T.text) sys fuel vm = .halt code vmF :=
     (verifyProgramWithConfig_liftWithRaw_eq_sbpf _ _ _ _ _ T.ok (by have := T.small; omega) sys fuel vm).trans hrun
-  exact HostSide.of_eq (ReturnData.same_side (fun s hs => o.pass.sound (liftVerifiedProgramWithRaw T.prog T.text) s hs fuel vm ⟨h.regs, h.pc, h.frames⟩) hsys.pcWf hq hv e)
+  exact HostSide.of_eq (ReturnData.same_side (fun s hs => o.pass.sound (liftVerifiedProgramWithRaw T.prog T.text) s hs fuel vm ⟨h.regs, h.pc, h.frames⟩) hsys.pcWf hq hk hv e)
 
 end
 
@@ -102,7 +101,8 @@ abbrev planFor (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.
 
 /-- **x86-64.** A host that meets the contract calls the image on any state the program may start in. After some number of steps it is back behind the call and
     reads what the interpreter computes. The other case is a step bound that ran out before the units did. `order` is any layout hint.
-    After `ok` the program's final memory is in the caller's hands, accounts included, and the return data on the host's side. -/
+    After `ok` the program's final memory is in the caller's hands, accounts included, and the return data on the host's side. A run that ends for want of units
+    leaves on the host's side what the interpreter's own system calls left there, unless a handler itself ends runs that way. -/
 theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
     {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : X64AdequacyBundle.Host s (compileFor 2 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
@@ -111,7 +111,8 @@ theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode 
     (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
       Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1) (X64Adequacy.readHaltPc s.abi m'.1.1)
         (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF ∧
-      (code = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem m'.1.1 ∧ m'.2 = .of vmF)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
+      (code = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem m'.1.1 ∧ m'.2 = .of vmF) ∧
+      (code = .outOfCompute → SyscallsMetered sys → m'.2 = .of vmF ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   have A : X64Safe.SafeImage (T.ir o) (compileFor 2 order (T.ir o) (planFor (T.ir o))) := by
     rw [compileFor_x64] at hcode ⊢
     exact X64Safe.safeImage order (T.wf o) (T.canon o) hcode
@@ -125,10 +126,11 @@ theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode 
   intro host hm
   rcases packedSegmentSim_whole_run (A.sim s host hsys) fuel vm m (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
-    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs, fun e hq => ?_⟩
-    subst e
+    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs, fun e hq => ?_, fun e hq => ?_⟩ <;> subst e
+    rotate_left
+    · exact (A.calls s host hsys hh).imp_left fun h => h.trans (T.returns o hsys hq (.inr rfl) hvm hrun hv)
     obtain ⟨f1, f2⟩ := A.final s host hsys hh
-    exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq hvm hrun hv)⟩
+    exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq (.inl rfl) hvm hrun hv)⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
 /-- **x86-64**, what the caller reads in the context alone. -/
@@ -161,10 +163,10 @@ theorem image_arm64_ends (T : Text) (o : OptPreset) {order : Array UInt32} {s : 
   intro host hm
   rcases packedSegmentSim_whole_run (A.sim s host hsys) fuel vm m (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
-    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs, fun e hq hn => ?_⟩
+    refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, fun _ => r5, r6⟩ obs, fun e hq hn => ?_⟩
     subst e
     obtain ⟨f1, f2⟩ := A.final s host hsys hn hq hh
-    exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq hvm hrun hv)⟩
+    exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq (.inl rfl) hvm hrun hv)⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
 /-- **ARM64**, what the caller reads in the context alone. -/

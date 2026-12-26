@@ -177,11 +177,11 @@ theorem frame_given {Ps : Array Prog} {prog : VerifiedProgram} {C : PathCode} (h
     rw [frame_bare hg (fun x => absurd (UInt64.lt_of_lt_of_le (roWord_low h1) x.1) (UInt64.lt_irrefl _))] at h2
     cases h2
 
-theorem frame_begins {Ps : Array Prog} {D : Dag} {paths : Array TapeCode.Path} {text : ByteArray} {prog : VerifiedProgram} {C : PathCode} (H : Compiled Ps D paths text prog C) (q : Int64) (V : Mem) :
+theorem frame_begins {Ps : Array Prog} {D : Dag} {paths : Array TapeCode.Path} {text : ByteArray} {prog : VerifiedProgram} {C : PathCode} (H : Compiled Ps D paths text prog C) (q : Int64) (hq : 0 ≤ q.toInt ∧ q.toInt < 2 ^ 62) (V : Mem) :
     TxBegins (liftVerifiedProgramWithRaw prog text) (frameCall prog.entryPc C q V) := by
   have F : X64ProgramWitness.StackFacts (liftVerifiedProgramWithRaw prog text) := X64PlannerCover.lifted_stack H.verified
   have hsz : (frameBytes C V).size = 262144 := Array.size_ofFn
-  refine ⟨⟨by show 11 ≤ 11; omega, rfl, rfl⟩, ?_, ?_, rfl, ?_⟩
+  refine ⟨⟨by show 11 ≤ 11; omega, rfl, rfl⟩, ?_, hq, ?_, rfl, ?_⟩
   · refine ⟨fun _ => rfl, by show 0 + 0 ≤ _; omega, rfl, rfl, rfl, rfl, ?_, by show 0 ≤ 2048; omega, fun i h => absurd h (Nat.not_lt_zero i), fun i j _ h => absurd h (Nat.not_lt_zero j),
       fun i h => absurd h (Nat.not_lt_zero i), fun i h => absurd h (Nat.not_lt_zero i)⟩
     intro rid
@@ -216,8 +216,8 @@ abbrev Code.ir {m : Member} (c : Code Fits m) : PackedIrProg := liftVerifiedProg
 
 /-- **Every checked tape that derives no addresses and whose inputs are placed apart has such a call.** -/
 def Code.make {m : Member} {dag : Dag} {paths : Array TapeCode.Path} {text : ByteArray} {prog : VerifiedProgram} {notes : PathCode} (H : Compiled m.Ps dag paths text prog notes)
-    (one : paths.size = 1 ∧ paths[0]!.t = m.cert.tape) (quiet : notes.acts.derives = false) (fits : Fits (liftVerifiedProgramWithRaw prog text)) (hp : Placed notes) (q : Int64) : Code Fits m :=
-  ⟨text, prog, dag, paths, notes, H, one, quiet, fits, frameCall prog.entryPc notes q, frame_begins H q, frame_given H.no_gaps hp q⟩
+    (one : paths.size = 1 ∧ paths[0]!.t = m.cert.tape) (quiet : notes.acts.derives = false) (fits : Fits (liftVerifiedProgramWithRaw prog text)) (hp : Placed notes) (q : Int64) (hq : 0 ≤ q.toInt ∧ q.toInt < 2 ^ 62) : Code Fits m :=
+  ⟨text, prog, dag, paths, notes, H, one, quiet, fits, frameCall prog.entryPc notes q, frame_begins H q hq, frame_given H.no_gaps hp q⟩
 
 /-- The stores and the units that the frame `d` has. -/
 def Code.stores {m : Member} (c : Code Fits m) (d : ByteArray) : List (Nat × MemWidth × UInt64) := c.notes.leaves[0]!.writes (fun j => d.get! j) c.notes.base
@@ -751,7 +751,7 @@ end
 
 section X64
 open Trjitt.Backend.X64PlannerCover (planOf lifted_covered lifted_empty lifted_stack)
-open Trjitt.Backend.X64Emit Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ProgramMem
+open Trjitt.Backend.X64Emit Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64ProgramMem
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64EntryLive Trjitt.Backend.X64ProgramWitness
 open Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64WholeSim Trjitt.Backend.X64EmptyEntry Trjitt.Backend.X64SliceSim
 
@@ -765,9 +765,9 @@ def x64Fetch (a : X64Abi) (s : ZellicX86.State) : Option ByteArray :=
       UInt8.ofBitVec (s.proc.mm.mem.readByte (ZellicX86.Addr.add ((oracleEnv a).field64 s.proc.mm.mem (flatPtrOff .stack)) i.val))⟩
   else none
 
-theorem x64Fetch_read {a : X64Abi} {code : ExitCode} {v : VmState} {s : X64Arch.MachineState × HostSide} (hsz : v.mem.stack.data.size < 2 ^ 64) (h : ObservedMem a code v s) :
+theorem x64Fetch_read {a : X64Abi} {code : ExitCode} {v : VmState} {s : X64Arch.MachineState × HostSide} (hsz : v.mem.stack.data.size < 2 ^ 64) {sys : SyscallHandler} (h : ObservedMem a sys code v s) :
     x64Fetch a s.1.1 = answer code v := by
-  obtain ⟨ho, hm⟩ := h
+  obtain ⟨ho, hm, -⟩ := h
   unfold x64Fetch answer
   by_cases hc : code = .ok
   · subst hc
@@ -812,7 +812,7 @@ theorem x64_call : AbiCall arch.profile (x64Abi c V cow) (compileX64 c.ir (planO
     (txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V)) :=
   txEntry_call (c.begins V).mem (x64_place c V cow) (X64PlannerCover.room_of c.fits)
 
-theorem x64_read {code : ExitCode} {v : VmState} {t : X64Arch.MachineState × HostSide} (hz : v.mem.stack.data.size = (c.enter V).mem.stack.data.size) (h : ObservedMem (x64Abi c V cow) code v t) :
+theorem x64_read {code : ExitCode} {v : VmState} {t : X64Arch.MachineState × HostSide} (hz : v.mem.stack.data.size = (c.enter V).mem.stack.data.size) {sys : SyscallHandler} (h : ObservedMem (x64Abi c V cow) sys code v t) :
     atCleanReturn (x64Abi c V cow) t.1.1 ∧ x64Fetch (x64Abi c V cow) t.1.1 = answer code v := by
   refine ⟨h.1.clean, x64Fetch_read ?_ h⟩
   obtain ⟨f2, f3, -, -⟩ := lifted_stack c.compiled.verified
@@ -822,7 +822,7 @@ theorem x64_read {code : ExitCode} {v : VmState} {t : X64Arch.MachineState × Ho
 theorem x64_setting (he : (c.ir.getSlot c.ir.entryPc == .empty) = false) :
     Setting arch (x64Abi c V cow) c.ir (planOf c.ir) (!Version.v0.manualStackFrameBump) (x64Host c V arch cow) :=
   have hA := x64_call c V arch cow
-  ⟨(lifted_covered c.compiled.verified c.compiled.small he c.fits).1, memoryHost_serves _ _ _ _, defaultSyscallHandler_targetWf, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks (cow := cow)⟩
+  ⟨(lifted_covered c.compiled.verified c.compiled.small he c.fits), memoryHost_serves _ _ _ _, defaultSyscallHandler_targetWf, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks (cow := cow), defaultSyscallHandler_targetWf.units⟩
 
 theorem x64_stack : StackOk c.ir.version c.ir.cfg (c.enter V) := by
   have h1 : c.ir.version = .v0 := (verifyProgramWithConfig_raw_operandOk c.compiled.verified).1
@@ -841,19 +841,18 @@ noncomputable def x64 : Native c.ir (c.enter V) :=
       start := ((txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V), pos), .of (c.enter V))
       sim := emptySim (lifted_empty c.compiled.verified c.compiled.small he c.fits) host
       every := fun _ => rfl
-      started := ⟨(c.begins V).entry.pc, (c.begins V).entry.regsWf, (c.begins V).entry.frames, rfl, x64_call c V arch cow⟩
+      started := ⟨(c.begins V).entry.pc, (c.begins V).entry.regsWf, (c.begins V).entry.frames, rfl, x64_call c V arch cow, rfl, (c.begins V).units⟩
       back := fun t => atCleanReturn (x64Abi c V cow) t.1.1
       fetch := fun t => x64Fetch (x64Abi c V cow) t.1.1
       read := fun hz h => x64_read c V cow hz h }
   else
     have X := x64_setting c V arch cow (Bool.eq_false_iff.mpr he)
-    have hC := (lifted_covered c.compiled.verified c.compiled.small (Bool.eq_false_iff.mpr he) c.fits).2
     { St := X64Arch.MachineState × HostSide
       machine := arch.oracleMachine (x64Host c V arch cow)
       start := ((txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V), pos), .of (c.enter V))
-      sim := compiledSim X hC (ridesAll X (brokes X hC))
+      sim := programSim X (ways X)
       every := fun _ => rfl
-      started := .start (c.enter V) rfl (c.begins V).entry (fun _ => x64_stack c V) rfl (x64_call c V arch cow)
+      started := .start (c.enter V) rfl (c.begins V).entry (c.begins V).units (fun _ => x64_stack c V) rfl (x64_call c V arch cow)
       back := fun t => atCleanReturn (x64Abi c V cow) t.1.1
       fetch := fun t => x64Fetch (x64Abi c V cow) t.1.1
       read := fun hz h => x64_read c V cow hz h }

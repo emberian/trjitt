@@ -9,7 +9,7 @@ import Trjitt.Backend.X64LazyWidthSteps
 falls in is copy-on-write or may grow. This file follows that path:
 
 * `store_to_cow`: from the helper's first byte to the callback block when `NeedsHost`.
-* `cow_null`: a null trampoline makes the helper return `0`.
+* `cow_null`: a null trampoline, or a meter below 0, makes the helper return `0` without a call.
 * `cow_to_callee`: the seven register saves, the fault arguments in the context, the two vector
   spills and `call r14`. The callee starts in a `FaultEntry` state at the trampoline address.
 * `cow_failed`, `cow_served`: after the host returns, either the helper returns `0`, or it
@@ -165,61 +165,64 @@ end RunMore
 /-! ## 2. The callback block's code -/
 
 /-- The callback block at helper offset `445`, without the `call rel32` of the refresh helper at
-    offset `566`, and the failed-callback tail at offset `595`. -/
+    offset `574`, and the failed-callback tail at offset `603`. -/
 structure CowCodeP (P : Nat → List Byte → Prop) : Prop where
   ctx     : P 445 (Trjitt.Emit.X64Encoder.mov64rm r13 rsp 64)
   tramp   : P 450 (Trjitt.Emit.X64Encoder.mov64rm r14 r13 0xB0)
-  test    : P 457 (Trjitt.Emit.X64Encoder.test64rr r14 r14)
-  jeNull  : P 460 (jccRel32 .e (-34))
-  pushRax : P 466 (Trjitt.Emit.X64Encoder.push64 rax)
-  pushRcx : P 467 (Trjitt.Emit.X64Encoder.push64 rcx)
-  pushRdx : P 468 (Trjitt.Emit.X64Encoder.push64 rdx)
-  pushRsi : P 469 (Trjitt.Emit.X64Encoder.push64 rsi)
-  pushRdi : P 470 (Trjitt.Emit.X64Encoder.push64 rdi)
-  pushR8  : P 471 (Trjitt.Emit.X64Encoder.push64 r8)
-  pushR9  : P 473 (Trjitt.Emit.X64Encoder.push64 r9)
-  arg     : P 475 (Trjitt.Emit.X64Encoder.mov64rr rdi r13)
-  stCu    : P 478 (Trjitt.Emit.X64Encoder.mov64mr rdi 0x58 r15)
-  stVaddr : P 482 (Trjitt.Emit.X64Encoder.mov64mr rdi 0xF8 rax)
-  stLen   : P 489 (Trjitt.Emit.X64Encoder.mov32mr rdi 0x100 rcx)
-  stKind  : P 495 (Trjitt.Emit.X64Encoder.mov32mi rdi 0x104 2)
-  stExit  : P 505 (Trjitt.Emit.X64Encoder.mov32mi rdi 0x60 0)
-  getX5   : P 512 (movqGprFromXmmBytes rax 5)
-  pushX5  : P 517 (Trjitt.Emit.X64Encoder.push64 rax)
-  getX6   : P 518 (movqGprFromXmmBytes rax 6)
-  pushX6  : P 523 (Trjitt.Emit.X64Encoder.push64 rax)
-  call    : P 524 (Trjitt.Emit.X64Encoder.callReg r14)
-  popX6   : P 527 (Trjitt.Emit.X64Encoder.pop64 rax)
-  setX6   : P 528 (movqXmmFromGprBytes 6 rax)
-  popX5   : P 533 (Trjitt.Emit.X64Encoder.pop64 rax)
-  setX5   : P 534 (movqXmmFromGprBytes 5 rax)
-  ldCu    : P 539 (Trjitt.Emit.X64Encoder.mov64rm r15 r13 0x58)
-  ldExit  : P 543 (Trjitt.Emit.X64Encoder.mov32rm rax r13 0x60)
-  tstExit : P 547 (Trjitt.Emit.X64Encoder.test32rr rax rax)
-  jneFail : P 549 (jccRel32 .ne 40)
-  argRef  : P 555 (Trjitt.Emit.X64Encoder.mov64rr rdi r13)
-  entRsp  : P 558 (Trjitt.Emit.X64Encoder.mov64rm rsi rsp 160)
-  popR9   : P 571 (Trjitt.Emit.X64Encoder.pop64 r9)
-  popR8   : P 573 (Trjitt.Emit.X64Encoder.pop64 r8)
-  popRdi  : P 575 (Trjitt.Emit.X64Encoder.pop64 rdi)
-  popRsi  : P 576 (Trjitt.Emit.X64Encoder.pop64 rsi)
-  popRdx  : P 577 (Trjitt.Emit.X64Encoder.pop64 rdx)
-  popRcx  : P 578 (Trjitt.Emit.X64Encoder.pop64 rcx)
-  popRax  : P 579 (Trjitt.Emit.X64Encoder.pop64 rax)
-  popR14  : P 580 (Trjitt.Emit.X64Encoder.pop64 r14)
-  popR13  : P 582 (Trjitt.Emit.X64Encoder.pop64 r13)
-  popR12  : P 584 (Trjitt.Emit.X64Encoder.pop64 r12)
-  popR10  : P 586 (Trjitt.Emit.X64Encoder.pop64 r10)
-  popR11  : P 588 (Trjitt.Emit.X64Encoder.pop64 r11)
-  jmpTop  : P 590 (jmpRel32 (-595))
-  fpopR9  : P 595 (Trjitt.Emit.X64Encoder.pop64 r9)
-  fpopR8  : P 597 (Trjitt.Emit.X64Encoder.pop64 r8)
-  fpopRdi : P 599 (Trjitt.Emit.X64Encoder.pop64 rdi)
-  fpopRsi : P 600 (Trjitt.Emit.X64Encoder.pop64 rsi)
-  fpopRdx : P 601 (Trjitt.Emit.X64Encoder.pop64 rdx)
-  fpopRcx : P 602 (Trjitt.Emit.X64Encoder.pop64 rcx)
-  fpopRax : P 603 (Trjitt.Emit.X64Encoder.pop64 rax)
-  fjmp    : P 604 (jmpRel32 (-177))
+  testCu  : P 457 (Trjitt.Emit.X64Encoder.test64rr r15 r15)
+  jgeCu   : P 460 (jccRel8 .ge 3)
+  drop    : P 462 (alu32rr .xor r14 r14)
+  test    : P 465 (Trjitt.Emit.X64Encoder.test64rr r14 r14)
+  jeNull  : P 468 (jccRel32 .e (-42))
+  pushRax : P 474 (Trjitt.Emit.X64Encoder.push64 rax)
+  pushRcx : P 475 (Trjitt.Emit.X64Encoder.push64 rcx)
+  pushRdx : P 476 (Trjitt.Emit.X64Encoder.push64 rdx)
+  pushRsi : P 477 (Trjitt.Emit.X64Encoder.push64 rsi)
+  pushRdi : P 478 (Trjitt.Emit.X64Encoder.push64 rdi)
+  pushR8  : P 479 (Trjitt.Emit.X64Encoder.push64 r8)
+  pushR9  : P 481 (Trjitt.Emit.X64Encoder.push64 r9)
+  arg     : P 483 (Trjitt.Emit.X64Encoder.mov64rr rdi r13)
+  stCu    : P 486 (Trjitt.Emit.X64Encoder.mov64mr rdi 0x58 r15)
+  stVaddr : P 490 (Trjitt.Emit.X64Encoder.mov64mr rdi 0xF8 rax)
+  stLen   : P 497 (Trjitt.Emit.X64Encoder.mov32mr rdi 0x100 rcx)
+  stKind  : P 503 (Trjitt.Emit.X64Encoder.mov32mi rdi 0x104 2)
+  stExit  : P 513 (Trjitt.Emit.X64Encoder.mov32mi rdi 0x60 0)
+  getX5   : P 520 (movqGprFromXmmBytes rax 5)
+  pushX5  : P 525 (Trjitt.Emit.X64Encoder.push64 rax)
+  getX6   : P 526 (movqGprFromXmmBytes rax 6)
+  pushX6  : P 531 (Trjitt.Emit.X64Encoder.push64 rax)
+  call    : P 532 (Trjitt.Emit.X64Encoder.callReg r14)
+  popX6   : P 535 (Trjitt.Emit.X64Encoder.pop64 rax)
+  setX6   : P 536 (movqXmmFromGprBytes 6 rax)
+  popX5   : P 541 (Trjitt.Emit.X64Encoder.pop64 rax)
+  setX5   : P 542 (movqXmmFromGprBytes 5 rax)
+  ldCu    : P 547 (Trjitt.Emit.X64Encoder.mov64rm r15 r13 0x58)
+  ldExit  : P 551 (Trjitt.Emit.X64Encoder.mov32rm rax r13 0x60)
+  tstExit : P 555 (Trjitt.Emit.X64Encoder.test32rr rax rax)
+  jneFail : P 557 (jccRel32 .ne 40)
+  argRef  : P 563 (Trjitt.Emit.X64Encoder.mov64rr rdi r13)
+  entRsp  : P 566 (Trjitt.Emit.X64Encoder.mov64rm rsi rsp 160)
+  popR9   : P 579 (Trjitt.Emit.X64Encoder.pop64 r9)
+  popR8   : P 581 (Trjitt.Emit.X64Encoder.pop64 r8)
+  popRdi  : P 583 (Trjitt.Emit.X64Encoder.pop64 rdi)
+  popRsi  : P 584 (Trjitt.Emit.X64Encoder.pop64 rsi)
+  popRdx  : P 585 (Trjitt.Emit.X64Encoder.pop64 rdx)
+  popRcx  : P 586 (Trjitt.Emit.X64Encoder.pop64 rcx)
+  popRax  : P 587 (Trjitt.Emit.X64Encoder.pop64 rax)
+  popR14  : P 588 (Trjitt.Emit.X64Encoder.pop64 r14)
+  popR13  : P 590 (Trjitt.Emit.X64Encoder.pop64 r13)
+  popR12  : P 592 (Trjitt.Emit.X64Encoder.pop64 r12)
+  popR10  : P 594 (Trjitt.Emit.X64Encoder.pop64 r10)
+  popR11  : P 596 (Trjitt.Emit.X64Encoder.pop64 r11)
+  jmpTop  : P 598 (jmpRel32 (-603))
+  fpopR9  : P 603 (Trjitt.Emit.X64Encoder.pop64 r9)
+  fpopR8  : P 605 (Trjitt.Emit.X64Encoder.pop64 r8)
+  fpopRdi : P 607 (Trjitt.Emit.X64Encoder.pop64 rdi)
+  fpopRsi : P 608 (Trjitt.Emit.X64Encoder.pop64 rsi)
+  fpopRdx : P 609 (Trjitt.Emit.X64Encoder.pop64 rdx)
+  fpopRcx : P 610 (Trjitt.Emit.X64Encoder.pop64 rcx)
+  fpopRax : P 611 (Trjitt.Emit.X64Encoder.pop64 rax)
+  fjmp    : P 612 (jmpRel32 (-185))
 
 theorem CowCodeP.imp {P Q : Nat → List Byte → Prop} (h : ∀ k bs, P k bs → Q k bs)
     (c : CowCodeP P) : CowCodeP Q := by
@@ -310,8 +313,10 @@ theorem sext_i32_0x100 : (0x100 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 6
 theorem sext_i32_0x104 : (0x104 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 0x104 := by
   decide +kernel
 
-/-- The block's first three instructions: `r13 = ctx`, `r14` the trampoline, `ZF` whether it is
-    null. -/
+/-- Where the helper calls: the trampoline, or nowhere when the meter is below 0. -/
+def gated (cu tr : BitVec 64) : BitVec 64 := if cu.toInt < 0 then 0 else tr
+
+/-- The head of the block: `r13 = ctx`, `r14` the gated trampoline, `ZF` whether that is null. -/
 theorem cow_head {X : Act} {ctx : Addr} {n : Nat} {tab : Addr} {ext : Nat → ExtEntry}
     {st : State} {e : Addr} {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
     {vs : List (BitVec 64)}
@@ -322,24 +327,41 @@ theorem cow_head {X : Act} {ctx : Addr} {n : Nat} {tab : Addr} {ext : Nat → Ex
     (h : Run X st ⟨Addr.add e 445,
       searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v r13v r14v,
       mem, vec, cf, zf⟩ lo vs) :
-    ExecSteps prof 3 st (fun s' => Run X s' ⟨Addr.add e 460,
-      searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx tr,
-      mem, vec, false, tr &&& tr == 0⟩ lo vs) := by
+    ExecReach prof st (fun s' => Run X s' ⟨Addr.add e 468,
+      searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx (gated (g.get r15) tr),
+      mem, vec, false, gated (g.get r15) tr &&& gated (g.get r15) tr == 0⟩ lo vs) := by
   have hX := F.act
   have hin := F.slotIn
   dsimp only [searchRegs] at h
-  kstep (Run.load64 h r13 rsp 64 450 X.stack (lo + 64) ctx C.ctx hX.read (by omega)
-    (ea_off rfl sext_i32_64) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
-  kstep (Run.load64 h1 r14 r13 0xB0 457 ⟨ctx, 0x918⟩ 0xB0 tr C.tramp F.ctxR
-    (show 0xB0 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0xB0)
-    ((h1.kept64 (F.ctxK 0xB0 8 (by decide))).trans htr)) => s2 h2
-  have h3 := K.test64rr h2.is r14 r14 460 (h2.code C.test)
-  refine (Run.reg h2 h3 rfl).mono ?_
-  intro s3 h3
-  dsimp only [searchRegs]
-  exact h3
+  have hpre : ExecSteps prof 2 st (fun s2 => Run X s2 ⟨Addr.add e 457,
+      searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx tr, mem, vec, cf, zf⟩ lo vs) := by
+    kstep (Run.load64 h r13 rsp 64 450 X.stack (lo + 64) ctx C.ctx hX.read (by omega)
+      (ea_off rfl sext_i32_64) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
+    exact Run.load64 h1 r14 r13 0xB0 457 ⟨ctx, 0x918⟩ 0xB0 tr C.tramp F.ctxR
+      (show 0xB0 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0xB0)
+      ((h1.kept64 (F.ctxK 0xB0 8 (by decide))).trans htr)
+  refine ExecReach.trans (ExecReach.of_steps hpre) ?_
+  intro s2 h2
+  have hcu : (searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx tr).get r15 = g.get r15 := rfl
+  have h3 := K.test_jge8 h2.is r15 3 460 462 465
+    (fun s1 e1 e2 => ⟨(h2.code C.testCu).of_same_mem_pkru e1 e2, (h2.code C.jgeCu).of_same_mem_pkru e1 e2⟩)
+    (tgt_fwd _ _ 3 _ (by decide +kernel)) (C.test.canon (by decide +kernel))
+  rw [hcu] at h3
+  refine ExecReach.trans (ExecReach.of_steps h3) fun s3 i3 => ?_
+  have h3 : Run X s3 ⟨_, _, _, _, _, _⟩ lo vs := ⟨i3, h2.frame, h2.sp, h2.fit, h2.words⟩
+  unfold gated
+  by_cases hlow : (g.get r15).toInt < 0
+  · simp only [hlow, ↓reduceIte] at h3 ⊢
+    refine ExecReach.trans (ExecReach.of_steps (Run.reg h3 (K.xor32rr h3.is r14 r14 465 (h3.code C.drop)) rfl))
+      fun s4 h4 => ?_
+    rw [xor_self_zext] at h4
+    exact (ExecReach.of_steps (Run.reg h4 (K.test64rr h4.is r14 r14 468 (h4.code C.test)) rfl)).mono
+      fun s5 h5 => h5
+  · simp only [hlow, ↓reduceIte] at h3 ⊢
+    exact (ExecReach.of_steps (Run.reg h3 (K.test64rr h3.is r14 r14 468 (h3.code C.test)) rfl)).mono
+      fun s5 h5 => h5
 
-/-- With a null trampoline the helper gives up: it returns `0`. -/
+/-- With a null trampoline, or a meter below 0, the helper gives up: it returns `0`. -/
 theorem cow_null
     (hE : Entry prof.feat env s (lo + 40) width)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
@@ -348,7 +370,7 @@ theorem cow_null
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hneed : NeedsHost L vaddr width)
-    (htr : env.tramp s.proc.mm.mem = 0) :
+    (htr : gated (s.cpu.gpr.get r15) (env.tramp s.proc.mm.mem) = 0) :
     ExecReach prof s (Exit env (lo + 40) s 0) := by
   have henv := hE.env
   have htop := hE.top
@@ -357,10 +379,12 @@ theorem cow_null
   have F := extFrame_of_entry hE hm
   refine ExecReach.trans (store_to_cow hE hrip hrax hC hK hm hneed) ?_
   rintro s1 ⟨_, _, _, _, _, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ExecReach.of_steps (cow_head F K' htr h1)) ?_
+  refine ExecReach.trans (cow_head F K' (tr := env.tramp s.proc.mm.mem) rfl h1) ?_
   intro s2 h2
-  have hj := K.jcc32_taken h2.is .e (-34) 466 432 (h2.code K'.jeNull) rfl (cc_e_t (by decide))
-    (tgt_abs _ 466 432 _ (by decide +kernel)) (C.ext.fpop14.canon (by decide +kernel))
+  have he : gated (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get r15)
+      (env.tramp s.proc.mm.mem) = 0 := htr
+  have hj := K.jcc32_taken h2.is .e (-42) 474 432 (h2.code K'.jeNull) rfl (cc_e_t (by rw [he]; decide))
+    (tgt_abs _ 474 432 _ (by decide +kernel)) (C.ext.fpop14.canon (by decide +kernel))
   refine ExecReach.trans (ExecReach.of_steps (Run.reg h2 hj rfl)) ?_
   intro s3 h3
   exact (ext_fail F C.ext h3).mono fun s' hs => exit_of_extExit hs
@@ -369,8 +393,6 @@ end Cow
 
 #trjitt_verify_axioms store_to_cow
 #trjitt_verify_axioms cow_null
-
-
 /-! ## 4. Saving the registers and calling the host -/
 
 /-- What the helper may write up to the host call: the native stack below its entry `rsp`, and
@@ -421,20 +443,20 @@ theorem cow_saves (hX : ActOk prof.feat X)
     (C : CowCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs))
     (hW : ∀ o, q ≤ o → o + 8 ≤ q + 80 → ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i))
     (h13 : g.get r13 = ctx)
-    (h : Run X st ⟨Addr.add e 466, g, mem, vec, cf, zf⟩ (q + 80) vs) :
+    (h : Run X st ⟨Addr.add e 474, g, mem, vec, cf, zf⟩ (q + 80) vs) :
     ExecSteps prof 8 st (fun s' => ∃ mem',
-      Run X s' ⟨Addr.add e 478, (g.set rsp (Addr.add X.stack.base (q + 24))).set rdi ctx,
+      Run X s' ⟨Addr.add e 486, (g.set rsp (Addr.add X.stack.base (q + 24))).set rdi ctx,
         mem', vec, cf, zf⟩ (q + 24)
         (g.get r9 :: g.get r8 :: g.get rdi :: g.get rsi :: g.get rdx :: g.get rcx ::
           g.get rax :: vs)) := by
-  kstep (Run.push hX h rax 467 C.pushRax (hW (q + 72) (by omega) (by omega))) => s1 h1
-  kstep (Run.push hX h1 rcx 468 C.pushRcx (hW (q + 64) (by omega) (by omega))) => s2 h2
-  kstep (Run.push hX h2 rdx 469 C.pushRdx (hW (q + 56) (by omega) (by omega))) => s3 h3
-  kstep (Run.push hX h3 rsi 470 C.pushRsi (hW (q + 48) (by omega) (by omega))) => s4 h4
-  kstep (Run.push hX h4 rdi 471 C.pushRdi (hW (q + 40) (by omega) (by omega))) => s5 h5
-  kstep (Run.push hX h5 r8 473 C.pushR8 (hW (q + 32) (by omega) (by omega))) => s6 h6
-  kstep (Run.push hX h6 r9 475 C.pushR9 (hW (q + 24) (by omega) (by omega))) => s7 h7
-  have h8 := K.mov64rr h7.is rdi r13 478 (h7.code C.arg)
+  kstep (Run.push hX h rax 475 C.pushRax (hW (q + 72) (by omega) (by omega))) => s1 h1
+  kstep (Run.push hX h1 rcx 476 C.pushRcx (hW (q + 64) (by omega) (by omega))) => s2 h2
+  kstep (Run.push hX h2 rdx 477 C.pushRdx (hW (q + 56) (by omega) (by omega))) => s3 h3
+  kstep (Run.push hX h3 rsi 478 C.pushRsi (hW (q + 48) (by omega) (by omega))) => s4 h4
+  kstep (Run.push hX h4 rdi 479 C.pushRdi (hW (q + 40) (by omega) (by omega))) => s5 h5
+  kstep (Run.push hX h5 r8 481 C.pushR8 (hW (q + 32) (by omega) (by omega))) => s6 h6
+  kstep (Run.push hX h6 r9 483 C.pushR9 (hW (q + 24) (by omega) (by omega))) => s7 h7
+  have h8 := K.mov64rr h7.is rdi r13 486 (h7.code C.arg)
   refine (Run.reg h7 h8 (by kit_rsp)).mono ?_
   intro s8 h8
   kit_norm at h8
@@ -511,9 +533,9 @@ theorem Run.ctx32 (F : CtxFrame prof.feat X ctx) (hX : ActOk prof.feat X) {rip r
 theorem cow_args (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     (C : CowCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs)) {o : Nat}
     (hdi : g.get rdi = ctx)
-    (h : Run X st ⟨Addr.add e 478, g, mem, vec, cf, zf⟩ o vs) :
+    (h : Run X st ⟨Addr.add e 486, g, mem, vec, cf, zf⟩ o vs) :
     ExecSteps prof 5 st (fun s' => ∃ mem',
-      Run X s' ⟨Addr.add e 512, g, mem', vec, cf, zf⟩ o vs ∧
+      Run X s' ⟨Addr.add e 520, g, mem', vec, cf, zf⟩ o vs ∧
       CtxArgs ctx mem' (g.get r15) (g.get rax) ((g.get rcx).setWidth 32)) := by
   have low : ∀ o' n, 0x58 ≤ o' → o' + n ≤ 0x64 → ∀ i, i < n →
       X.W (Addr.add (Addr.add ctx o') i) := fun o' n h1 h2 i hi => by
@@ -521,27 +543,27 @@ theorem cow_args (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
   have high : ∀ o' n, 0xF8 ≤ o' → o' + n ≤ 0x108 → ∀ i, i < n →
       X.W (Addr.add (Addr.add ctx o') i) := fun o' n h1 h2 i hi => by
     rw [addr_add_add]; exact F.highW _ (by omega) (by omega)
-  have t1 := K.mov64mr h.is rdi 0x58 r15 482 ⟨ctx, 0x918⟩ 0x58 (h.code C.stCu) (h.perm F.write)
+  have t1 := K.mov64mr h.is rdi 0x58 r15 490 ⟨ctx, 0x918⟩ 0x58 (h.code C.stCu) (h.perm F.write)
     (by show 0x58 + 8 ≤ 0x918; decide) (ea_base hdi sext_i32_0x58)
   refine ExecSteps.step (Run.ctx64 F hX (d := 0x58) (by decide)
     (low 0x58 8 (by decide) (by decide)) h t1) ?_
   intro s1 h1
-  have t2 := K.mov64mr h1.is rdi 0xF8 rax 489 ⟨ctx, 0x918⟩ 0xF8 (h1.code C.stVaddr)
+  have t2 := K.mov64mr h1.is rdi 0xF8 rax 497 ⟨ctx, 0x918⟩ 0xF8 (h1.code C.stVaddr)
     (h1.perm F.write) (by show 0xF8 + 8 ≤ 0x918; decide) (ea_base hdi sext_i32_0xF8)
   refine ExecSteps.step (Run.ctx64 F hX (d := 0xF8) (by decide)
     (high 0xF8 8 (by decide) (by decide)) h1 t2) ?_
   intro s2 h2
-  have t3 := K.mov32mr h2.is rdi 0x100 rcx 495 ⟨ctx, 0x918⟩ 0x100 (h2.code C.stLen)
+  have t3 := K.mov32mr h2.is rdi 0x100 rcx 503 ⟨ctx, 0x918⟩ 0x100 (h2.code C.stLen)
     (h2.perm F.write) (by show 0x100 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x100)
   refine ExecSteps.step (Run.ctx32 F hX (d := 0x100) (by decide)
     (high 0x100 4 (by decide) (by decide)) h2 t3) ?_
   intro s3 h3
-  have t4 := K.mov32mi h3.is rdi 0x104 2 505 ⟨ctx, 0x918⟩ 0x104 (h3.code C.stKind)
+  have t4 := K.mov32mi h3.is rdi 0x104 2 513 ⟨ctx, 0x918⟩ 0x104 (h3.code C.stKind)
     (h3.perm F.write) (by show 0x104 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x104)
   refine ExecSteps.step (Run.ctx32 F hX (d := 0x104) (by decide)
     (high 0x104 4 (by decide) (by decide)) h3 t4) ?_
   intro s4 h4
-  have t5 := K.mov32mi h4.is rdi 0x60 0 512 ⟨ctx, 0x918⟩ 0x60 (h4.code C.stExit)
+  have t5 := K.mov32mi h4.is rdi 0x60 0 520 ⟨ctx, 0x918⟩ 0x60 (h4.code C.stExit)
     (h4.perm F.write) (by show 0x60 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x60)
   refine (Run.ctx32 F hX (d := 0x60) (by decide)
     (low 0x60 4 (by decide) (by decide)) h4 t5).mono ?_
@@ -562,30 +584,30 @@ theorem CtxArgs.push (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     (rd32_wr64_other hna (sp _ _ (by decide))).trans h.exit0⟩
 
 /-- The two vector spills and the call: control is at the trampoline with the return address
-    `e + 527` on the stack. -/
+    `e + 535` on the stack. -/
 theorem cow_call (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     (C : CowCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs))
     (hW : ∀ o, q ≤ o → o + 8 ≤ q + 80 → ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i))
     {cu va : BitVec 64} {len : BitVec 32} (ha : CtxArgs ctx mem cu va len)
-    (h : Run X st ⟨Addr.add e 512, g, mem, vec, cf, zf⟩ (q + 24) vs)
+    (h : Run X st ⟨Addr.add e 520, g, mem, vec, cf, zf⟩ (q + 24) vs)
     (hcan : Addr.canonical prof.feat.la57 (g.get r14) = true) :
     ExecSteps prof 5 st (fun s' => ∃ mem',
       Run X s' ⟨g.get r14,
         (g.set rsp (Addr.add X.stack.base q)).set rax ((vec.zmm (xmmOf 6)).setWidth 64),
         mem', vec, cf, zf⟩ q
-        (Addr.add e 527 :: (vec.zmm (xmmOf 6)).setWidth 64 ::
+        (Addr.add e 535 :: (vec.zmm (xmmOf 6)).setWidth 64 ::
           (vec.zmm (xmmOf 5)).setWidth 64 :: vs) ∧
       CtxArgs ctx mem' cu va len) := by
   have hfit := h.fit
-  kreg h (K.movqGprFromXmm h.is rax 5 517 (h.code C.getX5)) => s1 h1
-  kstep (Run.push hX h1 rax 518 C.pushX5 (hW (q + 16) (by omega) (by omega))) => s2 h2
+  kreg h (K.movqGprFromXmm h.is rax 5 525 (h.code C.getX5)) => s1 h1
+  kstep (Run.push hX h1 rax 526 C.pushX5 (hW (q + 16) (by omega) (by omega))) => s2 h2
   have a2 := ha.push hX F (o := q + 16) (v := (vec.zmm (xmmOf 5)).setWidth 64) h1.frame.noalias
     (by omega)
-  kreg h2 (K.movqGprFromXmm h2.is rax 6 523 (h2.code C.getX6)) => s3 h3
-  kstep (Run.push hX h3 rax 524 C.pushX6 (hW (q + 8) (by omega) (by omega))) => s4 h4
+  kreg h2 (K.movqGprFromXmm h2.is rax 6 531 (h2.code C.getX6)) => s3 h3
+  kstep (Run.push hX h3 rax 532 C.pushX6 (hW (q + 8) (by omega) (by omega))) => s4 h4
   have a4 := a2.push hX F (o := q + 8) (v := (vec.zmm (xmmOf 6)).setWidth 64) h3.frame.noalias
     (by omega)
-  have t5 := K.callReg h4.is r14 527 X.stack q (h4.code C.call) (h4.perm hX.write) (by omega)
+  have t5 := K.callReg h4.is r14 535 X.stack q (h4.code C.call) (h4.perm hX.write) (by omega)
     h4.sp hcan
   refine (Run.pushed hX h4 t5 (hW q (by omega) (by omega))).mono ?_
   intro s5 h5
@@ -598,10 +620,10 @@ theorem cow_block (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     (hW : ∀ o, q ≤ o → o + 8 ≤ q + 80 → ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i))
     (h13 : g.get r13 = ctx)
     (hcan : Addr.canonical prof.feat.la57 (g.get r14) = true)
-    (h : Run X st ⟨Addr.add e 466, g, mem, vec, cf, zf⟩ (q + 80) vs) :
+    (h : Run X st ⟨Addr.add e 474, g, mem, vec, cf, zf⟩ (q + 80) vs) :
     ExecReach prof st (fun s' => ∃ g' mem',
       Run X s' ⟨g.get r14, g', mem', vec, cf, zf⟩ q
-        (Addr.add e 527 :: (vec.zmm (xmmOf 6)).setWidth 64 :: (vec.zmm (xmmOf 5)).setWidth 64 ::
+        (Addr.add e 535 :: (vec.zmm (xmmOf 6)).setWidth 64 :: (vec.zmm (xmmOf 5)).setWidth 64 ::
           g.get r9 :: g.get r8 :: g.get rdi :: g.get rsi :: g.get rdx :: g.get rcx ::
           g.get rax :: vs) ∧
       CtxArgs ctx mem' (g.get r15) (g.get rax) ((g.get rcx).setWidth 32) ∧
@@ -723,10 +745,10 @@ theorem cow_reach {lo hi : Nat} (hlo : hi = lo + 40)
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
     (hneed : NeedsHost L vaddr width)
-    (hne : env.tramp s.proc.mm.mem ≠ 0) :
+    (hlow : ¬ (s.cpu.gpr.get r15).toInt < 0) (hne : env.tramp s.proc.mm.mem ≠ 0) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
       Run ⟨s, StackBelow env hi, env.stack⟩ s1
-        ⟨Addr.add (Addr.add env.code.base off) 466, g, mem, s.cpu.vec, cf, zf⟩ lo
+        ⟨Addr.add (Addr.add env.code.base off) 474, g, mem, s.cpu.vec, cf, zf⟩ lo
         [s.cpu.gpr.get r14, s.cpu.gpr.get r13, s.cpu.gpr.get r12, s.cpu.gpr.get r10,
           s.cpu.gpr.get r11] ∧
       g.get r13 = env.ctx ∧ g.get r14 = env.tramp s.proc.mm.mem ∧
@@ -738,10 +760,11 @@ theorem cow_reach {lo hi : Nat} (hlo : hi = lo + 40)
   have K0 := hK.imp (codeK_of_insnAt (hi := lo + 40) henv (by omega))
   refine ExecReach.trans (store_to_cow hE hrip hrax hC hK hm hneed) ?_
   rintro s1 ⟨_, _, _, _, _, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ExecReach.of_steps (cow_head F0 K0 (tr := env.tramp s.proc.mm.mem)
-    rfl h1)) ?_
+  refine ExecReach.trans (cow_head F0 K0 (tr := env.tramp s.proc.mm.mem) rfl h1) ?_
   intro s2 h2
-  refine (ExecReach.of_steps (Run.reg h2 (K.jcc32_fall h2.is .e (-34) 466
+  rw [show gated (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get r15)
+    (env.tramp s.proc.mm.mem) = env.tramp s.proc.mm.mem from if_neg hlow] at h2
+  refine (ExecReach.of_steps (Run.reg h2 (K.jcc32_fall h2.is .e (-42) 474
     (h2.code K0.jeNull) rfl (cc_e_f (and_self_ne hne))) rfl)).mono ?_
   intro s3 h3
   refine ⟨_, _, _, _, h3, rfl, rfl, ?_⟩
@@ -757,11 +780,11 @@ theorem cow_enter
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L vaddr width) :
+    (hneed : NeedsHost L vaddr width) (hlow : ¬ (s.cpu.gpr.get r15).toInt < 0) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
       Run ⟨s, CallbackW env (q + 120), env.stack⟩ s1
         ⟨env.tramp s.proc.mm.mem, g, mem, s.cpu.vec, cf, zf⟩ q
-        (calleeWords s (Addr.add (Addr.add env.code.base off) 527)) ∧
+        (calleeWords s (Addr.add (Addr.add env.code.base off) 535)) ∧
       CtxArgs env.ctx mem (s.cpu.gpr.get r15) (s.cpu.gpr.get rax)
         ((s.cpu.gpr.get rcx).setWidth 32) ∧
       g.get rdi = env.ctx ∧ g.get r13 = env.ctx ∧ g.get rbx = s.cpu.gpr.get rbx ∧
@@ -785,7 +808,7 @@ theorem cow_enter
   have hW : ∀ o, q ≤ o → o + 8 ≤ q + 80 → ∀ i, i < 8 →
       CallbackW env (q + 120) (Addr.add (Addr.add env.stack.base o) i) := fun o _ h2 i hi =>
     Or.inl (stackBelow_push henv (hi := q + 120) (by omega) (by omega) i hi)
-  refine ExecReach.trans (cow_reach (lo := q + 80) (by omega) hE hrip hrax hC hK hm hneed
+  refine ExecReach.trans (cow_reach (lo := q + 80) (by omega) hE hrip hrax hC hK hm hneed hlow
     hR.tramp.ne) ?_
   rintro s3 ⟨g, m3, c3, z3, h3, g13, g14, gk⟩
   have h3 := h3.mono (X' := ⟨s, CallbackW env (q + 120), env.stack⟩) rfl rfl
@@ -808,16 +831,16 @@ theorem cow_to_callee
     (hC : StoreCode (InsnAt prof.feat s env off))
     (hK : CowCodeP (InsnAt prof.feat s env off))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : NeedsHost L vaddr width) (hw8 : width ≤ 8) :
+    (hneed : NeedsHost L vaddr width) (hlow : ¬ (s.cpu.gpr.get r15).toInt < 0) (hw8 : width ≤ 8) :
     ExecReach prof s (fun s1 =>
       FaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s1 ∧ AtCallback env s1 ∧
-      AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1) := by
+      AtCallee env q (Addr.add (Addr.add env.code.base off) 535) s s1) := by
   have henv := hE.env
   have htop := hE.top
   have hcs := henv.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
-  refine (cow_enter hE hR hrip hrax hC hK hm hneed).mono ?_
+  refine (cow_enter hE hR hrip hrax hC hK hm hneed hlow).mono ?_
   rintro s6 ⟨g6, m6, c6, z6, h6, a6, gdi, g13, gbx, gbp⟩
   have eg : s6.cpu.gpr = g6 := h6.is.gpr
   have em : s6.proc.mm.mem = m6 := h6.is.mem
@@ -994,22 +1017,22 @@ theorem cow_reload (hX : ActOk prof.feat X)
     (hcu : rd64 X.s0.proc.mm.mem (Addr.add ctx 0x58) = cu)
     (hec : rd32 X.s0.proc.mm.mem (Addr.add ctx 0x60) = ec)
     (h13 : g.get r13 = ctx)
-    (h : Run X st ⟨Addr.add e 527, g, mem, vec, cf, zf⟩ (q + 8) (x6 :: x5 :: vs)) :
-    ExecSteps prof 7 st (fun s' => Run X s' ⟨Addr.add e 549,
+    (h : Run X st ⟨Addr.add e 535, g, mem, vec, cf, zf⟩ (q + 8) (x6 :: x5 :: vs)) :
+    ExecSteps prof 7 st (fun s' => Run X s' ⟨Addr.add e 557,
       ((g.set rsp (Addr.add X.stack.base (q + 24))).set r15 cu).set rax (ec.setWidth 64),
       mem, vecSetXmmLo (vecSetXmmLo vec 6 x6) 5 x5, false, ec &&& ec == 0⟩ (q + 24) vs) := by
   kit_norm at h13
-  kstep (Run.pop hX h rax 528 C.popX6) => s1 h1
-  kreg h1 (K.movqXmmFromGpr h1.is 6 rax 533 (h1.code C.setX6)) => s2 h2
-  kstep (Run.pop hX h2 rax 534 C.popX5) => s3 h3
-  kreg h3 (K.movqXmmFromGpr h3.is 5 rax 539 (h3.code C.setX5)) => s4 h4
-  kstep (Run.load64 h4 r15 r13 0x58 543 ⟨ctx, 0x918⟩ 0x58 cu C.ldCu hR
+  kstep (Run.pop hX h rax 536 C.popX6) => s1 h1
+  kreg h1 (K.movqXmmFromGpr h1.is 6 rax 541 (h1.code C.setX6)) => s2 h2
+  kstep (Run.pop hX h2 rax 542 C.popX5) => s3 h3
+  kreg h3 (K.movqXmmFromGpr h3.is 5 rax 547 (h3.code C.setX5)) => s4 h4
+  kstep (Run.load64 h4 r15 r13 0x58 551 ⟨ctx, 0x918⟩ 0x58 cu C.ldCu hR
     (show 0x58 + 8 ≤ 0x918 by decide) (ea_base h13 sext_i32_0x58)
     ((h4.kept64 (hKeep 0x58 8 (by decide))).trans hcu)) => s5 h5
-  kstep (Run.load32 h5 rax r13 0x60 547 ⟨ctx, 0x918⟩ 0x60 ec C.ldExit hR
+  kstep (Run.load32 h5 rax r13 0x60 555 ⟨ctx, 0x918⟩ 0x60 ec C.ldExit hR
     (show 0x60 + 4 ≤ 0x918 by decide) (ea_base h13 sext_i32_0x60)
     ((h5.kept32 (hKeep 0x60 4 (by decide))).trans hec)) => s6 h6
-  have h7 := K.test32rr h6.is rax rax 549 (h6.code C.tstExit)
+  have h7 := K.test32rr h6.is rax rax 557 (h6.code C.tstExit)
   refine (Run.reg h6 h7 rfl).mono ?_
   intro s7 h7
   kit_norm at h7
@@ -1026,7 +1049,7 @@ theorem cow_fail_tail (hX : ActOk prof.feat X)
     (hretK : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (q + 120)) i))
     (hcan : Addr.canonical prof.feat.la57
       (rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (q + 120))) = true)
-    (h : Run X st ⟨Addr.add e 595, g, mem, vec, cf, zf⟩ (q + 24) (savedRegs s)) :
+    (h : Run X st ⟨Addr.add e 603, g, mem, vec, cf, zf⟩ (q + 24) (savedRegs s)) :
     ExecSteps prof 15 st (fun s' => ∃ cf' zf',
       Is X.s0.cpu.pkru X.s0.cpu.rflags.df s'
         ⟨rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (q + 120)),
@@ -1035,15 +1058,15 @@ theorem cow_fail_tail (hX : ActOk prof.feat X)
       MemFrame X.W X.s0.proc.mm.mem mem) := by
   obtain ⟨hbx, hbp, h15⟩ := hk
   unfold savedRegs at h
-  kstep (Run.pop hX h r9 597 C.fpopR9) => s1 h1
-  kstep (Run.pop hX h1 r8 599 C.fpopR8) => s2 h2
-  kstep (Run.pop hX h2 rdi 600 C.fpopRdi) => s3 h3
-  kstep (Run.pop hX h3 rsi 601 C.fpopRsi) => s4 h4
-  kstep (Run.pop hX h4 rdx 602 C.fpopRdx) => s5 h5
-  kstep (Run.pop hX h5 rcx 603 C.fpopRcx) => s6 h6
-  kstep (Run.pop hX h6 rax 604 C.fpopRax) => s7 h7
-  kreg h7 (K.jmp32 h7.is (-177) 609 432 (h7.code C.fjmp)
-    (tgt_abs _ 609 432 _ (by decide +kernel)) (D.fpop14.canon (by decide +kernel))) => s8 h8
+  kstep (Run.pop hX h r9 605 C.fpopR9) => s1 h1
+  kstep (Run.pop hX h1 r8 607 C.fpopR8) => s2 h2
+  kstep (Run.pop hX h2 rdi 608 C.fpopRdi) => s3 h3
+  kstep (Run.pop hX h3 rsi 609 C.fpopRsi) => s4 h4
+  kstep (Run.pop hX h4 rdx 610 C.fpopRdx) => s5 h5
+  kstep (Run.pop hX h5 rcx 611 C.fpopRcx) => s6 h6
+  kstep (Run.pop hX h6 rax 612 C.fpopRax) => s7 h7
+  kreg h7 (K.jmp32 h7.is (-185) 617 432 (h7.code C.fjmp)
+    (tgt_abs _ 617 432 _ (by decide +kernel)) (D.fpop14.canon (by decide +kernel))) => s8 h8
   kstep (Run.pop hX h8 r14 434 D.fpop14) => s9 h9
   kstep (Run.pop hX h9 r13 436 D.fpop13) => s10 h10
   kstep (Run.pop hX h10 r12 438 D.fpop12) => s11 h11
@@ -1070,25 +1093,25 @@ theorem cow_retry_tail (hX : ActOk prof.feat X)
     (hk : KeptRegs s g)
     (htop : Addr.canonical prof.feat.la57 (Addr.add e 0) = true)
     (hsp : s.cpu.gpr.get rsp = Addr.add X.stack.base (q + 120))
-    (h : Run X st ⟨Addr.add e 571, g, mem, vec, cf, zf⟩ (q + 24) (savedRegs s)) :
+    (h : Run X st ⟨Addr.add e 579, g, mem, vec, cf, zf⟩ (q + 24) (savedRegs s)) :
     ExecSteps prof 13 st (fun s' =>
       Run X s' ⟨Addr.add e 0, s.cpu.gpr, mem, vec, cf, zf⟩ (q + 120) []) := by
   obtain ⟨hbx, hbp, h15⟩ := hk
   unfold savedRegs at h
-  kstep (Run.pop hX h r9 573 C.popR9) => s1 h1
-  kstep (Run.pop hX h1 r8 575 C.popR8) => s2 h2
-  kstep (Run.pop hX h2 rdi 576 C.popRdi) => s3 h3
-  kstep (Run.pop hX h3 rsi 577 C.popRsi) => s4 h4
-  kstep (Run.pop hX h4 rdx 578 C.popRdx) => s5 h5
-  kstep (Run.pop hX h5 rcx 579 C.popRcx) => s6 h6
-  kstep (Run.pop hX h6 rax 580 C.popRax) => s7 h7
-  kstep (Run.pop hX h7 r14 582 C.popR14) => s8 h8
-  kstep (Run.pop hX h8 r13 584 C.popR13) => s9 h9
-  kstep (Run.pop hX h9 r12 586 C.popR12) => s10 h10
-  kstep (Run.pop hX h10 r10 588 C.popR10) => s11 h11
-  kstep (Run.pop hX h11 r11 590 C.popR11) => s12 h12
-  have h13 := K.jmp32 h12.is (-595) 595 0 (h12.code C.jmpTop)
-    (tgt_abs _ 595 0 _ (by decide +kernel)) htop
+  kstep (Run.pop hX h r9 581 C.popR9) => s1 h1
+  kstep (Run.pop hX h1 r8 583 C.popR8) => s2 h2
+  kstep (Run.pop hX h2 rdi 584 C.popRdi) => s3 h3
+  kstep (Run.pop hX h3 rsi 585 C.popRsi) => s4 h4
+  kstep (Run.pop hX h4 rdx 586 C.popRdx) => s5 h5
+  kstep (Run.pop hX h5 rcx 587 C.popRcx) => s6 h6
+  kstep (Run.pop hX h6 rax 588 C.popRax) => s7 h7
+  kstep (Run.pop hX h7 r14 590 C.popR14) => s8 h8
+  kstep (Run.pop hX h8 r13 592 C.popR13) => s9 h9
+  kstep (Run.pop hX h9 r12 594 C.popR12) => s10 h10
+  kstep (Run.pop hX h10 r10 596 C.popR10) => s11 h11
+  kstep (Run.pop hX h11 r11 598 C.popR11) => s12 h12
+  have h13 := K.jmp32 h12.is (-603) 603 0 (h12.code C.jmpTop)
+    (tgt_abs _ 603 0 _ (by decide +kernel)) htop
   refine (Run.reg h12 h13 rfl).mono ?_
   intro s13 h13
   refine h13.congr_g ?_
@@ -1205,12 +1228,12 @@ theorem after_reload
     (hload : Trjitt.Tactics.FrameSpec.CodeBuf.LoadedX64 prof.feat s env.code.base buf)
     (hlen : buf.size ≤ env.code.len) (hat : X64StoreFaultLayout.StoreHelperAt buf off disp)
     (hE : Entry prof.feat env s (q + 120) width)
-    (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1)
+    (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 535) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
     (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15) :
     ExecSteps prof 7 t (fun s' => ∃ g',
       Run ⟨t, StackBelow env (q + 24), env.stack⟩ s'
-        ⟨Addr.add (Addr.add env.code.base off) 549, g', t.proc.mm.mem,
+        ⟨Addr.add (Addr.add env.code.base off) 557, g', t.proc.mm.mem,
           vecSetXmmLo (vecSetXmmLo t.cpu.vec 6 (xmmLo s 6)) 5 (xmmLo s 5), false,
           env.exitCode t.proc.mm.mem &&& env.exitCode t.proc.mm.mem == 0⟩ (q + 24)
         (savedRegs s) ∧
@@ -1235,7 +1258,7 @@ theorem cow_failed
     (hload : Trjitt.Tactics.FrameSpec.CodeBuf.LoadedX64 prof.feat s env.code.base buf)
     (hlen : buf.size ≤ env.code.len) (hat : X64StoreFaultLayout.StoreHelperAt buf off disp)
     (hE : Entry prof.feat env s (q + 120) width)
-    (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1)
+    (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 535) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
     (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15) (hregs : RegsKept env s.proc.mm.mem t.proc.mm.mem)
     (hec : env.exitCode t.proc.mm.mem ≠ 0) :
@@ -1261,7 +1284,7 @@ theorem cow_failed
   rintro s7 ⟨g7, h7, hk7, _⟩
   have hz : (env.exitCode t.proc.mm.mem &&& env.exitCode t.proc.mm.mem == 0) = false := by
     rw [BitVec.and_self]; exact beq_eq_false_iff_ne.mpr hec
-  have hj := K.jcc32_taken h7.is .ne 40 555 595 (h7.code C.jneFail) rfl (cc_ne_t hz)
+  have hj := K.jcc32_taken h7.is .ne 40 563 603 (h7.code C.jneFail) rfl (cc_ne_t hz)
     (tgt_fwd _ _ 40 _ (by decide +kernel)) (C.fpopR9.canon (by decide +kernel))
   refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 hj rfl)) ?_
   intro s8 h8
@@ -1303,12 +1326,12 @@ theorem cow_served
     (hlen : buf.size ≤ env.code.len) (hat : X64StoreFaultLayout.StoreHelperAt buf off disp)
     (hem : X64Proofs.EmittedAt bRef (X64CodeBuf.emitRet (X64EmitOps.emitX64InitRegionTables ver
       cfg bRef rdi X64EmitOps.frameOffRoWinTbl X64EmitOps.frameOffWrWinTbl rsi)) buf refOff)
-    (hdisp : Addr.add env.code.base (off + 571) + disp.toBitVec.signExtend 64 =
+    (hdisp : Addr.add env.code.base (off + 579) + disp.toBitVec.signExtend 64 =
       Addr.add env.code.base refOff)
     (hE : Entry prof.feat env s (q + 120) width)
     (hR : CallbackReady prof.feat env (q + 120) top s)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
-    (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 527) s s1)
+    (hA : AtCallee env q (Addr.add (Addr.add env.code.base off) 535) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
     (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15)
     (hec : env.exitCode t.proc.mm.mem = 0) :
@@ -1341,32 +1364,32 @@ theorem cow_served
   rintro s7 ⟨g7, h7, hk7, h13⟩
   have hz : (env.exitCode t.proc.mm.mem &&& env.exitCode t.proc.mm.mem == 0) = true := by
     rw [hec]; decide
-  refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 (K.jcc32_fall h7.is .ne 40 555
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 (K.jcc32_fall h7.is .ne 40 563
     (h7.code C.jneFail) rfl (cc_ne_f hz)) rfl)) ?_
   intro s8 h8
-  refine ExecReach.trans (ExecReach.of_steps (Run.reg h8 (K.mov64rr h8.is rdi r13 558
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h8 (K.mov64rr h8.is rdi r13 566
     (h8.code C.argRef)) (by kit_rsp))) ?_
   intro s9 h9
   rw [h13] at h9
-  refine ExecReach.trans (ExecReach.of_steps (Run.load64 h9 rsi rsp 160 566 env.stack (q + 184)
+  refine ExecReach.trans (ExecReach.of_steps (Run.load64 h9 rsi rsp 160 574 env.stack (q + 184)
     (Addr.add env.stack.base top) C.entRsp hX.read (by omega)
     (ea_off (o := q + 24) (d := 160) h9.sp sext_i32_160)
     ((h9.kept64 (stackBelow_above henv (by omega) (by omega))).trans hslot))) ?_
   intro s10 h10
   -- the call of the refresh helper
-  have hcallB : BytesAt prof.feat s10 (Addr.add env.code.base (off + 566)) (callRel32 disp) := by
+  have hcallB : BytesAt prof.feat s10 (Addr.add env.code.base (off + 574)) (callRel32 disp) := by
     have hb := hat.bound
     rw [X64StoreFaultLayout.storeHelperBytes_length] at hb
     refine h10.code ⟨by rw [← addr_add_add]; exact hat.bytesAt_call hloadt, fun i hi => ?_⟩
     have hi5 : i < 5 := hi
     rw [addr_add_add]
     exact fun h => callbackW_code henv (hi := q + 24) (by omega)
-      (show off + 566 + i < env.code.len by omega) (Or.inl h)
+      (show off + 574 + i < env.code.len by omega) (Or.inl h)
   have i10 := h10.is
   rw [addr_add_add] at i10
   have hcanR : Addr.canonical prof.feat.la57 (Addr.add env.code.base refOff) = true :=
     (hloadt refOff hrefL).1
-  have tc := K.callRel32 i10 disp (off + 571) refOff env.stack (q + 16) hcallB
+  have tc := K.callRel32 i10 disp (off + 579) refOff env.stack (q + 16) hcallB
     (h10.perm hX.write) (by omega) h10.sp hdisp hcanR (by omega)
   refine ExecReach.trans (ExecReach.of_steps (Run.pushed hX h10 tc
     (stackBelow_push henv (by omega) (by omega)))) ?_
@@ -1397,11 +1420,11 @@ theorem cow_served
   have hsi : s11.cpu.gpr.get rsi = (refreshAbi env top).frameBase := by
     rw [h11.is.gpr, refreshAbi_frameBase]; rfl
   have hret11 : rd64 s11.proc.mm.mem (Addr.add env.stack.base (q + 16)) =
-      Addr.add (Addr.add env.code.base off) 571 := by
+      Addr.add (Addr.add env.code.base off) 579 := by
     rw [h11.is.mem, addr_add_add]
     exact h11.words 0 (by simp)
   have hcan571 : Addr.canonical prof.feat.la57
-      (Addr.add (Addr.add env.code.base off) 571) = true := C.popR9.canon (by decide +kernel)
+      (Addr.add (Addr.add env.code.base off) 579) = true := C.popR9.canon (by decide +kernel)
   refine ExecReach.trans (X64Adequacy.refreshHelper_words prof (refreshAbi env top) buf
     (fun k => rd64 s11.proc.mm.mem (Addr.add env.ctx (8 * k))) bRef ver cfg refOff (q + 16) hwf
     hem _ s11 h11.is.rip hAE (fun _ _ => rfl) hdi hsi
@@ -1430,7 +1453,7 @@ theorem cow_served
   have hX12 : ActOk prof.feat ⟨s12, fun _ => False, env.stack⟩ :=
     ⟨henv12.stack_canon, henv12.stack_read, henv12.stack_write⟩
   have h12 : Run ⟨s12, fun _ => False, env.stack⟩ s12
-      ⟨Addr.add (Addr.add env.code.base off) 571, s12.cpu.gpr, s12.proc.mm.mem, s12.cpu.vec,
+      ⟨Addr.add (Addr.add env.code.base off) 579, s12.cpu.gpr, s12.proc.mm.mem, s12.cpu.vec,
         s12.cpu.rflags.cf, s12.cpu.rflags.zf⟩ (q + 24) (savedRegs s) := by
     refine Run.resume t12.is.tf t12.is.ac t12.is.shstk henv12.noalias t12.is.rip
       (by rw [t12.is.gpr]; exact hsp12) (by show q + 24 + 8 * 12 ≤ env.stack.len; omega) ?_
@@ -1704,7 +1727,8 @@ end Whole
     and the width in `rcx`, it returns to its caller with the translation of the guest store: `0`
     exactly when `m.storeWithCfg` faults, otherwise the host address of the bytes, under the
     layout in force at the return. A store that needs the host makes one call of the trampoline;
-    if the host serves it, the window tables are refreshed and one retry hits.
+    if the host serves it, the window tables are refreshed and one retry hits. With the meter below 0 it calls nobody
+    and returns `0` (`StoreRefused`).
 
     `TablesHold` is kept: the tables are those of the context at the return, whatever the host opened. -/
 theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -1717,7 +1741,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     (hat : X64StoreFaultLayout.StoreHelperAt buf off disp)
     (hem : X64Proofs.EmittedAt bRef (X64CodeBuf.emitRet (X64EmitOps.emitX64InitRegionTables ver
       cfg bRef rdi X64EmitOps.frameOffRoWinTbl X64EmitOps.frameOffWrWinTbl rsi)) buf refOff)
-    (hdisp : Addr.add env.code.base (off + 571) + disp.toBitVec.signExtend 64 =
+    (hdisp : Addr.add env.code.base (off + 579) + disp.toBitVec.signExtend 64 =
       Addr.add env.code.base refOff)
     (hE : Entry a.profile.feat env s hi w.bytes.toNat)
     (hR : CallbackReady a.profile.feat env hi top s)
@@ -1727,7 +1751,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     (hserv : L.Servable a.profile.feat env m s) (hS : ServesFaults H) :
     X64Arch.OReach a H s (fun s' => ∃ L' res,
       Returned a.profile.feat env hi top s res s' ∧
-      StoreTranslated ver a.profile.feat cfg env L L' m w addr v res s s' ∧
+      (StoreTranslated ver a.profile.feat cfg env L L' m w addr v res s s' ∨ StoreRefused ver a.profile.feat env L L' m res s s') ∧
       (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem)) := by
   have hbelow := hR.below
   have hroom := hR.room
@@ -1744,8 +1768,19 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       intro b hb
       unfold StackBelow TableBytes at hb
       omega
+    by_cases hlow : (s.cpu.gpr.get r15).toInt < 0
+    · refine X64Arch.OReach.mono (lift (cow_null (lo := q + 80) hE hrip hrax (storeCode_of_helperAt hload hlen hat)
+        (cowCode_of_helperAt hload hlen hat) hm hneed (if_pos hlow))) ?_
+      rintro s5 hx
+      have hm5 := exit_mapped hE hm hx
+      have hbytes : ∀ b, TableBytes env top b →
+          s5.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b := fun b hb =>
+        (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
+      exact ⟨L, 0, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx,
+        .inr ⟨hlow, rfl, rfl, fun h => h.frame (exit_frame hx).1 (exit_frame hx).2.1 (fun _ => rfl) rfl, hm5⟩,
+        fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes⟩
     refine X64Arch.OReach.trans (lift (cow_to_callee hE hR hrip hrax
-      (storeCode_of_helperAt hload hlen hat) (cowCode_of_helperAt hload hlen hat) hm hneed (X64StoreFaultGuest.memWidth_bytes_le w))) ?_
+      (storeCode_of_helperAt hload hlen hat) (cowCode_of_helperAt hload hlen hat) hm hneed hlow (X64StoreFaultGuest.memWidth_bytes_le w))) ?_
     rintro s1 ⟨hF, hAt, hA⟩
     have hserv1 : L.Servable a.profile.feat env m s1 :=
       hserv.frame hA.pkru hA.frame.check (fun _ => rfl) rfl
@@ -1787,7 +1822,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
         hT4.of_bytes hr.env_ok hroom hm4 htr.mapped rfl rfl fun b hb =>
           (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
       exact ⟨L', res, hr.returned hE hbelow hroom (hkeep.trans (regsKept_of_stack henvt fun a ha =>
-          hf4.read a fun hb => ha (hstkT a hb))) hx, ⟨hflat, fun _ => (hservt.frame
+          hf4.read a fun hb => ha (hstkT a hb))) hx, .inl ⟨hflat, fun _ => (hservt.frame
           hpk4 hf4.check (fun _ => rfl) rfl).frame (exit_frame hx).1 (exit_frame hx).2.1
           (fun _ => rfl) rfl, htr⟩,
         fun _ => hT5⟩
@@ -1807,7 +1842,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
         unfold TableBytes at hb
         exact (hf5.read b (by unfold StackBelow; omega)).trans
           ((callee_frames hE hA hV).2 b (by omega) h2.2)
-      exact ⟨L', 0, hret, ⟨hflat, fun _ => hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, ⟨hret.env_ok, hm5, fun _ => rfl,
+      exact ⟨L', 0, hret, .inl ⟨hflat, fun _ => hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, ⟨hret.env_ok, hm5, fun _ => rfl,
         fun m' h => (by rw [hguest] at h; cases h), fun h => absurd rfl h⟩⟩,
         fun hT => hT.of_bytes henv hroom hm hm5 hflat (hshut hec) hbytes⟩
   · refine X64Arch.OReach.mono (lift (store_translate_loaded a.profile ver cfg env L m s buf off hi
@@ -1816,7 +1851,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     have hbytes : ∀ b, TableBytes env top b →
         s5.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b := fun b hb =>
       (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
-    exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx, ⟨rfl, fun h => h.frame
+    exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx, .inl ⟨rfl, fun h => h.frame
       (exit_frame hx).1 (exit_frame hx).2.1 (fun _ => rfl) rfl, htr⟩,
       fun hT => hT.of_bytes henv hroom hm htr.mapped rfl rfl hbytes⟩
 

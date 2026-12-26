@@ -1,6 +1,6 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.OperandWf
-import Trjitt.Ir.FusedPipeline
+import Trjitt.Ir.OptPreset
 
 /-!
 # The optimizer preserves operand well-formedness (`Trjitt.Ir.OperandWfPasses`)
@@ -757,13 +757,13 @@ theorem verifyProgramWithConfig_optimized_operandWf (ver : Version) (text : Byte
   optimizePackedFusedFull_operandWf _
     (verifyProgramWithConfig_liftWithRaw_operandWf ver text entryPc cfg prog h)
 
-/-- The quick preset: the same statement for `optimizePackedQuick`. -/
+/-- The quick preset. -/
 theorem verifyProgramWithConfig_quick_operandWf (ver : Version) (text : ByteArray)
     (entryPc : Nat) (cfg : AgaveConfig) (prog : VerifiedProgram)
     (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog) :
-    OperandWf (optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text)) :=
-  optimizePackedQuick_operandWf _
-    (verifyProgramWithConfig_liftWithRaw_operandWf ver text entryPc cfg prog h)
+    OperandWf (OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) :=
+  optimizePackedQuick_operandWf (DirectEntries.splitBlocks.run _)
+    fun pc hpc => verifyProgramWithConfig_liftWithRaw_operandWf ver text entryPc cfg prog h pc hpc
 
 #trjitt_verify_axioms optimizePackedQuick_operandWf
 #trjitt_verify_axioms chainWindowPass_operandWf

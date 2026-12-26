@@ -122,9 +122,10 @@ structure Runtime.Wf (K : Runtime γ) : Prop where
   baseMem   : ∀ d c, MemorySyscalls (K.base d c)
   baseUnits : ∀ d c, SyscallsMetered (K.base d c)
   baseBroke : ∀ d c, SyscallsBroke (K.base d c)
-  answer    : ∀ {c h vm vm'}, K.ask c h vm = .answer vm' → Kept vm vm' ∧ vm'.cu.toInt ≤ vm.cu.toInt
-  run       : ∀ {c h vm c' v}, K.ask c h vm = .run c' v → RegsWf v ∧ v.cu.toInt ≤ vm.cu.toInt
-  back      : ∀ {c h vm c' v l vm'}, K.ask c h vm = .run c' v → K.back c h vm c' l = some vm' → Kept vm vm' ∧ vm'.cu.toInt ≤ l.cu.toInt
+  answer    : ∀ {c h vm vm'}, K.ask c h vm = .answer vm' → Kept vm vm' ∧ vm'.cu.toInt ≤ vm.cu.toInt ∧ (0 ≤ vm.cu.toInt → 0 ≤ vm'.cu.toInt)
+  run       : ∀ {c h vm c' v}, K.ask c h vm = .run c' v → RegsWf v ∧ v.cu.toInt ≤ vm.cu.toInt ∧ (0 ≤ vm.cu.toInt → 0 ≤ v.cu.toInt)
+  back      : ∀ {c h vm c' v l vm'}, K.ask c h vm = .run c' v → K.back c h vm c' l = some vm' →
+                Kept vm vm' ∧ vm'.cu.toInt ≤ l.cu.toInt ∧ (0 ≤ l.cu.toInt → 0 ≤ vm'.cu.toInt)
   askAlike  : ∀ {c h a b}, RegsWf a → RegsWf b → Alike a b → AskAlike (K.ask c h a) (K.ask c h b)
   backAlike : ∀ {c h a b c' v l}, RegsWf a → RegsWf b → Alike a b → K.ask c h a = .run c' v →
                 match K.back c h a c' l, K.back c h b c' l with
@@ -262,13 +263,68 @@ theorem ok_units {p : VerifiedProgram} {sys : SyscallHandler} (hq : SyscallsMete
       have := ok_units hq hb hp hn n st' w (by have := insn_regs (p := p) hp.toSyscallWf hr; rw [hs] at this; exact this) h
       have := u.2; omega
 
+/-- What a step from units in range leaves. Only a syscall can say `ok` and leave fewer than none. -/
+def Range (sys : SyscallHandler) (st : VmState) : StepOutcome → Prop
+  | .cont st' => UnitsOk st'
+  | .halt code w => code = .ok → 0 ≤ w.cu.toInt ∨ ∃ h vm vm', vm.regs = st.regs ∧ sys h vm = .halt .ok vm'
+
+/-- A run that ends with `ok` does not end with fewer units than none. -/
+theorem ok_range {p : VerifiedProgram} {sys : SyscallHandler} (hq : ∀ {hash vm vm'}, sys hash vm = .cont vm' → UnitsOk vm → UnitsOk vm') (hp : SyscallPcWf sys)
+    (hn : SyscallsNotOk sys) : ∀ (n : Nat) (st w : VmState), RegsWf st → UnitsOk st → runFuel p sys n st = .halt .ok w → 0 ≤ w.cu.toInt
+  | 0, _, _, _, _, h => by cases h
+  | n + 1, st, w, hr, hu, h => by
+    have key : Range sys st (stepInsn p sys st) := by
+      have stop : ∀ {code : ExitCode} {w : VmState}, code ≠ .ok → Range sys st (.halt code w) := fun h1 e => absurd e h1
+      unfold stepInsn
+      by_cases h0 : st.cu ≤ 0
+      · rw [ite_eq_left h0]; exact stop (by decide)
+      rw [ite_eq_right h0]
+      have h1 := toInt_pred h0
+      have hpos : 0 < st.cu.toInt := by rw [Int64.le_iff_toInt_le, Int64.toInt_zero] at h0; omega
+      have hu1 : 0 ≤ (st.cu - 1).toInt ∧ (st.cu - 1).toInt < 2 ^ 62 := ⟨by omega, by have := hu.2; omega⟩
+      have go : ∀ {w : VmState}, w.cu = st.cu - 1 → Range sys st (.cont w) := fun {w} e => by
+        show 0 ≤ w.cu.toInt ∧ w.cu.toInt < 2 ^ 62; rw [e]; exact hu1
+      by_cases h2 : st.pc ≥ p.numSlots
+      · rw [ite_eq_left h2]; exact stop (by decide)
+      rw [ite_eq_right h2]
+      cases p.insns[st.pc]! with
+      | none => exact stop (by decide)
+      | some insn =>
+        cases insn with
+        | callSyscall hash =>
+          dsimp only
+          cases hs : sys hash { st with cu := st.cu - 1, pc := st.pc + Insn.slots (.callSyscall hash) } with
+          | cont st' => exact hq hs hu1
+          | halt code st' => exact fun e => by subst e; exact .inr ⟨hash, { st with cu := st.cu - 1, pc := st.pc + Insn.slots (.callSyscall hash) }, st', rfl, hs⟩
+        | exit =>
+          dsimp only
+          by_cases hf : st.frames.size > 0
+          · rw [ite_eq_left hf]; exact go rfl
+          · rw [ite_eq_right hf]; exact fun _ => .inl hu1.1
+        | _ =>
+          dsimp only
+          repeat' split
+          all_goals first
+            | exact go rfl
+            | exact stop (by decide)
+    unfold runFuel at h
+    cases hs : stepInsn p sys st with
+    | halt code v =>
+      rw [hs] at key h; cases h
+      rcases key rfl with h | ⟨hash, vm, vm', e, h⟩
+      · exact h
+      · exact absurd h (hn _ _ _ (by rw [e]; exact hr))
+    | cont st' =>
+      rw [hs] at key h
+      exact ok_range hq hp hn n st' w (by have := insn_regs (p := p) hp.toSyscallWf hr; rw [hs] at this; exact this) key h
+
 /-! ## 4. The syscalls of every depth -/
 
 theorem Alike.withCu {a b : VmState} (h : Alike a b) (cu : Int64) : SameGuest { a with cu := cu } { b with cu := cu } := ⟨h.guest.regs, rfl, h.guest.mem⟩
 
 theorem settle_kept {K : Runtime γ} (W : K.Wf) {c c' : γ} {h : UInt32} {vm v : VmState} (ha : K.ask c h vm = .run c' v) (e : Ended) :
     match K.settle c h vm c' e with
-    | .cont vm' => Kept vm vm' ∧ ∃ l, e = .ok l ∧ vm'.cu.toInt ≤ l.cu.toInt
+    | .cont vm' => Kept vm vm' ∧ ∃ l, e = .ok l ∧ vm'.cu.toInt ≤ l.cu.toInt ∧ (0 ≤ l.cu.toInt → 0 ≤ vm'.cu.toInt)
     | .halt code vm' => code = .syscallAbort ∧ ∃ cu, vm' = { vm with cu := cu } := by
   unfold Runtime.settle
   cases e with
@@ -306,9 +362,13 @@ theorem cpi_base {P : γ → VerifiedProgram} {K : Runtime γ} {d : Nat} {c : γ
     cpi P K d c h vm = K.base d c h vm := by
   cases d <;> (unfold cpi; rw [ite_eq_right (by rw [hc]; decide)])
 
-/-- **Compiled code can live with the syscalls of every depth.** A program that is called runs in a state of its own, and what is carried back into the
-    caller's leaves the caller's frame pointer, read-only data and stack where they are. -/
-theorem cpi_targetWf {P : γ → VerifiedProgram} {K : Runtime γ} (W : K.Wf) (d : Nat) (c : γ) : TargetSyscallWf (cpi P K d c) := by
+/-- A program that is called runs in a state of its own, and what is carried back into the caller's leaves the caller's frame pointer, read-only data and
+    stack where they are. -/
+theorem cpi_leaves {P : γ → VerifiedProgram} {K : Runtime γ} (W : K.Wf) (d : Nat) (c : γ) : SyscallPcWf (cpi P K d c) ∧ (∀ {h vm vm'}, cpi P K d c h vm = .cont vm' → vm'.getReg 10 = vm.getReg 10) ∧
+    (∀ {h vm code vm'}, RegsWf vm → cpi P K d c h vm = .halt code vm' → vm'.getReg 10 = vm.getReg 10) ∧
+    (∀ {h vm vm'}, RegsWf vm → cpi P K d c h vm = .cont vm' → vm'.mem.rodata.vaddr = vm.mem.rodata.vaddr) ∧
+    ∀ {h vm vm'}, cpi P K d c h vm = .cont vm' → vm'.mem.stack.vaddr = vm.mem.stack.vaddr ∧ vm'.mem.stack.data.size = vm.mem.stack.data.size ∧
+      vm'.mem.stack.writable = vm.mem.stack.writable := by
   have key : ∀ {h vm}, K.calls h = true → _ := fun {h vm} => call_kept (P := P) W (d := d) (c := c) (h := h) (vm := vm)
   refine ⟨fun h vm vm' hr e => ?_, fun {h vm vm'} e => ?_, fun {h vm code vm'} hr e => ?_, fun {h vm vm'} hr e => ?_, fun {h vm vm'} e => ?_⟩
   all_goals
@@ -352,21 +412,60 @@ theorem cpi_units {P : γ → VerifiedProgram} {K : Runtime γ} (W : K.Wf) : ∀
       unfold cpi at e; rw [ite_eq_left hc] at e
       cases ha : K.ask c h vm with
       | refuse => rw [ha] at e; cases e
-      | answer => rw [ha] at e; cases e; exact (W.answer ha).2
+      | answer => rw [ha] at e; cases e; exact (W.answer ha).2.1
       | run c' v =>
         rw [ha] at e; dsimp only at e
         have k := settle_kept W ha (.of (runFuel (P c') (cpi P K d c') (enough v) v))
         rw [e] at k
-        obtain ⟨-, l, hl, h1⟩ := k
-        obtain ⟨hv, h2⟩ := W.run ha
+        obtain ⟨-, l, hl, h1, -⟩ := k
+        obtain ⟨hv, h2, -⟩ := W.run ha
         cases ho : runFuel (P c') (cpi P K d c') (enough v) v with
         | cont => rw [ho] at hl; cases hl
         | halt code w =>
           rw [ho] at hl
           cases code <;> first | (cases hl; done) | skip
           cases hl
-          have h3 := ok_units (ih c').1 (ih c').2.1 (cpi_targetWf W d c').pcWf (ih c').2.2 _ _ _ hv ho
+          have h3 := ok_units (ih c').1 (ih c').2.1 (cpi_leaves W d c').1 (ih c').2.2 _ _ _ hv ho
           exact Int.le_trans h1 (Int.le_trans h3 h2)
+
+/-- **The units stay in range over the syscalls of every depth.** -/
+theorem cpi_range {P : γ → VerifiedProgram} {K : Runtime γ} (W : K.Wf) : ∀ (d : Nat) (c : γ) {h : UInt32} {vm vm' : VmState},
+    cpi P K d c h vm = .cont vm' → UnitsOk vm → UnitsOk vm' := by
+  intro d
+  induction d with
+  | zero =>
+    intro c h vm vm' e hu
+    cases hc : K.calls h with
+    | true => unfold cpi at e; rw [ite_eq_left hc] at e; cases e
+    | false => rw [cpi_base hc] at e; exact (W.base 0 c).units e hu
+  | succ d ih =>
+    intro c h vm vm' e hu
+    refine ⟨?_, Int.lt_of_le_of_lt ((cpi_units W (d + 1) c).1 _ _ _ e) hu.2⟩
+    cases hc : K.calls h with
+    | false => rw [cpi_base hc] at e; exact ((W.base _ c).units e hu).1
+    | true =>
+      unfold cpi at e; rw [ite_eq_left hc] at e
+      cases ha : K.ask c h vm with
+      | refuse => rw [ha] at e; cases e
+      | answer => rw [ha] at e; cases e; exact (W.answer ha).2.2 hu.1
+      | run c' v =>
+        rw [ha] at e; dsimp only at e
+        have k := settle_kept W ha (.of (runFuel (P c') (cpi P K d c') (enough v) v))
+        rw [e] at k
+        obtain ⟨-, l, hl, -, h1⟩ := k
+        obtain ⟨hv, h2, h3⟩ := W.run ha
+        cases ho : runFuel (P c') (cpi P K d c') (enough v) v with
+        | cont => rw [ho] at hl; cases hl
+        | halt code w =>
+          rw [ho] at hl
+          cases code <;> first | (cases hl; done) | skip
+          cases hl
+          exact h1 (ok_range (fun e => ih c' e) (cpi_leaves W d c').1 (cpi_units W d c').2.2 _ _ _ hv ⟨h3 hu.1, Int.lt_of_le_of_lt h2 hu.2⟩ ho)
+
+/-- **Compiled code can live with the syscalls of every depth.** -/
+theorem cpi_targetWf {P : γ → VerifiedProgram} {K : Runtime γ} (W : K.Wf) (d : Nat) (c : γ) : TargetSyscallWf (cpi P K d c) :=
+  let ⟨h1, h2, h3, h4, h5⟩ := cpi_leaves (P := P) W d c
+  ⟨h1, h2, h3, h4, h5, cpi_range W d c⟩
 
 /-- **A host can answer the syscalls of every depth** from what compiled code hands it. -/
 theorem cpi_memory {P : γ → VerifiedProgram} {K : Runtime γ} (W : K.Wf) (d : Nat) (c : γ) : MemorySyscalls (cpi P K d c) where

@@ -1581,7 +1581,7 @@ theorem leafInline_target_sound {Arch MState : Type}
             (vt.adequacy.readHaltPc arch ms')
             (vt.adequacy.readRetR0 arch ms') code vmFinal :=
           ⟨r2, r3, r4.trans hpassObs.2.2.1,
-           by rw [r5, hpassObs.2.1],
+           fun hc => by rw [r5 hc, hpassObs.2.1],
            fun hok => (r6 hok).trans (hpassObs.2.2.2.2.2 hok)⟩
         exact .inl ⟨o, g, ms', hk, rfl, rfl, hsteps, r1, hreads⟩
       · have hc : code = .outOfCompute := Classical.byContradiction fun hne => hnontrunc (.inl hne)

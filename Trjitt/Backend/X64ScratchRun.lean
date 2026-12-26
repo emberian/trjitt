@@ -33,7 +33,7 @@ open Trjitt.Backend.X64StoreFault (Is St Keep)
 section Steps
 
 variable {a : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout}
-  {L : X64Site} {top n : Nat} {st : PackedIrState} {ms : X64Arch.MachineState}
+  {L : X64Site} {top : Nat} {n : Int} {st : PackedIrState} {ms : X64Arch.MachineState}
   {b b' cb : CodeBuf} {offs : Array UInt32} {tid tl av : UInt32}
 
 /-- **A checked load to its landing**: either the guest load yields `v` and `rax` points at its eight

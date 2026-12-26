@@ -1,4 +1,4 @@
-import Trjitt.Backend.X64WindowEdgeSim
+import Trjitt.Backend.X64GuardStages
 
 /-!
 # The guards of a slice on the host
@@ -31,25 +31,22 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-- **The guards of a slice.** The host checks the windows, or takes their pointers back from vector registers, and copies what the slice
     keeps. It is behind the guards with every window held, or a check has failed for good and it is at the label of the replay. -/
-theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {vmE : VmState}
+theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {vmE : VmState} {d : Int} {c : Nat}
     {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan}
     (h : HeadOk ir plan i sl g0 g1) (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) {pcE cuE : Nat}
     (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 g1) pcE cuE e) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
-    (C : Cur arch a ir plan fast vmE (offAt ir plan s) (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
+    (C : Cur arch a ir plan fast vmE (offAt ir plan s) d c
       sl.startPc.toNat st m.1.1) (hK : Certified arch a ir plan vmE st m.1.1) {Goal : Prop}
     (miss : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout}, StepN (arch.oracleMachine H) k m (mt, m.2) →
-      Inside arch a ir plan vmE HL st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
+      AtGuard arch a ir plan vmE HL st d
         (finalAt ir plan s.allocTarget.2.toNat) mt.1 → Goal)
     (hit : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout}, StepN (arch.oracleMachine H) k m (mt, m.2) →
-      Inside arch a ir plan vmE HL st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
+      AtGuard arch a ir plan vmE HL st d
         (offAt ir plan (guardsPart ir plan i s sl g0 g1)) mt.1 →
       (∀ g ∈ guardPair g0 g1, Holds HL (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g st mt.1) →
       AllHold ir.cfg HL (innerCerts ir plan sl (guardPair g0 g1) sl.startPc.toNat) st mt.1 → Goal) : Goal := by
   have hF := X.cov.fits
   have hi' : i < (drvInp plan).headers.size := by rw [ofPlan_headers_size]; exact hi
-  have hb := X.debit_lt hi
-  have hend := X.block_end hi
-  have hcle := hr.cu_le
   have m0 : g0 ∈ guardPair g0 g1 := List.mem_cons_self
   have hs0 := h.slot g0 m0
   obtain ⟨sp0, sp1⟩ := h.span g0 m0
@@ -82,7 +79,7 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
   -- behind the guards: the copies, and the body
   have rest : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout} {x : EmitState}, StepN (arch.oracleMachine H) k m (mt, m.2) →
       guardsPart ir plan i s sl g0 g1 = saveWindows x (hintAt ir plan sl.startPc.toNat) → Walk (fixedIds ir (drvInp plan)) s x →
-      Inside arch a ir plan vmE HL st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat) (offAt ir plan x) mt.1 →
+      AtGuard arch a ir plan vmE HL st d (offAt ir plan x) mt.1 →
       (∀ g ∈ guardPair g0 g1, Holds HL (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g st mt.1) →
       AllHold ir.cfg HL (certsAt ir plan sl.startPc.toNat) st mt.1 →
       Goal := fun {k mt HL x} run ex wx hin hH hC => by
@@ -116,7 +113,7 @@ theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.b
       exact behind_hold h hC hH s4
   -- behind the first guard: the second, if there is one
   have next : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout}, StepN (arch.oracleMachine H) k m (mt, m.2) →
-      Inside arch a ir plan vmE HL st (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat)
+      AtGuard arch a ir plan vmE HL st d
         (offAt ir plan (firstPart ir plan i s sl g0 g1)) mt.1 →
       Holds HL (spillsOf ir plan i sl g0 g1).1 (spillsOf ir plan i sl g0 g1).2 g0 st mt.1 →
       AllHold ir.cfg HL (certsAt ir plan sl.startPc.toNat) st mt.1 →

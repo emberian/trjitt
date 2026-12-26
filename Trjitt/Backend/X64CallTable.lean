@@ -22,7 +22,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## `callReg`: the pc table -/
@@ -589,7 +588,7 @@ theorem callxChecks_run {q : Nat} (z : RunIn prof a img hi s0) (h : CS a lo hi c
 /-! ## The site and the stub of an indirect call -/
 
 /-- The site of an indirect call: target address, slot for the fault path, refund, `call`. -/
-def callxSite (reg : Sbpf.Reg) (pc32 : UInt32) (refund : Nat) (stub : UInt32) : List Item :=
+def callxSite (reg : Sbpf.Reg) (pc32 : UInt32) (refund : Int) (stub : UInt32) : List Item :=
   [.ins (loadGuest reg), .ins (mov32ri rcx pc32)] ++
     (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++ [.rel [0xE8#8] stub])
 
@@ -600,7 +599,7 @@ def callxStub (step maxD : Int32) (text nslots : UInt64) (depthFault table coldM
 
 /-- From the site to the shared stub, with the return address on the stack. -/
 theorem callxSite_run {q : Nat} (z : RunIn prof a img (q + 112) s0) (h : CS a lo (q + 112) c s0 k g F s)
-    {reg : Sbpf.Reg} {pc32 stub : UInt32} {refund : Nat} {v r10v : UInt64} (hlo : lo ≤ q + 104)
+    {reg : Sbpf.Reg} {pc32 stub : UInt32} {refund : Int} {v r10v : UInt64} (hlo : lo ≤ q + 104)
     (hsp : g.rsp = a.stackBase.add (q + 112)) (h10 : Fact.w64 (.stk (q + 112 + 32)) r10v.toBitVec ∈ F)
     (hv : if reg.toNat < 10 then g.get (hostRegOf reg) = v.toBitVec else v = r10v)
     (hcl : Clear 8 (.stk (q + 104)) F) (hstub : off stub < img.size)

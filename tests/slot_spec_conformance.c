@@ -676,7 +676,9 @@ static unsigned diff_outcomes(const Outcome *a, const Outcome *b, size_t input_l
 }
 
 /* `r0` is part of the outcome only when the reference run exits successfully. */
+/* An image that runs out of units answers for the code and the meter: place, r0 and memory mean nothing then. */
 static unsigned required_bits(const Outcome *ref, unsigned bits) {
+    if (ref->exit_code == TRJITT_HOST_EXIT_OOC) return bits & (unsigned)(D_RC | D_EXIT | D_CU);
     return ref->exit_code == TRJITT_HOST_EXIT_OK ? bits : (bits & ~(unsigned)D_R0);
 }
 
@@ -1642,8 +1644,8 @@ static RecOut run_recorded_call(const LoadedProgram *lp, const TrjittHostProgram
 }
 
 static int same_out(const RecOut *a, const RecOut *b) {
-    return a->rc == b->rc && a->cu == b->cu && a->exit_code == b->exit_code && a->r0 == b->r0 &&
-           a->halt_pc == b->halt_pc && a->mem == b->mem && a->diverged == b->diverged;
+    return a->rc == b->rc && a->cu == b->cu && a->exit_code == b->exit_code && a->diverged == b->diverged &&
+           (a->exit_code == TRJITT_HOST_EXIT_OOC || (a->r0 == b->r0 && a->halt_pc == b->halt_pc && a->mem == b->mem));
 }
 
 /* What a residual with phases has to reproduce: running out of units as such, everything else but the pc. A call it

@@ -34,7 +34,7 @@ variable (ir : PackedIrProg) (inp : X64Stream.Input)
 
 /-- The ids of the prologues of direct callees, and their number. -/
 def drvPro : Array UInt32 × Nat :=
-  X64DirectPro.buildDirectProMap ir inp.headers (ir.numSlots + 20 + inp.info.coldOocDescs.size)
+  X64DirectPro.buildDirectProMap ir inp.headers (ir.numSlots + 21)
 
 def drvTargets : FixedTargets :=
   { mkFixedTargets ir.numSlots with
@@ -49,14 +49,8 @@ def proIdAt (i : Nat) : Option UInt32 :=
 /-- Whether slot `pc` has a prologue in front of it. -/
 def drvHasPro : Nat → Bool := fun pc => (drvTargets ir inp).directProFor pc != 0xFFFFFFFF
 
-/-- The out-of-compute target of each block id, `0xFFFFFFFF` when it has no descriptor. -/
-def oocMap : Array UInt32 := Id.run do
-  let mut arr := Array.replicate inp.headers.size (0xFFFFFFFF : UInt32)
-  for i in [:inp.info.coldOocDescs.size] do
-    let d := inp.info.coldOocDescs[i]!
-    if d.blockId.toNat < arr.size then
-      arr := arr.set! d.blockId.toNat ((drvTargets ir inp).coldOocBase + i.toUInt32)
-  return arr
+/-- What each block has for the meter at its head. -/
+def drvMeter : Array Meter.At := Meter.checked ir inp.headers (drvHasPro ir inp)
 
 abbrev drvEdges := streamEdges ir inp.headers inp.block
 
@@ -64,8 +58,7 @@ abbrev drvXmm : X64Xmm.Plan := X64Xmm.plan ir inp.headers.size inp.block (drvEdg
 
 /-- Block `i` hands a private body label to block `i + 1`. -/
 def routedAt (i : Nat) : Bool :=
-  (drvEdges ir inp)[i]!.reuseNext && i + 1 < inp.headers.size &&
-    (oocMap ir inp)[i + 1]! != 0xFFFFFFFF
+  (drvEdges ir inp)[i]!.reuseNext && i + 1 < inp.headers.size
 
 def kindAt (i : Nat) : SliceKind :=
   if (drvEdges ir inp)[i]!.reuseNext then (drvEdges ir inp)[i]!.kind

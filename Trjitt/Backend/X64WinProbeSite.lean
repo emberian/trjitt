@@ -126,7 +126,7 @@ section Site
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site}
   {top : Nat} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {b bs cb : CodeBuf}
-  {offs : Array UInt32} {ptid tid deopt miss res : UInt32} {n : Nat} {g : WindowGuardPlan}
+  {offs : Array UInt32} {ptid tid deopt miss res : UInt32} {n : Int} {g : WindowGuardPlan}
   {spill : Bool}
 
 /-- The stub `tid` names is the probe of `g`, emitted at `bs`, and its resolver is at `res`. -/

@@ -180,9 +180,14 @@ static void script(uint64_t *seed, int which, int nest) {
     (void)run(a, prog[which], which >= 2, cu, STACK);
     uint64_t end = run(b, prog[which], which >= 2, cu, next(seed) % 9 * 1024);
     const TrjittNativeCtx *x = &a->h.native, *y = &b->h.native;
-    assert(!memcmp(x->regs, y->regs, sizeof x->regs) && x->cu == y->cu && x->exit_code == y->exit_code);
-    assert(x->halt_pc == y->halt_pc && x->fault_vaddr == y->fault_vaddr && x->fault_kind == y->fault_kind);
-    assert(!memcmp(a->stack, b->stack, STACK) && !memcmp(a->input, b->input, INPUT) && a->notes == b->notes);
+    assert(x->cu == y->cu && x->exit_code == y->exit_code && a->notes == b->notes);
+    if (x->exit_code == TRJITT_HOST_EXIT_OOC) { /* registers, halt pc and memory mean nothing */
+        assert(x->cu == 0);
+    } else {
+        assert(!memcmp(x->regs, y->regs, sizeof x->regs));
+        assert(x->halt_pc == y->halt_pc && x->fault_vaddr == y->fault_vaddr && x->fault_kind == y->fault_kind);
+        assert(!memcmp(a->stack, b->stack, STACK) && !memcmp(a->input, b->input, INPUT));
+    }
     assert(a->opened == 0);
 
     uint64_t frames = 1;

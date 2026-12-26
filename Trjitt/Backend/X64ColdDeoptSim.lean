@@ -1,14 +1,13 @@
 import Trjitt.Backend.X64ColdEntry
 import Trjitt.Backend.X64ColdFrame
 import Trjitt.Backend.X64MemBetween
+import Trjitt.Backend.X64MeterSim
 
 /-!
 # Cold runs from and to compiled code
 
-`ooc_run`: from the descriptor of an underfunded block, in the state between slots, the host runs the block's
-words and returns to the C caller where the guest halts. `deopt_run`: from the call site of a slice's cold
-replay the host takes the guest over the slice's words and stands behind the call in the state between slots,
-with the rest of the block's debit outstanding, or has returned to the C caller.
+`deopt_run`: from the call site of a slice's cold replay the host takes the guest over the slice's words and stands behind the call in the state
+between slots, with what the block still owes, or has returned to the C caller.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
@@ -28,7 +27,7 @@ open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64OpSimMem (MemInv extLayout_flat)
 open Trjitt.Backend.X64OpSimSlow (LoadsAt StoresAt)
 open Trjitt.Backend.X64MemBetween
-open Trjitt.Backend.X64ColdOoc (unpackItems descItems setWidth_round zext32 u32_ext)
+open Trjitt.Backend.X64ColdOoc (setWidth_round u32_ext)
 
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 8192
@@ -43,31 +42,30 @@ structure ColdImage (arch : X64Arch) {ver : Version} {a : X64Abi} {sys : Syscall
   poolIn : off pool < img.size
   tlIn   : off tl < img.size
   tsIn   : off ts < img.size
-  epiIn  : off epi < img.size
   biasLt : bias < 2 ^ 31
   dictLt : dict < 2 ^ 31
-  epil   : ∃ bE, EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)
+  epil   : ∃ bE ooc com, TestedEpiAt img off epi ooc com bE
   loads  : LoadsAt arch H cfg img (off tl)
   stores : StoresAt arch H cfg img (off ts)
 
-/-- The argument words of a transfer, in front of the jump or call. -/
-def argItems (x pc cost : UInt32) : List Item :=
-  if pc < 0x400000 && cost < 1024 then
-    [.ins (Trjitt.Emit.X64Encoder.mov32ri rax x), .ins (Trjitt.Emit.X64Encoder.mov32ri rdx (packColdArgs pc cost))]
+/-- Whether pc and refund go into one word. -/
+abbrev packs (pc : UInt32) (cost : Int) : Bool := pc < 0x400000 && decide (-256 ≤ cost) && decide (cost < 768)
+
+/-- The argument words of a transfer, in front of the call. `cost` is what the stepper gives back, less than nothing perhaps: packed, it is 256 too
+    large. -/
+def argItems (x pc : UInt32) (cost : Int) : List Item :=
+  if packs pc cost then
+    [.ins (Trjitt.Emit.X64Encoder.mov32ri rax x), .ins (Trjitt.Emit.X64Encoder.mov32ri rdx (packColdArgs pc (cost + 256).toNat.toUInt32))]
   else [.ins (Trjitt.Emit.X64Encoder.mov32ri rax x), .ins (Trjitt.Emit.X64Encoder.mov32ri rdx pc),
-    .ins (Trjitt.Emit.X64Encoder.mov32ri rcx cost)]
+    .ins (Trjitt.Emit.X64Encoder.mov64ri32 rcx (Int32.ofInt cost))]
 
-/-- Out-of-compute entry behind the unpacking: the charge back, mode 0. -/
-def oocEntryItems (core : UInt32) : List Item :=
-  [.ins (alu64rr .add r15 rcx), .ins (alu32rr .xor rcx rcx), .ins (Trjitt.Emit.X64Encoder.push64 rcx), .rel [0xE9#8] core]
+/-- The shared entry of the replays: unpack and go on. -/
+def deoptEntryItems (core : UInt32) : List Item :=
+  [.ins (mov32rr rcx rdx), .ins (shift32imm .shr rcx 22), .ins (alu64ri32 .sub rcx 256), .ins (alu32ri32 .and rdx 0x3fffff), .rel [0xE9#8] core]
 
-/-- The two shared entries in an image. -/
-structure EntriesAt (img : ByteArray) (off : UInt32 → Nat) (oocS oocW deoptS core : UInt32) : Prop where
-  ooc    : ItemsAt img off (off oocS) (unpackItems ++ oocEntryItems core)
-  wideAt : off oocW = off oocS + itemsLen unpackItems
-  deopt  : ItemsAt img off (off deoptS) (unpackItems ++ [.rel [0xE9#8] core])
-  sIn    : off oocS < img.size
-  wIn    : off oocW < img.size
+/-- The shared entry in an image. -/
+structure EntriesAt (img : ByteArray) (off : UInt32 → Nat) (deoptS core : UInt32) : Prop where
+  deopt  : ItemsAt img off (off deoptS) (deoptEntryItems core)
   dIn    : off deoptS < img.size
 
 section Args
@@ -75,12 +73,17 @@ section Args
 variable {prof : Profile} {a : X64Abi} {img : ByteArray} {lo hi k : Nat} {c : Bool} {s0 s : State} {g : Gprs}
   {F : List Fact} {off : UInt32 → Nat}
 
-theorem args_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {x pc cost : UInt32}
+theorem mov64ri32_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (dst : X64Reg) (imm : Int32)
+    (hc : CodeBuf.SliceAt img k ((Trjitt.Emit.X64Encoder.mov64ri32 dst imm).map byteToU8)) :
+    ExecSteps prof 1 s (CS a lo hi c s0 (k + (Trjitt.Emit.X64Encoder.mov64ri32 dst imm).length) (g.set dst (imm.toBitVec.signExtend 64)) F) :=
+  h.reg fun _ _ _ _ is => (KY.mov64ri32 is dst _ (h.code z hc)).mono fun _ h' => ⟨_, _, _, h'⟩
+
+theorem args_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {x pc : UInt32} {cost : Int} (hs : cost.natAbs < 2 ^ 31)
     (hc : ItemsAt img off k (argItems x pc cost)) :
     ExecReach prof s (CS a lo hi c s0 (k + itemsLen (argItems x pc cost))
-      (if pc < 0x400000 && cost < 1024 then
-        { g with rax := BitVec.ofNat 64 x.toNat, rdx := (packColdArgs pc cost).toBitVec.setWidth 64 }
-      else { g with rax := BitVec.ofNat 64 x.toNat, rdx := BitVec.ofNat 64 pc.toNat, rcx := BitVec.ofNat 64 cost.toNat }) F) := by
+      (if packs pc cost then
+        { g with rax := BitVec.ofNat 64 x.toNat, rdx := (packColdArgs pc (cost + 256).toNat.toUInt32).toBitVec.setWidth 64 }
+      else { g with rax := BitVec.ofNat 64 x.toNat, rdx := BitVec.ofNat 64 pc.toNat, rcx := BitVec.ofInt 64 cost }) F) := by
   unfold argItems at hc ⊢
   split at hc
   · rename_i hp
@@ -95,25 +98,30 @@ theorem args_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {x p
     obtain ⟨c1, c2, c3, -⟩ := hc
     krun h.mov32ri z rax x c1 => s1 h1
     krun h1.mov32ri z rdx _ c2 => s2 h2
-    krun h2.mov32ri z rcx _ c3 => s3 h3
-    rw [u32_ext x, u32_ext pc, u32_ext cost] at h3
+    refine ExecReach.step (mov64ri32_run z h2 rcx _ c3) fun s3 h3 => ?_
+    rw [u32_ext x, u32_ext pc, X64MeterSim.int32_ofInt_sext64 cost (by omega) (by omega)] at h3
     exact ExecReach.refl (h3.cast (by klen) rfl fun _ hf => hf)
 
-theorem unpack_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {pc cost : UInt32}
-    (hp : (pc < 0x400000 && cost < 1024) = true) (hg : g.rdx = (packColdArgs pc cost).toBitVec.setWidth 64)
-    (hc : ItemsAt img off k unpackItems) :
-    ExecReach prof s (CS a lo hi c s0 (k + itemsLen unpackItems)
-      { g with rdx := BitVec.ofNat 64 pc.toNat, rcx := BitVec.ofNat 64 cost.toNat } F) := by
+/-- The entry, up to the jump. -/
+theorem unpack_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {pc : UInt32} {cost : Int} {core : UInt32} (hin : off core < img.size)
+    (hp : packs pc cost = true) (hg : g.rdx = (packColdArgs pc (cost + 256).toNat.toUInt32).toBitVec.setWidth 64)
+    (hc : ItemsAt img off k (deoptEntryItems core)) :
+    ExecReach prof s (CS a lo hi c s0 (off core) { g with rdx := BitVec.ofNat 64 pc.toNat, rcx := BitVec.ofInt 64 cost } F) := by
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
-  obtain ⟨m1, m2⟩ := unpack_packColdArgs pc cost hp.1 hp.2
-  unfold unpackItems at hc ⊢
-  obtain ⟨u1, u2, u3, -⟩ := hc
+  obtain ⟨⟨p1, p2⟩, p3⟩ := hp
+  have ew : ((cost + 256).toNat.toUInt32).toNat = (cost + 256).toNat := toUInt32_toNat_of_lt (by omega)
+  generalize (cost + 256).toNat.toUInt32 = w at ew hg
+  obtain ⟨m1, m2⟩ := unpack_packColdArgs pc w p1 (by rw [UInt32.lt_iff_toNat_lt, ew]; show _ < 1024; omega)
+  unfold deoptEntryItems at hc
+  obtain ⟨u1, u2, u3, u4, u5, -⟩ := hc
   krun h.mov32rr z rcx rdx u1 => s1 h1
   krun h1.shr32 z rcx 22 (by decide) (by decide) u2 => s2 h2
-  krun h2.and32 z rdx 0x3fffff u3 => s3 h3
-  rw [hg] at h3
-  refine ExecReach.refl (h3.cast (by klen) ?_ fun _ hf => hf)
-  have e1 : BitVec.setWidth 64 (BitVec.setWidth 32 (BitVec.setWidth 64 (packColdArgs pc cost).toBitVec) &&&
+  krun h2.subri z rcx 256 u3 => s3 h3
+  krun h3.and32 z rdx 0x3fffff u4 => s4 h4
+  krun h4.jmp z (off core) hin u5 => s5 h5
+  rw [hg] at h5
+  refine ExecReach.refl (h5.cast rfl ?_ fun _ hf => hf)
+  have e1 : BitVec.setWidth 64 (BitVec.setWidth 32 (BitVec.setWidth 64 (packColdArgs pc w).toBitVec) &&&
       (0x3fffff : Int32).toBitVec) = BitVec.ofNat 64 pc.toNat := by
     rw [setWidth_round, ← u32_ext pc]
     congr 1
@@ -121,11 +129,15 @@ theorem unpack_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {p
     rw [UInt32.toBitVec_and] at e
     exact e
   have e2 : BitVec.setWidth 64 (BitVec.setWidth 32 (BitVec.setWidth 64 (BitVec.setWidth 32
-      (BitVec.setWidth 64 (packColdArgs pc cost).toBitVec))) >>> (22 : UInt8).toNat) = BitVec.ofNat 64 cost.toNat := by
-    rw [setWidth_round, setWidth_round, ← u32_ext cost]
+      (BitVec.setWidth 64 (packColdArgs pc w).toBitVec))) >>> (22 : UInt8).toNat) = BitVec.ofNat 64 (cost + 256).toNat := by
+    rw [setWidth_round, setWidth_round, ← ew, ← u32_ext]
     congr 1
     exact congrArg UInt32.toBitVec m2
-  rw [e1, e2]
+  have e3 : BitVec.ofNat 64 (cost + 256).toNat - (256 : Int32).toBitVec.signExtend 64 = BitVec.ofInt 64 cost := by
+    rw [show (256 : Int32).toBitVec.signExtend 64 = BitVec.ofInt 64 256 by decide, ← BitVec.ofInt_natCast, Int.toNat_of_nonneg (by omega),
+      X64MeterSim.bitvec_ofInt_sub]
+    congr 1; omega
+  rw [e1, e2, e3]
 
 end Args
 
@@ -151,7 +163,7 @@ structure Start (prof : Profile) (ver : Version) (cfg : AgaveConfig) (a : X64Abi
   held  : Held a s.proc.mm.mem (.w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec :: .w64 (.ctx 0x78) (HL.flatPtr .stack) ::
             [.w64 (.stk (q + 16)) (load64 s.proc.mm.mem (a.stackBase.add (q + 16))), .w64 (.stk (q + 24)) a.ctx])
 
-theorem start_of_live {prof : Profile} (hwf : AbiWf a) (himg : img.size ≤ a.codeLen) {k nn : Nat} {st : PackedIrState}
+theorem start_of_live {prof : Profile} (hwf : AbiWf a) (himg : img.size ≤ a.codeLen) {k : Nat} {nn : Int} {st : PackedIrState}
     (h : Live prof a img ver cfg vmE bias ret thunk k st nn s) :
     ∃ HL q, Start prof ver cfg a img vmE bias ret thunk HL q st s := by
   have hB := h.between hwf
@@ -192,25 +204,24 @@ theorem ready_of (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
   obtain ⟨kD, C⟩ := I.at_
   obtain ⟨c, hc⟩ := C.halt
   exact ⟨kD, S.place, S.frame, frameG_stack a q md v0, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self), C,
-    haltCode_of hc, I.poolIn, I.tlIn, I.tsIn, I.epiIn, I.biasLt, I.epil, I.loads, I.stores⟩
+    haltCode_of hc, I.poolIn, I.tlIn, I.tsIn, I.biasLt, I.epil, I.loads, I.stores⟩
 
 /-- **From the stepper's label to the end of a run.** -/
 theorem core_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) {HL : HostLayout} {q : Nat}
     {st : PackedIrState} (S : Start arch.profile ver cfg a img vmE bias ret thunk HL q st s) (hsz : 11 ≤ st.vm.regs.size)
-    {prog : PackedIrProg} (hver : prog.version = ver) (hcfg : prog.cfg = cfg) {md rf cu : BitVec 64} (hmd : md ≠ 1#64)
+    {prog : PackedIrProg} (hver : prog.version = ver) (hcfg : prog.cfg = cfg) {md rf cu : BitVec 64} (hmd : md ≠ 1#64) (hm : 1 < md.toNat) {β : Int}
     {toks : List Token} {x : Nat} (hS : StreamAt img (off pool) toks (off pool + dict + x)) (ht : ∀ t ∈ toks, ColdTok ver t)
-    (hlen : 1 < md.toNat → (toks.length : Int) ≤ st.vm.cu.toInt) (hcu : backCu md rf cu = st.vm.cu.toBitVec) {s1 : State} {g : Gprs}
+    (hlen : (toks.length : Int) ≤ st.vm.cu.toInt) (hcu : backCu md rf cu = BitVec.ofInt 64 (st.vm.cu.toInt - β))
+    (hrng : -2 ^ 62 < st.vm.cu.toInt - toks.length - β ∧ st.vm.cu.toInt - β < 2 ^ 62) {s1 : State} {g : Gprs}
     (h : CS a 0 (q + 56) true s (off core) g (.w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec ::
       .w64 (.ctx 0x78) (HL.flatPtr .stack) :: frameG a q md (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))) s1)
     (A : AtCore a q g (regOf st.vm) x st.vm.pc rf cu) :
-    X64Arch.OReach arch H s1 (fun s' => match runToks prog sys toks st with
-      | .cont st' => ∃ HL' cu' rd', HL'.flatPtr = HL.flatPtr ∧ (1 < md.toNat → cu' = cu) ∧
-          backCu md (leftRf md rf toks.length) cu' = st'.vm.cu.toBitVec ∧
+    X64Arch.OReach arch H s1 (fun s' => (match runToks prog sys toks st with
+      | .cont st' => ∃ HL' rd', HL'.flatPtr = HL.flatPtr ∧
           Cold ver cfg arch.profile a img (q + 16) (frameG a q md (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))) s HL'
-            st'.vm.mem (regOf st'.vm) st'.vm.pc md (leftRf md rf toks.length) cu' rd'
-            (off (lid n (if 1 < md.toNat then 9 else 10))) s'
-      | .halt code vm => HaltRel a code vm s'
-      | _ => False) := by
+            st'.vm.mem (regOf st'.vm) st'.vm.pc md (rf - BitVec.ofNat 64 toks.length) cu rd' (off (lid n 9)) s'
+      | .halt code vm => Told a β code vm s'
+      | _ => False) ∨ Cut a prog sys β toks st s') := by
   obtain ⟨kD, Rd⟩ := ready_of I S md (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))
   have z : RunIn arch.profile a img (q + 56) s := S.place.runIn S.env
   refine X64Arch.OReach.trans (lift_exec (enter_run z Rd.core I.poolIn I.dictLt h A hmd)) fun s2 h2 => ?_
@@ -218,27 +229,9 @@ theorem core_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
   have hc : Cold ver cfg arch.profile a img (q + 16) (frameG a q md (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))) s HL
       st.vm.mem (regOf st.vm) st.vm.pc md rf cu (a.codeBase.add (off pool + dict + x)) (off (lid n 0)) s2 :=
     Cold.enter S.place S.env S.inv.codeR S.inv.df S.mem h2 L fun _ hf => hf
-  exact cold_run Rd hver hcfg hmd hS ht hsz hlen hc hcu
+  exact cold_run Rd hver hcfg hm hS ht hsz hlen ⟨hrng.1, by omega⟩ hc hcu
 
-/-! ## An underfunded block -/
-
-theorem replay_eq (p : PackedIrProg) (sys : SyscallHandler) : ∀ (toks : List Token) (st : PackedIrState),
-    (∀ t ∈ toks, ColdTok p.version t) → match runToks p sys toks st with
-      | .cont st' => replay p sys toks st = .halt .outOfCompute st'.vm
-      | .halt code vm => replay p sys toks st = .halt code vm
-      | _ => False := by
-  intro toks
-  induction toks with
-  | nil => intro st _; rfl
-  | cons tok rest ih =>
-    intro st ht
-    have hg := (ht tok List.mem_cons_self).step sys st
-    rw [runToks, replay]
-    cases ho : stepToken p sys tok st false with
-    | cont st1 => exact ih st1 fun t h => ht t (List.mem_cons_of_mem _ h)
-    | halt code vm => rfl
-    | contSpan => rw [ho] at hg; exact hg.elim
-    | haltSpan => rw [ho] at hg; exact hg.elim
+/-! ## A slice that is replayed -/
 
 theorem hostRegs_same {g g' : Gprs} {R : Nat → UInt64} (h : ∀ i : Fin 10, g.get (hostReg i) = (R i.val).toBitVec)
     (e : g'.rbx = g.rbx ∧ g'.rdi = g.rdi ∧ g'.rsi = g.rsi ∧ g'.r8 = g.r8 ∧ g'.r9 = g.r9 ∧ g'.r10 = g.r10 ∧ g'.r11 = g.r11 ∧
@@ -258,90 +251,13 @@ theorem hostRegs_same {g g' : Gprs} {R : Nat → UInt64} (h : ∀ i : Fin 10, g.
   | ⟨8, _⟩ => exact e8
   | ⟨9, _⟩ => exact e9
 
-theorem boundary_regs {st : PackedIrState} {nn : Nat} (h : X64Boundary s st nn) (i : Fin 10) :
+theorem boundary_regs {st : PackedIrState} {nn : Int} (h : X64Boundary s st nn) (i : Fin 10) :
     s.cpu.gpr.get (hostReg i) = (regOf st.vm i.val).toBitVec := by
   rw [h.1.2.2 i, regOf_num st.vm (by omega)]
 
-/-- The descriptor of a block with a cold run: the arguments and the jump. -/
-def oocSite (x pc cost oocS oocW : UInt32) : List Item :=
-  argItems x pc cost ++ [.rel [0xE9#8] (if pc < 0x400000 && cost < 1024 then oocS else oocW)]
-
-/-- **An underfunded block with a cold run.** The host stands at the block's descriptor with the charge taken. The guest's
-    run over the block's words halts, and the host is back in the C caller with its exit code, pc and meter. -/
-theorem ooc_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) {oocS oocW deoptS : UInt32}
-    (N : EntriesAt img off oocS oocW deoptS core) (hwf : AbiWf a) (himg : img.size ≤ a.codeLen) {k : Nat} {st : PackedIrState}
-    {x pc cost : UInt32} (h : Live arch.profile a img ver cfg vmE bias ret thunk k st cost.toNat s)
-    (hc : ItemsAt img off k (oocSite x pc cost oocS oocW)) (hpc : st.vm.pc = pc.toNat)
-    {prog : PackedIrProg} (hver : prog.version = ver) (hcfg : prog.cfg = cfg) {toks : List Token}
-    (hS : StreamAt img (off pool) toks (off pool + dict + x.toNat)) (ht : ∀ t ∈ toks, ColdTok ver t) :
-    X64Arch.OReach arch H s (fun s' => ∃ code vm, replay prog sys toks st = .halt code vm ∧ HaltRel a code vm s') := by
-  obtain ⟨HL, q, S⟩ := start_of_live hwf himg h
-  obtain ⟨hb, hat, -⟩ := h
-  have hsz : 11 ≤ st.vm.regs.size := hb.1.2.1
-  have z : RunIn arch.profile a img (q + 56) s := S.place.runIn S.env
-  have h0 := CS.start (lo := 0) (c := true) z hat.1 S.held
-  obtain ⟨c1, c2⟩ := itemsAt_append.mp hc
-  obtain ⟨u1, u2⟩ := itemsAt_append.mp N.ooc
-  rw [← N.wideAt] at u2
-  -- to the wide entry
-  have hw : ExecReach arch.profile s (fun s1 => ∃ g, CS a 0 (q + 56) true s (off oocW) g
-        (.w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec :: .w64 (.ctx 0x78) (HL.flatPtr .stack) ::
-          [.w64 (.stk (q + 16)) (load64 s.proc.mm.mem (a.stackBase.add (q + 16))), .w64 (.stk (q + 24)) a.ctx]) s1 ∧
-      g.rdx = BitVec.ofNat 64 pc.toNat ∧ g.rcx = BitVec.ofNat 64 cost.toNat ∧ g.rax = BitVec.ofNat 64 x.toNat ∧
-      g.rsp = s.cpu.gpr.rsp ∧ g.r15 = s.cpu.gpr.r15 ∧ (∀ i : Fin 10, g.get (hostReg i) = (regOf st.vm i.val).toBitVec)) := by
-    refine ExecReach.trans (args_run z h0 c1) fun s1 h1 => ?_
-    by_cases hp : (pc < 0x400000 && cost < 1024) = true
-    · rw [ite_eq_left hp] at h1 c2
-      krun h1.jmp z (off oocS) N.sIn c2.1 => s2 h2
-      refine ExecReach.trans (unpack_run z h2 hp rfl u1) fun s3 h3 => ?_
-      rw [← N.wideAt] at h3
-      exact ExecReach.refl ⟨_, h3, rfl, rfl, rfl, rfl, rfl,
-        hostRegs_same (boundary_regs hb) ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
-    · rw [ite_eq_right hp] at h1 c2
-      krun h1.jmp z (off oocW) N.wIn c2.1 => s2 h2
-      exact ExecReach.refl ⟨_, h2, rfl, rfl, rfl, rfl, rfl,
-        hostRegs_same (boundary_regs hb) ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
-  refine X64Arch.OReach.trans (lift_exec hw) fun s1 h1 => ?_
-  obtain ⟨g, h1, e1, e2, e3, e4, e5, e6⟩ := h1
-  -- the entry
-  unfold oocEntryItems at u2
-  obtain ⟨d1, d2, d3, d4, -⟩ := u2
-  have hent : ExecReach arch.profile s1 (fun s2 => ∃ g', CS a 0 (q + 56) true s (off core) g'
-      (.w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec :: .w64 (.ctx 0x78) (HL.flatPtr .stack) ::
-        frameG a q 0#64 (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))) s2 ∧
-      AtCore a q g' (regOf st.vm) x.toNat st.vm.pc 0#64 st.vm.cu.toBitVec) := by
-    krun h1.addrr z r15 rcx d1 => s2 h2
-    krun h2.xorSelf z rcx d2 => s3 h3
-    krun h3.push z rcx (q + 8) (e4.trans S.rsp) (Nat.zero_le _) (by omega) (by kclear) d3 => s4 h4
-    krun h4.jmp z (off core) I.coreIn d4 => s5 h5
-    have e15 : g.r15 + g.rcx = st.vm.cu.toBitVec := by
-      rw [e5, e2, show s.cpu.gpr.r15 = _ from hb.2, BitVec.sub_add_cancel]
-    refine ExecReach.refl ⟨_, h5.cast rfl rfl fun f hf => ?_,
-      ⟨hostRegs_same e6 ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, e3, by rw [hpc]; exact e1, rfl, e15⟩⟩
-    unfold frameG at hf
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
-    rcases hf with rfl | rfl | rfl | rfl | rfl <;> kmem
-  refine X64Arch.OReach.trans (lift_exec hent) fun s2 h2 => ?_
-  obtain ⟨g', h2, A⟩ := h2
-  refine X64Arch.OReach.trans (core_run I S hsz hver hcfg (by decide) hS ht (fun hm => absurd hm (by decide)) rfl h2 A) fun s3 h3 => ?_
-  have hr := replay_eq prog sys toks st (hver ▸ ht)
-  revert h3 hr
-  cases runToks prog sys toks st with
-  | cont st' =>
-    rintro ⟨HL', cu', rd', -, -, hcu', h3⟩ hr
-    obtain ⟨kD, Rd⟩ := ready_of I S 0#64 (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))
-    obtain ⟨bE, hem⟩ := Rd.epil
-    exact lift_exec ((ooc_haltRel Rd.place Rd.entry Rd.ctx Rd.halt h3 rfl hcu' (fun i hi => regOf_num st'.vm hi) Rd.biasLt Rd.epiIn
-      hem).mono fun s4 h4 => ⟨_, _, hr, h4⟩)
-  | halt code vm => exact fun h3 hr => X64Arch.OReach.refl ⟨_, _, hr, h3⟩
-  | contSpan => exact fun h3 => h3.elim
-  | haltSpan => exact fun h3 => h3.elim
-
-/-! ## A slice that is replayed -/
-
 /-- The call of a slice's cold replay. -/
-def deoptSite (x pc cost deoptS core : UInt32) : List Item :=
-  argItems x pc cost ++ [.rel [0xE8#8] (if pc < 0x400000 && cost < 1024 then deoptS else core)]
+def deoptSite (x pc : UInt32) (cost : Int) (deoptS core : UInt32) : List Item :=
+  argItems x pc cost ++ [.rel [0xE8#8] (if packs pc cost then deoptS else core)]
 
 theorem code_gt (hwf : AbiWf a) {K : Nat} (h1 : 5 ≤ K) (h2 : K < a.codeLen) : 1 < (a.codeBase.add K).toNat := by
   have h := X64HostOracle.span_add_toNat (sp := a.codeSpan) hwf.codeCanon (i := K) (Nat.le_of_lt h2)
@@ -352,7 +268,7 @@ theorem code_gt (hwf : AbiWf a) {K : Nat} (h1 : 5 ≤ K) (h2 : K < a.codeLen) : 
 theorem back_live (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) (hwf : AbiWf a) {HL HL' : HostLayout}
     {q K : Nat} {st st' : PackedIrState} (S : Start arch.profile ver cfg a img vmE bias ret thunk HL q st s)
     (hsz : 11 ≤ st.vm.regs.size) {len : Nat} (hran : Ran st st' len) (hflat : HL'.flatPtr = HL.flatPtr) (hK : K < img.size)
-    {rf cu rd : BitVec 64} {rest : Nat} {s1 : State} (hcu : cu = st'.vm.cu.toBitVec - BitVec.ofNat 64 rest)
+    {rf cu rd : BitVec 64} {rest : Int} {s1 : State} (hcu : cu = st'.vm.cu.toBitVec - BitVec.ofInt 64 rest)
     (h : Cold ver cfg arch.profile a img (q + 16)
       (frameG a q (a.codeBase.add K) (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))) s HL'
       st'.vm.mem (regOf st'.vm) st'.vm.pc (a.codeBase.add K) rf cu rd (off (lid n 9)) s1) :
@@ -403,28 +319,27 @@ theorem back_live (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
   · rw [hg]
     exact h.regs.r15.trans hcu
 
-/-- **A slice's cold replay.** The host stands at the call with `cost` units of the block's debit outstanding, all of which the
-    guest has. Behind the call the guest has run the words and the host holds what is left of the debit; or the guest
-    halted at one of the words and the host is back in the C caller. -/
-theorem deopt_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) {oocS oocW deoptS : UInt32}
-    (N : EntriesAt img off oocS oocW deoptS core) (hwf : AbiWf a) (himg : img.size ≤ a.codeLen) {k : Nat} {st : PackedIrState}
-    {x pc cost : UInt32} (h : Live arch.profile a img ver cfg vmE bias ret thunk k st cost.toNat s)
+/-- **A slice's cold replay.** `β` are the units the guest `st` has beyond those of the guest that runs natively, and `cost` is what the block has
+    paid for this slice and what follows. Behind the call the guest has run the words and the host holds the rest; or the guest halted at one of
+    them, or the host refused a store of a guest without units, and the C caller has been told. -/
+theorem deopt_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) {deoptS : UInt32}
+    (N : EntriesAt img off deoptS core) (hwf : AbiWf a) (himg : img.size ≤ a.codeLen) {k : Nat} {st : PackedIrState}
+    {x pc : UInt32} {cost β : Int} (hs : cost.natAbs < 2 ^ 31) (h : Live arch.profile a img ver cfg vmE bias ret thunk k st (cost + β) s)
     (hc : ItemsAt img off k (deoptSite x pc cost deoptS core)) (hK : k + itemsLen (deoptSite x pc cost deoptS core) < img.size)
     (hpc : st.vm.pc = pc.toNat) {prog : PackedIrProg} (hver : prog.version = ver) (hcfg : prog.cfg = cfg) {toks : List Token}
     (hS : StreamAt img (off pool) toks (off pool + dict + x.toNat)) (ht : ∀ t ∈ toks, ColdTok ver t)
-    (hlen : toks.length ≤ cost.toNat) (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt) :
-    X64Arch.OReach arch H s (fun s' => match runToks prog sys toks st with
+    (hfund : (toks.length : Int) ≤ st.vm.cu.toInt) (hrng : -2 ^ 62 < st.vm.cu.toInt - toks.length - β ∧ st.vm.cu.toInt - β < 2 ^ 62) :
+    X64Arch.OReach arch H s (fun s' => (match runToks prog sys toks st with
       | .cont st' => Live arch.profile a img ver cfg vmE bias ret thunk (k + itemsLen (deoptSite x pc cost deoptS core)) st'
-          (cost.toNat - toks.length) s'
-      | .halt code vm => HaltRel a code vm s'
-      | _ => False) := by
+          (cost + β - toks.length) s'
+      | .halt code vm => Told a β code vm s'
+      | _ => False) ∨ Cut a prog sys β toks st s') := by
   obtain ⟨HL, q, S⟩ := start_of_live hwf himg h
   obtain ⟨hb, hat, -⟩ := h
   have hsz : 11 ≤ st.vm.regs.size := hb.1.2.1
   have z : RunIn arch.profile a img (q + 56) s := S.place.runIn S.env
   have h0 := CS.start (lo := 0) (c := true) z hat.1 S.held
   obtain ⟨c1, c2⟩ := itemsAt_append.mp hc
-  obtain ⟨u1, u2⟩ := itemsAt_append.mp N.deopt
   have eK : k + itemsLen (deoptSite x pc cost deoptS core) = k + itemsLen (argItems x pc cost) + 5 := by
     unfold deoptSite; rw [itemsLen_append, Nat.add_assoc]; rfl
   rw [eK] at hK ⊢
@@ -434,7 +349,7 @@ theorem deopt_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
   have hent : ExecReach arch.profile s (fun s2 => ∃ g', CS a 0 (q + 56) true s (off core) g'
       (.w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec :: .w64 (.ctx 0x78) (HL.flatPtr .stack) ::
         frameG a q (a.codeBase.add K) (load64 s.proc.mm.mem (a.stackBase.add (q + 16)))) s2 ∧
-      AtCore a q g' (regOf st.vm) x.toNat st.vm.pc (BitVec.ofNat 64 cost.toNat) (st.vm.cu.toBitVec - BitVec.ofNat 64 cost.toNat)) := by
+      AtCore a q g' (regOf st.vm) x.toNat st.vm.pc (BitVec.ofInt 64 cost) (st.vm.cu.toBitVec - BitVec.ofInt 64 (cost + β))) := by
     have sub : ∀ f ∈ Fact.w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec :: .w64 (.ctx 0x78) (HL.flatPtr .stack) ::
         frameG a q (a.codeBase.add K) (load64 s.proc.mm.mem (a.stackBase.add (q + 16))),
         f ∈ Fact.w64 (.stk (q + 8)) (a.codeBase.add K) :: .w64 (.stk (q + 48)) (regOf st.vm 10).toBitVec ::
@@ -443,14 +358,13 @@ theorem deopt_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
       unfold frameG at hf
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
       rcases hf with rfl | rfl | rfl | rfl | rfl <;> kmem
-    refine ExecReach.trans (args_run z h0 c1) fun s1 h1 => ?_
-    by_cases hp : (pc < 0x400000 && cost < 1024) = true
+    refine ExecReach.trans (args_run z h0 hs c1) fun s1 h1 => ?_
+    by_cases hp : packs pc cost = true
     · rw [ite_eq_left hp] at h1 c2
       krun h1.call z (off deoptS) (q + 8) S.rsp (Nat.zero_le _) (by omega) (by kclear) N.dIn c2.1 => s2 h2
       rw [hKe] at h2
-      refine ExecReach.trans (unpack_run z h2 hp rfl u1) fun s3 h3 => ?_
-      krun h3.jmp z (off core) I.coreIn u2.1 => s4 h4
-      exact ExecReach.refl ⟨_, h4.cast rfl rfl sub,
+      refine ExecReach.trans (unpack_run z h2 I.coreIn hp rfl N.deopt) fun s3 h3 => ?_
+      exact ExecReach.refl ⟨_, h3.cast rfl rfl sub,
         ⟨hostRegs_same (boundary_regs hb) ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, by rw [hpc], rfl, hb.2⟩⟩
     · rw [ite_eq_right hp] at h1 c2
       krun h1.call z (off core) (q + 8) S.rsp (Nat.zero_le _) (by omega) (by kclear) I.coreIn c2.1 => s2 h2
@@ -459,24 +373,34 @@ theorem deopt_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
         ⟨hostRegs_same (boundary_regs hb) ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, by rw [hpc], rfl, hb.2⟩⟩
   refine X64Arch.OReach.trans (lift_exec hent) fun s2 h2 => ?_
   obtain ⟨g', h2, A⟩ := h2
-  refine X64Arch.OReach.trans (core_run I S hsz hver hcfg hmd1 hS ht (fun _ => by omega)
-    (by unfold backCu; rw [ite_eq_left hmd, BitVec.sub_add_cancel]) h2 A) fun s3 h3 => ?_
+  have eback : backCu (a.codeBase.add K) (BitVec.ofInt 64 cost) (st.vm.cu.toBitVec - BitVec.ofInt 64 (cost + β)) = BitVec.ofInt 64 (st.vm.cu.toInt - β) := by
+    unfold backCu
+    rw [ite_eq_left hmd, ← X64MeterSim.bitvec_ofInt_sub, show BitVec.ofInt 64 st.vm.cu.toInt = st.vm.cu.toBitVec from BitVec.ofInt_toInt,
+      BitVec.ofInt_add]
+    generalize st.vm.cu.toBitVec = u
+    generalize BitVec.ofInt 64 cost = v
+    generalize BitVec.ofInt 64 β = w
+    bv_omega
+  refine X64Arch.OReach.trans (core_run I S hsz hver hcfg hmd1 hmd hS ht hfund eback hrng h2 A) fun s3 h3 => ?_
+  rcases h3 with h3 | h3
+  case inr => exact X64Arch.OReach.refl (.inr h3)
   revert h3
   cases hr : runToks prog sys toks st with
   | cont st' =>
-    rintro ⟨HL', cu', rd', hflat, hk, hcu', h3⟩
-    rw [ite_eq_left hmd] at h3
-    refine lift_exec (back_live I hwf S hsz (runToks_ran sys (hver ▸ ht) hr) hflat hK ?_ h3)
-    rw [← hcu']
-    unfold backCu leftRf
-    rw [ite_eq_left hmd, ite_eq_left hmd, BitVec.ofNat_sub_ofNat_of_le _ _ (by have := cost.toNat_lt; omega) hlen,
-      BitVec.add_sub_cancel]
-  | halt code vm => exact fun h3 => X64Arch.OReach.refl h3
+    rintro ⟨HL', rd', hflat, h3⟩
+    have hran := runToks_ran sys (hver ▸ ht) hr
+    refine lift_exec ((back_live I hwf S hsz hran hflat hK ?_ h3).mono fun _ hl => .inl hl)
+    have e : st'.vm.cu.toInt = st.vm.cu.toInt - toks.length := by have := hran.cu; omega
+    have l : st'.vm.cu.toBitVec = BitVec.ofInt 64 (st.vm.cu.toInt - toks.length) := by
+      rw [← e]; exact (BitVec.ofInt_toInt (x := st'.vm.cu.toBitVec)).symm
+    rw [l, X64MeterSim.bitvec_ofInt_sub, show st.vm.cu.toBitVec = BitVec.ofInt 64 st.vm.cu.toInt from (BitVec.ofInt_toInt).symm,
+      X64MeterSim.bitvec_ofInt_sub]
+    congr 1; omega
+  | halt code vm => exact fun h3 => X64Arch.OReach.refl (.inl h3)
   | contSpan => exact fun h3 => h3.elim
   | haltSpan => exact fun h3 => h3.elim
 
 #trjitt_verify_axioms core_run
-#trjitt_verify_axioms ooc_run
 #trjitt_verify_axioms back_live
 #trjitt_verify_axioms deopt_run
 

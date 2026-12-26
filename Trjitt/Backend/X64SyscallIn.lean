@@ -23,13 +23,12 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## The syscall trampoline, block by block -/
 
 /-- A syscall site up to its `call` of the shared trampoline. -/
-def sysSiteItems (hash pc32 : UInt32) (refund : Nat) (tramp : UInt32) : List Item :=
+def sysSiteItems (hash pc32 : UInt32) (refund : Int) (tramp : UInt32) : List Item :=
   optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++
     [.ins (mov32ri rax hash), .ins (mov32ri rcx pc32), .rel [0xE8#8] tramp]
 

@@ -119,10 +119,9 @@ section
 variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
 
 theorem runPreset_header (o : Option OptPreset) (p : PackedIrProg) : SameHeader (runPreset o p) p ∧ (runPreset o p).entryPc = p.entryPc := by
-  rcases o with _ | _ | _
+  rcases o with _ | o
   · exact ⟨⟨rfl, rfl, rfl, rfl⟩, rfl⟩
-  · exact ⟨optimizePackedFusedFull_header p, FusedPipeline.optimizePackedFusedFull.entryPc_eq p⟩
-  · exact ⟨.of_hdr (FusedPipeline.optimizePackedQuick_hdr p), FusedPipeline.optimizePackedQuick.entryPc_eq p⟩
+  · exact o.header p
 
 /-- **Every program of either pipeline is adequate**, and every verified text without the optimizer: of every version, entered anywhere, with every
     block the optimizer makes, laid out in the order of any hint. No coverage check is left as a hypothesis. -/
@@ -133,10 +132,9 @@ def pipeline_adequate (hcfg : TargetConfigWf cfg) (h : verifyProgramWithConfig v
       (runPreset o (liftVerifiedProgramWithRaw prog text)).cfg (runPreset o (liftVerifiedProgramWithRaw prog text)) :=
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ h hsz
   have wf : TargetIrWf (runPreset o (liftVerifiedProgramWithRaw prog text)) := by
-    rcases o with _ | _ | _
+    rcases o with _ | o
     · exact wf0
-    · exact optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
-    · exact optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)
+    · exact optPreset_targetIrWf o _ wf0 (fresh_lifted prog text)
   targetAdequate wf (laid_wf order wf canon) hcode
 
 end

@@ -42,7 +42,7 @@ theorem restoreWindow_cb (es : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use)
 section Restore
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site}
-  {top n : Nat} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {b b' cb : CodeBuf}
+  {top : Nat} {n : Int} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {b b' cb : CodeBuf}
   {offs : Array UInt32} {tid miss : UInt32}
 
 /-- A piece of code that writes only the window register `w` and vector registers. -/

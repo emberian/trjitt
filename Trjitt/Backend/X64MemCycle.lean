@@ -58,8 +58,8 @@ theorem mapped_wrote {t : State} {lo hi : Nat} {m : GuestMem} (hwf : AbiWf a) (h
   unfold Zone at hz
   omega
 
-theorem probeEntry_of_arrival (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hkR : kR < img.size)
-    (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st n s0) (hHL : LayoutOf a HL)
+theorem probeEntry_of_arrival {d : Int} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hkR : kR < img.size)
+    (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st d s0) (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) {k : Nat} (A : Arrived a hash st q k kR s0 sT) :
     ProbeEntry ver cfg arch.profile.feat (oracleEnv a) HL st.vm.mem sT (q + 16) (a.stackDepth - 264) := by
@@ -112,7 +112,7 @@ theorem kept_no : ∀ i : Fin 10, i.val ≠ 0 → i.val.toUInt8 ≠ (0 : Sbpf.Re
 def CallW (a : X64Abi) (q : Nat) (D : Addr) (n : Nat) (x : Addr) : Prop :=
   Zone a 0 (q + 24) true x ∨ InBuf D n x ∨ (a.ctx.toNat + 0x118 ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x918)
 
-theorem served_done {c : SyscallCfg} {refund : Nat} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
+theorem served_done {c : SyscallCfg} {refund : Int} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hkeeps : SyscallKeeps sys)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0) (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)

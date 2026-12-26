@@ -22,7 +22,7 @@ open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64SliceSim Trjitt.Bac
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64EntryLive Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64WholeSim
-open Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64CoverCheck
+open Trjitt.Backend.X64CoverCheck
 
 /-- **The states a program may start in**: a transaction's memory, at the program's entry with no frame open. Where the version fixes the
     frames, the guest stack is writable and covers them from `r10` up; other programs may have any stack and any `r10`. The other
@@ -30,19 +30,21 @@ open Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64CoverCheck
 structure TxStarts (ir : PackedIrProg) (vm : VmState) : Prop where
   entry : EntryState ir vm
   mem   : TxMem ir.version vm.mem
+  units : UnitsOk vm
   stack : ir.version.manualStackFrameBump = false → StackOk ir.version ir.cfg vm
 
 /-- What the runtime sets up: a writable stack of the configured size, and `r10` on top of the first frame. -/
 structure TxBegins (ir : PackedIrProg) (vm : VmState) : Prop where
   entry : EntryState ir vm
   mem   : TxMem ir.version vm.mem
+  units : UnitsOk vm
   size  : vm.mem.stack.data.size = ir.cfg.maxCallDepth * ir.cfg.stackFrameSize
   stack : vm.mem.stack.writable = true
   r10   : vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64
 
 theorem TxBegins.starts {ir : PackedIrProg} {vm : VmState} (S : TxBegins ir vm) (hcfg : TargetConfigWf ir.cfg)
     (small : ir.cfg.maxCallDepth * ir.cfg.stackFrameSize < 2 ^ 32) : TxStarts ir vm := by
-  refine ⟨S.entry, S.mem, fun hv => ⟨S.stack, by rw [S.size]; exact small, ?_⟩⟩
+  refine ⟨S.entry, S.mem, S.units, fun hv => ⟨S.stack, by rw [S.size]; exact small, ?_⟩⟩
   have hF := hcfg.frameSize_lt
   have eF : ir.cfg.stackFrameSize.toUInt64.toNat = ir.cfg.stackFrameSize := by
     show ir.cfg.stackFrameSize % 2 ^ 64 = _; omega
@@ -77,32 +79,32 @@ def TxRunsMem (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : Sysc
 
 /-- **Every covered program, on every transaction, in every placement with room for the image**. -/
 theorem checked_tx_run_mem_at {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
-    (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
+    (hC : X64ProgramSim.Covered ir plan fast)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf ir.cfg vm.mem) (hmem : P.answers = true → AnswersMem sys ir.cfg) (hsize : (compileX64 ir plan).code.size < P.codeLen)
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ir.version (compileX64 ir plan).code hsys vm code vmF pos := by
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   have X : Setting arch P.toX64Abi ir plan fast (memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys) :=
-    ⟨hC.1, memoryHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, hmem⟩
-  exact Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩) (program_run_mem X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) S.entry
-    (fun h => S.stack (hC.1.fixed h).fixed) rfl hA hrun)
+    ⟨hC, memoryHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, hmem, hwf.units⟩
+  exact Or.imp_left (fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4.1 e).1⟩) (program_run_mem X (ways X) fuel (m := ((_, pos), .of vm)) S.entry S.units
+    (fun h => S.stack (hC.fixed h).fixed) rfl hA hrun)
 
 theorem checked_tx_run_mem {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
-    (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
+    (hC : X64ProgramSim.Covered ir plan fast)
     (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMem arch ir plan hsys cow vm code vmF pos :=
-  checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.1.wf.callDepth_lt S.mem cow) txPlacement_asks hsize S pos hrun
+  checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.wf.callDepth_lt S.mem cow) txPlacement_asks hsize S pos hrun
 
 /-- What an optimizer pass keeps of a run is all of it that the caller sees. -/
 theorem TxRunsMemAt.congr {arch : X64Arch} {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys}
     {vm vmF vmF' : VmState} {code : ExitCode} {pos : Nat} (h : TxRunsMemAt arch P ver img hsys vm code vmF pos) (hpc : vmF'.pc = vmF.pc)
     (hcu : vmF'.cu = vmF.cu) (hm : vmF'.mem = vmF.mem) (hr : code = .ok → vmF'.getReg 0 = vmF.getReg 0) : TxRunsMemAt arch P ver img hsys vm code vmF' pos := by
   rcases h with ⟨k, m', h1, h2, h3⟩ | ⟨h1, h2⟩
-  · exact .inl ⟨k, m', h1, h2, ⟨h3.1.clean, h3.1.exit, h3.1.abort, by rw [hcu]; exact h3.1.cu, by rw [hpc]; exact h3.1.haltPc, fun e => by rw [hr e]; exact h3.1.r0 e⟩,
+  · exact .inl ⟨k, m', h1, h2, ⟨h3.1.clean, h3.1.exit, h3.1.abort, by rw [hcu]; exact h3.1.cu, fun hc => by rw [hpc]; exact h3.1.haltPc hc, fun e => by rw [hr e]; exact h3.1.r0 e⟩,
       fun e => by rw [hm]; exact h3.2 e⟩
   · exact .inr ⟨h1, by rw [hcu]; exact h2⟩
 

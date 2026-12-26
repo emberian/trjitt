@@ -57,10 +57,9 @@ theorem target_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz
   have wf : TargetIrWf ir := by
     rw [hir]
-    rcases o with _ | _ | _
+    rcases o with _ | o
     · exact wf0
-    · exact optimizePackedFusedFull_targetIrWf _ wf0 (fresh_lifted prog text)
-    · exact optimizePackedQuick_targetIrWf _ wf0 (fresh_lifted prog text)
+    · exact optPreset_targetIrWf o _ wf0 (fresh_lifted prog text)
   -- the run of the program the backend was given
   have hrun0 := (verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) sys fuel vm).trans hrun
   have run : ∃ v, packedSemantics.runFuel ir sys fuel vm = .halt code v ∧ vmF.pc = v.pc ∧ vmF.cu = v.cu ∧ vmF.mem = v.mem ∧ (code = .ok → vmF.getReg 0 = v.getReg 0) := by
@@ -84,7 +83,7 @@ theorem target_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
     exact pipeline_adequate hcfg verified hsz o order (hir ▸ (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid) hcode
   have g1 : ir.version = ver := by rw [hir]; exact e1.trans h1
   have g2 : ir.cfg = cfg := by rw [hir]; exact e2.trans h2
-  have S' : TxStarts ir vm := ⟨⟨S.entry.regsWf, S.entry.pc.trans (by rw [hir]; exact e5.symm), S.entry.frames⟩, by rw [hir, e1]; exact S.mem, by rw [hir, e1, e2]; exact S.stack⟩
+  have S' : TxStarts ir vm := ⟨⟨S.entry.regsWf, S.entry.pc.trans (by rw [hir]; exact e5.symm), S.entry.frames⟩, by rw [hir, e1]; exact S.mem, S.units, by rw [hir, e1, e2]; exact S.stack⟩
   have h := image_tx_run_mem_at A hsys hwf ra (P := P) hmem fuel (by rw [g2]; exact hP) S' hv
   rw [g1] at h
   exact h.congr q1 q2 q3 q4

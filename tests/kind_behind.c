@@ -216,6 +216,7 @@ static int both(const Built *b, Vm *p, Vm *q, const uint8_t *in, int64_t cu, con
     CHECK(p->c.exit_code == q->c.exit_code, "%s %llu: exit %u, not %u", what, (unsigned long long)at, q->c.exit_code, p->c.exit_code);
     CHECK(p->c.cu == q->c.cu, "%s %llu: units %lld, not %lld", what, (unsigned long long)at, (long long)q->c.cu, (long long)p->c.cu);
     CHECK(p->told == q->told, "%s %llu: printed something else", what, (unsigned long long)at);
+    if (p->c.exit_code == TRJITT_HOST_EXIT_OOC) return r; /* the host drops what a run without units wrote */
     CHECK(!memcmp(p->in, q->in, (size_t)in_len), "%s %llu: the accounts", what, (unsigned long long)at);
     if (p->c.exit_code == TRJITT_HOST_EXIT_OK) CHECK(p->c.regs[0] == q->c.regs[0], "%s %llu: r0", what, (unsigned long long)at);
     if (r == 0) {

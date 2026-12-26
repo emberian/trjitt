@@ -17,13 +17,13 @@ inductive OptPreset where
 
 def OptPreset.pass : OptPreset → VerifiedPackedPass packedSemantics.runFuel
   | .full => FusedPipeline.optimizePackedFusedFull
-  | .quick => FusedPipeline.optimizePackedQuick
+  | .quick => VerifiedPackedPass.compose DirectEntries.splitBlocks FusedPipeline.optimizePackedQuick
 
 theorem OptPreset.numSlots_eq (preset : OptPreset) (p : PackedIrProg) :
     (preset.pass.run p).numSlots = p.numSlots := by
   cases preset
   · exact FusedPipeline.optimizePackedFusedFull_numSlots_eq p
-  · exact FusedPipeline.optimizePackedQuick_numSlots_eq p
+  · exact FusedPipeline.optimizePackedQuick_numSlots_eq (DirectEntries.splitBlocks.run p)
 
 /-- The original C ABI defaults to full optimization. -/
 abbrev cabiOptPass : VerifiedPackedPass packedSemantics.runFuel :=

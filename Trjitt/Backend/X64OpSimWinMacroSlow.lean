@@ -31,7 +31,7 @@ open Trjitt.Backend.Arm64SliceSim (wrote stepPackedIr_hot)
 /-- `SpanStep` for a span that may call the host. -/
 def OSpanStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (E : Effect) (img : ByteArray) (ir : PackedIrProg)
-    (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (c n next off' : Nat) : Prop :=
+    (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (c : Nat) (n : Int) (next off' : Nat) : Prop :=
   ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat) (short : Nat → VmState),
     stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c ∧ st'.vm.pc = next ∧
     st'.vm.cu = st.vm.cu - Int64.ofInt (c : Int) ∧ st'.vm.regs.size = st.vm.regs.size ∧
@@ -42,7 +42,7 @@ def OSpanStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandle
 def SpanTrap (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
     (img : ByteArray) (ir : PackedIrProg) (st : PackedIrState) (ms : X64Arch.MachineState)
-    (g : HostSide) (vm' : VmState) (addr : UInt64) (refund F : Nat) : Prop :=
+    (g : HostSide) (vm' : VmState) (addr : UInt64) (refund : Int) (F : Nat) : Prop :=
   ∃ (mt : X64Arch.MachineState) (k : Nat) (short : Nat → VmState) (st1 : PackedIrState),
     stepPackedIr ir sys st = .haltSpan 1 .accessViolation vm' short ∧
     StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
@@ -172,7 +172,7 @@ end Guest
 section Slots
 
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-  {H : HostCallContract ver a.profile env sys} {HL : HostLayout} {L : X64Site} {top n : Nat}
+  {H : HostCallContract ver a.profile env sys} {HL : HostLayout} {L : X64Site} {top : Nat} {n : Int}
   {st : PackedIrState} {ms : X64Arch.MachineState} {ir : PackedIrProg} {g : HostSide}
   {b cb : CodeBuf} {offs : Array UInt32} {tid tl av1 av2 : UInt32}
 
@@ -246,7 +246,7 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
   let op1 : IrOpView := .ldx .b8 d1.val.toUInt8 wf.baseReg off1
   have hs1 : (oneSlot ir.cfg st.vm.pc op1).getSlot st.vm.pc = op1 := oneSlot_get _ _ trivial
   have first := sim_ldx (H := H) (g := g) (n := n + 1) (w0 := false) (w1 := false)
-    (ir := oneSlot ir.cfg st.vm.pc op1) hs1 hbase hcu (Nat.lt_succ_self _) hcold hI hrel hw wf'
+    (ir := oneSlot ir.cfg st.vm.pc op1) hs1 hbase hcu (Nat.lt_succ_self _) hcold hI (by rwa [show n + 1 + 1 = n + 2 by omega]) hw wf'
     (x12.trans ext) T1 hat hT
   cases h1 : st.vm.mem.loadWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off1.toInt) with
   | none =>
@@ -342,16 +342,16 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
         rcases hr with h | h | h <;> simp [h]
 
 /-- What `emitX64Op` appends for `winLoadPair64` outside a guarded slice. -/
-theorem emit_slowLoadPair {plan : MachPlan} {tk : EmitTasks} {pc bmax cuB : Nat} {w0 w1 : Bool}
+theorem emit_slowLoadPair {plan : MachPlan} {tk : EmitTasks} {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 : Bool}
     {redirect : Option (UInt32 × Bool)} {span cuT cuA ws ws' r1 r2 r3 t : UInt8} {a0 a1 : UInt32}
     {off1 off2 : Int16} {dt : UInt16} {base : Sbpf.Reg}
     (hin : ir.getSlot (pc + 1) = .fastWinLoad ws' .b8 t base off2 dt)
     (hoff1 : off2.toInt = off1.toInt + 8) :
-    let s1 := (EmitState.mk tk b).allocFaultStub pc.toUInt32 (bmax - min bmax (cuB + 1))
+    let s1 := (EmitState.mk tk b).allocFaultStub pc.toUInt32 (paid - (cuB + 1))
       .accessViolation 8 faultKindLoadAv
-    let s2 := s1.1.allocFaultStub (pc + 1).toUInt32 (bmax - min bmax (cuB + 2)) .accessViolation 8
+    let s2 := s1.1.allocFaultStub (pc + 1).toUInt32 (paid - (cuB + 2)) .accessViolation 8
       faultKindLoadAv
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winLoadPair64 span cuT cuA ws r1 r2 r3 a0 a1) bmax cuB
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winLoadPair64 span cuT cuA ws r1 r2 r3 a0 a1) paid cuB
       w0 w1 true redirect).cb =
       slowLoadPairBuf b r1 r2 base off1 off2 tk.targets.translateLoad s1.2 s2.2 := by
   have e : Int16.ofInt (off2.toInt - 8) = off1 := by
@@ -366,13 +366,13 @@ theorem emit_slowLoadPair {plan : MachPlan} {tk : EmitTasks} {pc bmax cuB : Nat}
 
 /-- One raw store of the pair, as emitted: the debit of the rest of the block given back around the
     access. -/
-def slowStoreBuf (b : CodeBuf) (n : Nat) (base r : Sbpf.Reg) (off : Int16) (tl av : UInt32) :
+def slowStoreBuf (b : CodeBuf) (n : Int) (base r : Sbpf.Reg) (off : Int16) (tl av : UInt32) :
     CodeBuf :=
   let cb := if n == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt n)
   let cb := emitX64SlowStoreReg cb .b8 base r off tl av
   if n == 0 then cb else emitAlu64ri32 cb .sub x64Cu (Int32.ofInt n)
 
-theorem slowStoreBuf_eq (b : CodeBuf) (n : Nat) (base r : Sbpf.Reg) (off : Int16) (tl av : UInt32) :
+theorem slowStoreBuf_eq (b : CodeBuf) (n : Int) (base r : Sbpf.Reg) (off : Int16) (tl av : UInt32) :
     slowStoreBuf b n base r off tl av =
       storeBuf b n .b8 base (Int32.ofInt off.toInt) (storeRegTail .b8 r) tl av false false := by
   unfold slowStoreBuf storeBuf
@@ -380,7 +380,7 @@ theorem slowStoreBuf_eq (b : CodeBuf) (n : Nat) (base r : Sbpf.Reg) (off : Int16
   rw [slowStoreReg_eq]
   rfl
 
-instance grew_slowStoreBuf {b₀ : CodeBuf} (b : CodeBuf) (n : Nat) (base r : Sbpf.Reg) (off : Int16)
+instance grew_slowStoreBuf {b₀ : CodeBuf} (b : CodeBuf) (n : Int) (base r : Sbpf.Reg) (off : Int16)
     (tl av : UInt32) [X64DriverWalk.Grew b₀ b] :
     X64DriverWalk.Grew b₀ (slowStoreBuf b n base r off tl av) := by
   unfold slowStoreBuf
@@ -388,17 +388,17 @@ instance grew_slowStoreBuf {b₀ : CodeBuf} (b : CodeBuf) (n : Nat) (base r : Sb
   infer_instance
 
 /-- What `emitX64Op` appends for `winStorePair64` outside a guarded slice. -/
-theorem emit_slowStorePair {plan : MachPlan} {tk : EmitTasks} {pc bmax cuB : Nat} {w0 w1 : Bool}
+theorem emit_slowStorePair {plan : MachPlan} {tk : EmitTasks} {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 : Bool}
     {redirect : Option (UInt32 × Bool)} {span cuT cuA ws ws' r1 r2 r3 t : UInt8} {a0 a1 : UInt32}
     {off1 off2 : Int16} {dt : UInt16} {base : Sbpf.Reg}
     (hin : ir.getSlot (pc + 1) = .fastWinStoreReg ws' .b8 base t off2 dt)
     (hoff1 : off2.toInt = off1.toInt + 8) :
     let s1 := (EmitState.mk tk b).allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv
     let s2 := s1.1.allocFaultStub (pc + 1).toUInt32 0 .accessViolation 8 faultKindStoreAv
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winStorePair64 span cuT cuA ws r1 r2 r3 a0 a1) bmax cuB
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.macroOp .winStorePair64 span cuT cuA ws r1 r2 r3 a0 a1) paid cuB
       w0 w1 true redirect).cb =
-      slowStoreBuf (slowStoreBuf b (bmax - min bmax (cuB + 1)) base r1 off1
-        tk.targets.translateStore s1.2) (bmax - min bmax (cuB + 2)) base r2 off2
+      slowStoreBuf (slowStoreBuf b (paid - (cuB + 1)) base r1 off1
+        tk.targets.translateStore s1.2) (paid - (cuB + 2)) base r2 off2
         tk.targets.translateStore s2.2 := by
   have e : Int16.ofInt (off2.toInt - 8) = off1 := by
     rw [show off2.toInt - 8 = off1.toInt by omega]
@@ -415,7 +415,7 @@ theorem stored_two (st : PackedIrState) (m1 m2 : GuestMem) :
   rfl
 
 theorem sim_slowStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32}
-    {off1 off2 : Int16} {dt : UInt16} {wf : WinFact}
+    {off1 off2 : Int16} {dt : UInt16} {wf : WinFact} {n β : Int}
     (hop : ir.getSlot st.vm.pc = .macroOp .winStorePair64 2 cuT cuA ws r1 r2 r3 a0 a1)
     (hin : ir.getSlot (st.vm.pc + 1) = .fastWinStoreReg ws' .b8 wf.baseReg t off2 dt)
     (hg : ir.cfg.enableStackFrameGaps = false) (hV : PackedIrStateValid st)
@@ -426,8 +426,8 @@ theorem sim_slowStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32}
     (hbase : wf.baseReg.toNat < 11) (hr1 : r1.toNat < 11) (hr2 : r2.toNat < 11)
     (hI : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hfund : (2 : Int) ≤ st.vm.cu.toInt) (hn : n + 1 < 2 ^ 31)
-    (hrel : X64Boundary ms.1 st (n + 2)) (hw : CodeBufFixupsWf b) (wf' : X64RelaxFixupsWf cb)
+    (hfund : (2 : Int) ≤ st.vm.cu.toInt) (hn1 : (n + 1).natAbs < 2 ^ 31) (hn : n.natAbs < 2 ^ 31)
+    (hrel : X64Boundary ms.1 st (n + 2 + β)) (hw : CodeBufFixupsWf b) (wf' : X64RelaxFixupsWf cb)
     (ext : X64Ext (slowStoreBuf (slowStoreBuf b (n + 1) wf.baseReg r1 off1 tl av1) n wf.baseReg r2
       off2 tl av2) cb)
     (T1 : Targets env cb offs tid tl av1) (T2 : Targets env cb offs tid tl av2)
@@ -436,19 +436,24 @@ theorem sim_slowStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32}
     (hT : StoresAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     OSpanStep a H (SlowEff ver ir.cfg a.profile.feat env L top [rax, rcx, x64Cu])
-        (finalizeX64CodeBuf cb offs tid).1 ir st ms g 2 n (st.vm.pc + 2)
+        (finalizeX64CodeBuf cb offs tid).1 ir st ms g 2 (n + β) (st.vm.pc + 2)
         (x64RemapOff cb offs (slowStoreBuf (slowStoreBuf b (n + 1) wf.baseReg r1 off1 tl av1) n
           wf.baseReg r2 off2 tl av2).bytes.size) ∨
     MemTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (storeFaultVm ir.cfg { st.vm with cu := st.vm.cu - 1 } .b8
         (st.vm.getReg wf.baseReg + sextInt64 off1.toInt))
-      (st.vm.getReg wf.baseReg + sextInt64 off1.toInt) 0
+      (st.vm.getReg wf.baseReg + sextInt64 off1.toInt) β
       (x64RemapOff cb offs offs[av1.toNat]!.toNat) ∨
-    ∃ m1, SpanTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
+    (∃ m1, SpanTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (storeFaultVm ir.cfg { st.vm with cu := st.vm.cu - 2, pc := st.vm.pc + 1, mem := m1 } .b8
         (st.vm.getReg wf.baseReg + sextInt64 off2.toInt))
-      (st.vm.getReg wf.baseReg + sextInt64 off2.toInt) 0
-      (x64RemapOff cb offs offs[av2.toNat]!.toNat) := by
+      (st.vm.getReg wf.baseReg + sextInt64 off2.toInt) β
+      (x64RemapOff cb offs offs[av2.toNat]!.toNat)) ∨
+    MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 st ms g (β + 1)
+      (x64RemapOff cb offs offs[av1.toNat]!.toNat) ∨
+    (∃ m1, st.vm.mem.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off1.toInt) (st.vm.getReg r1) = some m1 ∧
+      MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 (storedTo st m1) ms g (β + 1)
+      (x64RemapOff cb offs offs[av2.toNat]!.toNat)) := by
   have e1 : off2.toInt - 8 = off1.toInt := by omega
   have hsz := ext.bytes.1
   have hcb := wf'.sizeLt
@@ -462,94 +467,108 @@ theorem sim_slowStorePair {ws ws' cuT cuA r1 r2 r3 t : UInt8} {a0 a1 : UInt32}
   -- the first store
   let op1 : IrOpView := .stx .b8 wf.baseReg r1 off1
   have hs1 : (oneSlot ir.cfg st.vm.pc op1).getSlot st.vm.pc = op1 := oneSlot_get _ _ trivial
-  have first := sim_stx (H := H) (g := g) (n := n + 1) (w0 := false) (w1 := false)
-    (ir := oneSlot ir.cfg st.vm.pc op1) hs1 hbase hr1 hn hcu (Nat.lt_succ_self _) hcold hI hrel hw wf'
+  have hrel1 : X64Boundary ms.1 st ((n + 1) + 1 + β) := by
+    rwa [show (n + 1) + 1 + β = n + 2 + β by omega]
+  have first := sim_stx (H := H) (g := g) (n := n + 1) (β := β) (w0 := false) (w1 := false)
+    (ir := oneSlot ir.cfg st.vm.pc op1) hs1 hbase hr1 hn1 hcu (Nat.lt_succ_self _) hcold hI hrel1 hw wf'
     (by rw [← slowStoreBuf_eq]; exact x1) T1 hat hT
   rw [← slowStoreBuf_eq] at first
-  cases h1 : st.vm.mem.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off1.toInt)
-      (st.vm.getReg r1) with
-  | none =>
-    right; left
-    have hwn : st.getWin ws = none := by
-      cases hw' : st.getWin ws with
-      | none => rfl
-      | some lw =>
-        have := hit_store hE hV hg hwr hoff (by omega) (st.vm.getReg r1) lw hw'
-        rw [h1] at this
-        cases this
-    rcases first with ⟨st', _, _, e, _⟩ | ⟨mt, k, -, run, stub, inv, fv⟩
-    · rw [guest_stx_fault hcu (Nat.lt_succ_self _) hcold hs1 h1] at e
-      cases e
-    · refine ⟨mt, k, ?_, run, stub, inv, fv⟩
-      have h := guest_storePair_fault1 (sys := sys) hcu hpc hcold hop hin hg hwn
-        (by rw [e1]; exact h1)
-      rw [e1] at h
-      exact h
-  | some m1 =>
-    have ok1 := guest_stx (sys := sys) hcu (Nat.lt_succ_self _) hcold hs1 h1
-    have hV1 : PackedIrStateValid (storedTo st m1) := (stepPackedIr_preserves_valid _ sys hV).1 ok1
-    have hE1 : WinExpectHolds (storedTo st m1) ws (.exact wf) := hE
-    rcases first with ⟨st', mA, k1, e, -, -, -, -, run1, bd1, at1, ⟨⟨HL1, hI1⟩, hk1, x51, x61⟩, -⟩ |
-      ⟨_, _, e, _⟩
-    rotate_left
-    · rw [ok1] at e
-      cases e
-    rw [ok1] at e
-    cases e
-    have hcu1 : ¬ (storedTo st m1).vm.cu ≤ 0 := by
-      have h := int64_sub_nat_toInt_exact st.vm.cu 1 (by omega)
-      intro hle
-      have h1 : (st.vm.cu - Int64.ofInt ((1 : Nat) : Int)).toInt ≤ 0 := Int64.le_iff_toInt_le.mp hle
-      omega
-    -- the second store
-    let op2 : IrOpView := .stx .b8 wf.baseReg r2 off2
-    have hs2 : (oneSlot ir.cfg (st.vm.pc + 1) op2).getSlot (st.vm.pc + 1) = op2 :=
-      oneSlot_get _ _ trivial
-    have second := sim_stx (H := H) (g := g) (n := n) (w0 := false) (w1 := false)
-      (st := storedTo st m1) (ir := oneSlot ir.cfg (st.vm.pc + 1) op2) hs2 hbase hr2 (by omega) hcu1
-      (Nat.lt_succ_self _) rfl hI1 bd1 hw1 wf' (by rw [← slowStoreBuf_eq]; exact ext) T2 at1 hT
-    rw [← slowStoreBuf_eq] at second
-    cases h2 : m1.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off2.toInt)
-        (st.vm.getReg r2) with
+  rcases first with first | first | lost1
+  case inr.inr => exact .inr (.inr (.inr (.inl lost1)))
+  · obtain ⟨st', mA, k1, e, -, -, -, -, run1, bd1, at1, ⟨⟨HL1, hI1⟩, hk1, x51, x61⟩, -⟩ := first
+    cases h1 : st.vm.mem.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off1.toInt)
+        (st.vm.getReg r1) with
     | none =>
-      right; right
+      rw [guest_stx_fault hcu (Nat.lt_succ_self _) hcold hs1 h1] at e
+      cases e
+    | some m1 =>
+      have ok1 := guest_stx (sys := sys) hcu (Nat.lt_succ_self _) hcold hs1 h1
+      have hV1 : PackedIrStateValid (storedTo st m1) := (stepPackedIr_preserves_valid _ sys hV).1 ok1
+      have hE1 : WinExpectHolds (storedTo st m1) ws (.exact wf) := hE
+      rw [ok1] at e
+      cases e
+      have hcu1 : ¬ (storedTo st m1).vm.cu ≤ 0 := by
+        have h := int64_sub_nat_toInt_exact st.vm.cu 1 (by omega)
+        intro hle
+        have h1 : (st.vm.cu - Int64.ofInt ((1 : Nat) : Int)).toInt ≤ 0 := Int64.le_iff_toInt_le.mp hle
+        omega
+      -- the second store
+      let op2 : IrOpView := .stx .b8 wf.baseReg r2 off2
+      have hs2 : (oneSlot ir.cfg (st.vm.pc + 1) op2).getSlot (st.vm.pc + 1) = op2 :=
+        oneSlot_get _ _ trivial
+      have bd1' : X64Boundary mA.1 (storedTo st m1) (n + 1 + β) := by
+        rwa [show n + 1 + β = n + 1 + β from rfl] at bd1
+      have second := sim_stx (H := H) (g := g) (n := n) (β := β) (w0 := false) (w1 := false)
+        (st := storedTo st m1) (ir := oneSlot ir.cfg (st.vm.pc + 1) op2) hs2 hbase hr2 hn hcu1
+        (Nat.lt_succ_self _) rfl hI1 bd1' hw1 wf' (by rw [← slowStoreBuf_eq]; exact ext) T2 at1 hT
+      rw [← slowStoreBuf_eq] at second
+      rcases second with second | second | lost2
+      case inr.inr =>
+        obtain ⟨mt, k2, r2, b2, l2, a2, i2⟩ := lost2
+        exact .inr (.inr (.inr (.inr ⟨m1, rfl, mt, k1 + k2, run1.trans r2, b2, l2, a2, i2⟩)))
+      · obtain ⟨st'', mB, k2, e2, -, -, -, -, run2, bd2, at2, ⟨inv2, hk2, x52, x62⟩, -⟩ := second
+        cases h2 : m1.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off2.toInt)
+            (st.vm.getReg r2) with
+        | none =>
+          rw [guest_stx_fault hcu1 (Nat.lt_succ_self _) rfl hs2 h2] at e2
+          cases e2
+        | some m2 =>
+          left
+          have ok2 := guest_stx (sys := sys) (st := storedTo st m1) hcu1 (Nat.lt_succ_self _) rfl hs2 h2
+          obtain ⟨short, guest⟩ := guest_winStorePair (sys := sys) hcu hpc hcold hop hin hg hfund
+            (by rw [e1]; exact h1) h2
+            (fun lw hlw => Option.some.inj
+              ((hit_store hE hV hg hwr hoff (by omega) (st.vm.getReg r1) lw hlw).symm.trans h1))
+            (fun lw hlw => Option.some.inj ((hit_store hE1 hV1 hg hwr (k := a0.toNat + 8)
+              (off := off2.toInt) (by omega) (by omega) (st.vm.getReg r2) lw hlw).symm.trans h2))
+          rw [ok2] at e2
+          cases e2
+          rw [← stored_two st m1 m2] at guest
+          exact ⟨_, mB, k1 + k2, short, guest, by decide, rfl, cu_two _, rfl, rfl, run1.trans run2, bd2,
+            at2, inv2, hk1.trans hk2, x52.trans x51, x62.trans x61⟩
+      · obtain ⟨mt, k2, e2, run2, stub, inv, fv⟩ := second
+        cases h2 : m1.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off2.toInt)
+            (st.vm.getReg r2) with
+        | some m2 =>
+          rw [guest_stx hcu1 (Nat.lt_succ_self _) rfl hs2 h2] at e2
+          cases e2
+        | none =>
+          right; right; left
+          have hwn : st.getWin ws = none := by
+            cases hw' : st.getWin ws with
+            | none => rfl
+            | some lw =>
+              have := hit_store hE1 hV1 hg hwr (k := a0.toNat + 8) (off := off2.toInt) (by omega)
+                (by omega) (st.vm.getReg r2) lw hw'
+              have h2'' : (storedTo st m1).vm.mem.storeWithCfg ir.cfg .b8
+                ((storedTo st m1).vm.getReg wf.baseReg + sextInt64 off2.toInt) (st.vm.getReg r2) = none := h2
+              rw [h2''] at this
+              cases this
+          obtain ⟨short, guest⟩ := guest_storePair_fault2 (sys := sys) hcu hpc hcold hop hin hg hwn hfund
+            (by rw [e1]; exact h1) h2
+          refine ⟨m1, mt, k1 + k2, short, storedTo st m1, guest, run1.trans run2, ?_, rfl, inv, fv⟩
+          rw [← cu_two]
+          exact stub
+  · obtain ⟨mt, k, e, run, stub, inv, fv⟩ := first
+    cases h1 : st.vm.mem.storeWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off1.toInt)
+        (st.vm.getReg r1) with
+    | some m1 =>
+      rw [guest_stx hcu (Nat.lt_succ_self _) hcold hs1 h1] at e
+      cases e
+    | none =>
+      right; left
       have hwn : st.getWin ws = none := by
         cases hw' : st.getWin ws with
         | none => rfl
         | some lw =>
-          have := hit_store hE1 hV1 hg hwr (k := a0.toNat + 8) (off := off2.toInt) (by omega)
-            (by omega) (st.vm.getReg r2) lw hw'
-          have h2'' : (storedTo st m1).vm.mem.storeWithCfg ir.cfg .b8
-            ((storedTo st m1).vm.getReg wf.baseReg + sextInt64 off2.toInt) (st.vm.getReg r2) = none := h2
-          rw [h2''] at this
+          have := hit_store hE hV hg hwr hoff (by omega) (st.vm.getReg r1) lw hw'
+          rw [h1] at this
           cases this
-      obtain ⟨short, guest⟩ := guest_storePair_fault2 (sys := sys) hcu hpc hcold hop hin hg hwn hfund
-        (by rw [e1]; exact h1) h2
-      rcases second with ⟨st', _, _, e, _⟩ | ⟨mt, k, -, run, stub, inv, fv⟩
-      · rw [guest_stx_fault hcu1 (Nat.lt_succ_self _) rfl hs2 h2] at e
-        cases e
-      · refine ⟨m1, mt, k1 + k, short, storedTo st m1, guest, run1.trans run, ?_, rfl, inv, fv⟩
-        rw [← cu_two]
-        exact stub
-    | some m2 =>
-      left
-      have ok2 := guest_stx (sys := sys) (st := storedTo st m1) hcu1 (Nat.lt_succ_self _) rfl hs2 h2
-      obtain ⟨short, guest⟩ := guest_winStorePair (sys := sys) hcu hpc hcold hop hin hg hfund
-        (by rw [e1]; exact h1) h2
-        (fun lw hlw => Option.some.inj
-          ((hit_store hE hV hg hwr hoff (by omega) (st.vm.getReg r1) lw hlw).symm.trans h1))
-        (fun lw hlw => Option.some.inj ((hit_store hE1 hV1 hg hwr (k := a0.toNat + 8)
-          (off := off2.toInt) (by omega) (by omega) (st.vm.getReg r2) lw hlw).symm.trans h2))
-      rcases second with ⟨st', mB, k2, e, -, -, -, -, run2, bd2, at2, ⟨inv2, hk2, x52, x62⟩, -⟩ |
-        ⟨_, _, e, _⟩
-      rotate_left
-      · rw [ok2] at e
-        cases e
-      rw [ok2] at e
-      cases e
-      rw [← stored_two st m1 m2] at guest
-      exact ⟨_, mB, k1 + k2, short, guest, by decide, rfl, cu_two _, rfl, rfl, run1.trans run2, bd2,
-        at2, inv2, hk1.trans hk2, x52.trans x51, x62.trans x61⟩
+      refine ⟨mt, k, ?_, run, stub, inv, fv⟩
+      have h := guest_storePair_fault1 (sys := sys) hcu hpc hcold hop hin hg hwn
+        (by rw [e1]; exact h1)
+      rw [e1] at h
+      exact h
 
 end Slots
 

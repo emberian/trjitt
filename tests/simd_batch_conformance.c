@@ -362,9 +362,11 @@ static void test_divergent_and_10mb_cow(uint32_t backend) {
     for (int i = 0; i < 8; i++) {
         assert(simd_ctx[i].exit_code == ref_ctx[i].exit_code);
         assert(simd_ctx[i].cu        == ref_ctx[i].cu);
-        assert(simd_ctx[i].halt_pc   == ref_ctx[i].halt_pc);
+        /* Out of units, a scalar image tells neither where nor with which registers. */
+        const int ends = ref_ctx[i].exit_code != TRJITT_HOST_EXIT_OOC;
+        assert(!ends || simd_ctx[i].halt_pc == ref_ctx[i].halt_pc);
         assert(simd_ctx[i].fault_kind == ref_ctx[i].fault_kind);
-        for (int reg = 0; reg < 11; reg++) {
+        for (int reg = 0; ends && reg < 11; reg++) {
             assert(simd_ctx[i].regs[reg] == ref_ctx[i].regs[reg]);
         }
         if (i != 6) {

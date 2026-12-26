@@ -70,9 +70,9 @@ instance behind_entry {n : Nat} {b : CodeBuf} (c : CodeBuf) (id : UInt32) [h : B
       exact h.size
 
 /-- The table's first byte is behind the cursor and in front of its fixups. -/
-theorem behind_table (ir : PackedIrProg) (inp : X64Stream.Input) (e : UInt32) (m : Array UInt32) (st : EmitState)
+theorem behind_table (ir : PackedIrProg) (inp : X64Stream.Input) (ds : Array UInt32) (e : UInt32) (m : Array UInt32) (st : EmitState)
     (hcr : inp.info.hasCallReg = true) (hn : 0 < ir.numSlots) :
-    Behind (st.cb.bytes.size + 1) st.cb (pcTablePhase ir inp e m st).cb := by
+    Behind (st.cb.bytes.size + 1) st.cb (pcTablePhase ir inp ds e m st).cb := by
   unfold pcTablePhase
   dsimp only
   simp only [hcr, ↓reduceIte]
@@ -129,8 +129,8 @@ theorem inside_of_behind {b c cb : CodeBuf} (offs : Array UInt32) (ptid : UInt32
     · exact Nat.le_trans hsz (ext.later i (by omega) h2)
 
 /-- The phase binds the table's id to its cursor and allocates none. -/
-theorem pcTable_offs (ir : PackedIrProg) (inp : X64Stream.Input) (e : UInt32) (m : Array UInt32) (st : EmitState) :
-    (pcTablePhase ir inp e m st).targetOffs = (st.markTargetHere (drvTargets ir inp).pcTable).targetOffs := by
+theorem pcTable_offs (ir : PackedIrProg) (inp : X64Stream.Input) (ds : Array UInt32) (e : UInt32) (m : Array UInt32) (st : EmitState) :
+    (pcTablePhase ir inp ds e m st).targetOffs = (st.markTargetHere (drvTargets ir inp).pcTable).targetOffs := by
   unfold pcTablePhase
   dsimp only
   split
@@ -155,12 +155,12 @@ theorem compiled_pcTable {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits i
   refine label_phase h (ks := []) (by decide) (by simp) s3 ⟨skip_next s3.skip r, .refl _ _⟩ r.tab.cb (fun hs hlt => ?_) ?_
   · have e : (sEnd ir (drvInp plan)).targetOffs =
         ((sPool ir (drvInp plan)).markTargetHere (ir.numSlots + 7).toUInt32).targetOffs := by
-      unfold sEnd; exact pcTable_offs ir (drvInp plan) _ _ _
+      unfold sEnd; exact pcTable_offs ir (drvInp plan) _ _ _ _
     rw [e]
     exact ⟨mark_size _ _, mark_get hs hlt⟩
   · have hb : Behind ((sPool ir (drvInp plan)).cb.bytes.size + 1) (sPool ir (drvInp plan)).cb
         (sEnd ir (drvInp plan)).cb := by
-      unfold sEnd; exact behind_table ir (drvInp plan) _ _ _ hcr hn
+      unfold sEnd; exact behind_table ir (drvInp plan) _ _ _ _ hcr hn
     exact inside_of_behind _ _ s3.tab.wf r.tab.cb hS.2 hb
       (ext_compiled h (r.tab.cb.ext hS.2 s3.tab.wf).2 (Grew.refl _)) (wf_compiled h)
 

@@ -1,6 +1,6 @@
 import Trjitt.Backend.X64BlockRun
 import Trjitt.Backend.X64DriverStubs
-import Trjitt.Backend.X64ColdOocPlan
+import Trjitt.Backend.MachPlanSliceProofs
 import Trjitt.Backend.X64BlockDoor
 
 /-!
@@ -79,21 +79,21 @@ theorem run_of_covered {G : Frag} {ir : PackedIrProg} {env : SliceEnv} (hnum : e
       rw [blockCuSum_of_ge ir (by omega)]
       exact ⟨0, by rw [← e]; exact .nil _ _, fun h => by omega⟩
 
-/-- The host's side of a `Cursor`: it stands at `off` with `n` units outstanding, whatever the meter holds. -/
+/-- The host's side of a `Cursor`: it stands at `off` with the meter `n` units short of the guest's, whatever the guest has left. -/
 structure HostAt (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
-    (fast : Bool) (F : Nat) (img : ByteArray) (off n : Nat) (st : PackedIrState) (s : State) : Prop where
+    (fast : Bool) (F : Nat) (img : ByteArray) (off : Nat) (n : Int) (st : PackedIrState) (s : State) : Prop where
   rel : X64Boundary s st n
   at_ : X64At feat env.code.base img off s
   inv : RunInv ver cfg feat env L top fast F st s
 
 theorem Cursor.host {ver : Version} {cfg : AgaveConfig} {feat : Features} {env : HostEnv} {L : X64Site} {top F : Nat}
-    {fast : Bool} {img : ByteArray} {off n pc : Nat} {st : PackedIrState} {s : State}
-    (C : Cursor ver cfg feat env L top fast F img off n pc st s) : HostAt ver cfg feat env L top fast F img off n st s :=
+    {fast : Bool} {img : ByteArray} {off c pc : Nat} {d : Int} {st : PackedIrState} {s : State}
+    (C : Cursor ver cfg feat env L top fast F img off d c pc st s) : HostAt ver cfg feat env L top fast F img off d st s :=
   ⟨C.rel, C.at_, C.inv⟩
 
 /-- A jump that is no guest slot moves the host alone. -/
 theorem HostAt.jump {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {a : X64Arch} {L : X64Site}
-    {top F n : Nat} {fast : Bool} {b cb : CodeBuf} {offs : Array UInt32} {ptid id target : UInt32}
+    {top F : Nat} {n : Int} {fast : Bool} {b cb : CodeBuf} {offs : Array UInt32} {ptid id target : UInt32}
     {st : PackedIrState} {ms : X64Arch.MachineState}
     (C : HostAt ver cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) n st ms.1)
@@ -139,12 +139,12 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 abbrev dynEnd (ir : PackedIrProg) (plan : MachPlan) : Nat := (sFault ir (drvInp plan)).targetOffs.size
 
 theorem dynEnd_le (h : DriverFits ir plan) :
-    dynEnd ir plan ≤ (sOocPure ir (drvInp plan)).targetOffs.size := by
+    dynEnd ir plan ≤ (sFaultShared ir (drvInp plan)).targetOffs.size := by
   have hf := fixedIds_lt h
   have hk := skip_fault ir (drvInp plan)
-  exact Nat.le_trans (Nat.le_trans (Nat.le_trans
-    (r_overrun ir _ hf hk).tab.size (r_epilogue ir _ hf hk).tab.size)
-    (r_faultShared ir _ hf hk).tab.size) (r_oocPure ir _ hf hk).tab.size
+  exact Nat.le_trans (Nat.le_trans (Nat.le_trans (Nat.le_trans
+    (r_overrun ir _ hf hk).tab.size (r_tested ir _ hf hk).tab.size) (r_oocPure ir _ hf hk).tab.size)
+    (r_epilogue ir _ hf hk).tab.size) (r_faultShared ir _ hf hk).tab.size
 
 /-- **The ids blocks allocate**, as `ImageOk` asks for them: in the final table, and bound inside the
     image. -/
@@ -167,19 +167,16 @@ theorem hot_to_fault (ir : PackedIrProg) (plan : MachPlan) {i : Nat} (hi : i ≤
       (hot ir (drvInp plan) i).1.targetOffs.size ≤ dynEnd ir plan := by
   have h4 := hotW ir (drvInp plan) i ((drvInp plan).headers.size - i)
   rw [Nat.add_sub_cancel' hi] at h4
-  have h5 := oocW ir (drvInp plan) 0 (drvInp plan).info.coldOocDescs.size
-  rw [Nat.zero_add] at h5
   have h6 := deoptW ir (drvInp plan)
   have h7 := restW ir (drvInp plan)
-  exact ⟨((h4.cb.trans h6.cb).trans h5.cb).trans h7.cb,
-    Nat.le_trans (Nat.le_trans (Nat.le_trans h4.size h6.size) h5.size) h7.size⟩
+  exact ⟨(h4.cb.trans h6.cb).trans h7.cb, Nat.le_trans (Nat.le_trans h4.size h6.size) h7.size⟩
 
-theorem fault_to_ooc (h : DriverFits ir plan) :
-    Grew (sFault ir (drvInp plan)).cb (sOocPure ir (drvInp plan)).cb := by
+theorem fault_to_shared (h : DriverFits ir plan) :
+    Grew (sFault ir (drvInp plan)).cb (sFaultShared ir (drvInp plan)).cb := by
   have hf := fixedIds_lt h
   have hk := skip_fault ir (drvInp plan)
-  exact (((r_overrun ir _ hf hk).tab.cb.trans (r_epilogue ir _ hf hk).tab.cb).trans
-    (r_faultShared ir _ hf hk).tab.cb).trans (r_oocPure ir _ hf hk).tab.cb
+  exact ((((r_overrun ir _ hf hk).tab.cb.trans (r_tested ir _ hf hk).tab.cb).trans (r_oocPure ir _ hf hk).tab.cb).trans
+    (r_epilogue ir _ hf hk).tab.cb).trans (r_faultShared ir _ hf hk).tab.cb
 
 /-- The state behind the label of block `i`. -/
 abbrev blockS0 (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : EmitState :=
@@ -208,15 +205,17 @@ theorem placed_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {
     refine ⟨?_, by rw [e]; exact j1, by rw [e]; exact j2, by rw [e]; exact j3, by
       rw [e]; exact compiled_bound h hs hi tgt⟩
     rw [e]; unfold jumpId fixedIds; split <;> omega
-  · exact inside_before h (h0.good (h1.small hS) hG).wf ((h1.cb.trans g1).trans (fault_to_ooc h))
+  · exact inside_before h (h0.good (h1.small hS) hG).wf ((h1.cb.trans g1).trans (fault_to_shared h))
 
-/-- The emitter state behind the debit of block `i`. -/
-abbrev blockDebit (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (ooc : UInt32) : EmitState :=
-  (doorSt ir (drvInp plan) i).withCb fun b =>
-    emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 ((drvInp plan).block i).blockMaxCu)) .l ooc
+/-- What the meter has for block `i`. -/
+abbrev meterAt (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Meter.At := (drvMeter ir (drvInp plan))[i]!
 
-instance walk_debitOf (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (ooc : UInt32) :
-    Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (blockDebit ir plan i ooc) := by
+/-- The emitter state behind the meter's part of block `i`, in front of its first slot. -/
+abbrev headSt (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : EmitState :=
+  Meter.emit (doorSt ir (drvInp plan) i) (meterAt ir plan i)
+
+instance walk_headSt (ir : PackedIrProg) (plan : MachPlan) (i : Nat) :
+    Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (headSt ir plan i) := by
   haveI := walk_door ir (drvInp plan) i
   infer_instance
 
@@ -228,24 +227,23 @@ def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : 
     (resolveJumpTarget e.targets ((drvInp plan).block i).endPc.toNat)
     (boundOffset e (resolveJumpTarget e.targets ((drvInp plan).block i).endPc.toNat))
 
-/-- **The slots of a block are laid out one after the other** behind its debit, and `blockTail` closes the
+/-- **The slots of a block are laid out one after the other** behind its head, and `blockTail` closes the
     block. `slices.isEmpty` holds for a block that is one plain slice. -/
-theorem block_slots {G : Frag} {i pcE cuE len : Nat} {ooc : UInt32}
-    (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan))))
-    (hooc : oocTgtAt ir (drvInp plan) i = some ooc)
-    (hs : ((drvInp plan).block i).slices.isEmpty = true) (hcost : 0 < ((drvInp plan).block i).blockMaxCu.toNat)
-    (hr : Run G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
+theorem block_slots {G : Frag} {i pcE cuE len : Nat}
+    (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan))))
+    (hs : ((drvInp plan).block i).slices.isEmpty = true)
+    (hr : Run G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan)))
       ((drvInp plan).block i).startPc.toNat 0 pcE cuE len)
     (hend : ((drvInp plan).block i).endPc.toNat ≤ pcE) :
-    ∃ e, Slots ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false
+    ∃ e, Slots ir (hotPlan (drvInp plan)) (meterAt ir plan i).paid false false
         (fun q op => q < ((drvInp plan).block i).endPc.toNat ∧
-          G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan))) q op)
-        (blockDebit ir plan i ooc) ((drvInp plan).block i).startPc.toNat 0 e pcE cuE len ∧
+          G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan))) q op)
+        (headSt ir plan i) ((drvInp plan).block i).startPc.toNat 0 e pcE cuE len ∧
       (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e := by
-  refine ⟨_, slots_of_run (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (drvXmm ir (drvInp plan)))
+  refine ⟨_, slots_of_run (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan)))
     hG hr hend (((drvInp plan).block i).endPc.toNat - ((drvInp plan).block i).startPc.toNat + 1)
-    (blockDebit ir plan i ooc) (Nat.lt_succ_self _), ?_⟩
-  rw [hot_door, hooc, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs hcost]
+    (headSt ir plan i) (Nat.lt_succ_self _), ?_⟩
+  rw [hot_door, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs]
   rfl
 
 end Compiled

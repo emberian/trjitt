@@ -366,7 +366,7 @@ theorem Run.reload {prof : Profile} {base : Addr} {img : ByteArray} {s0 : State}
     agree with the start outside `footprint d c0 c1` and hold the guest's result in the
     destination; the window reload follows. -/
 theorem slot_of_run (a : X64Arch) {base : Addr} {img : ByteArray} {ir : PackedIrProg}
-    {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {n next k off1 : Nat}
+    {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {n : Int} {next k off1 : Nat}
     {G : Gprs} {d : Fin 10} {v : UInt64} (c0 c1 w0 w1 : Bool)
     (hrel : X64Boundary ms.1 st (n + 1))
     (guest : stepPackedIr ir sys st = .cont (wrote st d.val.toUInt8 v next))
@@ -444,7 +444,7 @@ theorem slot_of_run (a : X64Arch) {base : Addr} {img : ByteArray} {ir : PackedIr
 
 /-- **A slot whose bytes are one register sequence and the window reload.** -/
 theorem slot_of_seq (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {v : UInt64}
     (c0 c1 w0 w1 : Bool) (is : List (RegInsn a.profile))
     (hrel : X64Boundary ms.1 st (n + 1))
@@ -472,7 +472,7 @@ theorem slot_of_seq (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Arra
 /-- **A trap step from a run of a slot's bytes** that ends at the stub's first byte with every
     guest register and the meter as before. Scratch registers may have moved. -/
 theorem trap_of_run (a : X64Arch) {base : Addr} {img : ByteArray} {ir : PackedIrProg}
-    {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {n k j : Nat}
+    {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {n : Int} {k j : Nat}
     {G : Gprs} {fk : UInt8}
     (hrel : X64Boundary ms.1 st (n + 1))
     (guest : stepPackedIr ir sys st = .halt .divByZeroOrOverflow
@@ -489,7 +489,7 @@ theorem trap_of_run (a : X64Arch) {base : Addr} {img : ByteArray} {ir : PackedIr
   · rw [hst.gprs_eq, hkeep _ (hostReg_ne_rax i) (hostReg_ne_rcx i)]
     exact hrel.1.2.2 i
   · rw [hst.gprs_eq, hkeep _ (by decide) (by decide), hrel.2]
-    exact cu_refund_step st.vm.cu n
+    exact X64Rel.cu_debit_step st.vm.cu n
   · refine x64Frame_of_stateAt_mask hst (fun r hr => hkeep r ?_ ?_) (by decide)
     · intro h; subst h; revert hr; decide
     · intro h; subst h; revert hr; decide
@@ -559,7 +559,7 @@ theorem srcReg_cases (src : Sbpf.Reg) (scratch : X64Reg) :
     `resolveGuestSrc` appended with the operand's value in the register it names; only the
     scratch register may have moved, and only for `r10`. -/
 theorem src_run (a : X64Arch) {base : Addr} {img : ByteArray} {st : PackedIrState}
-    {ms : X64Arch.MachineState} {n off : Nat} {src : Sbpf.Reg} (scratch : X64Reg)
+    {ms : X64Arch.MachineState} {n : Int} {off : Nat} {src : Sbpf.Reg} (scratch : X64Reg)
     (hsrc : SrcOk a.profile.feat ms.1 st.vm src) (hrel : X64Boundary ms.1 st n)
     (hat : X64At a.profile.feat base img off ms.1)
     (hb : X64BytesAt img off ((srcBytes src scratch).map byteToU8)) :

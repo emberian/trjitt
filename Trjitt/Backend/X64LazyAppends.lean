@@ -754,8 +754,8 @@ instance appends_emitX64EpilogueCommon {P : UInt32 → Prop} {b₀ : CodeBuf} (b
   unfold emitX64EpilogueCommon; dsimp only; infer_instance
 
 instance appends_emitX64FaultShared {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
-    (t : FixedTargets) [Appends P b₀ b] [IdOk P t.faultTable] [IdOk P t.epilogueCommon] :
-    Appends P b₀ (emitX64FaultShared b t) := by
+    (t : FixedTargets) (epi : UInt32) [Appends P b₀ b] [IdOk P t.faultTable] [IdOk P epi] :
+    Appends P b₀ (emitX64FaultShared b t epi) := by
   unfold emitX64FaultShared; dsimp only; infer_instance
 
 instance appends_emitX64ExitPopRet {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
@@ -815,11 +815,11 @@ theorem appends_memory (st : EmitState) (pc refund : Nat) (wr : Bool) (w : MemWi
   simp only [withCb_cb]
   exact haccess _ _ inferInstance
 
-theorem appends_emitSingleton (st : EmitState) (wr : Bool) (span : UInt32) :
-    Appends AnyId st.cb (emitSingleton st wr span).cb := by
+theorem appends_emitSingleton (st : EmitState) (wr : Bool) (span epilogue low : UInt32) :
+    Appends AnyId st.cb (emitSingleton st wr span epilogue low).cb := by
   unfold emitSingleton
-  simp only [withCb_cb, markTargetHere_cb, allocTarget_cb]
-  infer_instance
+  dsimp only
+  cases low == 0 <;> simp only [withCb_cb, markTargetHere_cb, allocTarget_cb, ↓reduceIte, Bool.false_eq_true] <;> infer_instance
 
 theorem appends_resolver (st : EmitState) (owner callback table : UInt64) (slow : Bool) :
     Appends AnyId st.cb (resolver st owner callback table slow).cb := by

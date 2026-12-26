@@ -88,12 +88,18 @@ private theorem int64_sub_toUInt64_toNat {cu : Int64} {d : Nat} (hd : (d : Int) 
     rw [Int64.toInt, BitVec.toInt_eq_toNat_cond]; rfl
   split at hto <;> omega
 
-private theorem r15_sub_eq (cu : Int64) (u : Nat) (hu : u < 2 ^ 30) :
-    (cu.toBitVec - 1#64) - BitVec.ofNat 64 u = (cu - Int64.ofInt (u + 1)).toBitVec := by
-  have e : (cu - Int64.ofInt (u + 1)).toBitVec = cu.toBitVec - BitVec.ofNat 64 (u + 1) := by
-    show cu.toBitVec - BitVec.ofInt 64 (↑(u + 1)) = _
-    rw [BitVec.ofInt_natCast]
-  rw [e, BitVec.sub_sub, BitVec.add_comm 1#64, ← BitVec.ofNat_add]
+/-- What the budget test says about the guest: with `β` more units than the meter it has them anyway. -/
+private theorem cu_of_meter {cu : Int64} {β : Int} {u : Nat} (hpos : ¬ cu ≤ 0) (hfund : β = 0 ∨ 1024 ≤ cu.toInt)
+    (hu : u ≤ (cu.toBitVec - BitVec.ofInt 64 (β + 1)).toNat) (hub : u < 1000) : (u + 1 : Int) ≤ cu.toInt := by
+  rcases hfund with rfl | h
+  · exact cu_of_r15 hpos hu (by omega)
+  · omega
+
+private theorem meter_sub (cu : Int64) (β : Int) (u : Nat) :
+    (cu.toBitVec - BitVec.ofInt 64 (β + 1)) - BitVec.ofNat 64 u =
+      (cu - Int64.ofInt ((u + 1 : Nat) : Int)).toBitVec - BitVec.ofInt 64 β := by
+  rw [← cu_debit_steps, ← ofInt_nat, BitVec.sub_sub, ← BitVec.ofInt_add]
+  congr 2; omega
 
 private theorem ofNat_of_sext32_nat (n : Nat) (hn : n < 2 ^ 31) :
     (Int32.ofNat n).toBitVec.signExtend 64 = BitVec.ofNat 64 n := by
@@ -103,14 +109,12 @@ private theorem ofNat_of_sext32_nat (n : Nat) (hn : n < 2 ^ 31) :
 
 /-- Under `FrameSafe` + `StackCovers` + `dep + 1 < maxCallDepth`, `[r10_caller + 4092]` lies
     within `[stack.vaddr, stack.vaddr + stack.data.size)`. -/
-private theorem nextFrame_bounds {prof : Profile} {a : X64Abi} {ir : PackedIrProg} {sys : SyscallHandler}
+private theorem nextFrame_bounds {prof : Profile} {a : X64Abi} {ir : PackedIrProg}
     {HL : HostLayout} {vm0 : VmState} {st : PackedIrState} {s0 : State}
     (hbum : ir.version.manualStackFrameBump = false) (hgap : ir.cfg.enableStackFrameGaps = false)
     (hfs : ir.cfg.stackFrameSize = 4096)
-    (hFS : FrameSafe ir) (hsysWf : TargetSyscallWf sys)
-    (hregs0 : RegsWf vm0) (hfr0 : vm0.frames = #[])
     (hcov : StackCovers ir.version ir.cfg FrameGuest.stackBase.toNat vm0.mem.stack.data.size (vm0.getReg 10))
-    (hreach : PackedReach ir sys { vm := vm0 } st)
+    (hinv : FrameInv ir.version ir.cfg (vm0.getReg 10) st.vm)
     (hstk_sz : st.vm.mem.stack.data.size = vm0.mem.stack.data.size)
     (hdep : st.vm.frames.size + 1 < ir.cfg.maxCallDepth)
     (hm : GuestMapped ir.version prof.feat (oracleEnv a) HL st.vm.mem s0) :
@@ -120,10 +124,6 @@ private theorem nextFrame_bounds {prof : Profile} {a : X64Abi} {ir : PackedIrPro
     (getRegion st.vm.mem .stack).vaddr.toNat ≤ (st.vm.getReg 10 + 4092).toNat ∧
     (st.vm.getReg 10 + 4092).toNat - (getRegion st.vm.mem .stack).vaddr.toNat + 4 ≤
       (getRegion st.vm.mem .stack).data.size := by
-  have h0 : FrameInv ir.version ir.cfg (vm0.getReg 10) vm0 :=
-    ⟨hregs0, by rw [hfr0]; simp, fun i hi => by rw [hfr0] at hi; simp at hi,
-      by rw [hfr0]; exact Nat.zero_le _⟩
-  have hinv := hreach.frameInv hFS hsysWf.pcWf (fun _ _ _ h => hsysWf.fp h) h0 rfl
   have hbump : callFrameBump ir.version ir.cfg = 4096 := by
     unfold callFrameBump; simp [hbum, hgap, hfs]
   have hmaxI : st.vm.frames.size + 1 ≤ maxFrameIdx ir.cfg := by
@@ -155,15 +155,13 @@ private theorem nextFrame_bounds {prof : Profile} {a : X64Abi} {ir : PackedIrPro
 
 /-- Under `FrameSafe` + `StackCovers` + `dep + 1 < maxCallDepth`, the callee's `[r10_callee - 4]`
     (= `[r10_caller + 4092]`) result slot lies in the writable guest stack at `[rbp + 4092 + bias]`. -/
-theorem nextFrame_winPtr {prof : Profile} {a : X64Abi} {ir : PackedIrProg} {sys : SyscallHandler}
+theorem nextFrame_winPtr {prof : Profile} {a : X64Abi} {ir : PackedIrProg}
     {HL : HostLayout} {vm0 vmE : VmState} {st : PackedIrState} {s0 : State}
     {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
     (hbum : ir.version.manualStackFrameBump = false) (hgap : ir.cfg.enableStackFrameGaps = false)
     (hfs : ir.cfg.stackFrameSize = 4096) (hbias : bias ≤ 4096)
-    (hFS : FrameSafe ir) (hsysWf : TargetSyscallWf sys)
-    (hregs0 : RegsWf vm0) (hfr0 : vm0.frames = #[])
     (hcov : StackCovers ir.version ir.cfg FrameGuest.stackBase.toNat vm0.mem.stack.data.size (vm0.getReg 10))
-    (hreach : PackedReach ir sys { vm := vm0 } st)
+    (hinv : FrameInv ir.version ir.cfg (vm0.getReg 10) st.vm)
     (hstk_sz : st.vm.mem.stack.data.size = vm0.mem.stack.data.size)
     (hstk_wr : st.vm.mem.stack.writable = true)
     (hdep : st.vm.frames.size + 1 < ir.cfg.maxCallDepth)
@@ -173,7 +171,7 @@ theorem nextFrame_winPtr {prof : Profile} {a : X64Abi} {ir : PackedIrProg} {sys 
     WinPtr HL st.vm.mem (st.vm.getReg 10 + 4092).toNat 4 true
       (s0.cpu.gpr.get rbp + (Int32.ofNat (4092 + bias)).toBitVec.signExtend 64) := by
   obtain ⟨hsv, h4092, hr10_ge, hbase_le, hlen_le⟩ :=
-    nextFrame_bounds hbum hgap hfs hFS hsysWf hregs0 hfr0 hcov hreach hstk_sz hdep hm
+    nextFrame_bounds hbum hgap hfs hcov hinv hstk_sz hdep hm
   have hptr : s0.cpu.gpr.get rbp + (Int32.ofNat (4092 + bias)).toBitVec.signExtend 64 =
       Addr.add (HL.base (.flat .stack)) ((st.vm.getReg 10 + 4092).toNat - (getRegion st.vm.mem .stack).vaddr.toNat) := by
     rw [htop, ofNat_of_sext32_nat _ (by omega)]
@@ -277,7 +275,7 @@ private theorem refW_load_ctx (hwf : AbiWf a) {p o : Nat} {s0 s : State}
     rw [addr_add_add, addr_add_toNat _ _ (by omega)]
   rcases hx with ⟨a1, a2⟩ | ⟨a1, a2⟩ <;> (rw [e] at a1 a2; omega)
 
-private theorem live_of_refW {k0 n0 k n p : Nat} {st0 st1 : PackedIrState} {s0 s1 : State}
+private theorem live_of_refW {k0 k p : Nat} {n0 n : Int} {st0 st1 : PackedIrState} {s0 s1 : State}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (h0 : Live arch.profile a img ver cfg vmE bias ret thunk k0 st0 n0 s0)
     (hB : Between arch.profile a img ver cfg st0.vm bias ret thunk k st1 n s1)
@@ -335,12 +333,14 @@ private theorem tables_of_refW {s0 s : State} {p : Nat} (hwf : AbiWf a)
 /-! ## 3. Refused Path (`MemOutcome.refused` -> `proItems`) -/
 
 /-- When the routine refuses and jumps to `off pro` while `dep + 1 ≥ maxCallDepth`, `proItems`
-    branches to `depthFaultItems` and returns `.callDepthExceeded` with the exact caller `pc32`. -/
+    branches to `depthFaultItems` and returns `.callDepthExceeded` with the caller `pc32`, or
+    `.outOfCompute` when the meter is below 0. -/
 private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
-    {pc32 pro fault epi : UInt32} {step : Int32} {bE : CodeBuf}
+    {pc32 pro fault tested ooc epi : UInt32} {step : Int32} {bE : CodeBuf} {β : Int}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
-    (hB : Between arch.profile a img ver cfg vmE bias ret thunk kS st 1 s0)
+    (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62)
+    (hB : Between arch.profile a img ver cfg vmE bias ret thunk kS st (β + 1) s0)
     (hdep : st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 112)) (hq : q + 112 + 264 ≤ a.stackDepth)
     (hwT : Wrote (Zone a q (q + 112) false) s0 sT)
@@ -349,15 +349,16 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
       callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase))
     (hpro : ItemsAt img off (off pro) (proItems n
       (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) step fault))
-    (hpad : ItemsAt img off (off fault) (depthFaultItems epi))
-    (hfault : off fault < img.size) (hepi : off epi < img.size)
-    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi))
+    (hpad : ItemsAt img off (off fault) (depthFaultItems tested))
+    (hfault : off fault < img.size) (hT : TestedEpiAt img off tested ooc epi bE)
     {gP : Gprs} {memP : ZellicX86.Memory} {vecP : VecRegs} {cfP zfP : Bool}
     (isP : Is sT.cpu.pkru sT.cpu.rflags.df sP ⟨Addr.add (oracleEnv a).code.base (off pro), gP, memP, vecP, cfP, zfP⟩)
     (frP : MemFrame (FastW (oracleEnv a) (q + 104)) sT.proc.mm.mem memP)
     (kgP : Keep [rax, rcx, rdx] sT.cpu.gpr gP)
     (hrcx : gP.get rcx = sT.cpu.gpr.get rcx) :
-    ExecReach arch.profile sP (HaltRel a .callDepthExceeded { st.vm with cu := st.vm.cu - 1 }) := by
+    ExecReach arch.profile sP (if 0 ≤ st.vm.cu.toInt - 1 - β
+      then HaltRel a .callDepthExceeded { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) }
+      else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
   have hst := hwf.stack_lt; have hct := hwf.ctx_lt; have hcs := hwf.ctx_stack_nat; have hD := hwf.stackRoom
   have hroom' := hroom; unfold StackRoom at hroom'
   have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ hB.depth
@@ -391,9 +392,9 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
     rw [isP.gpr, kgP (hostReg i) (by revert i; decide), hgT,
       gprs_get_set_ne _ (by revert i; decide), gprs_get_set_ne _ (by revert i; decide)]
     exact hB.rel.1.1.2.2 i
-  have hcuP : sP.cpu.gpr.get r15 = ({ st.vm with cu := st.vm.cu - 1 } : VmState).cu.toBitVec - BitVec.ofNat 64 0 := by
+  have hcuP : sP.cpu.gpr.get r15 = ({ st.vm with cu := st.vm.cu - 1 } : VmState).cu.toBitVec - BitVec.ofInt 64 β := by
     rw [isP.gpr, kgP r15 (by decide), hgT, gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide)]
-    exact hB.rel.1.2.trans (cu_refund_step st.vm.cu 0)
+    exact hB.rel.1.2.trans (cu_debit_step st.vm.cu β)
   have hrcxP : sP.cpu.gpr.rcx = pc32.toBitVec.setWidth 64 := by
     show sP.cpu.gpr.get rcx = _; rw [isP.gpr, hrcx, hgT, gprs_get_set_ne _ (by decide), gprs_get_set_self]
   have h0 := CS.start (lo := q) (c := false) zP isP.rip hHP
@@ -411,8 +412,8 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)) => s2 h2
   krun h2.addri zP rsp 8 d1 => s3 h3
   krun h3.mov32ri zP rax _ d2 => s4 h4
-  krun h4.jmp zP (off epi) hepi d3 => s5 h5
-  -- Build `EpilogueEntry` directly from `h5`:
+  krun h4.jmp zP (off tested) hT.testedIn d3 => s5 h5
+  -- The frame the epilogue unwinds from, at the tested exit:
   have hw5 := h5.wrote
   have h5_stk : ∀ o, q + 112 ≤ o → o + 8 ≤ a.stackDepth + 8 →
       load64 s5.proc.mm.mem (a.stackBase.add o) = load64 sP.proc.mm.mem (a.stackBase.add o) :=
@@ -421,7 +422,7 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
   let g5 : Gprs := { sP.cpu.gpr with
     rax := ExitCode.callDepthExceeded.toUInt32.toBitVec.setWidth 64,
     rsp := sP.cpu.gpr.rsp + (8 : Int32).toBitVec.signExtend 64 }
-  have hEE : EpilogueEntry arch.profile a img .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } (q + 112) s5 :=
+  have x5 : ExitSite arch.profile a img { st.vm with cu := st.vm.cu - 1 } β (q + 112) s5 :=
     { env := h5.env zP
       regs := fun i => by
         rw [h5.gpr]
@@ -429,14 +430,7 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
           match i with
           | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
         exact hreg_eq.trans (hregP i)
-      cu := by rw [h5.gpr]; show sP.cpu.gpr.get r15 = _; rw [hcuP]; simp
-      exit := by rw [h5.gpr]; exact ⟨fun _ => rfl, fun he => by cases he⟩
-      haltPc := by
-        rw [h5.gpr]; show sP.cpu.gpr.rcx = BitVec.ofNat 64 st.vm.pc
-        rw [hrcxP, hpc]
-        apply BitVec.eq_of_toNat_eq
-        have : pc32.toBitVec.toNat < 2 ^ 32 := pc32.toBitVec.isLt
-        rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]; rfl
+      cu := by rw [h5.gpr]; exact hcuP
       sp := by
         rw [h5.gpr]; show sP.cpu.gpr.get rsp + (8 : Int32).toBitVec.signExtend 64 = a.stackBase.add (q + 112)
         have e8 : (8 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 8 := by decide +kernel
@@ -449,17 +443,27 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
         (h5_stk _ (by omega) (by omega)).trans hsP.r13, (h5_stk _ (by omega) (by omega)).trans hsP.r12,
         (h5_stk _ (by omega) (by omega)).trans hsP.rbp, (h5_stk _ (by omega) (by omega)).trans hsP.rbx,
         (h5_stk _ (by omega) (by omega)).trans hsP.ret⟩ }
-  exact ExecReach.of_steps (epilogue_haltRel arch.profile a img bE (off epi) _ _ (q + 112) s5 hwf hemE h5.rip hEE)
+  have h50 := CS.start (lo := q) (hi := q + 112) (c := false) (F := []) ⟨hwf, h5.env zP, by omega⟩ h5.rip (fun _ hf => by cases hf)
+  refine epilogueTested_haltRel (vm := { st.vm with cu := st.vm.cu - 1 }) hwf x5 (Nat.le_refl _) h50 (fun _ => rfl) rfl ?_ ⟨by omega, by omega⟩ ?_ ?_ hT
+  · refine x5.cu.trans ?_
+    have h : BitVec.ofInt 64 st.vm.cu.toInt = st.vm.cu.toBitVec := BitVec.ofInt_toInt
+    rw [ofInt_sub64, ofInt_sub64, h, Int64.toBitVec_sub]; rfl
+  · rw [h5.gpr]; exact ⟨fun _ => rfl, fun he => by cases he⟩
+  · rw [h5.gpr]; show sP.cpu.gpr.rcx = BitVec.ofNat 64 st.vm.pc
+    rw [hrcxP, hpc]
+    apply BitVec.eq_of_toNat_eq
+    have : pc32.toBitVec.toNat < 2 ^ 32 := pc32.toBitVec.isLt
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]; rfl
 
 set_option maxHeartbeats 600000 in
 /-- When the routine refuses and jumps to `off pro` while `dep + 1 < maxCallDepth`, `proItems`
     builds the callee frame and lands in `Live` at the callee's first slot. -/
-private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 pro fault : UInt32}
+private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 pro fault : UInt32} {β : Int}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31)
     (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
-    (hL : Live arch.profile a img ver cfg vmE bias ret thunk kS st 1 s0)
+    (hL : Live arch.profile a img ver cfg vmE bias ret thunk kS st (β + 1) s0)
     (hdep : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 112)) (hq : q + 112 + 264 ≤ a.stackDepth)
     (hwT : Wrote (Zone a q (q + 112) false) s0 sT) (hdfT : sT.cpu.rflags.df = s0.cpu.rflags.df)
@@ -479,7 +483,7 @@ private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 p
       (Live arch.profile a img ver cfg vmE bias ret thunk
         (off pro + itemsLen (proItems n (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int))
           (x64CallFrameStep ver cfg) fault))
-        { vm := calledVm ir st t.toNat } 0) := by
+        { vm := calledVm ir st t.toNat } β) := by
   have hB := hL.between hwf
   have hpl := hL.placed hwf
   have hst := hwf.stack_lt; have hct := hwf.ctx_lt; have hcs := hwf.ctx_stack_nat; have hD := hwf.stackRoom
@@ -599,7 +603,7 @@ private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 p
       hw0F.frame.read x (refW_not_mapped hwf (by omega) hI.env_ok hI.mapped hx)
   obtain ⟨p1, p2, p3⟩ := hostParts_of_mapped hHL he21 hgm21
   have hB21 : Between arch.profile a img ver cfg st.vm bias ret thunk
-      (off pro + itemsLen (proItems n maxD step fault)) { vm := calledVm ir st t.toNat } 0 s21 := by
+      (off pro + itemsLen (proItems n maxD step fault)) { vm := calledVm ir st t.toNat } β s21 := by
     refine ⟨⟨⟨⟨he21.tf, ?_, fun i => ?_⟩, ?_⟩, ?_⟩, hrip21, he21.loaded, hsaved21, htab21, ?_, hdf21, hcodeR21, rfl⟩
     · show 11 ≤ (st.vm.setReg 10 _).regs.size
       simp only [VmState.setReg, Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]; exact hB.rel.1.1.2.1
@@ -615,8 +619,8 @@ private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 p
         match i with | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
       exact (hge'.trans hge).trans (hB.rel.1.1.2.2 i)
     · rw [h21.gpr]
-      show sP.cpu.gpr.get r15 = (st.vm.cu - 1).toBitVec - BitVec.ofNat 64 0
-      rw [hkeep0P r15 (by decide), hB.rel.1.2]; simp
+      show sP.cpu.gpr.get r15 = (st.vm.cu - 1).toBitVec - BitVec.ofInt 64 β
+      rw [hkeep0P r15 (by decide), hB.rel.1.2]; exact cu_debit_step _ _
     · show X64HostInv arch.profile.feat (a.site st.vm bias ret thunk) st.vm.mem (st.vm.frames.push (guestFrame st))
         ((st.vm.setReg 10 (st.vm.getReg 10 + callFrameBump ir.version ir.cfg)).getReg 10) s21
       rw [vmState_getReg_setReg_self st.vm 10 _ (by show 10 < _; have := hB.rel.1.1.2.1; omega)]
@@ -638,26 +642,38 @@ private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 p
 /-- Shared reconstruction of `Live` at `kR` after an answered memory-wrapper routine writes
     `InBuf D nD` (and `FastW` / `Zone`) and updates registers/CU/memory to `vm'`. -/
 private theorem answered_live {kS kR q nD : Nat} {s0 sC s' : State} {HL : HostLayout}
-    {D : Addr} {va : Nat} {vm' : VmState}
+    {D : Addr} {va : Nat} {w : VmState} {β : Int}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hb0 : X64Boundary s0 st 1) (ha0 : X64At arch.profile.feat a.codeBase img kS s0)
+    (hb0 : X64Boundary s0 st (β + 1)) (ha0 : X64At arch.profile.feat a.codeBase img kS s0)
     (hI0 : MemInv ver cfg arch.profile.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a) st s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 112)) (hq : q + 112 + 264 ≤ a.stackDepth)
     (hEC : EnvOk arch.profile.feat (oracleEnv a) sC)
     (hmC : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem sC)
     (wD : WinPtr HL st.vm.mem va nD true D)
     (hwr : Wrote (CallW a (q + 88) D nD) s0 s')
-    (hm' : GuestMapped ver arch.profile.feat (oracleEnv a) HL vm'.mem s')
+    (hm' : GuestMapped ver arch.profile.feat (oracleEnv a) HL w.mem s')
     (htf : s'.cpu.rflags.tf = false) (hac : s'.cpu.rflags.ac = false)
     (hdf : s'.cpu.rflags.df = false) (hss : s'.thread.shstk = none)
     (hrip : s'.cpu.rip = a.codeBase.add kR)
     (hsp' : s'.cpu.gpr.get rsp = a.stackBase.add (q + 112))
     (hrbp' : s'.cpu.gpr.get rbp = s0.cpu.gpr.get rbp)
-    (hregs : ∀ i : Fin 10, s'.cpu.gpr.get (hostReg i) = (vm'.getReg i.val.toUInt8).toBitVec)
-    (hcu : s'.cpu.gpr.get x64Cu = vm'.cu.toBitVec)
-    (hvm : 11 ≤ vm'.regs.size ∧ vm'.frames = st.vm.frames ∧ vm'.getReg 10 = st.vm.getReg 10)
-    (hlay : ExtMemLayoutEq st.vm.mem vm'.mem) :
-    Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } 0 s' := by
+    (hregs : ∀ i : Fin 10, s'.cpu.gpr.get (hostReg i) = (w.getReg i.val.toUInt8).toBitVec)
+    (hcu : s'.cpu.gpr.get x64Cu = w.cu.toBitVec - BitVec.ofInt 64 β)
+    (hvm : 11 ≤ w.regs.size ∧ w.frames = st.vm.frames ∧ w.getReg 10 = st.vm.getReg 10)
+    (hlay : ExtMemLayoutEq st.vm.mem w.mem) :
+    Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := w } β s' := by
+  obtain ⟨vm', e⟩ : ∃ v : VmState, v = { w with cu := Int64.ofBitVec (s'.cpu.gpr.get x64Cu) } := ⟨_, rfl⟩
+  suffices h : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } 0 s' by
+    subst e
+    refine h.recu (cu' := w.cu) ?_
+    show w.cu.toBitVec - BitVec.ofInt 64 β = s'.cpu.gpr.get x64Cu - BitVec.ofInt 64 0
+    rw [hcu]; simp
+  replace hcu : s'.cpu.gpr.get x64Cu = vm'.cu.toBitVec := by rw [e]; rfl
+  replace hm' : GuestMapped ver arch.profile.feat (oracleEnv a) HL vm'.mem s' := by rw [e]; exact hm'
+  replace hregs : ∀ i : Fin 10, s'.cpu.gpr.get (hostReg i) = (vm'.getReg i.val.toUInt8).toBitVec := by rw [e]; exact hregs
+  replace hvm : 11 ≤ vm'.regs.size ∧ vm'.frames = st.vm.frames ∧ vm'.getReg 10 = st.vm.getReg 10 := by rw [e]; exact hvm
+  replace hlay : ExtMemLayoutEq st.vm.mem vm'.mem := by rw [e]; exact hlay
+  clear e
   obtain ⟨⟨_, hsz_s, hwr_s, _, hsz_i, hwr_i, _, hsz_h, hwr_h, _, hsz_r, hwr_r⟩, _⟩ := hlay
   have hsz : ∀ rid, (getRegion vm'.mem rid).data.size = (getRegion st.vm.mem rid).data.size :=
     fun rid => by cases rid <;> simp [getRegion, hsz_s, hsz_i, hsz_h, hsz_r]
@@ -720,7 +736,7 @@ private theorem answered_live {kS kR q nD : Nat} {s0 sC s' : State} {HL : HostLa
       tramp := htr'
       serve := fun hs => hs.frame hwr.pkru hwr.frame.check (fun _ => rfl) rfl }
   have hB' : Between arch.profile (movedAbi a HL) img ver cfg vm' bias ret thunk kR { vm := vm' } 0 s' :=
-    between_of_farSide (q := q + 88) (refund := 0) hwf hroom hB hsp (by omega) hfar
+    between_of_farSide (q := q + 88) (refund := β) hwf hroom hB hsp (by omega) hfar
       (fun x h1 h2 _ => above x (by omega) h2) hHL.2.1 hvm hrip hregs hcu (by
         rw [hrbp']
         have ht := hB.rel.2.top
@@ -932,29 +948,28 @@ private theorem callAt_spec {start pc : Nat} {k : Key} {st : PackedIrState}
 set_option maxHeartbeats 1200000 in
 /-- **Top-level memory-wrapper direct call simulation**: executes `callSiteItems pc32 0 stub`
     targeting `memCallItems k deepest bias load store pro` from `Live ... kS st 1 s0` to one of
-    three exact outcomes (`callDepthExceeded`, refused into `calledVm`, or answered in place via
-    `GPath` back to `kR`). -/
+    three outcomes (`callDepthExceeded`, refused into `calledVm`, or answered in place via
+    `GPath` back to `kR`). `β` are the units `st` has beyond those of the guest that runs natively. The routine compares the meter without its
+    sign: below 0 it answers, which is a step of `st`. -/
 theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
-    {k : Key} {deepest : UInt8} {pc32 stub load store pro fault epi : UInt32} {bE : CodeBuf}
+    {k : Key} {deepest : UInt8} {pc32 stub load store pro fault tested ooc epi : UInt32} {bE : CodeBuf} {β : Int}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver) (hbias : bias ≤ 4096)
-    (hFS : ir.version.manualStackFrameBump = false → FrameSafe ir)
-    (hsysWf : TargetSyscallWf sys)
     (hmem : a.answers = true → AnswersMem sys cfg)
-    (hregs0 : RegsWf vm0) (hfr0 : vm0.frames = #[])
     (hcov : ir.version.manualStackFrameBump = false →
       StackCovers ir.version ir.cfg FrameGuest.stackBase.toNat vm0.mem.stack.data.size (vm0.getReg 10) ∧
       vm0.mem.stack.writable = true ∧ vm0.mem.stack.data.size < 2 ^ 32)
-    (hreach : PackedReach ir sys { vm := vm0 } st)
+    (hFInv : ir.version.manualStackFrameBump = false → FrameInv ir.version ir.cfg (vm0.getReg 10) st.vm)
     (hstk : st.vm.mem.stack.data.size = vm0.mem.stack.data.size ∧
             st.vm.mem.stack.writable = vm0.mem.stack.writable)
     (hFpos : ir.version.manualStackFrameBump = false → X64OpSimMem.FramePos ir.cfg.stackFrameSize st)
     (hvals : ValsHold ir start st.vm.pc st.vm)
     (hcall : callAt ir start st.vm.pc = some k)
     (hdeep : deepest.toNat = cfg.maxCallDepth - 1)
-    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
+    (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62) (hcu2 : st.vm.cu.toInt < 2 ^ 62)
+    (hfund : β = 0 ∨ 1024 ≤ st.vm.cu.toInt) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hpc32 : st.vm.pc = pc32.toNat)
-    (hL : Live arch.profile a img ver cfg vmE bias ret thunk kS st 1 s0)
+    (hL : Live arch.profile a img ver cfg vmE bias ret thunk kS st (β + 1) s0)
     (hsite : ItemsAt img off kS (callSiteItems pc32 0 stub))
     (hstub : off stub < img.size)
     (hmemI : ItemsAt img off (off stub) (memCallItems k deepest bias load store pro))
@@ -962,26 +977,27 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
     (hresS : k.len.toNat = 0 → k.kind ≠ .cmp → off store < img.size ∧ ResolvesAt arch.profile ver (oracleEnv a) img (off store) true)
     (hproI : ItemsAt img off (off pro) (proItems n
       (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault))
-    (hpad : ItemsAt img off (off fault) (depthFaultItems epi))
-    (hpro : off pro < img.size) (hfault : off fault < img.size) (hepi : off epi < img.size)
+    (hpad : ItemsAt img off (off fault) (depthFaultItems tested))
+    (hpro : off pro < img.size) (hfault : off fault < img.size)
     (hkR : kS + itemsLen (callSiteItems pc32 0 stub) < img.size)
     (hret : ret (st.vm.pc + 1) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 0 stub))))
     (hth : thunk (.direct n (st.vm.pc + 1)) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 0 stub))))
-    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
+    (hT : TestedEpiAt img off tested ooc epi bE) :
     ExecReach arch.profile s0 fun s' =>
       (stepPackedIr ir sys st = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } ∧
-        HaltRel a .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } s') ∨
+        if 0 ≤ st.vm.cu.toInt - 1 - β then HaltRel a .callDepthExceeded { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) } s'
+        else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 } s') ∨
       (stepPackedIr ir sys st = .cont (PackedIrState.clearWins (calledVm ir st k.callee.toNat)) ∧
         Live arch.profile a img ver cfg vmE bias ret thunk
           (off pro + itemsLen (proItems n (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int))
             (x64CallFrameStep ver cfg) fault))
-          { vm := calledVm ir st k.callee.toNat } 0 s') ∨
+          { vm := calledVm ir st k.callee.toNat } β s') ∨
       (∃ steps vm', 1 ≤ steps ∧ GPath ir sys steps st (PackedIrState.clearWins vm') ∧
         vm'.pc = st.vm.pc + 1 ∧ vm'.frames = st.vm.frames ∧ HostSide.of vm' = HostSide.of st.vm ∧
         vm'.mem.stack.data.size = st.vm.mem.stack.data.size ∧
-        vm'.mem.stack.writable = st.vm.mem.stack.writable ∧
+        vm'.mem.stack.writable = st.vm.mem.stack.writable ∧ (∃ u : Nat, 1 ≤ u ∧ u ≤ 64 ∧ vm'.cu = st.vm.cu - Int64.ofInt (u : Int)) ∧
         Live arch.profile a img ver cfg vmE bias ret thunk
-          (kS + itemsLen (callSiteItems pc32 0 stub)) { vm := vm' } 0 s') := by
+          (kS + itemsLen (callSiteItems pc32 0 stub)) { vm := vm' } β s') := by
   have ⟨hbum0, hfs0⟩ : ir.version.manualStackFrameBump = false ∧ ir.cfg.stackFrameSize = 4096 := by
     unfold callAt at hcall
     cases hka : kindAt ir st.vm.pc with
@@ -1042,14 +1058,14 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
   simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, ItemsAt] at hsite
   obtain ⟨cs1, cs2, -⟩ := hsite
   krun hcs0.mov32ri z0 rcx pc32 cs1 => s1 h1
-  krun h1.call z0 (off stub) (q + 104) hsp (by omega) (by omega) (by kclear) hstub cs2 => sT hT
-  have hwT : Wrote (Zone a q (q + 112) false) s0 sT := hT.wrote
-  have hdfT : sT.cpu.rflags.df = s0.cpu.rflags.df := hT.df
-  have hgT : sT.cpu.gpr = (s0.cpu.gpr.set rcx (pc32.toBitVec.setWidth 64)).set rsp (a.stackBase.add (q + 104)) := hT.gpr
-  have heT := hT.env z0
+  krun h1.call z0 (off stub) (q + 104) hsp (by omega) (by omega) (by kclear) hstub cs2 => sT hS
+  have hwT : Wrote (Zone a q (q + 112) false) s0 sT := hS.wrote
+  have hdfT : sT.cpu.rflags.df = s0.cpu.rflags.df := hS.df
+  have hgT : sT.cpu.gpr = (s0.cpu.gpr.set rcx (pc32.toBitVec.setWidth 64)).set rsp (a.stackBase.add (q + 104)) := hS.gpr
+  have heT := hS.env z0
   have hHT : Held a sT.proc.mm.mem (.w64 (.stk (q + 104)) (a.codeBase.add kR) ::
       callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase) := by
-    have hT_held := hT.held
+    have hT_held := hS.held
     rw [← hkR_eq] at hT_held
     exact fun f hf => hT_held f (by unfold callerHeader at hf; exact hf)
   have hfactT : ∀ f ∈ (.w64 (.stk (q + 104)) (a.codeBase.add kR) ::
@@ -1064,7 +1080,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
   have hregT : ∀ i : Fin 10, sT.cpu.gpr.get (hostReg i) = (st.vm.getReg i.val.toUInt8).toBitVec := fun i => by
     rw [hgT, gprs_get_set_ne _ (by revert i; decide), gprs_get_set_ne _ (by revert i; decide)]
     exact hB.rel.1.1.2.2 i
-  have hcuT : sT.cpu.gpr.get r15 = st.vm.cu.toBitVec - 1#64 := by
+  have hcuT : sT.cpu.gpr.get r15 = st.vm.cu.toBitVec - BitVec.ofInt 64 (β + 1) := by
     rw [hgT, gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide)]
     exact hB.rel.1.2
   have hrbpT : sT.cpu.gpr.get rbp = s0.cpu.gpr.get rbp := by
@@ -1109,18 +1125,21 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
       rw [hrbpT]
       have htop0 : s0.cpu.gpr.get rbp = x64HostFrameTop (a.site vmE bias ret thunk).arena bias (st.vm.getReg 10) :=
         hI0.inv.top
-      exact nextFrame_winPtr hbum hgap_ir hfs_ir hbias (hFS hbum) hsysWf hregs0 hfr0 hcov' hreach
+      exact nextFrame_winPtr hbum hgap_ir hfs_ir hbias hcov' (hFInv hbum)
         hstk.1 (hstk.2.trans hwr0) (by rw [hcfg]; exact hdl) (hver ▸ hI0.mapped) hHL htop0 }
   -- Step 2: Run `memCall_exec` from `sT`
-  refine ExecReach.trans (memCall_exec heT.loaded himg hwf.codeReach hpro hresL hresS E hmemI hT.rip)
+  refine ExecReach.trans (memCall_exec heT.loaded himg hwf.codeReach hpro hresL hresS E hmemI hS.rip)
     fun s' hout => ?_
   -- Step 3: Dispatch on `MemOutcome`
   cases hout with
   | refused gP memP vecP cfP zfP isP frP kgP hrcx =>
     by_cases hdep : st.vm.frames.size + 1 ≥ cfg.maxCallDepth
-    · refine (refused_depth_halt hwf hroom himg (by omega) hpc32 hB hdep hsp hp1 hwT hgT hHT
-        hproI hpad hfault hepi hemE isP frP kgP (hrcx hdep)).mono fun t ht =>
-        .inl ⟨guest_callImm_depth hcu hpc hcold hop htgt (by rw [hcfg]; exact hdep), ht⟩
+    · refine (refused_depth_halt hwf hroom himg (by omega) hpc32 hv hB hdep hsp hp1 hwT hgT hHT
+        hproI hpad hfault hT isP frP kgP (hrcx hdep)).mono fun t ht =>
+        .inl ⟨guest_callImm_depth hcu hpc hcold hop htgt (by rw [hcfg]; exact hdep), by
+          by_cases h0 : 0 ≤ st.vm.cu.toInt - 1 - β
+          · rw [ite_eq_left h0] at ht ⊢; exact ht
+          · rw [ite_eq_right h0] at ht ⊢; exact ht⟩
     · refine (refused_call_live hwf hroom himg hcfg hver (by omega) (by rw [hgap, hfs_cfg]; decide)
         ⟨hb0, ha0, HL, hI0⟩ hdep hsp hp1 hwT hdfT hgT hHT hproI hfault hret hth isP frP kgP).mono fun t ht =>
         .inr (.inl ⟨guest_callImm hcu hpc hcold hop htgt (by rw [hcfg]; exact hdep), ht⟩)
@@ -1131,7 +1150,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
         refW_load_ctx hwf (by omega) (hwT.mono fun _ => zone_sub_refW (Nat.le_refl _)) (by decide)
       exact hctx_eq.symm.trans hlv
     obtain ⟨c, hcv, hsys⟩ := hmem (hI0.mapped.leave hlv0)
-    have hcu15 : (15 : Int) ≤ st.vm.cu.toInt := cu_of_r15 hcu (by rw [← hcuT]; exact hcu_ok) (by decide)
+    have hcu15 : (15 : Int) ≤ st.vm.cu.toInt := cu_of_meter hcu hfund (by rw [← hcuT]; exact hcu_ok) (by decide)
     have hr1T : sT.cpu.gpr.get rdi = (st.vm.getReg 1).toBitVec := hregT ⟨1, by decide⟩
     have hr2T : sT.cpu.gpr.get rsi = (st.vm.getReg 2).toBitVec := hregT ⟨2, by decide⟩
     have hr3T : sT.cpu.gpr.get r8 = (st.vm.getReg 3).toBitVec := hregT ⟨3, by decide⟩
@@ -1219,7 +1238,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
     let vm' := { st.vm.setReg 0 (st.vm.getReg 1) with cu := st.vm.cu - 15, mem := m', pc := st.vm.pc + 1 }
     have hlay_m : ExtMemLayoutEq st.vm.mem m' := extMemLayoutEq_setSlice blit_size
     obtain ⟨hsz_m, hwr_m⟩ := setSlice_flat_sizes (m := st.vm.mem) (d := d) (data := blitBytesSlice (d.region st.vm.mem).data off_d buf so n) blit_size
-    have hLive' : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } 0 s' :=
+    have hLive' : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } β s' :=
       answered_live hwf hroom himg hb0 ha0 hI0 hsp hp1 hEC hmC wD hwr hm' is'.tf is'.ac
         (is'.df.trans (hdfT.trans hB.df)) is'.shstk is'.rip (by rw [is'.gpr]; exact hsp')
         (by rw [is'.gpr, kg' rbp (by decide), hrbpT])
@@ -1233,11 +1252,11 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
             rw [is'.gpr, kg' (hostReg _) (by decide +revert), hregT _]
             show _ = ((st.vm.setReg 0 _).getReg _).toBitVec
             rw [vmState_getReg_setReg_ne st.vm 0 _ _ (by decide +revert)])
-        (by rw [is'.gpr, h15', hcuT]; exact r15_sub_eq st.vm.cu 14 (by decide))
+        (by rw [is'.gpr, h15', hcuT]; exact meter_sub st.vm.cu β 14)
         ⟨by show 11 ≤ (st.vm.setReg 0 _).regs.size; simp only [VmState.setReg, Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]; exact hB.rel.1.1.2.1, rfl,
          vmState_getReg_setReg_ne st.vm 0 10 _ (by decide)⟩
         hlay_m
-    exact ExecReach.refl (.inr (.inr ⟨5, vm', by decide, hgp, rfl, rfl, rfl, hsz_m .stack, hwr_m, hLive'⟩))
+    exact ExecReach.refl (.inr (.inr ⟨5, vm', by decide, hgp, rfl, rfl, rfl, hsz_m .stack, hwr_m, ⟨15, by decide, by decide, rfl⟩, hLive'⟩))
   | filled hk sC D n hlv hdep_lt hcu_ok hn0 hn_lt hr3 frC hpkC hmC hEC wD
       g' mem' vec' cf' zf' is' fr' hv' kg' hsp' hr0' hr2' h15' =>
     have hlv0 : (oracleEnv a).field64 s0.proc.mm.mem 0xC0 = memLeaveWord := by
@@ -1245,7 +1264,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
         refW_load_ctx hwf (by omega) (hwT.mono fun _ => zone_sub_refW (Nat.le_refl _)) (by decide)
       exact hctx_eq.symm.trans hlv
     obtain ⟨c, hcv, hsys⟩ := hmem (hI0.mapped.leave hlv0)
-    have hcu16 : (16 : Int) ≤ st.vm.cu.toInt := cu_of_r15 hcu (by rw [← hcuT]; exact hcu_ok) (by decide)
+    have hcu16 : (16 : Int) ≤ st.vm.cu.toInt := cu_of_meter hcu hfund (by rw [← hcuT]; exact hcu_ok) (by decide)
     have hr1T : sT.cpu.gpr.get rdi = (st.vm.getReg 1).toBitVec := hregT ⟨1, by decide⟩
     have hr2T : sT.cpu.gpr.get rsi = (st.vm.getReg 2).toBitVec := hregT ⟨2, by decide⟩
     have hr3T : sT.cpu.gpr.get r8 = (st.vm.getReg 3).toBitVec := hregT ⟨3, by decide⟩
@@ -1311,7 +1330,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
       cu := st.vm.cu - 16, mem := m', pc := st.vm.pc + 1 }
     have hlay_m : ExtMemLayoutEq st.vm.mem m' := extMemLayoutEq_setSlice (fillBytes_size _ _ _ _)
     obtain ⟨hsz_m, hwr_m⟩ := setSlice_flat_sizes (m := st.vm.mem) (d := d) (data := fillBytes (d.region st.vm.mem).data off_d n (st.vm.getReg 2).toUInt8) (fillBytes_size _ _ _ _)
-    have hLive' : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } 0 s' :=
+    have hLive' : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } β s' :=
       answered_live hwf hroom himg hb0 ha0 hI0 hsp hp1 hEC hmC wD hwr hm' is'.tf is'.ac
         (is'.df.trans (hdfT.trans hB.df)) is'.shstk is'.rip (by rw [is'.gpr]; exact hsp')
         (by rw [is'.gpr, kg' rbp (by decide), hrbpT])
@@ -1331,11 +1350,11 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
             rw [is'.gpr, kg' (hostReg _) (by decide +revert), hregT _]
             show _ = (((st.vm.setReg 2 _).setReg 0 _).getReg _).toBitVec
             rw [vmState_getReg_setReg_ne _ 0 _ _ (by decide +revert), vmState_getReg_setReg_ne st.vm 2 _ _ (by decide +revert)])
-        (by rw [is'.gpr, h15', hcuT]; exact r15_sub_eq st.vm.cu 15 (by decide))
+        (by rw [is'.gpr, h15', hcuT]; exact meter_sub st.vm.cu β 15)
         ⟨by show 11 ≤ ((st.vm.setReg 2 _).setReg 0 _).regs.size; simp only [VmState.setReg, Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]; exact hB.rel.1.1.2.1, rfl,
          (vmState_getReg_setReg_ne _ 0 10 _ (by decide)).trans (vmState_getReg_setReg_ne st.vm 2 10 _ (by decide))⟩
         hlay_m
-    exact ExecReach.refl (.inr (.inr ⟨6, vm', by decide, hgp, rfl, rfl, rfl, hsz_m .stack, hwr_m, hLive'⟩))
+    exact ExecReach.refl (.inr (.inr ⟨6, vm', by decide, hgp, rfl, rfl, rfl, hsz_m .stack, hwr_m, ⟨16, by decide, by decide, rfl⟩, hLive'⟩))
   | compared hk sC A B D_res n r hlv hdep_lt hcu_ok halign hn0 hn_lt hr3
       frC hpkC hmC hEC wA wB wR g' mem1 mem2 mem3 vec' cf' zf'
       fr1 hz1 hdiff fr2 hv2 fr3 is' kg' hsp' hr0' hr4' h15' =>
@@ -1344,7 +1363,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
         refW_load_ctx hwf (by omega) (hwT.mono fun _ => zone_sub_refW (Nat.le_refl _)) (by decide)
       exact hctx_eq.symm.trans hlv
     obtain ⟨c, hcv, hsys⟩ := hmem (hI0.mapped.leave hlv0)
-    have hcu19 : (19 : Int) ≤ st.vm.cu.toInt := cu_of_r15 hcu (by rw [← hcuT]; exact hcu_ok) (by decide)
+    have hcu19 : (19 : Int) ≤ st.vm.cu.toInt := cu_of_meter hcu hfund (by rw [← hcuT]; exact hcu_ok) (by decide)
     have hr1T : sT.cpu.gpr.get rdi = (st.vm.getReg 1).toBitVec := hregT ⟨1, by decide⟩
     have hr2T : sT.cpu.gpr.get rsi = (st.vm.getReg 2).toBitVec := hregT ⟨2, by decide⟩
     have hr3T : sT.cpu.gpr.get r8 = (st.vm.getReg 3).toBitVec := hregT ⟨3, by decide⟩
@@ -1439,7 +1458,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
     have hal : hostAligned c vm2.mem (vm2.getReg 4) 4 4 = true := by
       unfold hostAligned hostOffset
       rw [hcv, show vm2.mem = mem1_g from rfl, hvm2_regs.2.2.2]
-      obtain ⟨_, _, _, hlo_s, hhi_s⟩ := nextFrame_bounds hbum hgap_ir hfs_ir (hFS hbum) hsysWf hregs0 hfr0 hcov' hreach
+      obtain ⟨_, _, _, hlo_s, hhi_s⟩ := nextFrame_bounds hbum hgap_ir hfs_ir hcov' (hFInv hbum)
         hstk.1 (by rw [hcfg]; exact hdep_lt) (hver ▸ hI0.mapped)
       obtain ⟨⟨hvs, hss_eq, _⟩, _⟩ := hS1.layout
       have hstk_bounds : mem1_g.stack.vaddr.toNat ≤ (st.vm.getReg 10 + 4092).toNat ∧
@@ -1535,7 +1554,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
     have hsz_m : ∀ rid, (getRegion mem2_g rid).data.size = (getRegion st.vm.mem rid).data.size :=
       fun rid => by cases rid <;> simp [getRegion, hsz_s, hsz_i, hsz_h, hsz_r]
     have hwr_m : mem2_g.stack.writable = st.vm.mem.stack.writable := hwr_s.symm
-    have hLive' : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } 0 s' :=
+    have hLive' : Live arch.profile a img ver cfg vmE bias ret thunk kR { vm := vm' } β s' :=
       answered_live hwf hroom himg hb0 ha0 hI0 hsp hp1 hEC hmC wR hwr hm3 is'.tf is'.ac
         (is'.df.trans (hdfT.trans hB.df)) is'.shstk is'.rip (by rw [is'.gpr]; exact hsp')
         (by rw [is'.gpr, kg' rbp (by decide), hrbpT])
@@ -1555,11 +1574,11 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
             rw [is'.gpr, kg' (hostReg _) (by decide +revert), hregT _]
             show _ = (((st.vm.setReg 4 _).setReg 0 _).getReg _).toBitVec
             rw [vmState_getReg_setReg_ne _ 0 _ _ (by decide +revert), vmState_getReg_setReg_ne st.vm 4 _ _ (by decide +revert)])
-        (by rw [is'.gpr, h15', hcuT]; exact r15_sub_eq st.vm.cu 18 (by decide))
+        (by rw [is'.gpr, h15', hcuT]; exact meter_sub st.vm.cu β 18)
         ⟨by show 11 ≤ ((st.vm.setReg 4 _).setReg 0 _).regs.size; simp only [VmState.setReg, Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]; exact hB.rel.1.1.2.1, rfl,
          (vmState_getReg_setReg_ne _ 0 10 _ (by decide)).trans (vmState_getReg_setReg_ne st.vm 4 10 _ (by decide))⟩
         hex_all
-    exact ExecReach.refl (.inr (.inr ⟨steps, vm', hsteps_pos, hgp, rfl, rfl, rfl, hsz_m .stack, hwr_m, hLive'⟩))
+    exact ExecReach.refl (.inr (.inr ⟨steps, vm', hsteps_pos, hgp, rfl, rfl, rfl, hsz_m .stack, hwr_m, ⟨19, by decide, by decide, rfl⟩, hLive'⟩))
 
 end Sim
 

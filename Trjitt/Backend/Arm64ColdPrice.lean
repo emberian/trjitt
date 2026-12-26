@@ -2,7 +2,7 @@
 import Trjitt.Backend.Arm64ColdBroke
 import Trjitt.Backend.Arm64ColdSettle
 import Trjitt.Backend.Arm64OpSimWide
-import Trjitt.Backend.X64NativeRun
+import Trjitt.Backend.X64GuestFacts
 
 /-!
 # A macro in a block the guest may not be able to pay for

@@ -17,7 +17,7 @@ namespace Trjitt.Backend.X64PlannerCover
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim
-open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ProgramWitness Trjitt.Backend.X64ColdBroke
+open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ProgramWitness
 open Trjitt.Backend.X64ReturnSites Trjitt.Backend.X64AdequacyBundle Trjitt.Backend.X64EmptyEntry
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64EntryLive
 
@@ -29,13 +29,13 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 theorem empty_checked_run (W : EmptyWf ir plan) (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : Begins ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : Runs arch ir plan hsys vm code vmF pos := by
-  obtain ⟨he, hm, -⟩ := S
+  obtain ⟨he, hm, -, hu⟩ := S
   obtain ⟨f2, f3, -, -⟩ := F
   have hA := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [f2]; decide) (by rw [f2, f3]; decide) hm hsize
   let host : Host ⟨arch, callAbi ir.cfg.maxCallDepth⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys, registerHost_serves _ _ _ hsys, hA.wf, hA.room,
       hA.pre.env.imgFits, fun h => nomatch h⟩
-  exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA⟩ hrun).imp_left
+  exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨he.pc, he.regsWf, he.frames, rfl, hA, rfl, hu⟩ hrun).imp_left
     fun ⟨k, m', h1, h2, h3⟩ => ⟨k, m', h1, h2, h3.1⟩
 
 theorem empty_checked_tx_run_mem_at (W : EmptyWf ir plan)
@@ -46,8 +46,8 @@ theorem empty_checked_tx_run_mem_at (W : EmptyWf ir plan)
   have hA := txEntry_call (prof := arch.profile) S.mem hP hsize
   let host : Host ⟨arch, P.toX64Abi⟩ (compileX64 ir plan) ir.version ir.cfg sys :=
     ⟨memoryHost ir.version arch.profile (oracleEnv P.toX64Abi) hsys, memoryHost_serves _ _ _ hsys, hA.wf, hA.room, hA.pre.env.imgFits, hmem⟩
-  exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨S.entry.pc, S.entry.regsWf, S.entry.frames, rfl, hA⟩ hrun).imp_left
-    fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4 e).1⟩
+  exact (packedSegmentSim_whole_run (emptySim W host) fuel vm ((_, pos), .of vm) ⟨S.entry.pc, S.entry.regsWf, S.entry.frames, rfl, hA, rfl, S.units⟩ hrun).imp_left
+    fun ⟨k, m', h1, h2, h3, h4⟩ => ⟨k, m', h1, h2, h3, fun e => (h4.1 e).1⟩
 
 end
 
@@ -79,8 +79,7 @@ variable {ver : Version} {text : ByteArray} {entry : Nat} {prog : VerifiedProgra
 theorem lifted_covered (verified : verifyProgramWithConfig ver text entry (.forVersion ver) = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (hentry : ((liftVerifiedProgramWithRaw prog text).getSlot (liftVerifiedProgramWithRaw prog text).entryPc == .empty) = false)
     (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text))).code.size < 2 ^ 31) :
-    X64ProgramSim.Covered (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) (!ver.manualStackFrameBump) ∧
-      ∀ i, i < (planOf (liftVerifiedProgramWithRaw prog text)).blocks.size → ColdOk (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) i := by
+    X64ProgramSim.Covered (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) (!ver.manualStackFrameBump) := by
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   have e : (liftVerifiedProgramWithRaw prog text).version = ver := (verifyProgramWithConfig_raw_operandOk verified).1
   have := X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf _) (buildMachPlan_canonicalWf _ wf.toPackedIrWf wf.numSlots_lt).laid hentry

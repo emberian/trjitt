@@ -12,7 +12,6 @@ namespace Trjitt.Backend.X64Safe
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64AdequacyBundle Trjitt.Backend.X64Adequacy Trjitt.Backend.X64ProgramSim
-open Trjitt.Backend.X64ColdBroke
 open Trjitt.Backend.X64PlannerCover (planOf planIn planIn_empty)
 
 /-! ## Every program has a covered image -/
@@ -52,8 +51,8 @@ def safeImage (order : Array UInt32) {ir : PackedIrProg} (h : TargetIrWf ir) {pl
     readHaltPc := fun s m => readHaltPc s.abi m.1.1
     readRetR0 := fun s m => readRetR0 s.abi m.1.1
     codeFits_of_small := fun s art _ h => codeFits_of_small s art h
-    abi_entry_nonvacuous := fun s ir plan _ _ hs hir hp hsys _ hm hr hS hsz =>
-      (safeImage _ hir hp (codeFits_of_small s _ hsz)).nonvacuous s hs hsys hm hr hS hsz
+    abi_entry_nonvacuous := fun s ir plan _ _ hs hir hp hsys _ hu hm hr hS hsz =>
+      (safeImage _ hir hp (codeFits_of_small s _ hsz)).nonvacuous s hs hsys hu hm hr hS hsz
     abi_entry_loads_code := fun _ _ _ e => e.loaded
     sim_accepts_abi_entry := fun s _ _ _ host hir hp hsys hf _ _ he e => (safeImage _ hir hp hf).accepts s host hsys he e
     entry_loads_code := fun s _ _ _ host hir hp hsys hf _ _ h => (safeImage _ hir hp hf).loads s host hsys h

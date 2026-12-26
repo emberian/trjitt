@@ -56,10 +56,6 @@ def calleeIr : PackedIrProg :=
 
 /-! ### Their sizes on x86-64 -/
 
-theorem descs_ok {ir : PackedIrProg} {ds : Array ColdOocBlockDesc} (h : (ds.toList.all fun d => descOk ir d) = true) : ∀ j, j < ds.size → descOk ir ds[j]! = true := fun j hj => by
-  rw [getElem!_pos ds j hj]
-  exact List.all_eq_true.mp h _ (Array.getElem_mem_toList hj)
-
 theorem caller_same : sameB (caller.ir .full) callerIr = true := by decide +kernel
 theorem caller_ir : caller.ir .full = callerIr := same_of caller_same
 
@@ -70,12 +66,10 @@ theorem caller_stubs : (sHot callerIr (drvInp (planFor callerIr))).exitStubs.siz
 theorem caller_pool : (sHot callerIr (drvInp (planFor callerIr))).coldRawPool.words.size ≤ 2 ^ 19 ∧ (sHot callerIr (drvInp (planFor callerIr))).coldRawPool.refs.size ≤ 2 ^ 19 := by
   decide +kernel
 theorem caller_tasks : (sHot callerIr (drvInp (planFor callerIr))).coldDeopts.toList = [] := by decide +kernel
-theorem caller_plan : (planFor callerIr).hasCallReg = false ∧ ((planFor callerIr).coldOocDescs.toList.all fun d => descOk callerIr d) = true ∧
-    descSpan (planFor callerIr).coldOocDescs (planFor callerIr).coldOocDescs.size ≤ 2 ^ 20 ∧ (planFor callerIr).coldOocDescs.size ≤ 2 ^ 16 ∧
-    callerIr.numSlots + (planFor callerIr).blocks.size + (planFor callerIr).coldOocDescs.size < 2 ^ 30 := by decide +kernel
+theorem caller_plan : (planFor callerIr).hasCallReg = false ∧ callerIr.numSlots + 2 * (planFor callerIr).blocks.size < 2 ^ 30 := by decide +kernel
 
 theorem caller_x64 : 3 * (compileX64 callerIr (planFor callerIr)).code.size < 2 ^ 31 :=
-  Spin.small_of (Spin.front_of_plain caller_plan.1 caller_code caller_shared caller_stubs caller_pool caller_tasks (descs_ok caller_plan.2.1) caller_plan.2.2.1 caller_plan.2.2.2.1 caller_plan.2.2.2.2)
+  Spin.small_of (Spin.front_of_plain caller_plan.1 caller_code caller_shared caller_stubs caller_pool caller_tasks caller_plan.2)
 
 theorem callee_same : sameB (callee.ir .full) calleeIr = true := by decide +kernel
 theorem callee_ir : callee.ir .full = calleeIr := same_of callee_same
@@ -87,12 +81,10 @@ theorem callee_stubs : (sHot calleeIr (drvInp (planFor calleeIr))).exitStubs.siz
 theorem callee_pool : (sHot calleeIr (drvInp (planFor calleeIr))).coldRawPool.words.size ≤ 2 ^ 19 ∧ (sHot calleeIr (drvInp (planFor calleeIr))).coldRawPool.refs.size ≤ 2 ^ 19 := by
   decide +kernel
 theorem callee_tasks : (sHot calleeIr (drvInp (planFor calleeIr))).coldDeopts.toList = [] := by decide +kernel
-theorem callee_plan : (planFor calleeIr).hasCallReg = false ∧ ((planFor calleeIr).coldOocDescs.toList.all fun d => descOk calleeIr d) = true ∧
-    descSpan (planFor calleeIr).coldOocDescs (planFor calleeIr).coldOocDescs.size ≤ 2 ^ 20 ∧ (planFor calleeIr).coldOocDescs.size ≤ 2 ^ 16 ∧
-    calleeIr.numSlots + (planFor calleeIr).blocks.size + (planFor calleeIr).coldOocDescs.size < 2 ^ 30 := by decide +kernel
+theorem callee_plan : (planFor calleeIr).hasCallReg = false ∧ calleeIr.numSlots + 2 * (planFor calleeIr).blocks.size < 2 ^ 30 := by decide +kernel
 
 theorem callee_x64 : 3 * (compileX64 calleeIr (planFor calleeIr)).code.size < 2 ^ 31 :=
-  Spin.small_of (Spin.front_of_plain callee_plan.1 callee_code callee_shared callee_stubs callee_pool callee_tasks (descs_ok callee_plan.2.1) callee_plan.2.2.1 callee_plan.2.2.2.1 callee_plan.2.2.2.2)
+  Spin.small_of (Spin.front_of_plain callee_plan.1 callee_code callee_shared callee_stubs callee_pool callee_tasks callee_plan.2)
 
 theorem image_x64 (ir : PackedIrProg) : compileFor 2 #[] ir (planFor ir) = compileX64 ir (planFor ir) := (congrFun (congrFun (compileFor_x64 #[]) ir) _).trans (X64Safe.compileIn_eq #[] ir)
 

@@ -24,7 +24,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## The guest side of a call -/
@@ -67,12 +66,12 @@ theorem guest_callImm_depth {ir : PackedIrProg} {sys : SyscallHandler} {st : Pac
 /-! ## Emitted code of a direct call -/
 
 /-- A direct call site up to its `call`: return pc for the fault path, refund, call. -/
-def callSiteItems (pc32 : UInt32) (refund : Nat) (stub : UInt32) : List Item :=
+def callSiteItems (pc32 : UInt32) (refund : Int) (stub : UInt32) : List Item :=
   .ins (mov32ri rcx pc32) ::
     (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++ [.rel [0xE8#8] stub])
 
 /-- What the call site does once the callee returned: take the block's debit again. -/
-def callBackItems (refund : Nat) : List Item :=
+def callBackItems (refund : Int) : List Item :=
   optIns (refund == 0) (alu64ri32 .sub x64Cu (Int32.ofInt refund))
 
 /-- The prologue before its pushes: call depth against the limit. -/
@@ -100,8 +99,8 @@ def calleeItems (n : Nat) (step : Int32) : List Item :=
   pushItems n ++ (proHead n ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
     (.ins (mov64mr rsp frameOffGuestR10 rcx) :: optIns (step == 0) (alu64ri32 .add rbp step))))
 
-theorem optRefund_zero (refund : Nat) (h : (refund == 0) = true) :
-    (Int32.ofInt (refund : Int)).toBitVec.signExtend 64 = 0#64 := by
+theorem optRefund_zero (refund : Int) (h : (refund == 0) = true) :
+    (Int32.ofInt refund).toBitVec.signExtend 64 = 0#64 := by
   have h0 : refund = 0 := by simpa using h
   subst h0; decide +kernel
 
@@ -231,7 +230,7 @@ theorem calleeFrame_run {prof : Profile} {a : X64Abi} {img : ByteArray} {lo k : 
 
 /-- **A direct call runs through the callee's prologue** and stands behind it, at the callee's first block. -/
 theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {n q : Nat} {s0 : State}
-    {off : UInt32 → Nat} {kS : Nat} {pc32 stub fault : UInt32} {refund : Nat}
+    {off : UInt32 → Nat} {kS : Nat} {pc32 stub fault : UInt32} {refund : Int}
     {maxD step : Int32} {ctx depth r10v entry : BitVec 64}
     (z : RunIn prof a img (q + 112) s0) (hrip : s0.cpu.rip = a.codeBase.add kS)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 112))
@@ -286,7 +285,7 @@ def StackRoom (a : X64Abi) (cfg : AgaveConfig) : Prop :=
     the guest can reach. `vmE` fixes the host's view of the guest regions. -/
 structure Between (prof : Profile) (a : X64Abi) (img : ByteArray) (ver : Version)
     (cfg : AgaveConfig) (vmE : VmState) (bias : Nat) (ret : Nat → Addr → Prop)
-    (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (n : Nat) (s : State) :
+    (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (n : Int) (s : State) :
     Prop where
   rel    : X64Rel prof.feat (a.site vmE bias ret thunk) s st n
   rip    : s.cpu.rip = a.codeBase.add k
@@ -305,7 +304,19 @@ section Between
 
 variable {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : AgaveConfig}
   {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
-  {k n : Nat} {st : PackedIrState} {s : State}
+  {k : Nat} {n : Int} {st : PackedIrState} {s : State}
+
+/-- **The host does not see how the meter's sum is split**: the guest may have other units, with as many more or fewer outstanding. -/
+theorem Between.recu {cu' : Int64} {n' : Int} (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
+    (hc : cu'.toBitVec - BitVec.ofInt 64 n' = st.vm.cu.toBitVec - BitVec.ofInt 64 n) :
+    Between prof a img ver cfg vmE bias ret thunk k { st with vm := { st.vm with cu := cu' } } n' s :=
+  ⟨⟨boundary_shift h.rel.1 rfl hc, h.rel.2⟩, h.rip, h.loaded, h.saved, h.tables, h.depth, h.df, h.codeR, h.rodata⟩
+
+/-- The meter with the block's refund on it, at a slot the guest pays one unit for. -/
+theorem Between.paid {refund : Int} (h : Between prof a img ver cfg vmE bias ret thunk k st (refund + 1) s)
+    (hrefund : refund.natAbs < 2 ^ 31) :
+    s.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64 = (st.vm.cu - 1).toBitVec := by
+  rw [show s.cpu.gpr.r15 = _ from h.rel.1.2, sext_ofInt refund hrefund, cu_debit_step st.vm.cu refund, BitVec.sub_add_cancel]
 
 theorem Between.env (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
     (himg : img.size ≤ a.codeLen) : HostEnv prof a img s :=
@@ -486,7 +497,7 @@ theorem hostFrameTop_add (A : NativeArena) (bias : Nat) (r10 d : UInt64) :
 /-- **The callee is entered.** A run from a call slot that wrote only the new frame, left guest
     `r0..r9` alone, gave the refund back and moved `rbp` with `r10`, and whose frame is a header
     and a call record, stands between slots at the callee's first slot, one frame deeper. -/
-theorem Between.called {ir : PackedIrProg} {kd : CallKind} {lo q kS kT tgt refund : Nat} {s0 : State}
+theorem Between.called {ir : PackedIrProg} {kd : CallKind} {lo q kS kT tgt : Nat} {refund : Int} {s0 : State}
     {g : Gprs} {F : List Fact} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
@@ -495,7 +506,7 @@ theorem Between.called {ir : PackedIrProg} {kd : CallKind} {lo q kS kT tgt refun
     (hdepth : st.vm.frames.size + 1 < cfg.maxCallDepth)
     (hc : CS a lo (q + kd.bytes) false s0 kT g F s)
     (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
-    (hcu : g.get x64Cu = s0.cpu.gpr.get x64Cu + BitVec.ofNat 64 refund)
+    (hcu : g.get x64Cu = s0.cpu.gpr.get x64Cu + BitVec.ofInt 64 refund)
     (hrbp : g.get x64FrameTop =
       s0.cpu.gpr.get x64FrameTop + (callFrameBump ir.version ir.cfg).toBitVec)
     (hrsp : g.get rsp = a.stackBase.add q)
@@ -539,9 +550,9 @@ theorem Between.called {ir : PackedIrProg} {kd : CallKind} {lo q kS kT tgt refun
   · rw [hg, hregs i, h.rel.1.1.2.2 i]
     exact (congrArg UInt64.toBitVec (getReg_setReg10 st.vm _ i)).symm
   · rw [hg, hcu, h.rel.1.2]
-    show st.vm.cu.toBitVec - BitVec.ofNat 64 (refund + 1) + BitVec.ofNat 64 refund =
-      (st.vm.cu - 1).toBitVec - BitVec.ofNat 64 0
-    rw [cu_refund_step st.vm.cu refund]
+    show st.vm.cu.toBitVec - BitVec.ofInt 64 (refund + 1) + BitVec.ofInt 64 refund =
+      (st.vm.cu - 1).toBitVec - BitVec.ofInt 64 0
+    rw [cu_debit_step st.vm.cu refund]
     simp [BitVec.sub_add_cancel]
   · show X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem
       (st.vm.frames.push (guestFrame st)) ((calledVm ir st tgt).getReg 10) s
@@ -587,12 +598,12 @@ theorem savedVal_guest (h : Between prof a img ver cfg vmE bias ret thunk k st n
 
 /-- **`callImm`, call depth in range.** From between slots at a direct call, the site and the callee's prologue
     run to the callee's first slot, one guest frame deeper. -/
-theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {n kS tgt refund : Nat} {s0 : State}
+theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {n kS tgt : Nat} {refund : Int} {s0 : State}
     {pc32 stub fault : UInt32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
-    (hrefund : refund < 2 ^ 31)
+    (hrefund : refund.natAbs < 2 ^ 31)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
@@ -617,7 +628,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {n kS tgt refu
   have hsize : st.vm.frames.size < 2 ^ 64 := by omega
   refine ExecReach.mono (callDirect_run z h.rip hsp hH hsite hpro hstub hfault (by
     rw [maxDepth_sext _ hmax, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hsize]; omega)) fun s hc => ?_
-  rw [callStep_sext ver cfg hfs, sext_ofInt_nat refund hrefund] at hc
+  rw [callStep_sext ver cfg hfs, sext_ofInt refund hrefund] at hc
   have hF : ∀ o v, Fact.w64 (.stk o) v ∈ directFrame n a s0.cpu.gpr q _ a.ctx
       (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase
       (callFrameBump ver cfg).toBitVec → load64 s.proc.mm.mem (a.stackBase.add o) = v :=

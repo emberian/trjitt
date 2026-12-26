@@ -119,7 +119,7 @@ theorem new_id {o : Array UInt32} {T : FixedTargets} (h : (o.push (0 : UInt32)).
     (o.size + T.skip).toUInt32.toNat = o.size := by
   rw [Array.size_push] at h; rw [hs]; exact alloc_id h
 
-instance tidy_fault {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat) (e : ExitCode) (l q : UInt8) [h : Tidy s t] :
+instance tidy_fault {s : EmitState} (t : EmitState) (pc : UInt32) (r : Int) (e : ExitCode) (l q : UInt8) [h : Tidy s t] :
     Tidy s (t.allocFaultStub pc r e l q).1 := by
   rcases t with ⟨⟨T, o, fd, f, x, cd, ss, cp, a, b⟩, cb⟩
   refine h.stub (Array.size_push _) rfl (fun hS hs i hi => ?_) rfl
@@ -129,7 +129,7 @@ instance tidy_fault {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat) (e :
     · exact .inr (new_id hS hs)
   · exact .inl (.inr hi)
 
-instance tidy_exit {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat) [h : Tidy s t] : Tidy s (t.allocExitStub pc r).1 := by
+instance tidy_exit {s : EmitState} (t : EmitState) (pc : UInt32) (r : Int) [h : Tidy s t] : Tidy s (t.allocExitStub pc r).1 := by
   rcases t with ⟨⟨T, o, fd, f, x, cd, ss, cp, a, b⟩, cb⟩
   refine h.stub (Array.size_push _) rfl (fun hS hs i hi => ?_) rfl
   rcases hi with hi | ⟨g, hg, rfl⟩ | hi
@@ -257,18 +257,18 @@ theorem tidy_foldl {α : Type} (f : EmitState → α → EmitState) (hf : ∀ t 
 
 /-! ## The slot emitters -/
 
-theorem tidy_aluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Nat) (s0 s1 is32 isImm : Bool)
+theorem tidy_aluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Int) (s0 s1 is32 isImm : Bool)
     (op : AluOp) (dst src : Reg) (imm : Int32) : Tidy st (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := by
   unfold emitAluAt
   cases op <;> dsimp only <;> infer_instance
 
 instance tidy_emitAluAt {s : EmitState} (st : EmitState) (ver : Version) (pc : UInt32)
-    (refund : Nat) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Tidy s st] :
+    (refund : Int) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Tidy s st] :
     Tidy s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.trans (tidy_aluAt ..)
 
-theorem tidy_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
+theorem tidy_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (paid : Int) (cuB : Nat)
     (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
-    Tidy st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
+    Tidy st (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -277,9 +277,9 @@ theorem tidy_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance tidy_emitX64Op {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
     (memStart : Option Nat := none) [h : Tidy s st] :
-    Tidy s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.trans (tidy_op ..)
+    Tidy s (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := h.trans (tidy_op ..)
 
 theorem tidy_sliceOp (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf) :
     Tidy ⟨tk, b⟩ (sliceOp ir env pc cu tk b) := by
@@ -310,22 +310,17 @@ theorem tidy_goE (ir : PackedIrProg) (env : SliceEnv) : ∀ (fuel pc cu : Nat) (
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact .refl _
 
 instance tidy_body {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Tidy s st] :
-    Tidy s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
+    Tidy s (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.trans (tidy_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
+  exact h.trans (tidy_goE ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 /-! ## Windows -/
 
 instance tidy_probeSite {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (spill : Bool) (deopt : UInt32)
     [h : Tidy s st] : Tidy s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
-
-instance tidy_coveredEdge {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (route : Option (UInt32 × UInt32 × UInt32)) [h : Tidy s st] : Tidy s (emitCoveredEdge ir plan st pc route) := by
-  unfold emitCoveredEdge
-  rcases route with _ | ⟨body, cu, ooc⟩ <;> dsimp only <;> infer_instance
 
 instance tidy_restore {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool)
     (miss : UInt32) [h : Tidy s st] : Tidy s (restoreWindow st g u spill miss) := by
@@ -373,27 +368,48 @@ theorem push_task {st t : EmitState} (d : ColdDeoptTask) (hd : d.targetId = st.a
   · obtain ⟨n1, n2⟩ := num hS hs
     rw [List.mem_singleton.mp hi]; omega
 
-instance tidy_push {st t : EmitState} (a b c e f : UInt32) [w : Tidy st.allocTarget.1.allocTarget.1 t] :
-    Tidy st (t.pushColdDeopt ⟨st.allocTarget.2, a, b, c, e, f, st.allocTarget.1.allocTarget.2⟩) :=
+instance tidy_push {st t : EmitState} (a b c e : UInt32) (p : Int) (l : Option Int32) [w : Tidy st.allocTarget.1.allocTarget.1 t] :
+    Tidy st (t.pushColdDeopt ⟨st.allocTarget.2, a, p, b, c, e, st.allocTarget.1.allocTarget.2, l⟩) :=
   push_task _ rfl rfl w
+
+/-- The head of a block queues its second look. -/
+theorem tidy_head (st : EmitState) (m : Meter.At) : Tidy st (Meter.emit st m) := by
+  unfold Meter.emit
+  dsimp only
+  have hA : Tidy st (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)) := inferInstance
+  generalize (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)) = A at hA ⊢
+  split
+  · exact hA
+  have hB : Tidy st (if m.charge == 0 then A.withCb fun b => emitTest64rr b x64Cu x64Cu else A) := inferInstance
+  generalize (if m.charge == 0 then A.withCb fun b => emitTest64rr b x64Cu x64Cu else A) = B at hB ⊢
+  split
+  · infer_instance
+  · exact hB.trans inferInstance
+
+instance tidy_meter {s : EmitState} (st : EmitState) (m : Meter.At) [h : Tidy s st] : Tidy s (Meter.emit st m) := h.trans (tidy_head st m)
 
 /-! ## Slices, loops, blocks -/
 
-theorem tidy_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Tidy st (emitX64Slice ir plan st blk sl body route xmm) := by
+instance tidy_coveredEdge {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
+    (route : Option (UInt32 × Meter.At)) [h : Tidy s st] : Tidy s (emitCoveredEdge ir plan st pc route) := by
+  unfold emitCoveredEdge
+  rcases route with _ | ⟨body, m⟩ <;> dsimp only <;> infer_instance
+
+theorem tidy_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice) (paid : Int)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Tidy st (emitX64Slice ir plan st blk sl paid body route xmm) := by
   unfold emitX64Slice
   cases body <;> dsimp only <;>
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split
   all_goals (repeat' split) <;> infer_instance
 
-theorem tidy_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Tidy st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
+theorem tidy_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (m : Meter.At)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Tidy st (emitOrdinaryBlock ir plan st blk m kind body route xmm) := by
   have fold : ∀ t, Tidy st t → Tidy st (blk.slices.foldl (fun acc sl =>
-      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
-      else emitX64Slice ir plan acc blk sl (xmm := xmm)) t) := by
+      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } m.paid body route xmm
+      else emitX64Slice ir plan acc blk sl m.paid (xmm := xmm)) t) := by
     intro t ht
     rw [← Array.foldl_toList]
     exact ht.trans (tidy_foldl _ (fun u sl => by
@@ -401,17 +417,10 @@ theorem tidy_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (bl
       · exact tidy_slice ..
       · exact tidy_slice ..) _ _)
   unfold emitOrdinaryBlock
-  cases ooc? with
-  | none =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
-  | some ooc =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
+  dsimp only
+  split
+  · infer_instance
+  · exact fold _ (by infer_instance)
 
 theorem tidy_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc : UInt16) (pc : UInt32)
     (proId? : Option UInt32) : Tidy st (blockOpen ir plan st inc pc proId?) := by
@@ -420,28 +429,30 @@ theorem tidy_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc : 
   cases proId? <;> split <;> infer_instance
 
 theorem tidy_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Tidy st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Tidy st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
   rw [emitX64Block_split]
   refine (tidy_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).trans ?_
   generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := tidy_ordinary ir plan t blk ooc? kind body route xmm
+  have ord := tidy_ordinary ir plan t blk m kind body route xmm
   unfold blockRest
   dsimp only
   haveI := ord
   infer_instance
 
+theorem tidy_in (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : Tidy (hot ir inp i).1 (blockIn ir inp i (hot ir inp i).1) := by
+  unfold blockIn
+  split
+  · exact tidy_alloc _
+  · exact .refl _
+
+theorem tidy_next (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : Tidy (hot ir inp i).1 (hot ir inp (i + 1)).1 :=
+  (tidy_in ir inp i).trans (tidy_block (i := i) ..)
+
 theorem tidy_hot (ir : PackedIrProg) (inp : X64Stream.Input) : ∀ i, Tidy (hotStart ir inp) (hot ir inp i).1
   | 0 => .refl _
-  | i + 1 => by
-    refine (tidy_hot ir inp i).trans ?_
-    have h1 : Tidy (hot ir inp i).1 (blockIn ir inp i (hot ir inp i).1) := by
-      unfold blockIn
-      split
-      · exact tidy_alloc _
-      · exact .refl _
-    exact h1.trans (tidy_block (i := i) ..)
+  | i + 1 => (tidy_hot ir inp i).trans (tidy_next ir inp i)
 
 theorem tame_start (ir : PackedIrProg) (inp : X64Stream.Input) : Tame (hotStart ir inp) := by
   have e : (hotStart ir inp).coldDeopts = #[] ∧ ∀ i, ¬ StubId (hotStart ir inp) i := by

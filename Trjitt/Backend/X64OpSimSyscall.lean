@@ -23,7 +23,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## The whole cycle -/
@@ -76,10 +75,10 @@ theorem held_moved {L : HostLayout} {m : ZellicX86.Memory} {F : List Fact} (h : 
     either returns to the call site, between slots again, or unwinds to the C caller with the
     handler's exit code. -/
 theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {q K kS kR refund : Nat} {s0 s1 : State} {gC : Gprs} {T X : BitVec 64} {hash pc32 refresh epi : UInt32}
+    {HL : HostLayout} {q K kS kR : Nat} {refund : Int} {s0 s1 : State} {gC : Gprs} {T X : BitVec 64} {hash pc32 refresh epi : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
+    (hrefund : refund.natAbs < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
     (hkeeps : SyscallKeeps sys)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)

@@ -119,16 +119,16 @@ def runtime (t : Transaction) : Runtime (Invocation t) where
 theorem own_target (c : Invocation t) : TargetSyscallWf (own c) := by
   have W := solanaBuiltin_targetWf { t.sys with vm := c.cfg, stackHeight := c.callers.length + 1 }
   have key : ∀ {h vm vm'}, own c h vm = .cont vm' → ∃ v, solanaBuiltinSyscallHandler { t.sys with vm := c.cfg, stackHeight := c.callers.length + 1 } h vm = .cont v ∧
-      vm'.regs = v.regs ∧ vm'.pc = v.pc ∧ vm'.frames = v.frames ∧ vm'.mem = v.mem := fun {h vm vm'} e => by
+      vm'.regs = v.regs ∧ vm'.pc = v.pc ∧ vm'.frames = v.frames ∧ vm'.mem = v.mem ∧ vm'.cu = v.cu := fun {h vm vm'} e => by
     unfold own at e
     cases hv : solanaBuiltinSyscallHandler { t.sys with vm := c.cfg, stackHeight := c.callers.length + 1 } h vm with
     | halt => rw [hv] at e; cases e
     | cont v =>
       rw [hv] at e; cases e
       refine ⟨v, rfl, ?_⟩
-      split <;> exact ⟨rfl, rfl, rfl, rfl⟩
+      split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
   have reg : ∀ {a b : VmState}, a.regs = b.regs → a.getReg 10 = b.getReg 10 := fun h => by unfold VmState.getReg; rw [h]
-  refine ⟨fun h vm vm' hr e => ?_, fun {h vm vm'} e => ?_, fun {h vm code vm'} hr e => ?_, fun {h vm vm'} hr e => ?_, fun {h vm vm'} e => ?_⟩
+  refine ⟨fun h vm vm' hr e => ?_, fun {h vm vm'} e => ?_, fun {h vm code vm'} hr e => ?_, fun {h vm vm'} hr e => ?_, fun {h vm vm'} e => ?_, fun {h vm vm'} e hu => ?_⟩
   · obtain ⟨v, e1, e2, e3, e4, -⟩ := key e
     obtain ⟨k1, k2, k3⟩ := W.pcWf h vm v hr e1
     exact ⟨by unfold RegsWf; rw [e2]; exact k1, e3.trans k2, e4.trans k3⟩
@@ -138,10 +138,12 @@ theorem own_target (c : Invocation t) : TargetSyscallWf (own c) := by
     cases hv : solanaBuiltinSyscallHandler { t.sys with vm := c.cfg, stackHeight := c.callers.length + 1 } h vm with
     | cont => rw [hv] at e; cases e
     | halt => rw [hv] at e; cases e; exact W.haltFp hr hv
-  · obtain ⟨v, e1, -, -, -, e5⟩ := key e
+  · obtain ⟨v, e1, -, -, -, e5, -⟩ := key e
     rw [e5]; exact W.rodata hr e1
-  · obtain ⟨v, e1, -, -, -, e5⟩ := key e
+  · obtain ⟨v, e1, -, -, -, e5, -⟩ := key e
     rw [e5]; exact W.stack e1
+  · obtain ⟨v, e1, -, -, -, -, e6⟩ := key e
+    unfold UnitsOk; rw [e6]; exact W.units e1 hu
 
 theorem own_memory (c : Invocation t) : MemorySyscalls (own c) := by
   have W := solanaBuiltin_memorySyscalls { t.sys with vm := c.cfg, stackHeight := c.callers.length + 1 }
@@ -167,6 +169,12 @@ theorem own_memory (c : Invocation t) : MemorySyscalls (own c) := by
     · exact w.elim
     · exact w.elim
     · exact w
+
+/-- The built-in syscalls keep the meter honest. -/
+theorem solanaBuiltin_units (c : SyscallCfg) : SyscallsMetered (solanaBuiltinSyscallHandler c) ∧ SyscallsBroke (solanaBuiltinSyscallHandler c) := by
+  constructor <;> intro hash st st' e <;> have k := SvmSyscalls.solanaBuiltin_pays c hash st <;> rw [e] at k
+  · exact k.1
+  · exact k rfl
 
 theorem own_units (c : Invocation t) : SyscallsMetered (own c) ∧ SyscallsBroke (own c) := by
   obtain ⟨W1, W2⟩ := solanaBuiltin_units { t.sys with vm := c.cfg, stackHeight := c.callers.length + 1 }
@@ -264,8 +272,8 @@ def startRegs (v : Version) (data : UInt64) : Array UInt64 := #[0, 0x400000000, 
 /-- What the runtime found on the way to its answer. -/
 def Told (vm : VmState) : Ask (Invocation t) → Prop
   | .refuse _ => True
-  | .answer vm' => Kept vm vm' ∧ vm'.cu.toInt ≤ vm.cu.toInt
-  | .run c' v => RegsWf v ∧ v.cu.toInt ≤ vm.cu.toInt ∧ ∃ (M : Mem) (data : UInt64), c'.frame.Ok ∧
+  | .answer vm' => Kept vm vm' ∧ vm'.cu.toInt ≤ vm.cu.toInt ∧ (0 ≤ vm.cu.toInt → 0 ≤ vm'.cu.toInt)
+  | .run c' v => RegsWf v ∧ (v.cu.toInt ≤ vm.cu.toInt ∧ (0 ≤ vm.cu.toInt → 0 ≤ v.cu.toInt)) ∧ ∃ (M : Mem) (data : UInt64), c'.frame.Ok ∧
       c'.frame.regs = startRegs c'.program.code.p.version data ∧ c'.frame.stack = STACK ∧ v = c'.frame.entry c'.program.code M v.cu
 
 theorem ask_told (c : Invocation t) (h : UInt32) (vm : VmState) : Told vm (ask c h vm) := by
@@ -290,7 +298,7 @@ theorem ask_told (c : Invocation t) (h : UInt32) (vm : VmState) : Told vm (ask c
     | some g =>
       obtain ⟨M, -, hg⟩ := Option.bind_eq_some_iff.mp hb
       refine ⟨give_kept hg _ _ _, ?_⟩
-      show (units _).toInt ≤ _
+      show (units _).toInt ≤ _ ∧ (_ → 0 ≤ (units _).toInt)
       rw [units_le (cu := vm.cu) (by omega) (by omega)]; omega
   · rename_i i _
     by_cases hi : i < t.programs.size
@@ -299,7 +307,7 @@ theorem ask_told (c : Invocation t) (h : UInt32) (vm : VmState) : Told vm (ask c
     split
     · rename_i hF
       refine ⟨Nat.le_of_eq hF.2.2.1.symm, ?_, _, _, hF, rfl, rfl, rfl⟩
-      show (units _).toInt ≤ _
+      show (units _).toInt ≤ _ ∧ (_ → 0 ≤ (units _).toInt)
       rw [units_le (cu := vm.cu) (by omega) (by omega)]; omega
     · trivial
 
@@ -317,7 +325,7 @@ theorem runtime_wf (t : Transaction) : (runtime t).Wf where
     · rename_i g hb
       cases e
       obtain ⟨M, -, hg⟩ := Option.bind_eq_some_iff.mp hb
-      exact ⟨give_kept hg _ _ _, Int.le_refl _⟩
+      exact ⟨give_kept hg _ _ _, Int.le_refl _, id⟩
   askAlike {c h a b} ha hb s := by
     have r : ∀ r : Reg, r.toNat < 11 → a.getReg r = b.getReg r := fun r hr => s.guest.regs _ hr
     have hl : ∀ M, machineLook t.shape t.keys c.lay c.cfg M b.mem = machineLook t.shape t.keys c.lay c.cfg M a.mem := fun M => by
@@ -439,9 +447,9 @@ abbrev hosts_arm64 (t : Transaction) : Arm64.Hosts (fun c : Invocation t => c.pr
 
 /-- **A Solana program and the programs it calls, compiled for x86-64.** What is asked of the programs is that they are deployed as Solana does and that every image is below
     715 MB. An invocation that begins in state `vm` on `fuel - 1` units at most, with calls at most `d` deep, ends in native code as on the reference interpreter. Solana allows
-    `d = 4`. -/
+    `d = 4`, and 1,400,000 units, far inside `UnitsOk`. -/
 theorem solana_x64 (arch : X64Arch) (ok : ∀ i : Fin t.programs.size, t.programs[i].Ok) (small : ∀ i : Fin t.programs.size, 3 * (t.programs[i].program.image 2).code.size < 2 ^ 31) (d : Nat)
-    (c : Invocation t) {vm vmF : VmState} (B : Begins c.program.program.text vm) {fuel : Nat} (hf : vm.cu.toInt < fuel) {code : ExitCode}
+    (c : Invocation t) {vm vmF : VmState} (B : Begins c.program.program.text vm) (hu : UnitsOk vm) {fuel : Nat} (hf : vm.cu.toInt < fuel) {code : ExitCode}
     (hrun : runFuel c.program.program.text.prog (cpi (progs fun c : Invocation t => c.program.program) (runtime t) d c) fuel vm = .halt code vmF) :
     ∃ (a : X64Adequacy.X64Abi) (m m' : X64AdequacyBundle.HostedState) (k : Nat), X64.Called arch a c.program.program vm m ∧
       StepN (X64.machine arch _ _ (hosts_x64 arch t) d c a) k m m' ∧ X64Adequacy.atCleanReturn a m'.1.1 ∧
@@ -449,7 +457,7 @@ theorem solana_x64 (arch : X64Arch) (ok : ∀ i : Fin t.programs.size, t.program
       (code = .ok → X64ProgramMem.HostReads a vmF.mem m'.1.1 ∧ m'.2 = .of vmF) := by
   have Z : X64.Setting arch (fun c : Invocation t => c.program.program) (runtime t) (hosts_x64 arch t) :=
     ⟨runtime_wf t, starts ok, fun _ c _ => X64HostOracle.memoryHost_serves _ _ _ (own_memory c), fun c => small c.index⟩
-  obtain ⟨a, m, wf, room, fits, quiet, C⟩ := X64.enter arch c.program.program (small c.index) B
+  obtain ⟨a, m, wf, room, fits, quiet, C⟩ := X64.enter arch c.program.program (small c.index) B hu
   obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_x64 Z d c wf room fits (fun h => by rw [quiet] at h; cases h) B.start C hf hrun
   exact ⟨a, m, m', k, C, h1, h2, h3, h4⟩
 

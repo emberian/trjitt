@@ -2080,6 +2080,8 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
       let cowOff := b.bytes.size
       let b := emitMov64rm b r13 rsp extCtxOff               -- `r13 := ctx` (SysV callee-saved!)
       let b := emitMov64rm b r14 r13 ctxOffSyscallTramp      -- `r14 := syscall_trampoline`
+      -- Behind the end of its units the guest asks the host for nothing: the store misses, and the way out says out of units.
+      let b := emitAlu32rr (emitJccRel8 (emitTest64rr b x64Cu x64Cu) .ge 3) .xor r14 r14
       let b := emitTest64rr b r14 r14
       let cowNullPatch := b.bytes.size + 2
       let b := emitJccRel32 b .e 0
@@ -2165,6 +2167,8 @@ def emitX64TranslateHelper (ver : Version) (cfg : AgaveConfig) (writable : Bool)
       let cowOff := b.bytes.size
       let b := emitMov64rm b r13 rsp extCtxOff               -- `r13 := ctx` (SysV callee-saved!)
       let b := emitMov64rm b r14 r13 ctxOffSyscallTramp      -- `r14 := syscall_trampoline`
+      -- Behind the end of its units the guest asks the host for nothing: the load misses, and the way out says out of units.
+      let b := emitAlu32rr (emitJccRel8 (emitTest64rr b x64Cu x64Cu) .ge 3) .xor r14 r14
       let b := emitTest64rr b r14 r14
       let cowNullPatch := b.bytes.size + 2
       let b := emitJccRel32 b .e 0

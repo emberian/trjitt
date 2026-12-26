@@ -37,7 +37,6 @@ open Trjitt.Backend.X64Adequacy (effLenWord slotAdj slotEff tblWords tblOver upd
 open Trjitt.Backend.IndexedWinGuard (canonicalTagVaddr_toNat emitAdd64rm_bytes emitCmp64rm_bytes
   step_shift32imm_ac step_add64rm_ac)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 
 /-! ## 1. A passed table check -/
 
@@ -424,7 +423,7 @@ theorem tagOff {x : BitVec 64} (h : x.toNat / 2 ^ 32 < 5) :
     BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
   omega
 
-variable {a : X64Arch} {ms : X64Arch.MachineState} {b : CodeBuf} {n : Nat}
+variable {a : X64Arch} {ms : X64Arch.MachineState} {b : CodeBuf} {n : Int}
 
 theorem winStart_wf {b : CodeBuf} {w : X64Reg} {r : Sbpf.Reg} {mo : Int32}
     (hw : CodeBufFixupsWf b) : CodeBufFixupsWf (emitX64WinStart b w r mo) := by
@@ -451,13 +450,13 @@ section Slot
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout}
   {L : X64Site} {top : Nat} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState}
-  {ir : PackedIrProg} {sys : SyscallHandler} {n off : Nat} {img : ByteArray} {plan : MachPlan}
+  {ir : PackedIrProg} {sys : SyscallHandler} {n : Int} {off : Nat} {img : ByteArray} {plan : MachPlan}
   {es : EmitState} {ws : UInt8} {wr : Bool} {base : Sbpf.Reg} {mo : Int32} {span : UInt32}
 
 /-- The emitter writes nothing for the slot. -/
-theorem emitX64Op_checkedWindow {pc bmax cuB : Nat} {w0 w1 slow : Bool}
+theorem emitX64Op_checkedWindow {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool}
     {redirect : Option (UInt32 × Bool)} :
-    emitX64Op ir plan es pc (.checkedWindow ws wr base mo span) bmax cuB w0 w1 slow redirect = es :=
+    emitX64Op ir plan es pc (.checkedWindow ws wr base mo span) paid cuB w0 w1 slow redirect = es :=
   rfl
 
 /-- The effect of a slot without code: the invariant, the host state and every host window. -/
@@ -501,7 +500,7 @@ theorem sim_checkedWindow (hws : ws = 0 ∨ ws = 1)
   generalize hlw : (if ir.cfg.enableStackFrameGaps = true then none else checkWindow _ _ _ _ _ _) = lw
   obtain ⟨hvm, hcm, hgw⟩ := hx _ lw
   refine ⟨by rw [hvm], by rw [hvm], by rw [hvm], by rw [hcm], .zero _,
-    ⟨x64SimRel_of_regs hrel.1 (by rw [hvm]), by rw [hvm, hrel.2]; exact cu_refund_step _ _⟩, hat,
+    ⟨x64SimRel_of_regs hrel.1 (by rw [hvm]), by rw [hvm, hrel.2]; exact cu_debit_step _ _⟩, hat,
     ⟨?_, rfl, by rw [hvm], by rw [hvm], fun reg b mo' span' wr' h => ?_⟩, fun w h => ?_⟩
   · have hp := hI.inv.proc
     exact hI.sameMem rfl rfl rfl rfl hp.ac hI.df hp.shstk (by rw [hvm]) (by rw [hvm])

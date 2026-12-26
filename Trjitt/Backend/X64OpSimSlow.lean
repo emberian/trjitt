@@ -32,7 +32,6 @@ open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64StoreFault Trjitt.Backend.X6
 open Trjitt.Backend.X64OpSimMem Trjitt.Backend.X64SlowExec
 open Trjitt.Backend.X64Lazy (memLoadWidth memStoreWidth)
 open Trjitt.Backend.Arm64SliceSim (wrote stepPackedIr_hot)
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 
 /-- Runs of the oracle machine from `s` that keep the host side, whatever it is. -/
 abbrev Reach (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -77,9 +76,10 @@ structure LoadsAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHa
         HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
         GuestMapped ver a.profile.feat env HL' m s' ∧
         (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
-        LoadOut HL' m addr width res)
+        (LoadOut HL' m addr width res ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0)))
 
-/-- The code at image offset `T` translates store addresses, calling the host when it must. -/
+/-- The code at image offset `T` translates store addresses, calling the host when it must. With the meter below 0 it
+    may refuse instead. -/
 def StoresAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (img : ByteArray) (T : Nat) :
     Prop :=
@@ -90,14 +90,15 @@ def StoresAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
     GuestMapped ver a.profile.feat env HL m s → HL.Servable a.profile.feat env m s →
     TablesHold ver cfg env top s.proc.mm.mem →
     Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
-      StoreTranslated ver a.profile.feat cfg env HL HL' m w addr v res s s' ∧
+      (StoreTranslated ver a.profile.feat cfg env HL HL' m w addr v res s s' ∨
+        StoreRefused ver a.profile.feat env HL HL' m res s s') ∧
       TablesHold ver cfg env top s'.proc.mm.mem)
 
 /-- One guest step from `st` matched on the oracle machine with host side `g`: `SlotStep` for a slot
     that may call the host. A store-fault callback keeps the host side. -/
 def OSlotStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (E : Effect) (img : ByteArray) (ir : PackedIrProg)
-    (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (n next off' : Nat) : Prop :=
+    (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (n : Int) (next off' : Nat) : Prop :=
   ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat),
     stepPackedIr ir sys st = .cont st' ∧ st'.vm.pc = next ∧ st'.vm.cu = st.vm.cu - 1 ∧
     st'.vm.regs.size = st.vm.regs.size ∧ st'.coldMidBlock = false ∧
@@ -108,7 +109,7 @@ def OSlotStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandle
 theorem OSlotStep.of_slotStep {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     {H : HostCallContract ver a.profile env sys} {E : Effect} {img : ByteArray} {ir : PackedIrProg}
     {st : PackedIrState} {ms : X64Arch.MachineState} {g : HostSide}
-    {n next off' : Nat} (h : SlotStep a E env.code.base img ir sys st ms n next off') :
+    {n : Int} {next off' : Nat} (h : SlotStep a E env.code.base img ir sys st ms n next off') :
     OSlotStep a H E img ir st ms g n next off' := by
   obtain ⟨st', mt, k, h1, h2, h3, h4, h5, h6, h7⟩ := h
   exact ⟨st', mt, k, h1, h2, h3, h4, h5, X64Arch.stepN_oracle_of_machine a H g h6, h7⟩
@@ -131,12 +132,24 @@ def LoadEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv
 def MemTrap (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
     (img : ByteArray) (ir : PackedIrProg) (st : PackedIrState) (ms : X64Arch.MachineState)
-    (g : HostSide) (vm' : VmState) (addr : UInt64) (refund F : Nat) : Prop :=
+    (g : HostSide) (vm' : VmState) (addr : UInt64) (refund : Int) (F : Nat) : Prop :=
   ∃ (mt : X64Arch.MachineState) (k : Nat),
     stepPackedIr ir sys st = .halt .accessViolation vm' ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
     FaultStubEntry a.profile.feat env.code.base img F refund vm' mt.1 ∧
     (∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1) ∧
     env.faultVaddr mt.1.proc.mm.mem = addr.toBitVec
+
+/-- **A refused store.** The helper saw the meter below 0 and returned `0`, so the host jumped to
+    the slot's fault stub with the meter still below 0 and the state before the slot intact. -/
+def MemLost (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : X64Site) (top : Nat)
+    (img : ByteArray) (st : PackedIrState) (ms : X64Arch.MachineState)
+    (g : HostSide) (d : Int) (F : Nat) : Prop :=
+  ∃ (mt : X64Arch.MachineState) (k : Nat),
+    StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+    X64Boundary mt.1 st d ∧ (mt.1.cpu.gpr.get x64Cu).toInt < 0 ∧
+    X64At a.profile.feat env.code.base img F mt.1 ∧
+    (∃ HL', MemInv ver cfg a.profile.feat env HL' L top st mt.1)
 
 section Guest
 
@@ -262,7 +275,7 @@ theorem returned_anyTop {feat : Features} {hi top' : Nat} {s s' : State} {res : 
 
 /-- **Load, to the return of the helper**, on a load accepted by the guest. -/
 theorem load_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
-    {off Hd T F n hi : Nat} {v : UInt64} (hsrc : src.toNat < 11)
+    {off Hd T F : Nat} {n : Int} {hi : Nat} {v : UInt64} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st n)
     (hhi : ms.1.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi)
     (hle : hi ≤ top) (hat : X64At a.profile.feat env.code.base img off ms.1)
@@ -316,7 +329,7 @@ theorem callbackReady_of {hi T ret : Nat} {w : MemWidth} {va : UInt64} {s1 : Sta
 
 /-- **Load miss, to the return of the helper**, whether or not the host was called. -/
 theorem load_back_miss {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
-    {off Hd T F n hi : Nat} (hsrc : src.toNat < 11)
+    {off Hd T F : Nat} {n : Int} {hi : Nat} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st n)
     (hhi : ms.1.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi)
     (hle : hi ≤ top) (hal : (env.stack.base.toNat + hi) % 16 = 0)
@@ -337,13 +350,16 @@ theorem load_back_miss {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : Li
     (callbackReady_of hI hhi hroom hle hal A) A.rip A.raxV A.loaded A.mapped
     (hI.serv.frame A.pkru A.frame.check (fun _ => rfl) rfl)) ?_
   rintro s' ⟨HL', res, R, -, hflat, hserv', hm', htab, hout⟩
-  have h0 := (loadTranslated_of_out hm' hT.gaps hout).fault hl
+  have h0 : res = 0 := by
+    rcases hout with hout | ⟨h0, -⟩
+    · exact (loadTranslated_of_out hm' hT.gaps hout).fault hl
+    · exact h0
   subst h0
   exact ⟨HL', hflat, back_of_returned hI hroom hle P.len A R hflat hserv' hm' (htab tab1)⟩
 
 /-- **Store, to the return of the helper**, whether or not the host was called. -/
 theorem store_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
-    {off Hd T F n hi : Nat} (hsrc : src.toNat < 11)
+    {off Hd T F : Nat} {n : Int} {hi : Nat} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st n)
     (hhi : ms.1.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi)
     (hle : hi ≤ top) (hal : (env.stack.base.toNat + hi) % 16 = 0)
@@ -352,7 +368,8 @@ theorem store_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List B
     Reach a H ms.1 (fun s' => ∃ HL' res,
       Back a.profile.feat ver cfg env HL' L top hi (off + Hd + 5) st img (guestAddr st src disp) res
         ms.1 s' ∧
-      Translated ver a.profile.feat cfg env HL' st.vm.mem w (guestAddr st src disp) v res s' ∧
+      (Translated ver a.profile.feat cfg env HL' st.vm.mem w (guestAddr st src disp) v res s' ∨
+        (res = 0 ∧ (ms.1.cpu.gpr.get x64Cu).toInt < 0)) ∧
       xmmLo s' 5 = xmmLo ms.1 5 ∧ xmmLo s' 6 = xmmLo ms.1 6) := by
   refine X64Arch.OReach.trans (oreach_of_exec (site_call (st := st) hsrc hI hrel hhi hroom hle hat.1
     hat.2 P.len P.size P.tIn P.site)) fun s1 A => ?_
@@ -363,16 +380,23 @@ theorem store_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List B
   refine X64Arch.OReach.mono (hT HL st.vm.mem s1 (hi - 16) top w _ v A.entry
     (callbackReady_of hI hhi hroom hle hal A) A.rip A.raxV A.loaded A.mapped
     (hI.serv.frame A.pkru A.frame.check (fun _ => rfl) rfl) tab1) ?_
-  rintro s' ⟨HL', res, R, ST, htab⟩
-  exact ⟨HL', res, back_of_returned hI hroom hle P.len A R ST.flat (ST.serv (hI.serv.frame A.pkru
-    A.frame.check (fun _ => rfl) rfl))
-    ST.trans.mapped htab, ST.trans, R.xmm5.trans (xmmLo_of_vec A.vec 5),
-    R.xmm6.trans (xmmLo_of_vec A.vec 6)⟩
+  rintro s' ⟨HL', res, R, ST | SR, htab⟩
+  · exact ⟨HL', res, back_of_returned hI hroom hle P.len A R ST.flat (ST.serv (hI.serv.frame A.pkru
+      A.frame.check (fun _ => rfl) rfl))
+      ST.trans.mapped htab, .inl ST.trans, R.xmm5.trans (xmmLo_of_vec A.vec 5),
+      R.xmm6.trans (xmmLo_of_vec A.vec 6)⟩
+  · have hcu1 : s1.cpu.gpr.get x64Cu = ms.1.cpu.gpr.get x64Cu := A.keep x64Cu (by decide)
+    have hlow : (ms.1.cpu.gpr.get x64Cu).toInt < 0 := by
+      have := SR.low; rwa [show Trjitt.Emit.X64Encoder.r15 = x64Cu from rfl, hcu1] at this
+    rcases SR with ⟨_, h0, rfl, hserv, hm⟩
+    exact ⟨HL', res, back_of_returned hI hroom hle P.len A R rfl
+      (hserv (hI.serv.frame A.pkru A.frame.check (fun _ => rfl) rfl)) hm htab,
+      .inr ⟨h0, hlow⟩, R.xmm5.trans (xmmLo_of_vec A.vec 5), R.xmm6.trans (xmmLo_of_vec A.vec 6)⟩
 
 /-- **A slow load.** Either the guest load yields `v` and the slot writes it, or the guest faults and
     the host stands at the fault stub. -/
 theorem sim_slowLoad {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
-    {off Hd T F n : Nat} (hsrc : src.toNat < 11)
+    {off Hd T F : Nat} {n : Int} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
     (hat : X64At a.profile.feat env.code.base img off ms.1)
     (P : Placed env img off Hd T F w src disp (memLoadWidth w (hostReg d) rax 0))
@@ -415,12 +439,12 @@ theorem sim_slowLoad {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
     refine ⟨m2, k1 + k2, bad hl, run1.trans (X64Arch.stepN_oracle_of_machine a H g' run2),
       ⟨hat2, x64SimRel_of_regs hrel2.1 hregs, ?_⟩, ⟨HL', hI2⟩, hfv⟩
     rw [hrel2.2, hcuF]
-    exact cu_refund_step st.vm.cu n
+    exact cu_debit_step st.vm.cu n
 
 /-- **A slow store**, for any way the tail stores `v` through the pointer in `rax`: `tailRun` says
     that from the landing, with the pointer at a store site, the tail is the store slot. -/
 theorem sim_slowStore {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
-    {off Hd T F n : Nat} {v : UInt64} (hsrc : src.toNat < 11)
+    {off Hd T F : Nat} {n : Int} {v : UInt64} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
     (hat : X64At a.profile.feat env.code.base img off ms.1)
     (P : Placed env img off Hd T F w src disp tail) (hT : StoresAt a H cfg img T)
@@ -440,40 +464,50 @@ theorem sim_slowStore {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : Lis
       stepPackedIr ir sys st = .halt .accessViolation vmF) :
     OSlotStep a H (SlowEff ver cfg a.profile.feat env L top [rax, rcx]) img ir st ms g n
         (st.vm.pc + 1) (off + Hd + 28 + (alu64ri32 .add rsp 8).length + tail.length) ∨
-    MemTrap a H cfg L top img ir st ms g vmF (guestAddr st src disp) n F := by
+    MemTrap a H cfg L top img ir st ms g vmF (guestAddr st src disp) n F ∨
+    MemLost a H cfg L top img st ms g (n + 1) F := by
   obtain ⟨hi, hhi, hroom, hle, hal⟩ := hI.rsp
-  obtain ⟨k1, ⟨m1, g'⟩, run1, ⟨HL', res, B, TR, hx5, hx6⟩, hg⟩ :=
+  obtain ⟨k1, ⟨m1, g'⟩, run1, ⟨HL', res, B, hTR, hx5, hx6⟩, hg⟩ :=
     store_back (H := H) hsrc hI hrel hhi hroom hle hal hat P hT v g ms.2
   subst hg
-  cases hl : st.vm.mem.storeWithCfg cfg w (guestAddr st src disp) v with
-  | some m' =>
-    left
-    have hne := (TR.hit m' hl).1
-    obtain ⟨sp, o, hres, S⟩ := StoreSite.of_translated TR hl
-    obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hrax, hmem, hpk, hv2, hk2⟩ :=
-      X64Adequacy.X64Arch.of_execReach a (site_hit hI hrel hhi hroom hle P.site B hne) m1.2
-    have S2 : StoreSite ver a.profile.feat env HL' st.vm.mem m' sp o w v m2.1 :=
-      { S with
-        perm := spanPerm_frame hpk (fun _ _ _ _ => by rw [hmem]) S.perm
-        done := fun s'' h1 h2 => S.done s'' (by rw [← hmem]; exact h1) (h2.trans hpk) }
-    obtain ⟨st', mt, k3, g1, g2, g3, g4, g5, run3, g7, g8, e1, e2, e3⟩ :=
-      tailRun HL' m' sp o m2 hI2 hrel2 hat2 (hrax.trans hres) S2 (ok m' hl)
-    refine ⟨st', mt, k1 + (k2 + k3), g1, g2, g3, g4, g5,
-      run1.trans (X64Arch.stepN_oracle_of_machine a H g' (run2.trans run3)), g7, g8, ⟨HL', e1⟩, ?_, ?_, ?_⟩
-    · exact hk2.trans (keep_mem e2 (by simp))
-    · exact (xmmLo_of_vec (e3.trans hv2) 5).trans hx5
-    · exact (xmmLo_of_vec (e3.trans hv2) 6).trans hx6
-  | none =>
-    right
-    have h0 := TR.fault hl
+  rcases hTR with TR | ⟨h0, hlow⟩
+  · cases hl : st.vm.mem.storeWithCfg cfg w (guestAddr st src disp) v with
+    | some m' =>
+      left
+      have hne := (TR.hit m' hl).1
+      obtain ⟨sp, o, hres, S⟩ := StoreSite.of_translated TR hl
+      obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hrax, hmem, hpk, hv2, hk2⟩ :=
+        X64Adequacy.X64Arch.of_execReach a (site_hit hI hrel hhi hroom hle P.site B hne) m1.2
+      have S2 : StoreSite ver a.profile.feat env HL' st.vm.mem m' sp o w v m2.1 :=
+        { S with
+          perm := spanPerm_frame hpk (fun _ _ _ _ => by rw [hmem]) S.perm
+          done := fun s'' h1 h2 => S.done s'' (by rw [← hmem]; exact h1) (h2.trans hpk) }
+      obtain ⟨st', mt, k3, g1, g2, g3, g4, g5, run3, g7, g8, e1, e2, e3⟩ :=
+        tailRun HL' m' sp o m2 hI2 hrel2 hat2 (hrax.trans hres) S2 (ok m' hl)
+      refine ⟨st', mt, k1 + (k2 + k3), g1, g2, g3, g4, g5,
+        run1.trans (X64Arch.stepN_oracle_of_machine a H g' (run2.trans run3)), g7, g8, ⟨HL', e1⟩, ?_, ?_, ?_⟩
+      · exact hk2.trans (keep_mem e2 (by simp))
+      · exact (xmmLo_of_vec (e3.trans hv2) 5).trans hx5
+      · exact (xmmLo_of_vec (e3.trans hv2) 6).trans hx6
+    | none =>
+      right; left
+      have h0 := TR.fault hl
+      subst h0
+      obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hfv, -, -⟩ :=
+        X64Adequacy.X64Arch.of_execReach a (site_miss hI hrel hhi hroom hle P.len P.size P.fIn P.site B)
+          m1.2
+      refine ⟨m2, k1 + k2, bad hl, run1.trans (X64Arch.stepN_oracle_of_machine a H g' run2),
+        ⟨hat2, x64SimRel_of_regs hrel2.1 hregs, ?_⟩, ⟨HL', hI2⟩, hfv⟩
+      rw [hrel2.2, hcuF]
+      exact cu_debit_step st.vm.cu n
+  · right; right
     subst h0
-    obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hfv, -, -⟩ :=
+    obtain ⟨k2, m2, run2, hI2, hrel2, hat2, -, -, -⟩ :=
       X64Adequacy.X64Arch.of_execReach a (site_miss hI hrel hhi hroom hle P.len P.size P.fIn P.site B)
         m1.2
-    refine ⟨m2, k1 + k2, bad hl, run1.trans (X64Arch.stepN_oracle_of_machine a H g' run2),
-      ⟨hat2, x64SimRel_of_regs hrel2.1 hregs, ?_⟩, ⟨HL', hI2⟩, hfv⟩
-    rw [hrel2.2, hcuF]
-    exact cu_refund_step st.vm.cu n
+    refine ⟨m2, k1 + k2, run1.trans (X64Arch.stepN_oracle_of_machine a H g' run2), hrel2, ?_, hat2, ⟨HL', hI2⟩⟩
+    rw [hrel2.2, ← hrel.2]
+    exact hlow
 
 end Access
 

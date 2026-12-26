@@ -232,23 +232,28 @@ theorem Bounds.lands (B : Bounds ir s e) (F : HeadsWf ir) {q i : Nat} (hq : Stri
 end Flow
 
 /-- **A leader the guest reaches has a block.** -/
-theorem reached_block {ir : PackedIrProg} {plan : MachPlan} (hC : LaidPlanWf packedSemantics ir plan)
-    {sys : SyscallHandler} (hsys : SyscallPcWf sys) {st : PackedIrState} (hr : Reach.Runs ir sys st)
+theorem nearly_block {ir : PackedIrProg} {plan : MachPlan} (hC : LaidPlanWf packedSemantics ir plan)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys) {st : PackedIrState} (hr : Reach.Nearly ir sys st)
     (hlt : st.vm.pc < ir.numSlots) (hl : hotLeader ir st.vm.pc) :
     ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = st.vm.pc := by
   obtain ⟨cfg, _, e⟩ := hC.laid_eq
-  obtain ⟨b, hb, h1⟩ := Reach.runs_direct_emitted hC.numSlots_lt hsys hr hlt hl cfg
+  obtain ⟨b, hb, h1⟩ := hr.direct_emitted hC.numSlots_lt hsys hlt hl cfg
   rw [← e] at hb
   obtain ⟨i, hi, h2⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hb)
   exact ⟨i, hi, by rw [getElem!_pos _ i hi, h2]; exact h1⟩
 
+theorem reached_block {ir : PackedIrProg} {plan : MachPlan} (hC : LaidPlanWf packedSemantics ir plan)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys) {st : PackedIrState} (hr : Reach.Runs ir sys st)
+    (hlt : st.vm.pc < ir.numSlots) (hl : hotLeader ir st.vm.pc) :
+    ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = st.vm.pc := nearly_block hC hsys hr.nearly hlt hl
+
 /-- **The callee of a direct call the guest reaches has a block**, at every call depth. -/
 theorem called_block {ir : PackedIrProg} {plan : MachPlan} (hC : LaidPlanWf packedSemantics ir plan)
-    {sys : SyscallHandler} (hsys : SyscallPcWf sys) {st : PackedIrState} (hr : Reach.Runs ir sys st)
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys) {st : PackedIrState} (hr : Reach.Nearly ir sys st)
     (hlt : st.vm.pc < ir.numSlots) {t : UInt32} (hop : ir.getSlot st.vm.pc = .callImm t) (htn : t.toNat < ir.numSlots)
     (hl : hotLeader ir t.toNat) : ∃ i, i < plan.blocks.size ∧ plan.blocks[i]!.startPc.toNat = t.toNat := by
   obtain ⟨cfg, _, e⟩ := hC.laid_eq
-  obtain ⟨b, hb, h1⟩ := Reach.kept_direct_emitted hC.numSlots_lt (Reach.runs_callee_keep hsys hr hlt hop htn) htn hl cfg
+  obtain ⟨b, hb, h1⟩ := Reach.kept_direct_emitted hC.numSlots_lt (hr.callee_keep hsys hlt hop htn) htn hl cfg
   rw [← e] at hb
   obtain ⟨i, hi, h2⟩ := Array.mem_iff_getElem.mp (Array.mem_toList_iff.mp hb)
   exact ⟨i, hi, by rw [getElem!_pos _ i hi, h2]; exact h1⟩
@@ -292,6 +297,7 @@ theorem headsWf_not_free : OperandWf intoWide ∧ ¬ HeadsWf intoWide := by
 #trjitt_verify_axioms Bounds.strides
 #trjitt_verify_axioms Bounds.ends
 #trjitt_verify_axioms Bounds.lands
+#trjitt_verify_axioms nearly_block
 #trjitt_verify_axioms reached_block
 #trjitt_verify_axioms called_block
 #trjitt_verify_axioms intoWide_cut

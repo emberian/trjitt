@@ -192,7 +192,7 @@ theorem trap_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
     {g : Gprs} (L : Hand a q st rd f g) {k : Nat} {kind : UInt32} {ec : ExitCode} (hec : ec ≠ .syscallAbort)
     (hc : ItemsAt img off k (trapItems bias epi kind ec.toUInt32)) {vm : VmState} (hregs : vm.regs = st.vm.regs) (hpc : vm.pc = st.vm.pc)
     (hcu : vm.cu = st.vm.cu - 1)
-    (h : CS a 0 (q + 16 + 40) true s0 k g (coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) s) :
+    (h0 : ¬ st.vm.cu ≤ 0) (h : CS a 0 (q + 16 + 40) true s0 k g (coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) s) :
     ExecReach arch.profile s (HaltRel a ec vm) := by
   obtain ⟨kD, Rd⟩ := InMid.ready I T.start
   have P := Rd.place
@@ -210,9 +210,10 @@ theorem trap_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
       show g.rbx + _ = _
       rw [L.rbx, show ctxOffFaultLen.toBitVec.signExtend 64 = BitVec.ofNat 64 0x100 by decide]; rfl) c2 => s2 h2
   have h2' := h2.cast (F' := coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
-  obtain ⟨bE, hem⟩ := Rd.epil
-  refine leave_haltRel P Rd.entry Rd.ctx T.cold (h2'.cast (by klen) rfl fun _ hf => hf) (fun _ hf _ => hf) (coldF_regs HL' _ _) L.rbx L.rsp
-    (L.rsi.trans (by rw [hpc])) (L.r15.trans (by rw [hcu]; rfl)) (fun i hi => ?_) hec Rd.biasLt c3 Rd.epiIn hem
+  obtain ⟨bE, ooc, com, hem⟩ := Rd.epil
+  refine (leave_haltRel P Rd.entry Rd.ctx T.cold (h2'.cast (by klen) rfl fun _ hf => hf) (fun _ hf _ => hf) (coldF_regs HL' _ _) L.rbx L.rsp
+    (L.rsi.trans (by rw [hpc])) (L.r15.trans (by rw [hcu]; exact meter_full (st.vm.cu - 1))) (units_range _) (fun i hi => ?_) hec Rd.biasLt c3 hem).mono
+    fun _ h => told_zero h (by rw [hcu]; exact (units_left h0).2)
   rw [regOf_num vm hi]; unfold regOf; rw [hregs]
 
 /-! ## The words -/
@@ -249,7 +250,7 @@ theorem empty_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
   refine ExecReach.trans (cases_hit z hc (t := coldOpcEmpty) (by rfl) (x := (coldOpcEmpty, [])) rfl l1 (by omega)) fun s2 h2 => ?_
   obtain ⟨kb, h2, hb⟩ := h2
   krun h2.jmp z (off (lid n 23)) (MH.inside 23 (by decide) (by decide)) hb.1 => s3 h3
-  exact trap_mid I T L (by decide) MH.empty rfl rfl rfl h3
+  exact trap_mid I T L (by decide) MH.empty rfl rfl rfl hcu h3
 
 /-- The word of a conditional branch. -/
 structure JccWord (w32 : Bool) (c : JmpCond) (d : Int16) (x y : UInt64) (R : Nat → UInt64) (f : Fields) : Prop where

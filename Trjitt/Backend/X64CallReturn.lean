@@ -23,7 +23,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## `exit` out of an internal call -/
@@ -109,7 +108,7 @@ theorem exitPopRetItems_five (step : Int32) : exitPopRetItems 5 step = exitFullI
   rfl
 
 /-- `exit` where the call stack is not empty: refund, and the frame comes off. -/
-def exitInnerItems (n : Nat) (step : Int32) (refund : Nat) : List Item :=
+def exitInnerItems (n : Nat) (step : Int32) (refund : Int) : List Item :=
   optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++ exitPopRetItems n step
 
 /-- Is this the outermost frame? -/
@@ -117,20 +116,20 @@ def exitTest (exitTop : UInt32) : List Item :=
   [.ins (mov64rm rax rsp 40), .ins (test64rr rax rax), .rel [0x0F#8, 0x84#8] exitTop]
 
 /-- `exit` where it may be. -/
-def exitNestedItems (n : Nat) (step : Int32) (refund : Nat) (exitTop : UInt32) : List Item :=
+def exitNestedItems (n : Nat) (step : Int32) (refund : Int) (exitTop : UInt32) : List Item :=
   exitTest exitTop ++ exitInnerItems n step refund
 
 /-- `exit`, with the test (`last`) or without. -/
-def exitItems (last : Bool) (n : Nat) (step : Int32) (refund : Nat) (exitTop : UInt32) : List Item :=
+def exitItems (last : Bool) (n : Nat) (step : Int32) (refund : Int) (exitTop : UInt32) : List Item :=
   if last then exitNestedItems n step refund exitTop else exitInnerItems n step refund
 
-theorem exitInner_rel {n : Nat} {step : Int32} {refund : Nat} {opc : List Byte} {t : UInt32} : Item.rel opc t ∉ exitInnerItems n step refund := by
+theorem exitInner_rel {n : Nat} {step : Int32} {refund : Int} {opc : List Byte} {t : UInt32} : Item.rel opc t ∉ exitInnerItems n step refund := by
   unfold exitInnerItems exitPopRetItems optIns
   intro h
   simp only [List.mem_append, List.mem_cons, List.mem_map, reduceCtorEq, and_false, exists_false, List.not_mem_nil, or_false, false_or] at h
   rcases h with h | h <;> split at h <;> simp at h
 
-theorem exitItems_rel {last : Bool} {n : Nat} {step : Int32} {refund : Nat} {tid t : UInt32} {opc : List Byte}
+theorem exitItems_rel {last : Bool} {n : Nat} {step : Int32} {refund : Int} {tid t : UInt32} {opc : List Byte}
     (h : Item.rel opc t ∈ exitItems last n step refund tid) : last = true ∧ t = tid := by
   unfold exitItems at h
   cases last with
@@ -157,7 +156,7 @@ section
 
 variable {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : AgaveConfig}
   {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
-  {k n : Nat} {st : PackedIrState} {s : State}
+  {k : Nat} {n : Int} {st : PackedIrState} {s : State}
 
 /-- The words a return reads: `n` registers from `[q+96]` down and the return address at `[q+104]`. -/
 def recordFacts (n : Nat) (a : X64Abi) (q kR : Nat) (v : X64Reg → BitVec 64) : List Fact :=
@@ -225,12 +224,12 @@ def Back (a : X64Abi) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr �
 
 /-- A run that wrote only below the frame and moved only scratch registers and the meter stands between the
     same slots, at its own offset and with its own debit. -/
-theorem Between.below {k' m p u : Nat} {s' : State} {g : Gprs} {F : List Fact} (hwf : AbiWf a)
+theorem Between.below {k' p u : Nat} {m : Int} {s' : State} {g : Gprs} {F : List Fact} (hwf : AbiWf a)
     (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
     (hp : s.cpu.gpr.get rsp = a.stackBase.add p) (hpD : p + 264 ≤ a.stackDepth) (hu : u ≤ p) (hc : CS a 0 u false s k' g F s')
     (hg : ∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ r15 → g.get r = s.cpu.gpr.get r)
-    (hcu : g.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 m) :
+    (hcu : g.get x64Cu = st.vm.cu.toBitVec - BitVec.ofInt 64 m) :
     Between prof a img ver cfg vmE bias ret thunk k' st m s' := by
   have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) s := h.rel.2
@@ -264,18 +263,18 @@ theorem Between.below {k' m p u : Nat} {s' : State} {g : Gprs} {F : List Fact} (
     · exact absurd hx.1 (by decide)
 
 /-- `Between.below` for a run that wrote nothing. -/
-theorem Between.moved {k' m : Nat} {s' : State} {g : Gprs} {F : List Fact} (hwf : AbiWf a)
+theorem Between.moved {k' : Nat} {m : Int} {s' : State} {g : Gprs} {F : List Fact} (hwf : AbiWf a)
     (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
     (hc : CS a 0 0 false s k' g F s')
     (hg : ∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ r15 → g.get r = s.cpu.gpr.get r)
-    (hcu : g.get x64Cu = st.vm.cu.toBitVec - BitVec.ofNat 64 m) :
+    (hcu : g.get x64Cu = st.vm.cu.toBitVec - BitVec.ofInt 64 m) :
     Between prof a img ver cfg vmE bias ret thunk k' st m s' :=
   have ⟨_, hp, hpD, _⟩ := h.sp hwf hroom
   h.below hwf hroom hpl himg hp hpD (Nat.zero_le _) hc hg hcu
 
 /-- **What a return may count on that takes `n` registers from the frame**: the frame holds as many, and the others are as the caller
-    left them. `FrameSaves.kept_of_runs` has it for a run. -/
+    left them. `FrameSaves.kept_of_nearly` has it for a run. -/
 structure LeftAlone (thunk : CallKind → Addr → Prop) (bump : UInt64) (vm : VmState) (n : Nat) : Prop where
   holds : ∀ m x, thunk (.direct m vm.frames.back!.returnPc) x → n ≤ m
   kept  : ∀ k, k < 5 → n ≤ k → FrameSaves.savedOf vm.frames.back! k = FrameSaves.valOf bump vm k
@@ -450,7 +449,7 @@ theorem ret_returns {off : UInt32 → Nat} {n kX : Nat} {step : Int32} {s0 : Sta
     | ⟨9, h0⟩ => exact (back Trjitt.Emit.X64Encoder.r14 (by decide) (by decide)).trans (congrArg UInt64.toBitVec (rg 9 (by decide)).symm)
   · rw [hg]
     refine (same x64Cu (by decide) (by decide)).trans ?_
-    show s0.cpu.gpr.get x64Cu = (st.vm.cu - 1).toBitVec - BitVec.ofNat 64 0
+    show s0.cpu.gpr.get x64Cu = (st.vm.cu - 1).toBitVec - BitVec.ofInt 64 0
     rw [h.rel.1.2]
     simp
   · show X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames.pop
@@ -470,9 +469,9 @@ theorem ret_returns {off : UInt32 → Nat} {n kX : Nat} {step : Int32} {s0 : Sta
     rw [Array.size_pop]; omega
 
 /-- **`exit` where the call stack is not empty**: refund the block's debit, take the frame off and return. -/
-theorem exitInner_returns {off : UInt32 → Nat} {n kX refund : Nat} {step : Int32} {s0 : State}
+theorem exitInner_returns {off : UInt32 → Nat} {n kX : Nat} {refund : Int} {step : Int32} {s0 : State}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem))
-    (himg : img.size ≤ a.codeLen) (hrefund : refund < 2 ^ 31)
+    (himg : img.size ≤ a.codeLen) (hrefund : refund.natAbs < 2 ^ 31)
     (hsites : RetSites a img off ret thunk)
     (h : Between prof a img ver cfg vmE bias ret thunk kX st (refund + 1) s0)
     (hfr : st.vm.frames.size > 0) (hstep : n < 5 → step.toBitVec.signExtend 64 = (callFrameBump ver cfg).toBitVec)
@@ -485,17 +484,17 @@ theorem exitInner_returns {off : UInt32 → Nat} {n kX refund : Nat} {step : Int
   obtain ⟨c4, c5⟩ := itemsAt_append.mp hcode
   have h2 := CS.start (lo := 0) (c := false) (F := []) z h.rip (fun _ hf => nomatch hf)
   refine ExecReach.trans (h2.optAdd z _ x64Cu _ (optRefund_zero refund) c4) fun s3 h3 => ?_
-  rw [sext_ofInt_nat refund hrefund] at h3
+  rw [sext_ofInt refund hrefund] at h3
   have hB := h.moved (m := 1) hwf hroom hpl himg h3 (fun r _ _ _ h15 => gprs_get_set_ne _ (Ne.symm h15) _) (by
       rw [show (Gprs.get _ x64Cu) = _ from gprs_get_set_self _ _ _]
-      rw [h.rel.1.2, BitVec.ofNat_add, BitVec.add_comm (BitVec.ofNat 64 refund), ← BitVec.sub_sub, BitVec.sub_add_cancel])
+      rw [h.rel.1.2, BitVec.ofInt_add, BitVec.add_comm (BitVec.ofInt 64 refund), ← BitVec.sub_sub, BitVec.sub_add_cancel])
   exact (ret_returns hwf hroom hpl himg hsites hB hfr hstep hleft c5).mono fun s ⟨kR, r1, r2, r3⟩ =>
     ⟨kR, r1, r2, h3.wrote.trans r3⟩
 
 /-- **`exit` at depth > 0** where it may be the last one: the test of the call depth goes on. -/
-theorem exit_returns {off : UInt32 → Nat} {n kX refund : Nat} {step : Int32} {exitTop : UInt32} {s0 : State}
+theorem exit_returns {off : UInt32 → Nat} {n kX : Nat} {refund : Int} {step : Int32} {exitTop : UInt32} {s0 : State}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem))
-    (himg : img.size ≤ a.codeLen) (hrefund : refund < 2 ^ 31)
+    (himg : img.size ≤ a.codeLen) (hrefund : refund.natAbs < 2 ^ 31)
     (hsites : RetSites a img off ret thunk)
     (h : Between prof a img ver cfg vmE bias ret thunk kX st (refund + 1) s0)
     (hfr : st.vm.frames.size > 0) (hstep : n < 5 → step.toBitVec.signExtend 64 = (callFrameBump ver cfg).toBitVec)
@@ -530,9 +529,9 @@ theorem exit_returns {off : UInt32 → Nat} {n kX refund : Nat} {step : Int32} {
     ⟨kR, r1, r2, h2.wrote.trans r3⟩
 
 /-- The call site takes its block's outstanding debit again and goes on at the next slot. -/
-theorem Between.debit {off : UInt32 → Nat} {kR refund : Nat} (hwf : AbiWf a)
+theorem Between.debit {off : UInt32 → Nat} {kR : Nat} {refund : Int} (hwf : AbiWf a)
     (hroom : StackRoom a cfg) (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31)
+    (hrefund : refund.natAbs < 2 ^ 31)
     (h : Between prof a img ver cfg vmE bias ret thunk kR st 0 s)
     (hcode : ItemsAt img off kR (callBackItems refund)) :
     ExecReach prof s (fun s' =>
@@ -541,7 +540,7 @@ theorem Between.debit {off : UInt32 → Nat} {kR refund : Nat} (hwf : AbiWf a)
   have z : RunIn prof a img 0 s := ⟨hwf, h.env himg, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z h.rip (fun _ hf => nomatch hf)
   refine ExecReach.mono (h0.optSub z _ x64Cu _ (optRefund_zero refund) hcode) fun s' hc => ?_
-  rw [sext_ofInt_nat refund hrefund] at hc
+  rw [sext_ofInt refund hrefund] at hc
   refine ⟨h.moved hwf hroom hpl himg hc (fun r _ _ _ h15 => gprs_get_set_ne _ (Ne.symm h15) _) ?_,
     hc.wrote⟩
   rw [gprs_get_set_self, h.rel.1.2]

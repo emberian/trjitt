@@ -115,6 +115,19 @@ inductive Runs (p : PackedIrProg) (sys : SyscallHandler) : PackedIrState → Pro
   | next {s t} : Runs p sys s → stepPackedIr p sys s = .cont t → Runs p sys t
   | span {s t d sv} : Runs p sys s → stepPackedIr p sys s = .contSpan d t sv → Runs p sys t
 
+/-- An execution prefix on whose way the units may be set to any value. Where a guest can stand does not depend on them. -/
+inductive Nearly (p : PackedIrProg) (sys : SyscallHandler) : PackedIrState → Prop
+  | entry {vm} : EntryState p vm → Nearly p sys { vm }
+  | next {s t} : Nearly p sys s → stepPackedIr p sys s = .cont t → Nearly p sys t
+  | span {s t d sv} : Nearly p sys s → stepPackedIr p sys s = .contSpan d t sv → Nearly p sys t
+  | units {s} (c : Int64) : Nearly p sys s → Nearly p sys { s with vm := { s.vm with cu := c } }
+
+theorem Runs.nearly {p : PackedIrProg} {sys : SyscallHandler} {s : PackedIrState} (run : Runs p sys s) : Nearly p sys s := by
+  induction run with
+  | entry h => exact .entry h
+  | next _ he ih => exact .next ih he
+  | span _ he ih => exact .span ih he
+
 private def Continues (r : PackedStepOutcome) (st : PackedIrState) : Prop :=
   r = .cont st ∨ ∃ d sv, r = .contSpan d st sv
 
@@ -215,8 +228,8 @@ private theorem safe_step {p : PackedIrProg} {sys : SyscallHandler}
   rw [both.1.2]
   exact hs.stack
 
-theorem runs_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
-    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots) :
+theorem Nearly.kept {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Nearly p sys s) (lt : s.vm.pc < p.numSlots) :
     keep (mask p (buildBlockBoundsCfg p)) s.vm.pc = true := by
   cases hn : (mask p (buildBlockBoundsCfg p)).isSome with
   | false =>
@@ -234,18 +247,27 @@ theorem runs_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf 
         · simp [h.frames]
       | next _ he ih => exact safe_step hsys hn ih (.inl he)
       | span _ he ih => exact safe_step hsys hn ih (.inr ⟨_, _, he⟩)
+      | units _ _ ih => exact ⟨ih.regs, ih.warm, ih.pc, ih.stack⟩
     exact safe.pc lt
 
+theorem runs_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots) :
+    keep (mask p (buildBlockBoundsCfg p)) s.vm.pc = true := run.nearly.kept hsys lt
+
 /-- **A program whose blocks are pruned never runs an indirect call**: `mask` gives up when the walk meets one. -/
-theorem runs_callReg {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys) {s : PackedIrState} (run : Runs p sys s)
+theorem Nearly.callReg {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys) {s : PackedIrState} (run : Nearly p sys s)
     (lt : s.vm.pc < p.numSlots) {r : Sbpf.Reg} (hop : p.getSlot s.vm.pc = .callReg r) (cfg : CfgSummary) : mask p cfg = none := by
-  have hk := runs_keep hsys run lt
+  have hk := run.kept hsys lt
   unfold mask at hk ⊢
   cases hw : walk p (2 * p.numSlots + 1) [p.entryPc] (BitSet.empty p.numSlots) with
   | none => rfl
   | some bs =>
     rw [hw] at hk
     exact absurd hop (((walk_spec p bs _ _ _ (BitSet.size_empty _) hw).2.2 _ (bitSet_test_empty _ _) hk).1 r)
+
+theorem runs_callReg {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys) {s : PackedIrState} (run : Runs p sys s)
+    (lt : s.vm.pc < p.numSlots) {r : Sbpf.Reg} (hop : p.getSlot s.vm.pc = .callReg r) (cfg : CfgSummary) : mask p cfg = none :=
+  run.nearly.callReg hsys lt hop cfg
 
 private theorem leader_mem (p : PackedIrProg) (q : Nat) (lead : p.isLeader q = true) :
     ∀ n pc starts ends a b c, (q < pc + n) →
@@ -325,19 +347,27 @@ theorem kept_direct_emitted {p : PackedIrProg} (small : p.numSlots < 2 ^ 32) {q 
 
 /-- Every leader actually visited from an entry state is in the emitted
     plan, including call targets, returns, fused branches and syscall resumes. -/
+theorem Nearly.direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
+    (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Nearly p sys s) (lt : s.vm.pc < p.numSlots)
+    (lead : (directView p).isLeader s.vm.pc = true) (layout : CfgSummary) :
+    ∃ b ∈ (buildMachPlan p layout).blocks.toList,
+      b.startPc.toNat = s.vm.pc :=
+  kept_direct_emitted small (run.kept hsys lt) lt lead layout
+
 theorem runs_direct_emitted {p : PackedIrProg} {sys : SyscallHandler}
     (small : p.numSlots < 2 ^ 32) (hsys : SyscallPcWf sys)
     {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots)
     (lead : (directView p).isLeader s.vm.pc = true) (layout : CfgSummary) :
     ∃ b ∈ (buildMachPlan p layout).blocks.toList,
       b.startPc.toNat = s.vm.pc :=
-  kept_direct_emitted small (runs_keep hsys run lt) lt lead layout
+  run.nearly.direct_emitted small hsys lt lead layout
 
 /-- The callee of a direct call the guest reaches is marked, whether or not the call depth lets the guest enter it. -/
-theorem runs_callee_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
-    {s : PackedIrState} (run : Runs p sys s) (lt : s.vm.pc < p.numSlots) {t : UInt32} (hop : p.getSlot s.vm.pc = .callImm t)
+theorem Nearly.callee_keep {p : PackedIrProg} {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    {s : PackedIrState} (run : Nearly p sys s) (lt : s.vm.pc < p.numSlots) {t : UInt32} (hop : p.getSlot s.vm.pc = .callImm t)
     (htn : t.toNat < p.numSlots) : keep (mask p (buildBlockBoundsCfg p)) t.toNat = true := by
-  refine (closed p (buildBlockBoundsCfg p)).2 _ lt (fun _ => runs_keep hsys run lt) _ ?_ htn
+  refine (closed p (buildBlockBoundsCfg p)).2 _ lt (fun _ => run.kept hsys lt) _ ?_ htn
   rw [hop]
   simp [successors]
 

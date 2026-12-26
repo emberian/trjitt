@@ -268,7 +268,7 @@ def runtime (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × A
   st := (st.markTargetHere t.syscallTramp).withCb fun b => emitX64SyscallTramp b t
   for wr in [false, true] do
     for w in [MemWidth.b1, .b2, .b4, .b8] do
-      st := emitSingleton (st.markTargetHere (probeId 0 wr w)) wr w.bytes.toUInt32
+      st := emitSingleton (st.markTargetHere (probeId 0 wr w)) wr w.bytes.toUInt32 t.epilogueCommon 0
   st := (st.markTargetHere t.coldOocStepShared).withCb fun b =>
     X64ColdStepper.emitX64ResolveWindowExtHelper false (emitX64ExtFast false b (frameOffCtx + 24))
   st := (st.markTargetHere t.coldDeoptStepShared).withCb fun b =>
@@ -394,7 +394,7 @@ def faults (st : EmitState) : EmitState := Id.run do
     s := (s.markTargetHere f.targetId).withCb fun b =>
       emitJmpFixup (emitMov32ri b rax f.faultIdx) t.faultShared
   if !st.faultStubs.isEmpty then
-    s := (s.markTargetHere t.faultShared).withCb fun b => emitX64FaultShared b t
+    s := (s.markTargetHere t.faultShared).withCb fun b => emitX64FaultShared b t t.epilogueCommon
     s := (s.markTargetHere t.faultTable).withCb fun b =>
       st.faultDescs.foldl (fun b d =>
         (((b.emitU32LE d.haltPc).emitU16LE d.cuRefund).emitU8 d.exitCode).emitU8 d.auxInfo) b
@@ -697,7 +697,7 @@ private def emitRunLoopFast (ir : PackedIrProg) (plan : MachPlan) (fixed : Bool)
     let bias := ts.targets.frameBias
     let branch := fun (cc : Option X64Cond) (off : Int16) (cb : CodeBuf) =>
       let id := resolveJumpTarget ts.targets (jumpTargetPc cur off)
-      next last lo hi mode ts (emitBranchWithOptionalRefund cb cc id refund (boundOffset ⟨ts, cb⟩ id))
+      next last lo hi mode ts (emitLocalBranch cb cc id (boundOffset ⟨ts, cb⟩ id))
     match op with
     | .ldx w d r off =>
       access r off w (fun a b => emitX64FastFrameLoad b w d (x64FrameDisp bias a))

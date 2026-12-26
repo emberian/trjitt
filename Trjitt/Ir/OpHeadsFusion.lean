@@ -597,11 +597,20 @@ theorem scan_strides {p : PackedIrProg} (F : HeadsWf p) (hag : ∀ i, i < p.numS
       | _ => exact hb i hi hm
     · cases h
 
+/-- The split starts blocks at operations. -/
+theorem split_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) (base : BitSet) (hs : (p.numSlots + 7) / 8 ≤ base.bytes.size)
+    (hb : ∀ i, i < p.numSlots → base.test i = true → Strides p 0 i) : HeadsWf { p with leaders := DirectEntries.splitSet p base } :=
+  F.of_slots (p' := { p with leaders := DirectEntries.splitSet p base }) hwf rfl rfl (by rw [DirectEntries.splitSet_size]; exact hs)
+    (fun i hi h => (DirectEntries.splitSet_new p base h).elim (hb i hi) fun ⟨hag, he⟩ => agrees_strides hag hi he) fun q _ => .refl _
+
+theorem splitBlocks_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) : HeadsWf (DirectEntries.splitBlocks.run p) :=
+  split_heads p hwf F p.leaders F.bits fun _ hi h => F.leader hi h
+
 theorem directEntries_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) :
     HeadsWf (DirectEntries.specialize.run p) := by
-  have key : (p.numSlots + 7) / 8 ≤ (DirectEntries.landingSet p).bytes.size ∧
-      ∀ i, i < p.numSlots → (DirectEntries.landingSet p).test i = true → Strides p 0 i := by
-    unfold DirectEntries.landingSet
+  have key : (p.numSlots + 7) / 8 ≤ (DirectEntries.entrySet p).bytes.size ∧
+      ∀ i, i < p.numSlots → (DirectEntries.entrySet p).test i = true → Strides p 0 i := by
+    unfold DirectEntries.entrySet
     split
     · split
       · rename_i bs he
@@ -618,7 +627,7 @@ theorem directEntries_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf
         · exact ⟨F.bits, fun i hi h => F.leader hi h⟩
       · exact ⟨F.bits, fun i hi h => F.leader hi h⟩
     · exact ⟨F.bits, fun i hi h => F.leader hi h⟩
-  exact F.of_slots (p' := DirectEntries.specialize.run p) hwf rfl rfl key.1 key.2 fun q _ => .refl _
+  exact split_heads p hwf F _ key.1 key.2
 
 /-- `lddw r0, 5; exit; call 1; exit; callx r1; exit`, v3. The call goes to the second slot of the `lddw`. -/
 def callIntoWide : PackedIrProg :=

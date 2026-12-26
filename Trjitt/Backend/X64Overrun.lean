@@ -119,21 +119,21 @@ open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64Rel Trjitt.Backend.X64CallKit
 open Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64MemBetween
 
-/-- The overrun stub. -/
-def overrunItems (n epi : UInt32) : List Item :=
+/-- The overrun stub. A guest without units leaves by the way that looks at the meter. -/
+def overrunItems (n tested epi : UInt32) : List Item :=
   [.ins (mov32ri rcx n), .ins (test64rr r15 r15)] ++ (.ins (jccRel8 .g (Int8.ofInt ((10 : Nat) : Int))) ::
-    [.ins (mov32ri rax ExitCode.outOfCompute.toUInt32), .rel [0xE9#8] epi, .ins (alu64ri32 .sub r15 1),
+    [.ins (mov32ri rax ExitCode.outOfCompute.toUInt32), .rel [0xE9#8] tested, .ins (alu64ri32 .sub r15 1),
       .ins (mov32ri rax ExitCode.executionOverrun.toUInt32), .rel [0xE9#8] epi])
 
 theorem overrun_emits (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
     Emits st.cb (overrunPhase ir inp st).cb
-      (overrunItems ir.numSlots.toUInt32 (drvTargets ir inp).epilogueCommon) := by
+      (overrunItems ir.numSlots.toUInt32 (drvTargets ir inp).epilogueTested (drvTargets ir inp).epilogueCommon) := by
   have h1 : Emits st.cb (emitTest64rr (emitMov32ri st.cb rcx ir.numSlots.toUInt32) x64Cu x64Cu)
       [.ins (mov32ri rcx ir.numSlots.toUInt32), .ins (test64rr r15 r15)] := by apply Emits.via; eitems
   have h2 : Emits st.cb (emitJmpFixup (emitMov32ri (emitJccRel8 (emitTest64rr (emitMov32ri st.cb rcx
-      ir.numSlots.toUInt32) x64Cu x64Cu) .g 0) rax ExitCode.outOfCompute.toUInt32) (drvTargets ir inp).epilogueCommon)
+      ir.numSlots.toUInt32) x64Cu x64Cu) .g 0) rax ExitCode.outOfCompute.toUInt32) (drvTargets ir inp).epilogueTested)
       ([.ins (mov32ri rcx ir.numSlots.toUInt32), .ins (test64rr r15 r15)] ++ (.ins (jccRel8 .g 0) ::
-        [.ins (mov32ri rax ExitCode.outOfCompute.toUInt32), .rel [0xE9#8] (drvTargets ir inp).epilogueCommon])) := by
+        [.ins (mov32ri rax ExitCode.outOfCompute.toUInt32), .rel [0xE9#8] (drvTargets ir inp).epilogueTested])) := by
     apply Emits.via; eitems
   have s1 := h1.size
   have s2 := h2.size
@@ -141,12 +141,12 @@ theorem overrun_emits (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitStat
   rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]
   dsimp only
   have hd : (((emitJmpFixup (emitMov32ri (emitJccRel8 (emitTest64rr (emitMov32ri st.cb rcx
-      ir.numSlots.toUInt32) x64Cu x64Cu) .g 0) rax ExitCode.outOfCompute.toUInt32) (drvTargets ir inp).epilogueCommon).bytes.size : Int) -
+      ir.numSlots.toUInt32) x64Cu x64Cu) .g 0) rax ExitCode.outOfCompute.toUInt32) (drvTargets ir inp).epilogueTested).bytes.size : Int) -
       (((emitTest64rr (emitMov32ri st.cb rcx ir.numSlots.toUInt32) x64Cu x64Cu).bytes.size + 2 : Nat) : Int)) = ((10 : Nat) : Int) := by
     have ea : ∀ xs ys : List Item, itemsLen (xs ++ ys) = itemsLen xs + itemsLen ys := fun xs ys => by simp [itemsLen]
     rw [ea] at s2
     have e1 : itemsLen (.ins (jccRel8 .g 0) :: [.ins (mov32ri rax ExitCode.outOfCompute.toUInt32),
-      .rel [0xE9#8] (drvTargets ir inp).epilogueCommon]) = 12 := by rfl
+      .rel [0xE9#8] (drvTargets ir inp).epilogueTested]) = 12 := by rfl
     omega
   rw [hd]
   have h3 := Emits.patch8 (v := (Int8.ofInt ((10 : Nat) : Int)).toBitVec) h2 (congrArg (· + 1) s1)
@@ -161,33 +161,38 @@ section
 variable {ir : PackedIrProg} {plan : MachPlan} {arch : X64Arch} {a : X64Abi} {vmE : VmState} {sys : SyscallHandler}
   {st : PackedIrState} {ms : X64Arch.MachineState}
 
-/-- **Past the last slot.** -/
+/-- **Past the last slot.** `st` is the guest that runs natively, and may have less than nothing left. -/
 theorem overrun_run (h : DriverFits ir plan) (hn : ir.numSlots < 2 ^ 32) (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
-    (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hpc : st.vm.pc = ir.numSlots)
+    (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hpc : st.vm.pc = ir.numSlots) (hv : -2 ^ 62 < st.vm.cu.toInt ∧ st.vm.cu.toInt < 2 ^ 62)
     (hL : LiveIn arch a ir plan vmE (finalAt ir plan (ir.numSlots + 9)) st 0 ms.1) :
-    ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ ExecReach arch.profile ms.1 (HaltRel a code vm) := by
+    ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ ExecReach arch.profile ms.1 (if 0 ≤ st.vm.cu.toInt
+      then HaltRel a code vm else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
   have e : sOverrun ir (drvInp plan) = overrunPhase ir (drvInp plan) (sFault ir (drvInp plan)) := by unfold sOverrun; rfl
   have I := Emits.at_label h (compiled_overrun h) (e ▸ overrun_emits ir (drvInp plan) (sFault ir (drvInp plan)))
     fun opc t ht => by
-      have : t = (drvTargets ir (drvInp plan)).epilogueCommon := by
+      have : t = (drvTargets ir (drvInp plan)).epilogueTested ∨ t = (drvTargets ir (drvInp plan)).epilogueCommon := by
         simp only [overrunItems, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
           false_or, Item.rel.injEq] at ht
-        rcases ht with ht | ht <;> exact ht.2
-      rw [this]; exact (fixedId_lt h (show 0 ≤ 18 by decide)).2
-  change ItemsAt _ _ _ (overrunItems ir.numSlots.toUInt32 (ir.numSlots + 0).toUInt32) at I
+        rcases ht with ht | ht
+        · exact .inl ht.2
+        · exact .inr ht.2
+      rcases this with rfl | rfl
+      · exact (fixedId_lt h (show 20 ≤ 20 by decide)).2
+      · exact (fixedId_lt h (show 0 ≤ 20 by decide)).2
+  change ItemsAt _ _ _ (overrunItems ir.numSlots.toUInt32 (ir.numSlots + 20).toUInt32 (ir.numSlots + 0).toUInt32) at I
   obtain ⟨i1, i2, i3, i4, i5, i6, i7, i8, -⟩ := I
   have hB := hL.between hwf
   have hinE := epi_inside h
   have hem := epilogueAt_compiled h
   -- with no debit outstanding the meter is the guest's
   have hB' : Between arch.profile a (compileX64 ir plan).code ir.version ir.cfg st.vm (x64FrameBias ir plan.cfg)
-      (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) (finalAt ir plan (ir.numSlots + 9)) st (2 ^ 64 - 1 + 1) ms.1 :=
+      (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) (finalAt ir plan (ir.numSlots + 9)) st (-1 + 1) ms.1 :=
     { hB with rel := ⟨⟨hB.rel.1.1, by rw [hB.rel.1.2]; rfl⟩, hB.rel.2⟩ }
   obtain ⟨p, p1, p2, x⟩ := Between.exitSite hwf hroom himg hB'
   have z : RunIn arch.profile a (compileX64 ir plan).code 0 ms.1 := ⟨hwf, x.env, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
   have hcu : ms.1.cpu.gpr.r15 = st.vm.cu.toBitVec := by
-    have := hB.rel.1.2; rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.sub_zero] at this; exact this
+    have := hB.rel.1.2; rw [show BitVec.ofInt 64 0 = 0#64 from rfl, BitVec.sub_zero] at this; exact this
   have hpc32 : ir.numSlots.toUInt32.toBitVec.setWidth 64 = BitVec.ofNat 64 st.vm.pc := by
     rw [hpc]
     apply BitVec.eq_of_toNat_eq
@@ -218,15 +223,20 @@ theorem overrun_run (h : DriverFits ir plan) (hn : ir.numSlots < 2 ^ 32) (hwf : 
     · exact hin6
     rw [ite_eq_right ?_] at h2
     · refine ExecReach.step (h2.mov32ri z rax _ i4) fun s3 h3 => ?_
-      refine ExecReach.step (h3.jmp z _ hinE i5) fun s4 h4 => ?_
-      exact ExecReach.of_steps (epilogue_haltRel arch.profile a _ _ _ _ _ p s4 hwf hem h4.rip
-        (epilogueEntry_of_run hwf x' (Nat.zero_le _) h4 (fun i => by
+      have hT := testedEpi_compiled h
+      refine ExecReach.step (h3.jmp z _ hT.testedIn i5) fun s4 h4 => ?_
+      have key := epilogueTested_haltRel (vm := st.vm) (ec := .outOfCompute) (v := st.vm.cu.toInt) hwf x' (Nat.zero_le _) h4 (fun i => by
           match i with
-          | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl)
-          (by show ms.1.cpu.gpr.r15 = _; simp) rfl ⟨fun _ => rfl, fun he => by cases he⟩ hpc32))
+          | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl) rfl
+        (by show ms.1.cpu.gpr.r15 = _; rw [hcu]; exact (BitVec.ofInt_toInt (x := st.vm.cu.toBitVec)).symm) (by omega)
+        ⟨fun _ => rfl, fun he => by cases he⟩ hpc32 hT
+      rw [Int64.ofInt_toInt] at key
+      exact key
     · rw [show (ms.1.cpu.gpr.set rcx (ir.numSlots.toUInt32.toBitVec.setWidth 64)).get r15 = ms.1.cpu.gpr.r15 from rfl, hcu]
       exact fun hc => hpos.mp hc hle
   · refine ⟨_, _, by unfold stepPackedIr; rw [ite_eq_right hle, ite_eq_left (Nat.le_of_eq hpc.symm)], ?_⟩
+    rw [ite_eq_left (show 0 ≤ st.vm.cu.toInt by
+      rw [Int64.le_iff_toInt_le, Int64.toInt_zero] at hle; omega)]
     refine ExecReach.step (h0.mov32ri z rcx _ i1) fun s1 h1 => ?_
     refine ExecReach.trans (ExecReach.of_steps (h1.testJg8 z r15 10 (by decide) hin6 i2 i3)) fun s2 h2 => ?_
     rw [ite_eq_left ?_] at h2

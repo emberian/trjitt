@@ -274,7 +274,7 @@ theorem key_slot_cold (X : Setting ir plan H base fb) {g : HostSide} {gs : List 
   have wb := W.operands _ (X64ColdMacro.slot_ne_lt W.toPackedIrWf (k := st.vm.pc + 1) (by rw [h1]; simp))
   rw [h3] at wa; rw [h1] at wb
   simp only [IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at wa wb
-  have hwin := hca (X64Native.windowless W)
+  have hwin := hca (X64ColdMacro.windowless W)
   -- the tail names the same keys
   have T0 := W.tails _ hpc
   rw [hop] at T0
@@ -293,7 +293,7 @@ theorem key_slot_cold (X : Setting ir plan H base fb) {g : HostSide} {gs : List 
     have h := live (keyDest st.vm.pc a1 (if r2 != 0 then !eq else eq))
     generalize (if r2 != 0 then !eq else eq) = taken at h ⊢
     cases taken <;> exact h
-  · obtain ⟨vm', hh, al⟩ := X64ColdMacro.guest_stops sys W.noGaps T hop hpc L.cold hcu (fun ws => hca.getWin (X64Native.windowless W) ws) h15 stops
+  · obtain ⟨vm', hh, al⟩ := X64ColdMacro.guest_stops sys W.noGaps T hop hpc L.cold hcu (fun ws => hca.getWin (X64ColdMacro.windowless W) ws) h15 stops
     have hw' : (if code = .outOfCompute then (coldEnv ir plan isl).epOoc else (coldEnv ir plan isl).epAv) = (drvPar ir plan).exit code := by rcases hc with rfl | rfl <;> rfl
     rw [hw'] at leave
     obtain ⟨n', u', r4, ho⟩ := Leaving.halts X (hc.elim .inl fun h => .inr (.inr h)) L.caller (Live.ground X L) leave

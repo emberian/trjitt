@@ -5,7 +5,7 @@ import Trjitt.Backend.X64ColdSliceGuest
 # The stages of a guarded slice on the host
 
 What the host does between the slot a guarded slice starts at and its first operation, one stage at a time and under one layout of
-guest memory (`Inside`): the first guard (`first_live`), the second (`second_live`), and the copies of the pointers (`saves_live`).
+guest memory (`AtGuard`): the first guard (`first_live`), the second (`second_live`), and the copies of the pointers (`saves_live`).
 A guard probes its window or takes the pointer back from a vector register a certificate speaks for. `mended_holds`: behind a
 replay the repair makes the certificates good again.
 -/
@@ -89,11 +89,11 @@ theorem mended_holds {cfg : AgaveConfig} {HL : HostLayout} {st : PackedIrState} 
 
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
-  {vmE : VmState} {st : PackedIrState} {n : Nat} {HL : HostLayout} {cs : List Cert}
+  {vmE : VmState} {st : PackedIrState} {n : Int} {HL : HostLayout} {cs : List Cert}
 
 /-- Between the checks of a slice: the invariant under one layout of guest memory. -/
-abbrev Inside (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (HL : HostLayout) (st : PackedIrState)
-    (n k : Nat) (t : State) : Prop :=
+abbrev AtGuard (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (HL : HostLayout) (st : PackedIrState)
+    (n : Int) (k : Nat) (t : State) : Prop :=
   MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
     (ThunkAt ir plan a.codeBase)) (entryTop a) st t ∧ X64Boundary t st n ∧
   X64At arch.profile.feat a.codeBase (compileX64 ir plan).code k t
@@ -119,12 +119,12 @@ theorem hold_past {s t : State} {spill : Bool} {ws : UInt8} (hC : AllHold ir.cfg
 theorem restore_live (X : Setting arch a ir plan fast H) {x : EmitState} {g : WindowGuardPlan} {u : X64Xmm.Use} {w0 w1 : Bool} {dt : UInt32}
     {ms : X64Arch.MachineState} (hslot : g.winSlot = 0 ∨ g.winSlot = 1) (h0 : 0 < g.span.toNat) (hS : Serves cs u g) (hC : AllHold ir.cfg HL cs st ms.1)
     (hw : CodeBufFixupsWf x.cb) (ext : X64Ext (restoreWindow x g u (spillOf w0 w1 g) dt).cb (compileX64CodeBuf ir plan).1)
-    (hdt : InImage ir plan dt) (hL : Inside arch a ir plan vmE HL st n (offAt ir plan x) ms.1) :
+    (hdt : InImage ir plan dt) (hL : AtGuard arch a ir plan vmE HL st n (offAt ir plan x) ms.1) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ AllHold ir.cfg HL cs st mt.1 ∧
       mt.1.cpu.gpr.get (winHostReg (1 - g.winSlot)) = ms.1.cpu.gpr.get (winHostReg (1 - g.winSlot)) ∧
       xmmLo mt.1 (mirror (1 - g.winSlot)) = xmmLo ms.1 (mirror (1 - g.winSlot)) ∧
-      ((Inside arch a ir plan vmE HL st n (offAt ir plan (restoreWindow x g u (spillOf w0 w1 g) dt)) mt.1 ∧ Holds HL w0 w1 g st mt.1) ∨
-        Inside arch a ir plan vmE HL st n (finalAt ir plan dt.toNat) mt.1) := by
+      ((AtGuard arch a ir plan vmE HL st n (offAt ir plan (restoreWindow x g u (spillOf w0 w1 g) dt)) mt.1 ∧ Holds HL w0 w1 g st mt.1) ∨
+        AtGuard arch a ir plan vmE HL st n (finalAt ir plan dt.toNat) mt.1) := by
   obtain ⟨mo, span, wr, hc, hwr, δ, e1, e2, e3⟩ := hS
   obtain ⟨⟨r1, r2⟩, hv⟩ := hC _ hc
   obtain ⟨hI, hR, hA⟩ := hL
@@ -162,8 +162,8 @@ theorem restore_live (X : Setting arch a ir plan fast H) {x : EmitState} {g : Wi
 /-- **A register copied to a vector register.** -/
 theorem copy_live (X : Setting arch a ir plan fast H) {b : CodeBuf} {x : UInt8} {r : X64Reg} (hx : x.toNat < 16) (hw : CodeBufFixupsWf b)
     (ext : X64Ext (emitMovqXmmFromGpr b x r) (compileX64CodeBuf ir plan).1) {ms : X64Arch.MachineState}
-    (hL : Inside arch a ir plan vmE HL st n (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 b.bytes.size) ms.1) :
-    ∃ mt : X64Arch.MachineState, StepN arch.machine 1 ms mt ∧ Inside arch a ir plan vmE HL st n
+    (hL : AtGuard arch a ir plan vmE HL st n (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 b.bytes.size) ms.1) :
+    ∃ mt : X64Arch.MachineState, StepN arch.machine 1 ms mt ∧ AtGuard arch a ir plan vmE HL st n
         (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (emitMovqXmmFromGpr b x r).bytes.size) mt.1 ∧
       mt.1.cpu.gpr = ms.1.cpu.gpr ∧ ∀ y, xmmLo mt.1 y = if y = xreg x then ms.1.cpu.gpr.get r else xmmLo ms.1 y := by
   obtain ⟨hI, hR, hA⟩ := hL
@@ -181,14 +181,14 @@ theorem copy_live (X : Setting arch a ir plan fast H) {b : CodeBuf} {x : UInt8} 
 /-- **The copies a slice makes of its pointers.** -/
 theorem saves_live (X : Setting arch a ir plan fast H) {x : EmitState} {h : X64Xmm.Hint} (h0 : h.save0.toNat < 16) (h1 : h.save1.toNat < 16)
     (hw : CodeBufFixupsWf x.cb) (ext : X64Ext (saveWindows x h).cb (compileX64CodeBuf ir plan).1) {ms : X64Arch.MachineState}
-    (hL : Inside arch a ir plan vmE HL st n (offAt ir plan x) ms.1) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ Inside arch a ir plan vmE HL st n (offAt ir plan (saveWindows x h)) mt.1 ∧
+    (hL : AtGuard arch a ir plan vmE HL st n (offAt ir plan x) ms.1) :
+    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ AtGuard arch a ir plan vmE HL st n (offAt ir plan (saveWindows x h)) mt.1 ∧
       mt.1.cpu.gpr = ms.1.cpu.gpr ∧ ∀ y, xmmLo mt.1 y = if h.save1 ≠ 0 ∧ y = xreg h.save1 then ms.1.cpu.gpr.get rcx else
         if h.save0 ≠ 0 ∧ y = xreg h.save0 then ms.1.cpu.gpr.get rdx else xmmLo ms.1 y := by
   have key : ∀ {b : CodeBuf} {s : UInt8} {r : X64Reg} {ms : X64Arch.MachineState}, s.toNat < 16 → CodeBufFixupsWf b →
       X64Ext (if s = 0 then b else emitMovqXmmFromGpr b s r) (compileX64CodeBuf ir plan).1 →
-      Inside arch a ir plan vmE HL st n (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 b.bytes.size) ms.1 →
-      ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ Inside arch a ir plan vmE HL st n
+      AtGuard arch a ir plan vmE HL st n (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 b.bytes.size) ms.1 →
+      ∃ (k : Nat) (mt : X64Arch.MachineState), StepN arch.machine k ms mt ∧ AtGuard arch a ir plan vmE HL st n
         (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (if s = 0 then b else emitMovqXmmFromGpr b s r).bytes.size) mt.1 ∧
         mt.1.cpu.gpr = ms.1.cpu.gpr ∧ ∀ y, xmmLo mt.1 y = if s ≠ 0 ∧ y = xreg s then ms.1.cpu.gpr.get r else xmmLo ms.1 y := by
     intro b s r ms hs hw ext hL

@@ -25,12 +25,12 @@ set_option linter.unusedSimpArgs false
 
 /-! ## Blocks -/
 
-theorem owes_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Owes 0 st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
+theorem owes_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (m : Meter.At)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Owes 0 st (emitOrdinaryBlock ir plan st blk m kind body route xmm) := by
   have fold : ∀ t, Owes 0 st t → Owes 0 st (blk.slices.foldl (fun acc sl =>
-      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
-      else emitX64Slice ir plan acc blk sl (xmm := xmm)) t) := by
+      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } m.paid body route xmm
+      else emitX64Slice ir plan acc blk sl m.paid (xmm := xmm)) t) := by
     intro t ht
     rw [← Array.foldl_toList]
     exact ht.after (owes_foldl _ (fun u sl => by
@@ -38,17 +38,10 @@ theorem owes_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (bl
       · exact owes_slice ..
       · exact owes_slice ..) _ _)
   unfold emitOrdinaryBlock
-  cases ooc? with
-  | none =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
-  | some ooc =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
+  dsimp only
+  split
+  · infer_instance
+  · exact fold _ (by infer_instance)
 
 theorem owes_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc : UInt16)
     (pc : UInt32) (proId? : Option UInt32) :
@@ -86,31 +79,31 @@ theorem owes_open_pro (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (in
   omega
 
 theorem owes_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Owes 0 st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Owes 0 st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
   rw [emitX64Block_split]
   refine (owes_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).after ?_
   generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := owes_ordinary ir plan t blk ooc? kind body route xmm
+  have ord := owes_ordinary ir plan t blk m kind body route xmm
   unfold blockRest
   dsimp only
   haveI := ord
   infer_instance
 
 theorem owes_block_pro (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (pid : UInt32) :
-    (emitX64Block ir plan st i blk next? ooc? kind body route xmm (some pid)).targetOffs.size +
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (pid : UInt32) :
+    (emitX64Block ir plan st i blk next? m kind body route xmm (some pid)).targetOffs.size +
       st.cb.bytes.size + pend st + 1 ≤
       st.targetOffs.size +
-      (emitX64Block ir plan st i blk next? ooc? kind body route xmm (some pid)).cb.bytes.size +
-      pend (emitX64Block ir plan st i blk next? ooc? kind body route xmm (some pid)) := by
+      (emitX64Block ir plan st i blk next? m kind body route xmm (some pid)).cb.bytes.size +
+      pend (emitX64Block ir plan st i blk next? m kind body route xmm (some pid)) := by
   rw [emitX64Block_split]
   have h1 := owes_open_pro ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc pid
   generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc (some pid) = t at h1 ⊢
-  have ord := owes_ordinary ir plan t blk ooc? kind body route xmm
-  have h2 : Owes 0 t (blockRest ir plan t blk next? ooc? kind body route xmm) := by
+  have ord := owes_ordinary ir plan t blk m kind body route xmm
+  have h2 : Owes 0 t (blockRest ir plan t blk next? m kind body route xmm) := by
     unfold blockRest
     dsimp only
     haveI := ord
@@ -138,20 +131,20 @@ theorem owes_hot_pro (ir : PackedIrProg) (inp : X64Stream.Input) : ∀ i,
     | none =>
       simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
       have h2 := (owes_block (i := i) ir (hotPlan inp) (blockIn ir inp i (hot ir inp i).1) (inp.block i)
-        (nextPcAt ir inp i) (oocTgtAt ir inp i) (kindAt ir inp i) (hot ir inp i).2
+        (nextPcAt ir inp i) (drvMeter ir inp)[i]! (kindAt ir inp i) (hot ir inp i).2
         (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) none).le
       have e : (hot ir inp (i + 1)).1 = emitX64Block ir (hotPlan inp) (blockIn ir inp i (hot ir inp i).1) i
-          (inp.block i) (nextPcAt ir inp i) (oocTgtAt ir inp i) (kindAt ir inp i) (hot ir inp i).2
+          (inp.block i) (nextPcAt ir inp i) (drvMeter ir inp)[i]! (kindAt ir inp i) (hot ir inp i).2
           (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) none := by
         change (hotNext ir inp i (hot ir inp i)).1 = _; unfold hotNext; rw [hp]
       rw [e]; omega
     | some pid =>
       simp only [Option.isSome_some, ↓reduceIte]
       have h2 := owes_block_pro (i := i) ir (hotPlan inp) (blockIn ir inp i (hot ir inp i).1) (inp.block i)
-        (nextPcAt ir inp i) (oocTgtAt ir inp i) (kindAt ir inp i) (hot ir inp i).2
+        (nextPcAt ir inp i) (drvMeter ir inp)[i]! (kindAt ir inp i) (hot ir inp i).2
         (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) pid
       have e : (hot ir inp (i + 1)).1 = emitX64Block ir (hotPlan inp) (blockIn ir inp i (hot ir inp i).1) i
-          (inp.block i) (nextPcAt ir inp i) (oocTgtAt ir inp i) (kindAt ir inp i) (hot ir inp i).2
+          (inp.block i) (nextPcAt ir inp i) (drvMeter ir inp)[i]! (kindAt ir inp i) (hot ir inp i).2
           (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) (some pid) := by
         change (hotNext ir inp i (hot ir inp i)).1 = _; unfold hotNext; rw [hp]
       rw [e]; omega
@@ -169,87 +162,15 @@ theorem owes_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeop
     fun h hu => hu.after (owes_repairReplay _ h)
   simp only [Id.run_pure, Id.run_bind]
   (repeat' split) <;> (simp only [Id.run_pure]) <;>
-    (refine Owes.after (replay _ ?_) (owes_code (h := owes_refl 0 _) _ _)
-     infer_instance)
+    first
+      | (refine Owes.after (replay _ ?_) (owes_code (h := owes_refl 0 _) _ _)
+         infer_instance)
+      | infer_instance
 
 theorem owes_deopt (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (deoptPhase ir inp st) := by
   unfold deoptPhase
   rw [← Array.foldl_toList]
   exact owes_foldl _ (fun u t => owes_deoptNext ir inp t u) _ _
-
-
-instance big_emitRung (b : CodeBuf) (t : FixedTargets) (k : Nat) (pc next : UInt32) : Big b (emitRung b t k pc next) := by
-  unfold emitRung; dsimp only; infer_instance
-
-theorem owes_rungAt_self  (t : EmitState) (k pc : Nat) : Owes 0 t (t.rungAt k pc) := by
-  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
-
-theorem owes_rungs_self  (t : EmitState) (f : Nat → Nat) : ∀ n, Owes 0 t (t.rungs f n)
-  | 0 => owes_refl 0 _
-  | n + 1 => (owes_rungs_self t f n).after (owes_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
-
-theorem owes_ladder_self  (t : EmitState) (f : Nat → Nat) (n : Nat) : Owes 0 t (t.ladder f n) := by
-  unfold EmitState.ladder
-  split
-  · rw [withTargets_eq]; infer_instance
-  · exact owes_rungs_self t f n
-
-instance owes_ladder {k : Nat} {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Owes k s t] : Owes k s (t.ladder f n) := h.after (owes_ladder_self t f n)
-
-instance owes_tick {k : Nat} {s : EmitState} (t : EmitState) (pc : Nat) [h : Owes k s t] : Owes k s (t.tick pc) := by unfold EmitState.tick; infer_instance
-
-theorem owes_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
-    ∀ (fuel pc : Nat) (st : EmitState), Owes 0 s st → Owes 0 s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
-  | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h
-  | fuel + 1, pc, st, h => by
-    haveI := h
-    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Owes 0 s st'],
-        Owes 0 s (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st') :=
-      fun pc' st' h' => owes_coldGo ir plan ePc targets fuel pc' st' h'
-    haveI : ∀ k, Owes k s st := fun k => ⟨by have := h.le; omega⟩
-    rw [emitX64ColdOocDesc.go]
-    dsimp only
-    by_cases h1 : pc ≥ ePc
-    · simp only [h1, ↓reduceIte]; exact h
-    simp only [h1, ↓reduceIte]
-    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
-    · simp only [h2, ↓reduceIte]; infer_instance
-    simp only [h2, Bool.false_eq_true, ↓reduceIte]
-    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
-    · simp only [h3, ↓reduceIte]; infer_instance
-    simp only [h3, ↓reduceIte]
-    generalize ir.getSlot pc = op
-    simp only [Id.run_bind, Id.run_pure]
-    cases op <;> (try dsimp only) <;> first
-      | infer_instance
-      | (repeat' split) <;> first
-          | infer_instance
-          | (generalize hX : (Id.run _ : EmitState) = X
-             have hG : ∀ k, Owes k s X := by
-               intro k
-               rw [← hX]
-               refine owes_loop _ _ _ inferInstance fun k t => ⟨?_⟩
-               simp only [Id.run_pure, stepVal]
-               split <;> infer_instance
-             infer_instance)
-
-theorem owes_desc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (desc : ColdOocBlockDesc) (tgt : UInt32) :
-    Owes 0 st (emitX64ColdOocDesc ir plan st desc tgt) := by
-  unfold emitX64ColdOocDesc
-  dsimp only
-  split
-  · infer_instance
-  · split
-    · infer_instance
-    · haveI := owes_coldGo (s := st) ir plan desc.endPc.toNat st.targets (desc.endPc.toNat - desc.startPc.toNat + 1)
-        desc.startPc.toNat _ (inferInstance : Owes 0 st (((st.markTargetHere tgt).appendColdRun ir desc.startPc.toNat
-          desc.endPc.toNat desc.blockMaxCu.toNat).1.withCb fun b =>
-            emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)))
-      exact owes_code _ _
-
-theorem owes_ooc (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : ∀ i, Owes 0 st (oocState ir inp st i)
-  | 0 => owes_refl 0 _
-  | i + 1 => (owes_ooc ir inp st i).after (owes_desc ..)
 
 theorem owes_mid (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (midPhase ir inp st).1 := by
   unfold midPhase
@@ -258,8 +179,25 @@ theorem owes_mid (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : 
     exact (owes_refl 0 _).quiet (n := 0) (Nat.le_refl _) rfl rfl rfl
   · exact owes_refl 0 _
 
-theorem owes_sharedNext (key : SharedStub) (tid : UInt32) (st : EmitState) :
-    Owes 0 st (sharedNext key tid st) := by
+/-- A door pays for its label with the jump behind it. -/
+theorem owes_doors (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (doorsPhase ir inp st).1 := by
+  unfold doorsPhase
+  split
+  · suffices ∀ k, Owes 0 st (doorState ir inp st k).1 from this _
+    intro k
+    induction k with
+    | zero => exact owes_refl 0 _
+    | succ k ih =>
+      refine ih.after ?_
+      show Owes 0 (doorState ir inp st k).1 (doorNext ir inp k (doorState ir inp st k)).1
+      unfold doorNext
+      split
+      · exact owes_refl 0 _
+      · dsimp only; infer_instance
+  · exact owes_refl 0 _
+
+theorem owes_sharedNext (ir : PackedIrProg) (inp : X64Stream.Input) (key : SharedStub) (tid : UInt32) (st : EmitState) :
+    Owes 0 st (sharedNext ir inp key tid st) := by
   unfold sharedNext
   cases key <;> dsimp only
   · exact (inferInstance : Owes 0 st (st.markTargetHere tid)).after (owes_singleton ..)
@@ -270,13 +208,13 @@ theorem owes_sharedNext (key : SharedStub) (tid : UInt32) (st : EmitState) :
 theorem owes_shared (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (sharedPhase ir inp st) := by
   unfold sharedPhase
   dsimp only
-  haveI := owes_foldl (fun s (kt : SharedStub × UInt32) => sharedNext kt.1 kt.2 s)
-    (fun t kt => owes_sharedNext kt.1 kt.2 t) (stubList st) st
+  haveI := owes_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir inp kt.1 kt.2 s)
+    (fun t kt => owes_sharedNext ir inp kt.1 kt.2 t) (stubList st) st
   exact owes_code _ _
 
 #trjitt_verify_axioms owes_hot
 #trjitt_verify_axioms owes_deopt
-#trjitt_verify_axioms owes_ooc
+#trjitt_verify_axioms owes_doors
 #trjitt_verify_axioms owes_shared
 
 end Trjitt.Backend.X64DriverTotal

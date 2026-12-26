@@ -34,46 +34,6 @@ variable {ver : Version} {cfg : AgaveConfig} {prof : Profile} {a : X64Abi} {img 
   {E : State} {HL HL' : HostLayout} {m : GuestMem} {R : Nat → UInt64} {pc : Nat} {md rf cu rd : BitVec 64} {s s1 s2 : State}
   {off : UInt32 → Nat} {n k0 kD k : Nat} {pool tl ts epi : UInt32} {mid : Option X64ColdMidConfig} {dict bias : Nat}
 
-/-! ## The meter around the call -/
-
-/-- `cmp r8, 1; jbe +3; op r15, r9`. -/
-theorem bump_run {lo hi : Nat} {c : Bool} {s0 : State} (z : RunIn prof a img hi s0) {g : Gprs} {F : List Fact}
-    (h : CS a lo hi c s0 k g F s) (op : X64AluOp) (hop : op ≠ .cmp) (hl : (alu64rr op r15 r9).length = 3) (h8 : g.r8 = md)
-    {rest : List Item} (hc : ItemsAt img off k
-      ([.ins (alu64ri32 .cmp r8 1), .ins (jccRel8 .be (Int8.ofInt ((3 : Nat) : Int))), .ins (alu64rr op r15 r9)] ++ rest))
-    (hin : k + (alu64ri32 .cmp r8 1).length + 2 + 3 < img.size) :
-    ExecReach prof s (fun s' => CS a lo hi c s0 (k + (alu64ri32 .cmp r8 1).length + 2 + 3)
-      { g with r15 := if 1 < md.toNat then evalX64Alu op g.r15 g.r9 else g.r15 } F s' ∧ s'.proc = s.proc) := by
-  obtain ⟨c1, c2, c3, -⟩ := hc
-  have f := flag_mode_be (prof := prof) (g := g) h8
-  have hb := h.code z c1
-  rw [← h.rip] at hb
-  refine ExecReach.step (f s h.tf h.gpr hb) fun s1 hs => ?_
-  have hs1 := hs.base
-  rw [h.rip, addr_add_add, h.gpr] at hs1
-  have h1 := h.of_stateAt hs1
-  have hb2 : BytesAt prof.feat s1 s1.cpu.rip (jccRel8 .be (Int8.ofInt ((3 : Nat) : Int))) := by rw [h1.rip]; exact h1.code z c2
-  have hrip2 : s1.cpu.rip.add 2 = a.codeBase.add (k + (alu64ri32 .cmp r8 1).length + 2) := by rw [h1.rip]; exact addr_add_add _ _ _
-  have hex := rel8_exact a.codeBase (k + (alu64ri32 .cmp r8 1).length + 2) 3 (by decide)
-  have step := step_jccRel8 prof s1 .be (Int8.ofInt ((3 : Nat) : Int)) h1.tf (fun _ => by
-    rw [hrip2, hex]; exact code_canon z hin) hb2
-  have hflag : ({ s1.cpu.rflags with rf := false } : Rflags).cond X64Cond.be.code = decide (md.toNat ≤ 1) := by
-    rw [← hs.flags]; rfl
-  dsimp only at step
-  rw [hflag, hrip2, hex, h1.gpr] at step
-  by_cases hm : 1 < md.toNat
-  · rw [decide_eq_false (by omega)] at step
-    rw [ite_eq_left hm]
-    refine ExecReach.step step fun s2 h2 => ?_
-    have h2' := h1.of_stateAt h2
-    refine ExecReach.of_steps ((h2'.insnP z (X64OpSimAlu32.iAlu64rr prof op hop r15 r9) trivial c3).mono fun s3 ⟨h3, e3⟩ =>
-      ⟨h3.cast ?_ rfl fun _ hf => hf, e3.trans (h2.proc_eq.trans hs1.proc_eq)⟩)
-    show _ + (alu64rr op r15 r9).length = _
-    rw [hl]
-  · rw [decide_eq_true (by omega)] at step
-    rw [ite_eq_right hm]
-    exact ExecReach.of_steps (step.mono fun s2 h2 => ⟨h1.of_stateAt h2, h2.proc_eq.trans hs1.proc_eq⟩)
-
 /-! ## The write -/
 
 /-- **A guest write keeps the invariant**: it lies in memory the layout owns, which is apart from the
@@ -131,7 +91,6 @@ theorem Cold.wroteGuest (P : ColdPlace a p) (hG : StackFacts p G) {m' : GuestMem
     rw [e]
     exact stk _ (by omega)
 
-#trjitt_verify_axioms bump_run
 #trjitt_verify_axioms Cold.wroteGuest
 
 /-! ## The step -/
@@ -139,14 +98,7 @@ theorem Cold.wroteGuest (P : ColdPlace a p) (hG : StackFacts p G) {m' : GuestMem
 theorem lift_exec {arch : X64Arch} {env : HostEnv} {sys : SyscallHandler} {H : HostCallContract ver arch.profile env sys}
     {Q : State → Prop} (h : ExecReach arch.profile s Q) : X64Arch.OReach arch H s Q := X64OpSimSlow.oreach_of_exec h
 
-theorem back_bump (md rf cu : BitVec 64) :
-    (if 1 < md.toNat then backCu md rf cu - rf else backCu md rf cu) = cu := by
-  unfold backCu
-  split
-  · rw [BitVec.add_sub_cancel]
-  · rfl
-
-/-- **A guest store** of the second operand. -/
+/-- **A guest store** of the second operand. With the meter below 0 the host may refuse it, whatever the guest does. -/
 theorem store_step {arch : X64Arch} {sys : SyscallHandler} (H : HostCallContract ver arch.profile (oracleEnv a) sys)
     (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
     (C : CoreAt img off n pool tl ts epi mid dict bias k0 kD) (hts : off ts < img.size)
@@ -155,11 +107,13 @@ theorem store_step {arch : X64Arch} {sys : SyscallHandler} (H : HostCallContract
     (hW : WordAt img q f) (hop : f.opc &&& coldOpcMask = stTag w) (hfd : f.dst = b) (hfo : f.off = o) (hb : b.toNat < 11)
     (hs : (f.opc &&& coldFlagReg) ≠ 0 → f.src.toNat < 11) {v : UInt64} (hv : rhsOf R f = v)
     (hdec : AtDecode a p s off n (coldF HL G R) pc md rf cu rd' q f.opc s1) :
-    X64Arch.OReach arch H s1 (fun s' => match m.storeWithCfg cfg w (coldAddr R b.toNat o) v with
+    X64Arch.OReach arch H s1 (fun s' => (match m.storeWithCfg cfg w (coldAddr R b.toNat o) v with
       | some m' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' m' R (pc + 1) md (payRf md rf)
           (payCu md cu) rd' (off (lid n 28)) s'
       | none => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf)
-          (payCu md cu) rd' (off (lid n 15)) s') := by
+          (payCu md cu) rd' (off (lid n 15)) s') ∨
+      ((backCu md (payRf md rf) (payCu md cu)).toInt < 0 ∧ ∃ HL', HL'.flatPtr = HL.flatPtr ∧
+        Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 15)) s')) := by
   obtain ⟨g0, hc, L, hrdx, h10⟩ := hdec
   subst hfd hfo hv
   have z := P.runIn h.env
@@ -237,10 +191,18 @@ theorem store_step {arch : X64Arch} {sys : SyscallHandler} (H : HostCallContract
   have A := h.atCall (w := w) (va := coldAddr R f.dst.toNat f.off) P hE hGc h8 (fun _ hf _ => hf) hkin L8.rsp hrax8 hrcx8
   refine X64Arch.OReach.trans (hT HL m s8 (p - 16) (topOff a) w _ (rhsOf R f) A.entry A.ready h8.rip A.raxV A.loaded A.mem.mapped
     A.mem.serv A.mem.tables) ?_
-  rintro s9 ⟨HL', res, hr, ST, htab⟩
-  have hm9 : ColdMem ver cfg arch.profile a HL' m s9 := ⟨ST.trans.mapped, ST.serv A.mem.serv, htab, hr.tramp A.mem.tramp⟩
+  rintro s9 ⟨HL', res, hr, SX, htab⟩
+  have hflat : HL'.flatPtr = HL.flatPtr := by
+    rcases SX with ST | SR
+    · exact ST.flat
+    · rw [SR.layout]
+  have hm9 : ColdMem ver cfg arch.profile a HL' m s9 := by
+    rcases SX with ST | SR
+    · exact ⟨ST.trans.mapped, ST.serv A.mem.serv, htab, hr.tramp A.mem.tramp⟩
+    · have hl := SR.layout; subst hl
+      exact ⟨SR.mapped, SR.serv A.mem.serv, htab, hr.tramp A.mem.tramp⟩
   obtain ⟨h9, hrax, hk⟩ := h.back P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
-    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr ST.flat hm9
+    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hflat hm9
   have h139 : s9.cpu.gpr.r13 = (rhsOf R f).toBitVec := (hk Trjitt.Emit.X64Encoder.r13 (by decide)).trans h138
   obtain ⟨r1, r2⟩ := itemsAt_append.mp hrest
   rw [ea, el4] at r2
@@ -261,11 +223,19 @@ theorem store_step {arch : X64Arch} {sys : SyscallHandler} (H : HostCallContract
   rw [h15v] at h10'
   have L9 : LoopRegs a (p - 8) { s9.cpu.gpr with r15 := payCu md cu } pc md (payRf md rf) (payCu md cu) rd' :=
     ⟨h9.regs.rbx, h9.regs.rsp, h9.regs.rsi, h9.regs.r8, h9.regs.r9, rfl, h9.regs.rdi⟩
+  -- no pointer: the fault label
+  have fault : res = 0 → ExecReach arch.profile s10 (fun s' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧
+      Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 15)) s') := fun h0 => by
+    refine ExecReach.of_steps ((h10'.testJe_t z0 rax _ h15 c7 c8 (hrax.trans h0)).mono fun s11 h11 => ?_)
+    exact ⟨HL', hflat, h9.of_cs P hG (h11.widen (hi := p + 40)).1 L9 (coldF_regs HL' G R) fun _ hf _ => hf⟩
+  rcases SX with ST | SR
+  rotate_left
+  · refine lift_exec ((fault SR.zero).mono fun s' h' => .inr ⟨?_, h'⟩)
+    have hl := SR.low
+    rwa [show s8.cpu.gpr.get Trjitt.Emit.X64Encoder.r15 = backCu md (payRf md rf) (payCu md cu) from by rw [h8.gpr]; exact L8.r15] at hl
+  refine X64Arch.OReach.mono ?_ fun s' h' => .inl h'
   cases hst : m.storeWithCfg cfg w (coldAddr R f.dst.toNat f.off) (rhsOf R f) with
-  | none =>
-    have h0 := ST.trans.fault hst
-    refine lift_exec (ExecReach.of_steps ((h10'.testJe_t z0 rax _ h15 c7 c8 (hrax.trans h0)).mono fun s11 h11 => ?_))
-    exact ⟨HL', ST.flat, h9.of_cs P hG (h11.widen (hi := p + 40)).1 L9 (coldF_regs HL' G R) fun _ hf _ => hf⟩
+  | none => exact lift_exec (fault (ST.trans.fault hst))
   | some m' =>
     obtain ⟨sp, o', hres, S⟩ := X64OpSimMem.StoreSite.of_translated ST.trans hst
     have hne : ¬ res = 0#64 := (ST.trans.hit m' hst).1

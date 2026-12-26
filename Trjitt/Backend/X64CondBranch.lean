@@ -48,7 +48,7 @@ open Trjitt.Backend.X64OpSimDivMacro
 open Trjitt.Backend.X64OpSimAluAll
 open Trjitt.Backend.X64FusedTest (low32_toUInt64)
 open Trjitt.Emit.ConstDiv
-open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg cu_refund_step)
+open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg)
 open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot guest_alu64Imm)
 
 /-! ## Runs that end with a known condition -/

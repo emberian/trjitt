@@ -324,6 +324,12 @@ structure PureBlock (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Prop where
   /-- Its frame loads stay in the frame. -/
   loads : ∀ pc, plan.blocks[i]!.startPc.toNat ≤ pc → pc < plan.blocks[i]!.endPc.toNat - 1 → ∀ w dst off, ir.getSlot pc = .fastFrameLoad w dst off → Arm64OpSimFrame.frameSlot ir.cfg.stackFrameSize (ir.getSlot pc) = true
 
+theorem fated_of_doomed {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {vm : VmState} (h : Doomed ir sys st vm) :
+    X64ProgramSim.Fated ir sys .outOfCompute vm st := by
+  induction h with
+  | now h => exact .now (.now h)
+  | later h _ ih => exact .later (.inl ⟨h, rfl⟩) ih
+
 /-- **A pure block.** -/
 theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blocks.size) (P : PureBlock ir plan i) (h2 : 1 < plan.blocks[i]!.blockMaxCu.toNat) :
     BrokeTo (Seen (Failed env sp ra)) ir plan H base sp ra fb i := by
@@ -398,7 +404,7 @@ theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
           rw [hz1, BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, ← BitVec.ofNat_add, Nat.add_assoc], r2, u32])
     (by rw [hA', hcode]; dsimp only; omega) (by rw [hA', hcode]; dsimp only; omega)
   have hO := observed_ooc hh e1 e2
-  refine .inl ⟨_, vm, X64ProgramSim.Fated.of_doomed hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
+  refine .inl ⟨_, vm, fated_of_doomed hd, _, (u, m.2), ?_, stepN_oracle H m.2 (run.trans r3), by decide, hO⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := run.trans r3
     rw [h0] at this

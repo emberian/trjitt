@@ -356,7 +356,7 @@ def RanTo (feat : Features) (r0 r1 : Bool) (G : Gprs) : Effect := fun st s st' t
 
 /-- **The step of a macro of cost `c`** out of a debit of `mx`, from a run that leaves the successor's registers and the difference on the
     meter. A window reload may follow the run. -/
-theorem span_of_sym_to (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n c mx : Nat} {ir : PackedIrProg}
+theorem span_of_sym_to (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n : Int} {c mx : Nat} {ir : PackedIrProg}
     {sys : SyscallHandler} {st st' : PackedIrState} {ms : X64Arch.MachineState} {vmR : VmState} {G : Gprs} {Φ : Rflags → Prop} (c0 c1 w0 w1 : Bool)
     (hrel : X64Boundary ms.1 st (n + mx)) (hc : c ≤ mx)
     (guest : (stepPackedIr ir sys st = .cont st' ∧ c = 1) ∨ ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c)
@@ -395,7 +395,7 @@ theorem span_of_sym_to (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : A
     exact cu_refund_span st.vm.cu n c mx hc
 
 /-- The same, without the registers. -/
-theorem span_of_sym (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n c mx : Nat} {ir : PackedIrProg}
+theorem span_of_sym (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {n : Int} {c mx : Nat} {ir : PackedIrProg}
     {sys : SyscallHandler} {st st' : PackedIrState} {ms : X64Arch.MachineState} {vmR : VmState} {G : Gprs} {Φ : Rflags → Prop} (c0 c1 w0 w1 : Bool)
     (hrel : X64Boundary ms.1 st (n + mx)) (hc : c ≤ mx)
     (guest : (stepPackedIr ir sys st = .cont st' ∧ c = 1) ∨ ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c)

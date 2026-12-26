@@ -68,11 +68,11 @@ instance flags_mark {s : EmitState} (t : EmitState) (id : UInt32) [h : Flags s t
   simp only [EmitState.markTargetHere, EmitState.setTargetOff]
   split <;> exact h.same rfl rfl
 
-instance flags_fault {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat) (e : ExitCode) (l q : UInt8) [h : Flags s t] :
+instance flags_fault {s : EmitState} (t : EmitState) (pc : UInt32) (r : Int) (e : ExitCode) (l q : UInt8) [h : Flags s t] :
     Flags s (t.allocFaultStub pc r e l q).1 := by
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.same rfl rfl
 
-instance flags_exit {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat) [h : Flags s t] : Flags s (t.allocExitStub pc r).1 := by
+instance flags_exit {s : EmitState} (t : EmitState) (pc : UInt32) (r : Int) [h : Flags s t] : Flags s (t.allocExitStub pc r).1 := by
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.same rfl rfl
 
 /-- A stub that was not known before. -/
@@ -146,18 +146,18 @@ theorem flags_foldl {α : Type} (f : EmitState → α → EmitState) (hf : ∀ t
 
 /-! ## The slot emitters -/
 
-theorem flags_aluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Nat) (s0 s1 is32 isImm : Bool)
+theorem flags_aluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Int) (s0 s1 is32 isImm : Bool)
     (op : AluOp) (dst src : Reg) (imm : Int32) : Flags st (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := by
   unfold emitAluAt
   cases op <;> dsimp only <;> infer_instance
 
 instance flags_emitAluAt {s : EmitState} (st : EmitState) (ver : Version) (pc : UInt32)
-    (refund : Nat) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Flags s st] :
+    (refund : Int) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Flags s st] :
     Flags s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.trans (flags_aluAt ..)
 
-theorem flags_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
+theorem flags_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (paid : Int) (cuB : Nat)
     (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
-    Flags st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
+    Flags st (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -166,9 +166,9 @@ theorem flags_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Na
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance flags_emitX64Op {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
     (memStart : Option Nat := none) [h : Flags s st] :
-    Flags s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.trans (flags_op ..)
+    Flags s (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := h.trans (flags_op ..)
 
 theorem flags_sliceOp (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf) :
     Flags ⟨tk, b⟩ (sliceOp ir env pc cu tk b) := by
@@ -199,11 +199,11 @@ theorem flags_goE (ir : PackedIrProg) (env : SliceEnv) : ∀ (fuel pc cu : Nat) 
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact .refl _
 
 instance flags_body {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Flags s st] :
-    Flags s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
+    Flags s (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.trans (flags_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
+  exact h.trans (flags_goE ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 /-! ## Windows -/
 
@@ -211,10 +211,13 @@ instance flags_probeSite {s : EmitState} (st : EmitState) (g : WindowGuardPlan) 
     [h : Flags s st] : Flags s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
 
+instance flags_meter {s : EmitState} (st : EmitState) (m : Meter.At) [h : Flags s st] : Flags s (Meter.emit st m) := by
+  unfold Meter.emit; dsimp only; infer_instance
+
 instance flags_coveredEdge {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (route : Option (UInt32 × UInt32 × UInt32)) [h : Flags s st] : Flags s (emitCoveredEdge ir plan st pc route) := by
+    (route : Option (UInt32 × Meter.At)) [h : Flags s st] : Flags s (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
-  rcases route with _ | ⟨body, cu, ooc⟩ <;> dsimp only <;> infer_instance
+  rcases route with _ | ⟨body, m⟩ <;> dsimp only <;> infer_instance
 
 instance flags_restore {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool)
     (miss : UInt32) [h : Flags s st] : Flags s (restoreWindow st g u spill miss) := by
@@ -234,21 +237,21 @@ instance flags_repair {s : EmitState} (st : EmitState) (h : X64Xmm.Hint) [t : Fl
 
 /-! ## Slices, loops, blocks -/
 
-theorem flags_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Flags st (emitX64Slice ir plan st blk sl body route xmm) := by
+theorem flags_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice) (paid : Int)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Flags st (emitX64Slice ir plan st blk sl paid body route xmm) := by
   unfold emitX64Slice
   cases body <;> dsimp only <;>
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split
   all_goals (repeat' split) <;> infer_instance
 
-theorem flags_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Flags st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
+theorem flags_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (m : Meter.At)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Flags st (emitOrdinaryBlock ir plan st blk m kind body route xmm) := by
   have fold : ∀ t, Flags st t → Flags st (blk.slices.foldl (fun acc sl =>
-      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
-      else emitX64Slice ir plan acc blk sl (xmm := xmm)) t) := by
+      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } m.paid body route xmm
+      else emitX64Slice ir plan acc blk sl m.paid (xmm := xmm)) t) := by
     intro t ht
     rw [← Array.foldl_toList]
     exact ht.trans (flags_foldl _ (fun u sl => by
@@ -256,17 +259,10 @@ theorem flags_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (b
       · exact flags_slice ..
       · exact flags_slice ..) _ _)
   unfold emitOrdinaryBlock
-  cases ooc? with
-  | none =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
-  | some ooc =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
+  dsimp only
+  split
+  · infer_instance
+  · exact fold _ (by infer_instance)
 
 theorem flags_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc : UInt16) (pc : UInt32)
     (proId? : Option UInt32) : Flags st (blockOpen ir plan st inc pc proId?) := by
@@ -275,13 +271,13 @@ theorem flags_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc :
   cases proId? <;> dsimp only <;> (split <;> infer_instance)
 
 theorem flags_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Flags st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Flags st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
   rw [emitX64Block_split]
   refine (flags_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).trans ?_
   generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := flags_ordinary ir plan t blk ooc? kind body route xmm
+  have ord := flags_ordinary ir plan t blk m kind body route xmm
   unfold blockRest
   dsimp only
   haveI := ord
@@ -318,77 +314,30 @@ theorem flags_deopt (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTa
   simp only [Id.run_pure, Id.run_bind]
   (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
 
-
-theorem flags_rungAt_self  (t : EmitState) (k pc : Nat) : Flags t (t.rungAt k pc) := by
-  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
-
-theorem flags_rungs_self  (t : EmitState) (f : Nat → Nat) : ∀ n, Flags t (t.rungs f n)
-  | 0 => .refl _
-  | n + 1 => (flags_rungs_self t f n).trans (flags_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
-
-theorem flags_ladder_self  (t : EmitState) (f : Nat → Nat) (n : Nat) : Flags t (t.ladder f n) := by
-  unfold EmitState.ladder
-  split
-  · rw [withTargets_eq]; infer_instance
-  · exact flags_rungs_self t f n
-
-instance flags_ladder {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Flags s t] : Flags s (t.ladder f n) := h.trans (flags_ladder_self t f n)
-
-instance flags_tick {s : EmitState} (t : EmitState) (pc : Nat) [h : Flags s t] : Flags s (t.tick pc) := by unfold EmitState.tick; infer_instance
-
-theorem flags_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
-    ∀ (fuel pc : Nat) (st : EmitState), Flags s st → Flags s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
-  | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h
-  | fuel + 1, pc, st, h => by
-    haveI := h
-    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Flags s st'], Flags s (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st') :=
-      fun pc' st' h' => flags_coldGo ir plan ePc targets fuel pc' st' h'
-    rw [emitX64ColdOocDesc.go]
-    dsimp only
-    by_cases h1 : pc ≥ ePc
-    · simp only [h1, ↓reduceIte]; exact h
-    simp only [h1, ↓reduceIte]
-    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
-    · simp only [h2, ↓reduceIte]; infer_instance
-    simp only [h2, Bool.false_eq_true, ↓reduceIte]
-    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
-    · simp only [h3, ↓reduceIte]; infer_instance
-    simp only [h3, ↓reduceIte]
-    generalize ir.getSlot pc = op
-    simp only [Id.run_bind, Id.run_pure]
-    cases op <;> (try dsimp only) <;> first
-      | infer_instance
-      | (repeat' split) <;> first
-          | infer_instance
-          | (generalize hX : (Id.run _ : EmitState) = X
-             have hG : Flags s X := by
-               rw [← hX]
-               refine flags_loop _ _ _ inferInstance fun k t => ⟨?_⟩
-               simp only [Id.run_pure, stepVal]
-               split <;> infer_instance
-             infer_instance)
-
-theorem flags_cold (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (desc : ColdOocBlockDesc) (tgt : UInt32) :
-    Flags st (emitX64ColdOocDesc ir plan st desc tgt) := by
-  unfold emitX64ColdOocDesc
-  dsimp only
-  split
-  · infer_instance
-  · split
-    · infer_instance
-    · haveI := flags_coldGo (s := st) ir plan desc.endPc.toNat st.targets (desc.endPc.toNat - desc.startPc.toNat + 1)
-        desc.startPc.toNat _ (inferInstance : Flags st (((st.markTargetHere tgt).appendColdRun ir desc.startPc.toNat
-          desc.endPc.toNat desc.blockMaxCu.toNat).1.withCb fun b => emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)))
-      infer_instance
-
 theorem flags_mid (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Flags st (midPhase ir inp st).1 := by
   unfold midPhase
   split
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact Flags.same (.refl _) rfl rfl
   · exact .refl st
 
-theorem flags_shared (key : SharedStub) (tid : UInt32) (st : EmitState) :
-    Flags st (sharedNext key tid st) := by
+theorem flags_doors (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Flags st (doorsPhase ir inp st).1 := by
+  unfold doorsPhase
+  split
+  · suffices ∀ k, Flags st (doorState ir inp st k).1 from this _
+    intro k
+    induction k with
+    | zero => exact .refl _
+    | succ k ih =>
+      refine ih.trans ?_
+      show Flags (doorState ir inp st k).1 (doorNext ir inp k (doorState ir inp st k)).1
+      unfold doorNext
+      split
+      · exact .refl _
+      · dsimp only; infer_instance
+  · exact .refl _
+
+theorem flags_shared (ir : PackedIrProg) (inp : X64Stream.Input) (key : SharedStub) (tid : UInt32) (st : EmitState) :
+    Flags st (sharedNext ir inp key tid st) := by
   unfold sharedNext
   cases key with
   | singleton wr span => unfold emitSingleton; dsimp only; infer_instance
@@ -408,32 +357,28 @@ theorem flags_tail (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i
   rw [Nat.add_sub_cancel' hi] at h1
   have h2 : Flags (sHot ir inp) (sDeopt ir inp) := by
     unfold sDeopt deoptPhase; exact flags_array _ (fun s t => flags_deopt ir inp t s) _ _
-  have h3 : ∀ n, Flags (sDeopt ir inp) (sOoc ir inp n) := by
-    intro n
-    unfold sOoc
-    induction n with
-    | zero => exact .refl _
-    | succ n ih => exact ih.trans (flags_cold ..)
-  have h4 : Flags (sOoc ir inp inp.info.coldOocDescs.size) (sMid ir inp).1 := flags_mid ..
-  have h5 : Flags (sMid ir inp).1 (sShared ir inp) := by
+  have h3 : Flags (sDeopt ir inp) (sMid ir inp).1 := flags_mid ..
+  have h4 : Flags (sMid ir inp).1 (sDoors ir inp).1 := flags_doors ..
+  have h5 : Flags (sDoors ir inp).1 (sShared ir inp) := by
     unfold sShared sharedPhase
-    haveI := flags_foldl (fun s (kt : SharedStub × UInt32) => sharedNext kt.1 kt.2 s) (fun t a => flags_shared a.1 a.2 t)
-      (stubList (sMid ir inp).1) (sMid ir inp).1
+    haveI := flags_foldl (fun s (kt : SharedStub × UInt32) => sharedNext ir inp kt.1 kt.2 s) (fun t a => flags_shared ir inp a.1 a.2 t)
+      (stubList (sDoors ir inp).1) (sDoors ir inp).1
     infer_instance
   have h6 : Flags (sShared ir inp) (sExit ir inp) := by
     unfold sExit exitPhase; exact flags_array _ (fun s t => by unfold exitNext; infer_instance) _ _
   have h7 : Flags (sExit ir inp) (sFault ir inp) := by
     unfold sFault faultPhase; exact flags_array _ (fun s t => by unfold faultNext; infer_instance) _ _
   have h8 : Flags (sFault ir inp) (sOverrun ir inp) := by unfold sOverrun overrunPhase; infer_instance
-  have h9 : Flags (sOverrun ir inp) (sEpilogue ir inp) := by unfold sEpilogue epiloguePhase; infer_instance
-  have h10 : Flags (sEpilogue ir inp) (sFaultShared ir inp) := by unfold sFaultShared faultSharedPhase; infer_instance
-  have h11 : Flags (sFaultShared ir inp) (sOocPure ir inp) := by unfold sOocPure oocPurePhase unpackColdArgs; dsimp only; infer_instance
-  have h12 : Flags (sOocPure ir inp) (sRefresh ir inp) := by unfold sRefresh refreshPhase; infer_instance
+  have h9 : Flags (sOverrun ir inp) (sTested ir inp) := by unfold sTested testedPhase; infer_instance
+  have h10 : Flags (sTested ir inp) (sOocPure ir inp) := by unfold sOocPure oocPurePhase; infer_instance
+  have h11 : Flags (sOocPure ir inp) (sEpilogue ir inp) := by unfold sEpilogue epiloguePhase; infer_instance
+  have h12 : Flags (sEpilogue ir inp) (sFaultShared ir inp) := by unfold sFaultShared faultSharedPhase; infer_instance
+  have h12' : Flags (sFaultShared ir inp) (sRefresh ir inp) := by unfold sRefresh refreshPhase; infer_instance
   have h13 : Flags (sRefresh ir inp) (sLoad ir inp) := by unfold sLoad loadPhase; infer_instance
   have h14 : Flags (sLoad ir inp) (sStore ir inp) := by unfold sStore storePhase; infer_instance
   have h15 : Flags (sStore ir inp) (sSyscall ir inp) := by unfold sSyscall syscallPhase; infer_instance
-  exact (((((((((((((h1.trans h2).trans (h3 _)).trans h4).trans h5).trans h6).trans h7).trans h8).trans h9).trans h10).trans h11).trans
-    h12).trans h13).trans h14).trans h15
+  exact ((((((((((((((h1.trans h2).trans h3).trans h4).trans h5).trans h6).trans h7).trans h8).trans h9).trans h10).trans h11).trans
+    h12).trans h12').trans h13).trans h14).trans h15
 
 /-- **A stub a block asked for has its resolver.** -/
 theorem resolver_flag (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i ≤ inp.headers.size) {k : SharedStub} {v : UInt32}

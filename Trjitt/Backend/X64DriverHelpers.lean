@@ -42,7 +42,7 @@ variable {ir : PackedIrProg} {plan : MachPlan}
 
 /-- A phase that binds helper `k` at `s` and emits `f` behind it. -/
 theorem label_phase (h : DriverFits ir plan) {ks : List Nat} {s t : EmitState} {k : Nat}
-    (hk : k < 20) (hks : k ∉ ks) (hst : Stage ir (drvInp plan) s)
+    (hk : k < 21) (hks : k ∉ ks) (hst : Stage ir (drvInp plan) s)
     (T : Tail ir (drvInp plan) ks t) (hg : Grew s.cb t.cb)
     (hbind : s.targets.skip = 0 → (ir.numSlots + k).toUInt32.toNat < s.targetOffs.size →
       t.targetOffs.size = s.targetOffs.size ∧
@@ -63,7 +63,7 @@ theorem label_phase (h : DriverFits ir plan) {ks : List Nat} {s t : EmitState} {
 /-- `label_phase` for a plain label-and-code phase. -/
 theorem label_code (h : DriverFits ir plan) {ks : List Nat} {s t : EmitState} {k : Nat}
     {tid : UInt32} {f : CodeBuf → CodeBuf} (ht : t = (s.markTargetHere tid).withCb f)
-    (htid : tid = (ir.numSlots + k).toUInt32) (hk : k < 20) (hks : k ∉ ks)
+    (htid : tid = (ir.numSlots + k).toUInt32) (hk : k < 21) (hks : k ∉ ks)
     (hst : Stage ir (drvInp plan) s) (T : Tail ir (drvInp plan) ks t) (hg : Grew s.cb t.cb)
     (hin : x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
         s.cb.bytes.size < (compileX64 ir plan).code.size) :
@@ -77,10 +77,10 @@ theorem label_code (h : DriverFits ir plan) {ks : List Nat} {s t : EmitState} {k
 
 /-- Everything up to the window-table refresh relaxes to an offset inside the image. -/
 theorem inside_before (h : DriverFits ir plan) {b : CodeBuf} (hw : CodeBufFixupsWf b)
-    (hg : Grew b (sOocPure ir (drvInp plan)).cb) :
+    (hg : Grew b (sFaultShared ir (drvInp plan)).cb) :
     x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 b.bytes.size <
       (compileX64 ir plan).code.size := by
-  have T := t_oocPure ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _) h.small
+  have T := t_faultShared ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _) h.small
   exact Nat.lt_of_le_of_lt (remap_mono (wf_compiled h) _ hg.le
     (valid_of_cursor hw (ext_compiled h hw (hg.trans T.reach.tab.cb)))) (inside_refresh h)
 
@@ -104,7 +104,7 @@ theorem grew_extFast_push (wr : Bool) (b : CodeBuf) (off : Int32) :
 
 section Helpers
 
-attribute [local irreducible] sFault sOverrun sEpilogue sFaultShared sOocPure sRefresh sLoad
+attribute [local irreducible] sFault sOverrun sTested sOocPure sEpilogue sFaultShared sRefresh sLoad
   sStore sSyscall sExtLoad sExtStore sRunEntry sMidEntry sCore sFaultTable sPool sEnd
 
 variable (h : DriverFits ir plan)
@@ -117,20 +117,24 @@ theorem st_overrun : Stage ir (drvInp plan) (sOverrun ir (drvInp plan)) :=
   (stage_fault h).next ir _ (r_overrun ir _ hf hk)
     (small_of_reach (t_overrun ir _ hf hk h.small).reach h.small).2
 
+theorem st_tested : Stage ir (drvInp plan) (sTested ir (drvInp plan)) :=
+  (st_overrun h).next ir _ (r_tested ir _ hf hk)
+    (small_of_reach (t_tested ir _ hf hk h.small).reach h.small).2
+
+theorem st_oocPure : Stage ir (drvInp plan) (sOocPure ir (drvInp plan)) :=
+  (st_tested h).next ir _ (r_oocPure ir _ hf hk)
+    (small_of_reach (t_oocPure ir _ hf hk h.small).reach h.small).2
+
 theorem st_epilogue : Stage ir (drvInp plan) (sEpilogue ir (drvInp plan)) :=
-  (st_overrun h).next ir _ (r_epilogue ir _ hf hk)
+  (st_oocPure h).next ir _ (r_epilogue ir _ hf hk)
     (small_of_reach (t_epilogue ir _ hf hk h.small).reach h.small).2
 
 theorem st_faultShared : Stage ir (drvInp plan) (sFaultShared ir (drvInp plan)) :=
   (st_epilogue h).next ir _ (r_faultShared ir _ hf hk)
     (small_of_reach (t_faultShared ir _ hf hk h.small).reach h.small).2
 
-theorem st_oocPure : Stage ir (drvInp plan) (sOocPure ir (drvInp plan)) :=
-  (st_faultShared h).next ir _ (r_oocPure ir _ hf hk)
-    (small_of_reach (t_oocPure ir _ hf hk h.small).reach h.small).2
-
 theorem st_refresh : Stage ir (drvInp plan) (sRefresh ir (drvInp plan)) :=
-  (st_oocPure h).next ir _ (r_refresh ir _ hf hk)
+  (st_faultShared h).next ir _ (r_refresh ir _ hf hk)
     (small_of_reach (t_refresh ir _ hf hk h.small).reach h.small).2
 
 theorem st_load : Stage ir (drvInp plan) (sLoad ir (drvInp plan)) :=
@@ -169,41 +173,63 @@ theorem compiled_overrun : LabelAt ir plan (ir.numSlots + 9) (sFault ir (drvInp 
   refine label_phase h (k := 9) (by decide)
     (by decide) (stage_fault h) (t_overrun ir _ hf hk h.small) (r_overrun ir _ hf hk).tab.cb
     (fun hs hlt => ?_)
-    (inside_before h (stage_fault h).tab.wf (((r_overrun ir _ hf hk).tab.cb.trans
-      (r_epilogue ir _ hf hk).tab.cb).trans ((r_faultShared ir _ hf hk).tab.cb.trans
-      (r_oocPure ir _ hf hk).tab.cb)))
+    (inside_before h (stage_fault h).tab.wf ((((r_overrun ir _ hf hk).tab.cb.trans
+      (r_tested ir _ hf hk).tab.cb).trans (r_oocPure ir _ hf hk).tab.cb).trans
+      ((r_epilogue ir _ hf hk).tab.cb.trans (r_faultShared ir _ hf hk).tab.cb)))
   rw [e]
   unfold overrunPhase
   rw [withCb_tasks, mark_size]
   exact ⟨rfl, mark_get (tid := (ir.numSlots + 9).toUInt32) hs hlt⟩
 
+/-- The meter test in front of the epilogue (`numSlots + 20`), falling through into `oocPureShared` and `epilogueCommon`. -/
+theorem compiled_epilogueTested : LabelAt ir plan (ir.numSlots + 20) (sOverrun ir (drvInp plan)).cb
+    (emitEpilogueTest (sOverrun ir (drvInp plan)).cb (drvTargets ir (drvInp plan)).epilogueCommon) :=
+  label_code h (k := 20) (tid := (drvTargets ir (drvInp plan)).epilogueTested)
+    (f := fun b => emitEpilogueTest b (drvTargets ir (drvInp plan)).epilogueCommon)
+    (by unfold sTested testedPhase; rfl) rfl (by decide) (by decide) (st_overrun h)
+    (t_tested ir _ hf hk h.small) (r_tested ir _ hf hk).tab.cb
+    (inside_before h (st_overrun h).tab.wf (((r_tested ir _ hf hk).tab.cb.trans
+      (r_oocPure ir _ hf hk).tab.cb).trans ((r_epilogue ir _ hf hk).tab.cb.trans
+      (r_faultShared ir _ hf hk).tab.cb)))
+
+/-- The out-of-compute exit (`numSlots + 5`), falling straight into `epilogueCommon`. -/
+theorem compiled_oocPureShared : LabelAt ir plan (ir.numSlots + 5) (sTested ir (drvInp plan)).cb
+    (emitOocExit (sTested ir (drvInp plan)).cb) :=
+  label_code h (k := 5) (tid := (drvTargets ir (drvInp plan)).oocPureShared)
+    (f := emitOocExit)
+    (by unfold sOocPure oocPurePhase; rfl) rfl (by decide) (by decide) (st_tested h)
+    (t_oocPure ir _ hf hk h.small) (r_oocPure ir _ hf hk).tab.cb
+    (inside_before h (st_tested h).tab.wf ((r_oocPure ir _ hf hk).tab.cb.trans
+      ((r_epilogue ir _ hf hk).tab.cb.trans (r_faultShared ir _ hf hk).tab.cb)))
+
 /-- The shared epilogue (`numSlots + 0`). -/
-theorem compiled_epilogue : LabelAt ir plan (ir.numSlots + 0) (sOverrun ir (drvInp plan)).cb
-    (emitX64EpilogueCommon (sOverrun ir (drvInp plan)).cb) :=
+theorem compiled_epilogue : LabelAt ir plan (ir.numSlots + 0) (sOocPure ir (drvInp plan)).cb
+    (emitX64EpilogueCommon (sOocPure ir (drvInp plan)).cb) :=
   label_code h (k := 0) (tid := (drvTargets ir (drvInp plan)).epilogueCommon)
-    (by unfold sEpilogue epiloguePhase; rfl) rfl (by decide) (by decide) (st_overrun h)
+    (by unfold sEpilogue epiloguePhase; rfl) rfl (by decide) (by decide) (st_oocPure h)
     (t_epilogue ir _ hf hk h.small) (r_epilogue ir _ hf hk).tab.cb
-    (inside_before h (st_overrun h).tab.wf ((r_epilogue ir _ hf hk).tab.cb.trans
-      ((r_faultShared ir _ hf hk).tab.cb.trans (r_oocPure ir _ hf hk).tab.cb)))
+    (inside_before h (st_oocPure h).tab.wf ((r_epilogue ir _ hf hk).tab.cb.trans
+      (r_faultShared ir _ hf hk).tab.cb))
 
 /-- The shared fault dispatcher (`numSlots + 3`). -/
 theorem compiled_faultShared : LabelAt ir plan (ir.numSlots + 3) (sEpilogue ir (drvInp plan)).cb
-    (emitX64FaultShared (sEpilogue ir (drvInp plan)).cb (drvTargets ir (drvInp plan))) :=
+    (emitX64FaultShared (sEpilogue ir (drvInp plan)).cb (drvTargets ir (drvInp plan))
+      (drvTargets ir (drvInp plan)).epilogueTested) :=
   label_code h (k := 3) (tid := (drvTargets ir (drvInp plan)).faultShared)
-    (f := fun b => emitX64FaultShared b (drvTargets ir (drvInp plan)))
+    (f := fun b => emitX64FaultShared b (drvTargets ir (drvInp plan))
+      (drvTargets ir (drvInp plan)).epilogueTested)
     (by unfold sFaultShared faultSharedPhase; rfl) rfl (by decide) (by decide) (st_epilogue h)
     (t_faultShared ir _ hf hk h.small) (r_faultShared ir _ hf hk).tab.cb
-    (inside_before h (st_epilogue h).tab.wf ((r_faultShared ir _ hf hk).tab.cb.trans
-      (r_oocPure ir _ hf hk).tab.cb))
+    (inside_before h (st_epilogue h).tab.wf (r_faultShared ir _ hf hk).tab.cb)
 
 /-- The window-table refresh (`numSlots + 18`). -/
-theorem compiled_refresh : LabelAt ir plan (ir.numSlots + 18) (sOocPure ir (drvInp plan)).cb
-    (emitRet (emitX64InitRegionTables ir.version plan.cfg (sOocPure ir (drvInp plan)).cb rdi
+theorem compiled_refresh : LabelAt ir plan (ir.numSlots + 18) (sFaultShared ir (drvInp plan)).cb
+    (emitRet (emitX64InitRegionTables ir.version plan.cfg (sFaultShared ir (drvInp plan)).cb rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) :=
   label_code h (k := 18) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
     (f := fun b => emitRet (emitX64InitRegionTables ir.version plan.cfg b rdi frameOffRoWinTbl
       frameOffWrWinTbl rsi))
-    (by unfold sRefresh refreshPhase; rfl) rfl (by decide) (by decide) (st_oocPure h)
+    (by unfold sRefresh refreshPhase; rfl) rfl (by decide) (by decide) (st_faultShared h)
     (t_refresh ir _ hf hk h.small) (r_refresh ir _ hf hk).tab.cb (inside_refresh h)
 
 /-- The load translation helper (`numSlots + 1`). -/
@@ -246,144 +272,73 @@ theorem compiled_translateStore : LabelAt ir plan (ir.numSlots + 2) (sLoad ir (d
   haveI := grew_extFast_push true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16)
   infer_instance
 
-/-- The syscall trampoline and what stands in front of it (`numSlots + 8`), when the program has syscalls. -/
+/-- The syscall trampoline and what stands in front of it (`numSlots + 8`), with `emitSyscallOoc`
+    emitted immediately before the label, when the program has syscalls. -/
 theorem compiled_syscallTramp (hsys : plan.hasSyscalls = true) :
-    LabelAt ir plan (ir.numSlots + 8) (sStore ir (drvInp plan)).cb
-      (emitX64SyscallTramp (emitSyscallFront plan.cfg (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)))
+    LabelAt ir plan (ir.numSlots + 8)
+      (emitSyscallOoc (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)))
+      (emitX64SyscallTramp
+        (emitSyscallFront plan.cfg
+          (emitSyscallOoc (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)))
+          (drvTargets ir (drvInp plan)))
         (drvTargets ir (drvInp plan))) := by
   have T := t_syscall ir (drvInp plan) hf hk h.small
-  have e : sSyscall ir (drvInp plan) = ((sStore ir (drvInp plan)).markTargetHere
-      (drvTargets ir (drvInp plan)).syscallTramp).withCb fun b =>
-        emitX64SyscallTramp (emitSyscallFront plan.cfg b (drvTargets ir (drvInp plan))) (drvTargets ir (drvInp plan)) := by
-    unfold sSyscall syscallPhase; exact ite_eq_left hsys
-  refine label_code h (k := 8) (f := fun b => emitX64SyscallTramp (emitSyscallFront plan.cfg b (drvTargets ir (drvInp plan)))
+  have hsys' : (drvInp plan).info.hasSyscalls = true := hsys
+  have hS0 : Stage ir (drvInp plan)
+      ((sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan))) := by
+    have r0 : Reach (fun _ => False) (sStore ir (drvInp plan))
+        ((sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan))) :=
+      (Reach.refl _ _).code _ (fun _ => inferInstance)
+    have g1 : Grew ((sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan))).cb
+        (sSyscall ir (drvInp plan)).cb := by
+      unfold sSyscall syscallPhase
+      rw [ite_eq_left hsys']
+      infer_instance
+    exact (st_store h).next ir _ r0 (Nat.lt_of_le_of_lt (g1.trans T.reach.tab.cb).le h.small.2)
+  have e : sSyscall ir (drvInp plan) =
+      (((sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan))).markTargetHere
+        (drvTargets ir (drvInp plan)).syscallTramp).withCb fun b =>
+          emitX64SyscallTramp (emitSyscallFront plan.cfg b (drvTargets ir (drvInp plan)))
+            (drvTargets ir (drvInp plan)) := by
+    unfold sSyscall syscallPhase; exact ite_eq_left hsys'
+  have hg : Grew ((sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan))).cb
+      (sSyscall ir (drvInp plan)).cb := by
+    rw [e]; infer_instance
+  refine label_code h (k := 8)
+    (s := (sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan)))
+    (f := fun b => emitX64SyscallTramp (emitSyscallFront plan.cfg b (drvTargets ir (drvInp plan)))
       (drvTargets ir (drvInp plan)))
-    e rfl (by decide) (by decide) (st_store h) T (r_syscall ir _ hf hk).tab.cb ?_
+    e rfl (by decide) (by decide) hS0 T hg ?_
   have T' := T.reach.tab.cb
   rw [e, withCb_cb, markTargetHere_cb] at T'
-  by_cases hg : plan.cfg.enableStackFrameGaps = true
-  · refine inside_first h (st_store h).tab.wf (push64_fixups _ rcx) (push64_lt _ rcx) (Grew.trans ?_ T')
-    unfold emitSyscallFront
-    rw [ite_eq_left hg]
-    unfold emitX64SyscallTramp; dsimp only; infer_instance
-  · refine inside_first h (st_store h).tab.wf (b₁ := emitX64List (sStore ir (drvInp plan)).cb (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16)) rfl ?_ (Grew.trans ?_ T')
-    · rw [emitX64List_bytes, CodeBuf.pushBytes_size]
-      have : 0 < ((Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16).map byteToU8).length := by decide
-      omega
-    · unfold emitSyscallFront
-      rw [ite_eq_right hg]
-      have g : Grew (emitX64List (sStore ir (drvInp plan)).cb (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16))
-          (X64MemRoutine.emitX64MemFront (sStore ir (drvInp plan)).cb
+  have hw0 := hS0.tab.wf
+  generalize ((sStore ir (drvInp plan)).withCb fun b => emitSyscallOoc b (drvTargets ir (drvInp plan))).cb = b0 at hw0 T' ⊢
+  refine inside_first h hw0 (b₁ := emitTest64rr b0 x64Cu x64Cu)
+    (by rcases b0 with ⟨_, _, _⟩; rfl) ?_ (Grew.trans ?_ T')
+  · rcases b0 with ⟨bs, _, _⟩
+    change bs.size < (((bs.push _).push _).push _).size
+    simp only [ByteArray.size_push]; omega
+  · unfold emitSyscallFront
+    split
+    · infer_instance
+    · haveI : Grew (emitTest64rr b0 x64Cu x64Cu)
+          (X64MemRoutine.emitX64MemFront (emitJccRel8 (emitTest64rr b0 x64Cu x64Cu) .s (-14))
             (drvTargets ir (drvInp plan)).winExtLoad (drvTargets ir (drvInp plan)).winExtStore
             (drvTargets ir (drvInp plan)).translateLoad) :=
-        front_first _ _ _ _
+        Grew.trans inferInstance (grew_pieces3 _ _ _ _ _)
       infer_instance
-
-/-- The unpacking code in front of a wide cold entry. -/
-def unpackCode (b : CodeBuf) : CodeBuf :=
-  emitAlu32ri32 (emitShift32imm (emitMov32rr b rcx rdx) .shr rcx 22) .and rdx 0x3fffff
-
-omit h in
-theorem unpack_cb (st : EmitState) (short wide : UInt32) :
-    (unpackColdArgs st short wide).cb = unpackCode st.cb := by
-  unfold unpackColdArgs
-  dsimp only
-  rw [markTargetHere_cb, withCb_cb, markTargetHere_cb]; rfl
-
-omit h in
-instance grew_unpackCode {b₀ : CodeBuf} (b : CodeBuf) [Grew b₀ b] : Grew b₀ (unpackCode b) := by
-  unfold unpackCode; infer_instance
-
-omit h in
-/-- Both labels of an unpacking entry. -/
-theorem unpack_bind {s : EmitState} {short wide : UInt32} (hs : s.targets.skip = 0)
-    (hne : wide.toNat ≠ short.toNat) (h1 : short.toNat < s.targetOffs.size)
-    (h2 : wide.toNat < s.targetOffs.size) :
-    (unpackColdArgs s short wide).targetOffs.size = s.targetOffs.size ∧
-    (unpackColdArgs s short wide).targetOffs[short.toNat]! = s.cb.bytes.size.toUInt32 ∧
-    (unpackColdArgs s short wide).targetOffs[wide.toNat]! =
-      (unpackCode s.cb).bytes.size.toUInt32 := by
-  unfold unpackColdArgs
-  dsimp only
-  generalize hm : (s.markTargetHere short).withCb _ = m
-  have m1 : m.targetOffs = (s.markTargetHere short).targetOffs := by rw [← hm, withCb_tasks]
-  have m2 : m.targets.skip = 0 := by
-    rw [← hm, withCb_tasks, markTargetHere_targets]; exact hs
-  have m3 : m.cb = unpackCode s.cb := by rw [← hm, withCb_cb, markTargetHere_cb]; rfl
-  have m4 : m.targetOffs.size = s.targetOffs.size := by rw [m1, mark_size]
-  refine ⟨by rw [mark_size, m4], ?_, ?_⟩
-  · rw [mark_offs _ _ m2, set!_get!_ne _ hne, m1, mark_get hs h1]
-  · rw [mark_get m2 (by rw [m4]; exact h2), m3]
-
-/-- The pure out-of-compute stub, entered with packed arguments (`numSlots + 5`). -/
-theorem compiled_oocPureShared : LabelAt ir plan (ir.numSlots + 5)
-    (sFaultShared ir (drvInp plan)).cb
-    (emitX64OocPureShared (unpackCode (sFaultShared ir (drvInp plan)).cb)
-      (drvTargets ir (drvInp plan))) := by
-  have L := label_phase h (k := 5) (by decide) (by decide) (st_faultShared h)
-    (t_oocPure ir _ hf hk h.small) (r_oocPure ir _ hf hk).tab.cb (fun hs hlt => by
-      have hb := (st_faultShared h).base
-      have hw := fixed_toNat ir (drvInp plan) hf (k := 6) (by decide)
-      have hv := fixed_toNat ir (drvInp plan) hf (k := 5) (by decide)
-      have B := unpack_bind (short := (ir.numSlots + 5).toUInt32)
-        (wide := (ir.numSlots + 6).toUInt32) hs (by omega) hlt
-        (by unfold fixedIds at hb; omega)
-      have e : (sOocPure ir (drvInp plan)).targetOffs =
-          (unpackColdArgs (sFaultShared ir (drvInp plan)) (ir.numSlots + 5).toUInt32
-            (ir.numSlots + 6).toUInt32).targetOffs := by
-        unfold sOocPure oocPurePhase; rw [withCb_tasks]; rfl
-      rw [e]
-      exact ⟨B.1, B.2.1⟩)
-    (inside_before h (st_faultShared h).tab.wf (r_oocPure ir _ hf hk).tab.cb)
-  unfold sOocPure oocPurePhase at L
-  rwa [withCb_cb, unpack_cb] at L
-
-/-- The pure out-of-compute stub with full-width arguments (`numSlots + 6`). -/
-theorem compiled_oocPureWide : LabelAt ir plan (ir.numSlots + 6)
-    (unpackCode (sFaultShared ir (drvInp plan)).cb)
-    (emitX64OocPureShared (unpackCode (sFaultShared ir (drvInp plan)).cb)
-      (drvTargets ir (drvInp plan))) := by
-  have hb := (st_faultShared h).base
-  have hn6 := fixed_toNat ir (drvInp plan) hf (k := 6) (by decide)
-  have hn5 := fixed_toNat ir (drvInp plan) hf (k := 5) (by decide)
-  have T := t_oocPure ir (drvInp plan) hf hk h.small
-  have hcb : (sOocPure ir (drvInp plan)).cb = emitX64OocPureShared
-      (unpackCode (sFaultShared ir (drvInp plan)).cb) (drvTargets ir (drvInp plan)) := by
-    unfold sOocPure oocPurePhase; rw [withCb_cb, unpack_cb]
-  have hg : Grew (unpackCode (sFaultShared ir (drvInp plan)).cb)
-      (sOocPure ir (drvInp plan)).cb := by rw [hcb]; infer_instance
-  have hgu : Grew (sFaultShared ir (drvInp plan)).cb
-      (unpackCode (sFaultShared ir (drvInp plan)).cb) := inferInstance
-  have hw := (hgu.ext (Nat.lt_of_le_of_lt (hg.trans T.reach.tab.cb).le h.small.2)
-    (st_faultShared h).tab.wf).2
-  have B := unpack_bind (s := sFaultShared ir (drvInp plan))
-    (short := (ir.numSlots + 5).toUInt32) (wide := (ir.numSlots + 6).toUInt32)
-    (st_faultShared h).skip (by omega) (by unfold fixedIds at hb; omega)
-    (by unfold fixedIds at hb; omega)
-  have hsz : (sOocPure ir (drvInp plan)).targetOffs =
-      (unpackColdArgs (sFaultShared ir (drvInp plan)) (ir.numSlots + 5).toUInt32
-        (ir.numSlots + 6).toUInt32).targetOffs := by
-    unfold sOocPure oocPurePhase; rw [withCb_tasks]; rfl
-  have hlt : ir.numSlots + 6 < (sOocPure ir (drvInp plan)).targetOffs.size := by
-    rw [hsz, B.1]; unfold fixedIds at hb; omega
-  rw [← hcb]
-  refine label_mk h hw hg T.reach.tab.cb (Nat.lt_of_lt_of_le hlt T.reach.tab.size) ?_
-    (Or.inl (Nat.le_add_right _ _)) fun e => by rw [e]; exact inside_before h hw hg
-  rw [tail_keep T hlt (not_at_ne (by decide)), hsz]
-  have := B.2.2
-  rwa [hn6] at this
 
 end Helpers
 
 #trjitt_verify_axioms compiled_overrun
+#trjitt_verify_axioms compiled_epilogueTested
+#trjitt_verify_axioms compiled_oocPureShared
 #trjitt_verify_axioms compiled_epilogue
 #trjitt_verify_axioms compiled_faultShared
 #trjitt_verify_axioms compiled_refresh
 #trjitt_verify_axioms compiled_translateLoad
 #trjitt_verify_axioms compiled_translateStore
 #trjitt_verify_axioms compiled_syscallTramp
-#trjitt_verify_axioms compiled_oocPureShared
-#trjitt_verify_axioms compiled_oocPureWide
 
 end Compiled
 

@@ -228,14 +228,14 @@ def rtSteps : List (UInt32 × (EmitState → EmitState)) :=
       emitX64TranslateHelper ir.version ir.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
         (some rtT.refreshWinTables)),
    (rtT.syscallTramp, fun st => st.withCb fun b => emitX64SyscallTramp b rtT),
-   (probeId 0 false .b1, fun st => emitSingleton st false MemWidth.b1.bytes.toUInt32),
-   (probeId 0 false .b2, fun st => emitSingleton st false MemWidth.b2.bytes.toUInt32),
-   (probeId 0 false .b4, fun st => emitSingleton st false MemWidth.b4.bytes.toUInt32),
-   (probeId 0 false .b8, fun st => emitSingleton st false MemWidth.b8.bytes.toUInt32),
-   (probeId 0 true .b1, fun st => emitSingleton st true MemWidth.b1.bytes.toUInt32),
-   (probeId 0 true .b2, fun st => emitSingleton st true MemWidth.b2.bytes.toUInt32),
-   (probeId 0 true .b4, fun st => emitSingleton st true MemWidth.b4.bytes.toUInt32),
-   (probeId 0 true .b8, fun st => emitSingleton st true MemWidth.b8.bytes.toUInt32),
+   (probeId 0 false .b1, fun st => emitSingleton st false MemWidth.b1.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 false .b2, fun st => emitSingleton st false MemWidth.b2.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 false .b4, fun st => emitSingleton st false MemWidth.b4.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 false .b8, fun st => emitSingleton st false MemWidth.b8.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 true .b1, fun st => emitSingleton st true MemWidth.b1.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 true .b2, fun st => emitSingleton st true MemWidth.b2.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 true .b4, fun st => emitSingleton st true MemWidth.b4.bytes.toUInt32 rtT.epilogueCommon 0),
+   (probeId 0 true .b8, fun st => emitSingleton st true MemWidth.b8.bytes.toUInt32 rtT.epilogueCommon 0),
    (rtT.coldOocStepShared, fun st => st.withCb fun b =>
       X64ColdStepper.emitX64ResolveWindowExtHelper false
         (emitX64ExtFast false b (frameOffCtx + 24))),
@@ -356,18 +356,18 @@ def singletonFault (epilogue : UInt32) (write : Bool) (span : UInt32) (b : CodeB
   emitJmpFixup (emitMov32ri b rax ExitCode.accessViolation.toUInt32) epilogue
 
 theorem emitSingleton_eq (write : Bool) (span : UInt32) (st : EmitState) (h : st.targets = rtT) :
-    emitSingleton st write span =
+    emitSingleton st write span rtT.epilogueCommon 0 =
       twoLabels (fun miss _ => singletonHit write span miss)
         (fun _ fault => singletonMiss write (if write then rtT.translateStore else rtT.translateLoad)
           span fault)
         (fun _ _ => singletonFault rtT.epilogueCommon write span) st := by
-  unfold emitSingleton twoLabels
+  unfold emitSingleton twoLabels singletonHit singletonMiss singletonFault
   dsimp only
   rw [allocTarget_targets, allocTarget_targets, h]
-  rfl
+  simp only [show ((0 : UInt32) == 0) = true from rfl, ↓reduceIte]
 
 theorem stageBody_emitSingleton (write : Bool) (span : UInt32) :
-    StageBody (fun st => emitSingleton st write span) :=
+    StageBody (fun st => emitSingleton st write span rtT.epilogueCommon 0) :=
   (StageBody.two _ _ _).congr fun st hok => emitSingleton_eq write span st hok.targets
 
 /-- The three pieces of a run probe: the table lookup, the external resolver, the retreat to
@@ -439,14 +439,14 @@ theorem rtSteps_ok (hp : PatchingHelpersAppend) :
     ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.translate _ _ _ _ _)⟩,
     ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.translate _ _ _ _ _)⟩,
     ⟨by decide, .code fun b => hp.syscallTramp b _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
-    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
+    ⟨by decide, stageBody_emitSingleton _ _, fun st => appends_emitSingleton _ _ _ _ _⟩,
     ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.resolveExt _ _)⟩,
     ⟨by decide, .code fun b => (hp.extFast _ b _).trans (hp.resolveExt _ _)⟩,
     ⟨by decide, stageBody_emitRunProbe _, fun st => appends_emitRunProbe _ _⟩,

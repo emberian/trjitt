@@ -24,7 +24,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## The far side of a syscall -/
@@ -192,7 +191,7 @@ theorem keep_word (hwf : AbiWf a) {q : Nat} {s0 s : State}
   omega
 
 /-- **A continuing syscall is between slots again**, with the regions where the host put them. -/
-theorem between_of_farSide {q kS kR refund : Nat} {s0 t s : State} {HL' : HostLayout}
+theorem between_of_farSide {q kS kR : Nat} {refund : Int} {s0 t s : State} {HL' : HostLayout}
     {vm' : VmState} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth)
@@ -266,7 +265,7 @@ theorem between_of_farSide {q kS kR refund : Nat} {s0 t s : State} {HL' : HostLa
     rw [k2]; exact hd0
 
 /-- **A halting syscall stands at the epilogue** with the handler's final guest state. -/
-theorem epilogueEntry_of_farSide {q kS refund : Nat} {s0 t s : State} {HL' : HostLayout}
+theorem epilogueEntry_of_farSide {q kS : Nat} {refund : Int} {s0 t s : State} {HL' : HostLayout}
     {vm' : VmState} {ec : ExitCode} {w : BitVec 32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (himg : img.size ≤ a.codeLen)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)

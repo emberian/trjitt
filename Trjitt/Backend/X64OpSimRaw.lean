@@ -60,15 +60,24 @@ theorem reg_step {ms : X64Arch.MachineState} {off off' : Nat} {r : X64Reg} {v : 
   rw [ht.gpr, gprs_get_set_ne _ (h3 i)]
   exact hsim.2.2 i
 
+theorem int32_int {k : Int} (h : k.natAbs < 2 ^ 31) :
+    (Int32.ofInt k).toBitVec.signExtend 64 = BitVec.ofInt 64 k := by
+  have h32 : (Int32.ofInt k).toBitVec.toInt = k := by
+    change (BitVec.ofInt 32 k).toInt = k
+    rw [BitVec.toInt_ofInt]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  rw [← BitVec.ofInt_toInt (x := (Int32.ofInt k).toBitVec.signExtend 64),
+      BitVec.toInt_signExtend_of_le (by decide), h32]
+
 theorem int32_nat {k : Nat} (h : k < 2 ^ 31) :
     (Int32.ofInt k).toBitVec.signExtend 64 = BitVec.ofNat 64 k :=
   int32_ofNat_lt31_sext64 k h
 
 /-- `add r15, k` or `sub r15, k` when `k ≠ 0`, nothing otherwise. -/
-def emitMeter (b : CodeBuf) (op : X64AluOp) (k : Nat) : CodeBuf :=
+def emitMeter (b : CodeBuf) (op : X64AluOp) (k : Int) : CodeBuf :=
   if k == 0 then b else emitAlu64ri32 b op x64Cu (Int32.ofInt k)
 
-theorem meter_ext (b : CodeBuf) (op : X64AluOp) (k : Nat) :
+theorem meter_ext (b : CodeBuf) (op : X64AluOp) (k : Int) :
     X64Ext b (emitMeter b op k) ∧ (emitMeter b op k).fixups = b.fixups := by
   unfold emitMeter
   split
@@ -76,8 +85,8 @@ theorem meter_ext (b : CodeBuf) (op : X64AluOp) (k : Nat) :
   · exact ⟨X64Ext.of_pure (by rw [emitAlu64ri32_bytes]; exact CodeBuf.isPrefix_pushBytes _ _) rfl, rfl⟩
 
 /-- The meter moves by `k` and nothing else changes. -/
-theorem meter_run {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {op : X64AluOp} {k : Nat}
-    {ms : X64Arch.MachineState} (hop : op = .add ∨ op = .sub) (hk : k < 2 ^ 31)
+theorem meter_run {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {op : X64AluOp} {k : Int}
+    {ms : X64Arch.MachineState} (hop : op = .add ∨ op = .sub) (hk : k.natAbs < 2 ^ 31)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hsim : X64SimRel st.vm ms.1)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (ext : X64Ext (emitMeter b op k) cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
@@ -86,8 +95,8 @@ theorem meter_run {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {op : X6
       MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64SimRel st.vm mt.1 ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
         (x64RemapOff cb offs (emitMeter b op k).bytes.size) mt.1 ∧
-      mt.1.cpu.gpr.get x64Cu = (if op = .add then ms.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 k
-        else ms.1.cpu.gpr.get x64Cu - BitVec.ofNat 64 k) ∧
+      mt.1.cpu.gpr.get x64Cu = (if op = .add then ms.1.cpu.gpr.get x64Cu + BitVec.ofInt 64 k
+        else ms.1.cpu.gpr.get x64Cu - BitVec.ofInt 64 k) ∧
       Keep [x64Cu] ms.1.cpu.gpr mt.1.cpu.gpr ∧ mt.1.cpu.vec = ms.1.cpu.vec := by
   by_cases h0 : (k == 0) = true
   · have hk0 : k = 0 := beq_iff_eq.mp h0
@@ -106,19 +115,19 @@ theorem meter_run {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {op : X6
     have hcu : ∀ i : Fin 10, x64Cu ≠ hostReg i := fun i => (hostReg_ne_x64Cu i).symm
     rcases hop with rfl | rfl
     · obtain ⟨mt, g1, g2, g3, g4, g5, g6⟩ := reg_step (a := a) (r := x64Cu)
-        (v := ms.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 k) hI hsim hat (by decide) (by decide) hcu
+        (v := ms.1.cpu.gpr.get x64Cu + BitVec.ofInt 64 k) hI hsim hat (by decide) (by decide) hcu
         (fun s' hs _ he => by
           subst he
           refine (K.add64ri hs x64Cu (Int32.ofInt k) _ hc rfl).mono fun t ht => ?_
-          rw [int32_nat hk] at ht; exact ⟨_, _, ht⟩)
+          rw [int32_int hk] at ht; exact ⟨_, _, ht⟩)
       exact ⟨1, mt, g1, g2, g3, g4, by rw [g5, gprs_get_set_self, ite_eq_left rfl],
         by rw [g5]; exact keep_set _ _ _, g6⟩
     · obtain ⟨mt, g1, g2, g3, g4, g5, g6⟩ := reg_step (a := a) (r := x64Cu)
-        (v := ms.1.cpu.gpr.get x64Cu - BitVec.ofNat 64 k) hI hsim hat (by decide) (by decide) hcu
+        (v := ms.1.cpu.gpr.get x64Cu - BitVec.ofInt 64 k) hI hsim hat (by decide) (by decide) hcu
         (fun s' hs _ he => by
           subst he
           refine (K.sub64ri hs x64Cu (Int32.ofInt k) _ hc rfl).mono fun t ht => ?_
-          rw [int32_nat hk] at ht; exact ⟨_, _, ht⟩)
+          rw [int32_int hk] at ht; exact ⟨_, _, ht⟩)
       exact ⟨1, mt, g1, g2, g3, g4, by rw [g5, gprs_get_set_self, ite_eq_right (by decide)],
         by rw [g5]; exact keep_set _ _ _, g6⟩
 
@@ -197,7 +206,7 @@ structure Targets (env : HostEnv) (cb : CodeBuf) (offs : Array UInt32) (tid tl a
 section Slots
 
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-  {H : HostCallContract ver a.profile env sys} {HL : HostLayout} {L : X64Site} {top n : Nat}
+  {H : HostCallContract ver a.profile env sys} {HL : HostLayout} {L : X64Site} {top : Nat} {n : Int}
   {st : PackedIrState} {ms : X64Arch.MachineState} {ir : PackedIrProg} {g : HostSide}
   {b cb : CodeBuf} {offs : Array UInt32} {tid tl av : UInt32} {w0 w1 : Bool}
 
@@ -312,16 +321,16 @@ theorem sim_ldx {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16}
 
 /-- What `emitX64Op` writes for a raw store around the access `siteBuf`: give back the debit of
     the rest of the block, the access, take the debit again, reload the second window. -/
-def storeBuf (b : CodeBuf) (n : Nat) (w : MemWidth) (dst : Sbpf.Reg) (disp : Int32)
+def storeBuf (b : CodeBuf) (n : Int) (w : MemWidth) (dst : Sbpf.Reg) (disp : Int32)
     (tail : List Byte) (tl av : UInt32) (w0 w1 : Bool) : CodeBuf :=
   reloadWindows (emitMeter (siteBuf (emitMeter b .add n) w dst disp tail tl av) .sub n)
     false true w0 w1
 
 /-- **A raw store**, for a tail that stores `v` through `rax`. -/
 theorem sim_store {w : MemWidth} {dst : Sbpf.Reg} {disp : Int32} {tail : List Byte} {v : UInt64}
-    (hdst : dst.toNat < 11) (hn : n < 2 ^ 31)
+    {n β : Int} (hdst : dst.toNat < 11) (hn : n.natAbs < 2 ^ 31)
     (hI : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1)
-    (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (hrel : X64Boundary ms.1 st (n + 1 + β)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (storeBuf b n w dst disp tail tl av w0 w1) cb)
     (T : Targets env cb offs tid tl av)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
@@ -330,24 +339,26 @@ theorem sim_store {w : MemWidth} {dst : Sbpf.Reg} {disp : Int32} {tail : List By
       (x64RemapOff cb offs offs[tl.toNat]!.toNat))
     (tailRun : ∀ (off2 : Nat) (HL' : HostLayout) (m' : GuestMem) (sp : HostSpan) (o : Nat)
       (m2 : X64Arch.MachineState), MemInv ver ir.cfg a.profile.feat env HL' L top st m2.1 →
-      X64Boundary m2.1 st (0 + 1) →
+      X64Boundary m2.1 st (β + 1) →
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 off2 m2.1 →
       X64BytesAt (finalizeX64CodeBuf cb offs tid).1 off2 (tail.map byteToU8) →
       m2.1.cpu.gpr.get rax = Addr.add sp.base o →
       StoreSite ver a.profile.feat env HL' st.vm.mem m' sp o w v m2.1 →
       stepPackedIr ir sys st = .cont (storedTo st m') →
       SlotStep a (MemEff ver ir.cfg a.profile.feat env HL' L top [rcx]) env.code.base
-        (finalizeX64CodeBuf cb offs tid).1 ir sys st m2 0 (st.vm.pc + 1) (off2 + tail.length))
+        (finalizeX64CodeBuf cb offs tid).1 ir sys st m2 β (st.vm.pc + 1) (off2 + tail.length))
     (ok : ∀ m', st.vm.mem.storeWithCfg ir.cfg w (guestAddr st dst disp) v = some m' →
       stepPackedIr ir sys st = .cont (storedTo st m'))
     {vmF : VmState} (hregs : vmF.regs = st.vm.regs) (hcuF : vmF.cu = st.vm.cu - 1)
     (bad : st.vm.mem.storeWithCfg ir.cfg w (guestAddr st dst disp) v = none →
       stepPackedIr ir sys st = .halt .accessViolation vmF) :
     OSlotStep a H (RawEff ver ir.cfg a.profile.feat env L top w1 [rax, rcx, x64Cu])
-        (finalizeX64CodeBuf cb offs tid).1 ir st ms g n (st.vm.pc + 1)
+        (finalizeX64CodeBuf cb offs tid).1 ir st ms g (n + β) (st.vm.pc + 1)
         (x64RemapOff cb offs (storeBuf b n w dst disp tail tl av w0 w1).bytes.size) ∨
     MemTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g vmF
-      (guestAddr st dst disp) 0 (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
+      (guestAddr st dst disp) β (x64RemapOff cb offs offs[av.toNat]!.toNat) ∨
+    MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 st ms g (β + 1)
+      (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
   unfold storeBuf at ext ⊢
   have e3 := (reload_ext (emitMeter (siteBuf (emitMeter b .add n) w dst disp tail tl av) .sub n)
     w0 w1).1.trans ext
@@ -366,16 +377,15 @@ theorem sim_store {w : MemWidth} {dst : Sbpf.Reg} {disp : Int32} {tail : List By
   obtain ⟨k1, m1, run1, hI1, hsim1, hat1, hcu1, hk1, hv1⟩ :=
     meter_run (tid := tid) (Or.inl rfl) hn hI hrel.1 hw wf e1 hat
   rw [ite_eq_left rfl, hrel.2] at hcu1
-  have hrel1 : X64Boundary m1.1 st (0 + 1) := by
+  have hrel1 : X64Boundary m1.1 st (β + 1) := by
     refine ⟨hsim1, hcu1.trans ?_⟩
-    rw [BitVec.ofNat_add, Nat.zero_add, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.neg_add]
-    rw [BitVec.sub_eq_add_neg, BitVec.add_comm (-BitVec.ofNat 64 n), ← BitVec.add_assoc,
-      BitVec.add_assoc, BitVec.add_comm (-BitVec.ofNat 64 n), BitVec.add_right_neg, BitVec.add_zero]
-  have h := sim_slowStore (H := H) (g := g) hdst hI1 hrel1 hat1 P hT
+    rw [show n + 1 + β = (β + 1) + n by omega, BitVec.ofInt_add, ← BitVec.sub_sub,
+      BitVec.sub_add_cancel]
+  have h := sim_slowStore (H := H) (g := g) (n := β) hdst hI1 hrel1 hat1 P hT
     (fun HL' m' sp o m2 i1 i2 i3 i4 i5 i6 => tailRun _ HL' m' sp o m2 i1 i2 i3
       (x64BytesAt_split P.site.hit).2 i4 i5 i6) ok hregs hcuF bad
   rw [he] at h
-  rcases h with h | h
+  rcases h with h | h | h
   · left
     refine then_reload (by simp) ?_ hwM wf ext
     obtain ⟨st', m2, k2, g1, g2, g3, g4, g5, run2, hrel2, hat2, ⟨HL', hI2⟩, hk2, x5, x6⟩ := h
@@ -385,17 +395,21 @@ theorem sim_store {w : MemWidth} {dst : Sbpf.Reg} {disp : Int32} {tail : List By
     refine ⟨st', m3, k1 + (k2 + k3), g1, g2, g3, g4, g5,
       (X64Arch.stepN_oracle_of_machine a H g run1).trans
         (run2.trans (X64Arch.stepN_oracle_of_machine a H g run3)),
-      ⟨hsim3, hcu3.trans (by simp)⟩, hat3, ⟨HL', hI3⟩, ?_,
+      ⟨hsim3, hcu3.trans ?_⟩, hat3, ⟨HL', hI3⟩, ?_,
       (xmmLo_of_vec hv3 5).trans (x5.trans (xmmLo_of_vec hv1 5)),
       (xmmLo_of_vec hv3 6).trans (x6.trans (xmmLo_of_vec hv1 6))⟩
-    exact (hk1.mono (by simp)).trans ((hk2.mono (by simp)).trans (hk3.mono (by simp)))
-  · right
+    · rw [BitVec.ofInt_add, BitVec.add_comm (BitVec.ofInt 64 n), ← BitVec.sub_sub]
+    · exact (hk1.mono (by simp)).trans ((hk2.mono (by simp)).trans (hk3.mono (by simp)))
+  · right; left
     obtain ⟨mt, k2, g1, run2, g3, g4, g5⟩ := h
     exact ⟨mt, k1 + k2, g1, (X64Arch.stepN_oracle_of_machine a H g run1).trans run2, g3, g4, g5⟩
+  · right; right
+    obtain ⟨mt, k2, run2, g2, g3, g4, g5⟩ := h
+    exact ⟨mt, k1 + k2, (X64Arch.stepN_oracle_of_machine a H g run1).trans run2, g2, g3, g4, g5⟩
 
 /-- The tail of a register store, from the landing with the pointer in `rax`. -/
 theorem storeReg_tail {HL' : HostLayout} {img : ByteArray} {m' : GuestMem} {sp : HostSpan}
-    {o off2 k : Nat} {w : MemWidth} {src : Sbpf.Reg} {m2 : X64Arch.MachineState}
+    {o off2 : Nat} {k : Int} {w : MemWidth} {src : Sbpf.Reg} {m2 : X64Arch.MachineState}
     (hsrc : src.toNat < 11) (hlen : img.size ≤ env.code.len)
     (hI : MemInv ver ir.cfg a.profile.feat env HL' L top st m2.1)
     (hrel : X64Boundary m2.1 st (k + 1))
@@ -439,7 +453,7 @@ theorem storeReg_tail {HL' : HostLayout} {img : ByteArray} {m' : GuestMem} {sp :
 
 /-- The tail of an immediate store. -/
 theorem storeImm_tail {HL' : HostLayout} {img : ByteArray} {m' : GuestMem} {sp : HostSpan}
-    {o off2 k : Nat} {w : MemWidth} {imm : Int32} {m2 : X64Arch.MachineState}
+    {o off2 : Nat} {k : Int} {w : MemWidth} {imm : Int32} {m2 : X64Arch.MachineState}
     (hlen : img.size ≤ env.code.len)
     (hI : MemInv ver ir.cfg a.profile.feat env HL' L top st m2.1)
     (hrel : X64Boundary m2.1 st (k + 1))
@@ -505,12 +519,12 @@ theorem storeImm_tail {HL' : HostLayout} {img : ByteArray} {m' : GuestMem} {sp :
   · exact gen hb S
 
 /-- **`stx`** at the bytes the emitter writes, the copy-on-write callback included. -/
-theorem sim_stx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16}
+theorem sim_stx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16} {n β : Int}
     (hop : ir.getSlot st.vm.pc = .stx w dst src off) (hdst : dst.toNat < 11) (hsrc : src.toNat < 11)
-    (hn : n < 2 ^ 31)
+    (hn : n.natAbs < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hI : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1)
-    (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (hrel : X64Boundary ms.1 st (n + 1 + β)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (storeBuf b n w dst (Int32.ofInt off.toInt) (storeRegTail w src) tl av w0 w1) cb)
     (T : Targets env cb offs tid tl av)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
@@ -518,13 +532,15 @@ theorem sim_stx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16}
     (hT : StoresAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     OSlotStep a H (RawEff ver ir.cfg a.profile.feat env L top w1 [rax, rcx, x64Cu])
-        (finalizeX64CodeBuf cb offs tid).1 ir st ms g n (st.vm.pc + 1)
+        (finalizeX64CodeBuf cb offs tid).1 ir st ms g (n + β) (st.vm.pc + 1)
         (x64RemapOff cb offs (storeBuf b n w dst (Int32.ofInt off.toInt) (storeRegTail w src) tl av
           w0 w1).bytes.size) ∨
     MemTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (storeFaultVm ir.cfg { st.vm with cu := st.vm.cu - 1 } w
         (st.vm.getReg dst + sextInt64 off.toInt))
-      (st.vm.getReg dst + sextInt64 off.toInt) 0 (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
+      (st.vm.getReg dst + sextInt64 off.toInt) β (x64RemapOff cb offs offs[av.toNat]!.toNat) ∨
+    MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 st ms g (β + 1)
+      (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
   have h := sim_store (H := H) (sys := sys) (g := g) (w0 := w0) (w1 := w1) (v := st.vm.getReg src)
     hdst hn hI hrel hw wf ext T hat hT
     (fun off2 HL' m' sp o m2 i1 i2 i3 i4 i5 i6 i7 => storeReg_tail hsrc T.len i1 i2 i3 i4 i5 i6 i7)
@@ -535,11 +551,11 @@ theorem sim_stx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16}
   rwa [guestAddr_off] at h
 
 /-- **`stImm`** at the bytes the emitter writes. -/
-theorem sim_stImm {w : MemWidth} {dst : Sbpf.Reg} {off : Int16} {imm : Int32}
-    (hop : ir.getSlot st.vm.pc = .stImm w dst off imm) (hdst : dst.toNat < 11) (hn : n < 2 ^ 31)
+theorem sim_stImm {w : MemWidth} {dst : Sbpf.Reg} {off : Int16} {imm : Int32} {n β : Int}
+    (hop : ir.getSlot st.vm.pc = .stImm w dst off imm) (hdst : dst.toNat < 11) (hn : n.natAbs < 2 ^ 31)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hI : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1)
-    (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (hrel : X64Boundary ms.1 st (n + 1 + β)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (storeBuf b n w dst (Int32.ofInt off.toInt) (storeImmTail w imm) tl av w0 w1) cb)
     (T : Targets env cb offs tid tl av)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
@@ -547,13 +563,15 @@ theorem sim_stImm {w : MemWidth} {dst : Sbpf.Reg} {off : Int16} {imm : Int32}
     (hT : StoresAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     OSlotStep a H (RawEff ver ir.cfg a.profile.feat env L top w1 [rax, rcx, x64Cu])
-        (finalizeX64CodeBuf cb offs tid).1 ir st ms g n (st.vm.pc + 1)
+        (finalizeX64CodeBuf cb offs tid).1 ir st ms g (n + β) (st.vm.pc + 1)
         (x64RemapOff cb offs (storeBuf b n w dst (Int32.ofInt off.toInt) (storeImmTail w imm) tl av
           w0 w1).bytes.size) ∨
     MemTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (storeFaultVm ir.cfg { st.vm with cu := st.vm.cu - 1 } w
         (st.vm.getReg dst + sextInt64 off.toInt))
-      (st.vm.getReg dst + sextInt64 off.toInt) 0 (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
+      (st.vm.getReg dst + sextInt64 off.toInt) β (x64RemapOff cb offs offs[av.toNat]!.toNat) ∨
+    MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 st ms g (β + 1)
+      (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
   have h := sim_store (H := H) (sys := sys) (g := g) (w0 := w0) (w1 := w1) (v := sext32To64 imm)
     hdst hn hI hrel hw wf ext T hat hT
     (fun off2 HL' m' sp o m2 i1 i2 i3 i4 i5 i6 i7 => storeImm_tail T.len i1 i2 i3 i4 i5 i6 i7)
@@ -569,24 +587,24 @@ end Slots
 
 section Emitted
 
-variable {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf} {pc bmax cuB : Nat}
+variable {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf} {pc : Nat} {paid : Int} {cuB : Nat}
   {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)}
 
 /-- The debit of the rest of the block at a raw slot. -/
-abbrev restCu (bmax cuB : Nat) : Nat := bmax - min bmax (cuB + 1)
+abbrev restCu (paid : Int) (cuB : Nat) : Int := paid - (cuB + 1)
 
 theorem emitX64Op_ldx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16} :
-    emitX64Op ir plan ⟨tk, b⟩ pc (.ldx w dst src off) bmax cuB w0 w1 slow redirect =
-      let s := (EmitState.mk tk b).allocFaultStub pc.toUInt32 (restCu bmax cuB) .accessViolation
+    emitX64Op ir plan ⟨tk, b⟩ pc (.ldx w dst src off) paid cuB w0 w1 slow redirect =
+      let s := (EmitState.mk tk b).allocFaultStub pc.toUInt32 (restCu paid cuB) .accessViolation
         w.bytes.toUInt8 faultKindLoadAv
       ⟨s.1.toEmitTasks, reloadWindows (emitX64SlowLoad b w dst src off tk.targets.translateLoad s.2)
         false true w0 w1⟩ := rfl
 
 theorem emitX64Op_stx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16} :
-    emitX64Op ir plan ⟨tk, b⟩ pc (.stx w dst src off) bmax cuB w0 w1 slow redirect =
+    emitX64Op ir plan ⟨tk, b⟩ pc (.stx w dst src off) paid cuB w0 w1 slow redirect =
       let s := (EmitState.mk tk b).allocFaultStub pc.toUInt32 0 .accessViolation w.bytes.toUInt8
         faultKindStoreAv
-      ⟨s.1.toEmitTasks, storeBuf b (restCu bmax cuB) w dst (Int32.ofInt off.toInt)
+      ⟨s.1.toEmitTasks, storeBuf b (restCu paid cuB) w dst (Int32.ofInt off.toInt)
         (storeRegTail w src) tk.targets.translateStore s.2 w0 w1⟩ := by
   unfold storeBuf
   dsimp only
@@ -594,10 +612,10 @@ theorem emitX64Op_stx {w : MemWidth} {dst src : Sbpf.Reg} {off : Int16} :
   rfl
 
 theorem emitX64Op_stImm {w : MemWidth} {dst : Sbpf.Reg} {off : Int16} {imm : Int32} :
-    emitX64Op ir plan ⟨tk, b⟩ pc (.stImm w dst off imm) bmax cuB w0 w1 slow redirect =
+    emitX64Op ir plan ⟨tk, b⟩ pc (.stImm w dst off imm) paid cuB w0 w1 slow redirect =
       let s := (EmitState.mk tk b).allocFaultStub pc.toUInt32 0 .accessViolation w.bytes.toUInt8
         faultKindStoreAv
-      ⟨s.1.toEmitTasks, storeBuf b (restCu bmax cuB) w dst (Int32.ofInt off.toInt)
+      ⟨s.1.toEmitTasks, storeBuf b (restCu paid cuB) w dst (Int32.ofInt off.toInt)
         (storeImmTail w imm) tk.targets.translateStore s.2 w0 w1⟩ := by
   unfold storeBuf
   dsimp only

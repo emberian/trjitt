@@ -11,8 +11,8 @@ import Trjitt.Backend.GuestStep
 host for all of them: a continuing step takes zero host steps (`Doomed.cont`), and the halt takes
 the stub (`Doomed.halt`).
 
-`pure_doomed` shows it for the blocks `compileX64` sends to its pure out-of-compute stub
-(`isPureFixedSlotOocBlock`): entered with less than the block's charge, the guest halts `cu` slots
+`pure_doomed` shows it for the blocks the ARM64 backend sends to its pure out-of-compute stub (`Inner`):
+entered with less than the block's charge, the guest halts `cu` slots
 into the block with an empty meter. The stub reports exactly that pc and meter.
 
 One op of that class can fault: `fastFrameLoad`. A frame load that faults inside the funded
@@ -90,7 +90,7 @@ structure Advanced (st st' : PackedIrState) : Prop where
   cold : st'.coldMidBlock = false
   mem  : st'.vm.mem = st.vm.mem
 
-/-- The ops of `isPureFixedSlotOocBlock` that fall through to the next slot. The three 32-bit
+/-- The ops of such a block that fall through to the next slot. The three 32-bit
     ALU forms left out are ones no verified program lifts to (`OperandWf`). -/
 def Inner : IrOpView → Prop
   | .nop c => c ≤ 1

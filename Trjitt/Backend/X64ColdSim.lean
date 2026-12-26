@@ -284,19 +284,23 @@ theorem again_cold (P : ColdPlace a p) (hG : StackFacts p G) (C : CoreAt img off
 theorem word_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias k0 kD p G E) {prog : PackedIrProg}
     (hver : prog.version = ver) (hcfg : prog.cfg = cfg) {tok : Token} (ht : ColdTok ver tok) {st : PackedIrState}
     (hsz : 11 ≤ st.vm.regs.size) (hmd : md ≠ 1#64) {rp rp' i : Nat} (hr : RefAt img rp i rp')
-    (hT : TokAt img (off pool + 8 * i) tok) (hpos : ¬ st.vm.cu ≤ 0)
+    (hT : TokAt img (off pool + 8 * i) tok) (hpos : ¬ st.vm.cu ≤ 0) {β : Int} (hrng : -2 ^ 62 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β < 2 ^ 63)
+    (hmode : 1 < md.toNat ∨ β = 0)
     (h : Cold ver cfg arch.profile a img p G E HL st.vm.mem (regOf st.vm) st.vm.pc md rf cu (a.codeBase.add rp) (off (lid n 0)) s)
-    (hcu : backCu md rf cu = st.vm.cu.toBitVec) :
-    X64Arch.OReach arch H s (fun s' => match stepToken prog sys tok st false with
+    (hcu : backCu md rf cu = BitVec.ofInt 64 (st.vm.cu.toInt - β)) :
+    X64Arch.OReach arch H s (fun s' => (match stepToken prog sys tok st false with
       | .cont st' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' st'.vm.mem (regOf st'.vm)
           st'.vm.pc md (payRf md rf) (payCu md cu) (a.codeBase.add rp') (off (lid n 0)) s'
-      | .halt code vm => HaltRel a code vm s'
-      | _ => False) := by
+      | .halt code vm => Told a β code vm s'
+      | _ => False) ∨ Dead a (st.vm.cu.toInt - 1 - β) s') := by
+  have hpos1 : 1 ≤ st.vm.cu.toInt := Int64.lt_iff_toInt_lt.mp (Int64.not_le.mp hpos)
   have hfund : Funded md cu := by
     by_cases hm : 1 < md.toNat
     · exact Or.inl hm
     · refine Or.inr ⟨st.vm.cu, ?_, hpos⟩
-      rw [← hcu]; unfold backCu; rw [ite_eq_right hm]
+      rw [show st.vm.cu.toBitVec = BitVec.ofInt 64 (st.vm.cu.toInt - β) by
+        rw [hmode.resolve_left hm, Int.sub_zero]; exact BitVec.ofInt_toInt.symm, ← hcu]
+      unfold backCu; rw [ite_eq_right hm]
   have hW := hT.word
   refine X64Arch.OReach.trans (lift_exec (to_decode Rd.place Rd.core Rd.poolIn hr h hfund (fun _ => hmd) hW ht.opc_ne)) fun s1 h1 => ?_
   have hstep : stepToken prog sys tok st false =
@@ -310,109 +314,97 @@ theorem word_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
     rw [show (unpackColdWord nopTok.1).opc = coldOpcNop by rw [hf]] at h1
     rw [show decodeCold nopTok = .nop 1 by decide +kernel, nop_view prog sys hpos]
     refine lift_exec (ExecReach.trans (nop_step Rd.place Rd.stk Rd.core h hW h1) fun s2 h2 => ?_)
-    exact (again_cold Rd.place Rd.stk Rd.core hmd h2).mono fun s3 h3 => ⟨HL, rfl, h3⟩
+    exact (again_cold Rd.place Rd.stk Rd.core hmd h2).mono fun s3 h3 => .inl ⟨HL, rfl, h3⟩
   | @insn i tok hi he =>
     subst hver
     rw [decode_encodeColdInsn _ _ (hi.fits he) he]
-    refine X64Arch.OReach.trans (insn_step Rd rfl hcfg hi he (st := { st with coldMidBlock := false }) hsz false h hcu hT h1)
+    refine X64Arch.OReach.trans (insn_step Rd rfl hcfg hi he (st := { st with coldMidBlock := false }) hsz false h hpos1 hrng hcu hT h1)
       fun s2 h2 => ?_
     unfold Stepped at h2
+    rcases h2 with h2 | h2
+    rotate_left
+    · exact X64Arch.OReach.refl (.inr h2)
     split at h2
     · rename_i heq
       obtain ⟨HL', e, h2⟩ := h2
       rw [heq]
-      exact lift_exec ((again_cold Rd.place Rd.stk Rd.core hmd h2).mono fun s3 h3 => ⟨HL', e, h3⟩)
+      exact lift_exec ((again_cold Rd.place Rd.stk Rd.core hmd h2).mono fun s3 h3 => .inl ⟨HL', e, h3⟩)
     · rename_i heq
       rw [heq]
-      exact X64Arch.OReach.refl h2
+      exact X64Arch.OReach.refl (.inl h2)
     · exact h2.elim
 
 theorem back_pos {st : PackedIrState} {k : Nat} (h : ((k + 1 : Nat) : Int) ≤ st.vm.cu.toInt) : ¬ st.vm.cu ≤ 0 := by
   rw [Int64.le_iff_toInt_le, Int64.toInt_zero]; omega
 
-/-- What the words cost a deopt run's refund. -/
-def leftRf (md rf : BitVec 64) (k : Nat) : BitVec 64 := if 1 < md.toNat then rf - BitVec.ofNat 64 k else rf
+/-- **A run ended within the words `toks`**: the host refused the store of one of them, for which the meter had no unit left. -/
+def Cut (a : X64Abi) (p : PackedIrProg) (sys : SyscallHandler) (β : Int) (toks : List Token) (st : PackedIrState) (s : State) : Prop :=
+  ∃ done rest st1, toks = done ++ rest ∧ rest ≠ [] ∧ runToks p sys done st = .cont st1 ∧ Dead a (st1.vm.cu.toInt - 1 - β) s
 
-/-- **A cold run.** From the loop head with the stream of `toks`. In a deopt run (`1 < md`) the guest has a unit for
-    every word. -/
+/-- **A deopt run.** From the loop head with the stream of `toks`, for a guest with a unit for every word, `β` of which the meter may not
+    have. The meter is not looked at; a store may be refused once it is below 0. -/
 theorem cold_run (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias k0 kD p G E) {prog : PackedIrProg}
-    (hver : prog.version = ver) (hcfg : prog.cfg = cfg) (hmd : md ≠ 1#64) {toks : List Token} {rp : Nat}
+    (hver : prog.version = ver) (hcfg : prog.cfg = cfg) (hm : 1 < md.toNat) {β : Int} {toks : List Token} {rp : Nat}
     (hS : StreamAt img (off pool) toks rp) : ∀ {st : PackedIrState} {HL : HostLayout} {rf cu : BitVec 64} {s : State},
-    (∀ t ∈ toks, ColdTok ver t) → 11 ≤ st.vm.regs.size → (1 < md.toNat → (toks.length : Int) ≤ st.vm.cu.toInt) →
+    (∀ t ∈ toks, ColdTok ver t) → 11 ≤ st.vm.regs.size → (toks.length : Int) ≤ st.vm.cu.toInt →
+    -2 ^ 62 < st.vm.cu.toInt - toks.length - β ∧ st.vm.cu.toInt - β < 2 ^ 63 →
     Cold ver cfg arch.profile a img p G E HL st.vm.mem (regOf st.vm) st.vm.pc md rf cu (a.codeBase.add rp) (off (lid n 0)) s →
-    backCu md rf cu = st.vm.cu.toBitVec →
-    X64Arch.OReach arch H s (fun s' => match runToks prog sys toks st with
-      | .cont st' => ∃ HL' cu' rd', HL'.flatPtr = HL.flatPtr ∧ (1 < md.toNat → cu' = cu) ∧
-          backCu md (leftRf md rf toks.length) cu' = st'.vm.cu.toBitVec ∧
-          Cold ver cfg arch.profile a img p G E HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md (leftRf md rf toks.length) cu' rd'
-            (off (lid n (if 1 < md.toNat then 9 else 10))) s'
-      | .halt code vm => HaltRel a code vm s'
-      | _ => False) := by
+    backCu md rf cu = BitVec.ofInt 64 (st.vm.cu.toInt - β) →
+    X64Arch.OReach arch H s (fun s' => (match runToks prog sys toks st with
+      | .cont st' => ∃ HL' rd', HL'.flatPtr = HL.flatPtr ∧
+          Cold ver cfg arch.profile a img p G E HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md (rf - BitVec.ofNat 64 toks.length) cu rd'
+            (off (lid n 9)) s'
+      | .halt code vm => Told a β code vm s'
+      | _ => False) ∨ Cut a prog sys β toks st s') := by
+  have hmd : md ≠ 1#64 := fun e => by rw [e] at hm; exact absurd hm (by decide)
   induction hS with
   | @stop rp rp' hr h0 =>
-    intro st HL rf cu s _ _ _ h hcu
+    intro st HL rf cu s _ _ _ _ h hcu
     have hop : CodeBuf.SliceAt img (off pool + 8 * 0) [0] := h0
-    have e : leftRf md rf 0 = rf := by unfold leftRf; split <;> simp
-    refine lift_exec ((loop_stop Rd.place Rd.stk Rd.core Rd.poolIn hr h hop hmd (v := st.vm.cu) ?_ (Or.inl rfl)).mono
-      fun s' h' => ⟨HL, cu, a.codeBase.add rp', rfl, fun _ => rfl, ?_, ?_⟩)
-    · by_cases hm : 1 < md.toNat
-      · exact Or.inl hm
-      · refine Or.inr ?_
-        rw [← hcu]; unfold backCu; rw [ite_eq_right hm]
-    · show backCu md (leftRf md rf 0) cu = _
-      rw [e]; exact hcu
-    · show Cold ver cfg arch.profile a img p G E HL st.vm.mem (regOf st.vm) st.vm.pc md (leftRf md rf 0) cu _ _ s'
-      rw [e]; exact h'
+    refine lift_exec ((loop_stop Rd.place Rd.stk Rd.core Rd.poolIn hr h hop hmd (v := st.vm.cu) (.inl hm) (Or.inl rfl)).mono
+      fun s' h' => .inl ⟨HL, a.codeBase.add rp', rfl, ?_⟩)
+    rw [ite_eq_left hm] at h'
+    rw [List.length_nil, show rf - BitVec.ofNat 64 0 = rf from BitVec.sub_zero _]; exact h'
   | @next tok rest rp i rp' hr hT hS ih =>
-    intro st HL rf cu s htoks hsz hlen h hcu
+    intro st HL rf cu s htoks hsz hlen hrng h hcu
     have ht := htoks tok List.mem_cons_self
-    by_cases hz : st.vm.cu ≤ 0
-    · -- out of compute in front of the word
-      have hm : ¬ 1 < md.toNat := fun hm => back_pos (hlen hm) hz
-      have hcu' : cu = st.vm.cu.toBitVec := by rw [← hcu]; unfold backCu; rw [ite_eq_right hm]
-      have hrun : runToks prog sys (tok :: rest) st = .halt .outOfCompute st.vm := by
-        simp only [runToks, stepToken, hz, ↓reduceIte]
+    have hz : ¬ st.vm.cu ≤ 0 := back_pos hlen
+    refine X64Arch.OReach.trans (word_step Rd hver hcfg ht hsz hmd hr hT hz ⟨by omega, hrng.2⟩ (.inl hm) h hcu) fun s1 h1 => ?_
+    have hg := ColdTok.step (p := prog) (hver ▸ ht) sys st
+    rw [List.length_cons] at hlen hrng ⊢
+    rcases h1 with h1 | ⟨h1, h2⟩
+    rotate_left
+    · exact X64Arch.OReach.refl (.inr ⟨[], _, st, rfl, List.cons_ne_nil _ _, rfl, h1, h2⟩)
+    cases ho : stepToken prog sys tok st false with
+    | cont st' =>
+      rw [ho] at h1 hg
+      obtain ⟨HL1, e1, h1⟩ := h1
+      obtain ⟨-, g1, g2, -, -, -⟩ : _ ∧ Straightened st st' := hg
+      have hrun : runToks prog sys (tok :: rest) st = runToks prog sys rest st' := by simp only [runToks, ho]
+      have g1' : st'.vm.cu.toInt = st.vm.cu.toInt - 1 := by rw [g1]; exact Arm64SliceSim.cu_pred_toInt (by omega)
       rw [hrun]
-      obtain ⟨bE, hem⟩ := Rd.epil
-      refine lift_exec (ExecReach.trans (loop_stop Rd.place Rd.stk Rd.core Rd.poolIn hr h hT.word.opc hmd (v := st.vm.cu)
-        (Or.inr hcu') (Or.inr ⟨hm, hz⟩)) fun s1 h1 => ?_)
-      rw [ite_eq_right hm] at h1
-      exact ooc_haltRel Rd.place Rd.entry Rd.ctx Rd.halt h1 rfl hcu' (fun i hi => regOf_num st.vm hi) Rd.biasLt Rd.epiIn hem
-    · refine X64Arch.OReach.trans (word_step Rd hver hcfg ht hsz hmd hr hT hz h hcu) fun s1 h1 => ?_
-      have hg := ColdTok.step (p := prog) (hver ▸ ht) sys st
-      cases ho : stepToken prog sys tok st false with
-      | cont st' =>
-        rw [ho] at h1 hg
-        obtain ⟨HL1, e1, h1⟩ := h1
-        obtain ⟨-, g1, g2, -, -, -⟩ : _ ∧ Straightened st st' := hg
-        have hrun : runToks prog sys (tok :: rest) st = runToks prog sys rest st' := by simp only [runToks, ho]
-        rw [hrun]
-        refine X64Arch.OReach.mono (ih (fun t ht => htoks t (List.mem_cons_of_mem _ ht)) (by rw [g2]; exact hsz) (fun hm => ?_) h1
-          (by rw [pay_back, hcu, g1]; rfl)) fun s2 h2 => ?_
-        · have hl := hlen hm
-          simp only [List.length_cons] at hl
-          rw [g1, Int64.toInt_sub_of_le _ _ (by decide) (Int64.le_iff_toInt_le.mpr (by
-            rw [show (1 : Int64).toInt = 1 by decide]; omega)), show (1 : Int64).toInt = 1 by decide]
-          omega
-        · have e : leftRf md (payRf md rf) rest.length = leftRf md rf (rest.length + 1) := by
-            unfold leftRf payRf
-            split
-            · rw [BitVec.sub_sub, Nat.add_comm, BitVec.ofNat_add]
-            · rfl
-          have epay : 1 < md.toNat → payCu md cu = cu := fun hm => by unfold payCu; rw [ite_eq_left hm]
-          revert h2
-          cases runToks prog sys rest st' with
-          | cont st2 =>
-            rintro ⟨HL2, cu2, rd2, e2, hk, hb, h2⟩
-            rw [e] at hb h2
-            exact ⟨HL2, cu2, rd2, e2.trans e1, fun hm => (hk hm).trans (epay hm), hb, h2⟩
-          | _ => exact id
-      | halt code vm =>
-        rw [ho] at h1
-        have hrun : runToks prog sys (tok :: rest) st = .halt code vm := by simp only [runToks, ho]
-        rw [hrun]
-        exact X64Arch.OReach.refl h1
-      | _ => rw [ho] at hg; exact hg.elim
+      refine X64Arch.OReach.mono (ih (fun t ht => htoks t (List.mem_cons_of_mem _ ht)) (by rw [g2]; exact hsz) (by omega) (by omega) h1
+        (by rw [pay_back, hcu, g1', ofInt_pred]; exact congrArg _ (by omega))) fun s2 h2 => ?_
+      have e : payRf md rf - BitVec.ofNat 64 rest.length = rf - BitVec.ofNat 64 (rest.length + 1) := by
+        unfold payRf; rw [ite_eq_left hm, BitVec.sub_sub, Nat.add_comm, BitVec.ofNat_add]
+      have epay : payCu md cu = cu := by unfold payCu; rw [ite_eq_left hm]
+      rcases h2 with h2 | ⟨l1, r, st1, e1, e2, e3, h3⟩
+      rotate_left
+      · exact .inr ⟨tok :: l1, r, st1, by rw [e1]; rfl, e2, by simp only [runToks, ho]; exact e3, h3⟩
+      left
+      revert h2
+      cases runToks prog sys rest st' with
+      | cont st2 =>
+        rintro ⟨HL2, rd2, e2, h2⟩
+        rw [e, epay] at h2
+        exact ⟨HL2, rd2, e2.trans e1, h2⟩
+      | _ => exact id
+    | halt code vm =>
+      rw [ho] at h1
+      have hrun : runToks prog sys (tok :: rest) st = .halt code vm := by simp only [runToks, ho]
+      rw [hrun]
+      exact X64Arch.OReach.refl (.inl h1)
+    | _ => rw [ho] at hg; exact hg.elim
 
 end
 

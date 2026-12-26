@@ -310,7 +310,7 @@ theorem succ_wrote (st : PackedIrState) (d : Fin 10) (v : UInt64) (next : Nat) :
     the sequence and then, when `reload`, the window reload `movq win, xmm` the emitter
     appends. -/
 theorem sim_regSeq (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32}
-    {tid : UInt32} {n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {tid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {v : UInt64} {reload : Bool}
     {win : X64Reg} {xu : UInt8} (is : List (RegInsn a.profile))
     (hx : xu.toNat < 16) (hwin : win = x64Win0 ∨ win = x64Win1)
@@ -336,7 +336,7 @@ theorem sim_regSeq (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array
 
 /-- `sim_regSeq` for a sequence the emitter follows with no reload. -/
 theorem sim_regSeq_quiet (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32}
-    {tid : UInt32} {n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {tid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {v : UInt64}
     (is : List (RegInsn a.profile))
     (hrel : X64Boundary ms.1 st (n + 1))
@@ -1181,16 +1181,16 @@ theorem guest_alu32Reg {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIr
   rfl
 
 theorem emitX64Op_alu32Imm {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf}
-    {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {bmax cuB : Nat} {w0 w1 slow : Bool}
+    {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool}
     {redirect : Option (UInt32 × Bool)} (hnt : NoTrap aop) :
-    emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) bmax cuB w0 w1 slow redirect =
+    emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) paid cuB w0 w1 slow redirect =
       ⟨tk, emitX64Alu32ImmToBuf ir.version b aop dst imm 0 0 w0 w1⟩ := by
   cases aop <;> first | exact hnt.elim | rfl
 
 theorem emitX64Op_alu32Reg {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf}
-    {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {bmax cuB : Nat} {w0 w1 slow : Bool}
+    {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool}
     {redirect : Option (UInt32 × Bool)} (hnt : NoTrap aop) :
-    emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Reg aop dst src) bmax cuB w0 w1 slow redirect =
+    emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Reg aop dst src) paid cuB w0 w1 slow redirect =
       ⟨tk, emitX64Alu32RegToBuf ir.version b aop dst src 0 0 w0 w1⟩ := by
   cases aop <;> first | exact hnt.elim | rfl
 
@@ -1245,21 +1245,21 @@ theorem alu32RegToBuf_reload (ver : Version) (b : CodeBuf) {op : AluOp} (dst src
     is zero-extended, or sign-extended for `add`/`sub`/`mul` when the version has no explicit
     sign extension, exactly as `evalAlu32` extends it. -/
 theorem sim_emitX64Op_alu32Imm (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d : Fin 10} {imm : Int32} (hok : Alu32Pure aop)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .alu32Imm aop d.val.toUInt8 imm)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n
       (st.vm.pc + 1)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   obtain ⟨v, hv⟩ := alu32Pure_some ir.version hok true (st.vm.getReg d.val.toUInt8)
     (sext32To64 imm)
@@ -1278,21 +1278,21 @@ theorem sim_emitX64Op_alu32Imm (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     through `rcx`; when window 1 is spilled the emitter reloads `rcx` from `xmm6`, and the
     effect records that `rcx` then holds the low quadword of `xmm6`. -/
 theorem sim_emitX64Op_alu32Reg (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d s : Fin 10} (hok : Alu32Pure aop)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .alu32Reg aop d.val.toUInt8 s.val.toUInt8)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (QuietReload a.profile.feat x64Win1 6 (isVarShift aop && w1)) base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   obtain ⟨v, hv⟩ := alu32Pure_some ir.version hok false (st.vm.getReg d.val.toUInt8)
     (st.vm.getReg s.val.toUInt8)
@@ -1326,19 +1326,19 @@ theorem quietReload_false {feat : Features} {win : X64Reg} {x : Fin 16} {st : Pa
 /-- **The 32-bit fragment at the bytes `emitX64Op` emits**, for any block debit,
     consumed-debit count, slow-window mode and redirect. -/
 theorem sim_emitX64Op_coveredAlu32 (a : X64Arch) (base : Addr) (b cb : CodeBuf)
-    (offs : Array UInt32) (tid : UInt32) (env : SliceEnv) (tk : EmitTasks) (bmax cuB : Nat)
-    (slow : Bool) (redirect : Option (UInt32 × Bool)) (n : Nat) (ir : PackedIrProg)
+    (offs : Array UInt32) (tid : UInt32) (env : SliceEnv) (tk : EmitTasks) (paid : Int) (cuB : Nat)
+    (slow : Bool) (redirect : Option (UInt32 × Bool)) (n : Int) (ir : PackedIrProg)
     (sys : SyscallHandler) (st : PackedIrState) (ms : X64Arch.MachineState)
     (hfrag : CoveredAlu32 ir env (ir.getSlot st.vm.pc))
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+    (ext : X64Ext (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
       env.win0Spilled env.win1Spilled slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n
       (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (x64RemapOff cb offs (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         env.win0Spilled env.win1Spilled slow redirect).cb.bytes.size) := by
   generalize hop : ir.getSlot st.vm.pc = op at hfrag
   cases hfrag with
@@ -1355,7 +1355,7 @@ theorem sliceOp_coveredAlu32 {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Na
     {tk : EmitTasks} {b : CodeBuf} (hend : pc < env.endPc)
     (hc : CoveredAlu32 ir env (ir.getSlot pc)) :
     sliceOp ir env pc cuCur tk b =
-      emitX64Op ir env.plan ⟨tk, b⟩ pc (ir.getSlot pc) env.blockMaxCu cuCur env.win0Spilled
+      emitX64Op ir env.plan ⟨tk, b⟩ pc (ir.getSlot pc) env.paid cuCur env.win0Spilled
         env.win1Spilled env.forceSlowWin none := by
   generalize hop : ir.getSlot pc = op at hc ⊢
   cases hc with
@@ -1372,7 +1372,7 @@ theorem slotSim_coveredAlu32 (a : X64Arch) (base : Addr) :
     SlotSim a (Quiet a.profile.feat) base coveredAlu32 := by
   intro b cb offs tid env tk cuCur n ir sys st ms hfrag hcu hpc hend hcold hrel hw wf ext hat
   rw [sliceOp_coveredAlu32 hend hfrag] at ext ⊢
-  exact sim_emitX64Op_coveredAlu32 a base b cb offs tid env tk env.blockMaxCu cuCur
+  exact sim_emitX64Op_coveredAlu32 a base b cb offs tid env tk env.paid cuCur
     env.forceSlowWin none n ir sys st ms hfrag hcu hpc hcold hrel hw wf ext hat
 
 /-! ## 64-bit register forms followed by a window reload -/
@@ -1427,22 +1427,22 @@ theorem alu64RegToBuf_reload (b : CodeBuf) (op : AluOp) (hpure : IsPureAlu64Reg 
     when the corresponding window is spilled the emitter reloads the register from its XMM
     mirror, and the effect records that it then holds the mirror's low quadword. -/
 theorem sim_emitX64Op_alu64Reg_reload (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d s : Fin 10} (hpure : IsPureAlu64Reg aop)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .alu64Reg aop d.val.toUInt8 s.val.toUInt8)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (QuietReload a.profile.feat (alu64ReloadWin aop)
         ⟨(alu64ReloadXmm aop).toNat, alu64ReloadXmm_lt aop⟩ (alu64Reload aop w0 w1)) base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   obtain ⟨res, hres⟩ := pureAlu64Reg_some ir.version aop hpure
     (st.vm.getReg d.val.toUInt8) (st.vm.getReg s.val.toUInt8)
@@ -1799,21 +1799,21 @@ theorem alu64ImmRest_some (ver : Version) {op : AluOp} (h : Alu64ImmRest ver op)
     `emitX64Op` appends. The high multiplies clobber `rdx`; when window 0 is spilled the
     emitter reloads it from `xmm5`. -/
 theorem sim_emitX64Op_alu64Imm_rest (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d : Fin 10} {imm : Int32} (hok : Alu64ImmRest ir.version aop)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .alu64Imm aop d.val.toUInt8 imm)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (QuietReload a.profile.feat x64Win0 5 (isHiMul aop && w0)) base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   obtain ⟨v, hv⟩ := alu64ImmRest_some ir.version hok (st.vm.getReg d.val.toUInt8)
     (sext32To64 imm)
@@ -1853,8 +1853,8 @@ theorem alu64Imm_udivConst_form (ver : Version) (b : CodeBuf) (d : Fin 10) (imm 
     under PQR, as in the guest. A multiply plan uses `rdx`; when window 0 is spilled the
     emitter reloads it from `xmm5`. -/
 theorem sim_emitX64Op_alu64Imm_udivConst (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     {d : Fin 10} {imm : Int32} {pl : Udiv64Magic}
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -1863,13 +1863,13 @@ theorem sim_emitX64Op_alu64Imm_udivConst (a : X64Arch) (base : Addr) {b cb : Cod
       (if ir.version.enablePqr then zext32 (sext32To64 imm) else sext32To64 imm) = some pl)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (QuietReload a.profile.feat x64Win0 5 (udiv64Clob pl && w0)) base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   have hd0 : ((if ir.version.enablePqr then zext32 (sext32To64 imm) else sext32To64 imm) == 0) =
       false := by
@@ -1898,7 +1898,7 @@ theorem sliceOp_alu64Imm_trap {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : N
     {tk : EmitTasks} {b : CodeBuf} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32}
     (hlt : pc < env.endPc) (ht : ¬ NoTrap aop) (hop : ir.getSlot pc = .alu64Imm aop dst imm) :
     sliceOp ir env pc cuCur tk b =
-      emitX64Op ir env.plan ⟨tk, b⟩ pc (.alu64Imm aop dst imm) env.blockMaxCu cuCur
+      emitX64Op ir env.plan ⟨tk, b⟩ pc (.alu64Imm aop dst imm) env.paid cuCur
         env.win0Spilled env.win1Spilled env.forceSlowWin none := by
   unfold sliceOp
   rw [emitX64SliceBody.go]
@@ -1908,9 +1908,9 @@ theorem sliceOp_alu64Imm_trap {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : N
 /-- For a 32-bit division with an immediate, `emitX64Op` appends what `emitX64Alu32ImmToBuf`
     appends with the ids of the two fault stubs it allocates. -/
 theorem emitX64Op_alu32Imm_trap {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
-    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {bmax cuB : Nat}
+    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) bmax cuB w0 w1 slow redirect).cb =
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu32ImmToBuf ir.version b aop dst imm
         (tk.targetOffs.size + tk.targets.skip).toUInt32
         ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 w0 w1 := by
@@ -1920,7 +1920,7 @@ theorem sliceOp_alu32Imm_trap {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : N
     {tk : EmitTasks} {b : CodeBuf} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32}
     (hlt : pc < env.endPc) (ht : ¬ NoTrap aop) (hop : ir.getSlot pc = .alu32Imm aop dst imm) :
     sliceOp ir env pc cuCur tk b =
-      emitX64Op ir env.plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) env.blockMaxCu cuCur
+      emitX64Op ir env.plan ⟨tk, b⟩ pc (.alu32Imm aop dst imm) env.paid cuCur
         env.win0Spilled env.win1Spilled env.forceSlowWin none := by
   unfold sliceOp
   rw [emitX64SliceBody.go]
@@ -1961,8 +1961,8 @@ theorem sext32_toUInt32 (imm : Int32) : (sext32To64 imm).toUInt32 = imm.toUInt32
     appends: `dst := zext32 (dst32 / imm32)`. A multiply plan uses `rdx`; when window 0 is
     spilled the emitter reloads it from `xmm5`. -/
 theorem sim_emitX64Op_alu32Imm_udivConst (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     {d : Fin 10} {imm : Int32} {pl : Udiv32Magic}
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -1970,13 +1970,13 @@ theorem sim_emitX64Op_alu32Imm_udivConst (a : X64Arch) (base : Addr) {b cb : Cod
     (hplan : chooseUdiv32Magic imm.toUInt32 = some pl)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow
       redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (QuietReload a.profile.feat x64Win0 5 (udiv32Clob pl && w0)) base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         w0 w1 slow redirect).cb.bytes.size) := by
   have hd0 : (imm.toUInt32 == 0) = false := by
     apply beq_eq_false_iff_ne.mpr
@@ -2012,19 +2012,19 @@ inductive CoveredAlu64 (ir : PackedIrProg) (env : SliceEnv) : IrOpView → Prop 
 def coveredAlu64 : Frag := fun ir env _ op => CoveredAlu64 ir env op
 
 theorem sim_emitX64Op_coveredAlu64 (a : X64Arch) (base : Addr) (b cb : CodeBuf)
-    (offs : Array UInt32) (tid : UInt32) (env : SliceEnv) (tk : EmitTasks) (bmax cuB : Nat)
-    (slow : Bool) (redirect : Option (UInt32 × Bool)) (n : Nat) (ir : PackedIrProg)
+    (offs : Array UInt32) (tid : UInt32) (env : SliceEnv) (tk : EmitTasks) (paid : Int) (cuB : Nat)
+    (slow : Bool) (redirect : Option (UInt32 × Bool)) (n : Int) (ir : PackedIrProg)
     (sys : SyscallHandler) (st : PackedIrState) (ms : X64Arch.MachineState)
     (hfrag : CoveredAlu64 ir env (ir.getSlot st.vm.pc))
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+    (ext : X64Ext (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
       env.win0Spilled env.win1Spilled slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n
       (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (x64RemapOff cb offs (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir env.plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         env.win0Spilled env.win1Spilled slow redirect).cb.bytes.size) := by
   generalize hop : ir.getSlot st.vm.pc = op at hfrag
   cases hfrag with
@@ -2043,7 +2043,7 @@ theorem sliceOp_coveredAlu64 {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Na
     {tk : EmitTasks} {b : CodeBuf} (hend : pc < env.endPc)
     (hc : CoveredAlu64 ir env (ir.getSlot pc)) :
     sliceOp ir env pc cuCur tk b =
-      emitX64Op ir env.plan ⟨tk, b⟩ pc (ir.getSlot pc) env.blockMaxCu cuCur env.win0Spilled
+      emitX64Op ir env.plan ⟨tk, b⟩ pc (ir.getSlot pc) env.paid cuCur env.win0Spilled
         env.win1Spilled env.forceSlowWin none := by
   generalize hop : ir.getSlot pc = op at hc ⊢
   cases hc with
@@ -2057,7 +2057,7 @@ theorem slotSim_coveredAlu64 (a : X64Arch) (base : Addr) :
     SlotSim a (Quiet a.profile.feat) base coveredAlu64 := by
   intro b cb offs tid env tk cuCur n ir sys st ms hfrag hcu hpc hend hcold hrel hw wf ext hat
   rw [sliceOp_coveredAlu64 hend hfrag] at ext ⊢
-  exact sim_emitX64Op_coveredAlu64 a base b cb offs tid env tk env.blockMaxCu cuCur
+  exact sim_emitX64Op_coveredAlu64 a base b cb offs tid env tk env.paid cuCur
     env.forceSlowWin none n ir sys st ms hfrag hcu hpc hcold hrel hw wf ext hat
 
 /-- The one-unit register-only fragment: `X64OpSim.straightLine`, the 32-bit ALU slots and
@@ -2138,7 +2138,7 @@ theorem eval32_divZero (ver : Version) {aop : AluOp} (ht : ¬ NoTrap aop) (x : U
     `divByZeroOrOverflow`; the host takes the jump and stands at the stub's first byte with
     every register as before. -/
 theorem trap_jmpStub (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid stub : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid stub : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {fk : UInt8}
     (hguest : stepPackedIr ir sys st = .halt .divByZeroOrOverflow
       { st.vm with cu := st.vm.cu - 1, faultKind := fk })
@@ -2183,15 +2183,15 @@ theorem alu32ImmToBuf_zero (ver : Version) (b : CodeBuf) {aop : AluOp} (ht : ¬ 
 /-- **64-bit `sdiv`/`smod` by the immediate zero, at the bytes `emitX64Op` emits**: one jump
     to the divide-by-zero stub, and the guest halts with `FAULT_DIV_BY_ZERO`. -/
 theorem trap_emitX64Op_alu64Imm_szero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d : Fin 10} (hs : aop = .sdiv ∨ aop = .smod)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .alu64Imm aop d.val.toUInt8 0)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1
       slow redirect).cb cb)
     (htid : (tk.targetOffs.size + tk.targets.skip).toUInt32.toNat < offs.size)
     (hbound : offs[(tk.targetOffs.size + tk.targets.skip).toUInt32.toNat]!.toNat ≤
@@ -2216,15 +2216,15 @@ theorem trap_emitX64Op_alu64Imm_szero (a : X64Arch) (base : Addr) {b cb : CodeBu
     emits**: one jump to the divide-by-zero stub, and the guest halts with
     `FAULT_DIV_BY_ZERO`. -/
 theorem trap_emitX64Op_alu32Imm_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d : Fin 10} (ht : ¬ NoTrap aop)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .alu32Imm aop d.val.toUInt8 0)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1
       slow redirect).cb cb)
     (htid : (tk.targetOffs.size + tk.targets.skip).toUInt32.toNat < offs.size)
     (hbound : offs[(tk.targetOffs.size + tk.targets.skip).toUInt32.toNat]!.toNat ≤

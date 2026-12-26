@@ -103,7 +103,7 @@ theorem At.key (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
     unfold keyAddr pkAddr; rw [ite_eq_left (by omega), show 2 * k / 2 = k by omega]
   have second : ∀ k, k < 4 → keyAddr st.vm g0.baseReg g1.baseReg (oa.toInt - 8) ob.toInt (2 * k + 1) = st.vm.getReg g1.baseReg + sextInt64 ob.toInt + UInt64.ofNat (8 * k) := fun k _ => by
     unfold keyAddr pkAddr; rw [ite_eq_right (by omega), show (2 * k + 1) / 2 = k by omega]
-  have took := key_took (sys := sys) X.cov.wf.noGaps (st := st) (by rw [A.pc]; exact hop) (by rw [A.pc]; exact h3) (by rw [A.pc]; exact h1) (A.num X) L.cold (hca (X64Native.windowless X.cov.wf)) (by omega)
+  have took := key_took (sys := sys) X.cov.wf.noGaps (st := st) (by rw [A.pc]; exact hop) (by rw [A.pc]; exact h3) (by rw [A.pc]; exact h1) (A.num X) L.cold (hca (X64ColdMacro.windowless X.cov.wf)) (by omega)
     (fun j hj => by
       rcases Nat.mod_two_eq_zero_or_one j with h | h
       · obtain ⟨k, rfl⟩ : ∃ k, j = 2 * k := ⟨j / 2, by omega⟩

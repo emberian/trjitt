@@ -33,16 +33,16 @@ set_option maxHeartbeats 8000000
 set_option maxRecDepth 8192
 
 instance walk_emitAluAt {B : Nat} {s : EmitState} (st : EmitState) (ver : Version) (pc : UInt32)
-    (refund : Nat) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32)
+    (refund : Int) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32)
     [Walk B s st] : Walk B s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := by
   unfold emitAluAt
   cases op <;> dsimp only <;> infer_instance
 
 /-- Every arm of `emitX64Op` binds only ids it allocated. -/
 instance walk_emitX64Op {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool)
+    (st : EmitState) (pc : Nat) (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool)
     (redirect : Option (UInt32 × Bool)) (memStart : Option Nat := none) [Walk B s st] :
-    Walk B s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
+    Walk B s (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -52,9 +52,9 @@ instance walk_emitX64Op {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : Ma
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance len_emitX64Op {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
     (memStart : Option Nat := none) [h : Len s st] :
-    Len s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.walk (B := 0) inferInstance
+    Len s (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := h.walk (B := 0) inferInstance
 
 /-! ## The slice loop -/
 
@@ -94,16 +94,16 @@ theorem walk_goE {B : Nat} {s : EmitState} (ir : PackedIrProg) (env : SliceEnv) 
       exact h
 
 instance walk_emitX64SliceBody {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (st : EmitState) (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Walk B s st] :
-    Walk B s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
+    Walk B s (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact walk_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _ h
+  exact walk_goE ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _ h
 
 instance len_emitX64SliceBody {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Len s st] :
-    Len s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := h.walk (B := 0) inferInstance
+    Len s (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart) := h.walk (B := 0) inferInstance
 
 instance len_fst_ite {s : EmitState} {α : Type} {c : Prop} [Decidable c] {p q : EmitState × α}
     [h1 : Len s p.1] [h2 : Len s q.1] : Len s (if c then p else q).1 := by
@@ -138,18 +138,23 @@ instance walk_emitProbe {B : Nat} {s : EmitState} (st : EmitState) (slot : UInt8
     (span : UInt32) [Walk B s st] : Walk B s (emitProbe st slot write span) := by
   unfold emitProbe; dsimp only; infer_instance
 
+instance walk_meter {B : Nat} {s : EmitState} (st : EmitState) (m : Meter.At) [Walk B s st] : Walk B s (Meter.emit st m) := by
+  unfold Meter.emit; dsimp only; infer_instance
+
+instance len_meter {s : EmitState} (st : EmitState) (m : Meter.At) [h : Len s st] : Len s (Meter.emit st m) := h.walk (B := 0) inferInstance
+
 instance walk_emitCoveredEdge {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (pc : Nat) (route : Option (UInt32 × UInt32 × UInt32)) [Walk B s st] :
+    (st : EmitState) (pc : Nat) (route : Option (UInt32 × Meter.At)) [Walk B s st] :
     Walk B s (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
-  rcases route with _ | ⟨body, cu, ooc⟩ <;> dsimp only <;> infer_instance
+  rcases route with _ | ⟨body, m⟩ <;> dsimp only <;> infer_instance
 
 instance len_emitCoveredEdge {s : EmitState} (st : EmitState) (ir : PackedIrProg) (plan : MachPlan) (pc : Nat)
-    (route : Option (UInt32 × UInt32 × UInt32)) [h : Len s st] :
+    (route : Option (UInt32 × Meter.At)) [h : Len s st] :
     Len s (emitCoveredEdge ir plan st pc route) := h.walk (B := 0) inferInstance
 
 instance walk_emitSingleton {B : Nat} {s : EmitState} (st : EmitState) (write : Bool)
-    (span : UInt32) [Walk B s st] : Walk B s (emitSingleton st write span) := by
+    (span epilogue low : UInt32) [Walk B s st] : Walk B s (emitSingleton st write span epilogue low) := by
   unfold emitSingleton; dsimp only; infer_instance
 
 instance walk_restoreWindow {B : Nat} {s : EmitState} (st : EmitState) (g : WindowGuardPlan)
@@ -195,10 +200,10 @@ def BodyAt (B : Nat) (s : EmitState) (body : Option UInt32) : Prop :=
 /-- Every form of a slice. The private body label handed in by the previous block is bound here,
     so it has to be dynamic. -/
 theorem walk_emitX64Slice {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock) (sl : MachSlice) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (h : Walk B s st)
+    (st : EmitState) (blk : MachBlock) (sl : MachSlice) (paid : Int) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (h : Walk B s st)
     (hb : BodyAt B s body) :
-    Walk B s (emitX64Slice ir plan st blk sl body route xmm) := by
+    Walk B s (emitX64Slice ir plan st blk sl paid body route xmm) := by
   unfold emitX64Slice
   cases body with
   | none =>
@@ -212,30 +217,23 @@ theorem walk_emitX64Slice {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : 
       simp only [Bool.false_eq_true, ↓reduceIte] <;> split <;> infer_instance
 
 theorem walk_emitOrdinaryBlock {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
+    (st : EmitState) (blk : MachBlock) (m : Meter.At) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan)
     (h : Walk B s st) (hb : BodyAt B s body) :
-    Walk B s (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
+    Walk B s (emitOrdinaryBlock ir plan st blk m kind body route xmm) := by
   have fold : ∀ t, Walk B s t → Walk B s (blk.slices.foldl (fun acc sl =>
-      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
-      else emitX64Slice ir plan acc blk sl (xmm := xmm)) t) := by
+      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } m.paid body route xmm
+      else emitX64Slice ir plan acc blk sl m.paid (xmm := xmm)) t) := by
     intro t ht
     refine walk_array_foldl _ (fun u sl hu => ?_) _ _ ht
     split
-    · exact walk_emitX64Slice ir plan u blk _ body route xmm hu hb
-    · exact walk_emitX64Slice ir plan u blk sl none none xmm hu (fun _ h => by cases h)
+    · exact walk_emitX64Slice ir plan u blk _ _ body route xmm hu hb
+    · exact walk_emitX64Slice ir plan u blk sl _ none none xmm hu (fun _ h => by cases h)
   unfold emitOrdinaryBlock
-  cases ooc? with
-  | none =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
-  | some ooc =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
+  dsimp only
+  split
+  · infer_instance
+  · exact fold _ (by infer_instance)
 
 /-! ## One hot block -/
 
@@ -261,25 +259,25 @@ def blockOpen (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
 
 /-- The part of a block after its label. -/
 def blockRest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) : EmitState :=
-  let st := emitOrdinaryBlock ir plan st blk ooc? kind body route xmm
+  let st := emitOrdinaryBlock ir plan st blk m kind body route xmm
   if next? == some blk.endPc.toNat || blockEndsUnconditional ir blk then st
   else st.withCb fun b => emitLocalBranch b none (resolveJumpTarget st.targets blk.endPc.toNat)
     (boundOffset st (resolveJumpTarget st.targets blk.endPc.toNat))
 
 /-- `emitX64Block` is the label, the entry clear, and the rest. -/
 theorem emitX64Block_split (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
-    (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    emitX64Block ir plan st i blk next? ooc? kind body route xmm proId? =
+    emitX64Block ir plan st i blk next? m kind body route xmm proId? =
       blockRest ir plan
         (blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?)
-        blk next? ooc? kind body route xmm := by
+        blk next? m kind body route xmm := by
   unfold emitX64Block blockRest blockOpen blockHead
-  cases proId? <;> cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) <;> cases ooc? <;>
+  cases proId? <;> cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) <;>
     simp only [hin, Bool.false_eq_true, ↓reduceIte] <;> rfl
 
 theorem walk_blockHead {B : Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
@@ -300,12 +298,12 @@ theorem walk_blockHead {B : Nat} (ir : PackedIrProg) (plan : MachPlan) (st : Emi
       infer_instance
 
 theorem walk_blockRest {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (st : EmitState) (blk : MachBlock) (next? : Option Nat) (m : Meter.At)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) [h : Walk B s st]
     (hb : BodyAt B s body) :
-    Walk B s (blockRest ir plan st blk next? ooc? kind body route xmm) := by
-  haveI ord := walk_emitOrdinaryBlock ir plan st blk ooc? kind body route xmm h hb
+    Walk B s (blockRest ir plan st blk next? m kind body route xmm) := by
+  haveI ord := walk_emitOrdinaryBlock ir plan st blk m kind body route xmm h hb
   unfold blockRest
   dsimp only
   haveI := ord

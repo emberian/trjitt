@@ -126,17 +126,9 @@ theorem At.left {ks ls : List Nat} {i : Nat} : At ir ks i → At ir (ks ++ ls) i
 theorem At.right {ks ls : List Nat} {i : Nat} : At ir ls i → At ir (ks ++ ls) i :=
   fun ⟨k, h, e⟩ => ⟨k, List.mem_append_right _ h, e⟩
 
-theorem fixed_toNat {k : Nat} (h : fixedIds ir inp < 2 ^ 32) (hk : k < 20) :
+theorem fixed_toNat {k : Nat} (h : fixedIds ir inp < 2 ^ 32) (hk : k < 21) :
     (ir.numSlots + k).toUInt32.toNat = ir.numSlots + k :=
   toUInt32_toNat_of_lt (by unfold fixedIds at h; omega)
-
-theorem oocId_toNat {i : Nat} (h : fixedIds ir inp < 2 ^ 32)
-    (hi : i < inp.info.coldOocDescs.size) :
-    (oocId ir inp i).toNat = ir.numSlots + 20 + i := by
-  unfold fixedIds at h
-  change ((ir.numSlots + 20).toUInt32 + i.toUInt32).toNat = _
-  rw [UInt32.toNat_add, toUInt32_toNat_of_lt (by omega), toUInt32_toNat_of_lt (by omega)]
-  omega
 
 /-! ## From each helper to the end -/
 
@@ -170,7 +162,7 @@ variable (hfix : fixedIds ir inp < 2 ^ 32) (hsk : (sFault ir inp).targets.skip =
 include hfix hsk
 
 omit hsk in
-theorem at_one {k : Nat} (hk : k < 20) {i : Nat} (h : i = (ir.numSlots + k).toUInt32.toNat) :
+theorem at_one {k : Nat} (hk : k < 21) {i : Nat} (h : i = (ir.numSlots + k).toUInt32.toNat) :
     At ir [k] i := ⟨k, List.mem_singleton_self k, by rw [h, fixed_toNat ir inp hfix hk]⟩
 
 omit hfix hsk in
@@ -182,12 +174,26 @@ theorem r_overrun : Reach (At ir [9]) (sFault ir inp) (sOverrun ir inp) :=
 
 theorem sk_overrun : (sOverrun ir inp).targets.skip = 0 := skip_next hsk (r_overrun ir inp hfix hsk)
 
-theorem r_epilogue : Reach (At ir [0]) (sOverrun ir inp) (sEpilogue ir inp) :=
-  (reach_epilogue _ (sk_overrun ir inp hfix hsk)).mono fun _ =>
+theorem r_tested : Reach (At ir [20]) (sOverrun ir inp) (sTested ir inp) :=
+  (reach_tested _ (sk_overrun ir inp hfix hsk)).mono fun _ =>
+    at_one ir inp hfix (k := 20) (by decide)
+
+theorem sk_tested : (sTested ir inp).targets.skip = 0 :=
+  skip_next (sk_overrun ir inp hfix hsk) (r_tested ir inp hfix hsk)
+
+theorem r_oocPure : Reach (At ir [5]) (sTested ir inp) (sOocPure ir inp) :=
+  (reach_oocPure _ (sk_tested ir inp hfix hsk)).mono fun _ =>
+    at_one ir inp hfix (k := 5) (by decide)
+
+theorem sk_oocPure : (sOocPure ir inp).targets.skip = 0 :=
+  skip_next (sk_tested ir inp hfix hsk) (r_oocPure ir inp hfix hsk)
+
+theorem r_epilogue : Reach (At ir [0]) (sOocPure ir inp) (sEpilogue ir inp) :=
+  (reach_epilogue _ (sk_oocPure ir inp hfix hsk)).mono fun _ =>
     at_one ir inp hfix (k := 0) (by decide)
 
 theorem sk_epilogue : (sEpilogue ir inp).targets.skip = 0 :=
-  skip_next (sk_overrun ir inp hfix hsk) (r_epilogue ir inp hfix hsk)
+  skip_next (sk_oocPure ir inp hfix hsk) (r_epilogue ir inp hfix hsk)
 
 theorem r_faultShared : Reach (At ir [3]) (sEpilogue ir inp) (sFaultShared ir inp) :=
   (reach_faultShared _ (sk_epilogue ir inp hfix hsk)).mono fun _ =>
@@ -196,20 +202,12 @@ theorem r_faultShared : Reach (At ir [3]) (sEpilogue ir inp) (sFaultShared ir in
 theorem sk_faultShared : (sFaultShared ir inp).targets.skip = 0 :=
   skip_next (sk_epilogue ir inp hfix hsk) (r_faultShared ir inp hfix hsk)
 
-theorem r_oocPure : Reach (At ir [5, 6]) (sFaultShared ir inp) (sOocPure ir inp) :=
-  (reach_oocPure _ (sk_faultShared ir inp hfix hsk)).mono fun _ h => h.elim
-    (fun h => At.left ir (ks := [5]) (ls := [6]) (at_one ir inp hfix (k := 5) (by decide) h))
-    (fun h => At.right ir (ks := [5]) (ls := [6]) (at_one ir inp hfix (k := 6) (by decide) h))
-
-theorem sk_oocPure : (sOocPure ir inp).targets.skip = 0 :=
-  skip_next (sk_faultShared ir inp hfix hsk) (r_oocPure ir inp hfix hsk)
-
-theorem r_refresh : Reach (At ir [18]) (sOocPure ir inp) (sRefresh ir inp) :=
-  (reach_refresh _ (sk_oocPure ir inp hfix hsk)).mono fun _ =>
+theorem r_refresh : Reach (At ir [18]) (sFaultShared ir inp) (sRefresh ir inp) :=
+  (reach_refresh _ (sk_faultShared ir inp hfix hsk)).mono fun _ =>
     at_one ir inp hfix (k := 18) (by decide)
 
 theorem sk_refresh : (sRefresh ir inp).targets.skip = 0 :=
-  skip_next (sk_oocPure ir inp hfix hsk) (r_refresh ir inp hfix hsk)
+  skip_next (sk_faultShared ir inp hfix hsk) (r_refresh ir inp hfix hsk)
 
 theorem r_load : Reach (At ir [1]) (sRefresh ir inp) (sLoad ir inp) :=
   (reach_load _ (sk_refresh ir inp hfix hsk)).mono fun _ =>
@@ -246,12 +244,9 @@ theorem r_extStore : Reach (At ir [11]) (sExtLoad ir inp) (sExtStore ir inp) :=
 theorem sk_extStore : (sExtStore ir inp).targets.skip = 0 :=
   skip_next (sk_extLoad ir inp hfix hsk) (r_extStore ir inp hfix hsk)
 
-theorem r_runEntry : Reach (At ir [12, 13, 14]) (sExtStore ir inp) (sRunEntry ir inp) :=
-  (reach_runEntry _ (sk_extStore ir inp hfix hsk)).mono fun i h => by
-    rcases h with h | h | h
-    · exact ⟨12, by simp, by rw [h]; exact fixed_toNat ir inp hfix (k := 12) (by decide)⟩
-    · exact ⟨13, by simp, by rw [h]; exact fixed_toNat ir inp hfix (k := 13) (by decide)⟩
-    · exact ⟨14, by simp, by rw [h]; exact fixed_toNat ir inp hfix (k := 14) (by decide)⟩
+theorem r_runEntry : Reach (At ir [14]) (sExtStore ir inp) (sRunEntry ir inp) :=
+  (reach_runEntry _ (sk_extStore ir inp hfix hsk)).mono fun _ =>
+    at_one ir inp hfix (k := 14) (by decide)
 
 theorem sk_runEntry : (sRunEntry ir inp).targets.skip = 0 :=
   skip_next (sk_extStore ir inp hfix hsk) (r_runEntry ir inp hfix hsk)
@@ -293,7 +288,7 @@ theorem sk_pool : (sPool ir inp).targets.skip = 0 :=
   skip_next (sk_faultTable ir inp hfix hsk) (r_pool ir inp hfix hsk)
 
 theorem r_end : Reach (At ir [7]) (sPool ir inp) (sEnd ir inp) :=
-  (reach_pcTable _ _ _ (sk_pool ir inp hfix hsk)).mono fun _ =>
+  (reach_pcTable _ _ _ _ (sk_pool ir inp hfix hsk)).mono fun _ =>
     at_one ir inp hfix (k := 7) (by decide)
 
 theorem t_pool : Tail ir inp [7] (sPool ir inp) :=
@@ -319,48 +314,54 @@ theorem t_runEntry : Tail ir inp [19, 16, 4, 17, 7] (sRunEntry ir inp) :=
   .cons ir inp (r_midEntry ir inp hfix hsk) (sk_runEntry ir inp hfix hsk)
     (t_midEntry ir inp hfix hsk hS)
 
-theorem t_extStore : Tail ir inp [12, 13, 14, 19, 16, 4, 17, 7] (sExtStore ir inp) :=
+theorem t_extStore : Tail ir inp [14, 19, 16, 4, 17, 7] (sExtStore ir inp) :=
   .cons ir inp (r_runEntry ir inp hfix hsk) (sk_extStore ir inp hfix hsk)
     (t_runEntry ir inp hfix hsk hS)
 
-theorem t_extLoad : Tail ir inp [11, 12, 13, 14, 19, 16, 4, 17, 7] (sExtLoad ir inp) :=
+theorem t_extLoad : Tail ir inp [11, 14, 19, 16, 4, 17, 7] (sExtLoad ir inp) :=
   .cons ir inp (r_extStore ir inp hfix hsk) (sk_extLoad ir inp hfix hsk)
     (t_extStore ir inp hfix hsk hS)
 
-theorem t_syscall : Tail ir inp [10, 11, 12, 13, 14, 19, 16, 4, 17, 7] (sSyscall ir inp) :=
+theorem t_syscall : Tail ir inp [10, 11, 14, 19, 16, 4, 17, 7] (sSyscall ir inp) :=
   .cons ir inp (r_extLoad ir inp hfix hsk) (sk_syscall ir inp hfix hsk)
     (t_extLoad ir inp hfix hsk hS)
 
-theorem t_store : Tail ir inp [8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7] (sStore ir inp) :=
+theorem t_store : Tail ir inp [8, 10, 11, 14, 19, 16, 4, 17, 7] (sStore ir inp) :=
   .cons ir inp (r_syscall ir inp hfix hsk) (sk_store ir inp hfix hsk) (t_syscall ir inp hfix hsk hS)
 
-theorem t_load : Tail ir inp [2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7] (sLoad ir inp) :=
+theorem t_load : Tail ir inp [2, 8, 10, 11, 14, 19, 16, 4, 17, 7] (sLoad ir inp) :=
   .cons ir inp (r_store ir inp hfix hsk) (sk_load ir inp hfix hsk) (t_store ir inp hfix hsk hS)
 
-theorem t_refresh : Tail ir inp [1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7] (sRefresh ir inp) :=
+theorem t_refresh : Tail ir inp [1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7] (sRefresh ir inp) :=
   .cons ir inp (r_load ir inp hfix hsk) (sk_refresh ir inp hfix hsk) (t_load ir inp hfix hsk hS)
 
-theorem t_oocPure : Tail ir inp [18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7]
-    (sOocPure ir inp) :=
-  .cons ir inp (r_refresh ir inp hfix hsk) (sk_oocPure ir inp hfix hsk) (t_refresh ir inp hfix hsk hS)
-
-theorem t_faultShared : Tail ir inp [5, 6, 18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7]
+theorem t_faultShared : Tail ir inp [18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
     (sFaultShared ir inp) :=
-  .cons ir inp (r_oocPure ir inp hfix hsk) (sk_faultShared ir inp hfix hsk)
-    (t_oocPure ir inp hfix hsk hS)
+  .cons ir inp (r_refresh ir inp hfix hsk) (sk_faultShared ir inp hfix hsk)
+    (t_refresh ir inp hfix hsk hS)
 
-theorem t_epilogue : Tail ir inp [3, 5, 6, 18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7]
+theorem t_epilogue : Tail ir inp [3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
     (sEpilogue ir inp) :=
   .cons ir inp (r_faultShared ir inp hfix hsk) (sk_epilogue ir inp hfix hsk)
     (t_faultShared ir inp hfix hsk hS)
 
-theorem t_overrun : Tail ir inp [0, 3, 5, 6, 18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7]
-    (sOverrun ir inp) :=
-  .cons ir inp (r_epilogue ir inp hfix hsk) (sk_overrun ir inp hfix hsk)
+theorem t_oocPure : Tail ir inp [0, 3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
+    (sOocPure ir inp) :=
+  .cons ir inp (r_epilogue ir inp hfix hsk) (sk_oocPure ir inp hfix hsk)
     (t_epilogue ir inp hfix hsk hS)
 
+theorem t_tested : Tail ir inp [5, 0, 3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
+    (sTested ir inp) :=
+  .cons ir inp (r_oocPure ir inp hfix hsk) (sk_tested ir inp hfix hsk)
+    (t_oocPure ir inp hfix hsk hS)
+
+theorem t_overrun : Tail ir inp [20, 5, 0, 3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
+    (sOverrun ir inp) :=
+  .cons ir inp (r_tested ir inp hfix hsk) (sk_overrun ir inp hfix hsk)
+    (t_tested ir inp hfix hsk hS)
+
 /-- All the shared code: every fixed helper id except the depth-fault label. -/
-theorem t_fault : Tail ir inp [9, 0, 3, 5, 6, 18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7]
+theorem t_fault : Tail ir inp [9, 20, 5, 0, 3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
     (sFault ir inp) :=
   .cons ir inp (r_overrun ir inp hfix hsk) hsk (t_overrun ir inp hfix hsk hS)
 

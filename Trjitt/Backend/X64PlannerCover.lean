@@ -5,7 +5,7 @@ import Trjitt.Backend.X64IdCount
 /-!
 # What the planner guarantees of every program
 
-Call targets, the cold stepper, and the slices as a partition of their block, for every plan `buildMachPlan` makes.
+Call targets, and the slices as a partition of their block, for every plan `buildMachPlan` makes.
 -/
 
 namespace Trjitt.Backend.X64PlannerCover
@@ -15,7 +15,7 @@ open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ReturnSites
 open Trjitt.Backend.X64ColdCompiled (TargetsOk)
-open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64ColdBroke Trjitt.Backend.ColdOp Trjitt.Backend.X64ProgramSim
+open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64CoverCheck Trjitt.Backend.ColdOp Trjitt.Backend.X64ProgramSim
 
 
 
@@ -44,7 +44,7 @@ theorem targetsOk_of_plan (ir : PackedIrProg) (cfg : CfgSummary) (hir : PackedIr
     (leads : ∀ pc, pc < ir.numSlots → ir.isLeader pc = true → (ir.getSlot pc == .empty) = false)
     (live : Reach.mask ir cfg = none) : TargetsOk ir (buildMachPlan ir cfg) := by
   have hn32 : ir.numSlots < 2 ^ 32 := by omega
-  have hbs := (planned_sizes ir cfg hir hn32).1
+  have hbs := planned_index_le ir cfg hir hn32
   obtain ⟨t1, t3, t4, t2⟩ := tableWf ir cfg hir hn hcr leads live
   refine ⟨(targets_size _).trans t1, fun pc hpc hl he => ?_, fun pc hpc hl he => ?_, fun pc hpc hl => ?_⟩
   · obtain ⟨nx, e⟩ := t3 pc hpc hl he
@@ -107,7 +107,7 @@ theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir
           exact .inr ⟨id, a, d⟩))
       unfold backB
       simp only [h3, h4, Bool.and_true, Bool.or_true]
-  refine ⟨TT, by omega,
+  refine ⟨TT, by have := planned_index_le ir cfg wf.toPackedIrWf (by omega); omega,
     fun pc hpc hc => back pc hpc (hc.imp id .inl) (T.calls pc hpc (by rcases hc with ⟨_, h⟩ | ⟨_, h⟩ <;> rw [h] <;> rfl)), fun pc hpc hl he i hi => ?_⟩
   obtain ⟨q, hq, r, hr⟩ := flags.callReg_iff.mp hcr
   have ho := wf.rawOps ⟨q, r, hq, hr⟩ pc i hpc hi
@@ -130,99 +130,6 @@ theorem midOk_of_plan {ir : PackedIrProg} {cfg : CfgSummary} (wf : TargetIrWf ir
   | _ => obtain ⟨w, e⟩ := encodes ho rfl; dsimp only; rw [e]; rfl
 
 /-! ## 4. The cold stepper takes every ordinary block -/
-
-/-- **Every one-unit slot that hands on has a word for the cold stepper**: all but an empty slot and a `nop` of several units. -/
-theorem decode_takes {ir : PackedIrProg} {pc : Nat} (hpc : pc < ir.numSlots) (hw : (ir.getSlot pc).operandOk ir.version ir.numSlots pc = true)
-    (hu : unitSlot (ir.getSlot pc) = true) (ht : (ir.getSlot pc).isBlockTerminator = false) (he : ir.getSlot pc ≠ .empty)
-    (hc : (ir.getSlot pc).maxCu = 1) : ∃ w, decodeColdIrSlot ir pc false = .ok ((ir.getSlot pc).slotStride, some w) := by
-  have go : ∀ i : Insn, (IrOpView.ofInsn i).operandOk ir.version ir.numSlots pc = true → (IrOpView.ofInsn i).isBlockTerminator = false →
-      ∃ w, encodeColdInsn ir.version i = some w := fun i h1 h2 => encodes h1 h2
-  have h16 : ∀ o : Int16, ((Int16.ofInt o.toInt).toInt == o.toInt) = true := fun o => by rw [Int16.ofInt_toInt]; exact beq_self_eq_true _
-  unfold decodeColdIrSlot
-  rw [ite_eq_right (by omega)]
-  revert hw hu ht he hc
-  generalize ir.getSlot pc = op
-  intro hw hu ht he hc
-  cases op with
-  | empty => exact absurd rfl he
-  | alu64Imm a d i => obtain ⟨w, e⟩ := go (.alu64Imm a d i) hw ht; exact ⟨w, by dsimp only; rw [e]⟩
-  | alu64Reg a d r => obtain ⟨w, e⟩ := go (.alu64Reg a d r) hw ht; exact ⟨w, by dsimp only; rw [e]⟩
-  | alu32Imm a d i => obtain ⟨w, e⟩ := go (.alu32Imm a d i) hw ht; exact ⟨w, by dsimp only; rw [e]⟩
-  | alu32Reg a d r => obtain ⟨w, e⟩ := go (.alu32Reg a d r) hw ht; exact ⟨w, by dsimp only; rw [e]⟩
-  | nop c =>
-    have : c ≤ 1 := by
-      change (if c == 0 then 1 else c.toNat) = 1 at hc
-      split at hc
-      · rename_i h; rw [beq_iff_eq.mp h]; decide
-      · rw [UInt8.le_iff_toNat_le]; exact Nat.le_of_eq hc
-    exact ⟨_, by dsimp only; rw [ite_eq_left this]⟩
-  | fastWinLoad ws w d b o δ => exact ⟨_, by dsimp only; rw [ite_eq_left (h16 o)]; rfl⟩
-  | fastWinStoreReg ws w b r o δ => exact ⟨_, by dsimp only; rw [ite_eq_left (h16 o)]; rfl⟩
-  | fastWinStoreImm ws w b o δ i => exact ⟨_, by dsimp only; rw [ite_eq_left (h16 o)]; rfl⟩
-  | _ => first | exact ⟨_, rfl⟩ | cases ht | cases hu
-
-/-- The pool takes a run of one-unit operations that hand on, whatever the last one is. -/
-theorem takes_run (ir : PackedIrProg) {e cost : Nat} (hcost : 0 < cost) : ∀ (fuel : Nat) (p : ColdPool) (pc count : Nat), Strides ir pc e → pc < e →
-    e - pc < fuel → count + blockCuSum ir pc e = cost →
-    (∀ q, Strides ir pc q → q < e → (ir.getSlot q).maxCu = 1 ∧
-      (q + (ir.getSlot q).slotStride < e → ∃ w, decodeColdIrSlot ir q false = .ok ((ir.getSlot q).slotStride, some w)) ∧
-      ∃ x, decodeColdIrSlot ir q false = .ok ((ir.getSlot q).slotStride, x)) →
-    (ColdPool.appendRun.go ir e cost p pc count fuel).2 = true
-  | 0, _, _, _, _, _, hf, _, _ => by omega
-  | fuel + 1, p, pc, count, hs, hlt, hf, hc, hq => by
-    obtain ⟨m, a, x, b⟩ := hq pc (.refl _) hlt
-    have hpos := (ir.getSlot pc).slotStride_pos
-    rw [blockCuSum_of_lt ir hlt, m] at hc
-    rw [ColdPool.appendRun.go, ite_eq_right (by omega)]
-    simp only [inline, b]
-    have hs' : Strides ir (pc + (ir.getSlot pc).slotStride) e := by
-      cases hs with
-      | refl => omega
-      | step h => exact h
-    by_cases he : pc + (ir.getSlot pc).slotStride = e
-    · rw [blockCuSum_of_ge ir (Nat.le_of_eq he.symm)] at hc
-      have h1 : (cost != 0 && pc + (ir.getSlot pc).slotStride == e) = true := by simp [he]; omega
-      rw [ite_eq_left h1]
-      have h2 : (count + 1 == cost && (ir.getSlot pc).maxCu == 1) = true := by simp [m]; omega
-      rw [ite_eq_left h2]
-    · have h1 : ¬ (cost != 0 && pc + (ir.getSlot pc).slotStride == e) = true := by simp [he]
-      rw [ite_eq_right h1]
-      have hlt' : pc + (ir.getSlot pc).slotStride < e := by have := hs'.le; omega
-      obtain ⟨w, hw⟩ := a hlt'
-      rw [b] at hw
-      injection hw with hw
-      injection hw with _ hw
-      subst hw
-      obtain ⟨w, lit⟩ := w
-      exact takes_run ir hcost fuel _ _ _ hs' hlt' (by omega) (by omega) fun q h1 h2 => hq q (.step h1) h2
-
-/-- **The cold stepper takes a block** of one-unit operations. -/
-theorem coldTakes_of_targetIrWf {ir : PackedIrProg} (wf : OperandWf ir) (F : Reach.HeadsWf ir) {s e : Nat} (B : Bounds ir s e)
-    (unit : ∀ q, Strides ir s q → q < e → unitSlot (ir.getSlot q) = true ∧ ir.getSlot q ≠ .empty ∧ (ir.getSlot q).maxCu = 1) :
-    coldTakes ir s e (blockCuSum ir s e) = true := by
-  have hs := B.strides F wf
-  have hlt := B.lt
-  have hle := B.le
-  have hpos : 0 < blockCuSum ir s e := by rw [blockCuSum_of_lt ir hlt, (unit s (.refl _) hlt).2.2]; omega
-  refine takes_run ir hpos _ _ _ _ hs hlt (Nat.lt_succ_self _) (Nat.zero_add _) fun q h1 h2 => ?_
-  obtain ⟨u1, u2, u3⟩ := unit q h1 h2
-  have hw := wf q (by omega)
-  cases ht : (ir.getSlot q).isBlockTerminator with
-  | false =>
-    obtain ⟨w, h⟩ := decode_takes (by omega) hw u1 ht u2 u3
-    exact ⟨u3, fun _ => ⟨w, h⟩, _, h⟩
-  | true =>
-    refine ⟨u3, fun h => absurd (B.ends F wf h1 h2 ht) (by omega), ?_⟩
-    unfold decodeColdIrSlot
-    rw [ite_eq_right (by omega)]
-    revert ht u1
-    cases ir.getSlot q <;> intro u1 ht <;> first | (cases u1; done) | (cases ht; done) | exact ⟨_, rfl⟩
-
-/-- Of a block of single instructions the emitter offers the pool the run. -/
-theorem replays_of_units {ir : PackedIrProg} : ∀ (n s : Nat), (∀ q, s ≤ q → q < s + n → unitSlot (ir.getSlot q) = true) → X64ColdMacro.unitSlots ir n s = true
-  | 0, _, _ => rfl
-  | n + 1, s, h => by
-    rw [X64ColdMacro.unitSlots, h s (Nat.le_refl _) (by omega), replays_of_units n (s + 1) fun q h1 h2 => h q (by omega) (by omega)]; rfl
 
 /-! ## 5. The slices of a block -/
 
@@ -309,7 +216,6 @@ theorem slices_partition_of_plan (ir : PackedIrProg) (cfg : CfgSummary) (wf : Ta
 
 #trjitt_verify_axioms targetsOk_of_plan
 #trjitt_verify_axioms midOk_of_plan
-#trjitt_verify_axioms coldTakes_of_targetIrWf
 #trjitt_verify_axioms slices_partition_of_plan
 
 end Trjitt.Backend.X64PlannerCover

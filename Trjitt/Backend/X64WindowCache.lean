@@ -115,6 +115,7 @@ theorem Cacheless.reach {p : PackedIrProg} {sys : SyscallHandler} {vm : VmState}
   | refl => exact ⟨rfl, rfl⟩
   | cont _ e ih => have := step_empty sys hp ih; rw [e] at this; exact this
   | contSpan _ e ih => have := step_empty sys hp ih; rw [e] at this; exact this
+  | units _ _ ih => exact ih
 
 /-! ## The paired load -/
 

@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64BranchSites
+import Trjitt.Backend.X64MeterSim
 
 /-!
 # Layout of slices and ordinary blocks, from the x86-64 driver
@@ -10,11 +11,12 @@ the `Laid` chain `sim_run` and `trace_run` consume, with `CodeBufFixupsWf` at ev
 (`laid_run`).
 
 `emitX64Block_ordinary` and `emitOrdinaryBlock_empty` reduce `emitX64Block` on a block with no
-incoming vector state and no explicit slices to the header mark, the
-debit, and one slice body. `block_layout` places the header, the debit, the body and the final
-`ja` of such a block in every buffer extending the block's emission, and `block_trace` is the
-simulation of a funded entry into it: from the block-entry boundary at the header the host
-runs the debit, the body and the jump, and the guest takes exactly the block's steps.
+incoming vector state and no explicit slices to the header mark, what the meter has at its head
+(`Meter.emit`), and one slice body. `block_layout` places the header, the meter head, the body
+and the final `ja` of such a block in every buffer extending the block's emission, and
+`block_trace` is the simulation of a funded entry into it: from the block-entry boundary at the
+header (`-m.phi`) the host runs the meter head, the body and the jump, and the guest takes
+exactly the block's steps, exiting with debit `m.paid - (len + 1)`.
 -/
 
 namespace Trjitt.Backend.X64LayoutProofs
@@ -40,6 +42,7 @@ open Trjitt.Backend.X64Rel
 open Trjitt.Backend.CfgTraceSim
 open Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64BranchSites
+open Trjitt.Backend.X64MeterSim
 open Trjitt.Backend.Arm64SliceSim (ContPath)
 
 /-! ## The slice loop, one slot at a time -/
@@ -47,13 +50,13 @@ open Trjitt.Backend.Arm64SliceSim (ContPath)
 /-- `emitX64SliceBody`'s loop at the parameters of `env`. -/
 abbrev goE (ir : PackedIrProg) (env : SliceEnv) (pc cu fuel : Nat) (tk : EmitTasks)
     (b : CodeBuf) : EmitState :=
-  emitX64SliceBody.go ir env.plan env.endPc env.blockMaxCu env.win0Spilled env.win1Spilled
+  emitX64SliceBody.go ir env.plan env.endPc env.paid env.win0Spilled env.win1Spilled
     env.forceSlowWin env.xmm env.memStart pc cu fuel tk b
 
 theorem emitX64SliceBody_eq (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat) :
-    emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart =
-      goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ sPc cuStart (ePc - sPc + 1) st.toEmitTasks
+    (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat) :
+    emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart =
+      goE ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ sPc cuStart (ePc - sPc + 1) st.toEmitTasks
         st.cb := rfl
 
 /-- **One iteration of the slice loop.** Below the slice end, the loop emits the slot at `pc`
@@ -135,10 +138,10 @@ macro_rules
   | `(tactic| x64_pfx) => `(tactic| first
       | exact CodeBuf.IsPrefix.refl _
       | (simp only [emitAlu32rr_bytes, emitMov32ri_bytes, emitMov64ri32_bytes, emitMov64ri_bytes,
-          emitAlu64rr_bytes, emitAlu64ri32_bytes, emitMov64rr_bytes, emitMov32rr_bytes,
-          emitNeg64_bytes, emitShift64cl_bytes, emitImul64Wide_bytes, emitMul64_bytes,
-          emitImul64rr_bytes, emitImul64rri32_bytes, emitRor16imm_bytes, emitBswap32_bytes,
-          emitBswap64_bytes, emitMovzx16_64_bytes]
+          emitAlu64rr_bytes, emitAlu64ri32_bytes, emitTest64rr_bytes, emitMov64rr_bytes,
+          emitMov32rr_bytes, emitNeg64_bytes, emitShift64cl_bytes, emitImul64Wide_bytes,
+          emitMul64_bytes, emitImul64rr_bytes, emitImul64rri32_bytes, emitRor16imm_bytes,
+          emitBswap32_bytes, emitBswap64_bytes, emitMovzx16_64_bytes]
          repeat (first
            | exact CodeBuf.isPrefix_pushBytes _ _
            | refine CodeBuf.IsPrefix.trans ?_ (CodeBuf.isPrefix_pushBytes _ _))
@@ -171,6 +174,14 @@ theorem pfx_alu64RegPure (b : CodeBuf) (op : AluOp) (dst src : X64Reg) :
 theorem pfx_alu64ri32 (b : CodeBuf) (op : X64AluOp) (dst : X64Reg) (imm : Int32) :
     CodeBuf.IsPrefix b.bytes (emitAlu64ri32 b op dst imm).bytes := by
   x64_pfx
+
+theorem pfx_test64rr (b : CodeBuf) (x y : X64Reg) :
+    CodeBuf.IsPrefix b.bytes (emitTest64rr b x y).bytes := by
+  x64_pfx
+
+theorem pure_test64rr (b : CodeBuf) (x y : X64Reg) :
+    (emitTest64rr b x y).fixups = b.fixups ∧ b.bytes.size ≤ (emitTest64rr b x y).bytes.size :=
+  ⟨rfl, (pfx_test64rr b x y).1⟩
 
 theorem pfx_imul64rri32 (b : CodeBuf) (dst src : X64Reg) (imm : Int32) :
     CodeBuf.IsPrefix b.bytes (emitImul64rri32 b dst src imm).bytes := by
@@ -223,8 +234,7 @@ theorem fragUnit_covered : FragUnit covered := by
 /-- The fragment of unconditional jumps. -/
 def jaFrag : Frag := fun _ _ _ op => ∃ off, op = .ja off
 
-/-- A `ja` slot extends the cursor: an optional refund, then `emitLocalBranch`, which may
-    pin earlier fixups. -/
+/-- A `ja` slot extends the cursor via `emitLocalBranch`, which may pin earlier fixups. -/
 theorem fragGrows_ja : FragGrows jaFrag := by
   intro ir env pc cu tk b hc hend
   obtain ⟨off, hop⟩ := hc
@@ -232,25 +242,13 @@ theorem fragGrows_ja : FragGrows jaFrag := by
   dsimp only
   generalize resolveJumpTarget tk.targets (jumpTargetPc pc off) = tid
   generalize boundOffset ⟨tk, b⟩ tid = target
-  generalize hb1 : (if (env.blockMaxCu - min env.blockMaxCu (cu + 1) == 0) = true then b
-      else emitAlu64ri32 b .add x64Cu
-        (Int32.ofInt (env.blockMaxCu - min env.blockMaxCu (cu + 1) : Nat))) = b1
-  have hpure : b1.fixups = b.fixups ∧ CodeBuf.IsPrefix b.bytes b1.bytes := by
-    rw [← hb1]
-    split
-    · exact ⟨rfl, CodeBuf.IsPrefix.refl _⟩
-    · exact ⟨rfl, pfx_alu64ri32 _ _ _ _⟩
-  have hsz2 : b1.bytes.size + 2 ≤ (emitLocalBranch b1 none tid target).bytes.size := by
+  have hsz2 : b.bytes.size + 2 ≤ (emitLocalBranch b none tid target).bytes.size := by
     rw [emitLocalBranch_none]
     split
     · rw [emitBackEdge_size]; exact Nat.le_refl _
     · rw [emitJmpRelaxFixup_size]; omega
-  have hle1 := hpure.2.1
-  refine ⟨by omega, fun h32 hw => ?_⟩
-  have hw1 : CodeBufFixupsWf b1 := hw.of_appendBytes hpure.1 hle1
-  exact ⟨(X64Ext.of_pure hpure.2 hpure.1).trans
-      (ext_emitLocalBranch b1 none tid target (by omega)),
-    wf_emitLocalBranch hw1 none tid target (by omega)⟩
+  exact ⟨by omega, fun h32 hw =>
+    ⟨ext_emitLocalBranch b none tid target (by omega), wf_emitLocalBranch hw none tid target (by omega)⟩⟩
 
 theorem fragQuiet_ja : FragQuiet jaFrag := by
   intro ir env pc cu tk b hc hend
@@ -385,6 +383,36 @@ theorem withCb_tasks (st : EmitState) (f : CodeBuf → CodeBuf) :
     (st.withCb f).toEmitTasks = st.toEmitTasks := by
   cases st; rfl
 
+theorem withTargets_cb (st : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) :
+    (st.withTargets f).cb = f st.cb st.targets := by
+  cases st; rfl
+
+theorem withTargets_tasks (st : EmitState) (f : CodeBuf → FixedTargets → CodeBuf) :
+    (st.withTargets f).toEmitTasks = st.toEmitTasks := by
+  cases st; rfl
+
+theorem alloc_cb (st : EmitState) : st.allocTarget.1.cb = st.cb := by
+  cases st with
+  | mk tasks cb =>
+    cases tasks; rfl
+
+theorem allocTarget_targets (st : EmitState) : st.allocTarget.1.targets = st.targets := by
+  cases st with
+  | mk tasks cb =>
+    cases tasks; rfl
+
+theorem pushDeopt_cb (st : EmitState) (t : ColdDeoptTask) :
+    (st.pushColdDeopt t).cb = st.cb := by
+  cases st with
+  | mk tasks cb =>
+    cases tasks; rfl
+
+theorem pushColdDeopt_targets (st : EmitState) (t : ColdDeoptTask) :
+    (st.pushColdDeopt t).targets = st.targets := by
+  cases st with
+  | mk tasks cb =>
+    cases tasks; rfl
+
 theorem markPc_bytes (b : CodeBuf) (pc : Nat) : (b.markPc pc).bytes = b.bytes := by
   cases b; rfl
 
@@ -420,50 +448,130 @@ theorem boundOffset_markTargetHere (st : EmitState) (tid : UInt32)
       simp only [boundOffset, hidx', ↓reduceDIte, hget]
       exact toUInt32_toNat_of_lt hsize
 
+/-! ## `Meter.emit` layout properties -/
+
+theorem meter_emit_targets (st : EmitState) (m : Meter.At) :
+    (Meter.emit st m).targets = st.targets := by
+  unfold Meter.emit
+  dsimp only
+  have h1 : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).targets = st.targets := by
+    split <;> simp [withCb_tasks]
+  generalize hs1 : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)) = s1 at h1 ⊢
+  by_cases ht : (!m.test) = true
+  · simp only [ht, ↓reduceIte, h1]
+  · simp only [ht, Bool.false_eq_true, ↓reduceIte]
+    have h2 : (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).targets = st.targets := by
+      split <;> simp [withCb_tasks, h1]
+    generalize hs2 : (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1) = s2 at h2 ⊢
+    by_cases hle : m.paid ≤ (m.sure : Int)
+    · simp only [hle, ↓reduceIte, withTargets_tasks, h2]
+    · simp only [hle, ↓reduceIte, pushColdDeopt_targets, markTargetHere_targets, withCb_tasks,
+        allocTarget_targets, h2]
+
+theorem meter_emit_tasks_noLook (st : EmitState) (m : Meter.At)
+    (h : m.test = false ∨ m.paid ≤ (m.sure : Int)) :
+    (Meter.emit st m).toEmitTasks = st.toEmitTasks := by
+  unfold Meter.emit
+  dsimp only
+  have h1 : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).toEmitTasks = st.toEmitTasks := by
+    split <;> simp [withCb_tasks]
+  generalize hs1 : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)) = s1 at h1 ⊢
+  rcases h with ht | hle
+  · simp [ht, h1]
+  · by_cases ht : (!m.test) = true
+    · simp only [ht, ↓reduceIte, h1]
+    · simp only [ht, Bool.false_eq_true, ↓reduceIte, hle, withTargets_tasks]
+      split <;> simp [withCb_tasks, h1]
+
+theorem meter_emit_layout (st : EmitState) (m : Meter.At) :
+    st.cb.bytes.size ≤ (Meter.emit st m).cb.bytes.size ∧
+    ((Meter.emit st m).cb.bytes.size < 2 ^ 32 → CodeBufFixupsWf st.cb →
+      X64Ext st.cb (Meter.emit st m).cb ∧ CodeBufFixupsWf (Meter.emit st m).cb) := by
+  unfold Meter.emit
+  dsimp only
+  have h1 : st.cb.bytes.size ≤ (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb.bytes.size ∧
+      ∀ (_ : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb.bytes.size < 2 ^ 32),
+      CodeBufFixupsWf st.cb →
+      X64Ext st.cb (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb ∧
+      CodeBufFixupsWf (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb := by
+    split
+    · exact ⟨Nat.le_refl _, fun _ hw => ⟨X64Ext.refl _, hw⟩⟩
+    · rw [withCb_cb]
+      have hp := pure_alu64ri32 st.cb .sub x64Cu (Int32.ofInt m.charge)
+      exact ⟨hp.2, fun _ hw => ⟨X64Ext.of_pure (pfx_alu64ri32 _ _ _ _) hp.1, hw.of_appendBytes hp.1 hp.2⟩⟩
+  generalize hs1 : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)) = s1 at h1 ⊢
+  by_cases ht : (!m.test) = true
+  · simp only [ht, ↓reduceIte]; exact h1
+  · simp only [ht, Bool.false_eq_true, ↓reduceIte]
+    have h2 : s1.cb.bytes.size ≤ (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).cb.bytes.size ∧
+        (CodeBufFixupsWf s1.cb →
+          X64Ext s1.cb (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).cb ∧
+          CodeBufFixupsWf (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).cb) := by
+      split
+      · rw [withCb_cb]
+        have hp := pure_test64rr s1.cb x64Cu x64Cu
+        exact ⟨hp.2, fun hw => ⟨X64Ext.of_pure (pfx_test64rr _ _ _) hp.1, hw.of_appendBytes hp.1 hp.2⟩⟩
+      · exact ⟨Nat.le_refl _, fun hw => ⟨X64Ext.refl _, hw⟩⟩
+    generalize hs2 : (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1) = s2 at h2 ⊢
+    by_cases hle : m.paid ≤ (m.sure : Int)
+    · simp only [hle, ↓reduceIte, withTargets_cb]
+      have hsz := emitJccRelaxFixup_size s2.cb .l s2.targets.oocPureShared
+      refine ⟨by omega, fun h32 hw => ?_⟩
+      obtain ⟨e1, w1⟩ := h1.2 (by omega) hw
+      obtain ⟨e2, w2⟩ := h2.2 w1
+      exact ⟨(e1.trans e2).trans (X64Ext.emitJccRelaxFixup s2.cb .l _ (by omega)),
+        wf_emitJccRelaxFixup w2 .l _ (by omega)⟩
+    · simp only [hle, ↓reduceIte, pushDeopt_cb, markTargetHere_cb, withCb_cb, alloc_cb]
+      have hsz := emitJccRelaxFixup_size s2.cb .l s2.allocTarget.2
+      refine ⟨by omega, fun h32 hw => ?_⟩
+      obtain ⟨e1, w1⟩ := h1.2 (by omega) hw
+      obtain ⟨e2, w2⟩ := h2.2 w1
+      exact ⟨(e1.trans e2).trans (X64Ext.emitJccRelaxFixup s2.cb .l _ (by omega)),
+        wf_emitJccRelaxFixup w2 .l _ (by omega)⟩
+
 /-! ## An ordinary block -/
 
-/-- **`emitX64Block` on the ordinary path.** With no incoming vector state to
-    clear, the block is the header mark, `emitOrdinaryBlock`, and a jump to the lexical
-    successor unless the successor follows or the block ends in `ja` or `exit`. -/
+/-- **`emitX64Block` on the ordinary path.** With no incoming vector state to clear and no
+    direct-callee prologue, the block is the header mark, `emitOrdinaryBlock`, and a jump to
+    the lexical successor unless the successor follows or the block ends in `ja` or `exit`. -/
 theorem emitX64Block_ordinary (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
-    (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan)
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0) :
-    emitX64Block ir plan st i blk next? ooc? kind body route xmm =
+    emitX64Block ir plan st i blk next? m kind body route xmm =
       (if (next? == some blk.endPc.toNat || blockEndsUnconditional ir blk) = true then
         emitOrdinaryBlock ir plan
           ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-          blk ooc? kind body route xmm
+          blk m kind body route xmm
        else
         (emitOrdinaryBlock ir plan
           ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-          blk ooc? kind body route xmm).withCb fun b =>
+          blk m kind body route xmm).withCb fun b =>
           emitLocalBranch b none
             (resolveJumpTarget (emitOrdinaryBlock ir plan
               ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-              blk ooc? kind body route xmm).targets blk.endPc.toNat)
+              blk m kind body route xmm).targets blk.endPc.toNat)
             (boundOffset (emitOrdinaryBlock ir plan
               ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-              blk ooc? kind body route xmm)
+              blk m kind body route xmm)
               (resolveJumpTarget (emitOrdinaryBlock ir plan
                 ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-                blk ooc? kind body route xmm).targets blk.endPc.toNat))) := by
+                blk m kind body route xmm).targets blk.endPc.toNat))) := by
   simp only [emitX64Block, hin, beq_self_eq_true, ↓reduceIte]
 
-/-- **`emitOrdinaryBlock` on a block with a debit and no explicit slices**: the debit, then
+/-- **`emitOrdinaryBlock` on a block with no explicit slices**: what the meter has at its head, then
     one slice body over the whole block. -/
 theorem emitOrdinaryBlock_empty (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
-    (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat) :
-    emitOrdinaryBlock ir plan st blk (some ooc) kind body route xmm =
-      goE ir ⟨plan, blk.endPc.toNat, blk.blockMaxCu.toNat, false, false, false, xmm, some blk.startPc.toNat⟩
-        blk.startPc.toNat 0 (blk.endPc.toNat - blk.startPc.toNat + 1) st.toEmitTasks
-        (emitJccRelaxFixup (emitAlu64ri32 st.cb .sub x64Cu (Int32.ofUInt32 blk.blockMaxCu)) .l
-          ooc) := by
+    (blk : MachBlock) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan)
+    (hs : blk.slices.isEmpty = true) :
+    emitOrdinaryBlock ir plan st blk m kind body route xmm =
+      goE ir ⟨plan, blk.endPc.toNat, m.paid, false, false, false, xmm, some blk.startPc.toNat⟩
+        blk.startPc.toNat 0 (blk.endPc.toNat - blk.startPc.toNat + 1) (Meter.emit st m).toEmitTasks
+        (Meter.emit st m).cb := by
   unfold emitOrdinaryBlock
-  simp only [hs, gt_iff_lt, hcost, ↓reduceIte, emitX64SliceBody_eq, withCb_cb, withCb_tasks]
+  simp only [hs, ↓reduceIte, emitX64SliceBody_eq]
 
 /-- A `ja` slot ends its emission unit in every plan. -/
 theorem endsUnit_ja {ir : PackedIrProg} (plan : MachPlan) {pc : Nat} {off : Int16}
@@ -476,91 +584,88 @@ theorem endsUnit_ja {ir : PackedIrProg} (plan : MachPlan) {pc : Nat} {off : Int1
 /-! ## A block of fragment slots ending in `ja` -/
 
 /-- The slice parameters of the single body of a block without explicit slices. -/
-abbrev blockEnv (plan : MachPlan) (blk : MachBlock) (xmm : X64Xmm.Plan) : SliceEnv :=
-  ⟨plan, blk.endPc.toNat, blk.blockMaxCu.toNat, false, false, false, xmm, some blk.startPc.toNat⟩
+abbrev blockEnv (plan : MachPlan) (blk : MachBlock) (paid : Int) (xmm : X64Xmm.Plan) : SliceEnv :=
+  ⟨plan, blk.endPc.toNat, paid, false, false, false, xmm, some blk.startPc.toNat⟩
 
-/-- The cursor after the block's debit: the header mark, `sub r15, blockMaxCu`, `jl ooc`. -/
-abbrev debitBuf (st : EmitState) (blk : MachBlock) (ooc : UInt32) : CodeBuf :=
-  emitJccRelaxFixup
-    (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu (Int32.ofUInt32 blk.blockMaxCu))
-    .l ooc
+/-- The emitter state after the header mark and the meter head of `blk`. -/
+abbrev meterState (st : EmitState) (blk : MachBlock) (m : Meter.At) : EmitState :=
+  Meter.emit ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat) m
 
 /-- The emitter state in front of the block's final slot: the slice loop run for exactly the
-    `len` slots before it, from the header mark and the debit. -/
+    `len` slots before it, from the header mark and the meter head. -/
 abbrev jaState (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
-    (ooc : UInt32) (xmm : X64Xmm.Plan) (len : Nat) : EmitState :=
-  goE ir (blockEnv plan blk xmm) blk.startPc.toNat 0 len
-    (st.markTargetHere blk.startPc).toEmitTasks (debitBuf st blk ooc)
+    (m : Meter.At) (xmm : X64Xmm.Plan) (len : Nat) : EmitState :=
+  goE ir (blockEnv plan blk m.paid xmm) blk.startPc.toNat 0 len
+    (meterState st blk m).toEmitTasks (meterState st blk m).cb
 
-/-- **Layout of an ordinary block.** For a block with a debit, no explicit slices, no incoming
-    vector state, whose slots are `len` slots of a cursor-extending
-    fragment followed by a final `ja`: `emitX64Block` only appends to the cursor, and when its
-    result stays below 4 GiB and the cursor was well formed, the result extends the cursor and
-    is well formed, the header cursor and the cursor in front of the `ja` are well formed, the
-    result extends the debit and the `ja`'s emission, and every buffer extending the result
-    carries the `Laid` chain of the body from the end of the debit. -/
+/-- **Layout of an ordinary block.** For a block with no explicit slices, no incoming vector
+    state, and no callee prologue, whose slots are `len` slots of a cursor-extending fragment
+    followed by a final `ja`: `emitX64Block` only appends to the cursor, and when its result
+    stays below 4 GiB and the cursor was well formed, the result extends the cursor and is well
+    formed, the header cursor and the cursor in front of the `ja` are well formed, the result
+    extends the meter head and the `ja`'s emission, and every buffer extending the result
+    carries the `Laid` chain of the body from the end of the meter head. -/
 theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (i : Nat) (blk : MachBlock) (next? : Option Nat) (ooc : UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (st : EmitState) (i : Nat) (blk : MachBlock) (next? : Option Nat) (m : Meter.At)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan)
     {pcJ cuJ len : Nat} {off : Int16}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat)
-    (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
+    (hs : blk.slices.isEmpty = true)
+    (hrun : Run frag ir (blockEnv plan blk m.paid xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hw : CodeBufFixupsWf st.cb) :
     st.cb.bytes.size ≤
-      (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb.bytes.size ∧
-    ((emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb.bytes.size < 2 ^ 32 →
-      X64Ext st.cb (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb ∧
-      CodeBufFixupsWf (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb ∧
+      (emitX64Block ir plan st i blk next? m kind body route xmm).cb.bytes.size ∧
+    ((emitX64Block ir plan st i blk next? m kind body route xmm).cb.bytes.size < 2 ^ 32 →
+      X64Ext st.cb (emitX64Block ir plan st i blk next? m kind body route xmm).cb ∧
+      CodeBufFixupsWf (emitX64Block ir plan st i blk next? m kind body route xmm).cb ∧
       CodeBufFixupsWf (st.cb.markPc blk.startPc.toNat) ∧
-      CodeBufFixupsWf (jaState ir plan st blk ooc xmm len).cb ∧
-      X64Ext (debitBuf st blk ooc) (emitX64Block ir plan st i blk next? (some ooc) kind body
+      CodeBufFixupsWf (jaState ir plan st blk m xmm len).cb ∧
+      X64Ext (meterState st blk m).cb (emitX64Block ir plan st i blk next? m kind body
         route xmm).cb ∧
-      X64Ext (sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
-          (jaState ir plan st blk ooc xmm len).toEmitTasks
-          (jaState ir plan st blk ooc xmm len).cb).cb
-        (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb ∧
-      ∀ cb, X64Ext (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb cb →
-        Laid frag ir (blockEnv plan blk xmm) cb blk.startPc.toNat
-          (debitBuf st blk ooc).bytes.size pcJ (jaState ir plan st blk ooc xmm len).cb.bytes.size
+      X64Ext (sliceOp ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+          (jaState ir plan st blk m xmm len).toEmitTasks
+          (jaState ir plan st blk m xmm len).cb).cb
+        (emitX64Block ir plan st i blk next? m kind body route xmm).cb ∧
+      ∀ cb, X64Ext (emitX64Block ir plan st i blk next? m kind body route xmm).cb cb →
+        Laid frag ir (blockEnv plan blk m.paid xmm) cb blk.startPc.toNat
+          (meterState st blk m).cb.bytes.size pcJ (jaState ir plan st blk m xmm len).cb.bytes.size
           len) := by
   have hlen := hrun.len_le
   have hfuel : blk.endPc.toNat - blk.startPc.toNat + 1 =
       ((blk.endPc.toNat - blk.startPc.toNat + 1 - len - 1) + 1) + len := by omega
   obtain ⟨hgo, hszJ, hcondJ⟩ := laid_run hg hrun
     ((blk.endPc.toNat - blk.startPc.toNat + 1 - len - 1) + 1)
-    (st.markTargetHere blk.startPc).toEmitTasks (debitBuf st blk ooc)
-  have hszJ' : (debitBuf st blk ooc).bytes.size ≤
-      (jaState ir plan st blk ooc xmm len).cb.bytes.size := hszJ
-  have hcondJ' : (jaState ir plan st blk ooc xmm len).cb.bytes.size < 2 ^ 32 →
-      CodeBufFixupsWf (debitBuf st blk ooc) →
-      X64Ext (debitBuf st blk ooc) (jaState ir plan st blk ooc xmm len).cb ∧
-      CodeBufFixupsWf (jaState ir plan st blk ooc xmm len).cb ∧
-      ∀ cb, X64Ext (jaState ir plan st blk ooc xmm len).cb cb →
-        Laid frag ir (blockEnv plan blk xmm) cb blk.startPc.toNat
-          (debitBuf st blk ooc).bytes.size pcJ
-          (jaState ir plan st blk ooc xmm len).cb.bytes.size len := hcondJ
+    (meterState st blk m).toEmitTasks (meterState st blk m).cb
+  have hszJ' : (meterState st blk m).cb.bytes.size ≤
+      (jaState ir plan st blk m xmm len).cb.bytes.size := hszJ
+  have hcondJ' : (jaState ir plan st blk m xmm len).cb.bytes.size < 2 ^ 32 →
+      CodeBufFixupsWf (meterState st blk m).cb →
+      X64Ext (meterState st blk m).cb (jaState ir plan st blk m xmm len).cb ∧
+      CodeBufFixupsWf (jaState ir plan st blk m xmm len).cb ∧
+      ∀ cb, X64Ext (jaState ir plan st blk m xmm len).cb cb →
+        Laid frag ir (blockEnv plan blk m.paid xmm) cb blk.startPc.toNat
+          (meterState st blk m).cb.bytes.size pcJ
+          (jaState ir plan st blk m xmm len).cb.bytes.size len := hcondJ
   clear hszJ hcondJ
-  have hfragJ : jaFrag ir (blockEnv plan blk xmm) pcJ (ir.getSlot pcJ) := ⟨off, hja⟩
-  obtain ⟨hszR, hcondR⟩ := fragGrows_ja ir (blockEnv plan blk xmm) pcJ cuJ
-    (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb
+  have hfragJ : jaFrag ir (blockEnv plan blk m.paid xmm) pcJ (ir.getSlot pcJ) := ⟨off, hja⟩
+  obtain ⟨hszR, hcondR⟩ := fragGrows_ja ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+    (jaState ir plan st blk m xmm len).toEmitTasks (jaState ir plan st blk m xmm len).cb
     hfragJ hpcJ
   have hS : emitOrdinaryBlock ir plan
       ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-      blk (some ooc) kind body route xmm =
-      sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
-        (jaState ir plan st blk ooc xmm len).toEmitTasks
-        (jaState ir plan st blk ooc xmm len).cb := by
-    rw [emitOrdinaryBlock_empty ir plan _ blk ooc kind body route xmm hs hcost, withCb_cb,
-      withCb_tasks, markTargetHere_cb, hfuel, hgo]
-    exact go_last ir (blockEnv plan blk xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
-  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin
+      blk m kind body route xmm =
+      sliceOp ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+        (jaState ir plan st blk m xmm len).toEmitTasks
+        (jaState ir plan st blk m xmm len).cb := by
+    rw [emitOrdinaryBlock_empty ir plan _ blk m kind body route xmm hs, hfuel, hgo]
+    exact go_last ir (blockEnv plan blk m.paid xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
+  have hR := emitX64Block_ordinary ir plan st i blk next? m kind body route xmm hin
   rw [hS] at hR
-  generalize emitX64Block ir plan st i blk next? (some ooc) kind body route xmm = R at hR ⊢
-  generalize hrJ : sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
-    (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb = rJ
+  generalize emitX64Block ir plan st i blk next? m kind body route xmm = R at hR ⊢
+  generalize hrJ : sliceOp ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+    (jaState ir plan st blk m xmm len).toEmitTasks (jaState ir plan st blk m xmm len).cb = rJ
     at hR hszR hcondR ⊢
   have hRcb : R.cb = rJ.cb ∨ ∃ tid tgt, R.cb = emitLocalBranch rJ.cb none tid tgt := by
     rw [hR]
@@ -577,28 +682,24 @@ theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (pl
     rcases hRcb with h | ⟨tid, tgt, h⟩
     · rw [h]; exact Nat.le_refl _
     · rw [h]; have := hszL tid tgt; omega
-  have hpA := pure_alu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-    (Int32.ofUInt32 blk.blockMaxCu)
-  have hszD : (debitBuf st blk ooc).bytes.size =
-      (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-        (Int32.ofUInt32 blk.blockMaxCu)).bytes.size + 6 := emitJccRelaxFixup_size _ _ _
+  have hHcb : ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat).cb =
+      st.cb.markPc blk.startPc.toNat := by
+    rw [withCb_cb, markTargetHere_cb]
+  obtain ⟨hszM, hcondM⟩ := meter_emit_layout
+    ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat) m
+  change ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat).cb.bytes.size ≤
+      (meterState st blk m).cb.bytes.size at hszM
+  rw [hHcb] at hszM hcondM
+
   have hszH : (st.cb.markPc blk.startPc.toNat).bytes.size = st.cb.bytes.size := by
     rw [markPc_bytes]
   refine ⟨by omega, fun h32 => ?_⟩
   have hwH : CodeBufFixupsWf (st.cb.markPc blk.startPc.toNat) := hw.markPc _
-  have hwA := hwH.of_appendBytes hpA.1 hpA.2
-  have hwD : CodeBufFixupsWf (debitBuf st blk ooc) :=
-    wf_emitJccRelaxFixup hwA .l ooc (by omega)
   have hextH : X64Ext st.cb (st.cb.markPc blk.startPc.toNat) :=
     X64Ext.of_pure (CodeBuf.isPrefix_markPc _ _) (markPc_fixups _ _)
-  have hextA : X64Ext (st.cb.markPc blk.startPc.toNat)
-      (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-        (Int32.ofUInt32 blk.blockMaxCu)) :=
-    X64Ext.of_pure (pfx_alu64ri32 _ _ _ _) hpA.1
-  have hextD : X64Ext (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-      (Int32.ofUInt32 blk.blockMaxCu)) (debitBuf st blk ooc) :=
-    X64Ext.emitJccRelaxFixup _ .l ooc (by omega)
-  obtain ⟨hextJ, hwJ, hlaid⟩ := hcondJ' (by omega) hwD
+  obtain ⟨hextM, hwM⟩ : X64Ext _ (meterState st blk m).cb ∧ CodeBufFixupsWf (meterState st blk m).cb :=
+    hcondM (by change (meterState st blk m).cb.bytes.size < _; omega) hwH
+  obtain ⟨hextJ, hwJ, hlaid⟩ := hcondJ' (by omega) hwM
   obtain ⟨hextR, hwR⟩ := hcondR (by omega) hwJ
   have hextRR : X64Ext rJ.cb R.cb ∧ CodeBufFixupsWf R.cb := by
     rcases hRcb with h | ⟨tid, tgt, h⟩
@@ -607,110 +708,216 @@ theorem block_layout {frag : Frag} (hg : FragGrows frag) (ir : PackedIrProg) (pl
       have := hszL tid tgt
       exact ⟨ext_emitLocalBranch rJ.cb none tid tgt (by rw [h] at h32; omega),
         wf_emitLocalBranch hwR none tid tgt (by rw [h] at h32; omega)⟩
-  exact ⟨((hextH.trans hextA).trans hextD).trans ((hextJ.trans hextR).trans hextRR.1),
+  exact ⟨(hextH.trans hextM).trans ((hextJ.trans hextR).trans hextRR.1),
     hextRR.2, hwH, hwJ, (hextJ.trans hextR).trans hextRR.1, hextRR.1,
     fun cb hcb => hlaid cb ((hextR.trans hextRR.1).trans hcb)⟩
+
+/-! ## Shifted boundary traces -/
+
+/-- The boundary relation shifted by a constant `δ : Int`: at the end of a block whose
+    meter leaves `-δ` deferred units for its successor, `BndOff δ ms st n` is
+    `X64Boundary ms.1 st (n + δ)`. -/
+def BndOff (δ : Int) : X64Arch.MachineState → PackedIrState → Nat → Prop :=
+  fun ms st n => X64Boundary ms.1 st ((n : Int) + δ)
+
+/-- **Interior of a block as a shifted trace.** A laid-out slice of slots that do not end an
+    emission unit is a run of `step_cont` constructors in front of whatever trace the state
+    after the slice has, under the shifted boundary `BndOff δ`. -/
+theorem trace_run_off (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.State → Prop}
+    (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
+    {base : Addr} {frag : Frag} (hsim : SlotSim a E base frag)
+    {ir : PackedIrProg} {plan : MachPlan} {env : SliceEnv} {cb : CodeBuf} (offs : Array UInt32)
+    (tid : UInt32) (wf : X64RelaxFixupsWf cb) (sys : SyscallHandler) (δ : Int)
+    {entry : PackedIrState → X64Arch.MachineState → Prop}
+    {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
+    (hmid : ∀ q, frag ir env q (ir.getSlot q) → machPlanEndsUnit ir plan q = false)
+    {pc off pcEnd offEnd len : Nat} (lay : Laid frag ir env cb pc off pcEnd offEnd len) :
+    ∀ (n : Nat) (st : PackedIrState) (ms : X64Arch.MachineState),
+      st.vm.pc = pc → st.coldMidBlock = false →
+      (len : Int) ≤ st.vm.cu.toInt →
+      X64Boundary ms.1 st (((n + len : Nat) : Int) + δ) →
+      X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs off) ms.1 →
+      I st ms.1 →
+      (∀ (st' : PackedIrState) (mt : X64Arch.MachineState), st'.vm.pc = pcEnd →
+        st'.coldMidBlock = false → st'.vm.cu.toInt = st.vm.cu.toInt - len →
+        X64Boundary mt.1 st' ((n : Int) + δ) →
+        X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1
+          (x64RemapOff cb offs offEnd) mt.1 → I st' mt.1 →
+        CfgTrace a.machine (BndOff δ) ir plan sys entry halt n st' mt) →
+      CfgTrace a.machine (BndOff δ) ir plan sys entry halt (n + len) st ms := by
+  induction lay with
+  | nil pc off =>
+    intro n st ms hpc hcold _ hrel hat hI kont
+    exact kont st ms hpc hcold (by simp) hrel hat hI
+  | @cons b tk cuCur pc pcEnd offEnd len hfrag hlt hend hw ext _ ih =>
+    intro n st ms hpc hcold hfund hrel hat hI kont
+    subst hpc
+    have hcu : ¬ st.vm.cu ≤ 0 := Arm64SliceSim.cu_pos_of_funded (m := len) hfund
+    have hrel' : X64Boundary ms.1 st ((((n + len : Nat) : Int) + δ) + 1) := by
+      rw [show ((((n + len : Nat) : Int) + δ) + 1) = (((n + (len + 1) : Nat) : Int) + δ) by omega]
+      exact hrel
+    obtain ⟨st1, m1, k1, hstep, hpc1, hcu1, _, hcold1, hrun1, hrel1, hat1, heff⟩ :=
+      hsim b cb offs tid env tk cuCur (((n + len : Nat) : Int) + δ) ir sys st ms hfrag hcu hlt
+        hend hcold hrel' hw wf ext hat
+    have hcuInt : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by
+      rw [hcu1]; exact Arm64SliceSim.cu_pred_toInt (by omega)
+    exact .step_cont (B := BndOff δ) hrel (hmid _ hfrag) hstep hrun1
+      (ih n st1 m1 hpc1 hcold1 (by omega) hrel1 hat1 (hE _ _ _ _ heff hI)
+        (fun st' mt h1 h2 h3 h4 h5 h6 => kont st' mt h1 h2 (by omega) h4 h5 h6))
+
+/-- **A terminator as the end of a shifted trace.** A slot that ends its emission unit and
+    leaves debit `δ` hands over to the entry relation. -/
+theorem trace_exit_off (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.State → Prop}
+    (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
+    {base : Addr} {img : ByteArray} {ir : PackedIrProg} {plan : MachPlan}
+    {sys : SyscallHandler} {δ : Int}
+    {entry : PackedIrState → X64Arch.MachineState → Prop}
+    {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
+    {st : PackedIrState} {ms : X64Arch.MachineState} {n next j : Nat}
+    (hrel : X64Boundary ms.1 st ((n : Int) + δ)) (hend : machPlanEndsUnit ir plan st.vm.pc = true)
+    (hI : I st ms.1) (hstep : SlotStep a E base img ir sys st ms δ next j)
+    (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState), st'.vm.pc = next →
+      st'.vm.cu = st.vm.cu - 1 → st'.vm.regs.size = st.vm.regs.size →
+      st'.coldMidBlock = false → X64Boundary mt.1 st' δ →
+      X64At a.profile.feat base img j mt.1 → I st' mt.1 → entry st' mt) :
+    CfgTrace a.machine (BndOff δ) ir plan sys entry halt n st ms := by
+  obtain ⟨st', mt, k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := hstep
+  exact .exit_cont (B := BndOff δ) hrel hend h1 h6 (hentry st' mt h2 h3 h4 h5 h7 h8 (hE _ _ _ _ h9 hI))
 
 /-- **A funded entry into an ordinary block, from the production calls.** The block is the
     one `block_layout` places; its `len` body slots are in a fragment with a slot simulation
     and none of them ends an emission unit of the plan the trace is taken over. In the relaxed
-    image of any buffer extending the block's emission, from the block-entry boundary at the
-    header with the debit funded, the host runs the debit and the guest is on the trace of the
-    whole block: `len` interior steps and the final jump, which lands on the remapped offset
-    the final target table binds to the jump's target id. -/
+    image of any buffer extending the block's emission, from the block-entry boundary
+    `X64Boundary ms.1 st (-m.phi)` at the header with enough units to stay in the block and run
+    all `len + 1` slots, the host runs `Meter.emit` and the guest is on the shifted trace of
+    the whole block: `len` interior steps and the final jump, landing on the remapped offset
+    the final target table binds to the jump's target id with debit `m.paid - (len + 1)`. -/
 theorem block_trace (a : X64Arch) {E : Effect} {I : PackedIrState → ZellicX86.State → Prop}
     (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
     (hQuiet : ∀ st s st' t, Quiet a.profile.feat st s st' t → I st s → I st' t)
     (hQ : ∀ st s t, X64Frame a.profile.feat defaultZoneMap hotMask 0 s t → I st s → I st t)
     {base : Addr} {frag : Frag} (hsim : SlotSim a E base frag) (hg : FragGrows frag)
-    (hq : FragQuiet frag) (hu : FragUnit frag)
+    (hq : FragQuiet frag)
     (ir : PackedIrProg) (plan planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} {cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} (sys : SyscallHandler)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
+    {cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hs : blk.slices.isEmpty = true)
-    (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
-    (hmid : ∀ q, frag ir (blockEnv plan blk xmm) q (ir.getSlot q) →
+    (hrun : Run frag ir (blockEnv plan blk m.paid xmm) blk.startPc.toNat 0 pcJ cuJ len)
+    (hmid : ∀ q, frag ir (blockEnv plan blk m.paid xmm) q (ir.getSlot q) →
       machPlanEndsUnit ir planC q = false)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
-    (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
+    (hchgLo : -(2 ^ 31 : Int) ≤ m.charge) (hchgHi : m.charge < 2 ^ 31)
+    (hmarkLo : -(2 ^ 31 : Int) ≤ (m.sure : Int) - m.paid)
+    (hmarkHi : (m.sure : Int) - m.paid < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Block ir plan est i blk next? (some ooc) kind body route xmm).cb cb)
+    (ext : X64Ext (emitX64Block ir plan est i blk next? m kind body route xmm).cb cb)
     (hsize : cb.bytes.size < 2 ^ 31)
     (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
-    (hooc : ooc.toNat < offs.size) (hvooc : ValidX64TargetOff cb offs[ooc.toNat]!.toNat)
-    (hjooc : x64RemapOff cb offs offs[ooc.toNat]!.toNat <
+    (hooc : est.targets.oocPureShared.toNat < offs.size)
+    (hvooc : ValidX64TargetOff cb offs[est.targets.oocPureShared.toNat]!.toNat)
+    (hjooc : x64RemapOff cb offs offs[est.targets.oocPureShared.toNat]!.toNat <
       (finalizeX64CodeBuf cb offs ptid).1.size)
-    (htid : (resolveJumpTarget (est.markTargetHere blk.startPc).targets
-      (jumpTargetPc pcJ off)).toNat < offs.size)
-    (hv : ValidX64TargetOff cb offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-      (jumpTargetPc pcJ off)).toNat]!.toNat)
-    (hbound : boundOffset (est.markTargetHere blk.startPc)
-        (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)) ≠ 0 →
-      offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-        (jumpTargetPc pcJ off)).toNat]! =
-        boundOffset (est.markTargetHere blk.startPc)
-          (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)))
+    (hlook : m.test = true → ¬ m.paid ≤ (m.sure : Int) →
+      let es0 := (est.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat
+      let es1 := if m.charge == 0 then es0 else es0.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)
+      let es2 := if m.charge == 0 then es1.withCb fun b => emitTest64rr b x64Cu x64Cu else es1
+      let lookId := es2.allocTarget.2
+      let backId := es2.allocTarget.1.allocTarget.2
+      lookId.toNat < offs.size ∧ ValidX64TargetOff cb offs[lookId.toNat]!.toNat ∧
+      x64RemapOff cb offs offs[lookId.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size ∧
+      backId.toNat < offs.size ∧ ValidX64TargetOff cb offs[backId.toNat]!.toNat ∧
+      x64RemapOff cb offs offs[backId.toNat]!.toNat = x64RemapOff cb offs (meterState est blk m).cb.bytes.size ∧
+      x64RemapOff cb offs offs[backId.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size ∧
+      ∃ bLook : CodeBuf, CodeBufFixupsWf bLook ∧ bLook.bytes.size = offs[lookId.toNat]!.toNat ∧
+        X64Ext (emitJmpRelaxFixup (emitJccRelaxFixup
+          (emitAlu64ri32 bLook .cmp x64Cu (Int32.ofInt ((m.sure : Int) - m.paid))) .l es0.targets.oocPureShared) backId) cb)
+    (htid : (resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat < offs.size)
+    (hv : ValidX64TargetOff cb offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat)
+    (hbound : boundOffset (meterState est blk m)
+        (resolveJumpTarget est.targets (jumpTargetPc pcJ off)) ≠ 0 →
+      offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]! =
+        boundOffset (meterState est blk m)
+          (resolveJumpTarget est.targets (jumpTargetPc pcJ off)))
     (hj : x64RemapOff cb offs
-        offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-          (jumpTargetPc pcJ off)).toNat]!.toNat <
+        offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat <
       (finalizeX64CodeBuf cb offs ptid).1.size)
     {st : PackedIrState} {ms : X64Arch.MachineState}
     (hpc : st.vm.pc = blk.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hfund : (blk.blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
+    (hfund : ((len + 1 : Nat) : Int) ≤ st.vm.cu.toInt)
+    (hstay : ¬ (m.test = true ∧ st.vm.cu.toInt < m.paid ∧ st.vm.cu.toInt < (m.sure : Int)))
+    (hphiLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt + m.phi)
+    (hphiHi : st.vm.cu.toInt + m.phi < 2 ^ 63)
+    (hpaidLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt - m.paid)
+    (hpaidHi : st.vm.cu.toInt - m.paid < 2 ^ 63)
+    (hrel : X64Boundary ms.1 st (-m.phi))
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs est.cb.bytes.size) ms.1)
     (hI : I st ms.1)
     (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState),
-      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false → X64Boundary mt.1 st' 0 →
+      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false →
+      X64Boundary mt.1 st' (m.paid - ((len + 1 : Nat) : Int)) →
       X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
         (x64RemapOff cb offs
-          offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-            (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
+          offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
       I st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt := by
-  obtain ⟨_, hcondR⟩ := block_layout hg ir plan est i blk next? ooc kind body route xmm hin hs (by omega) hrun hja hpcJ hend hw
-  obtain ⟨_, _, hwH, hwJ, hextD, hextJ, hlaid⟩ := hcondR (by have := ext.bytes.1; omega)
-  have hcuJ : cuJ = len := by have := Run.cu_eq hu hrun; omega
-  have hJt := run_quiet hq hrun (est.markTargetHere blk.startPc).toEmitTasks
-    (debitBuf est blk ooc)
+      CfgTrace a.machine (BndOff (m.paid - ((len + 1 : Nat) : Int))) ir planC sys entry halt
+        (len + 1) st mt := by
+  obtain ⟨_, hcondR⟩ := block_layout hg ir plan est i blk next? m kind body route xmm hin hs hrun hja hpcJ hend hw
+  obtain ⟨_, _, hwH, hwJ, hextM, hextJ, hlaid⟩ := hcondR (by have := ext.bytes.1; omega)
+  have hJt := run_quiet hq hrun (meterState est blk m).toEmitTasks (meterState est blk m).cb
   rw [hJt] at hextJ
+  let es0 : EmitState := (est.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat
+  have hes0_cb : es0.cb = est.cb.markPc blk.startPc.toNat := by
+    change ((est.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat).cb = _
+    rw [withCb_cb, markTargetHere_cb]
+  have hes0_tgts : es0.targets = est.targets := by
+    change ((est.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat).targets = _
+    rw [withCb_tasks, markTargetHere_targets]
+  have hm_tgts : (meterState est blk m).targets = est.targets := by
+    change (Meter.emit es0 m).targets = est.targets
+    rw [meter_emit_targets, hes0_tgts]
   have hat' : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs (est.cb.markPc blk.startPc.toNat).bytes.size) ms.1 := by
-    rw [markPc_bytes]; exact hat
-  obtain ⟨m0, hrun0, hrel0, hat0, hq0, -⟩ := sim_header_emitted a base blk.blockMaxCu hcost31 hwH wf
-    (hextD.trans ext) hsize hooc hvooc hjooc himg hrel hat'
-  rw [ite_eq_right (by omega)] at hat0
-  have hn : blk.blockMaxCu.toNat = (blk.blockMaxCu.toNat - len) + len := by omega
-  have hr : blk.blockMaxCu.toNat - len =
-      (blockEnv plan blk xmm).blockMaxCu - min (blockEnv plan blk xmm).blockMaxCu (cuJ + 1) + 1 := by
-    change _ = blk.blockMaxCu.toNat - min blk.blockMaxCu.toNat (cuJ + 1) + 1
-    omega
-  have T := trace_run a hE hsim offs ptid wf sys (entry := entry) (halt := halt) hmid
-    (hlaid cb ext) (blk.blockMaxCu.toNat - len) st m0 hpc hcold (by rw [← hn]; exact hfund)
-    (by rw [← hn]; exact hrel0) hat0 (hQ _ _ _ hq0 hI)
+      (x64RemapOff cb offs es0.cb.bytes.size) ms.1 := by
+    rw [hes0_cb, markPc_bytes]; exact hat
+  obtain ⟨k0, m0, hrun0, hrel0, hat0, ⟨hq0, _⟩⟩ :=
+    sim_meter_emit a base (es := es0) (st := st) (β := 0) hchgLo hchgHi hmarkLo hmarkHi
+      (by omega) (by omega) (by omega) (by omega)
+      (by rw [hes0_cb]; exact hwH) wf (hextM.trans ext) hsize
+      (by rw [hes0_tgts]; exact hooc) (by rw [hes0_tgts]; exact hvooc)
+      (by rw [hes0_tgts]; exact hjooc) himg hlook
+      (by simpa using hrel) hat'
+  rw [if_neg (by simpa using hstay)] at hat0
+  have hrel0' : X64Boundary m0.1 st ((((1 + len : Nat) : Int) + (m.paid - ((len + 1 : Nat) : Int)))) := by
+    rw [show (((1 + len : Nat) : Int) + (m.paid - ((len + 1 : Nat) : Int))) = m.paid + 0 by omega]
+    exact hrel0
+  have T := trace_run_off a hE hsim offs ptid wf sys (m.paid - ((len + 1 : Nat) : Int))
+    (entry := entry) (halt := halt) hmid (hlaid cb ext) 1 st m0 hpc hcold (by omega) hrel0'
+    hat0 (hQ _ _ _ hq0 hI)
     (fun st' mt hpc' hcold' hcu' hrel' hat1 hI' => by
       have hop' : ir.getSlot st'.vm.pc = .ja off := by rw [hpc']; exact hja
-      have hstep := sim_ja_emitted a base (b := (jaState ir plan est blk ooc xmm len).cb)
-        (cb := cb) (offs := offs) (ptid := ptid) (sys := sys) (env := blockEnv plan blk xmm)
-        (tk := (est.markTargetHere blk.startPc).toEmitTasks) (cuCur := cuJ)
+      have hrelJ : X64Boundary mt.1 st' ((m.paid - ((len + 1 : Nat) : Int)) + 1) := by
+        rw [show (m.paid - ((len + 1 : Nat) : Int)) + 1 = ((1 : Nat) : Int) + (m.paid - ((len + 1 : Nat) : Int)) by omega]
+        exact hrel'
+      have hstep := sim_ja_emitted a base (b := (jaState ir plan est blk m xmm len).cb)
+        (cb := cb) (offs := offs) (ptid := ptid) (sys := sys) (env := blockEnv plan blk m.paid xmm)
+        (tk := (meterState est blk m).toEmitTasks) (cuCur := cuJ)
+        (n := m.paid - ((len + 1 : Nat) : Int))
         (Arm64SliceSim.cu_pos_of_funded (m := 0) (by omega))
-        (by rw [hpc']; exact hnumJ) (by rw [hpc']; exact hpcJ) hcold' hop'
-        (by change blk.blockMaxCu.toNat - min blk.blockMaxCu.toNat (cuJ + 1) < 2 ^ 31; omega)
-        (by rw [← hr]; exact hrel') hwJ wf (by rw [hpc']; exact hextJ.trans ext) hsize
-        (by rw [hpc']; exact htid) (by rw [hpc']; exact hv) (by rw [hpc']; exact hbound)
-        (by rw [hpc']; exact hj) himg hat1
-      exact trace_exit a hQuiet hrel' (endsUnit_ja planC hop') hI' hstep
+        (by rw [hpc']; exact hnumJ) (by rw [hpc']; exact hpcJ) hcold' hop' hrelJ hwJ wf
+        (by rw [hpc']; exact hextJ.trans ext) hsize
+        (by rw [hpc', hm_tgts]; exact htid) (by rw [hpc', hm_tgts]; exact hv)
+        (by rw [hpc', hm_tgts]; exact hbound) (by rw [hpc', hm_tgts]; exact hj) himg hat1
+      exact trace_exit_off a hQuiet hrel' (endsUnit_ja planC hop') hI' hstep
         (fun st'' mt'' h1 _ _ h4 h5 h6 h7 =>
-          hentry st'' mt'' (by rw [h1, hpc']) h4 h5 (by rw [hpc'] at h6; exact h6) h7))
-  rw [← hn] at T
-  exact ⟨2, m0, hrun0, T⟩
+          hentry st'' mt'' (by rw [h1, hpc']) h4 h5 (by rw [hpc', hm_tgts] at h6; exact h6) h7))
+  rw [Nat.add_comm 1 len] at T
+  exact ⟨k0, m0, hrun0, T⟩
 
 /-- The covered slots that do not end an emission unit of the plan `planC`. -/
 def coveredIn (planC : MachPlan) : Frag :=
@@ -720,101 +927,83 @@ def coveredIn (planC : MachPlan) : Frag :=
     of `X64Rel`: `block_trace` at the covered fragment, whose slots are quiet. -/
 theorem coveredBlock_trace (a : X64Arch) (base : Addr) (L : X64Site)
     (ir : PackedIrProg) (plan planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} {cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} (sys : SyscallHandler)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
+    {cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hs : blk.slices.isEmpty = true)
-    (hrun : Run (coveredIn planC) ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
+    (hrun : Run (coveredIn planC) ir (blockEnv plan blk m.paid xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
-    (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
+    (hchgLo : -(2 ^ 31 : Int) ≤ m.charge) (hchgHi : m.charge < 2 ^ 31)
+    (hmarkLo : -(2 ^ 31 : Int) ≤ (m.sure : Int) - m.paid)
+    (hmarkHi : (m.sure : Int) - m.paid < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Block ir plan est i blk next? (some ooc) kind body route xmm).cb cb)
+    (ext : X64Ext (emitX64Block ir plan est i blk next? m kind body route xmm).cb cb)
     (hsize : cb.bytes.size < 2 ^ 31)
     (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
-    (hooc : ooc.toNat < offs.size) (hvooc : ValidX64TargetOff cb offs[ooc.toNat]!.toNat)
-    (hjooc : x64RemapOff cb offs offs[ooc.toNat]!.toNat <
+    (hooc : est.targets.oocPureShared.toNat < offs.size)
+    (hvooc : ValidX64TargetOff cb offs[est.targets.oocPureShared.toNat]!.toNat)
+    (hjooc : x64RemapOff cb offs offs[est.targets.oocPureShared.toNat]!.toNat <
       (finalizeX64CodeBuf cb offs ptid).1.size)
-    (htid : (resolveJumpTarget (est.markTargetHere blk.startPc).targets
-      (jumpTargetPc pcJ off)).toNat < offs.size)
-    (hv : ValidX64TargetOff cb offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-      (jumpTargetPc pcJ off)).toNat]!.toNat)
-    (hbound : boundOffset (est.markTargetHere blk.startPc)
-        (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)) ≠ 0 →
-      offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-        (jumpTargetPc pcJ off)).toNat]! =
-        boundOffset (est.markTargetHere blk.startPc)
-          (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)))
+    (hlook : m.test = true → ¬ m.paid ≤ (m.sure : Int) →
+      let es0 := (est.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat
+      let es1 := if m.charge == 0 then es0 else es0.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)
+      let es2 := if m.charge == 0 then es1.withCb fun b => emitTest64rr b x64Cu x64Cu else es1
+      let lookId := es2.allocTarget.2
+      let backId := es2.allocTarget.1.allocTarget.2
+      lookId.toNat < offs.size ∧ ValidX64TargetOff cb offs[lookId.toNat]!.toNat ∧
+      x64RemapOff cb offs offs[lookId.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size ∧
+      backId.toNat < offs.size ∧ ValidX64TargetOff cb offs[backId.toNat]!.toNat ∧
+      x64RemapOff cb offs offs[backId.toNat]!.toNat = x64RemapOff cb offs (meterState est blk m).cb.bytes.size ∧
+      x64RemapOff cb offs offs[backId.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size ∧
+      ∃ bLook : CodeBuf, CodeBufFixupsWf bLook ∧ bLook.bytes.size = offs[lookId.toNat]!.toNat ∧
+        X64Ext (emitJmpRelaxFixup (emitJccRelaxFixup
+          (emitAlu64ri32 bLook .cmp x64Cu (Int32.ofInt ((m.sure : Int) - m.paid))) .l es0.targets.oocPureShared) backId) cb)
+    (htid : (resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat < offs.size)
+    (hv : ValidX64TargetOff cb offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat)
+    (hbound : boundOffset (meterState est blk m)
+        (resolveJumpTarget est.targets (jumpTargetPc pcJ off)) ≠ 0 →
+      offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]! =
+        boundOffset (meterState est blk m)
+          (resolveJumpTarget est.targets (jumpTargetPc pcJ off)))
     (hj : x64RemapOff cb offs
-        offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-          (jumpTargetPc pcJ off)).toNat]!.toNat <
+        offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat <
       (finalizeX64CodeBuf cb offs ptid).1.size)
     {st : PackedIrState} {ms : X64Arch.MachineState}
     (hpc : st.vm.pc = blk.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hfund : (blk.blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
+    (hfund : ((len + 1 : Nat) : Int) ≤ st.vm.cu.toInt)
+    (hstay : ¬ (m.test = true ∧ st.vm.cu.toInt < m.paid ∧ st.vm.cu.toInt < (m.sure : Int)))
+    (hphiLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt + m.phi)
+    (hphiHi : st.vm.cu.toInt + m.phi < 2 ^ 63)
+    (hpaidLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt - m.paid)
+    (hpaidHi : st.vm.cu.toInt - m.paid < 2 ^ 63)
+    (hrel : X64Boundary ms.1 st (-m.phi))
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs est.cb.bytes.size) ms.1)
     (hI : Inv a.profile.feat L st ms.1)
     (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState),
-      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false → X64Boundary mt.1 st' 0 →
+      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false →
+      X64Boundary mt.1 st' (m.paid - ((len + 1 : Nat) : Int)) →
       X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
         (x64RemapOff cb offs
-          offs[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-            (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
+          offs[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
       Inv a.profile.feat L st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
+      CfgTrace a.machine (BndOff (m.paid - ((len + 1 : Nat) : Int))) ir planC sys entry halt
+        (len + 1) st mt :=
   block_trace a (E := Quiet a.profile.feat) (I := Inv a.profile.feat L)
     (inv_quiet a.profile.feat L) (inv_quiet a.profile.feat L)
     (fun _ _ _ hf hI => inv_of_frame hf rfl rfl rfl hI)
     ((slotSim_covered a base).mono (fun _ _ _ _ h => h.1))
     (fragGrows_covered.mono (fun _ _ _ _ h => h.1))
     (fragQuiet_covered.mono (fun _ _ _ _ h => h.1))
-    (fragUnit_covered.mono (fun _ _ _ _ h => h.1))
-    ir plan planC est i blk next? ooc kind body route xmm sys hin hs hrun
-    (fun _ h => h.2) hja hpcJ hend hnumJ hcostLo hcost31 hw wf ext hsize himg hooc hvooc hjooc
-    htid hv hbound hj hpc hcold hfund hrel hat hI hentry
-
-/-! ## `emitBranchWithOptionalRefund` -/
-
-theorem emitBranchWithOptionalRefund_none (b : CodeBuf) (tid : UInt32) (refund : Nat)
-    (target : UInt32) :
-    emitBranchWithOptionalRefund b none tid refund target =
-      emitLocalBranch
-        (if (refund == 0) = true then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt refund))
-        none tid target := rfl
-
-theorem emitBranchWithOptionalRefund_some_zero (b : CodeBuf) (c : X64Cond) (tid target : UInt32) :
-    emitBranchWithOptionalRefund b (some c) tid 0 target = emitLocalBranch b (some c) tid target :=
-  rfl
-
-/-- The unconditional exit branch (optional refund, then `emitLocalBranch`) extends a
-    well-formed cursor to a well-formed one. -/
-theorem ext_emitBranchWithOptionalRefund_none {b : CodeBuf} (hw : CodeBufFixupsWf b)
-    (tid : UInt32) (refund : Nat) (target : UInt32)
-    (hsize : (emitBranchWithOptionalRefund b none tid refund target).bytes.size < 2 ^ 32) :
-    X64Ext b (emitBranchWithOptionalRefund b none tid refund target) ∧
-    CodeBufFixupsWf (emitBranchWithOptionalRefund b none tid refund target) := by
-  rw [emitBranchWithOptionalRefund_none] at hsize ⊢
-  generalize hb1 : (if (refund == 0) = true then b
-    else emitAlu64ri32 b .add x64Cu (Int32.ofInt refund)) = b1 at hsize ⊢
-  have hpure : b1.fixups = b.fixups ∧ CodeBuf.IsPrefix b.bytes b1.bytes := by
-    rw [← hb1]
-    split
-    · exact ⟨rfl, CodeBuf.IsPrefix.refl _⟩
-    · exact ⟨rfl, pfx_alu64ri32 _ _ _ _⟩
-  have hsz2 : b1.bytes.size + 2 ≤ (emitLocalBranch b1 none tid target).bytes.size := by
-    rw [emitLocalBranch_none]
-    split
-    · rw [emitBackEdge_size]; exact Nat.le_refl _
-    · rw [emitJmpRelaxFixup_size]; omega
-  exact ⟨(X64Ext.of_pure hpure.2 hpure.1).trans
-      (ext_emitLocalBranch b1 none tid target (by omega)),
-    wf_emitLocalBranch (hw.of_appendBytes hpure.1 hpure.2.1) none tid target (by omega)⟩
+    ir plan planC est i blk next? m kind body route xmm sys hin hs hrun
+    (fun _ h => h.2) hja hpcJ hend hnumJ hchgLo hchgHi hmarkLo hmarkHi hw wf ext hsize himg
+    hooc hvooc hjooc hlook htid hv hbound hj hpc hcold hfund hstay hphiLo hphiHi hpaidLo hpaidHi
+    hrel hat hI hentry
 
 /-! ## The compiled image and the sequential driver -/
 
@@ -854,74 +1043,98 @@ theorem relaxWf_of_same {cb cb' : CodeBuf} (hb : cb'.bytes = cb.bytes)
 
 /-- **A funded entry into a covered block of a compiled program.** `coveredBlock_trace` in the
     image `(compileX64 ir planC).code`: `est` is the emitter state in front of the block and
-    `planE` the plan the emitter is run with. The premises about `est` and about
-    `compileX64CodeBuf ir planC` are what a walk of the sequential driver has to supply for the
-    block: its cursor is well formed, the pass-one buffer extends its emission and is well
-    formed for relaxation, and the pass-one target table binds the two ids the block
-    branches to. -/
+    `planE` the plan the emitter is run with. -/
 theorem coveredBlock_trace_compiled (a : X64Arch) (base : Addr) (L : X64Site)
     (ir : PackedIrProg) (planE planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} (sys : SyscallHandler)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
+    (sys : SyscallHandler)
     {entry : PackedIrState → X64Arch.MachineState → Prop}
     {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
     (hs : blk.slices.isEmpty = true)
-    (hrun : Run (coveredIn planC) ir (blockEnv planE blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
+    (hrun : Run (coveredIn planC) ir (blockEnv planE blk m.paid xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
-    (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
+    (hchgLo : -(2 ^ 31 : Int) ≤ m.charge) (hchgHi : m.charge < 2 ^ 31)
+    (hmarkLo : -(2 ^ 31 : Int) ≤ (m.sure : Int) - m.paid)
+    (hmarkHi : (m.sure : Int) - m.paid < 2 ^ 31)
     (hw : CodeBufFixupsWf est.cb) (wf : X64RelaxFixupsWf (compileX64CodeBuf ir planC).1)
-    (ext : X64Ext (emitX64Block ir planE est i blk next? (some ooc) kind body route xmm).cb (compileX64CodeBuf ir planC).1)
+    (ext : X64Ext (emitX64Block ir planE est i blk next? m kind body route xmm).cb (compileX64CodeBuf ir planC).1)
     (hsize : (compileX64CodeBuf ir planC).1.bytes.size < 2 ^ 31)
     (himg : (compileX64 ir planC).code.size < 2 ^ 31)
-    (hooc : ooc.toNat < (compileX64CodeBuf ir planC).2.size)
+    (hooc : est.targets.oocPureShared.toNat < (compileX64CodeBuf ir planC).2.size)
     (hvooc : ValidX64TargetOff (compileX64CodeBuf ir planC).1
-      (compileX64CodeBuf ir planC).2[ooc.toNat]!.toNat)
+      (compileX64CodeBuf ir planC).2[est.targets.oocPureShared.toNat]!.toNat)
     (hjooc : x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-      (compileX64CodeBuf ir planC).2[ooc.toNat]!.toNat < (compileX64 ir planC).code.size)
-    (htid : (resolveJumpTarget (est.markTargetHere blk.startPc).targets
-      (jumpTargetPc pcJ off)).toNat < (compileX64CodeBuf ir planC).2.size)
+      (compileX64CodeBuf ir planC).2[est.targets.oocPureShared.toNat]!.toNat < (compileX64 ir planC).code.size)
+    (hlook : m.test = true → ¬ m.paid ≤ (m.sure : Int) →
+      let es0 := (est.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat
+      let es1 := if m.charge == 0 then es0 else es0.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)
+      let es2 := if m.charge == 0 then es1.withCb fun b => emitTest64rr b x64Cu x64Cu else es1
+      let lookId := es2.allocTarget.2
+      let backId := es2.allocTarget.1.allocTarget.2
+      lookId.toNat < (compileX64CodeBuf ir planC).2.size ∧
+      ValidX64TargetOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2[lookId.toNat]!.toNat ∧
+      x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
+        (compileX64CodeBuf ir planC).2[lookId.toNat]!.toNat < (compileX64 ir planC).code.size ∧
+      backId.toNat < (compileX64CodeBuf ir planC).2.size ∧
+      ValidX64TargetOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2[backId.toNat]!.toNat ∧
+      x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
+        (compileX64CodeBuf ir planC).2[backId.toNat]!.toNat =
+        x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2 (meterState est blk m).cb.bytes.size ∧
+      x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
+        (compileX64CodeBuf ir planC).2[backId.toNat]!.toNat < (compileX64 ir planC).code.size ∧
+      ∃ bLook : CodeBuf, CodeBufFixupsWf bLook ∧
+        bLook.bytes.size = (compileX64CodeBuf ir planC).2[lookId.toNat]!.toNat ∧
+        X64Ext (emitJmpRelaxFixup (emitJccRelaxFixup
+          (emitAlu64ri32 bLook .cmp x64Cu (Int32.ofInt ((m.sure : Int) - m.paid))) .l es0.targets.oocPureShared) backId)
+          (compileX64CodeBuf ir planC).1)
+    (htid : (resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat < (compileX64CodeBuf ir planC).2.size)
     (hv : ValidX64TargetOff (compileX64CodeBuf ir planC).1
-      (compileX64CodeBuf ir planC).2[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-        (jumpTargetPc pcJ off)).toNat]!.toNat)
-    (hbound : boundOffset (est.markTargetHere blk.startPc)
-        (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)) ≠ 0 →
-      (compileX64CodeBuf ir planC).2[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-        (jumpTargetPc pcJ off)).toNat]! =
-        boundOffset (est.markTargetHere blk.startPc)
-          (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)))
+      (compileX64CodeBuf ir planC).2[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat)
+    (hbound : boundOffset (meterState est blk m)
+        (resolveJumpTarget est.targets (jumpTargetPc pcJ off)) ≠ 0 →
+      (compileX64CodeBuf ir planC).2[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]! =
+        boundOffset (meterState est blk m)
+          (resolveJumpTarget est.targets (jumpTargetPc pcJ off)))
     (hj : x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-        (compileX64CodeBuf ir planC).2[(resolveJumpTarget
-          (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)).toNat]!.toNat <
+        (compileX64CodeBuf ir planC).2[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat <
       (compileX64 ir planC).code.size)
     {st : PackedIrState} {ms : X64Arch.MachineState}
     (hpc : st.vm.pc = blk.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hfund : (blk.blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
+    (hfund : ((len + 1 : Nat) : Int) ≤ st.vm.cu.toInt)
+    (hstay : ¬ (m.test = true ∧ st.vm.cu.toInt < m.paid ∧ st.vm.cu.toInt < (m.sure : Int)))
+    (hphiLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt + m.phi)
+    (hphiHi : st.vm.cu.toInt + m.phi < 2 ^ 63)
+    (hpaidLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt - m.paid)
+    (hpaidHi : st.vm.cu.toInt - m.paid < 2 ^ 63)
+    (hrel : X64Boundary ms.1 st (-m.phi))
     (hat : X64At a.profile.feat base (compileX64 ir planC).code
       (x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
         est.cb.bytes.size) ms.1)
     (hI : Inv a.profile.feat L st ms.1)
     (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState),
-      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false → X64Boundary mt.1 st' 0 →
+      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false →
+      X64Boundary mt.1 st' (m.paid - ((len + 1 : Nat) : Int)) →
       X64At a.profile.feat base (compileX64 ir planC).code
         (x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-          (compileX64CodeBuf ir planC).2[(resolveJumpTarget
-            (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
+          (compileX64CodeBuf ir planC).2[(resolveJumpTarget est.targets (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
       Inv a.profile.feat L st' mt.1 → entry st' mt) :
     ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
-  coveredBlock_trace a base L ir planE planC est i blk next? ooc kind body route xmm (cb := (compileX64CodeBuf ir planC).1) (offs := (compileX64CodeBuf ir planC).2)
+      CfgTrace a.machine (BndOff (m.paid - ((len + 1 : Nat) : Int))) ir planC sys entry halt
+        (len + 1) st mt :=
+  coveredBlock_trace a base L ir planE planC est i blk next? m kind body route xmm
+    (cb := (compileX64CodeBuf ir planC).1) (offs := (compileX64CodeBuf ir planC).2)
     (ptid := (mkFixedTargets ir.numSlots).pcTable) sys hin hs hrun hja hpcJ hend hnumJ
-    hcostLo hcost31 hw wf ext hsize himg hooc hvooc hjooc htid hv hbound hj hpc hcold hfund hrel
-    hat hI hentry
+    hchgLo hchgHi hmarkLo hmarkHi hw wf ext hsize himg hooc hvooc hjooc hlook htid hv hbound hj
+    hpc hcold hfund hstay hphiLo hphiHi hpaidLo hpaidHi hrel hat hI hentry
 
 /-! ## `X64RelaxFixupsWf` along the emission
 
 `finalizeX64CodeBuf` is specified for buffers satisfying `X64RelaxFixupsWf`. The steps below
-keep it: bytes without a fixup, one relaxable branch, a short back edge with its pinning, a
-run of fragment slots, and the whole ordinary block of `block_layout`. -/
+keep it: bytes without a fixup, one recorded fixup, a short back edge with its pinning, a
+meter head, a run of fragment slots, and the whole ordinary block of `block_layout`. -/
 
 theorem push_get!_lt {α : Type} [Inhabited α] (a : Array α) (x : α) {i : Nat} (hi : i < a.size) :
     (a.push x)[i]! = a[i]! := by
@@ -1060,6 +1273,41 @@ theorem relaxWf_emitLocalBranch {b : CodeBuf} (h : X64RelaxFixupsWf b) (cc : Opt
       rw [emitLocalBranch_some, ite_eq_right hs] at hsize ⊢
       exact relaxWf_emitJccRelaxFixup h c tid hsize
 
+theorem meter_emit_relaxWf (st : EmitState) (m : Meter.At) (h : X64RelaxFixupsWf st.cb)
+    (hsize : (Meter.emit st m).cb.bytes.size < 2 ^ 32) :
+    X64RelaxFixupsWf (Meter.emit st m).cb := by
+  unfold Meter.emit at hsize ⊢
+  dsimp only at hsize ⊢
+  have h1 : st.cb.bytes.size ≤ (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb.bytes.size ∧
+      ((if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb.bytes.size < 2 ^ 32 →
+       X64RelaxFixupsWf (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)).cb) := by
+    split
+    · exact ⟨Nat.le_refl _, fun _ => h⟩
+    · rw [withCb_cb]
+      have hp := pure_alu64ri32 st.cb .sub x64Cu (Int32.ofInt m.charge)
+      exact ⟨hp.2, fun hs => relaxWf_of_pure h (pfx_alu64ri32 _ _ _ _) hp.1 hs⟩
+  generalize hs1 : (if m.charge == 0 then st else st.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)) = s1 at h1 hsize ⊢
+  by_cases ht : (!m.test) = true
+  · simp only [ht, ↓reduceIte] at hsize ⊢; exact h1.2 hsize
+  · simp only [ht, Bool.false_eq_true, ↓reduceIte] at hsize ⊢
+    have h2 : s1.cb.bytes.size ≤ (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).cb.bytes.size ∧
+        ((if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).cb.bytes.size < 2 ^ 32 →
+         X64RelaxFixupsWf s1.cb →
+         X64RelaxFixupsWf (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1).cb) := by
+      split
+      · rw [withCb_cb]
+        have hp := pure_test64rr s1.cb x64Cu x64Cu
+        exact ⟨hp.2, fun hs hw => relaxWf_of_pure hw (pfx_test64rr _ _ _) hp.1 hs⟩
+      · exact ⟨Nat.le_refl _, fun _ hw => hw⟩
+    generalize hs2 : (if m.charge == 0 then s1.withCb fun b => emitTest64rr b x64Cu x64Cu else s1) = s2 at h2 hsize ⊢
+    by_cases hle : m.paid ≤ (m.sure : Int)
+    · simp only [hle, ↓reduceIte, withTargets_cb] at hsize ⊢
+      have hsz := emitJccRelaxFixup_size s2.cb .l s2.targets.oocPureShared
+      exact relaxWf_emitJccRelaxFixup (h2.2 (by omega) (h1.2 (by omega))) .l _ hsize
+    · simp only [hle, ↓reduceIte, pushDeopt_cb, markTargetHere_cb, withCb_cb, alloc_cb] at hsize ⊢
+      have hsz := emitJccRelaxFixup_size s2.cb .l s2.allocTarget.2
+      exact relaxWf_emitJccRelaxFixup (h2.2 (by omega) (h1.2 (by omega))) .l _ hsize
+
 /-- Every slot of the fragment keeps the cursor well formed for relaxation. -/
 def FragRelax (frag : Frag) : Prop :=
   ∀ (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf),
@@ -1081,24 +1329,8 @@ theorem fragRelax_ja : FragRelax jaFrag := by
   obtain ⟨off, hop⟩ := hc
   rw [sliceOp_ja_bound hend hop]
   dsimp only
-  generalize resolveJumpTarget tk.targets (jumpTargetPc pc off) = tid
-  generalize boundOffset ⟨tk, b⟩ tid = target
-  generalize hb1 : (if (env.blockMaxCu - min env.blockMaxCu (cu + 1) == 0) = true then b
-      else emitAlu64ri32 b .add x64Cu
-        (Int32.ofInt (env.blockMaxCu - min env.blockMaxCu (cu + 1) : Nat))) = b1
   intro hsize h
-  have hpure : b1.fixups = b.fixups ∧ CodeBuf.IsPrefix b.bytes b1.bytes := by
-    rw [← hb1]
-    split
-    · exact ⟨rfl, CodeBuf.IsPrefix.refl _⟩
-    · exact ⟨rfl, pfx_alu64ri32 _ _ _ _⟩
-  have hsz2 : b1.bytes.size + 2 ≤ (emitLocalBranch b1 none tid target).bytes.size := by
-    rw [emitLocalBranch_none]
-    split
-    · rw [emitBackEdge_size]; exact Nat.le_refl _
-    · rw [emitJmpRelaxFixup_size]; omega
-  exact relaxWf_emitLocalBranch (relaxWf_of_pure h hpure.2 hpure.1 (by omega)) none tid target
-    hsize
+  exact relaxWf_emitLocalBranch h none _ _ hsize
 
 /-- A run of slots keeps the cursor well formed for relaxation. -/
 theorem run_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
@@ -1121,48 +1353,47 @@ theorem run_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     satisfying it, as long as the result stays below 4 GiB. -/
 theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16}
     (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hs : blk.slices.isEmpty = true) (hcost : 0 < blk.blockMaxCu.toNat)
-    (hrun : Run frag ir (blockEnv plan blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
+    (hs : blk.slices.isEmpty = true)
+    (hrun : Run frag ir (blockEnv plan blk m.paid xmm) blk.startPc.toNat 0 pcJ cuJ len)
     (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
     (hend : blk.endPc.toNat ≤ pcJ + 1) (h : X64RelaxFixupsWf st.cb)
-    (hsize : (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb.bytes.size < 2 ^ 32) :
-    X64RelaxFixupsWf (emitX64Block ir plan st i blk next? (some ooc) kind body route xmm).cb := by
+    (hsize : (emitX64Block ir plan st i blk next? m kind body route xmm).cb.bytes.size < 2 ^ 32) :
+    X64RelaxFixupsWf (emitX64Block ir plan st i blk next? m kind body route xmm).cb := by
   have hlen := hrun.len_le
   have hfuel : blk.endPc.toNat - blk.startPc.toNat + 1 =
       ((blk.endPc.toNat - blk.startPc.toNat + 1 - len - 1) + 1) + len := by omega
   obtain ⟨hgo, hszJ, _⟩ := laid_run hg hrun
     ((blk.endPc.toNat - blk.startPc.toNat + 1 - len - 1) + 1)
-    (st.markTargetHere blk.startPc).toEmitTasks (debitBuf st blk ooc)
-  have hszJ' : (debitBuf st blk ooc).bytes.size ≤
-      (jaState ir plan st blk ooc xmm len).cb.bytes.size := hszJ
-  have hrunJ : (jaState ir plan st blk ooc xmm len).cb.bytes.size < 2 ^ 32 →
-      X64RelaxFixupsWf (debitBuf st blk ooc) →
-      X64RelaxFixupsWf (jaState ir plan st blk ooc xmm len).cb :=
-    run_relaxWf hg hf hrun (st.markTargetHere blk.startPc).toEmitTasks (debitBuf st blk ooc)
-  have hfragJ : jaFrag ir (blockEnv plan blk xmm) pcJ (ir.getSlot pcJ) := ⟨off, hja⟩
-  have hszR := (fragGrows_ja ir (blockEnv plan blk xmm) pcJ cuJ
-    (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb
+    (meterState st blk m).toEmitTasks (meterState st blk m).cb
+  have hszJ' : (meterState st blk m).cb.bytes.size ≤
+      (jaState ir plan st blk m xmm len).cb.bytes.size := hszJ
+  have hrunJ : (jaState ir plan st blk m xmm len).cb.bytes.size < 2 ^ 32 →
+      X64RelaxFixupsWf (meterState st blk m).cb →
+      X64RelaxFixupsWf (jaState ir plan st blk m xmm len).cb :=
+    run_relaxWf hg hf hrun (meterState st blk m).toEmitTasks (meterState st blk m).cb
+  have hfragJ : jaFrag ir (blockEnv plan blk m.paid xmm) pcJ (ir.getSlot pcJ) := ⟨off, hja⟩
+  have hszR := (fragGrows_ja ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+    (jaState ir plan st blk m xmm len).toEmitTasks (jaState ir plan st blk m xmm len).cb
     hfragJ hpcJ).1
-  have hrelR := fragRelax_ja ir (blockEnv plan blk xmm) pcJ cuJ
-    (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb
+  have hrelR := fragRelax_ja ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+    (jaState ir plan st blk m xmm len).toEmitTasks (jaState ir plan st blk m xmm len).cb
     hfragJ hpcJ
   have hS : emitOrdinaryBlock ir plan
       ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat)
-      blk (some ooc) kind body route xmm =
-      sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
-        (jaState ir plan st blk ooc xmm len).toEmitTasks
-        (jaState ir plan st blk ooc xmm len).cb := by
-    rw [emitOrdinaryBlock_empty ir plan _ blk ooc kind body route xmm hs hcost, withCb_cb,
-      withCb_tasks, markTargetHere_cb, hfuel, hgo]
-    exact go_last ir (blockEnv plan blk xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
-  have hR := emitX64Block_ordinary ir plan st i blk next? (some ooc) kind body route xmm hin
+      blk m kind body route xmm =
+      sliceOp ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+        (jaState ir plan st blk m xmm len).toEmitTasks
+        (jaState ir plan st blk m xmm len).cb := by
+    rw [emitOrdinaryBlock_empty ir plan _ blk m kind body route xmm hs, hfuel, hgo]
+    exact go_last ir (blockEnv plan blk m.paid xmm) pcJ cuJ _ _ _ hpcJ (by rw [hja]; exact hend)
+  have hR := emitX64Block_ordinary ir plan st i blk next? m kind body route xmm hin
   rw [hS] at hR
-  generalize emitX64Block ir plan st i blk next? (some ooc) kind body route xmm = R at hR hsize ⊢
-  generalize sliceOp ir (blockEnv plan blk xmm) pcJ cuJ
-    (jaState ir plan st blk ooc xmm len).toEmitTasks (jaState ir plan st blk ooc xmm len).cb = rJ
+  generalize emitX64Block ir plan st i blk next? m kind body route xmm = R at hR hsize ⊢
+  generalize sliceOp ir (blockEnv plan blk m.paid xmm) pcJ cuJ
+    (jaState ir plan st blk m xmm len).toEmitTasks (jaState ir plan st blk m xmm len).cb = rJ
     at hR hszR hrelR
   have hRcb : R.cb = rJ.cb ∨ ∃ tid tgt, R.cb = emitLocalBranch rJ.cb none tid tgt := by
     rw [hR]
@@ -1175,25 +1406,25 @@ theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
     split
     · rw [emitBackEdge_size]; exact Nat.le_refl _
     · rw [emitJmpRelaxFixup_size]; omega
-  have hpA := pure_alu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-    (Int32.ofUInt32 blk.blockMaxCu)
-  have hszD : (debitBuf st blk ooc).bytes.size =
-      (emitAlu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-        (Int32.ofUInt32 blk.blockMaxCu)).bytes.size + 6 := emitJccRelaxFixup_size _ _ _
-  have hszH : (st.cb.markPc blk.startPc.toNat).bytes.size = st.cb.bytes.size := by
-    rw [markPc_bytes]
   have hszRR : rJ.cb.bytes.size ≤ R.cb.bytes.size := by
     rcases hRcb with e | ⟨tid, tgt, e⟩
     · rw [e]; exact Nat.le_refl _
     · rw [e]; have := hszL tid tgt; omega
+  have hHcb : ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat).cb =
+      st.cb.markPc blk.startPc.toNat := by
+    rw [withCb_cb, markTargetHere_cb]
+  have hszM : ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat).cb.bytes.size ≤
+      (meterState st blk m).cb.bytes.size :=
+    (meter_emit_layout ((st.markTargetHere blk.startPc).withCb fun b => b.markPc blk.startPc.toNat) m).1
+  rw [hHcb] at hszM
+  have hszH : (st.cb.markPc blk.startPc.toNat).bytes.size = st.cb.bytes.size := by
+    rw [markPc_bytes]
   have hH : X64RelaxFixupsWf (st.cb.markPc blk.startPc.toNat) :=
     relaxWf_of_pure h (CodeBuf.isPrefix_markPc _ _) (markPc_fixups _ _) (by omega)
-  have hA := relaxWf_of_pure hH (pfx_alu64ri32 (st.cb.markPc blk.startPc.toNat) .sub x64Cu
-    (Int32.ofUInt32 blk.blockMaxCu)) hpA.1 (by omega)
-  have hD32 : (debitBuf st blk ooc).bytes.size < 2 ^ 32 := by omega
-  have hD : X64RelaxFixupsWf (debitBuf st blk ooc) :=
-    relaxWf_emitJccRelaxFixup hA .l ooc hD32
-  have hJ := hrunJ (by omega) hD
+  have hM : X64RelaxFixupsWf (meterState st blk m).cb :=
+    meter_emit_relaxWf _ m (by rw [hHcb]; exact hH)
+      (by change (meterState st blk m).cb.bytes.size < _; omega)
+  have hJ := hrunJ (by omega) hM
   have hrJ := hrelR (by omega) hJ
   rcases hRcb with e | ⟨tid, tgt, e⟩
   · rw [e]; exact hrJ
@@ -1213,10 +1444,15 @@ theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
 #trjitt_verify_axioms laid_run
 #trjitt_verify_axioms run_quiet
 #trjitt_verify_axioms boundOffset_markTargetHere
+#trjitt_verify_axioms meter_emit_targets
+#trjitt_verify_axioms meter_emit_tasks_noLook
+#trjitt_verify_axioms meter_emit_layout
 #trjitt_verify_axioms emitX64Block_ordinary
 #trjitt_verify_axioms emitOrdinaryBlock_empty
 #trjitt_verify_axioms endsUnit_ja
 #trjitt_verify_axioms block_layout
+#trjitt_verify_axioms trace_run_off
+#trjitt_verify_axioms trace_exit_off
 #trjitt_verify_axioms block_trace
 #trjitt_verify_axioms coveredBlock_trace
 #trjitt_verify_axioms coveredBlock_trace_compiled
@@ -1224,11 +1460,11 @@ theorem block_relaxWf {frag : Frag} (hg : FragGrows frag) (hf : FragRelax frag)
 #trjitt_verify_axioms relaxWf_push
 #trjitt_verify_axioms relaxWf_emitBackEdge
 #trjitt_verify_axioms relaxWf_emitLocalBranch
+#trjitt_verify_axioms meter_emit_relaxWf
 #trjitt_verify_axioms fragRelax_covered
 #trjitt_verify_axioms fragRelax_ja
 #trjitt_verify_axioms run_relaxWf
 #trjitt_verify_axioms block_relaxWf
-#trjitt_verify_axioms ext_emitBranchWithOptionalRefund_none
 #trjitt_verify_axioms compileX64_code
 #trjitt_verify_axioms compileX64CodeBuf_fixups
 #trjitt_verify_axioms ext_of_same

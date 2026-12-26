@@ -900,39 +900,137 @@ theorem run_eq (p : PackedIrProg) (sys : SyscallHandler) (bs : BitSet)
         exact raw_step p sys bs i u v (hu.trans (he.trans hv.symm)) a b
   · simp only [stepPackedIr, ← he, hc, Nat.le_of_not_gt hl, ↓reduceIte]; exact ⟨rfl,rfl⟩
 
-def landingSet (p : PackedIrProg) : BitSet :=
+/-- The entries that indirect calls need. -/
+def entrySet (p : PackedIrProg) : BitSet :=
   if (scanProgFlags p).hasCallReg then
     match scan p p.numSlots 0 (BitSet.empty p.numSlots) with
     | some bs => if (bs.set 0 |>.set p.entryPc).test p.entryPc then (bs.set 0).set p.entryPc else p.leaders
     | none => p.leaders
   else p.leaders
 
+/-- No block may be longer than this. What runs behind the end of the units is then bounded, whatever the program: see the meter's plan
+    (`X64Emit.Meter`). A slot costs one unit at most. -/
+def maxBlock : Nat := 1024
+
+/-- Walks the blocks that the planner will see (`q`) and starts a new one where one has run for `maxBlock` slots. -/
+def splitLong (p q : PackedIrProg) : Nat → Nat → Nat → BitSet → Bool → BitSet × Bool
+  | 0, _, _, bs, any => (bs, any)
+  | n+1, pc, len, bs, any =>
+    if q.isLeader pc then splitLong p q n (pc+1) 1 bs any
+    else if len ≥ maxBlock - 1 && !Backend.Reach.emptySlotFast p pc then splitLong p q n (pc+1) 1 (bs.set pc) true
+    else splitLong p q n (pc+1) (len+1) bs any
+
+/-- `base` with the blocks it makes split. Left as it is where nothing is too long, or the packed slots are not the raw text's. -/
+def splitSet (p : PackedIrProg) (base : BitSet) : BitSet :=
+  let (bs, any) := splitLong p (Backend.Reach.directView { p with leaders := base }) p.numSlots 0 0 base false
+  if any && (scan p p.numSlots 0 (BitSet.empty p.numSlots)).isSome && bs.test p.entryPc then bs else base
+
+theorem splitSet_lead (p : PackedIrProg) (base : BitSet) (h : base.test p.entryPc = true) : (splitSet p base).test p.entryPc = true := by
+  unfold splitSet
+  dsimp only
+  split
+  · rename_i hc
+    exact (Bool.and_eq_true_iff.mp hc).2
+  · exact h
+
+/-- The walk only adds starts, and only at slots that hold an operation. -/
+theorem splitLong_spec (p q : PackedIrProg) : ∀ (n pc len : Nat) (bs : BitSet) (any : Bool),
+    (splitLong p q n pc len bs any).1.bytes.size = bs.bytes.size ∧
+    (∀ i, bs.test i = true → (splitLong p q n pc len bs any).1.test i = true) ∧
+    ∀ i, (splitLong p q n pc len bs any).1.test i = true → bs.test i = true ∨ (p.getSlot i == .empty) = false
+  | 0, _, _, _, _ => ⟨rfl, fun _ h => h, fun _ h => .inl h⟩
+  | n + 1, pc, len, bs, any => by
+    unfold splitLong
+    split
+    · exact splitLong_spec p q n (pc + 1) 1 bs any
+    · split
+      · rename_i hc
+        obtain ⟨h1, h2, h3⟩ := splitLong_spec p q n (pc + 1) 1 (bs.set pc) true
+        have he : (p.getSlot pc == .empty) = false := by
+          rw [← Backend.Reach.emptySlotFast_eq]; simpa using (Bool.and_eq_true_iff.mp hc).2
+        refine ⟨by rw [h1, BitSet.size_set], fun i h => h2 i (BitSet.test_set_mono _ _ _ h), fun i h => ?_⟩
+        by_cases e : pc = i
+        · exact .inr (e ▸ he)
+        · exact (h3 i h).imp_left fun h => by rwa [BitSet.test_set_ne _ _ _ e] at h
+      · exact splitLong_spec p q n (pc + 1) (len + 1) bs any
+
+theorem splitSet_size (p : PackedIrProg) (base : BitSet) : (splitSet p base).bytes.size = base.bytes.size := by
+  unfold splitSet
+  dsimp only
+  split
+  · exact (splitLong_spec _ _ _ _ _ _ _).1
+  · rfl
+
+/-- **The split keeps every start.** -/
+theorem splitSet_mono (p : PackedIrProg) (base : BitSet) {i : Nat} (h : base.test i = true) : (splitSet p base).test i = true := by
+  unfold splitSet
+  dsimp only
+  split
+  · exact (splitLong_spec _ _ _ _ _ _ _).2.1 i h
+  · exact h
+
+/-- **What the split adds is an operation of a program whose packed slots are the raw text's.** -/
+theorem splitSet_new (p : PackedIrProg) (base : BitSet) {i : Nat} (h : (splitSet p base).test i = true) :
+    base.test i = true ∨ ((∀ j, j < p.numSlots → agrees p j = true) ∧ (p.getSlot i == .empty) = false) := by
+  unfold splitSet at h
+  dsimp only at h
+  split at h
+  · rename_i hc
+    obtain ⟨out, ho⟩ := Option.isSome_iff_exists.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hc).1).2
+    exact ((splitLong_spec _ _ _ _ _ _ _).2.2 i h).imp_right fun h => ⟨fun j hj => scan_ok p out _ _ _ ho j (by omega) (by omega), h⟩
+  · exact .inl h
+
+theorem splitSet_sound (p : PackedIrProg) (sys : SyscallHandler) (base : BitSet) (fuel : Nat) (vm : VmState)
+    (h : OutcomeObsEq (packedSemantics.runFuel { p with leaders := base } sys fuel vm) (packedSemantics.runFuel p sys fuel vm)) :
+    OutcomeObsEq (packedSemantics.runFuel { p with leaders := splitSet p base } sys fuel vm) (packedSemantics.runFuel p sys fuel vm) := by
+  unfold splitSet
+  dsimp only
+  split
+  · rename_i hc
+    obtain ⟨out, ho⟩ := Option.isSome_iff_exists.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hc).1).2
+    exact run_eq p sys _ (fun i hi => scan_ok p out _ _ _ ho i (by omega) (by omega)) fuel vm
+  · exact h
+
+def landingSet (p : PackedIrProg) : BitSet := splitSet p (entrySet p)
+
+theorem entrySet_lead (p : PackedIrProg) (h : p.leaders.test p.entryPc = true) : (entrySet p).test p.entryPc = true := by
+  unfold entrySet
+  split
+  · split
+    · split
+      · assumption
+      · exact h
+    · exact h
+  · exact h
+
+theorem entrySet_sound (p : PackedIrProg) (sys : SyscallHandler) (fuel : Nat) (vm : VmState) :
+    OutcomeObsEq (packedSemantics.runFuel { p with leaders := entrySet p } sys fuel vm) (packedSemantics.runFuel p sys fuel vm) := by
+  unfold entrySet
+  split
+  · split
+    · rename_i bs he
+      split
+      · exact run_eq p sys _ (fun i hi => scan_ok p bs _ _ _ he i (by omega) (by omega)) fuel vm
+      · exact OutcomeObsEq.refl _
+    · exact OutcomeObsEq.refl _
+  · exact OutcomeObsEq.refl _
+
 def specialize : VerifiedPackedPass packedSemantics.runFuel where
   name := "directEntries"
   run p := { p with leaders := landingSet p }
   entryPc_eq _ := rfl
-  wf p h := by
-    refine ⟨h.slotsSize, h.rawSize, h.entryLt, ?_⟩
-    change (landingSet p).test p.entryPc = true
-    unfold landingSet
-    split
-    · split
-      · split
-        · assumption
-        · exact h.entryLead
-      · exact h.entryLead
-    · exact h.entryLead
-  sound p sys _ fuel vm _ := by
-    unfold landingSet
-    split
-    · split
-      · rename_i bs he
-        split
-        · exact run_eq p sys _ (fun i hi => scan_ok p bs _ _ _ he i (by omega) (by omega)) fuel vm
-        · exact OutcomeObsEq.refl _
-      · exact OutcomeObsEq.refl _
-    · exact OutcomeObsEq.refl _
+  wf p h := ⟨h.slotsSize, h.rawSize, h.entryLt, splitSet_lead p _ (entrySet_lead p h.entryLead)⟩
+  sound p sys _ fuel vm _ := splitSet_sound p sys _ fuel vm (entrySet_sound p sys fuel vm)
 
+/-- The split alone, for the preset that keeps every canonical entry. -/
+def splitBlocks : VerifiedPackedPass packedSemantics.runFuel where
+  name := "splitBlocks"
+  run p := { p with leaders := splitSet p p.leaders }
+  entryPc_eq _ := rfl
+  wf p h := ⟨h.slotsSize, h.rawSize, h.entryLt, splitSet_lead p _ h.entryLead⟩
+  sound p sys _ fuel vm _ := splitSet_sound p sys _ fuel vm (OutcomeObsEq.refl _)
+
+#trjitt_verify_axioms splitBlocks
 #trjitt_verify_axioms scan_ok
 #trjitt_verify_axioms raw_step
 #trjitt_verify_axioms raw_slot

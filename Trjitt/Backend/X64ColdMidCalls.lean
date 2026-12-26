@@ -201,7 +201,7 @@ theorem park_out (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hb :
 
 /-- **The depth check of a call word.** -/
 theorem depth_check (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) (MH : MidHalt img off n bias epi)
-    (hcc : mc.cfg = cfg) (hmax : cfg.maxCallDepth < 2 ^ 31)
+    (hcc : mc.cfg = cfg) (hmax : cfg.maxCallDepth < 2 ^ 31) (hcu : ¬ st.vm.cu ≤ 0)
     {E s0 : State} {HL HL' : HostLayout} {q k0 : Nat} {st0 : PackedIrState} {rd : BitVec 64} {f : Fields}
     (T : Tracked arch ver cfg a img vmE bias ret thunk st E s0 HL HL' q st0 rd k0) {g : Gprs} (La : Hand a q st rd f g) {k : Nat}
     (h : CS a 0 (q + 16 + 40) true s0 k g (midF a E HL' q st) s)
@@ -228,7 +228,7 @@ theorem depth_check (I : ColdImage arch H cfg img off n core pool tl ts epi mid 
       (by show _ ≤ (BitVec.ofNat 64 st.vm.frames.size).toNat; rw [maxDepth_toNat hmax, hd]; omega))) fun s2 h2 => ?_
     exact (trap_mid I T (f := f) (g := { g with rax := BitVec.ofNat 64 st.vm.frames.size })
       ⟨⟨La.1.rbx, La.1.rsp, La.1.rsi, La.1.r8, La.1.r9, La.1.r15, La.1.rdi⟩, La.2⟩ (by decide) MH.depth
-      (vm := { st.vm with cu := st.vm.cu - 1 }) rfl rfl rfl h2).mono fun t ht => .inl ⟨hx, ht⟩
+      (vm := { st.vm with cu := st.vm.cu - 1 }) rfl rfl rfl hcu h2).mono fun t ht => .inl ⟨hx, ht⟩
   · exact ExecReach.of_steps ((h1'.cmpJae_f z rax _ (off (lid n 24)) (MH.inside 24 (by decide) (by decide)) c2 c3
       (by show (BitVec.ofNat 64 st.vm.frames.size).toNat < _; rw [maxDepth_toNat hmax, hd]; omega)).mono fun s2 h2 => .inr ⟨hx, h2⟩)
 
@@ -283,7 +283,7 @@ theorem word_callImm (I : ColdImage arch H cfg img off n core pool tl ts epi mid
       (mov64rm rax rsp (frameOffCallDepth + 8)).length + (alu64ri32 .cmp rax (maxDepth mc)).length + 6 := by simp [itemsLen, Item.len, Nat.add_assoc]
   rw [l2, ← Nat.add_assoc, ← Nat.add_assoc] at b3
   rw [l1, ← Nat.add_assoc, ← Nat.add_assoc] at b2 b3
-  refine ExecReach.trans (depth_check I MH hcc hmax T (f := ⟨coldOpcCallImm, 0, 0, 0, t⟩) (g := { decoded g (regOf st.vm) ⟨coldOpcCallImm, 0, 0, 0, t⟩ with rdx := mc.numSlots.toUInt64.toBitVec })
+  refine ExecReach.trans (depth_check I MH hcc hmax hcu T (f := ⟨coldOpcCallImm, 0, 0, 0, t⟩) (g := { decoded g (regOf st.vm) ⟨coldOpcCallImm, 0, 0, 0, t⟩ with rdx := mc.numSlots.toUInt64.toBitVec })
     ⟨⟨La.1.rbx, La.1.rsp, La.1.rsi, La.1.r8, La.1.r9, La.1.r15, La.1.rdi⟩, La.2⟩ h4 b2) fun s5 h5 => ?_
   rcases h5 with ⟨hx, h5⟩ | ⟨hx, h5⟩
   · exact ExecReach.refl (.inl ⟨hx, h5⟩)
@@ -335,7 +335,7 @@ theorem word_callReg (I : ColdImage arch H cfg img off n core pool tl ts epi mid
   have l1 : itemsLen [Item.ins (mov64rm rax rsp (frameOffCallDepth + 8)), .ins (alu64ri32 .cmp rax (maxDepth mc)), jc .ae (lid n 24)] =
       (mov64rm rax rsp (frameOffCallDepth + 8)).length + (alu64ri32 .cmp rax (maxDepth mc)).length + 6 := by simp [itemsLen, Item.len, Nat.add_assoc]
   rw [l1, ← Nat.add_assoc, ← Nat.add_assoc] at b2 b3
-  refine ExecReach.trans (depth_check I MH rfl hmax T La h4 b1) fun s5 h5 => ?_
+  refine ExecReach.trans (depth_check I MH rfl hmax hcu T La h4 b1) fun s5 h5 => ?_
   rcases h5 with ⟨hx, h5⟩ | ⟨hx, h5⟩
   · exact ExecReach.refl (.inl ⟨hx, h5⟩)
   have hv : regOf st.vm r.toNat = st.vm.getReg r := regOf_get _ _
@@ -345,7 +345,7 @@ theorem word_callReg (I : ColdImage arch H cfg img off n core pool tl ts epi mid
   have en : mc.numSlots.toUInt64.toNat = mc.numSlots := by show mc.numSlots % 2 ^ 64 = _; omega
   rcases h6 with ⟨hbad, x, y, h6⟩ | ⟨h7, h8, h6⟩
   · refine (trap_mid I T (f := ⟨coldOpcCallReg, r, 0, 0, 0⟩) ?_ (by decide) MH.inv
-      (vm := { st.vm with cu := st.vm.cu - 1 }) rfl rfl rfl h6).mono fun t ht => .inr (.inl ⟨hx, ?_, ht⟩)
+      (vm := { st.vm with cu := st.vm.cu - 1 }) rfl rfl rfl hcu h6).mono fun t ht => .inr (.inl ⟨hx, ?_, ht⟩)
     · exact ⟨⟨La.1.rbx, La.1.rsp, La.1.rsi, La.1.r8, La.1.r9, La.1.r15, La.1.rdi⟩, La.2⟩
     · rwa [en] at hbad
   · refine (park_out hroom himg I.biasLt h20 T (f := ⟨coldOpcCallReg, r, 0, 0, 0⟩) ?_ h6
@@ -440,9 +440,9 @@ theorem sys_word (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
     in the placement the host left guest memory in. -/
 theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc < 2 ^ 32)
     (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
-    (hcu : ¬ st.vm.cu ≤ 0) {tramp refresh l s' tl : UInt32} {hash : UInt32} {k : Nat}
+    (hcu : ¬ st.vm.cu ≤ 0) {tramp ooc refresh l s' tl : UInt32} {hash : UInt32} {k : Nat}
     (h : AtSys arch ver cfg a img off n tramp vmE bias ret thunk st hash k s) (h21 : off (lid n 21) < img.size)
-    (FR : FrontAt arch H cfg img off (off tramp) bias refresh epi l s' tl) (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
+    (LK : LookAt img off (off tramp) ooc) (FR : FrontAt arch H cfg img off (off tramp + 5) bias refresh epi l s' tl) (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     arch.OReachSide H s (.of st.vm) (fun t g => match sys hash (syscallVm st) with
@@ -453,7 +453,7 @@ theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a
   obtain ⟨hL, hax, hcx, h16, c1, c2, c3, -⟩ := h
   have hB := hL.between hwf
   obtain ⟨hb0, ha0, HL, hI⟩ := hL
-  have e0 : (Int32.ofInt ((0 : Nat) : Int)).toBitVec.signExtend 64 = 0#64 := by decide
+  have e0 : (Int32.ofInt 0).toBitVec.signExtend 64 = 0#64 := by decide
   have hkR : k + 5 < img.size := by
     have : k + 5 + ((mov64rm rdx rsp frameOffWin0Spill).map byteToU8).length ≤ img.size := c2.1
     rw [List.length_map] at this
@@ -464,7 +464,7 @@ theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a
     (fun {q FF} z hH => by
       have r := CS.start (lo := q) (c := true) z hB.rip hH
       refine ExecReach.refl (r.cast rfl ?_ fun _ hf => hf)
-      rw [e0, BitVec.add_zero, ← hax, ← hcx]) c1 FR hkR hrf hepi hemR hemE
+      rw [e0, BitVec.add_zero, ← hax, ← hcx]) c1 LK FR hkR hrf hepi hemR hemE
   refine X64Arch.OReachSide.trans cyc fun t g hd => ?_
   unfold SyscallDone at hd
   cases hs : sys hash (syscallVm st) with

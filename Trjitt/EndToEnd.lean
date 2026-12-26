@@ -89,13 +89,6 @@ theorem verifyProgram_numSlots_eq (ver : Version) (text : ByteArray) (entryPc : 
     | ok leaders =>
       rw [hmk] at h; injection h with hp; subst hp; rfl
 
-/-- Both C ABI presets preserve the backend contract. -/
-theorem optPreset_targetIrWf (preset : OptPreset) (p : PackedIrProg)
-    (h : TargetIrWf p) (hn : Fresh p) : TargetIrWf (preset.pass.run p) := by
-  cases preset with
-  | full => exact optimizePackedFusedFull_targetIrWf p h hn
-  | quick => exact optimizePackedQuick_targetIrWf p h hn
-
 /-- A host configuration with at least one frame, within the signed 32-bit immediates the backends emit. -/
 theorem mkAgaveConfig_targetWf (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32)
     (h0 : 0 < maxCallDepth.toNat) (hd : maxCallDepth.toNat < 2 ^ 31) (hf : stackFrameSize.toNat < 2 ^ 31) :
@@ -1220,7 +1213,6 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
     ver rel.text rel.entryPc { textVaddr := rel.textVaddr }
     hcfg prog hp (hslots rel hrel) sys hsys fuel vm0 ms0 hregs hpc0 hfr0 hsbpf host hfit hentryHost
 
-#trjitt_verify_axioms optPreset_targetIrWf
 #trjitt_verify_axioms mkAgaveConfig_targetWf
 #trjitt_verify_axioms verifyProgram_numSlots_eq
 #trjitt_verify_axioms vprog_compile_verifiedTarget_e2e_sound_with_pass

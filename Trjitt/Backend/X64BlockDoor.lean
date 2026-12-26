@@ -53,7 +53,7 @@ theorem walk_door (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) :
 
 /-- A block is its door, the ordinary block, and a jump to the lexical successor if that is not next. -/
 theorem hot_door {i : Nat} :
-    let X := emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (oocTgtAt ir (drvInp plan) i)
+    let X := emitOrdinaryBlock ir (hotPlan (drvInp plan)) (doorSt ir (drvInp plan) i) ((drvInp plan).block i) (drvMeter ir (drvInp plan))[i]!
       (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
     (hot ir (drvInp plan) (i + 1)).1 =
       if (nextPcAt ir (drvInp plan) i == some ((drvInp plan).block i).endPc.toNat || blockEndsUnconditional ir ((drvInp plan).block i)) = true

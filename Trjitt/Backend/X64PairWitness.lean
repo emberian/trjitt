@@ -58,13 +58,13 @@ def mem : GuestMem :=
 def start (cu : Int64) : VmState :=
   { regs := #[0, 0x400002000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := 0, cu := cu, frames := #[], mem := mem }
 
-theorem begins (cu : Int64) : TxBegins (liftVerifiedProgramWithRaw prog text) (start cu) := by
+theorem begins (cu : Int64) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^ 62) : TxBegins (liftVerifiedProgramWithRaw prog text) (start cu) := by
   have hz : (start cu).mem.stack.data.size = 262144 := canonicalStackGuestMem_stack_size .v0 262144
   have he : (start cu).mem.extRegions.size = 1 := rfl
   have one : ∀ {i}, i < (start cu).mem.extRegions.size → i = 0 := fun h => by omega
   refine ⟨⟨by show 11 ≤ 11; omega, by show 0 = (liftVerifiedProgramWithRaw prog text).entryPc; decide +kernel, rfl⟩,
     { rodata := fun h => ?_, low := ?_, ro := rfl, stack := rfl, heap := rfl, input := rfl, size := fun rid => ?_, count := by omega
-      extLen := fun i hi => ?_, sorted := fun i j h1 h2 => ?_, nowrap := fun i hi => ?_, apart := fun i hi rid => ?_ }, ?_, rfl, ?_⟩
+      extLen := fun i hi => ?_, sorted := fun i j h1 h2 => ?_, nowrap := fun i hi => ?_, apart := fun i hi rid => ?_ }, hu, ?_, rfl, ?_⟩
   · exact absurd h (by decide +kernel)
   · show (0x100000000 : UInt64).toNat + 0 ≤ _; decide
   · cases rid with
@@ -85,8 +85,8 @@ theorem begins (cu : Int64) : TxBegins (liftVerifiedProgramWithRaw prog text) (s
   · rw [hz]; decide +kernel
   · show (0x200001000 : UInt64) = _; decide +kernel
 
-theorem starts (cu : Int64) : TxStarts (liftVerifiedProgramWithRaw prog text) (start cu) :=
-  (begins cu).starts (by rw [show (liftVerifiedProgramWithRaw prog text).cfg = .forVersion .v0 by decide +kernel]; exact targetConfigWf_forVersion .v0) (by decide +kernel)
+theorem starts (cu : Int64) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^ 62) : TxStarts (liftVerifiedProgramWithRaw prog text) (start cu) :=
+  (begins cu hu).starts (by rw [show (liftVerifiedProgramWithRaw prog text).cfg = .forVersion .v0 by decide +kernel]; exact targetConfigWf_forVersion .v0) (by decide +kernel)
 
 /-- The program returned 0 for 6 units and left both words in the account. -/
 def Stored : StepOutcome → Bool
@@ -109,7 +109,7 @@ theorem pair_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (arch : X
     cases code <;> first
       | cases g
       | (simp only [Stored, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, full_solana_run_mem verified (targetConfigWf_forVersion .v0) (by decide +kernel) rfl hcode arch _ _ 10 (starts 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, full_solana_run_mem verified (targetConfigWf_forVersion .v0) (by decide +kernel) rfl hcode arch _ _ 10 (starts 1000 (by decide)) pos h⟩)
 
 /-! ## A pair the shared stepper does not serve
 

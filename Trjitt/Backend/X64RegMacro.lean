@@ -209,16 +209,16 @@ theorem reg_kind {k : MacroKind} {a0 a1 : UInt32} (h : constOk k a0 a1 = true) :
 /-- **The step of such a macro** at the bytes `emitX64Op` appends for it, for a guest who can pay the outcome that occurs. The host has the rest
     of the dearer price back. -/
 theorem macro_span (a : X64Arch) (base : Addr) {k : MacroKind} {sp ct ca r0 r1 r2 r3 : UInt8} {a0 a1 : UInt32} (h1 : macroOperandOk k ct ca r0 r1 r2 r3 a0 = true)
-    (h2 : constOk k a0 a1 = true) {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
+    (h2 : constOk k a0 a1 = true) {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     (hop : ir.getSlot st.vm.pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (h10 : SrcOk a.profile.feat ms.1 st.vm 10) (hfund : ((price ct ca (verdict st.vm k r0 r1 r2 a0 a1) : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + opCuMax (ir.getSlot st.vm.pc))) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
     SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms (price ct ca (verdict st.vm k r0 r1 r2 a0 a1)) n
       (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   obtain ⟨f, next, vmR, g1, -, g3, g4, g5⟩ := macro_guest a.profile h1 h2 (sys := sys) hop hcu hpc hcold hrel.1.2.1
   obtain ⟨G, Φ, S, k1, k2⟩ := g5 b ms.1.cpu.gpr hrel.1.2.2
   have guest := guest_cond_of_eq g1 (price_pos _ _ _) hfund

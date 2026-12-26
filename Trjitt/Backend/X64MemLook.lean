@@ -907,7 +907,9 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     rw [L.l10] at h11
     refine ⟨_, keep_set (keep_set kg8 mo) mc', .inl ⟨h11, ?_, gprs_get_set_self _ _ _⟩⟩
     rw [gprs_get_set_ne _ (Ne.symm R.out_cx), gprs_get_set_self]
-    exact winPtr_of_loadOut hout hp0
+    rcases hout with hout | ⟨h0, -⟩
+    · exact winPtr_of_loadOut hout hp0
+    · exact absurd h0 hp0
   exact (oreach_of_exec htail).mono fun s' ⟨g', kg', h'⟩ => ⟨HL', s0', g', hReb, kg', h'⟩
 
 end LazyRun

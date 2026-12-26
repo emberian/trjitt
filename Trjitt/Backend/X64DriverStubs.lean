@@ -92,7 +92,7 @@ theorem good_exit (h : DriverFits ir plan) :
     Small (sExit ir (drvInp plan)) ∧ Good (fixedIds ir (drvInp plan)) (sExit ir (drvInp plan)) := by
   have hS := small_of_reach (tail_all h).reach h.small
   have hE : Small (sExit ir (drvInp plan)) := (walk_faultPhase (fixedIds ir (drvInp plan)) ir (drvInp plan) _).small hS
-  exact ⟨hE, (exitW ir (drvInp plan)).good hE (good_ooc h (Nat.le_refl _))⟩
+  exact ⟨hE, (exitW ir (drvInp plan)).good hE (good_deopt h)⟩
 
 /-- **A trap stub in the compiled image.** The id of every pending stub is bound to that stub's code. -/
 theorem compiled_faultStub (h : DriverFits ir plan) {f : FaultStubTask}
@@ -130,7 +130,7 @@ theorem compiled_faultStub (h : DriverFits ir plan) {f : FaultStubTask}
   have hS1 : Small s1 := ⟨by rw [z1]; exact hSe.1, Nat.lt_of_le_of_lt (g12.trans g2F).le hS.2⟩
   have hw1 : CodeBufFixupsWf s1.cb := (w1.good hS1 hG).wf
   have hid := hG.ids.fault f hf
-  have hfx : ir.numSlots + 20 ≤ f.targetId.toNat := by have := hid.1; unfold fixedIds at this; omega
+  have hfx : ir.numSlots + 21 ≤ f.targetId.toNat := by have := hid.1; unfold fixedIds at this; omega
   have hlt1 : f.targetId.toNat < s1.targetOffs.size := by rw [z1]; exact hid.2
   have hzF : (sFault ir (drvInp plan)).targetOffs.size = s1.targetOffs.size := by
     rw [hend, z3, o2, set!_size]
@@ -144,9 +144,9 @@ theorem compiled_faultStub (h : DriverFits ir plan) {f : FaultStubTask}
   · exact Nat.lt_of_lt_of_le (by rw [hzF]; exact hlt1) T.reach.tab.size
   · rw [tail_keep T (by rw [hzF]; exact hlt1) (not_at_ge (by decide) hfx), hoF]
   · rw [e]
-    exact inside_before h hw1 ((g12.trans g2F).trans ((r_overrun ir _ hfi hk).tab.cb.trans
-      ((r_epilogue ir _ hfi hk).tab.cb.trans ((r_faultShared ir _ hfi hk).tab.cb.trans
-        (r_oocPure ir _ hfi hk).tab.cb))))
+    exact inside_before h hw1 ((g12.trans g2F).trans (((((r_overrun ir _ hfi hk).tab.cb.trans
+      (r_tested ir _ hfi hk).tab.cb).trans (r_oocPure ir _ hfi hk).tab.cb).trans
+      (r_epilogue ir _ hfi hk).tab.cb).trans (r_faultShared ir _ hfi hk).tab.cb))
 
 /-- The same as items in the image, ready for `faultStub_haltRel`. -/
 theorem compiled_faultStub_items (h : DriverFits ir plan) {f : FaultStubTask}
@@ -174,10 +174,6 @@ theorem descs_withCb (st : EmitState) (f : CodeBuf → CodeBuf) : (st.withCb f).
 theorem descs_mark (st : EmitState) (tid : UInt32) : (st.markTargetHere tid).faultDescs = st.faultDescs :=
   (mark_tasks st tid).2.2.2.2.1
 
-theorem descs_unpack (st : EmitState) (a b : UInt32) : (unpackColdArgs st a b).faultDescs = st.faultDescs := by
-  unfold unpackColdArgs
-  dsimp only
-  rw [descs_mark, descs_withCb, descs_mark]
 
 theorem descs_faultPhase (st : EmitState) : (faultPhase ir inp st).faultDescs = st.faultDescs := by
   unfold faultPhase
@@ -207,24 +203,24 @@ theorem descs_core : (sCore ir inp).faultDescs = (sExit ir inp).faultDescs := by
   have h1 : (sOverrun ir inp).faultDescs = (sExit ir inp).faultDescs := by
     unfold sOverrun overrunPhase sFault; rw [descs_withCb, descs_mark, descs_faultPhase]
   have h2 : (sFaultShared ir inp).faultDescs = (sExit ir inp).faultDescs := by
-    unfold sFaultShared faultSharedPhase sEpilogue epiloguePhase
-    rw [descs_withCb, descs_mark, descs_withCb, descs_mark, h1]
+    unfold sFaultShared faultSharedPhase sEpilogue epiloguePhase sOocPure oocPurePhase sTested testedPhase
+    rw [descs_withCb, descs_mark, descs_withCb, descs_mark, descs_withCb, descs_mark, descs_withCb, descs_mark, h1]
   have h3 : (sStore ir inp).faultDescs = (sExit ir inp).faultDescs := by
-    unfold sStore storePhase sLoad loadPhase sRefresh refreshPhase sOocPure oocPurePhase
-    rw [descs_withCb, descs_mark, descs_withCb, descs_mark, descs_withCb, descs_mark, descs_withCb, descs_unpack, h2]
+    unfold sStore storePhase sLoad loadPhase sRefresh refreshPhase
+    rw [descs_withCb, descs_mark, descs_withCb, descs_mark, descs_withCb, descs_mark, h2]
   have h4 : (sExtStore ir inp).faultDescs = (sExit ir inp).faultDescs := by
     unfold sExtStore extStorePhase
     rw [ite _ _ _ (by rw [descs_withCb, descs_mark])]
     unfold sExtLoad extLoadPhase
     rw [ite _ _ _ (by rw [descs_withCb, descs_mark])]
     unfold sSyscall syscallPhase
-    rw [ite _ _ _ (by rw [descs_withCb, descs_mark]), h3]
+    rw [ite _ _ _ (by rw [descs_withCb, descs_mark, descs_withCb]), h3]
   unfold sCore
   rw [descs_corePhase]
   unfold sMidEntry midEntryPhase
   rw [ite _ _ _ (by rw [descs_withCb, descs_mark])]
   unfold sRunEntry runEntryPhase
-  rw [ite _ _ _ (by rw [descs_withCb, descs_mark, descs_withCb, descs_unpack]), h4]
+  rw [ite _ _ _ (by rw [descs_withCb, descs_mark]), h4]
 
 end Descs
 
@@ -328,9 +324,9 @@ end Table
 
 /-- What `faultStub_haltRel` needs of the stub at id `id`: its code, its descriptor, and the refund
     `refund` split between the two. -/
-structure TrapAt (ir : PackedIrProg) (plan : MachPlan) (id haltPc : UInt32) (refund : Nat) (code : ExitCode)
+structure TrapAt (ir : PackedIrProg) (plan : MachPlan) (id haltPc : UInt32) (refund : Int) (code : ExitCode)
     (hi idx : UInt32) (lo : UInt16) (aux : UInt8) : Prop where
-  sum    : lo.toNat + hi.toNat = refund
+  sum    : RefundSplit lo hi refund
   stub   : ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan id)
              (faultStubItems hi idx (ir.numSlots + 3).toUInt32)
   inside : land ir plan id < (compileX64 ir plan).code.size
@@ -339,7 +335,7 @@ structure TrapAt (ir : PackedIrProg) (plan : MachPlan) (id haltPc : UInt32) (ref
   table  : land ir plan (ir.numSlots + 4).toUInt32 < (compileX64 ir plan).code.size
 
 /-- What `allocFaultStub` appends. -/
-theorem alloc_lists (st : EmitState) (haltPc : UInt32) (refund : Nat) (code : ExitCode) (len kind : UInt8) :
+theorem alloc_lists (st : EmitState) (haltPc : UInt32) (refund : Int) (code : ExitCode) (len kind : UInt8) :
     ∃ f d, (st.allocFaultStub haltPc refund code len kind).1.faultStubs = st.faultStubs.push f ∧
       (st.allocFaultStub haltPc refund code len kind).1.faultDescs = st.faultDescs.push d ∧
       f.targetId = (st.allocFaultStub haltPc refund code len kind).2 ∧
@@ -349,11 +345,11 @@ theorem alloc_lists (st : EmitState) (haltPc : UInt32) (refund : Nat) (code : Ex
 
 /-- **Every trap stub of a compiled program.** `st` is any state of the emission at which the stub was
     allocated; what follows only appends (`Walk.tasks`). -/
-theorem trapAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt32) (refund : Nat) (code : ExitCode)
-    (len kind : UInt8) (hr : refund < 2 ^ 32)
+theorem trapAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt32) (refund : Int) (code : ExitCode)
+    (len kind : UInt8) (hr : refund.natAbs < 2 ^ 30)
     (hle : TasksLe (st.allocFaultStub haltPc refund code len kind).1 (sExit ir (drvInp plan))) :
     ∃ hi idx lo aux, TrapAt ir plan (st.allocFaultStub haltPc refund code len kind).2 haltPc refund code hi idx lo aux := by
-  have hsum := EmitState.allocFaultStub_refund st haltPc refund code len kind hr
+  have hsum := allocFaultStub_refundSplit st haltPc refund code len kind hr
   obtain ⟨f, d, e1, e2, e3, e4, e5, e6⟩ := alloc_lists st haltPc refund code len kind
   obtain ⟨p1, p2, _⟩ := hle
   rw [e1, e2, Array.back!_push, Array.back!_push] at hsum
@@ -373,7 +369,7 @@ theorem trapAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt
 
 section Halt
 variable {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vmE : VmState} {bias : Nat}
-  {ret : Nat → ZellicX86.Addr → Prop} {thunk : X64Rel.CallKind → ZellicX86.Addr → Prop} {k refund : Nat} {st : PackedIrState}
+  {ret : Nat → ZellicX86.Addr → Prop} {thunk : X64Rel.CallKind → ZellicX86.Addr → Prop} {k : Nat} {refund : Int} {st : PackedIrState}
   {id haltPc hi idx : UInt32} {lo : UInt16} {aux : UInt8} {code : ExitCode}
 
 /-- **A trap in a compiled program returns to the C caller**, from any slot at any call depth, with the
@@ -384,15 +380,13 @@ theorem trap_haltRel (h : DriverFits ir plan) {arch : X64Arch} {sys : SyscallHan
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     (hb : Between arch.profile a (compileX64 ir plan).code ver cfg vmE bias ret thunk k st (refund + 1) ms.1)
     (ht : X64OpSimTrap.TrapStep arch a.codeBase (compileX64 ir plan).code ir sys st ms code vm' refund (land ir plan id))
-    (h10 : vm'.getReg 10 = st.vm.getReg 10) (hrefund : refund < 2 ^ 31) (hec : code ≠ .syscallAbort)
+    (h10 : vm'.getReg 10 = st.vm.getReg 10) (hcu0 : 0 ≤ vm'.cu.toInt) (hcu1 : vm'.cu.toInt < 2 ^ 62) (hec : code ≠ .syscallAbort)
     (hpc : vm'.pc = haltPc.toNat) :
     stepPackedIr ir sys st = .halt code vm' ∧
     ∃ j t, 1 ≤ j ∧ StepN arch.machine j ms t ∧ HaltRel a code vm' t.1 := by
   have h3 := (compiled_faultShared h).inside
-  have h0 := (compiled_epilogue h).inside
-  exact trapStep_haltRel hwf hroom himg hb ht h10 hrefund T.sum hec hpc T.stub (compiled_faultShared_items h) T.desc
-    (by rw [land_fixed h (by decide)]; exact h3) T.table (by rw [land_fixed h (by decide)]; exact h0)
-    (epilogueAt_compiled h)
+  exact trapStep_haltRel hwf hroom himg hb ht h10 T.sum hcu0 hcu1 hec hpc T.stub (compiled_faultShared_items h) T.desc
+    (by rw [land_fixed h (by decide)]; exact h3) T.table (testedEpi_compiled h)
 
 end Halt
 

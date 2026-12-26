@@ -6,7 +6,7 @@ import Trjitt.Backend.X64Replay
 # Whether the shared stepper takes a block
 
 `coldTakes` is what the pool says of a run. The x86-64 emitter offers it only a run the stepper replays as the guest runs it: `runTakes`. When
-that fails the block's underfunded entry is a native copy (`X64NativeBlock`).
+that fails the slice behind a failed guard is a native copy (`X64NativeSlots`).
 -/
 
 namespace Trjitt.Backend.X64ColdBroke

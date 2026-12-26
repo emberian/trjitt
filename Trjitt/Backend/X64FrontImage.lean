@@ -34,7 +34,7 @@ theorem compiled_frontAt (h : DriverFits ir plan) (hsys : plan.hasSyscalls = tru
     {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) :
     FrontAt arch H cfg (compileX64 ir plan).code (land ir plan)
-      (land ir plan (ir.numSlots + 8).toUInt32)
+      (land ir plan (ir.numSlots + 8).toUInt32 + 5)
       (x64FrameBias ir plan.cfg) (ir.numSlots + 18).toUInt32 (ir.numSlots + 0).toUInt32
       (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32 (ir.numSlots + 1).toUInt32 := by
   have hgapP : plan.cfg.enableStackFrameGaps = false := hcfg ▸ hgap

@@ -46,8 +46,7 @@ theorem hot_stubs : (sHot ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sHot 
     (sHot ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16 := by decide +kernel
 theorem hot_pool : (sHot ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 19 ∧ (sHot ir (drvInp plan)).coldRawPool.refs.size ≤ 2 ^ 19 := by decide +kernel
 theorem hot_tasks : (sHot ir (drvInp plan)).coldDeopts.toList = [] := by decide +kernel
-theorem descs : plan.coldOocDescs.size = 2 ∧ descOk ir plan.coldOocDescs[0]! = true ∧ descOk ir plan.coldOocDescs[1]! = true ∧
-    descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20 ∧ ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30 := by decide +kernel
+theorem hot_slots : ir.numSlots + 2 * plan.blocks.size < 2 ^ 30 := by decide +kernel
 
 /-- `front_of_hot` for a hot code that queues no replay, with nothing left to evaluate. -/
 theorem front_of_plain {ir : PackedIrProg} {plan : MachPlan} (h1 : plan.hasCallReg = false)
@@ -55,18 +54,12 @@ theorem front_of_plain {ir : PackedIrProg} {plan : MachPlan} (h1 : plan.hasCallR
     (h5 : (sHot ir (drvInp plan)).exitStubs.size ≤ 2 ^ 16 ∧ (sHot ir (drvInp plan)).faultStubs.size ≤ 2 ^ 16 ∧
       (sHot ir (drvInp plan)).faultDescs.size ≤ 2 ^ 16)
     (h6 : (sHot ir (drvInp plan)).coldRawPool.words.size ≤ 2 ^ 19 ∧ (sHot ir (drvInp plan)).coldRawPool.refs.size ≤ 2 ^ 19)
-    (h7 : (sHot ir (drvInp plan)).coldDeopts.toList = []) (h8 : ∀ j, j < plan.coldOocDescs.size → descOk ir plan.coldOocDescs[j]! = true)
-    (h9 : descSpan plan.coldOocDescs plan.coldOocDescs.size ≤ 2 ^ 20) (h10 : plan.coldOocDescs.size ≤ 2 ^ 16)
-    (h11 : ir.numSlots + plan.blocks.size + plan.coldOocDescs.size < 2 ^ 30) : ColdFront ir plan :=
-  front_of_hot h1 h3 h4 h5 h6 (by rw [h7]; rfl) (by rw [h7]; decide) h8 h9 h10 h11
+    (h7 : (sHot ir (drvInp plan)).coldDeopts.toList = [])
+    (h8 : ir.numSlots + 2 * plan.blocks.size < 2 ^ 30) : ColdFront ir plan :=
+  front_of_hot h1 h3 h4 h5 h6 (by rw [h7]; rfl) (by rw [h7]; decide) h8
 
-theorem front : ColdFront ir plan := by
-  obtain ⟨d1, d2, d3, d4, d5⟩ := descs
-  refine front_of_plain shape.2.2.2.2.2.1 hot_code hot_shared hot_stubs hot_pool hot_tasks (fun j hj => ?_) d4 (by rw [d1]; decide) d5
-  rw [d1] at hj
-  rcases (by omega : j = 0 ∨ j = 1) with rfl | rfl
-  · exact d2
-  · exact d3
+theorem front : ColdFront ir plan :=
+  front_of_plain shape.2.2.2.2.2.1 hot_code hot_shared hot_stubs hot_pool hot_tasks hot_slots
 
 /-- A bound on the image, stated for any program so that the kernel compares no sizes of images. -/
 theorem small_of {ir : PackedIrProg} {plan : MachPlan} (F : ColdFront ir plan) : 3 * (compileX64 ir plan).code.size < 2 ^ 31 := by
@@ -85,10 +78,10 @@ theorem under_of {n : Nat} (h : 3 * n < 2 ^ 31) : n < 2 ^ 31 - 4096 := by omega
 /-- `lifted_covered` for a program under another name, so that the kernel compares no sizes of images. -/
 theorem covered_of {q : PackedIrProg} (e : q = liftVerifiedProgramWithRaw prog text) (h : (q.getSlot q.entryPc == .empty) = false)
     (hs : 3 * (compileX64 q (planOf q)).code.size < 2 ^ 31) :
-    X64ProgramSim.Covered q (planOf q) true ∧ ∀ i, i < (planOf q).blocks.size → X64ColdBroke.ColdOk q (planOf q) i := by
+    X64ProgramSim.Covered q (planOf q) true := by
   subst e; exact lifted_covered verified (by decide +kernel) h hs
 
-theorem covered : X64ProgramSim.Covered ir (planOf ir) true ∧ ∀ i, i < (planOf ir).blocks.size → X64ColdBroke.ColdOk ir (planOf ir) i :=
+theorem covered : X64ProgramSim.Covered ir (planOf ir) true :=
   covered_of rfl entered image_small
 
 /-! ## The guest -/
@@ -210,17 +203,17 @@ theorem guest_run (sys : SyscallHandler) : ∀ (n : Nat), 1 ≤ n → ∀ (cu : 
 def start (n : UInt64) (cu : Int64) : VmState :=
   { regs := #[0, n, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := 0, cu := cu, frames := #[], mem := canonicalStackGuestMem .v0 262144 }
 
-theorem begins (n : UInt64) (cu : Int64) : Begins ir (start n cu) := by
-  refine ⟨⟨by show 11 ≤ 11; omega, by show 0 = ir.entryPc; exact shape.2.2.2.2.1.symm, rfl⟩, ?_, ?_⟩
+theorem begins (n : UInt64) (cu : Int64) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^ 62) : Begins ir (start n cu) := by
+  refine ⟨⟨by show 11 ≤ 11; omega, by show 0 = ir.entryPc; exact shape.2.2.2.2.1.symm, rfl⟩, ?_, ?_, hu⟩
   · show canonicalStackGuestMem .v0 262144 = _
     rw [show ir.version = .v0 by decide +kernel, show ir.cfg.maxCallDepth * ir.cfg.stackFrameSize = 262144 by decide +kernel]
   · show (0x200001000 : UInt64) = _; decide +kernel
 
-/-- **The loop runs as the guest does, for every nonzero counter `n` and every meter `cu` from 0 up.** With `2 n + 1` units or more the image
+/-- **The loop runs as the guest does, for every nonzero counter `n` and every meter `cu` from 0 to 2^62.** With `2 n + 1` units or more the image
     returns success and that many units less, whether the guest came through the four copies or the single one. With fewer it returns
     out of compute with an empty meter, wherever in a round the meter ran out. The host always gets back to the C caller. -/
 theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (n : UInt64) (hn : n ≠ 0)
-    (cu : Int64) (h0 : 0 ≤ cu.toInt) (pos : Nat) :
+    (cu : Int64) (h0 : 0 ≤ cu.toInt) (hi : cu.toInt < 2 ^ 62) (pos : Nat) :
     ∃ (code : ExitCode) (vmF : VmState) (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
       StepN (arch.oracleMachine (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys)) k
         ((abiEntry (callAbi ir.cfg.maxCallDepth) (compileX64 ir plan).code 0 (start n cu), pos), .of (start n cu)) m' ∧
@@ -231,7 +224,7 @@ theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSy
   obtain ⟨fuel, code, vmF, h1, h2⟩ := guest_run sys n.toNat hn1 cu.toInt.toNat (start n cu) (Nat.le_refl 11) rfl rfl
     (by show cu.toInt = _; omega) rfl
   have R : Runs arch ir plan hsys (start n cu) code vmF pos := checked_run covered (under_of image_small) (lifted_stack verified) arch hsys hwf
-    fuel (begins n cu) pos h1
+    fuel (begins n cu ⟨h0, hi⟩) pos h1
   rcases R with ⟨k, m', r1, r2, r3⟩ | ⟨hc, hp⟩
   · refine ⟨code, vmF, k, m', r1, r2, r3, ?_⟩
     rcases h2 with ⟨a, b, c⟩ | ⟨a, b, c⟩

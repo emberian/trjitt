@@ -48,7 +48,7 @@ open Trjitt.Backend.X64RunKit
 open Trjitt.Backend.X64ConstDivSeq
 open Trjitt.Backend.X64FusedTest (low32_toUInt64)
 open Trjitt.Emit.ConstDiv
-open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg cu_refund_step)
+open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg)
 open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot guest_alu64Imm)
 
 /-! ## Division instructions -/
@@ -543,7 +543,7 @@ structure StubsOk (cb : CodeBuf) (offs : Array UInt32) (ptid zero ovf : UInt32) 
     a signed overflow and the host stands at the first byte of stub `ovf`. -/
 def DivOutcome (a : X64Arch) (E : Effect) (base : Addr) (cb : CodeBuf) (offs : Array UInt32)
     (ptid zero ovf : UInt32) (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState)
-    (ms : X64Arch.MachineState) (n off' : Nat) : Prop :=
+    (ms : X64Arch.MachineState) (n : Int) (off' : Nat) : Prop :=
   SlotStep a E base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms n (st.vm.pc + 1) off' ∨
   TrapStep a base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms .divByZeroOrOverflow
     { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_DIV_BY_ZERO } n
@@ -678,7 +678,7 @@ theorem iMin_run (prof : Profile) (w32 : Bool) (G : Gprs) :
 /-- **Division by a register, every form**: 64- or 32-bit, signed or unsigned, quotient or
     remainder, source in `r0..r10`, any spill flags. -/
 theorem divReg_outcome (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid zero ovf : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid zero ovf : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {src : Sbpf.Reg}
     (w32 sg q w0 w1 : Bool)
     (hguest : DivGuest ir sys st w32 sg q d (st.vm.getReg src))
@@ -955,7 +955,7 @@ theorem m1Seq_val (prof : Profile) (w32 q : Bool) {D : X64Reg} {g : Gprs} {x : U
 /-- **Signed division by the immediate `-1`**: the overflow edge, or a negation (the remainder
     is zero). No window register is touched. -/
 theorem divM1_outcome (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid zero ovf : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid zero ovf : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} (w32 q w0 w1 : Bool)
     (hguest : DivGuest ir sys st w32 true q d 0xFFFFFFFFFFFFFFFF)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
@@ -1091,7 +1091,7 @@ theorem immMid_run (prof : Profile) (w32 : Bool) (imm : Int32) (g : Gprs) :
 
 /-- **Signed division by an immediate other than `0` and `-1`**: no guard, one `IDIV`. -/
 theorem divImm_slot (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {imm : Int32}
     (w32 q w0 w1 : Bool) (hguest : DivGuest ir sys st w32 true q d (immDivisor w32 imm))
     (hz : isZero w32 (immDivisor w32 imm) = false) (hm1 : isM1 w32 (immDivisor w32 imm) = false)
@@ -1119,7 +1119,7 @@ theorem divImm_slot (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array U
 
 /-- **Unsigned division by a non-zero constant, quotient or remainder**, by its multiply plan. -/
 theorem constDiv_slot (a : X64Arch) (base : Addr) {b b1 cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {v : UInt64} (clob w0 w1 : Bool)
     (is : List (RegInsn a.profile))
     (hplan : (∃ q dv pl, Udiv64MagicValid dv pl ∧ clob = plan64Clob pl ∧
@@ -1370,21 +1370,21 @@ def aluSrc : IrOpView → Option Sbpf.Reg
 theorem DivOutcome.weaken {a : X64Arch} {E E' : Effect}
     (hE : ∀ st s st' t, E st s st' t → E' st s st' t) {base : Addr} {cb : CodeBuf}
     {offs : Array UInt32} {ptid zero ovf : UInt32} {ir : PackedIrProg} {sys : SyscallHandler}
-    {st : PackedIrState} {ms : X64Arch.MachineState} {n off' : Nat}
+    {st : PackedIrState} {ms : X64Arch.MachineState} {n : Int} {off' : Nat}
     (h : DivOutcome a E base cb offs ptid zero ovf ir sys st ms n off') :
     DivOutcome a E' base cb offs ptid zero ovf ir sys st ms n off' :=
   h.imp (fun h => h.weaken hE) id
 
 theorem emitX64Op_alu32Reg_trap {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
-    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {bmax cuB : Nat}
+    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Reg aop dst src) bmax cuB w0 w1 slow redirect).cb =
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu32Reg aop dst src) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu32RegToBuf ir.version b aop dst src (stubZero tk) (stubOvf tk) w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
 
 /-- **Unsigned division by an immediate other than zero**: a multiply plan, which cannot trap. -/
 theorem udivImm_slot (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid zero ovf : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid zero ovf : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {imm : Int32}
     (w32 q w0 w1 : Bool)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -1454,7 +1454,7 @@ theorem udivImm_slot (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array 
 /-- **Signed and 32-bit division by an immediate, and 64-bit unsigned**: every value of the
     immediate, at the emitter's own buffer. -/
 theorem divImm_outcome (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid zero ovf : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid zero ovf : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {imm : Int32}
     (w32 sg q w0 w1 : Bool)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -1546,21 +1546,21 @@ theorem divImm_outcome (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Arra
 /-- **Every dividing slot at the bytes `emitX64Op` emits for it**, for any block debit,
     consumed-debit count, spill flags, slow-window mode and redirect. -/
 theorem div_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat} {w0 w1 slow : Bool}
-    {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
+    {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool}
+    {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {op : IrOpView} (hd : DivSlot op)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = op)
     (hsrc : ∀ src, aluSrc op = some src → SrcOk a.profile.feat ms.1 st.vm src)
     (hrel : X64Boundary ms.1 st (n + 1)) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb cb)
     (stubs : StubsOk cb offs ptid (stubZero tk) (stubOvf tk))
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     DivOutcome a (WinsKept a.profile.feat (opClobbersWinRegs op).1 (opClobbersWinRegs op).2 w0 w1)
       base cb offs ptid (stubZero tk) (stubOvf tk) ir sys st ms n
       (x64RemapOff cb offs
-        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   have weak : ∀ c1 : Bool, ∀ st s st' t, QuietWins a.profile.feat true c1 w0 w1 st s st' t →
       WinsKept a.profile.feat true true w0 w1 st s st' t :=
     fun _ _ _ _ _ h => h.kept.mono id (fun _ => rfl)

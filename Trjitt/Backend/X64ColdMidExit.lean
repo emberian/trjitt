@@ -136,18 +136,21 @@ theorem Tracked.depth {E s0 : State} {HL HL' : HostLayout} {q k0 : Nat} {st0 : P
 /-- **From the state between slots to the epilogue**, one jump away, with the exit code in `eax` and the halt pc in `rcx`. -/
 theorem jmp_haltRel (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) {k : Nat} {t : State}
     (h : Live arch.profile a img ver cfg vmE bias ret thunk k st 1 t) {ec : ExitCode} (hax : ExitWord ec (t.cpu.gpr.rax.setWidth 32))
-    (hcx : t.cpu.gpr.rcx = BitVec.ofNat 64 st.vm.pc) (he : off epi < img.size)
-    (hc : CodeBuf.SliceAt img k ((jmpRel32 (rel32Disp (k + 5) (off epi))).map byteToU8)) {bE : CodeBuf}
-    (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
+    (hcx : t.cpu.gpr.rcx = BitVec.ofNat 64 st.vm.pc) (hcu : ¬ st.vm.cu ≤ 0)
+    (hc : CodeBuf.SliceAt img k ((jmpRel32 (rel32Disp (k + 5) (off epi))).map byteToU8)) {bE : CodeBuf} {ooc com : UInt32}
+    (hT : TestedEpiAt img off epi ooc com bE) :
     ExecReach arch.profile t (fun u => HaltRel a ec { st.vm with cu := st.vm.cu - 1 } u ∧ X64ProgramMem.HostReads a st.vm.mem u) := by
   have hB := h.between hwf
   obtain ⟨p, p1, p2, x⟩ := Between.exitSite (refund := 0) hwf hroom himg hB
   have z : RunIn arch.profile a img 0 t := ⟨hwf, x.env, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
-  refine ExecReach.step (h0.jmp z _ he hc) fun s1 h1 => ?_
-  exact ExecReach.of_steps ((epilogue_run arch.profile a _ _ _ _ _ p s1 hwf hem h1.rip
-    (epilogueEntry_of_run hwf x (Nat.zero_le _) h1 (fun _ => rfl) (by simp) rfl hax hcx)).mono fun u hu =>
-      ⟨hu.1, h.reads hwf (EndKept.of_run h1.wrote (Nat.zero_le _) hu.2)⟩)
+  refine ExecReach.step (h0.jmp z _ hT.testedIn hc) fun s1 h1 => ?_
+  refine (epilogueTested_pos hwf x (Nat.zero_le _) h1 (fun _ => rfl) rfl (v := (st.vm.cu - 1).toInt)
+    (x.cu.trans (by rw [show BitVec.ofInt 64 0 = 0#64 from rfl, BitVec.sub_zero]; exact BitVec.ofInt_toInt.symm)) (units_left hcu).2 (Int64.toInt_lt _) hax hcx hT).mono fun u hu =>
+      ⟨?_, h.reads hwf (hu.2 rfl)⟩
+  have h2 := hu.1
+  rw [Int64.ofInt_toInt] at h2
+  exact h2
 
 /-! ## The dispatch, for the last cases -/
 
@@ -290,7 +293,7 @@ theorem exit_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
     obtain ⟨t1, t2⟩ := itemsAt_append.mp MH.top
     obtain ⟨t3, t4, -⟩ := t1
     obtain ⟨kD, Rd⟩ := InMid.ready I T.start
-    obtain ⟨bE, hem⟩ := Rd.epil
+    obtain ⟨bE, ooc, com, hem⟩ := Rd.epil
     rw [show reloadItems bias ++ [Item.ins (alu64ri32 .add rsp 8), jm epi] = backItems bias ++ [jm epi] by simp [backItems]] at t2
     obtain ⟨t5, t6, -⟩ := itemsAt_append.mp t2
     krun h7.mov64rr z rcx rsi t3 => s8 h8
@@ -299,7 +302,7 @@ theorem exit_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
       (by simp [itemsLen, Item.len, Nat.add_assoc]) rfl fun _ hf => hf
     refine ExecReach.trans (reload_live P.wf I.biasLt T h9' (fun f hf => List.mem_cons_of_mem _ hf) La.1.rbx hrsp La.1.r15 t5) fun s10 h10 => ?_
     obtain ⟨g', hc', e1, e2, -, hL⟩ := h10
-    refine (jmp_haltRel P.wf hroom himg hL (ec := .ok) ?_ ?_ Rd.epiIn t6 hem).mono fun t ht => .inl ⟨h0, ht⟩
+    refine (jmp_haltRel P.wf hroom himg hL (ec := .ok) ?_ ?_ hcu t6 hem).mono fun t ht => .inl ⟨h0, ht⟩
     · rw [hc'.gpr, e1]; exact ⟨fun _ => rfl, fun he => by cases he⟩
     · rw [hc'.gpr, e2]; exact La.1.rsi
   · refine ExecReach.trans (ExecReach.of_steps (h6.testJe_f z rax (off (lid n 22)) (MH.inside 22 (by decide) (by decide)) j2 j3 (by

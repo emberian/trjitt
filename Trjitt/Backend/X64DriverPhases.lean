@@ -6,7 +6,7 @@ import Trjitt.Backend.X64DriverTableEmit
 
 `layout 1` is one function of two hundred lines. Here each phase is a definition of its own and
 each loop a recursion on the iteration count, so the emitter state in front of every hot block,
-every out-of-compute descriptor and every shared helper has a name. `layout_phases` says the
+every door and every shared helper has a name. `layout_phases` says the
 composition of the phases is `layout 1`.
 -/
 
@@ -33,17 +33,20 @@ open Trjitt.Backend.X64DriverWalk
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 8192
 
+/-- The number of ids the driver reserves: guest pcs and shared helpers. -/
+def fixedIds (ir : PackedIrProg) (_inp : X64Stream.Input) : Nat := ir.numSlots + 21
+
 section Phases
 
 variable (ir : PackedIrProg) (inp : X64Stream.Input)
 
 /-! ## Hot blocks -/
 
-/-- The number of ids the driver reserves: guest pcs, shared helpers, cold descriptors. -/
-def fixedIds : Nat := ir.numSlots + 20 + inp.info.coldOocDescs.size
-
 /-- Upper bound of reserved + inline-callee-prologue ids. -/
 def proBound : Nat := fixedIds ir inp + (drvPro ir inp).2
+
+/-- Upper bound of reserved + prologue + indirect-call door ids. -/
+def doorBound : Nat := proBound ir inp + inp.headers.size
 
 /-- The state behind the prologue, in front of block 0. -/
 def hotStart : EmitState :=
@@ -54,7 +57,7 @@ def hotStart : EmitState :=
       (byteCap := ir.numSlots * 20 + inp.headers.size * 48 + tableBytes + 6144)
       (fixupCap := inp.headers.size * fixupsPerBlock + 128)
     targets      := drvTargets ir inp
-    targetOffs   := Array.replicate (proBound ir inp) 0
+    targetOffs   := Array.replicate (doorBound ir inp) 0
     coldRawPool  := ColdPool.init ir.numSlots
     faultDescs   := #[]
     faultStubs   := #[]
@@ -74,27 +77,19 @@ def nextPcAt (i : Nat) : Option Nat :=
   if i + 1 < inp.headers.size && (proIdAt ir inp (i + 1)).isNone then
     some inp.headers[i + 1]!.startPc.toNat else none
 
-def oocRawAt (i : Nat) : UInt32 :=
-  if (inp.block i).blockId.toNat < (oocMap ir inp).size then
-    (oocMap ir inp)[(inp.block i).blockId.toNat]! else 0xFFFFFFFF
-
-/-- The out-of-compute target of block `i`. -/
-def oocTgtAt (i : Nat) : Option UInt32 :=
-  if oocRawAt ir inp i == 0xFFFFFFFF then none else some (oocRawAt ir inp i)
-
 /-- The state `emitX64Block` is entered with, from the state the previous block left. -/
 def blockIn (i : Nat) (s : EmitState) : EmitState :=
   if routedAt ir inp i then s.allocTarget.1 else s
 
-def routeAt (i : Nat) (s : EmitState) : Option (UInt32 × UInt32 × UInt32) :=
+def routeAt (i : Nat) (s : EmitState) : Option (UInt32 × Meter.At) :=
   if routedAt ir inp i then
-    some (s.allocTarget.2, inp.headers[i + 1]!.blockMaxCu, (oocMap ir inp)[i + 1]!)
+    some (s.allocTarget.2, (drvMeter ir inp)[i + 1]!)
   else none
 
 /-- One iteration of the block loop. -/
 def hotNext (i : Nat) (r : EmitState × Option UInt32) : EmitState × Option UInt32 :=
   (emitX64Block ir (hotPlan inp) (blockIn ir inp i r.1) i (inp.block i) (nextPcAt ir inp i)
-    (oocTgtAt ir inp i) (kindAt ir inp i) r.2 (routeAt ir inp i r.1)
+    (drvMeter ir inp)[i]! (kindAt ir inp i) r.2 (routeAt ir inp i r.1)
     (drvXmm ir inp) (proIdAt ir inp i),
    (routeAt ir inp i r.1).map Prod.fst)
 
@@ -105,38 +100,31 @@ def hot : Nat → EmitState × Option UInt32
 
 /-! ## Cold phases -/
 
-/-- One cold deopt slice. -/
+/-- One cold deopt slice, or a second look at the meter. -/
 def deoptNext (t : ColdDeoptTask) (s0 : EmitState) : EmitState := Id.run do
   let plan := inp.info
   let mut s := s0
   s := s.markTargetHere t.targetId
-  let sp := t.startPc.toNat
-  let ep := t.endPc.toNat
-  let (s0, poolOff, compact) := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
-  s := s0
-  if compact then
-    let cuRefBase : UInt32 :=
-      if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then
-        UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat)
-      else 0
-    s := s.withCb fun b =>
-      emitColdTransfer (emitMov32ri b rax poolOff) t.startPc cuRefBase
-        (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true
+  if let some mark := t.look then
+    s := s.withCb fun b => emitJmpRelaxFixup (emitJccRelaxFixup (emitAlu64ri32 b .cmp x64Cu mark) .l
+      (drvTargets ir inp).oocPureShared) t.rejoinTgt
   else
-    s := emitX64SliceBody ir plan s sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true
-  s := repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)
-  return s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
+    let sp := t.startPc.toNat
+    let ep := t.endPc.toNat
+    let (s0, poolOff, compact) := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
+    s := s0
+    if compact then
+      s := s.withCb fun b =>
+        emitDeoptTransfer (emitMov32ri b rax poolOff) t.startPc (t.paid - t.cuConsumedBefore.toNat)
+          (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore
+    else
+      s := emitX64SliceBody ir plan s sp ep t.paid t.cuConsumedBefore.toNat false false true
+    s := repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)
+    s := s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
+  return s
 
 def deoptPhase (st : EmitState) : EmitState :=
   st.coldDeopts.foldl (fun s t => deoptNext ir inp t s) st
-
-/-- The target id of cold descriptor `i`. -/
-def oocId (i : Nat) : UInt32 := (drvTargets ir inp).coldOocBase + i.toUInt32
-
-/-- The state in front of cold descriptor `i`. -/
-def oocState (st : EmitState) : Nat → EmitState
-  | 0 => st
-  | i + 1 => emitX64ColdOocDesc ir inp.info (oocState st i) inp.info.coldOocDescs[i]! (oocId ir inp i)
 
 /-- Mid-block landing words, appended to the cold pool. -/
 def midPhase (st : EmitState) : EmitState × UInt32 × Array UInt32 :=
@@ -148,11 +136,27 @@ def midPhase (st : EmitState) : EmitState × UInt32 × Array UInt32 :=
       (⟨⟨tgts, toffs, fds, fss, ess, cds, wms, poolFin, hwl, hws⟩, cb⟩, emptyOff, midOffs)
   else (st, 0, #[])
 
+/-- What the pc table has for block `i`: its label, or a door in front of it that sets the meter. -/
+def doorNext (i : Nat) (r : EmitState × Array UInt32) : EmitState × Array UInt32 :=
+  if (drvMeter ir inp)[i]!.phi == 0 then (r.1, r.2.push inp.headers[i]!.startPc) else
+    let id := (proBound ir inp + i).toUInt32
+    ((r.1.markTargetHere id).withCb fun b =>
+      emitJmpRelaxFixup (emitAlu64ri32 b .add x64Cu (Int32.ofInt (drvMeter ir inp)[i]!.phi)) inp.headers[i]!.startPc,
+     r.2.push id)
+
+/-- The state in front of the door of block `i`, and the table's entries before it. -/
+def doorState (st : EmitState) : Nat → EmitState × Array UInt32
+  | 0 => (st, #[])
+  | i + 1 => doorNext ir inp i (doorState st i)
+
+def doorsPhase (st : EmitState) : EmitState × Array UInt32 :=
+  if inp.info.hasCallReg then doorState ir inp st inp.headers.size else (st, #[])
+
 /-- One shared stub. -/
 def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
   let s := s.markTargetHere tid
   match key with
-  | .singleton wr span => emitSingleton s wr span
+  | .singleton wr span => emitSingleton s wr span (drvTargets ir inp).epilogueTested 256
   | .window slot wr span => emitProbe s slot wr span
   | .mem k deepest =>
     s.withCb fun b =>
@@ -161,11 +165,11 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
   | .callx step maxD textVaddr numSlots => s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
 
 def sharedPhase (st : EmitState) : EmitState :=
-  let s := (stubList st).foldl (fun s kt => sharedNext kt.1 kt.2 s) st
+  let s := (stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st
   (s.markTargetHere (drvTargets ir inp).directDepthFault).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     let b := emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32
-    emitJmpFixup b (drvTargets ir inp).epilogueCommon
+    emitJmpFixup b (drvTargets ir inp).epilogueTested
 
 /-- One top-level exit stub. -/
 def exitNext (es : ExitStubTask) (s : EmitState) : EmitState :=
@@ -173,7 +177,7 @@ def exitNext (es : ExitStubTask) (s : EmitState) : EmitState :=
     let b := if es.cuRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 es.cuRefund)
     let b := emitMov32ri b rcx es.haltPc
     let b := emitAlu32rr b .xor rax rax
-    emitJmpFixup b (drvTargets ir inp).epilogueCommon
+    emitJmpFixup b (drvTargets ir inp).epilogueTested
 
 /-- One trap stub. -/
 def faultNext (fs : FaultStubTask) (s : EmitState) : EmitState :=
@@ -198,7 +202,7 @@ def overrunPhase (st : EmitState) : EmitState :=
     let jgOff := b.bytes.size
     let b := emitJccRel8 b .g 0
     let b := emitMov32ri b rax ExitCode.outOfCompute.toUInt32
-    let b := emitJmpFixup b (drvTargets ir inp).epilogueCommon
+    let b := emitJmpFixup b (drvTargets ir inp).epilogueTested
     let ovrOff := b.bytes.size
     let delta : Int := (ovrOff : Int) - ((jgOff + 2 : Nat) : Int)
     let b := b.withBytes fun bytes => bytes.set! (jgOff + 1) (Int8.ofInt delta).toUInt8
@@ -206,16 +210,20 @@ def overrunPhase (st : EmitState) : EmitState :=
     let b := emitMov32ri b rax ExitCode.executionOverrun.toUInt32
     emitJmpFixup b (drvTargets ir inp).epilogueCommon
 
+/-- In front of the epilogue: the test every exit but a system call's comes through. -/
+def testedPhase (st : EmitState) : EmitState :=
+  (st.markTargetHere (drvTargets ir inp).epilogueTested).withCb fun b => emitEpilogueTest b (drvTargets ir inp).epilogueCommon
+
+/-- The way out of a guest without units. -/
+def oocPurePhase (st : EmitState) : EmitState :=
+  (st.markTargetHere (drvTargets ir inp).oocPureShared).withCb emitOocExit
+
 def epiloguePhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).epilogueCommon).withCb emitX64EpilogueCommon
 
 def faultSharedPhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).faultShared).withCb fun b =>
-    emitX64FaultShared b (drvTargets ir inp)
-
-def oocPurePhase (st : EmitState) : EmitState :=
-  (unpackColdArgs st (drvTargets ir inp).oocPureShared (drvTargets ir inp).oocPureWide).withCb
-    fun b => emitX64OocPureShared b (drvTargets ir inp)
+    emitX64FaultShared b (drvTargets ir inp) (drvTargets ir inp).epilogueTested
 
 def refreshPhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).refreshWinTables).withCb fun b =>
@@ -234,7 +242,7 @@ def storePhase (st : EmitState) : EmitState :=
 
 def syscallPhase (st : EmitState) : EmitState :=
   if inp.info.hasSyscalls then
-    (st.markTargetHere (drvTargets ir inp).syscallTramp).withCb fun b =>
+    ((st.withCb fun b => emitSyscallOoc b (drvTargets ir inp)).markTargetHere (drvTargets ir inp).syscallTramp).withCb fun b =>
       emitX64SyscallTramp (emitSyscallFront inp.info.cfg b (drvTargets ir inp)) (drvTargets ir inp)
   else st
 
@@ -255,11 +263,7 @@ def hasRuns (st : EmitState) : Bool := !st.coldRawPool.refs.isEmpty
 
 def runEntryPhase (st : EmitState) : EmitState :=
   if hasRuns st then
-    ((((unpackColdArgs st (drvTargets ir inp).coldOocStepShared
-      (drvTargets ir inp).oocStepWide).withCb fun b =>
-        emitX64ColdOocEntry b (drvTargets ir inp).coldStepCore).markTargetHere
-          (drvTargets ir inp).coldDeoptStepShared).withCb fun b =>
-            emitX64ColdDeoptEntry b (drvTargets ir inp).coldStepCore)
+    (st.markTargetHere (drvTargets ir inp).coldDeoptStepShared).withCb fun b => emitDeoptEntry b (drvTargets ir inp).coldStepCore
   else st
 
 def midEntryPhase (st : EmitState) : EmitState :=
@@ -287,7 +291,7 @@ def corePhase (runs : Bool) (st : EmitState) : EmitState :=
     | ⟨⟨tgts, toffs0, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cb0⟩ =>
       let (cbStep, offsStep) := emitX64ColdStepperCore cb0 toffs0 (drvTargets ir inp).coldRawPool
         (drvTargets ir inp).translateLoad (drvTargets ir inp).translateStore
-        (drvTargets ir inp).epilogueCommon (midConfig ir inp) crp.words.size
+        (drvTargets ir inp).epilogueTested (midConfig ir inp) crp.words.size
         (drvTargets ir inp).frameBias
       ⟨⟨tgts, offsStep, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cbStep⟩
   else st
@@ -307,13 +311,12 @@ def poolPhase (st : EmitState) : EmitState :=
   st.withCb fun b => (b.emitByteArray coldRawPool.words).emitByteArray coldRawPool.refs
 
 /-- The indirect-call table. -/
-def pcTablePhase (emptyWordOff : UInt32) (midSlotWordOffs : Array UInt32) (st : EmitState) :
+def pcTablePhase (doors : Array UInt32) (emptyWordOff : UInt32) (midSlotWordOffs : Array UInt32) (st : EmitState) :
     EmitState :=
   let st := st.markTargetHere (drvTargets ir inp).pcTable
   let numSlots := ir.numSlots
   let n := inp.headers.size
   let callx := inp.targets
-  let headers := inp.headers
   if inp.info.hasCallReg then
     st.withCb fun b => Id.run do
       let groups := (numSlots + 255) / 256
@@ -329,7 +332,7 @@ def pcTablePhase (emptyWordOff : UInt32) (midSlotWordOffs : Array UInt32) (st : 
           let value := if entry == 0 then 0x40000000 ||| emptyWordOff
             else if entry < X64Stream.midBase then
               let id := entry-1
-              if id < n then headers[id]!.startPc else pc.toUInt32
+              if id < n then doors[id]! else pc.toUInt32
             else
               let p := entry - X64Stream.midBase
               0x40000000 ||| (if p < midSlotWordOffs.size then midSlotWordOffs[p]! else emptyWordOff)
@@ -356,16 +359,17 @@ def finalOffs (st : EmitState) : Array UInt32 :=
 
 def sHot : EmitState := (hot ir inp inp.headers.size).1
 def sDeopt : EmitState := deoptPhase ir inp (sHot ir inp)
-def sOoc (i : Nat) : EmitState := oocState ir inp (sDeopt ir inp) i
-def sMid : EmitState × UInt32 × Array UInt32 := midPhase ir inp (sOoc ir inp inp.info.coldOocDescs.size)
-def sShared : EmitState := sharedPhase ir inp (sMid ir inp).1
+def sMid : EmitState × UInt32 × Array UInt32 := midPhase ir inp (sDeopt ir inp)
+def sDoors : EmitState × Array UInt32 := doorsPhase ir inp (sMid ir inp).1
+def sShared : EmitState := sharedPhase ir inp (sDoors ir inp).1
 def sExit : EmitState := exitPhase ir inp (sShared ir inp)
 def sFault : EmitState := faultPhase ir inp (sExit ir inp)
 def sOverrun : EmitState := overrunPhase ir inp (sFault ir inp)
-def sEpilogue : EmitState := epiloguePhase ir inp (sOverrun ir inp)
+def sTested : EmitState := testedPhase ir inp (sOverrun ir inp)
+def sOocPure : EmitState := oocPurePhase ir inp (sTested ir inp)
+def sEpilogue : EmitState := epiloguePhase ir inp (sOocPure ir inp)
 def sFaultShared : EmitState := faultSharedPhase ir inp (sEpilogue ir inp)
-def sOocPure : EmitState := oocPurePhase ir inp (sFaultShared ir inp)
-def sRefresh : EmitState := refreshPhase ir inp (sOocPure ir inp)
+def sRefresh : EmitState := refreshPhase ir inp (sFaultShared ir inp)
 def sLoad : EmitState := loadPhase ir inp (sRefresh ir inp)
 def sStore : EmitState := storePhase ir inp (sLoad ir inp)
 def sSyscall : EmitState := syscallPhase ir inp (sStore ir inp)
@@ -377,7 +381,7 @@ def sCore : EmitState := corePhase ir inp (hasRuns (sExtStore ir inp)) (sMidEntr
 def sFaultTable : EmitState := faultTablePhase ir inp (sCore ir inp)
 def sPool : EmitState := poolPhase ir inp (sFaultTable ir inp)
 def sEnd : EmitState :=
-  pcTablePhase ir inp (sMid ir inp).2.1 (sMid ir inp).2.2 (sPool ir inp)
+  pcTablePhase ir inp (sDoors ir inp).2 (sMid ir inp).2.1 (sMid ir inp).2.2 (sPool ir inp)
 
 end Phases
 
@@ -425,103 +429,297 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
       (((sEnd ir inp).cb, finalOffs ir inp (sEnd ir inp)),
         (sHot ir inp).cb.bytes.size.toUInt32) := by
   rcases inp with ⟨plan, headers, callx, getBlock⟩
-  unfold layout
-  dsimp (config := {zeta := false}) only
-  extract_lets n numSlots numColdOoc proBase src targets initTargetsCount arr blockOocMap tableBytes
-    fixupsPerBlock initCb initState entryTgt fallthroughEntry st34 edges xmm hotP planP body route
-    emit cut st33 hotEnd s3 tasks st32 s2 st31 depthFault s1 stubs st30 s0 exitStubs st29 st28
-    st27 st26 st25 st24 st23 st22 st21 st20 st19 st18 st17 st16 st15 s14 st14 s13 st13 s12 st12
-    runs st11 st10 st9 st8 s7 st7 midCfg s6 st6 st5 faultDescs st4 st3 pool st2 st1 groups tail st0
-    offs1 overrun offs
-  generalize hinp : (⟨plan, headers, callx, getBlock⟩ : X64Stream.Input) = inp
-  have hT : targets = drvTargets ir inp := by subst hinp; rfl
-  have h34 : st34 = hotStart ir inp := by subst hinp; rfl
-  -- hot blocks
-  have h33 : st33 = sHot ir inp := by
+  let inp : X64Stream.Input := ⟨plan, headers, callx, getBlock⟩
+  have hHot :
+      (Id.run do
+        let plan := hotPlan inp
+        let mut s := hotStart ir inp
+        let mut body := none
+        for i in [0:headers.size] do
+          let blk := getBlock i
+          let nextStart? :=
+            if i + 1 < headers.size && (X64DirectPro.proIdAt (drvPro ir inp).1 headers (i + 1)).isNone then
+              some headers[i + 1]!.startPc.toNat
+            else none
+          let edge := (drvEdges ir inp)[i]!
+          let mut route := none
+          if edge.reuseNext && i+1 < headers.size then
+            let (s', dest) := s.allocTarget
+            s := s'
+            route := some (dest, (drvMeter ir inp)[i+1]!)
+          let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
+          let proId? := X64DirectPro.proIdAt (drvPro ir inp).1 headers i
+          s := emitX64Block ir plan s i blk nextStart? (drvMeter ir inp)[i]! kind body route
+            (xmm := drvXmm ir inp) (proId? := proId?)
+          body := route.map Prod.fst
+        return s) = sHot ir inp := by
     have key := forIn_range_states inp.headers.size
       (fun i => ((hot ir inp i).1, (hot ir inp i).2))
-    subst hinp
-    change (forIn [0:headers.size] (st34, none)
-      _ : Id _).run.1 = _
-    rw [h34]
     refine congrArg Prod.fst (key _ ?_)
     intro i hi
-    cases hr : routedAt ir ⟨plan, headers, callx, getBlock⟩ i with
+    cases hr : routedAt ir inp i with
     | true =>
-      have hr' : (edges[i]!.reuseNext && decide (i + 1 < n) && blockOocMap[i + 1]! != 4294967295) = true := hr
+      have hr' : ((drvEdges ir inp)[i]!.reuseNext && decide (i + 1 < headers.size)) = true := hr
+      change (if ((drvEdges ir inp)[i]!.reuseNext && decide (i + 1 < headers.size)) = true then _ else _) = _
       rw [ite_eq_left hr']
-      have e : hot ir ⟨plan, headers, callx, getBlock⟩ (i + 1) = hotNext ir ⟨plan, headers, callx, getBlock⟩ i (hot ir ⟨plan, headers, callx, getBlock⟩ i) := rfl
+      have e : hot ir inp (i + 1) = hotNext ir inp i (hot ir inp i) := rfl
       rw [e]
       simp only [hotNext, blockIn, routeAt, hr, ↓reduceIte]
       rfl
     | false =>
-      have hr' : ¬ (edges[i]!.reuseNext && decide (i + 1 < n) && blockOocMap[i + 1]! != 4294967295) = true := by
+      have hr' : ¬ ((drvEdges ir inp)[i]!.reuseNext && decide (i + 1 < headers.size)) = true := by
         intro h; exact absurd (hr.symm.trans h) (by decide)
+      change (if ((drvEdges ir inp)[i]!.reuseNext && decide (i + 1 < headers.size)) = true then _ else _) = _
       rw [ite_eq_right hr']
-      have e : hot ir ⟨plan, headers, callx, getBlock⟩ (i + 1) = hotNext ir ⟨plan, headers, callx, getBlock⟩ i (hot ir ⟨plan, headers, callx, getBlock⟩ i) := rfl
+      have e : hot ir inp (i + 1) = hotNext ir inp i (hot ir inp i) := rfl
       rw [e]
       simp only [hotNext, blockIn, routeAt, hr, Bool.false_eq_true, ↓reduceIte]
       rfl
-  -- deopt slices
-  have h32 : st32 = deoptPhase ir inp st33 := by
-    subst hinp
-    refine forIn_array_foldl (fun s t => deoptNext ir ⟨plan, headers, callx, getBlock⟩ t s) _ ?_ _ _
+  have hDeopt : ∀ st0 : EmitState,
+      (Id.run do
+        let mut s := st0
+        let tasks := s.coldDeopts
+        for t in tasks do
+          s := s.markTargetHere t.targetId
+          if let some mark := t.look then
+            s := s.withCb fun b => emitJmpRelaxFixup (emitJccRelaxFixup (emitAlu64ri32 b .cmp x64Cu mark) .l (drvTargets ir inp).oocPureShared) t.rejoinTgt
+          else
+            let sp := t.startPc.toNat
+            let ep := t.endPc.toNat
+            let (s0, poolOff, compact) :=
+              if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
+            s := s0
+            if compact then
+              s := s.withCb fun b =>
+                emitDeoptTransfer (emitMov32ri b rax poolOff) t.startPc (t.paid - t.cuConsumedBefore.toNat)
+                  (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore
+            else
+              s := emitX64SliceBody ir plan s sp ep t.paid t.cuConsumedBefore.toNat false false true
+            s := repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)
+            s := s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
+        return s) = deoptPhase ir inp st0 := by
+    intro st0
+    refine forIn_array_foldl (fun s t => deoptNext ir inp t s) _ ?_ _ _
     intro t s
     unfold deoptNext
-    simp only [← hT]
-    split <;> first | rfl | (split <;> rfl)
-  -- cold descriptors
-  have h31 : st31 = oocState ir inp st32 numColdOoc := by
-    subst hinp
-    exact forIn_range_states numColdOoc (oocState ir ⟨plan, headers, callx, getBlock⟩ st32) _
-      (fun i _ => rfl)
-  have h1 : s1 = (midPhase ir inp st31).1 := by subst hinp; rfl
-  have h30 : st30 = sharedPhase ir inp s1 := by
-    subst hinp
+    cases hlook : t.look with
+    | some mark => simp only [hlook, Id.run_pure, Id.run_bind]
+    | none =>
+      simp only [hlook, Id.run_pure, Id.run_bind]
+      split <;> split <;> rfl
+  have hDoors : ∀ st0 : EmitState,
+      (if !plan.hasCallReg then (st0, #[]) else Id.run do
+        let mut s := st0
+        let mut doors := Array.emptyWithCapacity headers.size
+        for i in [0:headers.size] do
+          let phi := (drvMeter ir inp)[i]!.phi
+          let pc := headers[i]!.startPc
+          if phi == 0 then doors := doors.push pc else
+            let id := (proBound ir inp + i).toUInt32
+            s := (s.markTargetHere id).withCb fun b => emitJmpRelaxFixup (emitAlu64ri32 b .add x64Cu (Int32.ofInt phi)) pc
+            doors := doors.push id
+        return (s, doors)) = doorsPhase ir inp st0 := by
+    intro st0
+    unfold doorsPhase
+    cases hcr : plan.hasCallReg with
+    | false => rfl
+    | true =>
+      change (Id.run do
+        let mut s := st0
+        let mut doors := Array.emptyWithCapacity headers.size
+        for i in [0:headers.size] do
+          let phi := (drvMeter ir inp)[i]!.phi
+          let pc := headers[i]!.startPc
+          if phi == 0 then doors := doors.push pc else
+            let id := (proBound ir inp + i).toUInt32
+            s := (s.markTargetHere id).withCb fun b => emitJmpRelaxFixup (emitAlu64ri32 b .add x64Cu (Int32.ofInt phi)) pc
+            doors := doors.push id
+        return (s, doors)) = doorState ir inp st0 headers.size
+      have key := forIn_range_states headers.size (doorState ir inp st0)
+      refine key _ ?_
+      intro i _
+      change (if ((drvMeter ir inp)[i]!.phi == 0) = true then _ else _) =
+        pure (ForInStep.yield (doorNext ir inp i (doorState ir inp st0 i)))
+      unfold doorNext
+      split <;> simp only [*, ↓reduceIte, Bool.false_eq_true] <;> rfl
+  have hShared : ∀ st0 : EmitState,
+      (Id.run do
+        let depthFault := (drvTargets ir inp).directDepthFault
+        let mut s := st0
+        let stubs := stubList s
+        for (key, tid) in stubs do
+          s := s.markTargetHere tid
+          match key with
+          | .singleton wr span => s := emitSingleton s wr span (drvTargets ir inp).epilogueTested 256
+          | .window slot wr span => s := emitProbe s slot wr span
+          | .mem k deepest =>
+            s := s.withCb fun b =>
+              X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
+                (s.targets.directProFor k.callee.toNat)
+          | .callx step maxD textVaddr numSlots =>
+            s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
+        s := s.markTargetHere depthFault
+        return s.withCb fun b =>
+          let b := emitAlu64ri32 b .add rsp 8
+          let b := emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32
+          emitJmpFixup b (drvTargets ir inp).epilogueTested) = sharedPhase ir inp st0 := by
+    intro st0
     change Id.run _ = _
     simp only [Id.run_bind, Id.run_pure]
-    rw [forIn_list_foldl
-      (fun s kt => sharedNext kt.1 kt.2 s) _ ?_ stubs s1]
+    rw [forIn_list_foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) _ ?_ (stubList st0) st0]
     · rfl
     rintro ⟨key, tid⟩ s
     cases key <;> rfl
-  have h29 : st29 = faultPhase ir inp (exitPhase ir inp st30) := by
-    subst hinp
-    have e1 := forIn_array_foldl (fun s e => exitNext ir ⟨plan, headers, callx, getBlock⟩ e s) _
-      (fun a s => rfl) st30.exitStubs st30
+  have hFault : ∀ st0 : EmitState,
+      (Id.run do
+        let mut s := st0
+        let exitStubs := s.exitStubs
+        for es in exitStubs do
+          s := s.markTargetHere es.targetId
+          s := s.withCb fun b =>
+            let b := if es.cuRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 es.cuRefund)
+            let b := emitMov32ri b rcx es.haltPc
+            let b := emitAlu32rr b .xor rax rax
+            emitJmpFixup b (drvTargets ir inp).epilogueTested
+        let faultStubs := s.faultStubs
+        for fs in faultStubs do
+          s := s.markTargetHere fs.targetId
+          s := s.withCb fun b =>
+            let b := if fs.refundHigh == 0 then b
+              else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 fs.refundHigh)
+            let b := emitMov32ri b rax fs.faultIdx
+            emitJmpFixup b (drvTargets ir inp).faultShared
+        return s) = faultPhase ir inp (exitPhase ir inp st0) := by
+    intro st0
+    have e1 := forIn_array_foldl (fun s e => exitNext ir inp e s) _
+      (fun a s => rfl) st0.exitStubs st0
     have e2 := fun s : EmitState => forIn_array_foldl
-      (fun s e => faultNext ir ⟨plan, headers, callx, getBlock⟩ e s) _
+      (fun s e => faultNext ir inp e s) _
       (fun a s => rfl) s.faultStubs s
     refine Eq.trans ?_ (e2 _)
     unfold exitPhase
     rw [← e1]
     rfl
-  -- shared runtime code
-  have h27 : st27 = overrunPhase ir inp st29 := by subst hinp; rfl
-  have h25 : st25 = epiloguePhase ir inp st27 := by subst hinp; rfl
-  have h23 : st23 = faultSharedPhase ir inp st25 := by subst hinp; rfl
-  have h21 : st21 = oocPurePhase ir inp st23 := by subst hinp; rfl
-  have h19 : st19 = refreshPhase ir inp st21 := by subst hinp; rfl
-  have h17 : st17 = loadPhase ir inp st19 := by subst hinp; rfl
-  have h15 : st15 = storePhase ir inp st17 := by subst hinp; rfl
-  have h14 : st14 = syscallPhase ir inp st15 := by subst hinp; rfl
-  have h13 : st13 = extLoadPhase ir inp st14 := by subst hinp; rfl
-  have h12 : st12 = extStorePhase ir inp st13 := by subst hinp; rfl
-  have h8 : st8 = runEntryPhase ir inp st12 := by subst hinp; rfl
-  have h7 : st7 = midEntryPhase ir inp st8 := by subst hinp; rfl
-  have h6 : st6 = corePhase ir inp (hasRuns st12) st7 := by subst hinp; rfl
-  have h4 : st4 = faultTablePhase ir inp st6 := by subst hinp; rfl
-  have h2 : st2 = poolPhase ir inp st4 := by subst hinp; rfl
-  have h0 : st0 = pcTablePhase ir inp (midPhase ir inp st31).2.1 (midPhase ir inp st31).2.2 st2 := by
-    subst hinp; rfl
-  have ho : offs = finalOffs ir inp st0 := by subst hinp; rfl
-  have hE : st0 = sEnd ir inp := by
-    unfold sEnd sPool sFaultTable sCore sMidEntry sRunEntry sExtStore sExtLoad sSyscall sStore
-      sLoad sRefresh sOocPure sFaultShared sEpilogue sOverrun sFault sExit sShared sMid sOoc sDeopt
-    have hn : numColdOoc = inp.info.coldOocDescs.size := by subst hinp; rfl
-    rw [h0, h2, h4, h6, h7, h8, h12, h13, h14, h15, h17, h19, h21, h23, h25, h27, h29, h30, h1, h31,
-      h32, h33, hn]
-  rw [← h33, ← hE, ← ho]
+  let tail (stH stF : EmitState) (doors : Array UInt32) (ew : UInt32) (mw : Array UInt32) :
+      (CodeBuf × Array UInt32) × UInt32 :=
+    let s1 := overrunPhase ir inp stF
+    let s2 := testedPhase ir inp s1
+    let s3 := oocPurePhase ir inp s2
+    let s4 := epiloguePhase ir inp s3
+    let s5 := faultSharedPhase ir inp s4
+    let s6 := refreshPhase ir inp s5
+    let s7 := loadPhase ir inp s6
+    let s8 := storePhase ir inp s7
+    let s9 := syscallPhase ir inp s8
+    let s10 := extLoadPhase ir inp s9
+    let s11 := extStorePhase ir inp s10
+    let s12 := runEntryPhase ir inp s11
+    let s13 := midEntryPhase ir inp s12
+    let s14 := corePhase ir inp (hasRuns s11) s13
+    let s15 := faultTablePhase ir inp s14
+    let s16 := poolPhase ir inp s15
+    let st := pcTablePhase ir inp doors ew mw s16
+    ((st.cb, finalOffs ir inp st), stH.cb.bytes.size.toUInt32)
+  have hL : layout 1 ir inp =
+      let stH := (Id.run do
+        let plan := hotPlan inp
+        let mut s := hotStart ir inp
+        let mut body := none
+        for i in [0:headers.size] do
+          let blk := getBlock i
+          let nextStart? :=
+            if i + 1 < headers.size && (X64DirectPro.proIdAt (drvPro ir inp).1 headers (i + 1)).isNone then
+              some headers[i + 1]!.startPc.toNat
+            else none
+          let edge := (drvEdges ir inp)[i]!
+          let mut route := none
+          if edge.reuseNext && i+1 < headers.size then
+            let (s', dest) := s.allocTarget
+            s := s'
+            route := some (dest, (drvMeter ir inp)[i+1]!)
+          let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
+          let proId? := X64DirectPro.proIdAt (drvPro ir inp).1 headers i
+          s := emitX64Block ir plan s i blk nextStart? (drvMeter ir inp)[i]! kind body route
+            (xmm := drvXmm ir inp) (proId? := proId?)
+          body := route.map Prod.fst
+        return s)
+      let stD := (Id.run do
+        let mut s := stH
+        let tasks := s.coldDeopts
+        for t in tasks do
+          s := s.markTargetHere t.targetId
+          if let some mark := t.look then
+            s := s.withCb fun b => emitJmpRelaxFixup (emitJccRelaxFixup (emitAlu64ri32 b .cmp x64Cu mark) .l (drvTargets ir inp).oocPureShared) t.rejoinTgt
+          else
+            let sp := t.startPc.toNat
+            let ep := t.endPc.toNat
+            let (s0, poolOff, compact) :=
+              if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
+            s := s0
+            if compact then
+              s := s.withCb fun b =>
+                emitDeoptTransfer (emitMov32ri b rax poolOff) t.startPc (t.paid - t.cuConsumedBefore.toNat)
+                  (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore
+            else
+              s := emitX64SliceBody ir plan s sp ep t.paid t.cuConsumedBefore.toNat false false true
+            s := repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)
+            s := s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
+        return s)
+      let pMid := midPhase ir inp stD
+      let pDoors := (if !plan.hasCallReg then (pMid.1, #[]) else Id.run do
+        let mut s := pMid.1
+        let mut doors := Array.emptyWithCapacity headers.size
+        for i in [0:headers.size] do
+          let phi := (drvMeter ir inp)[i]!.phi
+          let pc := headers[i]!.startPc
+          if phi == 0 then doors := doors.push pc else
+            let id := (proBound ir inp + i).toUInt32
+            s := (s.markTargetHere id).withCb fun b => emitJmpRelaxFixup (emitAlu64ri32 b .add x64Cu (Int32.ofInt phi)) pc
+            doors := doors.push id
+        return (s, doors))
+      let stSh := (Id.run do
+        let depthFault := (drvTargets ir inp).directDepthFault
+        let mut s := pDoors.1
+        let stubs := stubList s
+        for (key, tid) in stubs do
+          s := s.markTargetHere tid
+          match key with
+          | .singleton wr span => s := emitSingleton s wr span (drvTargets ir inp).epilogueTested 256
+          | .window slot wr span => s := emitProbe s slot wr span
+          | .mem k deepest =>
+            s := s.withCb fun b =>
+              X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
+                (s.targets.directProFor k.callee.toNat)
+          | .callx step maxD textVaddr numSlots =>
+            s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
+        s := s.markTargetHere depthFault
+        return s.withCb fun b =>
+          let b := emitAlu64ri32 b .add rsp 8
+          let b := emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32
+          emitJmpFixup b (drvTargets ir inp).epilogueTested)
+      let stF := (Id.run do
+        let mut s := stSh
+        let exitStubs := s.exitStubs
+        for es in exitStubs do
+          s := s.markTargetHere es.targetId
+          s := s.withCb fun b =>
+            let b := if es.cuRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 es.cuRefund)
+            let b := emitMov32ri b rcx es.haltPc
+            let b := emitAlu32rr b .xor rax rax
+            emitJmpFixup b (drvTargets ir inp).epilogueTested
+        let faultStubs := s.faultStubs
+        for fs in faultStubs do
+          s := s.markTargetHere fs.targetId
+          s := s.withCb fun b =>
+            let b := if fs.refundHigh == 0 then b
+              else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 fs.refundHigh)
+            let b := emitMov32ri b rax fs.faultIdx
+            emitJmpFixup b (drvTargets ir inp).faultShared
+        return s)
+      tail stH stF pDoors.2 pMid.2.1 pMid.2.2 := rfl
+  rw [hL]
+  simp only [hHot, hDeopt, hDoors, hShared, hFault]
+  rfl
 
 #trjitt_verify_axioms layout_phases
 

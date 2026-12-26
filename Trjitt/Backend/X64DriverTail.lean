@@ -338,16 +338,13 @@ theorem reach_faultShared (st : EmitState) (hs : st.targets.skip = 0) :
     Reach (· = (drvTargets ir inp).faultShared.toNat) st (faultSharedPhase ir inp st) :=
   reach_label st hs _ _ (by infer_instance)
 
-theorem reach_unpack (st : EmitState) (hs : st.targets.skip = 0) (short wide : UInt32) :
-    Reach (fun i => i = short.toNat ∨ i = wide.toNat) st (unpackColdArgs st short wide) := by
-  unfold unpackColdArgs
-  exact (((Reach.refl _ st).mark hs short (Or.inl rfl)).code _ (by infer_instance)).mark hs wide
-    (Or.inr rfl)
+theorem reach_tested (st : EmitState) (hs : st.targets.skip = 0) :
+    Reach (· = (drvTargets ir inp).epilogueTested.toNat) st (testedPhase ir inp st) :=
+  reach_label st hs _ _ (by infer_instance)
 
 theorem reach_oocPure (st : EmitState) (hs : st.targets.skip = 0) :
-    Reach (fun i => i = (drvTargets ir inp).oocPureShared.toNat ∨
-      i = (drvTargets ir inp).oocPureWide.toNat) st (oocPurePhase ir inp st) :=
-  (reach_unpack st hs _ _).code _ (by infer_instance)
+    Reach (· = (drvTargets ir inp).oocPureShared.toNat) st (oocPurePhase ir inp st) :=
+  reach_label st hs _ _ (by infer_instance)
 
 theorem reach_refresh (st : EmitState) (hs : st.targets.skip = 0) :
     Reach (· = (drvTargets ir inp).refreshWinTables.toNat) st (refreshPhase ir inp st) :=
@@ -368,8 +365,12 @@ theorem reach_ite {M : Nat → Prop} {s t : EmitState} {c : Prop} [Decidable c]
   · exact Reach.refl _ _
 
 theorem reach_syscall (st : EmitState) (hs : st.targets.skip = 0) :
-    Reach (· = (drvTargets ir inp).syscallTramp.toNat) st (syscallPhase ir inp st) :=
-  reach_ite (reach_label st hs _ _ (by infer_instance))
+    Reach (· = (drvTargets ir inp).syscallTramp.toNat) st (syscallPhase ir inp st) := by
+  unfold syscallPhase
+  refine reach_ite ?_
+  exact (((Reach.refl (· = (drvTargets ir inp).syscallTramp.toNat) st).code
+    (fun b => emitSyscallOoc b (drvTargets ir inp)) (fun _ => inferInstance)).mark hs
+    (drvTargets ir inp).syscallTramp rfl).code _ (fun _ => inferInstance)
 
 theorem reach_extLoad (st : EmitState) (hs : st.targets.skip = 0) :
     Reach (· = (drvTargets ir inp).winExtLoad.toNat) st (extLoadPhase ir inp st) :=
@@ -380,17 +381,8 @@ theorem reach_extStore (st : EmitState) (hs : st.targets.skip = 0) :
   reach_ite (reach_label st hs _ _ (by infer_instance))
 
 theorem reach_runEntry (st : EmitState) (hs : st.targets.skip = 0) :
-    Reach (fun i => i = (drvTargets ir inp).coldOocStepShared.toNat ∨
-      i = (drvTargets ir inp).oocStepWide.toNat ∨
-      i = (drvTargets ir inp).coldDeoptStepShared.toNat) st (runEntryPhase ir inp st) := by
-  refine reach_ite ?_
-  have h := (reach_unpack st hs (drvTargets ir inp).coldOocStepShared
-    (drvTargets ir inp).oocStepWide).mono
-    (N := fun i => i = (drvTargets ir inp).coldOocStepShared.toNat ∨
-      i = (drvTargets ir inp).oocStepWide.toNat ∨
-      i = (drvTargets ir inp).coldDeoptStepShared.toNat)
-    (fun i hi => hi.elim Or.inl fun h => Or.inr (Or.inl h))
-  exact ((h.code _ (by infer_instance)).mark hs _ (Or.inr (Or.inr rfl))).code _ (by infer_instance)
+    Reach (· = (drvTargets ir inp).coldDeoptStepShared.toNat) st (runEntryPhase ir inp st) :=
+  reach_ite (reach_label st hs _ _ (by infer_instance))
 
 theorem reach_midEntry (st : EmitState) (hs : st.targets.skip = 0) :
     Reach (· = (drvTargets ir inp).coldMidShared.toNat) st (midEntryPhase ir inp st) :=
@@ -424,9 +416,9 @@ theorem reach_pool (st : EmitState) (hs : st.targets.skip = 0) :
   dsimp only
   exact reach_label st hs _ _ (by infer_instance)
 
-theorem reach_pcTable (e : UInt32) (m : Array UInt32) (st : EmitState)
+theorem reach_pcTable (d : Array UInt32) (e : UInt32) (m : Array UInt32) (st : EmitState)
     (hs : st.targets.skip = 0) :
-    Reach (· = (drvTargets ir inp).pcTable.toNat) st (pcTablePhase ir inp e m st) := by
+    Reach (· = (drvTargets ir inp).pcTable.toNat) st (pcTablePhase ir inp d e m st) := by
   unfold pcTablePhase
   dsimp only
   split

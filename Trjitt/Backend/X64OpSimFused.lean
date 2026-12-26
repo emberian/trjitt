@@ -55,7 +55,7 @@ open Trjitt.Backend.X64OpSimLatch
 open Trjitt.Backend.X64FusedTest (low32_toUInt64)
 open Trjitt.Emit.ConstDiv
 open Trjitt.Ir (alu32OpOk alu64RegOpOk)
-open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg cu_refund_step)
+open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg)
 open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot guest_alu64Imm)
 
 /-! ## A program whose slot is the ALU half -/
@@ -731,11 +731,11 @@ theorem HalfRun.finish {a : X64Arch} {base : Addr} {img : ByteArray} {ms : X64Ar
     exact hkeep r hr
 
 /-- What `emitX64Op` appends for a fused op before its branch. -/
-def fusedPrefix (ir : PackedIrProg) (tk : EmitTasks) (b : CodeBuf) (pc bmax cuB : Nat)
+def fusedPrefix (ir : PackedIrProg) (tk : EmitTasks) (b : CodeBuf) (pc : Nat) (paid : Int) (cuB : Nat)
     (w0 w1 w32 isImm : Bool) (op : AluOp) (cond : JmpCond) (dst src : Sbpf.Reg)
     (aluImm cmpImm : Int32) : CodeBuf :=
   if fusedWritesDst op then
-    let bA := (emitAluAt ⟨tk, b⟩ ir.version pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm
+    let bA := (emitAluAt ⟨tk, b⟩ ir.version pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm
       op dst src aluImm).cb
     if fusedFlagsExact ir.version w32 isImm op cond dst aluImm cmpImm then bA
     else if w32 then emitX64Cmp32Imm bA cond dst cmpImm else emitX64Cmp64Imm bA cond dst cmpImm
@@ -745,24 +745,22 @@ theorem withCb_cb' (st : EmitState) (f : CodeBuf → CodeBuf) : (st.withCb f).cb
   cases st; rfl
 
 theorem fused_emit {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf}
-    {pc bmax cuB : Nat} {w0 w1 slow w32 isImm : Bool} {op : AluOp} {cond : JmpCond}
+    {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 slow w32 isImm : Bool} {op : AluOp} {cond : JmpCond}
     {dst src : Sbpf.Reg} {brOff : Int16} {aluImm cmpImm : Int32}
     {redirect : Option (UInt32 × Bool)} :
     (emitX64Op ir plan ⟨tk, b⟩ pc (.fusedCmpBranch w32 isImm op cond dst src brOff aluImm cmpImm)
-      bmax cuB w0 w1 slow redirect).cb =
+      paid cuB w0 w1 slow redirect).cb =
     (match redirect with
-      | none => emitBranchWithOptionalRefund
-          (fusedPrefix ir tk b pc bmax cuB w0 w1 w32 isImm op cond dst src aluImm cmpImm)
+      | none => emitLocalBranch
+          (fusedPrefix ir tk b pc paid cuB w0 w1 w32 isImm op cond dst src aluImm cmpImm)
           (some (jmpCondToX64 cond))
           (resolveJumpTarget tk.targets (jumpTargetPc (pc + 1) brOff))
-          (bmax - min bmax (cuB + 2))
           (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (jumpTargetPc (pc + 1) brOff)))
       | some (dest, inv) => emitJccRelaxFixup
-          (fusedPrefix ir tk b pc bmax cuB w0 w1 w32 isImm op cond dst src aluImm cmpImm)
+          (fusedPrefix ir tk b pc paid cuB w0 w1 w32 isImm op cond dst src aluImm cmpImm)
           (if inv then invertCond (jmpCondToX64 cond) else jmpCondToX64 cond) dest) := by
-  have hcu : opCuMax (.fusedCmpBranch w32 isImm op cond dst src brOff aluImm cmpImm) = 2 := rfl
   unfold emitX64Op fusedPrefix
-  simp only [hcu]
+  dsimp only
   split
   · rw [withCb_cb']
     cases redirect with
@@ -774,7 +772,7 @@ theorem fused_emit {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : C
     | some p => obtain ⟨dest, inv⟩ := p; rfl
 
 /-- An immediate ALU half does not depend on the source register. -/
-theorem emitAluAt_imm (st : EmitState) (ver : Version) (pc : UInt32) (r : Nat) (w0 w1 w32 : Bool)
+theorem emitAluAt_imm (st : EmitState) (ver : Version) (pc : UInt32) (r : Int) (w0 w1 w32 : Bool)
     (op : AluOp) (dst src : Sbpf.Reg) (imm : Int32) :
     emitAluAt st ver pc r w0 w1 w32 true op dst src imm =
       emitAluAt st ver pc r w0 w1 w32 true op dst 0 imm := by
@@ -782,7 +780,7 @@ theorem emitAluAt_imm (st : EmitState) (ver : Version) (pc : UInt32) (r : Nat) (
   simp only [↓reduceIte]
 
 /-- A register ALU half does not depend on the immediate. -/
-theorem emitAluAt_reg (st : EmitState) (ver : Version) (pc : UInt32) (r : Nat) (w0 w1 w32 : Bool)
+theorem emitAluAt_reg (st : EmitState) (ver : Version) (pc : UInt32) (r : Int) (w0 w1 w32 : Bool)
     (op : AluOp) (dst src : Sbpf.Reg) (imm : Int32) :
     emitAluAt st ver pc r w0 w1 w32 false op dst src imm =
       emitAluAt st ver pc r w0 w1 w32 false op dst src 0 := by
@@ -791,10 +789,10 @@ theorem emitAluAt_reg (st : EmitState) (ver : Version) (pc : UInt32) (r : Nat) (
 
 /-- The ALU half of a fused op is emitted as the slot of the one-slot program is. -/
 theorem emitAluAt_view (ver : Version) (plan : MachPlan) (tk : EmitTasks) (b : CodeBuf)
-    (pc bmax cuB : Nat) (w0 w1 w32 isImm : Bool) (op : AluOp) (dst src : Sbpf.Reg) (imm : Int32)
+    (pc : Nat) (paid : Int) (cuB : Nat) (w0 w1 w32 isImm : Bool) (op : AluOp) (dst src : Sbpf.Reg) (imm : Int32)
     {irA : PackedIrProg} (hver : irA.version = ver) :
-    emitAluAt ⟨tk, b⟩ ver pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op dst src imm =
-      emitX64Op irA plan ⟨tk, b⟩ pc (aluView w32 isImm op dst src imm) bmax cuB w0 w1 false
+    emitAluAt ⟨tk, b⟩ ver pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm op dst src imm =
+      emitX64Op irA plan ⟨tk, b⟩ pc (aluView w32 isImm op dst src imm) paid cuB w0 w1 false
         none := by
   subst hver
   cases isImm
@@ -855,7 +853,7 @@ theorem noTrap_val {ver : Version} {vm : VmState} {w32 isImm : Bool} {op : AluOp
 /-- The two trap edges of a dividing half, for a guest program `ir`. -/
 def FusedTraps (a : X64Arch) (base : Addr) (cb : CodeBuf) (offs : Array UInt32) (ptid : UInt32)
     (tk : EmitTasks) (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState)
-    (ms : X64Arch.MachineState) (n : Nat) : Prop :=
+    (ms : X64Arch.MachineState) (n : Int) : Prop :=
   TrapStep a base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms .divByZeroOrOverflow
     { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_DIV_BY_ZERO } n
     (x64RemapOff cb offs offs[(stubZero tk).toNat]!.toNat) ∨
@@ -866,7 +864,7 @@ def FusedTraps (a : X64Arch) (base : Addr) (cb : CodeBuf) (offs : Array UInt32) 
 /-- A decided condition reached from the slot's own start. -/
 theorem HalfRun.of_dec {a : X64Arch} {base : Addr} {b b3 cb : CodeBuf} {offs : Array UInt32}
     {ptid : UInt32} {rho : Sbpf.Reg} {cc : X64Cond} {tkn : Bool} {st : PackedIrState}
-    {ms m1 : X64Arch.MachineState} {n k1 : Nat} {post : Gprs → Gprs → Prop} {vm' : VmState}
+    {ms m1 : X64Arch.MachineState} {n : Int} {k1 : Nat} {post : Gprs → Gprs → Prop} {vm' : VmState}
     (h : DecBuf a.profile st.vm b b3 rho cc tkn post)
     (hs1 : StepN a.machine k1 ms m1)
     (hf1 : X64Frame a.profile.feat defaultZoneMap hotMask 0 ms.1 m1.1)
@@ -905,7 +903,7 @@ theorem setReg_get {vm : VmState} (hsz : 11 ≤ vm.regs.size) (d i : Fin 10) (v 
 /-- **Everything a fused op does before its branch**: the ALU half and the condition, or the
     trap of a dividing half to its stub. -/
 theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {tk : EmitTasks} (plan : MachPlan) {bmax cuB n : Nat}
+    {ptid : UInt32} {tk : EmitTasks} (plan : MachPlan) {paid : Int} {cuB : Nat} {n : Int}
     {w0 w1 w32 isImm : Bool} {op : AluOp}
     {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg} {aluImm cmpImm : Int32} {ir : PackedIrProg}
     {st : PackedIrState} {ms : X64Arch.MachineState} (sys : SyscallHandler)
@@ -914,23 +912,23 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
     (hcu : ¬ st.vm.cu ≤ 0) (hcold : st.coldMidBlock = false)
     (hrel : X64Boundary ms.1 st (n + 1 + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : CodeBufFixupsWf (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1 w32 isImm op cond
+    (ext : CodeBufFixupsWf (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1 w32 isImm op cond
         d.val.toUInt8 src aluImm cmpImm) →
-      X64Ext (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1 w32 isImm op cond d.val.toUInt8 src
+      X64Ext (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1 w32 isImm op cond d.val.toUInt8 src
         aluImm cmpImm) cb)
     (hwA : fusedWritesDst op = true → CodeBufFixupsWf (emitAluAt ⟨tk, b⟩ ir.version
-      st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
+      st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
       aluImm).cb)
     (stubs : ¬ NoTrap op → StubsOk cb offs ptid (stubZero tk) (stubOvf tk))
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    CodeBufFixupsWf (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1 w32 isImm op cond d.val.toUInt8
+    CodeBufFixupsWf (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1 w32 isImm op cond d.val.toUInt8
       src aluImm cmpImm) ∧
     ((∃ v, fusedVal ir.version st.vm w32 isImm op d.val.toUInt8 src aluImm = some v ∧
       HalfRun a base (finalizeX64CodeBuf cb offs ptid).1 ms
         { st.vm with regs := if fusedWritesDst op then (st.vm.setReg d.val.toUInt8 v).regs
           else st.vm.regs }
-        (x64RemapOff cb offs (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1 w32 isImm op cond
+        (x64RemapOff cb offs (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1 w32 isImm op cond
           d.val.toUInt8 src aluImm cmpImm).bytes.size)
         (jmpCondToX64 cond) (jccW w32 cond v (sext32To64 cmpImm))) ∨
      FusedTraps a base cb offs ptid tk
@@ -963,7 +961,7 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
       aluImm
     generalize hirA : aluIr ir.version st.vm.pc (aluView w32 isImm op d.val.toUInt8 src aluImm) =
       irA at hver hnum hget ⊢
-    have hbA := emitAluAt_view ir.version plan tk b st.vm.pc bmax cuB w0 w1 w32 isImm op
+    have hbA := emitAluAt_view ir.version plan tk b st.vm.pc paid cuB w0 w1 w32 isImm op
       d.val.toUInt8 src aluImm hver
     have hwA' := hwA hwr
     simp only [fusedPrefix, hwr, ↓reduceIte] at ext ⊢
@@ -974,7 +972,7 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
       obtain ⟨-, -, hopE, -⟩ := flagsExact_spec hex
       have hn : NoTrap op := by rcases hopE with rfl | rfl | rfl | rfl <;> trivial
       obtain ⟨v, hv⟩ := noTrap_val (ver := ir.version) (vm := st.vm) hok hn d.val.toUInt8 src aluImm
-      have hbuf : (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1
+      have hbuf : (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1
           w32 isImm op d.val.toUInt8 src aluImm).cb =
           aluBuf ir.version b w32 isImm op d.val.toUInt8 src aluImm w0 w1 := by
         cases w32 <;> cases isImm <;> rcases hopE with rfl | rfl | rfl | rfl <;> rfl
@@ -1013,15 +1011,15 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
       have finish : ∀ {E : Effect}, (∀ st s st' t, E st s st' t → Quiet a.profile.feat st s st' t) →
           SlotStep a E base (finalizeX64CodeBuf cb offs ptid).1 irA sys st ms (n + 1)
             (st.vm.pc + 1) (x64RemapOff cb offs (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32
-              (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
+              (paid - (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
               aluImm).cb.bytes.size) →
           ∃ v, fusedVal ir.version st.vm w32 isImm op d.val.toUInt8 src aluImm = some v ∧
             HalfRun a base (finalizeX64CodeBuf cb offs ptid).1 ms
               { st.vm with regs := (st.vm.setReg d.val.toUInt8 v).regs }
               (x64RemapOff cb offs (if w32 then emitX64Cmp32Imm (emitAluAt ⟨tk, b⟩ ir.version
-                st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
+                st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
                 aluImm).cb cond d.val.toUInt8 cmpImm else emitX64Cmp64Imm (emitAluAt ⟨tk, b⟩
-                ir.version st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op
+                ir.version st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm op
                 d.val.toUInt8 src aluImm).cb cond d.val.toUInt8 cmpImm).bytes.size)
               (jmpCondToX64 cond) (jccW w32 cond v (sext32To64 cmpImm)) := by
         intro E hE hs
@@ -1038,18 +1036,18 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
             show (st.vm.setReg d.val.toUInt8 v).getReg d.val.toUInt8 = v
             rw [setReg_get hsz11, ite_eq_left rfl]
           have hc := (hview (vm := (wrote st d.val.toUInt8 v (st.vm.pc + 1)).vm)
-            (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32
+            (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32
               isImm op d.val.toUInt8 src aluImm).cb).dec
           rw [hvv] at hc
           refine HalfRun.of_dec hc h6 (hE _ _ _ _ h9).1 ?_ (Or.inl (fin10_lt10 d)) h7 hwA' wf x3 h8
             h7.1.2.1 (fun G0 G h0 hp => ⟨fun i => ?_, fun r h1 _ => hp r h1⟩)
           · rw [h7.2, hrel.2]
-            exact (cu_refund_step st.vm.cu (n + 1)).symm
+            exact (cu_debit_step st.vm.cu (n + 1)).symm
           · rw [hp _ (hostReg_ne_rax i), h0 _ (hostReg_ne_rax i)]
             exact h7.1.2.2 i
       rcases aluView_cases hok d src aluImm with ⟨hn, hs⟩ | ⟨hn, hs⟩
       · left
-        have hsl := alu_emitX64Op a base (plan := plan) (bmax := bmax) (cuB := cuB) (w0 := w0)
+        have hsl := alu_emitX64Op a base (plan := plan) (paid := paid) (cuB := cuB) (w0 := w0)
           (w1 := w1) (slow := false) (redirect := none) (tk := tk) (sys := sys) (ir := irA) hs hcu
           (by rw [hnum]; omega) hcold hget (fun s hs' => by
             cases w32 <;> cases isImm <;> first
@@ -1060,7 +1058,7 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
           cases w32 <;> cases isImm <;> rfl
         rw [hspan] at hsl
         exact finish (fun _ _ _ _ h => h.quiet) hsl
-      · have hd := div_emitX64Op a base (plan := plan) (bmax := bmax) (cuB := cuB) (w0 := w0)
+      · have hd := div_emitX64Op a base (plan := plan) (paid := paid) (cuB := cuB) (w0 := w0)
           (w1 := w1) (slow := false) (redirect := none) (tk := tk) (sys := sys) (ir := irA) hs hcu
           (by rw [hnum]; omega) hcold hget (fun s hs' => by
             cases w32 <;> cases isImm <;> first
@@ -1077,7 +1075,7 @@ theorem fused_half (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UI
 /-- A trap of the ALU half is the fused op's trap. -/
 theorem fusedTraps_ir {a : X64Arch} {base : Addr} {cb : CodeBuf} {offs : Array UInt32}
     {ptid : UInt32} {tk : EmitTasks} {ir : PackedIrProg} {sys : SyscallHandler}
-    {st : PackedIrState} {ms : X64Arch.MachineState} {n : Nat} {w32 isImm : Bool} {op : AluOp}
+    {st : PackedIrState} {ms : X64Arch.MachineState} {n : Int} {w32 isImm : Bool} {op : AluOp}
     {cond : JmpCond} {dst src : Sbpf.Reg} {brOff : Int16} {aluImm cmpImm : Int32}
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .fusedCmpBranch w32 isImm op cond dst src brOff aluImm cmpImm)
@@ -1106,10 +1104,10 @@ theorem fusedTraps_ir {a : X64Arch} {base : Addr} {cb : CodeBuf} {offs : Array U
 /-- The guest and host sides of a completed fused step. -/
 theorem span_of_end {a : X64Arch} {base : Addr} {img : ByteArray} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms mt : X64Arch.MachineState}
-    {op : AluOp} {dst : Sbpf.Reg} {v : UInt64} {tgt k r back off : Nat}
+    {op : AluOp} {dst : Sbpf.Reg} {v : UInt64} {tgt k : Nat} {r : Int} {back off : Nat}
     (h10 : dst.toNat ≠ 10)
     (hguest : ∃ short, stepPackedIr ir sys st = .contSpan 1 (fusedNext st op dst v tgt) short)
-    (hrel : X64Boundary ms.1 st (r + 2)) (hback : back ≤ r)
+    (hrel : X64Boundary ms.1 st (r + 2))
     (hstep : StepN a.machine k ms mt)
     (he : HostEnd a.profile.feat base img { st.vm with regs := if fusedWritesDst op
       then (st.vm.setReg dst v).regs else st.vm.regs } ms.1 off back mt.1) :
@@ -1121,7 +1119,7 @@ theorem span_of_end {a : X64Arch} {base : Addr} {img : ByteArray} {ir : PackedIr
     split
     · simp [VmState.setReg]
     · rfl
-  · rw [he.meter, hrel.2, meter_back st.vm.cu 2 r back hback]
+  · rw [he.meter, hrel.2, show r + 2 = r + ((2 : Nat) : Int) from rfl, meter_back st.vm.cu 2 r back]
     show _ = (st.vm.cu - 1 - 1).toBitVec - _
     rw [cu_two]
   · show VmState.getReg { st.vm with regs := if fusedWritesDst op then (st.vm.setReg dst v).regs
@@ -1136,7 +1134,7 @@ theorem span_of_end {a : X64Arch} {base : Addr} {img : ByteArray} {ir : PackedIr
     slot's bytes with the debit still held. A dividing half that traps halts the guest after one
     unit with the host at the first byte of its stub. -/
 theorem fused_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat} {w0 w1 slow : Bool}
+    {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat} {n : Int} {w0 w1 slow : Bool}
     {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg}
     {brOff : Int16} {aluImm cmpImm : Int32} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState}
@@ -1145,56 +1143,51 @@ theorem fused_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Arr
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc =
       .fusedCmpBranch w32 isImm op cond d.val.toUInt8 src brOff aluImm cmpImm)
-    (hfund : (2 : Int) ≤ st.vm.cu.toInt) (hrefund : bmax - min bmax (cuB + 2) < 2 ^ 31)
-    (hrel : X64Boundary ms.1 st (bmax - min bmax (cuB + 2) + 2))
+    (hfund : (2 : Int) ≤ st.vm.cu.toInt)
+    (hrel : X64Boundary ms.1 st (n + 2))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (hwA : fusedWritesDst op = true → CodeBufFixupsWf (emitAluAt ⟨tk, b⟩ ir.version
-      st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
+      st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
       aluImm).cb)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op cond
-      d.val.toUInt8 src brOff aluImm cmpImm) bmax cuB w0 w1 slow none).cb cb)
+      d.val.toUInt8 src brOff aluImm cmpImm) paid cuB w0 w1 slow none).cb cb)
     (stubs : ¬ NoTrap op → StubsOk cb offs ptid (stubZero tk) (stubOvf tk))
     (ht : TargetOk cb offs ptid (resolveJumpTarget tk.targets (jumpTargetPc (st.vm.pc + 1) brOff))
       (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (jumpTargetPc (st.vm.pc + 1) brOff))))
     (hnext : x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op
-      cond d.val.toUInt8 src brOff aluImm cmpImm) bmax cuB w0 w1 slow none).cb.bytes.size <
+      cond d.val.toUInt8 src brOff aluImm cmpImm) paid cuB w0 w1 slow none).cb.bytes.size <
       (finalizeX64CodeBuf cb offs ptid).1.size)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     (∃ v tkn, fusedVal ir.version st.vm w32 isImm op d.val.toUInt8 src aluImm = some v ∧
       tkn = jccW w32 cond v (sext32To64 cmpImm) ∧
-      SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms 2
-        (if tkn then 0 else bmax - min bmax (cuB + 2))
+      SpanStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms 2 n
         (if tkn then jumpTargetPc (st.vm.pc + 1) brOff else st.vm.pc + 2)
         (if tkn then x64RemapOff cb offs offs[(resolveJumpTarget tk.targets
             (jumpTargetPc (st.vm.pc + 1) brOff)).toNat]!.toNat
          else x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op
-          cond d.val.toUInt8 src brOff aluImm cmpImm) bmax cuB w0 w1 slow none).cb.bytes.size)) ∨
-    FusedTraps a base cb offs ptid tk ir sys st ms (bmax - min bmax (cuB + 2) + 1) := by
+          cond d.val.toUInt8 src brOff aluImm cmpImm) paid cuB w0 w1 slow none).cb.bytes.size)) ∨
+    FusedTraps a base cb offs ptid tk ir sys st ms (n + 1) := by
   rw [fused_emit] at ext hnext ⊢
   dsimp only at ext hnext ⊢
-  obtain ⟨hw3, h⟩ := fused_half a base (n := bmax - min bmax (cuB + 2)) plan sys hok hsrc hcu hcold
-    hrel hw wf (fun hw3 => ext_condBranch offs ptid hw3 wf hsize ext ht) hwA stubs hat
+  obtain ⟨hw3, h⟩ := fused_half a base (n := n) plan sys hok hsrc hcu hcold
+    (by rwa [show n + 1 + 1 = n + 2 by omega]) hw wf (fun hw3 => ext_condBranch (refund := 0) offs ptid hw3 wf hsize ext ht) hwA stubs hat
   rcases h with ⟨v, hv, hrun⟩ | h
   · left
     refine ⟨v, _, hv, rfl, ?_⟩
-    obtain ⟨mt, k, hstep, he⟩ := hrun.finish (fun hl hr =>
-      condBranch_run hw3 wf hl hr hrefund hsize ext ht hnext)
-    have hs := span_of_end (back := if jccW w32 cond v (sext32To64 cmpImm)
-      then bmax - min bmax (cuB + 2) else 0) (sys := sys) (fin10_ne10 d)
-      (guest_fused_cont hcu hpc hcold hop hv hfund) hrel (by split <;> omega) hstep he
-    cases hj : jccW w32 cond v (sext32To64 cmpImm)
-    · rw [hj] at hs
-      exact hs
-    · rw [hj] at hs
-      simp only [↓reduceIte, Nat.sub_self] at hs ⊢
-      exact hs
+    obtain ⟨mt, k, hstep, he⟩ := hrun.finish (back := 0) (fun hl hr => by
+      have hcr := condBranch_run (refund := 0) hw3 wf hl hr (by decide) hsize ext ht hnext
+      simpa only [ite_self] using hcr)
+    have hsp := span_of_end (back := 0) (sys := sys) (fin10_ne10 d)
+      (guest_fused_cont hcu hpc hcold hop hv hfund) hrel hstep he
+    simp only [Int.ofNat_zero, Int.sub_zero] at hsp
+    exact hsp
   · exact Or.inr (fusedTraps_ir hcu hpc hcold hop h)
 
 /-- **`fusedCmpBranch` with a redirect**: the same half, then one relaxable branch to the
     redirect's label on the condition or its inverse. The debit stays held on both edges. -/
 theorem fused_emitX64Op_redirect (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB n : Nat}
+    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat} {n : Int}
     {w0 w1 slow : Bool} {dest : UInt32} {inv : Bool}
     {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg}
     {brOff : Int16} {aluImm cmpImm : Int32} {ir : PackedIrProg} {sys : SyscallHandler}
@@ -1208,10 +1201,10 @@ theorem fused_emitX64Op_redirect (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     (hrel : X64Boundary ms.1 st (n + 2))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (hwA : fusedWritesDst op = true → CodeBufFixupsWf (emitAluAt ⟨tk, b⟩ ir.version
-      st.vm.pc.toUInt32 (bmax - min bmax (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
+      st.vm.pc.toUInt32 (paid - (cuB + 1)) w0 w1 w32 isImm op d.val.toUInt8 src
       aluImm).cb)
     (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op cond
-      d.val.toUInt8 src brOff aluImm cmpImm) bmax cuB w0 w1 slow (some (dest, inv))).cb cb)
+      d.val.toUInt8 src brOff aluImm cmpImm) paid cuB w0 w1 slow (some (dest, inv))).cb cb)
     (stubs : ¬ NoTrap op → StubsOk cb offs ptid (stubZero tk) (stubOvf tk))
     (hlt : dest.toNat < offs.size) (hv : ValidX64TargetOff cb offs[dest.toNat]!.toNat)
     (hin : x64RemapOff cb offs offs[dest.toNat]!.toNat <
@@ -1224,19 +1217,19 @@ theorem fused_emitX64Op_redirect (a : X64Arch) (base : Addr) {b cb : CodeBuf}
         (if tkn then jumpTargetPc (st.vm.pc + 1) brOff else st.vm.pc + 2)
         (if (tkn != inv) then x64RemapOff cb offs offs[dest.toNat]!.toNat
          else x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op
-          cond d.val.toUInt8 src brOff aluImm cmpImm) bmax cuB w0 w1 slow
+          cond d.val.toUInt8 src brOff aluImm cmpImm) paid cuB w0 w1 slow
           (some (dest, inv))).cb.bytes.size)) ∨
     FusedTraps a base cb offs ptid tk ir sys st ms (n + 1) := by
   rw [fused_emit] at ext ⊢
   dsimp only at ext ⊢
   generalize hcc : (if inv then invertCond (jmpCondToX64 cond) else jmpCondToX64 cond) = cc' at ext ⊢
-  have hle := jccRelax_size (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1 w32 isImm op cond
+  have hle := jccRelax_size (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1 w32 isImm op cond
     d.val.toUInt8 src aluImm cmpImm) cc' dest
   have hb2 := ext.bytes.1
-  have x3 := (X64Ext.emitJccRelaxFixup (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1 w32 isImm op
+  have x3 := (X64Ext.emitJccRelaxFixup (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1 w32 isImm op
     cond d.val.toUInt8 src aluImm cmpImm) cc' dest (by omega)).trans ext
-  obtain ⟨hw3, h⟩ := fused_half a base (n := n) plan sys hok hsrc hcu hcold hrel hw wf
-    (fun _ => x3) hwA stubs hat
+  obtain ⟨hw3, h⟩ := fused_half a base (n := n) plan sys hok hsrc hcu hcold
+    (by rwa [show n + 1 + 1 = n + 2 by omega]) hw wf (fun _ => x3) hwA stubs hat
   rcases h with ⟨v, hv', hrun⟩ | h
   · left
     refine ⟨v, _, hv', rfl, ?_⟩
@@ -1245,7 +1238,7 @@ theorem fused_emitX64Op_redirect (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     obtain ⟨mt, k, hstep, he⟩ := hrun.finish (back := 0)
       (off' := if (jccW w32 cond v (sext32To64 cmpImm) != inv)
         then x64RemapOff cb offs offs[dest.toNat]!.toNat
-        else x64RemapOff cb offs (emitJccRelaxFixup (fusedPrefix ir tk b st.vm.pc bmax cuB w0 w1
+        else x64RemapOff cb offs (emitJccRelaxFixup (fusedPrefix ir tk b st.vm.pc paid cuB w0 w1
           w32 isImm op cond d.val.toUInt8 src aluImm cmpImm) cc' dest).bytes.size)
       (fun {s0 k G} hl hr => ⟨k + 1, G, by
         refine ExecSteps.trans hr (fun t h => ?_)
@@ -1264,8 +1257,9 @@ theorem fused_emitX64Op_redirect (a : X64Arch) (base : Addr) {b cb : CodeBuf}
         rw [hc', h.1.gprs_eq] at h3
         cases hx : (jccW w32 cond v (sext32To64 cmpImm) != inv) <;> (rw [hx] at h3; exact h3),
         fun _ _ => rfl, (BitVec.add_zero _).symm⟩)
-    exact span_of_end (back := 0) (fin10_ne10 d) (guest_fused_cont hcu hpc hcold hop hv' hfund)
-      hrel (Nat.zero_le _) hstep he
+    simpa only [Int.ofNat_zero, Int.sub_zero] using
+      span_of_end (back := 0) (fin10_ne10 d) (guest_fused_cont hcu hpc hcold hop hv' hfund)
+        hrel hstep he
   · exact Or.inr (fusedTraps_ir hcu hpc hcold hop h)
 
 #trjitt_verify_axioms exact_dec

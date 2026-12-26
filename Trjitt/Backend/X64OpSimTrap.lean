@@ -42,7 +42,7 @@ open Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64BranchSites
 open Trjitt.Backend.X64OpSim
 open Trjitt.Backend.Arm64SliceSim (wrote charged stepPackedIr_hot)
-open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg cu_refund_step)
+open Trjitt.Backend.Arm64OpSim (stepPackedIr_alu64Reg)
 
 /-! ## Spans that record fixed-width fixups -/
 
@@ -387,11 +387,11 @@ theorem exec_flagJcc (prof : Profile) (base : Addr) (img : ByteArray) {s0 : Stat
     stands at image offset `off`. The guest registers are those of the halting state `vm`: a
     trapping slot writes none before it branches. The meter is the halting meter less the
     `refund` units of block debit the stub's descriptor returns. -/
-structure FaultStubEntry (feat : Features) (base : Addr) (img : ByteArray) (off refund : Nat)
+structure FaultStubEntry (feat : Features) (base : Addr) (img : ByteArray) (off : Nat) (refund : Int)
     (vm : VmState) (s : ZellicX86.State) : Prop where
   host  : X64At feat base img off s
   regs  : X64SimRel vm s
-  meter : s.cpu.gpr.get x64Cu = vm.cu.toBitVec - BitVec.ofNat 64 refund
+  meter : s.cpu.gpr.get x64Cu = vm.cu.toBitVec - BitVec.ofInt 64 refund
 
 /-- One guest step from `st` halts with `code` in state `vm'`, matched by at least one host
     step from `ms` to the first byte of the fault stub at image offset `off'`, with `refund`
@@ -399,7 +399,7 @@ structure FaultStubEntry (feat : Features) (base : Addr) (img : ByteArray) (off 
     write no memory. -/
 def TrapStep (a : X64Arch) (base : Addr) (img : ByteArray) (ir : PackedIrProg)
     (sys : SyscallHandler) (st : PackedIrState) (ms : X64Arch.MachineState) (code : ExitCode)
-    (vm' : VmState) (refund off' : Nat) : Prop :=
+    (vm' : VmState) (refund : Int) (off' : Nat) : Prop :=
   ∃ (mt : X64Arch.MachineState) (k : Nat),
     stepPackedIr ir sys st = .halt code vm' ∧ StepN a.machine (k + 1) ms mt ∧
     FaultStubEntry a.profile.feat base img off' refund vm' mt.1 ∧
@@ -407,7 +407,7 @@ def TrapStep (a : X64Arch) (base : Addr) (img : ByteArray) (ir : PackedIrProg)
 
 /-- A host state reached from a block-interior boundary with every register as before is a
     `FaultStubEntry` for the halting state of the slot. -/
-theorem faultStubEntry_of_stateAt {feat : Features} {base : Addr} {img : ByteArray} {j n : Nat}
+theorem faultStubEntry_of_stateAt {feat : Features} {base : Addr} {img : ByteArray} {j : Nat} {n : Int}
     {st : PackedIrState} {s t : ZellicX86.State} {fk : UInt8}
     (hrel : X64Boundary s st (n + 1)) (hload : CodeBuf.LoadedX64 feat s base img)
     (h : StateAt s t (base.add j) s.cpu.gpr) :
@@ -417,7 +417,7 @@ theorem faultStubEntry_of_stateAt {feat : Features} {base : Addr} {img : ByteArr
     x64SimRel_of_regs ⟨h.tf_false, hrel.1.2.1, fun i => by rw [h.gprs_eq]; exact hrel.1.2.2 i⟩
       rfl, ?_⟩, ?_⟩
   · rw [h.gprs_eq, hrel.2]
-    exact cu_refund_step st.vm.cu n
+    exact cu_debit_step st.vm.cu n
   · exact (x64Frame_of_stateAt_mask (m := flagsBit) h (fun _ _ => rfl) (by decide)).weaken
       (by decide) (by decide)
 
@@ -486,9 +486,9 @@ theorem guest_alu64Reg_trap {ir : PackedIrProg} {sys : SyscallHandler} {st : Pac
     and then the overflow stub from the incoming tasks and hands their ids to the ALU
     emitter. -/
 theorem emitX64Op_alu64Reg_trap {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
-    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {bmax cuB : Nat}
+    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) bmax cuB w0 w1 slow redirect).cb =
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu64RegToBuf b aop dst src (tk.targetOffs.size + tk.targets.skip).toUInt32
         ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 w0 w1 := by
   cases aop <;> first | exact absurd trivial ht | rfl
@@ -497,27 +497,27 @@ theorem emitX64Op_alu64Reg_trap {ir : PackedIrProg} {plan : MachPlan} {tk : Emit
     divide-by-zero stub's, with the slot's pc, the block debit left after the slot, the
     exit code, and fault kind 4 in the high nibble of `auxInfo`. -/
 theorem emitX64Op_alu64Reg_trap_tasks {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
-    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {bmax cuB : Nat}
+    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst src : Sbpf.Reg} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) bmax cuB w0 w1 slow
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) paid cuB w0 w1 slow
         redirect).faultDescs =
       (tk.faultDescs.push
-        { haltPc := pc.toUInt32, cuRefund := (bmax - min bmax (cuB + 1)).toUInt16,
+        { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
           exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0x40 }).push
-        { haltPc := pc.toUInt32, cuRefund := (bmax - min bmax (cuB + 1)).toUInt16,
+        { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
           exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8, auxInfo := 0x50 } ∧
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) bmax cuB w0 w1 slow
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) paid cuB w0 w1 slow
         redirect).faultStubs =
       (tk.faultStubs.push
         { targetId := (tk.targetOffs.size + tk.targets.skip).toUInt32,
           faultIdx := tk.faultDescs.size.toUInt32,
-          refundHigh := (bmax - min bmax (cuB + 1) - (bmax - min bmax (cuB + 1)) % 65536).toUInt32 }).push
+          refundHigh := (Int32.ofInt (paid - (cuB + 1) - (Int16.ofInt (paid - (cuB + 1))).toInt)).toUInt32 }).push
         { targetId := ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32,
           faultIdx := (tk.faultDescs.push
-            { haltPc := pc.toUInt32, cuRefund := (bmax - min bmax (cuB + 1)).toUInt16,
+            { haltPc := pc.toUInt32, cuRefund := (Int16.ofInt (paid - (cuB + 1))).toUInt16,
               exitCode := ExitCode.divByZeroOrOverflow.toUInt32.toUInt8,
               auxInfo := 0x40 }).size.toUInt32,
-          refundHigh := (bmax - min bmax (cuB + 1) - (bmax - min bmax (cuB + 1)) % 65536).toUInt32 } := by
+          refundHigh := (Int32.ofInt (paid - (cuB + 1) - (Int16.ofInt (paid - (cuB + 1))).toInt)).toUInt32 } := by
   cases aop <;> first | exact absurd trivial ht | exact ⟨rfl, rfl⟩
 
 theorem alu64RegToBuf_udiv (b : CodeBuf) {aop : AluOp} (hdm : aop = .div ∨ aop = .mod)
@@ -558,7 +558,7 @@ theorem udiv64_layout (offs : Array UInt32) (ptid : UInt32) {b cb : CodeBuf} {ze
 
 /-- The first two host steps of the unsigned 64-bit register division: `test s, s` and the
     branch to the divide-by-zero stub, taken exactly when guest `s` is zero. -/
-theorem udiv64_head (a : X64Arch) (base : Addr) (img : ByteArray) {R0 J n : Nat}
+theorem udiv64_head (a : X64Arch) (base : Addr) (img : ByteArray) {R0 J : Nat} {n : Int}
     {st : PackedIrState} {s0 : ZellicX86.State} (s : Fin 10)
     (hrel : X64Boundary s0 st (n + 1)) (hat : X64At a.profile.feat base img R0 s0)
     (hT : X64BytesAt img R0 ((test64rr (hostReg s) (hostReg s)).map byteToU8))
@@ -584,7 +584,7 @@ theorem udiv64_head (a : X64Arch) (base : Addr) (img : ByteArray) {R0 J n : Nat}
     branch to the fault stub is not taken. `rax` and `rdx` are clobbered, inside the hot
     footprint. -/
 theorem sim_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
+    {ptid : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {ms : X64Arch.MachineState} {aop : AluOp} {d s : Fin 10} {zero ovf : UInt32} {w1 : Bool}
     (hdm : aop = .div ∨ aop = .mod)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -727,7 +727,7 @@ theorem sim_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : A
     byte of the divide-by-zero stub in two steps with every register as before, and the guest
     halts with `FAULT_DIV_BY_ZERO`. -/
 theorem trap_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
+    {ptid : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {ms : X64Arch.MachineState} {aop : AluOp} {d s : Fin 10} {zero ovf : UInt32} {w1 : Bool}
     (hdm : aop = .div ∨ aop = .mod)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -771,7 +771,7 @@ theorem sliceOp_alu64Reg_trap {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : N
     {tk : EmitTasks} {b : CodeBuf} {aop : AluOp} {dst src : Sbpf.Reg} (hlt : pc < env.endPc)
     (ht : ¬ NoTrap aop) (hop : ir.getSlot pc = .alu64Reg aop dst src) :
     sliceOp ir env pc cuCur tk b =
-      emitX64Op ir env.plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) env.blockMaxCu cuCur
+      emitX64Op ir env.plan ⟨tk, b⟩ pc (.alu64Reg aop dst src) env.paid cuCur
         env.win0Spilled env.win1Spilled env.forceSlowWin none := by
   unfold sliceOp
   rw [emitX64SliceBody.go]
@@ -785,8 +785,8 @@ theorem udiv_trap {aop : AluOp} (hdm : aop = .div ∨ aop = .mod) : ¬ NoTrap ao
     any block debit, consumed-debit count, slow-window mode and redirect, when window 0 is not
     spilled. The divide-by-zero stub is the first target id `emitX64Op` allocates. -/
 theorem sim_emitX64Op_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d s : Fin 10} (hdm : aop = .div ∨ aop = .mod)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -794,7 +794,7 @@ theorem sim_emitX64Op_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     (hnz : st.vm.getReg s.val.toUInt8 ≠ 0)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB false w1
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB false w1
       slow redirect).cb cb)
     (htid : (tk.targetOffs.size + tk.targets.skip).toUInt32.toNat < offs.size)
     (hbound : offs[(tk.targetOffs.size + tk.targets.skip).toUInt32.toNat]!.toNat ≤
@@ -804,7 +804,7 @@ theorem sim_emitX64Op_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       (x64RemapOff cb offs b.bytes.size) ms.1) :
     SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms n
       (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB
         false w1 slow redirect).cb.bytes.size) := by
   rw [hop, emitX64Op_alu64Reg_trap (udiv_trap hdm)] at ext ⊢
   exact sim_alu64Reg_udiv a base hdm hcu hpc hcold hop hnz hrel hw wf ext htid hbound hsize hat
@@ -813,8 +813,8 @@ theorem sim_emitX64Op_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     The host reaches the first byte of the stub `emitX64Op` allocated first; its descriptor is
     the first of `emitX64Op_alu64Reg_trap_tasks`. -/
 theorem trap_emitX64Op_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d s : Fin 10} (hdm : aop = .div ∨ aop = .mod)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -822,7 +822,7 @@ theorem trap_emitX64Op_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf
     (hz : st.vm.getReg s.val.toUInt8 = 0)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB false w1
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB false w1
       slow redirect).cb cb)
     (htid : (tk.targetOffs.size + tk.targets.skip).toUInt32.toNat < offs.size)
     (hbound : offs[(tk.targetOffs.size + tk.targets.skip).toUInt32.toNat]!.toNat ≤
@@ -1065,210 +1065,17 @@ theorem refundExit_final (offs : Array UInt32) (ptid : UInt32) {b c cb : CodeBuf
     rw [e5] at hfld
     exact bytesAt_cast hfld (by show _ = _ + 1; omega)
 
-/-- Without a redirect, `emitX64Op` hands `emitBranchWithOptionalRefund` the offset the
+/-- Without a redirect, `emitX64Op` hands `emitLocalBranch` the offset the
     emitter state binds to the target id at that moment. -/
 theorem emitX64Op_jcc_none_bound {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
     {b : CodeBuf} {pc : Nat} {op : IrOpView} {cond : JmpCond} {off : Int16}
     {cmp : CodeBuf → CodeBuf} {tkn : VmState → Bool} (hjcc : JccOp op cond off cmp tkn)
-    {bmax cuB : Nat} {w0 w1 slow : Bool} :
-    emitX64Op ir plan ⟨tk, b⟩ pc op bmax cuB w0 w1 slow none =
-      ⟨tk, emitBranchWithOptionalRefund (cmp b) (some (jmpCondToX64 cond))
-        (resolveJumpTarget tk.targets (jumpTargetPc pc off)) (bmax - min bmax (cuB + 1))
+    {paid : Int} {cuB : Nat} {w0 w1 slow : Bool} :
+    emitX64Op ir plan ⟨tk, b⟩ pc op paid cuB w0 w1 slow none =
+      ⟨tk, emitLocalBranch (cmp b) (some (jmpCondToX64 cond))
+        (resolveJumpTarget tk.targets (jumpTargetPc pc off))
         (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (jumpTargetPc pc off)))⟩ := by
   cases hjcc <;> rfl
-
-/-- **A conditional exit with a non-zero refund**: the compare, `jcc !cc rel8`,
-    `add r15, refund`, `jmp rel32`. When the guest branches, the host returns the block's
-    unconsumed debit and lands on the remapped offset bound to the target id with no debit
-    outstanding; otherwise it skips to the end of the slot's bytes with the debit still held.
-    The jump is the fixed-width form: the target is not a short back edge. -/
-theorem sim_jcc_refund_far (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid : UInt32} {refund : Nat} {tid target : UInt32} {ir : PackedIrProg}
-    {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {op : IrOpView}
-    {cond : JmpCond} {off : Int16} {cmp : CodeBuf → CodeBuf} {tkn : VmState → Bool}
-    (hjcc : JccOp op cond off cmp tkn)
-    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hop : ir.getSlot st.vm.pc = op)
-    (hne : refund ≠ 0) (hrefund : refund < 2 ^ 31)
-    (hfar : shortBackEdge target (emitAlu64ri32 (emitJccRel8 (cmp b)
-      (invertCond (jmpCondToX64 cond)) 0) .add x64Cu (Int32.ofInt refund)).bytes.size = false)
-    (hrel : X64Boundary ms.1 st (refund + 1))
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitBranchWithOptionalRefund (cmp b) (some (jmpCondToX64 cond)) tid refund
-      target) cb)
-    (htid : tid.toNat < offs.size) (hbound : offs[tid.toNat]!.toNat ≤ cb.bytes.size)
-    (hsize : cb.bytes.size < 2 ^ 31)
-    (hj : x64RemapOff cb offs offs[tid.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size)
-    (hnext : x64RemapOff cb offs (emitBranchWithOptionalRefund (cmp b)
-      (some (jmpCondToX64 cond)) tid refund target).bytes.size <
-        (finalizeX64CodeBuf cb offs ptid).1.size)
-    (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms
-      (if tkn st.vm then 0 else refund)
-      (if tkn st.vm then jumpTargetPc st.vm.pc off else st.vm.pc + 1)
-      (if tkn st.vm then x64RemapOff cb offs offs[tid.toNat]!.toNat
-       else x64RemapOff cb offs (emitBranchWithOptionalRefund (cmp b)
-        (some (jmpCondToX64 cond)) tid refund target).bytes.size) := by
-  have guest := guest_jcc (sys := sys) hjcc hcu hpc hcold hop
-  have hpure := jccOp_pure hjcc b
-  obtain ⟨hemC, hSkip, hAdd, hJmp, hEnd⟩ := refundExit_final offs ptid hw wf hpure.1 hpure.2
-    (beq_eq_false_iff_ne.mpr hne) hfar ext htid hbound
-  have hLa := alu64ri32_len_le .add x64Cu (Int32.ofInt refund)
-  have hfit : x64RemapOff cb offs b.bytes.size + ((cmp b).bytes.size - b.bytes.size) + 2 +
-      (alu64ri32 .add x64Cu (Int32.ofInt refund)).length + 5 ≤ cb.bytes.size := by
-    rw [← hEnd]
-    exact Nat.le_trans (x64RemapOff_le_self _ _ _) ext.bytes.1
-  have hJlt : x64RemapOff cb offs offs[tid.toNat]!.toNat < 2 ^ 31 :=
-    Nat.lt_of_le_of_lt (Nat.le_trans (x64RemapOff_le_self _ _ _) hbound) hsize
-  rw [hEnd] at hnext ⊢
-  have hspec := (jccOp_spec a.profile defaultZoneMap b _ base _ st.vm hjcc hemC).sound ms.1
-    hrel.1.1 ⟨hat.1, hat.2, hrel.1⟩
-  cases htk : tkn st.vm
-  · simp only [htk, Bool.false_eq_true, ↓reduceIte] at guest ⊢
-    have exec : ExecSteps a.profile (1 + 1) ms.1 (fun s' =>
-        ∃ s1, (X64Frame a.profile.feat defaultZoneMap flagsBit 0 ms.1 s1 ∧
-            CodeBuf.LoadedX64 a.profile.feat s1 base (finalizeX64CodeBuf cb offs ptid).1 ∧
-            X64SimRel st.vm s1) ∧
-          StateAt s1 s' (base.add (x64RemapOff cb offs b.bytes.size +
-            ((cmp b).bytes.size - b.bytes.size) + 2 +
-            (alu64ri32 .add x64Cu (Int32.ofInt refund)).length + 5)) s1.cpu.gpr) := by
-      refine ExecSteps.trans hspec (fun s1 h1 => ?_)
-      obtain ⟨hf1, hrip1, hload1, hsim1, hc1⟩ := h1
-      have hcc : ({ s1.cpu.rflags with rf := false } : Rflags).cond
-          (invertCond (jmpCondToX64 cond)).code = true := by
-        rw [rflags_cond_rf_false, rflags_cond_invertCond, hc1, htk]
-        rfl
-      refine (jcc_either_rel8_or_rel32_spec a.profile s1 base _ _ _ _ _ hload1 hrip1 hf1.tf
-        (fun _ => (hload1 _ hnext).1) (by omega) (by omega) hSkip).mono
-        (fun s2 h2 => ⟨s1, ⟨hf1, hload1, hsim1⟩, ?_⟩)
-      have h2' : StateAt s1 s2
-          (if ({ s1.cpu.rflags with rf := false } : Rflags).cond
-              (invertCond (jmpCondToX64 cond)).code
-           then base.add (x64RemapOff cb offs b.bytes.size +
-              ((cmp b).bytes.size - b.bytes.size) + 2 +
-              (alu64ri32 .add x64Cu (Int32.ofInt refund)).length + 5)
-           else base.add (x64RemapOff cb offs b.bytes.size +
-              ((cmp b).bytes.size - b.bytes.size) + 2)) s1.cpu.gpr := h2
-      simp only [hcc, ↓reduceIte] at h2'
-      exact h2'
-    obtain ⟨mt, hstep, s1, ⟨hf1, hload1, hsim1⟩, h2⟩ := a.of_execSteps exec ms.2
-    have hsim : X64SimRel st.vm mt.1 :=
-      ⟨h2.tf_false, hsim1.2.1, fun i => by rw [h2.gprs_eq]; exact hsim1.2.2 i⟩
-    have hcuEq : mt.1.cpu.gpr.get x64Cu = ms.1.cpu.gpr.get x64Cu := by
-      rw [h2.gprs_eq]
-      exact hf1.gpr x64Cu (by decide)
-    have hf2 : X64Frame a.profile.feat defaultZoneMap flagsBit 0 s1 mt.1 :=
-      x64Frame_of_stateAt_mask h2 (fun _ _ => rfl) (by decide)
-    exact ⟨_, mt, 1 + 1, guest, rfl, rfl, rfl, rfl, hstep, boundary_charged hrel hsim hcuEq,
-      ⟨h2.rip_eq, loadedX64_of_same_mem_pkru hload1 (by rw [h2.proc_eq]) h2.pkru_eq⟩,
-      (hf1.trans hf2).weaken (by decide) (by decide), rfl, rfl, rfl⟩
-  · simp only [htk, ↓reduceIte] at guest ⊢
-    have exec : ExecSteps a.profile (1 + (1 + (1 + 1))) ms.1 (fun s' =>
-        ∃ s1 s2 s3, (X64Frame a.profile.feat defaultZoneMap flagsBit 0 ms.1 s1 ∧
-            CodeBuf.LoadedX64 a.profile.feat s1 base (finalizeX64CodeBuf cb offs ptid).1 ∧
-            X64SimRel st.vm s1) ∧
-          StateAt s1 s2 (base.add (x64RemapOff cb offs b.bytes.size +
-            ((cmp b).bytes.size - b.bytes.size) + 2)) s1.cpu.gpr ∧
-          StateAt s2 s3 (s2.cpu.rip.add (alu64ri32 .add x64Cu (Int32.ofInt refund)).length)
-            (s2.cpu.gpr.set x64Cu (evalX64Alu .add (s2.cpu.gpr.get x64Cu)
-              ((Int32.ofInt refund).toBitVec.signExtend 64))) ∧
-          StateAt s3 s' (base.add (x64RemapOff cb offs offs[tid.toNat]!.toNat)) s3.cpu.gpr) := by
-      refine ExecSteps.trans hspec (fun s1 h1 => ?_)
-      obtain ⟨hf1, hrip1, hload1, hsim1, hc1⟩ := h1
-      have hcc : ({ s1.cpu.rflags with rf := false } : Rflags).cond
-          (invertCond (jmpCondToX64 cond)).code = false := by
-        rw [rflags_cond_rf_false, rflags_cond_invertCond, hc1, htk]
-        rfl
-      refine ExecSteps.trans (jcc_either_rel8_or_rel32_spec a.profile s1 base _ _ _ _ _ hload1
-        hrip1 hf1.tf (fun h => absurd h (by rw [hcc]; decide)) (by omega) (by omega) hSkip)
-        (fun s2 h2 => ?_)
-      have h2' : StateAt s1 s2
-          (if ({ s1.cpu.rflags with rf := false } : Rflags).cond
-              (invertCond (jmpCondToX64 cond)).code
-           then base.add (x64RemapOff cb offs b.bytes.size +
-              ((cmp b).bytes.size - b.bytes.size) + 2 +
-              (alu64ri32 .add x64Cu (Int32.ofInt refund)).length + 5)
-           else base.add (x64RemapOff cb offs b.bytes.size +
-              ((cmp b).bytes.size - b.bytes.size) + 2)) s1.cpu.gpr := h2
-      simp only [hcc, Bool.false_eq_true, ↓reduceIte] at h2'
-      have hload2 := loadedX64_of_same_mem_pkru hload1 (by rw [h2'.proc_eq]) h2'.pkru_eq
-      refine ExecSteps.trans (step_alu64ri32 a.profile s2 .add (by decide) x64Cu
-        (Int32.ofInt refund) h2'.tf_false
-        (by rw [h2'.rip_eq]; exact zellic_bytesAt_of_x64BytesAt_enc hload2 hAdd))
-        (fun s3 h3 => ?_)
-      have hload3 := loadedX64_of_same_mem_pkru hload2 (by rw [h3.proc_eq]) h3.pkru_eq
-      have hrip3 : s3.cpu.rip = base.add (x64RemapOff cb offs b.bytes.size +
-          ((cmp b).bytes.size - b.bytes.size) + 2 +
-          (alu64ri32 .add x64Cu (Int32.ofInt refund)).length) := by
-        rw [h3.rip_eq, h2'.rip_eq, addr_add_add]
-      exact (jmp_either_rel8_or_rel32_spec a.profile s3 base _ _ _ _ hload3 hrip3 h3.tf_false
-        (hload3 _ hj).1 (by omega) hJlt hJmp).mono
-        (fun s4 h4 => ⟨s1, s2, s3, ⟨hf1, hload1, hsim1⟩, h2', h3, h4⟩)
-    obtain ⟨mt, hstep, s1, s2, s3, ⟨hf1, hload1, hsim1⟩, h2, h3, h4⟩ :=
-      a.of_execSteps exec ms.2
-    have hgpr : mt.1.cpu.gpr = s1.cpu.gpr.set x64Cu (s1.cpu.gpr.get x64Cu +
-        (Int32.ofInt refund).toBitVec.signExtend 64) := by
-      rw [h4.gprs_eq, h3.gprs_eq, h2.gprs_eq]
-      rfl
-    have hsim : X64SimRel st.vm mt.1 :=
-      ⟨h4.tf_false, hsim1.2.1, fun i => by
-        rw [hgpr, gprs_get_set_ne _ (hostReg_ne_x64Cu i).symm]; exact hsim1.2.2 i⟩
-    have hmeter : mt.1.cpu.gpr.get x64Cu = (st.vm.cu - 1).toBitVec - BitVec.ofNat 64 0 := by
-      rw [hgpr, gprs_get_set_self, hf1.gpr x64Cu (by decide), hrel.2,
-        int32_ofNat_lt31_sext64 refund hrefund, cu_refund_step st.vm.cu refund,
-        BitVec.sub_add_cancel]
-      simp
-    have hall := (h2.trans h3).trans h4
-    have hfr : X64Frame a.profile.feat defaultZoneMap hotMask 0 s1 mt.1 :=
-      x64Frame_of_stateAt_mask hall (fun r hr => by
-        rw [h3.gprs_eq, h2.gprs_eq]
-        exact gprs_get_set_ne _ (hotMask_ne_cu r hr) _) (by decide)
-    exact ⟨_, mt, _, guest, rfl, rfl, rfl, rfl, hstep, ⟨x64SimRel_of_regs hsim rfl, hmeter⟩,
-      ⟨h4.rip_eq, loadedX64_of_same_mem_pkru hload1 (by rw [hall.proc_eq]) hall.pkru_eq⟩,
-      (hf1.trans hfr).weaken (by decide) (by decide), rfl, rfl, rfl⟩
-
-/-- **A conditional exit with a non-zero refund at the bytes `emitX64Op` emits for it**
-    without a redirect, for any spill flags and slow-window mode. The refund is the block
-    debit left after the slot; `boundOffset` is the offset the emitter read for the target. -/
-theorem sim_emitX64Op_jcc_refund (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
-    {ms : X64Arch.MachineState} {op : IrOpView} {cond : JmpCond} {off : Int16}
-    {cmp : CodeBuf → CodeBuf} {tkn : VmState → Bool}
-    (hjcc : JccOp op cond off cmp tkn)
-    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hop : ir.getSlot st.vm.pc = op)
-    (hne : bmax - min bmax (cuB + 1) ≠ 0) (hrefund : bmax - min bmax (cuB + 1) < 2 ^ 31)
-    (hfar : shortBackEdge
-      (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off)))
-      (emitAlu64ri32 (emitJccRel8 (cmp b) (invertCond (jmpCondToX64 cond)) 0) .add x64Cu
-        (Int32.ofInt (bmax - min bmax (cuB + 1) : Nat))).bytes.size = false)
-    (hrel : X64Boundary ms.1 st (bmax - min bmax (cuB + 1) + 1))
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow none).cb cb)
-    (htid : (resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off)).toNat < offs.size)
-    (hbound : offs[(resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off)).toNat]!.toNat ≤
-      cb.bytes.size)
-    (hsize : cb.bytes.size < 2 ^ 31)
-    (hj : x64RemapOff cb offs
-        offs[(resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off)).toNat]!.toNat <
-      (finalizeX64CodeBuf cb offs ptid).1.size)
-    (hnext : x64RemapOff cb offs
-        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow none).cb.bytes.size <
-      (finalizeX64CodeBuf cb offs ptid).1.size)
-    (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms
-      (if tkn st.vm then 0 else bmax - min bmax (cuB + 1))
-      (if tkn st.vm then jumpTargetPc st.vm.pc off else st.vm.pc + 1)
-      (if tkn st.vm then x64RemapOff cb offs
-          offs[(resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off)).toNat]!.toNat
-       else x64RemapOff cb offs
-        (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow none).cb.bytes.size) := by
-  rw [emitX64Op_jcc_none_bound hjcc] at ext hnext ⊢
-  exact sim_jcc_refund_far a base hjcc hcu hpc hcold hop hne hrefund hfar hrel hw wf ext htid
-    hbound hsize hj hnext hat
 
 /-! ## 64-bit `div` and `mod` by an immediate that is zero -/
 
@@ -1346,9 +1153,9 @@ theorem guest_alu64Imm_trap {ir : PackedIrProg} {sys : SyscallHandler} {st : Pac
   rfl
 
 theorem emitX64Op_alu64Imm_trap {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks}
-    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {bmax cuB : Nat}
+    {b : CodeBuf} {pc : Nat} {aop : AluOp} {dst : Sbpf.Reg} {imm : Int32} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} (ht : ¬ NoTrap aop) :
-    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Imm aop dst imm) bmax cuB w0 w1 slow redirect).cb =
+    (emitX64Op ir plan ⟨tk, b⟩ pc (.alu64Imm aop dst imm) paid cuB w0 w1 slow redirect).cb =
       emitX64Alu64ImmToBuf ir.version b aop dst imm
         (tk.targetOffs.size + tk.targets.skip).toUInt32
         ((tk.targetOffs.push 0).size + tk.targets.skip).toUInt32 w0 w1 := by
@@ -1368,8 +1175,8 @@ theorem alu64ImmToBuf_zero (ver : Version) (b : CodeBuf) {aop : AluOp}
     emits for it**: one jump to the first byte of the divide-by-zero stub with every register
     as before, and the guest halts with `FAULT_DIV_BY_ZERO`. -/
 theorem trap_emitX64Op_alu64Imm_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp}
     {d : Fin 10} {imm : Int32} (hdm : aop = .div ∨ aop = .mod)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -1377,7 +1184,7 @@ theorem trap_emitX64Op_alu64Imm_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf
     (hz : (if ir.version.enablePqr then zext32 (sext32To64 imm) else sext32To64 imm) = 0)
     (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1
       slow redirect).cb cb)
     (htid : (tk.targetOffs.size + tk.targets.skip).toUInt32.toNat < offs.size)
     (hbound : offs[(tk.targetOffs.size + tk.targets.skip).toUInt32.toNat]!.toNat ≤
@@ -1434,8 +1241,6 @@ theorem trap_emitX64Op_alu64Imm_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf
 #trjitt_verify_axioms branchRefund_far
 #trjitt_verify_axioms refundExit_final
 #trjitt_verify_axioms emitX64Op_jcc_none_bound
-#trjitt_verify_axioms sim_jcc_refund_far
-#trjitt_verify_axioms sim_emitX64Op_jcc_refund
 #trjitt_verify_axioms jmpFixed_final
 #trjitt_verify_axioms trap_emitX64Op_alu64Imm_zero
 #trjitt_verify_axioms FixedSpan.trans

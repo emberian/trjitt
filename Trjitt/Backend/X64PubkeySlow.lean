@@ -88,7 +88,7 @@ def PkTrap (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (HL : HostLayout)
     (L : X64Site) (top : Nat) (img : ByteArray) (ir : PackedIrProg)
     (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (i : Nat) (addr : UInt64)
-    (refund F : Nat) : Prop :=
+    (refund : Int) (F : Nat) : Prop :=
   let vm' := loadFaultVm cfg
     { st.vm with cu := st.vm.cu - Int64.ofInt (i + 1 : Nat), pc := st.vm.pc + i } .b8 addr
   ((stepPackedIr ir sys st = .halt .accessViolation vm' ∧ i = 0) ∨
@@ -142,7 +142,7 @@ theorem side_words {wf : WinFact} {ws : UInt8} {off : Int} {δ : Nat} {x : Nat �
 theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSide}
     {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32}
     {offA offB : Int16} {dA dB : UInt16} {wfA wfB : WinFact} {av : Nat → UInt32}
-    {diff cont tgt target : UInt32} {bmax cuB : Nat}
+    {diff cont tgt target : UInt32} {n : Int}
     (hsp : (span == 0) = false)
     (hop : ir.getSlot st.vm.pc = .macroOp .pubkeyEqBranch span cuT cuA wsA wsB r2 r3 a0 a1)
     (hinA : ir.getSlot (st.vm.pc + 3) = .fastWinLoad wa .b8 ta wfA.baseReg offA dA)
@@ -157,16 +157,11 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) : Nat) ≤ st.vm.cu.toInt)
     (h13 : 13 ≤ max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA))
-    (hbmax : bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
-      max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) < 2 ^ 31)
-    (hdebit : cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) ≤ bmax)
-    (hrel : X64Boundary ms.1 st (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT)
-      (Ir.decodeMacroCu cuA)) + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
+    (hrel : X64Boundary ms.1 st (n + (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) : Nat)))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (ext : X64Ext (slowPubkeyBuf b wfA.baseReg wfB.baseReg (pkOffA offA) (pkOffB offB) tl av diff
       (r2 != 0) (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuA)
-      (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
-        (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT))
+      (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT)
       cont tgt target) cb)
     (T : ∀ j, j < 8 → Targets env cb offs tid tl (av j))
     (ht : TargetOk cb offs tid tgt target) (hc : TargetOk cb offs tid cont 0)
@@ -174,8 +169,7 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     (hdiff : offs[diff.toNat]!.toNat = (slowPubkeyHead b wfA.baseReg wfB.baseReg (pkOffA offA)
       (pkOffB offB) tl av diff (r2 != 0)
       (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuA)
-      (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
-        (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT))
+      (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT)
       cont tgt target).bytes.size)
     (hdin : x64RemapOff cb offs offs[diff.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
@@ -185,18 +179,18 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     (∃ tkn : Bool, SpanStep a (ReplayEff ver ir.cfg a.profile.feat env HL L top) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA)
-      (if tkn then 0 else bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)))
+      n
       (if tkn then pkTarget st.vm.pc span a1 else st.vm.pc + span.toNat)
       (if tkn then x64RemapOff cb offs offs[tgt.toNat]!.toNat
        else if r2 != 0 then x64RemapOff cb offs offs[cont.toNat]!.toNat
        else x64RemapOff cb offs (slowPubkeyBuf b wfA.baseReg wfB.baseReg (pkOffA offA) (pkOffB offB) tl av diff
           (r2 != 0) (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuA)
-          (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
-            (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT))
+          (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT)
           cont tgt target).bytes.size)) ∨
     ∃ j, j < 8 ∧ PkTrap a H ir.cfg HL L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (pkIdx j) (pkAddr (st.vm.getReg wfA.baseReg + sextInt64 (offA.toInt - 8))
-        (st.vm.getReg wfB.baseReg + sextInt64 offB.toInt) j) (pkRefund bmax cuB j)
+        (st.vm.getReg wfB.baseReg + sextInt64 offB.toInt) j)
+      (n + (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) : Nat) - (pkIdx j + 1 : Nat))
       (x64RemapOff cb offs offs[(av j).toNat]!.toNat) := by
   have hct := macroCu_lt cuT
   have hca := macroCu_lt cuA
@@ -204,7 +198,6 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
   have hmA := Nat.le_max_right (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)
   have hpos := fun t => macroCost_pos cuT cuA t
   generalize hmx : max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) = mx at *
-  generalize hex : bmax - min bmax (cuB + mx) = ex at *
   -- the layout
   have hszb := ext.bytes.1
   have hcb := wf.sizeLt
@@ -216,11 +209,11 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
   generalize hcj : emitJccFixup c0 .ne diff = cj at ext hszb hdiff ⊢
   have g1 : X64DriverWalk.Grew c0 cj := by rw [← hcj]; infer_instance
   generalize hce : pkEqArm cj (r2 != 0) (mx - Ir.decodeMacroCu cuA)
-    (ex + (mx - Ir.decodeMacroCu cuT)) cont tgt target = ce at ext hszb hdiff ⊢
+    (mx - Ir.decodeMacroCu cuT) cont tgt target = ce at ext hszb hdiff ⊢
   have g2 : X64DriverWalk.Grew cj ce := by
     rw [← hce]; unfold pkEqArm addMeter; infer_instance
   have g3 : X64DriverWalk.Grew ce (pkDiffArm ce (r2 != 0) (mx - Ir.decodeMacroCu cuA)
-      (ex + (mx - Ir.decodeMacroCu cuT)) tgt target) := by
+      (mx - Ir.decodeMacroCu cuT) tgt target) := by
     unfold pkDiffArm addMeter; infer_instance
   have l1 := g1.le; have l2 := g2.le; have l3 := g3.le
   have w0 := (g0.ext (by omega) hw).2
@@ -263,8 +256,9 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
         exact .inr ⟨_, guest⟩
       · rw [h0, ite_eq_left rfl] at guest
         exact .inl ⟨guest, beq_iff_eq.mp h0⟩
-    · rw [hrel2.2, show ex + mx = pkRefund bmax cuB j + (pkIdx j + 1) by unfold pkRefund; omega]
-      exact cu_span_step st.vm.cu _ _
+    · rw [hrel2.2]
+      exact (congrArg (fun z => st.vm.cu.toBitVec - BitVec.ofInt 64 z) (show n + (mx : Int) = n + mx - (pkIdx j + 1 : Nat) + (pkIdx j + 1 : Nat)
+        by omega)).trans (cu_debit_steps st.vm.cu _ (pkIdx j + 1))
   -- the branch
   left
   let x := fun i => pkWord st.vm.mem ir.cfg (st.vm.getReg wfA.baseReg + sextInt64 (offA.toInt - 8))
@@ -295,17 +289,16 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     (by rw [hdiff]; exact ye.bytes.1) hdin
   rw [hcj, hdiff] at run2
   -- the end of the slot, from any run after the loads that moves only the meter
-  have fin : ∀ {k off' n' next back c : Nat} {G : Gprs},
+  have fin : ∀ {k off' : Nat} {next back c : Nat} {G : Gprs},
       X64RunKit.Run a.profile env.code.base m1.1 k off' G →
       (∀ r, r ≠ x64Cu → G.get r = m1.1.cpu.gpr.get r) →
-      G.get x64Cu = m1.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 back → back ≤ ex + mx - c → c ≤ mx →
-      n' = ex + mx - c - back →
+      G.get x64Cu = m1.1.cpu.gpr.get x64Cu + BitVec.ofNat 64 back → back + c = mx →
       (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA) = c →
       (if tkn then pkTarget st.vm.pc span a1
         else st.vm.pc + (if false then 1 else span.toNat)) = next →
       SpanStep a (ReplayEff ver ir.cfg a.profile.feat env HL L top) env.code.base
-        (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n' next off' := by
-    intro k off' n' next back c G hrun hG hcuG hback hc hn hcost' hnext'
+        (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n next off' := by
+    intro k off' next back c G hrun hG hcuG hback hcost' hnext'
     rw [hcost', hnext'] at gstep
     obtain ⟨mt, run3, h2⟩ := a.of_execSteps hrun m1.2
     have hmem : mt.1.proc.mm.mem = m1.1.proc.mm.mem := by rw [h2.proc_eq]
@@ -316,9 +309,8 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
       ⟨h2.rip_eq, loadedX64_of_same_mem_pkru hat1.2 hmem h2.pkru_eq⟩, ?_, ?_, ?_⟩
     · rw [hgp _ (hostReg_ne_x64Cu i)]
       exact hrel1.1.2.2 i
-    · rw [h2.gprs_eq, hcuG, hrel1.2, show ex + mx = ex + mx - c + c by omega,
-        X64OpSimLatch.meter_back st.vm.cu c (ex + mx - c) back hback, hn]
-      rfl
+    · rw [h2.gprs_eq, hcuG, hrel1.2, show n + (mx : Int) = n + back + c by omega]
+      exact (X64OpSimLatch.meter_back st.vm.cu c (n + back) back).trans (by rw [Int.add_sub_cancel]; rfl)
     · refine hI1.sameMem hmem h2.pkru_eq (hgp _ (by decide)) (hgp _ (by decide)) (h2.ac_eq.trans hp1.ac) ?_
         (by rw [h2.thread_eq]; exact hp1.shstk) rfl rfl rfl
       exact (congrArg Prod.snd h2.acdf_eq).trans hI1.df
@@ -337,16 +329,16 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     simp only [Bool.false_eq_true, ↓reduceIte] at run2 fin ⊢
     obtain ⟨k3, G3, run3, hG3, hc3⟩ := addMeter_run (offs := offs) (tid := tid) w2 wf ext hat1.2
       (by omega) run2
-    exact fin (back := mx - Ir.decodeMacroCu cuA) run3 hG3 hc3 (by omega) hmA (by omega) rfl rfl
+    exact fin (back := mx - Ir.decodeMacroCu cuA) run3 hG3 hc3 (by omega) rfl rfl
   · -- `jeq`, equal keys
     simp only [Bool.false_eq_true, ↓reduceIte] at run2 fin ⊢
     obtain ⟨k3, G3, run3, hG3, hc3⟩ := localJmp_run run2 hat1.2 w1 wf
       (by rw [← hce] at ye; exact ye) (by omega) hsize ht
-    exact fin (back := ex + (mx - Ir.decodeMacroCu cuT)) run3 hG3 hc3 (by omega) hmT (by omega) rfl rfl
+    exact fin (back := mx - Ir.decodeMacroCu cuT) run3 hG3 hc3 (by omega) rfl rfl
   · -- `jne`, different keys
     simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte] at run2 fin ⊢
     obtain ⟨k3, G3, run3, hG3, hc3⟩ := localJmp_run run2 hat1.2 w2 wf ext (by omega) hsize ht
-    exact fin (back := ex + (mx - Ir.decodeMacroCu cuT)) run3 hG3 hc3 (by omega) hmT (by omega) rfl rfl
+    exact fin (back := mx - Ir.decodeMacroCu cuT) run3 hG3 hc3 (by omega) rfl rfl
   · -- `jne`, equal keys
     simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at run2 fin ⊢
     have ye' : X64Ext (emitJmpFixup (addMeter cj (mx - Ir.decodeMacroCu cuA)) cont) cb := by
@@ -361,7 +353,7 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     obtain ⟨k3, G3, run3, hG3, hc3⟩ := addMeter_run (offs := offs) (tid := tid) w1 wf
       ((gj.ext (by omega) wm).1.trans ye') hat1.2 (by omega) run2
     exact fin (back := mx - Ir.decodeMacroCu cuA) (jmpFixup_run run3 hat1.2 wm wf ye' hsize hc) hG3 hc3
-      (by omega) hmA (by omega) rfl rfl
+      (by omega) rfl rfl
 
 end Slot
 

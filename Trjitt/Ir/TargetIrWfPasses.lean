@@ -2,6 +2,7 @@ import Trjitt.Ir.MacroTails
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWf
+import Trjitt.Ir.OptPreset
 import Trjitt.Ir.MacroTails
 import Trjitt.VerifierPasses
 
@@ -199,11 +200,26 @@ theorem scan_marks (p : PackedIrProg) : ∀ (n pc : Nat) (bs : BitSet) {out : Bi
     · subst e; exact r1 _ (s4 h3 h4)
     · exact r2 q (by omega) (by omega) h3 (s2 ▸ h4)
 
-theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.specialize.run p) p := by
+/-- More block starts keep the calls. -/
+theorem KeepsCalls.of_more (p : PackedIrProg) (bs : BitSet) (h : ∀ i, p.leaders.test i = true → bs.test i = true) : KeepsCalls { p with leaders := bs } p := by
   refine ⟨rfl, fun _ _ _ => rfl, fun _ T => ?_⟩
-  have key : DirectEntries.landingSet p = p.leaders ∨ ∃ bs, DirectEntries.scan p p.numSlots 0 (BitSet.empty p.numSlots) = some bs ∧
-      DirectEntries.landingSet p = (bs.set 0).set p.entryPc := by
-    unfold DirectEntries.landingSet
+  have after : ∀ q, afterB p q = true → afterB { p with leaders := bs } q = true := fun q hq => by
+    unfold afterB at hq ⊢
+    exact Bool.or_eq_true_iff.mpr ((Bool.or_eq_true_iff.mp hq).imp_right (h q))
+  refine ⟨fun pc hpc hs => T.walk pc hpc (hs.congr fun _ _ => rfl), fun q hq hc => after _ (T.calls q hq hc), fun pc hpc he i hi => ?_, T.sys⟩
+  have hw := T.words pc hpc he i hi
+  cases i with
+  | callImm t => exact Bool.and_eq_true_iff.mpr ((Bool.and_eq_true_iff.mp hw).imp_right (after _))
+  | callReg | callSyscall => exact after _ hw
+  | _ => exact hw
+
+theorem splitBlocks_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.splitBlocks.run p) p := .of_more p _ fun _ => DirectEntries.splitSet_mono p _
+
+theorem entrySet_calls (p : PackedIrProg) : KeepsCalls { p with leaders := DirectEntries.entrySet p } p := by
+  refine ⟨rfl, fun _ _ _ => rfl, fun _ T => ?_⟩
+  have key : DirectEntries.entrySet p = p.leaders ∨ ∃ bs, DirectEntries.scan p p.numSlots 0 (BitSet.empty p.numSlots) = some bs ∧
+      DirectEntries.entrySet p = (bs.set 0).set p.entryPc := by
+    unfold DirectEntries.entrySet
     split
     · split
       · rename_i bs he
@@ -213,16 +229,14 @@ theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.speci
       · exact .inl rfl
     · exact .inl rfl
   rcases key with h | ⟨bs, hs, h⟩
-  · have : DirectEntries.specialize.run p = p := by
-      show { p with leaders := DirectEntries.landingSet p } = p
-      rw [h]
+  · have : { p with leaders := DirectEntries.entrySet p } = p := by rw [h]
     rw [this]; exact T
-  have after : ∀ q, q < p.numSlots → (p.getSlot q).isCall = true → afterB (DirectEntries.specialize.run p) (q + 1) = true := fun q hq hc => by
+  have after : ∀ q, q < p.numSlots → (p.getSlot q).isCall = true → afterB ({ p with leaders := DirectEntries.entrySet p }) (q + 1) = true := fun q hq hc => by
     unfold afterB
     by_cases e : q + 1 = p.numSlots
-    · rw [show decide (q + 1 = (DirectEntries.specialize.run p).numSlots) = true from decide_eq_true e]; rfl
-    · have : (DirectEntries.specialize.run p).isLeader (q + 1) = true := by
-        show (DirectEntries.landingSet p).test (q + 1) = true
+    · dsimp only; rw [decide_eq_true e]; rfl
+    · have : ({ p with leaders := DirectEntries.entrySet p }).isLeader (q + 1) = true := by
+        show (DirectEntries.entrySet p).test (q + 1) = true
         rw [h]
         refine BitSet.test_set_mono _ _ _ (BitSet.test_set_mono _ _ _ ((scan_marks p _ _ _ hs).2 q (Nat.zero_le _) (by omega) hc ?_))
         show _ < (zeroByteArray _).size
@@ -243,6 +257,9 @@ theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.speci
     rw [(Bool.and_eq_true_iff.mp hw).1, Bool.true_and]; exact after pc hpc (by rw [ha]; rfl)
   | callReg | callSyscall => exact after pc hpc (by rw [ha]; rfl)
   | _ => exact hw
+
+theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.specialize.run p) p :=
+  (KeepsCalls.of_more { p with leaders := DirectEntries.entrySet p } (DirectEntries.landingSet p) fun _ => DirectEntries.splitSet_mono p _).trans (entrySet_calls p)
 
 theorem intrinsicCollapseCore_calls (p : PackedIrProg) :
     KeepsCalls (IntrinsicCollapse.intrinsicCollapsePass.run p) p :=
@@ -348,6 +365,10 @@ theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) (hn
     (by rw [optimizePackedQuick.entryPc_eq]; exact (optimizePackedQuick_flow p _ h.entryLt).empty)
     (optimizePackedQuick_heads p h.toPackedIrWf)
 
+theorem splitBlocks_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) : TargetIrWf (DirectEntries.splitBlocks.run p) :=
+  h.of_pass ⟨rfl, rfl, rfl, rfl⟩ (DirectEntries.splitBlocks.wf p h.toPackedIrWf) (fun q hq => h.operands q hq)
+    (fun q hq => ⟨h.tails q hq, h.fits q hq⟩) h.frames (splitBlocks_calls p) rfl (splitBlocks_heads p h.toPackedIrWf)
+
 /-- The full pipeline preserves `TargetIrWf` of a program with nothing fused. -/
 theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) (hn : Fresh p) :
     TargetIrWf (optimizePackedFusedFull.run p) :=
@@ -357,6 +378,21 @@ theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p)
     (optimizePackedFusedFull_calls p h.toPackedIrWf)
     (by rw [optimizePackedFusedFull.entryPc_eq]; exact optimizePackedFusedFull_empty p h.toPackedIrWf h.entryLt)
     (optimizePackedFusedFull_heads p h.toPackedIrWf h.numSlots_lt)
+
+/-- **What a host can choose is `TargetIrWf`**, for a program with nothing fused. -/
+theorem optPreset_targetIrWf (o : OptPreset) (p : PackedIrProg) (h : TargetIrWf p) (hn : Fresh p) : TargetIrWf (o.pass.run p) := by
+  cases o with
+  | full => exact optimizePackedFusedFull_targetIrWf p h hn
+  | quick => exact optimizePackedQuick_targetIrWf _ (splitBlocks_targetIrWf p h) fun q hq => hn q hq
+
+/-- Either pipeline keeps the header. -/
+theorem OptPreset.header (o : OptPreset) (p : PackedIrProg) : SameHeader (o.pass.run p) p ∧ (o.pass.run p).entryPc = p.entryPc := by
+  refine ⟨?_, o.pass.entryPc_eq p⟩
+  cases o with
+  | full => exact optimizePackedFusedFull_header p
+  | quick =>
+    have hh := SameHeader.of_hdr (optimizePackedQuick_hdr (DirectEntries.splitBlocks.run p))
+    exact ⟨hh.1, hh.2.1, hh.2.2.1, hh.2.2.2⟩
 
 /-! ## 4. Lifted verified programs -/
 
@@ -418,8 +454,7 @@ theorem verifyProgram_targetIrWf (ver : Version) (text : ByteArray) (entryPc : N
 
 #trjitt_verify_axioms optimizePackedQuick_calls
 #trjitt_verify_axioms optimizePackedFusedFull_calls
-#trjitt_verify_axioms optimizePackedQuick_targetIrWf
-#trjitt_verify_axioms optimizePackedFusedFull_targetIrWf
+#trjitt_verify_axioms optPreset_targetIrWf
 #trjitt_verify_axioms verifyProgramWithConfig_targetIrWf
 #trjitt_verify_axioms verifyProgram_targetIrWf
 

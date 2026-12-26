@@ -46,11 +46,11 @@ theorem asBytes_length (bs : List UInt8) : (asBytes bs).length = bs.length := by
 /-- The `translateStore` label: the fast path, then the helper up to its refresh call, the call, and
     the rest of the helper. -/
 def storeItems (refTgt : UInt32) : List Item :=
-  [.ins (asBytes (extFastBytes true)), .ins (asBytes (storeHelperBytes.take 566)), .rel [0xE8#8] refTgt,
-    .ins (asBytes (storeHelperBytes.drop 571))]
+  [.ins (asBytes (extFastBytes true)), .ins (asBytes (storeHelperBytes.take 574)), .rel [0xE8#8] refTgt,
+    .ins (asBytes (storeHelperBytes.drop 579))]
 
 theorem storeHelperBytes_split :
-    storeHelperBytes = storeHelperBytes.take 566 ++ ([0xE8, 0, 0, 0, 0] ++ storeHelperBytes.drop 571) := by
+    storeHelperBytes = storeHelperBytes.take 574 ++ ([0xE8, 0, 0, 0, 0] ++ storeHelperBytes.drop 579) := by
   decide +kernel
 
 theorem storeTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
@@ -70,7 +70,7 @@ theorem storeTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (ref
     conv => lhs; rw [storeHelperBytes_split]
     rfl
   · rw [storeHelper_fixups ver cfg _ refTgt hg, h2, h1, CodeBuf.pushBytes_size, Array.toList_push]
-    have l : (storeHelperBytes.take 566).length = 566 := by decide +kernel
+    have l : (storeHelperBytes.take 574).length = 574 := by decide +kernel
     simp only [storeItems, relocs, asBytes_length, l, List.length_cons, List.length_nil, storeHelperCallSlot]
 
 /-- The items in an image place the fast path and the helper, the refresh call resolved. -/
@@ -78,16 +78,16 @@ theorem storeAt_of_items {img : ByteArray} {land : UInt32 → Nat} {off : Nat} {
     (h : ItemsAt img land off (storeItems refTgt)) :
     ExtFastAt true img off ∧
       StoreHelperAt img (off + (extFastBytes true).length)
-        (rel32Disp (off + (extFastBytes true).length + 571) (land refTgt)) := by
-  have l1 : (storeHelperBytes.take 566).length = 566 := by decide +kernel
-  have l2 : (storeHelperBytes.drop 571).length = 57 := by decide +kernel
+        (rel32Disp (off + (extFastBytes true).length + 579) (land refTgt)) := by
+  have l1 : (storeHelperBytes.take 574).length = 574 := by decide +kernel
+  have l2 : (storeHelperBytes.drop 579).length = 57 := by decide +kernel
   simp only [storeItems, ItemsAt, asBytes_map, asBytes_length, l1, List.length_cons, List.length_nil,
     and_true] at h
   obtain ⟨h1, h2, h3, h4⟩ := h
   refine ⟨h1, ?_⟩
   generalize off + (extFastBytes true).length = o at h2 h3 h4 ⊢
-  have e3 : (([0xE8#8] ++ le32i (rel32Disp (o + 566 + (0 + 1) + 4) (land refTgt))) : List Byte).map byteToU8 =
-      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + 571) (land refTgt)) := by
+  have e3 : (([0xE8#8] ++ le32i (rel32Disp (o + 574 + (0 + 1) + 4) (land refTgt))) : List Byte).map byteToU8 =
+      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + 579) (land refTgt)) := by
     rw [List.map_append, le32i_map_byteToU8_eq]; rfl
   rw [e3] at h3
   obtain ⟨c1, c2⟩ := X64StoreFault.sliceAt_append h3
@@ -97,28 +97,28 @@ theorem storeAt_of_items {img : ByteArray} {land : UInt32 → Nat} {off : Nat} {
   refine ⟨by rw [hl]; omega, fun k hk hs => ?_, c2⟩
   rw [hl] at hk
   unfold storeHelperCallSlot at hs
-  rcases Nat.lt_or_ge k 566 with h | h
+  rcases Nat.lt_or_ge k 574 with h | h
   · rw [h2.2 k (by rw [l1]; exact h), List.getElem_take]
   · rcases Nat.eq_or_lt_of_le h with rfl | h
     · have := c1.2 0 (by decide)
       rw [Nat.add_zero] at this
       rw [this]
-      exact (by decide +kernel : (0xE8 : UInt8) = storeHelperBytes[566]'(by decide +kernel))
-    · obtain ⟨j, rfl⟩ : ∃ j, k = 571 + j := ⟨k - 571, by omega⟩
+      exact (by decide +kernel : (0xE8 : UInt8) = storeHelperBytes[574]'(by decide +kernel))
+    · obtain ⟨j, rfl⟩ : ∃ j, k = 579 + j := ⟨k - 579, by omega⟩
       have := h4.2 j (by rw [l2]; omega)
-      rw [show o + (571 + j) = o + 566 + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
+      rw [show o + (579 + j) = o + 574 + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
 
 /-- The `translateLoad` label: the fast path, then the helper up to its refresh call, the call, and
     the rest of the helper. -/
 def loadItems (lower : Bool) (refTgt : UInt32) : List Item :=
-  let cOff := loadExtOff lower + 480
+  let cOff := loadExtOff lower + 488
   [.ins (asBytes (extFastBytes false)), .ins (asBytes ((loadHelperBytes lower).take cOff)),
     .rel [0xE8#8] refTgt, .ins (asBytes ((loadHelperBytes lower).drop (cOff + 5)))]
 
 theorem loadHelperBytes_split (lower : Bool) :
     loadHelperBytes lower =
-      (loadHelperBytes lower).take (loadExtOff lower + 480) ++
-        ([0xE8, 0, 0, 0, 0] ++ (loadHelperBytes lower).drop (loadExtOff lower + 485)) := by
+      (loadHelperBytes lower).take (loadExtOff lower + 488) ++
+        ([0xE8, 0, 0, 0, 0] ++ (loadHelperBytes lower).drop (loadExtOff lower + 493)) := by
   cases lower <;> decide +kernel
 
 theorem loadTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
@@ -141,24 +141,24 @@ theorem loadTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refT
     rfl
   · rw [loadHelper_fixups ver cfg _ refTgt hgap, h2, h1, CodeBuf.pushBytes_size, Array.toList_push]
     have l : ((loadHelperBytes ver.lowerRodataVaddr).take
-        (loadExtOff ver.lowerRodataVaddr + 480)).length =
-        loadExtOff ver.lowerRodataVaddr + 480 := by
+        (loadExtOff ver.lowerRodataVaddr + 488)).length =
+        loadExtOff ver.lowerRodataVaddr + 488 := by
       cases ver.lowerRodataVaddr <;> decide +kernel
     simp only [loadItems, relocs, asBytes_length, l, List.length_cons, List.length_nil,
       loadHelperCallSlot]
     rw [show b.bytes.size + (extFastBytes false).length +
-        (loadExtOff ver.lowerRodataVaddr + 480) + (0 + 1) =
+        (loadExtOff ver.lowerRodataVaddr + 488) + (0 + 1) =
       b.bytes.size + (extFastBytes false).length +
-        (loadExtOff ver.lowerRodataVaddr + 481) by omega]
+        (loadExtOff ver.lowerRodataVaddr + 489) by omega]
 
 /-- The items in an image place the fast path and the load helper, the refresh call resolved. -/
 theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat} {off : Nat}
     {refTgt : UInt32} (h : ItemsAt img land off (loadItems lower refTgt)) :
     LoadTargetAt lower img off
-      (rel32Disp (off + (extFastBytes false).length + (loadExtOff lower + 485)) (land refTgt)) := by
-  have l1 : ((loadHelperBytes lower).take (loadExtOff lower + 480)).length =
-      loadExtOff lower + 480 := by cases lower <;> decide +kernel
-  have l2 : ((loadHelperBytes lower).drop (loadExtOff lower + 485)).length = 57 := by
+      (rel32Disp (off + (extFastBytes false).length + (loadExtOff lower + 493)) (land refTgt)) := by
+  have l1 : ((loadHelperBytes lower).take (loadExtOff lower + 488)).length =
+      loadExtOff lower + 488 := by cases lower <;> decide +kernel
+  have l2 : ((loadHelperBytes lower).drop (loadExtOff lower + 493)).length = 57 := by
     cases lower <;> decide +kernel
   simp only [loadItems, ItemsAt, asBytes_map, asBytes_length, l1, List.length_cons,
     List.length_nil, and_true] at h
@@ -166,11 +166,11 @@ theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat}
   refine ⟨h1, ?_⟩
   generalize off + (extFastBytes false).length = o at h2 h3 h4 ⊢
   have e3 : (([0xE8#8] ++ le32i
-      (rel32Disp (o + (loadExtOff lower + 480) + (0 + 1) + 4) (land refTgt))) : List Byte).map
+      (rel32Disp (o + (loadExtOff lower + 488) + (0 + 1) + 4) (land refTgt))) : List Byte).map
       byteToU8 =
-      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + (loadExtOff lower + 485)) (land refTgt)) := by
+      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + (loadExtOff lower + 493)) (land refTgt)) := by
     rw [List.map_append, le32i_map_byteToU8_eq]
-    rw [show o + (loadExtOff lower + 480) + (0 + 1) + 4 = o + (loadExtOff lower + 485) by omega]
+    rw [show o + (loadExtOff lower + 488) + (0 + 1) + 4 = o + (loadExtOff lower + 493) by omega]
     rfl
   rw [e3] at h3
   obtain ⟨c1, c2⟩ := X64StoreFault.sliceAt_append h3
@@ -180,19 +180,19 @@ theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat}
   refine ⟨by rw [hl]; omega, fun k hk hs => ?_, c2⟩
   rw [hl] at hk
   unfold loadHelperCallSlot at hs
-  rcases Nat.lt_or_ge k (loadExtOff lower + 480) with h | h
+  rcases Nat.lt_or_ge k (loadExtOff lower + 488) with h | h
   · rw [h2.2 k (by rw [l1]; exact h), List.getElem_take]
   · rcases Nat.eq_or_lt_of_le h with rfl | h
     · have := c1.2 0 (by decide)
       rw [Nat.add_zero] at this
       rw [this]
       cases lower
-      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes false)[loadExtOff false + 480]'(by decide +kernel))
-      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes true)[loadExtOff true + 480]'(by decide +kernel))
-    · obtain ⟨j, rfl⟩ : ∃ j, k = loadExtOff lower + 485 + j := ⟨k - (loadExtOff lower + 485), by omega⟩
+      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes false)[loadExtOff false + 488]'(by decide +kernel))
+      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes true)[loadExtOff true + 488]'(by decide +kernel))
+    · obtain ⟨j, rfl⟩ : ∃ j, k = loadExtOff lower + 493 + j := ⟨k - (loadExtOff lower + 493), by omega⟩
       have := h4.2 j (by rw [l2]; omega)
-      rw [show o + (loadExtOff lower + 485 + j) =
-        o + (loadExtOff lower + 480) + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
+      rw [show o + (loadExtOff lower + 493 + j) =
+        o + (loadExtOff lower + 488) + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
 
 /-! ## Both labels, for every entry state -/
 
@@ -264,7 +264,7 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
     {bRef : CodeBuf} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
     (hsz : img.size < 2 ^ 31)
     (hat : LoadTargetAt ver.lowerRodataVaddr img T
-      (rel32Disp (T + (extFastBytes false).length + (loadExtOff ver.lowerRodataVaddr + 485)) R))
+      (rel32Disp (T + (extFastBytes false).length + (loadExtOff ver.lowerRodataVaddr + 493)) R))
     (hR : R < img.size)
     (hem : EmittedAt bRef (emitRet (emitX64InitRegionTables ver cfg bRef rdi frameOffRoWinTbl
       frameOffWrWinTbl rsi)) img R) : LoadsAt a H cfg img T := by
@@ -281,7 +281,7 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
     · have hret := h1 top
       refine X64Arch.OReach.refl ⟨HL, res, hret, fun x => xmmLo_of_vec hvec x, rfl,
         hserv.frame hret.pkru hchk (fun _ => rfl) rfl, hm', fun htab =>
-          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, hout⟩
+          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, Or.inl hout⟩
       have h1' := (h1 env.stack.len).frames x
       have := hC.below
       have := hC.room
@@ -308,7 +308,7 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
       rintro s' ⟨HL', res, r1, rxmm, rflat, rserv, rm, rtab, rout⟩
       exact ⟨HL', res, returned_of_fall hf hE r1,
         fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rflat, rserv, rm,
-        fun htab => rtab (htab1 htab), rout⟩
+        fun htab => rtab (htab1 htab), by rw [hf.gpr] at rout; exact rout⟩
 
 /-- **The `translateStore` label** wherever its code and the refresh helper lie. -/
 theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -316,7 +316,7 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
     (hS : ServesFaults H) (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
     (hsz : img.size < 2 ^ 31) (hfast : ExtFastAt true img T)
     (hat : StoreHelperAt img (T + (extFastBytes true).length)
-      (rel32Disp (T + (extFastBytes true).length + 571) R))
+      (rel32Disp (T + (extFastBytes true).length + 579) R))
     (hR : R < img.size)
     (hem : EmittedAt bRef (emitRet (emitX64InitRegionTables ver cfg bRef rdi frameOffRoWinTbl frameOffWrWinTbl rsi))
       img R) : StoresAt a H cfg img T := by
@@ -325,7 +325,7 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
     hlen hfast hE hrip hrax hm)) ?_
   rintro s1 (⟨res, h1, -, h3⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
   · have hret := h1 top
-    refine X64Arch.OReach.refl ⟨HL, res, hret, h3, TablesHold.of_bytes hE.env hC.room hm h3.trans.mapped rfl rfl
+    refine X64Arch.OReach.refl ⟨HL, res, hret, .inl h3, TablesHold.of_bytes hE.env hC.room hm h3.trans.mapped rfl rfl
       (fun x hx => ?_) htab⟩
     have h1' := (h1 env.stack.len).frames x
     have := hC.below
@@ -349,7 +349,10 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
       hat hem (X64SlowExec.relDisp_add _ (by omega) (by omega)) hE1 (callbackReady_of_fall hf hE hC) hf.rip
       (by rw [hf.gpr]; exact hrax) hm1 hserv1 hS) ?_
     rintro s' ⟨HL', res, r1, r2, r3⟩
-    exact ⟨HL', res, returned_of_fall hf hE r1, ⟨r2.flat, fun _ => r2.serv hserv1, r2.trans⟩, r3 htab1⟩
+    refine ⟨HL', res, returned_of_fall hf hE r1, ?_, r3 htab1⟩
+    rcases r2 with r2 | r2
+    · exact .inl ⟨r2.flat, fun _ => r2.serv hserv1, r2.trans⟩
+    · exact .inr ⟨by have h := r2.low; rwa [hf.gpr] at h, r2.zero, r2.layout, fun _ => r2.serv hserv1, r2.mapped⟩
 
 /-! ## In a compiled program -/
 
@@ -392,11 +395,11 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv}
 
 /-- The window-table refresh of a compiled program. -/
 theorem compiled_refresh_emitted (h : DriverFits ir plan) :
-    EmittedAt (sOocPure ir (drvInp plan)).cb
-      (emitRet (emitX64InitRegionTables ir.version plan.cfg (sOocPure ir (drvInp plan)).cb rdi frameOffRoWinTbl
+    EmittedAt (sFaultShared ir (drvInp plan)).cb
+      (emitRet (emitX64InitRegionTables ir.version plan.cfg (sFaultShared ir (drvInp plan)).cb rdi frameOffRoWinTbl
         frameOffWrWinTbl rsi)) (compileX64 ir plan).code (finalAt ir plan (ir.numSlots + 18)) := by
   have L := compiled_refresh h
-  generalize (sOocPure ir (drvInp plan)).cb = b at L ⊢
+  generalize (sFaultShared ir (drvInp plan)).cb = b at L ⊢
   have hb := X64Adequacy.refreshHelper_bytes ir.version plan.cfg b
   unfold finalAt
   rw [L.offset]
@@ -455,7 +458,7 @@ theorem compiled_imageOk (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHa
   have hN' : N ≤ (compileX64CodeBuf ir plan).2.size := by
     rw [final_size]
     exact Nat.le_trans hN (t_oocPure ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _) h.small).reach.tab.size
-  have fixed : ∀ {k : Nat} {b b' : CodeBuf}, k < 20 → LabelAt ir plan (ir.numSlots + k) b b' →
+  have fixed : ∀ {k : Nat} {b b' : CodeBuf}, k < 21 → LabelAt ir plan (ir.numSlots + k) b b' →
       (ir.numSlots + k).toUInt32.toNat < (compileX64CodeBuf ir plan).2.size ∧
       (compileX64CodeBuf ir plan).2[(ir.numSlots + k).toUInt32.toNat]!.toNat ≤
         (compileX64CodeBuf ir plan).1.bytes.size ∧
@@ -466,13 +469,18 @@ theorem compiled_imageOk (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHa
       exact ⟨L.lt, L.valid.1, L.inside⟩
   have hl := compiled_loadsAt (H := H) h (hcfg ▸ hgap) hlen hsz
   have hs := compiled_storesAt h hS (hcfg ▸ hgap) hlen hsz
-  rw [hcfg, ← land_fixed h (by decide)] at hl hs
+  rw [hcfg, ← land_fixed h (k := 1) (by decide)] at hl
+  rw [hcfg, ← land_fixed h (k := 2) (by decide)] at hs
   exact
     { wf := wf_compiled h
       ids := hN'
       id32 := Nat.le_trans hN' (Nat.le_of_lt h.ids)
-      bound := fun i h1 h2 => ⟨(compiled_valid h i (Nat.lt_of_lt_of_le h2 hN')).1,
-        inside_early h (Nat.lt_of_lt_of_le h2 hN) (not_at_ge (by decide) (by unfold fixedIds at h1; omega))⟩
+      bound := fun i h1 h2 =>
+        have hFtoFS : (sOocPure ir (drvInp plan)).targetOffs.size ≤ (sFaultShared ir (drvInp plan)).targetOffs.size := by
+          have hf := fixedIds_lt h; have hk := skip_fault ir (drvInp plan)
+          exact Nat.le_trans (r_epilogue ir _ hf hk).tab.size (r_faultShared ir _ hf hk).tab.size
+        ⟨(compiled_valid h i (Nat.lt_of_lt_of_le h2 hN')).1,
+          inside_early h (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le h2 hN) hFtoFS) (not_at_ge (by decide) (by unfold fixedIds at h1; omega))⟩
       buf := h.bytes
       len := hlen
       size := hsz

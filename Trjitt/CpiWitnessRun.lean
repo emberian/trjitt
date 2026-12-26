@@ -145,13 +145,14 @@ theorem own_kept (h : UInt32) (vm : VmState) :
   rw [ite_eq_right h4]; exact ⟨rfl, rfl⟩
 
 theorem own_target : TargetSyscallWf own := by
-  refine ⟨fun h vm vm' hr e => ?_, fun {h vm vm'} e => ?_, fun {h vm code vm'} _ e => ?_, fun {h vm vm'} _ e => ?_, fun {h vm vm'} e => ?_⟩ <;>
+  refine ⟨fun h vm vm' hr e => ?_, fun {h vm vm'} e => ?_, fun {h vm code vm'} _ e => ?_, fun {h vm vm'} _ e => ?_, fun {h vm vm'} e => ?_, fun {h vm vm'} e hu => ?_⟩ <;>
     have k := own_kept h vm <;> rw [e] at k
   · exact ⟨by unfold RegsWf; rw [k.1.size]; exact hr, k.1.pc, k.1.frames⟩
   · exact k.1.fp
   · rw [k.2]
   · show vm'.mem.rodata.vaddr = _; rw [k.1.mem.rodata]
   · exact ⟨(k.1.mem.flat .stack).vaddr, (k.1.mem.flat .stack).size, (k.1.mem.flat .stack).writable⟩
+  · unfold UnitsOk; rw [k.2]; exact hu
 
 theorem own_memory : MemorySyscalls own where
   writes h vm _ := by
@@ -193,8 +194,11 @@ theorem runtime_wf : runtime.Wf where
     · rename_i h
       cases e
       refine ⟨by show 11 ≤ 11; omega, ?_⟩
-      show (_ - 1000 : Int64).toInt ≤ _
-      rw [show (1000 : Int64) = Int64.ofInt ((1000 : Nat) : Int) from rfl, ReturnData.sub_le h.1]; omega
+      show (_ - 1000 : Int64).toInt ≤ _ ∧ (_ → 0 ≤ (_ - 1000 : Int64).toInt)
+      have h1 := h.1
+      rw [show (1000 : Int64) = Int64.ofInt ((1000 : Nat) : Int) from rfl, ReturnData.sub_le h.1]
+      show _ - (1000 : Int) ≤ _ ∧ (_ → 0 ≤ _ - (1000 : Int))
+      exact ⟨by omega, fun _ => by omega⟩
     · cases e
   back {c h vm c' v l vm'} e k := by
     unfold runtime at e k; dsimp only at e k
@@ -205,7 +209,7 @@ theorem runtime_wf : runtime.Wf where
         cases k
         obtain ⟨r1, r2⟩ := regions_one a.2.1 { vm.mem.extRegions[0]! with data := l.accounts[0]! }
         refine ⟨⟨array_set_bang_size .., getElem_bang_set_bang_ne _ 0 10 _ (by decide), rfl, rfl,
-          ⟨fun rid => by cases rid <;> exact .refl _, rfl, r1.trans a.2.1.symm, fun i hi => ?_⟩⟩, Int.le_refl _⟩
+          ⟨fun rid => by cases rid <;> exact .refl _, rfl, r1.trans a.2.1.symm, fun i hi => ?_⟩⟩, Int.le_refl _, id⟩
         obtain rfl : i = 0 := by omega
         show RegionWrites _ (vm.mem.extRegions.set! 0 _)[0]!
         rw [r2]

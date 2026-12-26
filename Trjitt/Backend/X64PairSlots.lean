@@ -39,54 +39,72 @@ theorem _root_.Trjitt.Backend.X64ColdMacro.PairAt.macro {ir : PackedIrProg} {pc 
   · exact pair_sound hw hop lt (by unfold pairToks; rw [h]; exact e)
   · exact storePair_sound hw hop lt (by unfold storePairToks; rw [h]; exact e)
 
-theorem alloc_withCb (s : EmitState) (f : CodeBuf → CodeBuf) (pc : UInt32) (n : Nat) (c : ExitCode) (len kind : UInt8) :
+theorem alloc_withCb (s : EmitState) (f : CodeBuf → CodeBuf) (pc : UInt32) (n : Int) (c : ExitCode) (len kind : UInt8) :
     (s.withCb f).allocFaultStub pc n c len kind = ((s.allocFaultStub pc n c len kind).1.withCb f, (s.allocFaultStub pc n c len kind).2) := rfl
 
 theorem withCb_withCb (s : EmitState) (f g : CodeBuf → CodeBuf) : (s.withCb f).withCb g = s.withCb fun b => g (f b) := rfl
 
+/-- A word that halts costs a unit. -/
+theorem word_units {p : PackedIrProg} {tok : Token} (h : X64ColdSim.ColdTok p.version tok) (sys : SyscallHandler) {st : PackedIrState} {code : ExitCode} {vm : VmState}
+    (hv : 0 < st.vm.cu.toInt) (ho : stepToken p sys tok st false = .halt code vm) : vm.cu.toInt ≤ st.vm.cu.toInt - 1 := by
+  have hz : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le, Int64.toInt_zero]; omega
+  rw [stepToken, ite_eq_right hz] at ho
+  have key : ∀ (op : IrOpView) (s : PackedIrState), s.vm = st.vm → (∀ x, op ≠ .callSyscall x) → stepOpView p sys op s false = .halt code vm →
+      vm.cu.toInt ≤ st.vm.cu.toInt - 1 := fun op s e hs ho => by
+    rw [← e] at hv ⊢
+    exact halt_cost (op_poorer (s := s) (a := s.vm.cu) (b := 1024) p sys op false hs hv (by decide)) hv (.inl ho)
+  cases h with
+  | nop => rw [show decodeCold X64ColdSim.nopTok = .nop 1 by decide +kernel] at ho; exact key (.nop 1) { vm := st.vm, win0 := st.win0, win1 := st.win1 } rfl (by simp) ho
+  | @insn i tok hi he =>
+    rw [decode_encodeColdInsn _ _ (hi.fits he) he] at ho
+    refine key (IrOpView.ofInsn i) { vm := st.vm, win0 := st.win0, win1 := st.win1 } rfl (fun x hx => ?_) ho
+    cases i <;> first
+      | (simp only [encodeColdInsn, reduceCtorEq] at he; done)
+      | cases hx
+
 section Emit
-variable {ir : PackedIrProg} {p : MachPlan} {s : EmitState} {pc bmax cu : Nat}
+variable {ir : PackedIrProg} {p : MachPlan} {s : EmitState} {pc : Nat} {paid : Int} {cu : Nat}
 
 /-- A load behind the helper. -/
 def farLoad (T : FixedTargets) (id : UInt32) (d b : Sbpf.Reg) (off : Int16) (cb : CodeBuf) : CodeBuf := emitX64SlowLoad cb .b8 d b off T.translateLoad id
 
 /-- A store behind the helper, with `n` units given back around it. -/
-def farStore (T : FixedTargets) (n : Nat) (id : UInt32) (b r : Sbpf.Reg) (off : Int16) (cb : CodeBuf) : CodeBuf :=
+def farStore (T : FixedTargets) (n : Int) (id : UInt32) (b r : Sbpf.Reg) (off : Int16) (cb : CodeBuf) : CodeBuf :=
   let cb := if n == 0 then cb else emitAlu64ri32 cb .add x64Cu (Int32.ofInt n)
   let cb := emitX64SlowStoreReg cb .b8 b r off T.translateStore id
   if n == 0 then cb else emitAlu64ri32 cb .sub x64Cu (Int32.ofInt n)
 
-theorem emit_ldx {d b : Sbpf.Reg} {off : Int16} : emitX64Op ir p s pc (.ldx .b8 d b off) bmax cu false false false none =
-    (s.allocFaultStub pc.toUInt32 (bmax - min bmax (cu + 1)) .accessViolation 8 faultKindLoadAv).1.withCb
-      (farLoad s.targets (s.allocFaultStub pc.toUInt32 (bmax - min bmax (cu + 1)) .accessViolation 8 faultKindLoadAv).2 d b off) := rfl
+theorem emit_ldx {d b : Sbpf.Reg} {off : Int16} : emitX64Op ir p s pc (.ldx .b8 d b off) paid cu false false false none =
+    (s.allocFaultStub pc.toUInt32 (paid - (cu + 1)) .accessViolation 8 faultKindLoadAv).1.withCb
+      (farLoad s.targets (s.allocFaultStub pc.toUInt32 (paid - (cu + 1)) .accessViolation 8 faultKindLoadAv).2 d b off) := rfl
 
-theorem emit_winLoad {ws : UInt8} {d b : Sbpf.Reg} {off : Int16} {dt : UInt16} : emitX64Op ir p s pc (.fastWinLoad ws .b8 d b off dt) bmax cu false false true =
-    (s.allocFaultStub pc.toUInt32 (bmax - min bmax (cu + 1)) .accessViolation 8 faultKindLoadAv).1.withCb
-      (farLoad s.targets (s.allocFaultStub pc.toUInt32 (bmax - min bmax (cu + 1)) .accessViolation 8 faultKindLoadAv).2 d b off) := rfl
+theorem emit_winLoad {ws : UInt8} {d b : Sbpf.Reg} {off : Int16} {dt : UInt16} : emitX64Op ir p s pc (.fastWinLoad ws .b8 d b off dt) paid cu false false true =
+    (s.allocFaultStub pc.toUInt32 (paid - (cu + 1)) .accessViolation 8 faultKindLoadAv).1.withCb
+      (farLoad s.targets (s.allocFaultStub pc.toUInt32 (paid - (cu + 1)) .accessViolation 8 faultKindLoadAv).2 d b off) := rfl
 
-theorem emit_stx {b r : Sbpf.Reg} {off : Int16} : emitX64Op ir p s pc (.stx .b8 b r off) bmax cu false false false none =
+theorem emit_stx {b r : Sbpf.Reg} {off : Int16} : emitX64Op ir p s pc (.stx .b8 b r off) paid cu false false false none =
     (s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv).1.withCb
-      (farStore s.targets (bmax - min bmax (cu + 1)) (s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv).2 b r off) := rfl
+      (farStore s.targets (paid - (cu + 1)) (s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv).2 b r off) := rfl
 
-theorem emit_winStore {ws : UInt8} {b r : Sbpf.Reg} {off : Int16} {dt : UInt16} : emitX64Op ir p s pc (.fastWinStoreReg ws .b8 b r off dt) bmax cu false false true =
+theorem emit_winStore {ws : UInt8} {b r : Sbpf.Reg} {off : Int16} {dt : UInt16} : emitX64Op ir p s pc (.fastWinStoreReg ws .b8 b r off dt) paid cu false false true =
     (s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv).1.withCb
-      (farStore s.targets (bmax - min bmax (cu + 1)) (s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv).2 b r off) := rfl
+      (farStore s.targets (paid - (cu + 1)) (s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv).2 b r off) := rfl
 
 theorem emit_loadPair {ws r1 r2 r3 ws' t b : UInt8} {a0 a1 : UInt32} {off : Int16} {dt : UInt16} (ht : ir.getSlot (pc + 1) = .fastWinLoad ws' .b8 t b off dt) :
-    emitX64Op ir p s pc (.macroOp .winLoadPair64 2 2 2 ws r1 r2 r3 a0 a1) bmax cu false false true =
-      let x := s.allocFaultStub pc.toUInt32 (bmax - min bmax (cu + 1)) .accessViolation 8 faultKindLoadAv
-      let y := x.1.allocFaultStub (pc + 1).toUInt32 (bmax - min bmax (cu + 2)) .accessViolation 8 faultKindLoadAv
+    emitX64Op ir p s pc (.macroOp .winLoadPair64 2 2 2 ws r1 r2 r3 a0 a1) paid cu false false true =
+      let x := s.allocFaultStub pc.toUInt32 (paid - (cu + 1)) .accessViolation 8 faultKindLoadAv
+      let y := x.1.allocFaultStub (pc + 1).toUInt32 (paid - (cu + 2)) .accessViolation 8 faultKindLoadAv
       y.1.withCb fun cb => farLoad s.targets y.2 r2 b off (farLoad s.targets x.2 r1 b (Int16.ofInt (off.toInt - 8)) cb) := by
   unfold emitX64Op
   simp only [ht]
   rfl
 
 theorem emit_storePair {ws r1 r2 r3 ws' t b : UInt8} {a0 a1 : UInt32} {off : Int16} {dt : UInt16} (ht : ir.getSlot (pc + 1) = .fastWinStoreReg ws' .b8 b t off dt) :
-    emitX64Op ir p s pc (.macroOp .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1) bmax cu false false true =
+    emitX64Op ir p s pc (.macroOp .winStorePair64 2 2 2 ws r1 r2 r3 a0 a1) paid cu false false true =
       let x := s.allocFaultStub pc.toUInt32 0 .accessViolation 8 faultKindStoreAv
       let y := x.1.allocFaultStub (pc + 1).toUInt32 0 .accessViolation 8 faultKindStoreAv
-      y.1.withCb fun cb => farStore s.targets (bmax - min bmax (cu + 2)) y.2 b r2 off
-        (farStore s.targets (bmax - min bmax (cu + 1)) x.2 b r1 (Int16.ofInt (off.toInt - 8)) cb) := by
+      y.1.withCb fun cb => farStore s.targets (paid - (cu + 2)) y.2 b r2 off
+        (farStore s.targets (paid - (cu + 1)) x.2 b r1 (Int16.ofInt (off.toInt - 8)) cb) := by
   unfold emitX64Op
   simp only [ht]
   rfl
@@ -94,9 +112,9 @@ theorem emit_storePair {ws r1 r2 r3 ws' t b : UInt8} {a0 a1 : UInt32} {off : Int
 end Emit
 
 /-- What the emitter makes of it without guards: the first access, then the slot behind. -/
-theorem _root_.Trjitt.Backend.X64ColdMacro.PairAt.emit {ir : PackedIrProg} {pc : Nat} {i : Insn} {t : Token × Token} (h : PairAt ir pc i t) (p : MachPlan) (s : EmitState) (bmax cu : Nat) :
-    emitX64Op ir p s pc (ir.getSlot pc) bmax cu false false true =
-      emitX64Op ir p (emitX64Op ir p s pc (IrOpView.ofInsn i) bmax cu false false false none) (pc + 1) (ir.getSlot (pc + 1)) bmax (cu + 1) false false true := by
+theorem _root_.Trjitt.Backend.X64ColdMacro.PairAt.emit {ir : PackedIrProg} {pc : Nat} {i : Insn} {t : Token × Token} (h : PairAt ir pc i t) (p : MachPlan) (s : EmitState) (paid : Int) (cu : Nat) :
+    emitX64Op ir p s pc (ir.getSlot pc) paid cu false false true =
+      emitX64Op ir p (emitX64Op ir p s pc (IrOpView.ofInsn i) paid cu false false false none) (pc + 1) (ir.getSlot (pc + 1)) paid (cu + 1) false false true := by
   obtain ⟨j, h, -, -⟩ := h
   rcases h with h | h
   · unfold pairInsns at h
@@ -146,8 +164,8 @@ structure Halves (ir : PackedIrProg) (pc : Nat) (i : Insn) (op1 : IrOpView) : Pr
   /-- It needs nothing of the program but version and configuration. -/
   same1 : ∀ (ir' : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState), ir'.version = ir.version → ir'.cfg = ir.cfg →
     stepOpView ir' sys op1 st false = stepOpView ir sys op1 st false
-  emit1 : ∀ (ir' : PackedIrProg) (p : MachPlan) (s : EmitState) (bmax cu : Nat),
-    emitX64Op ir' p s pc op1 bmax cu false false false none = emitX64Op ir p s pc op1 bmax cu false false false none
+  emit1 : ∀ (ir' : PackedIrProg) (p : MachPlan) (s : EmitState) (paid : Int) (cu : Nat),
+    emitX64Op ir' p s pc op1 paid cu false false false none = emitX64Op ir p s pc op1 paid cu false false false none
   goes1 : ∀ t, ¬ BranchTo pc t op1
   far2  : farOp (ir.getSlot (pc + 1)) = true
   copy2 : CopyOp (ir.getSlot (pc + 1))
@@ -225,28 +243,30 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 theorem first_end (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
     (P : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) S0 S1)
-    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {bmax cu : Nat} (hb : bmax < 2 ^ 31) (hcost : cu + 1 ≤ bmax) {i : Insn} {op1 : IrOpView} (h : Halves ir st.vm.pc i op1)
-    {e : EmitState} (he : e = emitX64Op ir (drvInp plan).info s st.vm.pc op1 bmax cu false false false none) (wU : Walk (fixedIds ir (drvInp plan)) e S1)
-    (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hfund : ((bmax - cu : Nat) : Int) ≤ st.vm.cu.toInt)
-    (C : Host arch a ir plan fast vmE (offAt ir plan s) (bmax - cu) st m.1.1) :
+    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {paid : Int} {cu : Nat} {c : Nat} {β : Int} (hb : paid.natAbs < 2 ^ 29) (hcuB : cu + 2 < 2 ^ 28) (hcost : 1 ≤ c) {i : Insn} {op1 : IrOpView} (h : Halves ir st.vm.pc i op1)
+    {e : EmitState} (he : e = emitX64Op ir (drvInp plan).info s st.vm.pc op1 paid cu false false false none) (wU : Walk (fixedIds ir (drvInp plan)) e S1)
+    (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hfund : (c : Int) ≤ st.vm.cu.toInt)
+    (C : Host arch a ir plan fast vmE (offAt ir plan s) (paid - cu + β) st m.1.1) :
     ∃ ir1 : PackedIrProg, ir1.numSlots = ir.numSlots ∧ stepPackedIr ir1 sys st = stepOpView ir sys op1 st false ∧
-      ((∃ (c : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir1 sys c st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
-          Cur arch a ir plan fast vmE (offAt ir plan e) (bmax - (cu + 1)) (st.vm.pc + 1) st' mt.1) ∨
+      ((∃ (c' : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir1 sys c' st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
+          Cur arch a ir plan fast vmE (offAt ir plan e) (paid - (cu + 1) + β) (c - 1) (st.vm.pc + 1) st' mt.1) ∨
         RunHalt arch H ir.cfg (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) S1
-          (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable ir1 st m.1 m.2) := by
+          (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable ir1 β st m.1 m.2 ∨
+        RunLost arch H ir.cfg (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) S1
+          (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable ir1 β st m.1 m.2) := by
   have hir := X.cov.wf.toPackedIrWf
   have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
   obtain ⟨ir1, e1, e2, e3, hn, hw1⟩ : ∃ ir1 : PackedIrProg, ir1.version = ir.version ∧ ir1.cfg = ir.cfg ∧ ir1.numSlots = ir.numSlots ∧
       ir1.getSlot st.vm.pc = op1 ∧ OperandWf ir1 :=
     ⟨withSlot ir st.vm.pc op1, rfl, rfl, rfl, withSlot_self hir hlt h.wf1, withSlot_wf hir X.cov.wf.operands hlt h.wf1 h.ok1⟩
   have ctx : BlockCtx ir.version ir1 (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase))
-      (drvTargets ir (drvInp plan)) bmax := ⟨hw1, by rw [e2]; exact X.cov.wf.noGaps, e1, rfl, x64FrameBias_bound _ _, hb⟩
-  have he : e = slotOut ir1 (drvInp plan).info bmax false false st.vm.pc cu s := by
+      (drvTargets ir (drvInp plan)) paid := ⟨hw1, by rw [e2]; exact X.cov.wf.noGaps, e1, rfl, x64FrameBias_bound _ _, hb⟩
+  have he : e = slotOut ir1 (drvInp plan).info paid false false st.vm.pc cu s := by
     unfold slotOut; rw [hn]; exact he.trans (h.emit1 _ _ _ _ _).symm
   have R := slot_step (g := m.2) (ms := m.1) (H := H) (cu := cu) (xmm := #[]) (ir := ir1) (top := entryTop a) (F := ir.cfg.stackFrameSize) (fast := fast)
     (st := st) (pc := st.vm.pc) ctx (by rw [e2]; exact X.image) P w (by rw [← he]; exact wU)
     (by rw [hn]; exact .run (RunOp.any h.run1) (h.home1 _)) (by rw [e3]; exact hlt)
-    (by rw [hn, h.cost1.1]; exact hcost) (by rw [e2]; exact ⟨rfl, hcold, hfund, C.rel, C.at_, C.inv⟩)
+    (by rw [hn, h.cost1.1]; exact hcost) (by rw [hn, h.cost1.1]; omega) (by rw [e2]; exact ⟨rfl, hcold, hfund, C.rel, C.at_, C.inv⟩)
   refine ⟨ir1, e3, ?_, ?_⟩
   · rw [packed_step ir1 sys hcold hcu (by rw [e3]; exact hlt), hn]; exact h.same1 _ _ _ e1 e2
   unfold SlotEnd at R
@@ -260,14 +280,14 @@ theorem first_end (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
 theorem pair_join (X : Setting arch a ir plan fast H) (hca : Cacheless ir st) {i : Insn} {t : Token × Token} (h : PairAt ir st.vm.pc i t)
     (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hsz : 11 ≤ st.vm.regs.size) {S1 : EmitState} (hT : TasksLe S1 (sExit ir (drvInp plan)))
     {st1 : PackedIrState} (hs1 : stepToken ir sys t.1 st false = .cont st1) (hp1 : st1.vm.pc = st.vm.pc + 1) (hc1 : st1.coldMidBlock = false)
-    (hv1 : PackedIrStateValid st1) {off n : Nat}
+    (hv1 : PackedIrStateValid st1) {off : Nat} {d β : Int} {c : Nat}
+    (hc : 1 ≤ st1.vm.cu.toInt) (h1 : st1.vm.cu = st.vm.cu - 1) (hcu : 2 ≤ st.vm.cu.toInt) (hr : -2 ^ 62 < st.vm.cu.toInt - 2 - β ∧ st.vm.cu.toInt - 2 - β < 2 ^ 62)
     (E : SlotEnd H (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a)
       fast ir.cfg.stackFrameSize S1 (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
-      (drvTargets ir (drvInp plan)) ir off n (st1.vm.pc + (ir.getSlot st1.vm.pc).slotSpan) st1.vm.pc st1 m.1 m.2) :
+      (drvTargets ir (drvInp plan)) ir off d c (st1.vm.pc + (ir.getSlot st1.vm.pc).slotSpan) st1.vm.pc β st1 m.1 m.2) :
     (∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys 2 st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
-      Cur arch a ir plan fast vmE off n (st.vm.pc + 2) st' mt.1) ∨
-    ∃ (code : ExitCode) (vm vm' : VmState) (mt : X64Arch.MachineState) (k : Nat), HaltsAt ir sys code vm' st ∧ Alike code vm vm' ∧ code ≠ .ok ∧
-      StepN (arch.oracleMachine H) k m (mt, m.2) ∧ HaltRel a code vm mt.1 := by
+      Cur arch a ir plan fast vmE off d c (st.vm.pc + 2) st' mt.1) ∨
+    Fails arch a ir H β st m := by
   have hir := X.cov.wf.toPackedIrWf
   have hops := X.cov.wf.operands
   have M := h.macro hir hops hlt
@@ -286,7 +306,8 @@ theorem pair_join (X : Setting arch a ir plan fast H) (hca : Cacheless ir st) {i
     have := h2.far2
     revert this; cases ir.getSlot (st.vm.pc + 1) <;> first | exact fun _ => rfl | exact fun h => nomatch h
   rw [hp1] at E
-  rcases E with ⟨c2, st2, mt2, k2, q1, q2, -, C2, -⟩ | ⟨_, tgt, _, _, _, _, _, r3, _⟩ | hh
+  have ecu : st1.vm.cu.toInt = st.vm.cu.toInt - 1 := by rw [h1, pred_toInt (by omega)]
+  rcases E with ⟨c2, st2, mt2, k2, q1, q2, -, C2, -⟩ | ⟨_, tgt, _, _, _, _, _, r3, _⟩ | hh | hl
   · left
     have hs2 : stepPackedIr ir sys st1 = .cont st2 := by
       rcases q1 with ⟨q1, -⟩ | ⟨_, q1, -⟩
@@ -299,7 +320,7 @@ theorem pair_join (X : Setting arch a ir plan fast H) (hca : Cacheless ir st) {i
       obtain ⟨v2, -, -⟩ : SameVm s2 st2 := S
       obtain ⟨st', T, ⟨v3, -, cold'⟩, -⟩ : ∃ t1, Took ir sys 2 st t1 ∧ SameVm s2 t1 ∧ s2.vm.pc = st.vm.pc + 2 := sem
       have ev : st'.vm = st2.vm := v3.symm.trans v2
-      have H1 := recount (st' := st') (n' := n) (C := (⟨C2.rel, C2.at_, C2.inv⟩ : Host arch a ir plan fast vmE _ n st2 mt2.1))
+      have H1 := recount (st' := st') (n' := d) (C := (⟨C2.rel, C2.at_, C2.inv⟩ : Host arch a ir plan fast vmE _ d st2 mt2.1))
         (by rw [ev]) (by rw [ev]) (by rw [ev]) (by rw [ev])
       exact ⟨st', mt2, _, T, q2, ⟨by rw [ev, C2.pc, sp], cold', by rw [ev]; exact C2.fund, H1.rel, H1.at_, H1.inv⟩⟩
     | halt => rw [ht] at S; exact S.elim
@@ -309,94 +330,107 @@ theorem pair_join (X : Setting arch a ir plan fast H) (hca : Cacheless ir st) {i
     have := h2.far2
     revert this r3; cases ir.getSlot (st.vm.pc + 1) <;> first | exact fun h _ => h.elim | exact fun _ h => nomatch h
   · right
-    obtain ⟨code, vm, mt2, k2, q1, q2, q3⟩ := runHalt_haltRel X.cov.fits X.abi X.room X.img hT hh
+    obtain ⟨code, vm, mt2, k2, q1, q2, q3, q4⟩ := told_of_halt X hT rfl hc (by omega) hh
     rw [q1] at S
     cases ht : stepToken ir sys t.2 st1 false with
     | halt c v =>
       rw [ht] at S sem never
       obtain ⟨rfl, rfl⟩ : c = code ∧ v = vm := S
       obtain ⟨vm', g1, g2⟩ : ∃ vm', HaltsAt ir sys c vm' st ∧ Alike c v vm' := sem
-      exact ⟨c, v, vm', mt2, _, g1, g2, never rfl, q2, q3⟩
+      exact ⟨mt2, _, q2, .inl ⟨c, v, vm', g1, g2, never rfl, q3, q4⟩⟩
     | cont => rw [ht] at S; exact S.elim
     | contSpan => rw [ht] at S; exact S.elim
     | haltSpan => rw [ht] at S; exact S.elim
+  · -- the host refused the second access
+    right
+    obtain ⟨q0, mt2, k2, q1, q2⟩ := runLost_haltRel X.cov.fits X.abi X.room X.img hT (by omega) hl
+    refine ⟨mt2, _, q1, .inr ⟨?_, _, q2⟩⟩
+    have word := (M.valid t.2 (List.mem_cons_of_mem _ List.mem_cons_self)).step sys st1
+    cases ht : stepToken ir sys t.2 st1 false with
+    | cont s2 =>
+      rw [ht] at sem word
+      obtain ⟨st', T, ⟨v3, -, -⟩, -⟩ : ∃ t1, Took ir sys 2 st t1 ∧ SameVm s2 t1 ∧ s2.vm.pc = st.vm.pc + 2 := sem
+      have k : s2.vm.cu = st1.vm.cu - 1 := word.2.cu
+      exact .inr (.inl ⟨2, st', T, by rw [← v3, k, pred_toInt hc]; omega⟩)
+    | halt c v =>
+      rw [ht] at sem
+      obtain ⟨vm', g1, g2⟩ : ∃ vm', HaltsAt ir sys c vm' st ∧ Alike c v vm' := sem
+      have k := word_units (M.valid t.2 (List.mem_cons_of_mem _ List.mem_cons_self)) sys (by omega) ht
+      exact .inr (.inr ⟨c, vm', g1, by rw [g2.2.1]; omega⟩)
+    | contSpan => rw [ht] at word; exact word.elim
+    | haltSpan => rw [ht] at word; exact word.elim
 
-/-- **The first access** at `cu` of `bmax` units: done, or it faults and so does the macro. -/
+/-- **The first access** at `cu` of `paid` units: done, or it faults and so does the macro. -/
 theorem pair_first (X : Setting arch a ir plan fast H) (hv : PackedIrStateValid st) (hca : Cacheless ir st) {S0 S1 : EmitState}
     (P : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) S0 S1) (hT : TasksLe S1 (sExit ir (drvInp plan)))
-    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {bmax cu : Nat} (hb : bmax < 2 ^ 31) (hcost : cu + 1 ≤ bmax) {i : Insn} {t : Token × Token}
-    (h : PairAt ir st.vm.pc i t) {x : EmitState} (hx : x = emitX64Op ir (drvInp plan).info s st.vm.pc (IrOpView.ofInsn i) bmax cu false false false none)
+    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {paid : Int} {cu : Nat} {c : Nat} {β : Int} (hb : paid.natAbs < 2 ^ 29) (hcuB : cu + 2 < 2 ^ 28) (hcost : 1 ≤ c) {i : Insn} {t : Token × Token}
+    (h : PairAt ir st.vm.pc i t) {x : EmitState} (hx : x = emitX64Op ir (drvInp plan).info s st.vm.pc (IrOpView.ofInsn i) paid cu false false false none)
     (wU : Walk (fixedIds ir (drvInp plan)) x S1) (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hfund : ((bmax - cu : Nat) : Int) ≤ st.vm.cu.toInt) (C : Host arch a ir plan fast vmE (offAt ir plan s) (bmax - cu) st m.1.1) :
-    (∃ (st1 : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), stepToken ir sys t.1 st false = .cont st1 ∧ PackedIrStateValid st1 ∧
-      StepN (arch.oracleMachine H) k m (mt, m.2) ∧ Cur arch a ir plan fast vmE (offAt ir plan x) (bmax - (cu + 1)) (st.vm.pc + 1) st1 mt.1) ∨
-    ∃ (code : ExitCode) (vm vm' : VmState) (mt : X64Arch.MachineState) (k : Nat), HaltsAt ir sys code vm' st ∧ Alike code vm vm' ∧ code ≠ .ok ∧
-      StepN (arch.oracleMachine H) k m (mt, m.2) ∧ HaltRel a code vm mt.1 := by
+    (hfund : (c : Int) ≤ st.vm.cu.toInt)
+    (hr : -2 ^ 62 < st.vm.cu.toInt - 2 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62) (C : Host arch a ir plan fast vmE (offAt ir plan s) (paid - cu + β) st m.1.1) :
+    (∃ (st1 : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), stepToken ir sys t.1 st false = .cont st1 ∧ st1.vm.cu = st.vm.cu - 1 ∧ PackedIrStateValid st1 ∧
+      StepN (arch.oracleMachine H) k m (mt, m.2) ∧ Cur arch a ir plan fast vmE (offAt ir plan x) (paid - (cu + 1) + β) (c - 1) (st.vm.pc + 1) st1 mt.1) ∨
+    Fails arch a ir H β st m := by
   have hir := X.cov.wf.toPackedIrWf
   have hops := X.cov.wf.operands
   have M := h.macro hir hops hlt
   have h2 := h.halves hir hops hlt
   have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
-  obtain ⟨ir1, n1, hs1, R⟩ := first_end (m := m) X P w hb hcost h2 hx wU hlt hcold hfund C
+  obtain ⟨ir1, n1, hs1, R⟩ := first_end (m := m) X P w hb hcuB hcost h2 hx wU hlt hcold hfund C
   have tok1 : stepToken ir sys t.1 st false = stepPackedIr ir1 sys st := by
     obtain ⟨j, -, e1, -⟩ := h
     rw [hs1, token_step ir sys t.1 hcold hcu, decode_encodeColdInsn _ _ (h2.fits1 e1) e1]
-  rcases R with ⟨c, st1, mt, k, r1, r2, C1⟩ | R
+  rcases R with ⟨c, st1, mt, k, r1, r2, C1⟩ | R | R
   · left
     have r1 : stepPackedIr ir1 sys st = .cont st1 := by
       rcases r1 with ⟨r1, -⟩ | ⟨_, r1, -⟩
       · exact r1
       · have word := (M.valid t.1 List.mem_cons_self).step sys st
         rw [tok1, r1] at word; exact word.elim
-    exact ⟨st1, mt, k, tok1.trans r1, (stepPackedIr_preserves_valid ir1 sys hv).1 r1, r2, C1⟩
+    have word := (M.valid t.1 List.mem_cons_self).step sys st
+    rw [tok1, r1] at word
+    exact ⟨st1, mt, k, tok1.trans r1, word.2.cu, (stepPackedIr_preserves_valid ir1 sys hv).1 r1, r2, C1⟩
   · right
-    obtain ⟨code, vm, mt, k, q1, q2, q3⟩ := runHalt_haltRel X.cov.fits X.abi X.room X.img hT R (hn := n1)
+    obtain ⟨code, vm, mt, k, q1, q2, q3, q4⟩ := told_of_halt X hT n1 (by omega) (by omega) R
     have sem := M.sem sys (s := st) ⟨rfl, hcold, hcold⟩ rfl C.rel.1.2.1 hca
     have never : ∀ {code : ExitCode} {vm : VmState}, runToks ir sys [t.1, t.2] st = .halt code vm → code ≠ .ok := fun h => runToks_not_ok sys M.valid h
     rw [runToks, tok1, q1] at sem never
     obtain ⟨vm', g1, g2⟩ : ∃ vm', HaltsAt ir sys code vm' st ∧ Alike code vm vm' := sem
-    exact ⟨code, vm, vm', mt, k, g1, g2, never rfl, q2, q3⟩
+    exact ⟨mt, k, q2, .inl ⟨code, vm, vm', g1, g2, never rfl, q3, q4⟩⟩
+  · right
+    obtain ⟨q0, mt, k, q1, q2⟩ := runLost_haltRel X.cov.fits X.abi X.room X.img hT (by omega) R
+    exact ⟨mt, k, q1, .inr ⟨.inl q0, _, q2⟩⟩
 
-/-- **Out of compute between the two accesses**: the macro ends there, with the first one done. -/
-theorem pair_dry (X : Setting arch a ir plan fast H) (hca : Cacheless ir st) {i : Insn} {t : Token × Token} (h : PairAt ir st.vm.pc i t)
-    (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hsz : 11 ≤ st.vm.regs.size) {st1 : PackedIrState}
-    (hs1 : stepToken ir sys t.1 st false = .cont st1) (h0 : st1.vm.cu ≤ 0) : ∃ vm', HaltsAt ir sys .outOfCompute vm' st ∧ Alike .outOfCompute st1.vm vm' := by
-  have sem := (h.macro X.cov.wf.toPackedIrWf X.cov.wf.operands hlt).sem sys (s := st) ⟨rfl, hcold, hcold⟩ rfl hsz hca
-  rw [runToks, hs1] at sem
-  dsimp only at sem
-  rw [runToks] at sem
-  unfold stepToken at sem
-  rw [ite_eq_left h0] at sem
-  exact sem
-
-/-- **A pair without window guards**, at `cu` of the `bmax` units its code was debited, wherever the copy lies: both accesses, or a fault of
+/-- **A pair without window guards**, at `cu` of the `paid` units its code was debited, wherever the copy lies: both accesses, or a fault of
     one of them and the host back in the C caller. -/
 theorem pair_end_at (X : Setting arch a ir plan fast H) (hv : PackedIrStateValid st) (hca : Cacheless ir st) {S0 S1 : EmitState}
     (P : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) S0 S1) (hT : TasksLe S1 (sExit ir (drvInp plan)))
-    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {bmax cu : Nat} (hb : bmax < 2 ^ 31) (hcost : cu + 2 ≤ bmax) {i : Insn} {t : Token × Token}
-    (h : PairAt ir st.vm.pc i t) {e : EmitState} (he : e = emitX64Op ir (drvInp plan).info s st.vm.pc (ir.getSlot st.vm.pc) bmax cu false false true)
+    (w : Walk (fixedIds ir (drvInp plan)) S0 s) {paid : Int} {cu : Nat} {c : Nat} {β : Int} (hb : paid.natAbs < 2 ^ 29) (hcuB : cu + 2 < 2 ^ 28) (hcost : 2 ≤ c) {i : Insn} {t : Token × Token}
+    (h : PairAt ir st.vm.pc i t) {e : EmitState} (he : e = emitX64Op ir (drvInp plan).info s st.vm.pc (ir.getSlot st.vm.pc) paid cu false false true)
     (wU : Walk (fixedIds ir (drvInp plan)) e S1) (hlt : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hfund : ((bmax - cu : Nat) : Int) ≤ st.vm.cu.toInt) (C : Host arch a ir plan fast vmE (offAt ir plan s) (bmax - cu) st m.1.1) :
+    (hfund : (c : Int) ≤ st.vm.cu.toInt)
+    (hr : -2 ^ 62 < st.vm.cu.toInt - 2 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62) (C : Host arch a ir plan fast vmE (offAt ir plan s) (paid - cu + β) st m.1.1) :
     (∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys 2 st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
-      Cur arch a ir plan fast vmE (offAt ir plan e) (bmax - (cu + 2)) (st.vm.pc + 2) st' mt.1) ∨
-    ∃ (code : ExitCode) (vm vm' : VmState) (mt : X64Arch.MachineState) (k : Nat), HaltsAt ir sys code vm' st ∧ Alike code vm vm' ∧ code ≠ .ok ∧
-      StepN (arch.oracleMachine H) k m (mt, m.2) ∧ HaltRel a code vm mt.1 := by
+      Cur arch a ir plan fast vmE (offAt ir plan e) (paid - (cu + 2) + β) (c - 2) (st.vm.pc + 2) st' mt.1) ∨
+    Fails arch a ir H β st m := by
   have h2 := h.halves X.cov.wf.toPackedIrWf X.cov.wf.operands hlt
   obtain ⟨-, -, lt2, -, -⟩ := (h.macro X.cov.wf.toPackedIrWf X.cov.wf.operands hlt).words
-  obtain ⟨x, hx⟩ : ∃ x, x = emitX64Op ir (drvInp plan).info s st.vm.pc (IrOpView.ofInsn i) bmax cu false false false none := ⟨_, rfl⟩
-  have he2 : e = emitX64Op ir (drvInp plan).info x (st.vm.pc + 1) (ir.getSlot (st.vm.pc + 1)) bmax (cu + 1) false false true := by
+  obtain ⟨x, hx⟩ : ∃ x, x = emitX64Op ir (drvInp plan).info s st.vm.pc (IrOpView.ofInsn i) paid cu false false false none := ⟨_, rfl⟩
+  have he2 : e = emitX64Op ir (drvInp plan).info x (st.vm.pc + 1) (ir.getSlot (st.vm.pc + 1)) paid (cu + 1) false false true := by
     rw [he, hx]; exact h.emit _ _ _ _
   have w1 : Walk (fixedIds ir (drvInp plan)) s x := by rw [hx]; infer_instance
   have w2 : Walk (fixedIds ir (drvInp plan)) x e := by rw [he2]; infer_instance
-  rcases pair_first (m := m) X hv hca P hT w hb (by omega) h hx (w2.trans wU) hlt hcold hfund C with ⟨st1, mt, k, r1, hv1, r2, C1⟩ | R
+  rcases pair_first (m := m) X hv hca P hT w hb hcuB (by omega) h hx (w2.trans wU) hlt hcold hfund hr C with ⟨st1, mt, k, r1, r0, hv1, r2, C1⟩ | R
   · have hp1 := C1.pc
-    have E := op_end_at (m := (mt, m.2)) (s := x) (cu := cu + 1) X hv1 P (w.trans w1) hb (by omega) rfl (e := e) (by rw [hp1]; exact he2) wU
+    have E := op_end_at (m := (mt, m.2)) (s := x) (cu := cu + 1) (β := β) (c := c - 1) X hv1 P (w.trans w1) hb (by omega) (by omega) rfl (e := e) (by rw [hp1]; exact he2) wU
       (by rw [hp1]; exact h2.copy2) (by rw [hp1]; exact lt2) C1.cold C1.fund (Cursor.host C1)
-    rcases pair_join (m := (mt, m.2)) X hca h hlt hcold C.rel.1.2.1 hT r1 hp1 C1.cold hv1 E with ⟨st', mu, k', q1, q2, q3⟩ | ⟨code, vm, vm', mu, k', q1, q2, q3, q4, q5⟩
+    rw [show c - 1 - 1 = c - 2 by omega, show paid - (((cu + 1 : Nat) : Int) + 1) + β = paid - (cu + 2) + β by omega] at E
+    rcases pair_join (m := (mt, m.2)) X hca h hlt hcold C.rel.1.2.1 hT r1 hp1 C1.cold hv1 (by have := C1.fund; omega) r0 (by omega) (by omega) E with
+      ⟨st', mu, k', q1, q2, q3⟩ | ⟨mu, k', q1, q2⟩
     · exact .inl ⟨st', mu, _, q1, r2.trans q2, q3⟩
-    · exact .inr ⟨code, vm, vm', mu, _, q1, q2, q3, r2.trans q4, q5⟩
+    · exact .inr ⟨mu, _, r2.trans q1, q2⟩
   · exact .inr R
 
 end Sim
@@ -405,7 +439,6 @@ end Sim
 #trjitt_verify_axioms first_end
 #trjitt_verify_axioms pair_first
 #trjitt_verify_axioms pair_join
-#trjitt_verify_axioms pair_dry
 #trjitt_verify_axioms pair_end_at
 
 end Trjitt.Backend.X64Native

@@ -65,7 +65,7 @@ theorem empty_at (h : DriverFits ir plan) (he : (ir.getSlot ir.entryPc == .empty
       have e : t = (ir.numSlots + 0).toUInt32 := by
         simp only [emptyItems, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq, false_or, Item.rel.injEq] at ht
         rcases ht with ht | ht <;> exact ht.2
-      have L := (fixedId_lt h (show 0 ≤ 18 by decide)).2
+      have L := (fixedId_lt h (show 0 ≤ 20 by decide)).2
       rw [e]; exact ⟨L, (compiled_valid h _ L).1⟩
   rw [o] at I
   exact I
@@ -100,7 +100,7 @@ theorem empty_run (h : DriverFits ir plan) (hir : TargetIrWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (he : (ir.getSlot ir.entryPc == .empty) = true) (hpc : st.vm.pc = ir.entryPc)
     {K : Nat} (I : ItemsAt (compileX64 ir plan).code (land ir plan) K (emptyItems ir.entryPc.toUInt32 (ir.numSlots + 0).toUInt32))
     (hL : LiveIn arch a ir plan vmE K st 0 ms.1) :
-    ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ ExecReach arch.profile ms.1 (HaltRel a code vm) := by
+    ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ (code = .outOfCompute → HostSide.of vm = .of st.vm) ∧ ExecReach arch.profile ms.1 (HaltRel a code vm) := by
   have hlt := hir.entryLt
   obtain ⟨i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, -⟩ := I
   have hB := hL.between hwf
@@ -115,7 +115,7 @@ theorem empty_run (h : DriverFits ir plan) (hir : TargetIrWf ir) (hwf : AbiWf a)
   have hsp : ms.1.cpu.gpr.rsp = a.stackBase.add p := x.sp
   have h0 := CS.start (lo := 0) (c := true) z hB.rip (X64OpSimCall.ExitSite.ctxFact x)
   have hcu : ms.1.cpu.gpr.r15 = st.vm.cu.toBitVec := by
-    have := hB.rel.1.2; rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.sub_zero] at this; exact this
+    have := hB.rel.1.2; rw [show BitVec.ofInt 64 0 = 0#64 from rfl, BitVec.sub_zero] at this; exact this
   have hpc32 : ir.entryPc.toUInt32.toBitVec.setWidth 64 = BitVec.ofNat 64 st.vm.pc := by
     rw [hpc]
     apply BitVec.eq_of_toNat_eq
@@ -129,7 +129,7 @@ theorem empty_run (h : DriverFits ir plan) (hir : TargetIrWf ir) (hwf : AbiWf a)
     exact Nat.lt_add_of_pos_right e6
   have r15v : (ms.1.cpu.gpr.set rcx (ir.entryPc.toUInt32.toBitVec.setWidth 64)).get r15 = st.vm.cu.toBitVec := hcu
   by_cases hle : st.vm.cu ≤ 0
-  · refine ⟨_, _, stepPackedIr_cu_le_zero ir sys st hle, ?_⟩
+  · refine ⟨_, _, stepPackedIr_cu_le_zero ir sys st hle, fun _ => rfl, ?_⟩
     have x' : ExitSite arch.profile a (compileX64 ir plan).code st.vm 0 p ms.1 :=
       { x with cu := hcu.trans (by simp) }
     refine ExecReach.step (h0.mov32ri z rcx _ i1) fun s1 h1 => ?_
@@ -142,7 +142,7 @@ theorem empty_run (h : DriverFits ir plan) (hir : TargetIrWf ir) (hwf : AbiWf a)
         match i with
         | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl)
         (by show ms.1.cpu.gpr.r15 = _; simp) rfl ⟨fun _ => rfl, fun he => by cases he⟩ hpc32))
-  · refine ⟨_, _, empty_step he hlt hpc hle, ?_⟩
+  · refine ⟨_, _, empty_step he hlt hpc hle, fun _ => rfl, ?_⟩
     refine ExecReach.step (h0.mov32ri z rcx _ i1) fun s1 h1 => ?_
     refine ExecReach.trans (ExecReach.of_steps (h1.testJg8 z r15 10 (by decide) hin6 i2 i3)) fun s2 h2 => ?_
     rw [ite_eq_left (by rw [r15v]; exact (positive_iff _).mpr hle)] at h2
@@ -185,17 +185,19 @@ structure Called (s : Site) (ir : PackedIrProg) (plan : MachPlan) (st : PackedIr
   frames : st.vm.frames = #[]
   fresh  : st = { vm := st.vm }
   call   : AbiCall s.arch.profile s.abi (compileX64 ir plan).code ir.version ir.cfg st.vm m.1.1
+  side   : m.2 = .of st.vm
+  units  : UnitsOk st.vm
 
 theorem called_halts (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) {st : PackedIrState}
     {m : HostedState} (C : Called s ir plan st m) :
-    ∃ code vm k m', stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN host.machine k m m' ∧ ObservedMem s.abi code vm m' := by
+    ∃ code vm k m', stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN host.machine k m m' ∧ ObservedMem s.abi sys code vm m' := by
   obtain ⟨k, t, run, hL⟩ := of_execReach s.arch (prologue_live (ret := RetAt ir plan s.abi.codeBase) (thunk := ThunkAt ir plan s.abi.codeBase)
     (fall := 0) W.fits W.canon.toMachPlanWf.cfg_eq C.call C.regs C.frames (.inl rfl)) m.1.2
-  obtain ⟨code, vm, hs, hr⟩ := empty_run (sys := sys) (ms := t) (st := st) W.fits W.wf host.wf host.room host.fits W.empty C.pc
+  obtain ⟨code, vm, hs, side, hr⟩ := empty_run (sys := sys) (ms := t) (st := st) W.fits W.wf host.wf host.room host.fits W.empty C.pc
     (empty_at W.fits W.empty) (by rw [C.fresh]; exact hL)
   obtain ⟨k', t', run', hh⟩ := of_execReach s.arch hr t.2
   refine ⟨code, vm, k + k', (t', m.2), hs, ?_, (X64Arch.stepN_oracle_of_machine s.arch host.call m.2 run).trans
-    (X64Arch.stepN_oracle_of_machine s.arch host.call m.2 run'), .failed ?_ (.of_haltRel hh)⟩
+    (X64Arch.stepN_oracle_of_machine s.arch host.call m.2 run'), .failed ?_ (fun e => C.side.trans (side e).symm) (.of_haltRel hh)⟩
   rotate_left
   · have he := W.empty
     rw [← C.pc] at he
@@ -209,7 +211,7 @@ def emptySim (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan
     PackedSegmentSimSpec host.machine packedSemantics ir sys where
   endsUnit := fun _ => true
   entryRel := Called s ir plan
-  haltRel := fun code vm m => ObservedMem s.abi code vm m
+  haltRel := fun code vm m => ObservedMem s.abi sys code vm m
   step_valid := fun hv => stepPackedIr_preserves_valid ir sys hv
   unit_cont := fun st0 m st st' h _ hp _ hs => by
     obtain ⟨_, _, _, _, hh, -⟩ := called_halts W host h
@@ -234,13 +236,14 @@ def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : LaidPlanWf packedSemanti
     (hfits : DriverFits ir plan) (hempty : (ir.getSlot ir.entryPc == .empty) = true) : AdequateFor ir plan :=
   have W : EmptyWf ir plan := ⟨hir, hcanon, hfits, hempty⟩
   { sim := fun _ _ host _ => emptySim W host
-    nonvacuous := fun _ _ _ hs hsys hm hr hS hsz =>
-      host_entered hs hsz hsys hm hr hir.noGaps hir.callDepth_pos hir.callDepth_lt hir.frameSize_lt hS
+    nonvacuous := fun _ _ _ hs hsys hu hm hr hS hsz =>
+      host_entered hs hsz hsys hu hm hr hir.noGaps hir.callDepth_pos hir.callDepth_lt hir.frameSize_lt hS
     units := fun _ _ _ _ _ => rfl
-    accepts := fun _ _ _ _ _ _ he e => ⟨he.pc, he.regsWf, he.frames, rfl, e.call⟩
+    accepts := fun _ _ _ _ _ _ he e => ⟨he.pc, he.regsWf, he.frames, rfl, e.call, e.side, e.units⟩
     loads := fun _ _ _ _ _ _ h => h.call.pre.env.loaded
     observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩
-    final := fun _ _ _ _ _ _ h => h.2 rfl }
+    final := fun _ _ _ _ _ _ h => h.2.1 rfl
+    calls := fun _ _ _ _ _ _ h => h.2.2 rfl }
 
 end
 

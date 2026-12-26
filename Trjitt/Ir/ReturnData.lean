@@ -26,10 +26,22 @@ def side (vm : VmState) : ByteArray × ByteArray := (vm.returnData, vm.returnPro
 
 /-! ## 1. One step -/
 
+/-- The two ends at which a caller asks for return data: `ok`, and out of units. -/
+def Asked (code : ExitCode) : Prop := code = .ok ∨ code = .outOfCompute
+
 /-- A step without a syscall leaves return data alone and gives no units back. -/
 def Calm (st : PackedIrState) : PackedStepOutcome → Prop
-  | .cont st' | .contSpan _ st' _ => side st'.vm = side st.vm ∧ st'.vm.cu.toInt ≤ st.vm.cu.toInt
-  | .halt code vm | .haltSpan _ code vm _ => code = .ok → side vm = side st.vm
+  | .cont st' => side st'.vm = side st.vm ∧ st'.vm.cu.toInt ≤ st.vm.cu.toInt
+  | .contSpan _ st' sv => (side st'.vm = side st.vm ∧ st'.vm.cu.toInt ≤ st.vm.cu.toInt) ∧ ∀ i, side (sv i) = side st.vm
+  | .halt code vm => Asked code → side vm = side st.vm
+  | .haltSpan _ code vm sv => (Asked code → side vm = side st.vm) ∧ ∀ i, side (sv i) = side st.vm
+
+/-- A halt that keeps return data, or one at another end. -/
+local macro "calm_halt" : tactic => `(tactic| first
+  | exact fun _ => rfl
+  | exact fun e => by rcases e with e | e <;> cases e
+  | exact ⟨fun _ => rfl, fun _ => rfl⟩
+  | exact ⟨fun e => by rcases e with e | e <;> cases e, fun _ => rfl⟩)
 
 /-- What a step makes of a syscall's answer. -/
 def after (pc : Nat) (f : VmState → Bool) : StepOutcome → PackedStepOutcome
@@ -57,28 +69,31 @@ theorem calm_cond {st next : PackedIrState} {cost : Nat} {f : Nat → Nat} (hs :
     rw [hc, sub_le (by omega)]; omega
   dsimp only [stepMacroCond]
   split
-  · split <;> exact fun e => by cases e
+  · split <;> calm_halt
   · rename_i h
     split
     · exact key h
-    · exact key h
+    · exact ⟨key h, fun _ => rfl⟩
 
-theorem calm_fault {st : PackedIrState} {i : Nat} {code : ExitCode} {v : VmState} {f : Nat → GuestMem} (h : code ≠ .ok) : Calm st (stepMacroFaultAt st i code v f) := by
+theorem calm_fault {st : PackedIrState} {i : Nat} {code : ExitCode} {v : VmState} {f : Nat → GuestMem} (h : ¬ Asked code) : Calm st (stepMacroFaultAt st i code v f) := by
   dsimp only [stepMacroFaultAt]
   repeat' split
-  all_goals exact fun e => by first | (cases e; done) | exact absurd e h
+  all_goals first
+    | exact fun e => absurd e h
+    | exact ⟨fun e => absurd e h, fun _ => rfl⟩
+    | calm_halt
 
 theorem calm_cold {p : PackedIrProg} {st : PackedIrState} {r1 r2 : UInt8} {n : Nat} : Calm st (stepWinStorePairCold p st r1 r2 n) := by
   unfold stepWinStorePairCold
   dsimp only
   repeat' split
   all_goals first
-    | exact calm_fault (by decide)
-    | exact fun e => by cases e
-    | exact ⟨rfl, by
+    | exact calm_fault (by rintro (e | e) <;> cases e)
+    | calm_halt
+    | exact ⟨⟨rfl, by
         have := sub_le (cu := st.vm.cu) (c := 2) (by omega)
         show (st.vm.cu - 2).toInt ≤ _
-        rw [show (2 : Int64) = Int64.ofInt ((2 : Nat) : Int) from rfl, this]; omega⟩
+        rw [show (2 : Int64) = Int64.ofInt ((2 : Nat) : Int) from rfl, this]; omega⟩, fun _ => rfl⟩
 
 theorem calm_macro {p : PackedIrProg} {st : PackedIrState} (k : MacroKind) (a b c r0 r1 r2 r3 : UInt8) (x y : UInt32) :
     Calm st (stepMacroOp p st k a b c r0 r1 r2 r3 x y) := by
@@ -90,25 +105,25 @@ theorem calm_macro {p : PackedIrProg} {st : PackedIrState} (k : MacroKind) (a b 
     repeat' split
     all_goals first
       | exact calm_cond rfl rfl
-      | exact calm_fault (by decide)
-      | exact fun e => by cases e
+      | exact calm_fault (by rintro (e | e) <;> cases e)
+      | calm_halt
   | winLoadPair64 =>
     unfold stepMacroOp; dsimp only
     split
-    · exact fun e => by cases e
+    · calm_halt
     · split
-      · exact fun e => by cases e
+      · calm_halt
       · rename_i h
         split
-        · exact calm_fault (by decide)
-        · exact ⟨rfl, two h⟩
+        · exact calm_fault (by rintro (e | e) <;> cases e)
+        · exact ⟨⟨rfl, two h⟩, fun _ => rfl⟩
   | winStorePair64 =>
     unfold stepMacroOp; dsimp only
     split
     · split
       · split
-        · exact fun e => by cases e
-        · rename_i h; exact ⟨rfl, two h⟩
+        · calm_halt
+        · rename_i h; exact ⟨⟨rfl, two h⟩, fun _ => rfl⟩
       · exact calm_cold
     · exact calm_cold
   | constUdiv64 | constUdiv32 =>
@@ -116,7 +131,7 @@ theorem calm_macro {p : PackedIrProg} {st : PackedIrState} (k : MacroKind) (a b 
     repeat' split
     all_goals first
       | exact calm_cond rfl rfl
-      | exact fun e => by cases e
+      | calm_halt
   | rot64Imm | rot32Imm | zextShift64 | sextShift64 | ubfx64 | shiftAdd64 | leaImm64 => unfold stepMacroOp stepMacroFixed; dsimp only; exact calm_cond rfl rfl
   | _ => unfold stepMacroOp; dsimp only; exact calm_cond rfl rfl
 
@@ -139,11 +154,11 @@ theorem shape_op {p : PackedIrProg} {st : PackedIrState} (hc : ¬ st.vm.cu ≤ 0
     refine .inl (own (fun _ => rfl) ?_)
     unfold stepOpView; dsimp only
     split
-    · exact fun e => by cases e
+    · calm_halt
     · split
-      · exact fun e => by cases e
+      · calm_halt
       · rename_i h
-        refine ⟨rfl, ?_⟩
+        refine ⟨⟨rfl, ?_⟩, fun _ => rfl⟩
         show (st.vm.cu - 1 - 1).toInt ≤ _
         have h : ¬ st.vm.cu - 1 ≤ 0 := h
         rw [Int64.le_iff_toInt_le, Int64.toInt_zero] at h
@@ -156,28 +171,28 @@ theorem shape_op {p : PackedIrProg} {st : PackedIrState} (hc : ¬ st.vm.cu ≤ 0
     all_goals first
       | exact ⟨rfl, le⟩
       | exact fun _ => rfl
-      | exact fun e => by cases e
+      | calm_halt
       | exact ⟨by unfold PackedIrState.setWin; split <;> rfl, by unfold PackedIrState.setWin; split <;> exact le⟩
 
 theorem shape (p : PackedIrProg) (st : PackedIrState) : Shape p st := by
   by_cases h1 : st.vm.cu ≤ 0
-  · exact .own (.halt .outOfCompute st.vm) (fun sys => stepPackedIr_cu_le_zero p sys st h1) (by intro e; cases e)
+  · exact .own (.halt .outOfCompute st.vm) (fun sys => stepPackedIr_cu_le_zero p sys st h1) (by calm_halt)
   have go : ∀ (op : IrOpView) (st' : PackedIrState) (b : Bool), st'.vm = st.vm → (∀ sys, stepPackedIr p sys st = stepOpView p sys op st' b) → Shape p st := fun op st' b hv h => by
     rcases shape_op (p := p) (st := st') (by rw [hv]; exact h1) op b with ⟨o, h2, h3⟩ | ⟨hash, vm, pc, f, h2, h3, h4⟩
     · refine .own o (fun sys => (h sys).trans (h2 sys)) ?_
       unfold Calm at h3 ⊢; rw [hv] at h3; exact h3
     · exact .call hash vm pc f (by rw [← hv]; exact h2) (by rw [← hv]; exact h3) fun sys => (h sys).trans (h4 sys)
   by_cases h2 : st.vm.pc ≥ p.numSlots
-  · exact .own (.halt .executionOverrun { st.vm with cu := st.vm.cu - 1 }) (fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_left h2]) (by intro e; cases e)
+  · exact .own (.halt .executionOverrun { st.vm with cu := st.vm.cu - 1 }) (fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_left h2]) (by calm_halt)
   cases h3 : (st.coldMidBlock && !p.isLeader st.vm.pc) with
   | false => exact go (p.getSlot st.vm.pc) { st with coldMidBlock := false } false rfl fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_right h2, h3]; rfl
   | true =>
     cases h4 : (p.getSlot st.vm.pc == .empty) with
-    | true => exact .own (.halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) (fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_right h2, h3, h4]; rfl) (by intro e; cases e)
+    | true => exact .own (.halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) (fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_right h2, h3, h4]; rfl) (by calm_halt)
     | false =>
       cases h5 : decodeAtWithMode p.version p.rawText st.vm.pc p.version.staticSyscalls with
       | ok i => exact go (.ofInsn i) st true rfl fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_right h2, h3, h4, h5]; rfl
-      | error e => exact .own (.halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) (fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_right h2, h3, h4, h5]; rfl) (by intro e; cases e)
+      | error e => exact .own (.halt .invalidCallTarget { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_UNSUPPORTED_INSN }) (fun sys => by unfold stepPackedIr; rw [ite_eq_right h1, ite_eq_right h2, h3, h4, h5]; rfl) (by calm_halt)
 
 /-! ## 2. The calls of a run -/
 
@@ -190,12 +205,12 @@ def left (sys : SyscallHandler) (x : UInt32 × VmState) : ByteArray × ByteArray
 def stop (c : Int) (f : UInt32 × VmState → UInt64) (sys : SyscallHandler) : SyscallHandler := fun h vm =>
   if vm.cu.toInt ≤ c then .halt .ok { vm with regs := #[f (h, vm)] } else sys h vm
 
-/-- **A run and the calls it makes**, last call last: they come with ever fewer units, an `ok` leaves the return data of the last one, and a
+/-- **A run and the calls it makes**, last call last: they come with ever fewer units, an end that is `Asked` leaves the return data of the last one, and a
     handler that stops the run is asked the same up to there. -/
 structure Ran (p : PackedIrProg) (sys : SyscallHandler) (n : Nat) (st : PackedIrState) (l : List (UInt32 × VmState)) : Prop where
   less  : ∀ x ∈ l, x.2.cu.toInt < st.vm.cu.toInt
   order : l.Pairwise fun x y => y.2.cu.toInt < x.2.cu.toInt
-  ends  : ∀ vm, packedSemantics.runState p sys n st = .halt .ok vm → side vm = (l.getLast?.map (left sys)).getD (side st.vm)
+  ends  : ∀ code vm, Asked code → packedSemantics.runState p sys n st = .halt code vm → side vm = (l.getLast?.map (left sys)).getD (side st.vm)
   quiet : ∀ c f, (∀ x ∈ l, c < x.2.cu.toInt) → packedSemantics.runState p (stop c f sys) n st = packedSemantics.runState p sys n st
   stops : ∀ c f x, l.getLast? = some x → c = x.2.cu.toInt → ∃ vm, packedSemantics.runState p (stop c f sys) n st = .halt .ok vm ∧ vm.getReg 0 = f x
 
@@ -209,14 +224,14 @@ theorem run_succ (p : PackedIrProg) (sys : SyscallHandler) (n : Nat) (st : Packe
 
 /-- A run without calls. -/
 theorem Ran.nil {p : PackedIrProg} {sys : SyscallHandler} {n : Nat} {st : PackedIrState} {o : StepOutcome} (h : ∀ sys, packedSemantics.runState p sys n st = o)
-    (hs : ∀ vm, o = .halt .ok vm → side vm = side st.vm) : Ran p sys n st [] :=
-  ⟨by simp, .nil, fun vm e => hs vm ((h sys).symm.trans e), fun _ _ _ => (h _).trans (h _).symm, fun _ _ _ e => by cases e⟩
+    (hs : ∀ code vm, Asked code → o = .halt code vm → side vm = side st.vm) : Ran p sys n st [] :=
+  ⟨by simp, .nil, fun code vm k e => hs code vm k ((h sys).symm.trans e), fun _ _ _ => (h _).trans (h _).symm, fun _ _ _ e => by cases e⟩
 
 /-- On from a state with the same return data and no more units. -/
 theorem Ran.on {p : PackedIrProg} {sys : SyscallHandler} {n m : Nat} {st st' : PackedIrState} {l : List (UInt32 × VmState)} (R : Ran p sys m st' l)
     (h : ∀ sys, packedSemantics.runState p sys n st = packedSemantics.runState p sys m st') (hs : side st'.vm = side st.vm) (hc : st'.vm.cu.toInt ≤ st.vm.cu.toInt) :
     Ran p sys n st l :=
-  ⟨fun x hx => Int.lt_of_lt_of_le (R.less x hx) hc, R.order, fun vm e => by rw [← hs]; exact R.ends vm ((h sys).symm.trans e),
+  ⟨fun x hx => Int.lt_of_lt_of_le (R.less x hx) hc, R.order, fun code vm k e => by rw [← hs]; exact R.ends code vm k ((h sys).symm.trans e),
     fun c f hx => by rw [h, h]; exact R.quiet c f hx, fun c f x e hc => by rw [h]; exact R.stops c f x e hc⟩
 
 theorem ran (p : PackedIrProg) {sys : SyscallHandler} (hq : SyscallsMetered sys) : ∀ (n : Nat) (st : PackedIrState), ∃ l, Ran p sys n st l := by
@@ -225,25 +240,25 @@ theorem ran (p : PackedIrProg) {sys : SyscallHandler} (hq : SyscallsMetered sys)
   | ind n ih =>
     intro st
     cases n with
-    | zero => exact ⟨[], .nil (fun sys => by rw [PackedSemantics.runState]) fun _ e => by cases e⟩
+    | zero => exact ⟨[], .nil (fun sys => by rw [PackedSemantics.runState]) fun _ _ _ e => by cases e; rfl⟩
     | succ n =>
       cases shape p st with
       | own o h calm =>
         have hr := fun sys => (run_succ p sys n st).trans (by rw [h sys])
         cases o with
-        | halt c vm => exact ⟨[], .nil hr fun v e => by cases e; exact calm rfl⟩
+        | halt c vm => exact ⟨[], .nil hr fun _ v k e => by cases e; exact calm k⟩
         | cont st' => obtain ⟨l, R⟩ := ih n (by omega) st'; exact ⟨l, R.on hr calm.1 calm.2⟩
         | contSpan d st' sv =>
           dsimp only at hr
           by_cases hd : d ≤ n
           · obtain ⟨l, R⟩ := ih (n - d) (by omega) st'
-            exact ⟨l, R.on (fun sys => (hr sys).trans (ite_eq_left hd)) calm.1 calm.2⟩
-          · exact ⟨[], .nil (fun sys => (hr sys).trans (ite_eq_right hd)) fun _ e => by cases e⟩
+            exact ⟨l, R.on (fun sys => (hr sys).trans (ite_eq_left hd)) calm.1.1 calm.1.2⟩
+          · exact ⟨[], .nil (fun sys => (hr sys).trans (ite_eq_right hd)) fun _ _ _ e => by cases e; exact calm.2 _⟩
         | haltSpan d c vm sv =>
           dsimp only at hr
           by_cases hd : d ≤ n
-          · exact ⟨[], .nil (fun sys => (hr sys).trans (ite_eq_left hd)) fun _ e => by cases e; exact calm rfl⟩
-          · exact ⟨[], .nil (fun sys => (hr sys).trans (ite_eq_right hd)) fun _ e => by cases e⟩
+          · exact ⟨[], .nil (fun sys => (hr sys).trans (ite_eq_left hd)) fun _ _ k e => by cases e; exact calm.1 k⟩
+          · exact ⟨[], .nil (fun sys => (hr sys).trans (ite_eq_right hd)) fun _ _ _ e => by cases e; exact calm.2 _⟩
       | call hash vm pc f cu hs h =>
         have hr := fun sys => (run_succ p sys n st).trans (by rw [h sys])
         have hit : ∀ c g, vm.cu.toInt ≤ c → ∃ v, packedSemantics.runState p (stop c g sys) (n + 1) st = .halt .ok v ∧ v.getReg 0 = g (hash, vm) := fun c g hc =>
@@ -252,7 +267,7 @@ theorem ran (p : PackedIrProg) {sys : SyscallHandler} (hq : SyscallsMetered sys)
         cases ha : sys hash vm with
         | halt code w =>
           have hr' : packedSemantics.runState p sys (n + 1) st = .halt code { w with pc := pc } := (hr sys).trans (by rw [ha]; rfl)
-          refine ⟨[(hash, vm)], by simpa using cu, List.pairwise_singleton _ _, fun v e => ?_, fun c g hc => ?_, fun c g x e hc => ?_⟩
+          refine ⟨[(hash, vm)], by simpa using cu, List.pairwise_singleton _ _, fun _ v _ e => ?_, fun c g hc => ?_, fun c g x e hc => ?_⟩
           · rw [hr'] at e; cases e
             show _ = left sys (hash, vm); unfold left; rw [ha]; rfl
           · rw [hr, miss c g (hc _ (List.mem_singleton.mpr rfl)), ha]; exact hr'.symm
@@ -263,12 +278,12 @@ theorem ran (p : PackedIrProg) {sys : SyscallHandler} (hq : SyscallsMetered sys)
           have hr' : ∀ s, s hash vm = sys hash vm → packedSemantics.runState p s (n + 1) st = packedSemantics.runState p s n (PackedIrState.clearWins w (f w)) :=
             fun s e => (hr s).trans (by rw [e, ha]; rfl)
           have hl : ∀ x ∈ l, x.2.cu.toInt < vm.cu.toInt := fun x hx => Int.lt_of_lt_of_le (R.less x hx) hw
-          refine ⟨(hash, vm) :: l, ?_, List.pairwise_cons.mpr ⟨fun x hx => hl x hx, R.order⟩, fun v e => ?_, fun c g hc => ?_, fun c g x e hc => ?_⟩
+          refine ⟨(hash, vm) :: l, ?_, List.pairwise_cons.mpr ⟨fun x hx => hl x hx, R.order⟩, fun code v k e => ?_, fun c g hc => ?_, fun c g x e hc => ?_⟩
           · intro x hx
             rcases List.mem_cons.mp hx with rfl | hx
             · exact cu
             · exact Int.lt_trans (hl x hx) cu
-          · have := R.ends v ((hr' sys rfl).symm.trans e)
+          · have := R.ends code v k ((hr' sys rfl).symm.trans e)
             rw [this]
             cases l with
             | nil => show side w = left sys (hash, vm); unfold left; rw [ha]
@@ -299,25 +314,22 @@ theorem stop_pcWf {sys : SyscallHandler} (h : SyscallPcWf sys) (c : Int) (f : UI
   · cases e
   · exact h hash vm vm' hr e
 
-/-- **The same return data.** `p` and `q` end alike from `vm0`, whatever the handler. Then an `ok` finds the return data of `p` in the run of `q`. -/
+/-- **The same return data.** `p` and `q` end alike from `vm0`, whatever the handler. Then an `ok`, or an end for want of units, finds the return data of `p` in the run
+    of `q`. -/
 theorem same_side {p q : PackedIrProg} {n : Nat} {vm0 : VmState}
     (E : ∀ sys, SyscallPcWf sys → OutcomeObsEq (packedSemantics.runFuel p sys n vm0) (packedSemantics.runFuel q sys n vm0))
-    {sys : SyscallHandler} (hsys : SyscallPcWf sys) (hq : SyscallsMetered sys) {v w : VmState}
-    (hv : packedSemantics.runFuel p sys n vm0 = .halt .ok v) (hw : packedSemantics.runFuel q sys n vm0 = .halt .ok w) :
+    {sys : SyscallHandler} (hsys : SyscallPcWf sys) (hq : SyscallsMetered sys) {code : ExitCode} (hk : Asked code) {v w : VmState}
+    (hv : packedSemantics.runFuel p sys n vm0 = .halt code v) (hw : packedSemantics.runFuel q sys n vm0 = .halt code w) :
     v.returnData = w.returnData ∧ v.returnProgramId = w.returnProgramId := by
   classical
   obtain ⟨l, P⟩ := ran p hq n { vm := vm0 }
   obtain ⟨m, Q⟩ := ran q hq n { vm := vm0 }
-  have r0 : v.getReg 0 = w.getReg 0 := by
-    have e := E sys hsys
-    rw [hv, hw] at e
-    exact e.2.2.2.2.2 rfl
   -- a call that one of the two makes after the last call of the other tells them apart
-  have alone : ∀ {a b : PackedIrProg} {la lb : List (UInt32 × VmState)} {va vb : VmState}, Ran a sys n { vm := vm0 } la → Ran b sys n { vm := vm0 } lb →
-      packedSemantics.runFuel b sys n vm0 = .halt .ok vb → va.getReg 0 = vb.getReg 0 →
+  have alone : ∀ {a b : PackedIrProg} {la lb : List (UInt32 × VmState)} {vb : VmState}, Ran a sys n { vm := vm0 } la → Ran b sys n { vm := vm0 } lb →
+      packedSemantics.runFuel b sys n vm0 = .halt code vb →
       (∀ f c, OutcomeObsEq (packedSemantics.runFuel a (stop c f sys) n vm0) (packedSemantics.runFuel b (stop c f sys) n vm0)) →
       ∀ x, la.getLast? = some x → (∀ y ∈ lb, x.2.cu.toInt < y.2.cu.toInt) → False := by
-    intro a b la lb va vb A B hb hr e x hx hy
+    intro a b la lb vb A B hb e x hx hy
     have e := e (fun _ => vb.getReg 0 + 1) x.2.cu.toInt
     obtain ⟨u, h1, h2⟩ := A.stops _ (fun _ => vb.getReg 0 + 1) x hx rfl
     have h3 := B.quiet _ (fun _ => vb.getReg 0 + 1) hy
@@ -333,15 +345,15 @@ theorem same_side {p q : PackedIrProg} {n : Nat} {vm0 : VmState}
     | none =>
       cases hm : m.getLast? with
       | none => rfl
-      | some y => exact (alone Q P hv r0.symm (fun f c => (E' f c).symm) y hm (by rw [List.getLast?_eq_none_iff.mp hl]; simp)).elim
+      | some y => exact (alone Q P hv (fun f c => (E' f c).symm) y hm (by rw [List.getLast?_eq_none_iff.mp hl]; simp)).elim
     | some x =>
       cases hm : m.getLast? with
-      | none => exact (alone P Q hw r0 E' x hl (by rw [List.getLast?_eq_none_iff.mp hm]; simp)).elim
+      | none => exact (alone P Q hw E' x hl (by rw [List.getLast?_eq_none_iff.mp hm]; simp)).elim
       | some y =>
         have hx := least P.order hl
         have hy := least Q.order hm
-        have h1 : ¬ x.2.cu.toInt < y.2.cu.toInt := fun h => alone P Q hw r0 E' x hl fun z hz => Int.lt_of_lt_of_le h (hy z hz)
-        have h2 : ¬ y.2.cu.toInt < x.2.cu.toInt := fun h => alone Q P hv r0.symm (fun f c => (E' f c).symm) y hm fun z hz => Int.lt_of_lt_of_le h (hx z hz)
+        have h1 : ¬ x.2.cu.toInt < y.2.cu.toInt := fun h => alone P Q hw E' x hl fun z hz => Int.lt_of_lt_of_le h (hy z hz)
+        have h2 : ¬ y.2.cu.toInt < x.2.cu.toInt := fun h => alone Q P hv (fun f c => (E' f c).symm) y hm fun z hz => Int.lt_of_lt_of_le h (hx z hz)
         have hc : x.2.cu.toInt = y.2.cu.toInt := by omega
         obtain ⟨u, a1, a2⟩ := P.stops _ (fun z => if z = x then 1 else 0) x hl rfl
         obtain ⟨u', b1, b2⟩ := Q.stops _ (fun z => if z = x then 1 else 0) y hm hc
@@ -353,8 +365,8 @@ theorem same_side {p q : PackedIrProg} {n : Nat} {vm0 : VmState}
         by_cases hxy : y = x
         · rw [hxy]
         · rw [ite_eq_right hxy] at this; exact absurd this (by decide)
-  have h1 := P.ends v hv
-  have h2 := Q.ends w hw
+  have h1 := P.ends code v hk hv
+  have h2 := Q.ends code w hk hw
   rw [last] at h1
   have := h1.trans h2.symm
   exact ⟨congrArg Prod.fst this, congrArg Prod.snd this⟩

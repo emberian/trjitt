@@ -115,7 +115,7 @@ section
 
 variable {ver : Version} {cfg : AgaveConfig} {prof : Profile} {a : X64Abi} {img : ByteArray} {p : Nat} {G : List Fact}
   {E : State} {HL : HostLayout} {m : GuestMem} {R : Nat → UInt64} {pc : Nat} {md rf cu rd : BitVec 64} {s : State}
-  {off : UInt32 → Nat} {n k : Nat} {epi : UInt32} {bias : Nat}
+  {off : UInt32 → Nat} {n k : Nat} {epi : UInt32} {bias : Nat} {β : Int}
 
 theorem Cold.word (P : ColdPlace a p) (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {o : Nat}
     (h1 : p + 40 ≤ o) (h2 : o + 8 ≤ a.stackDepth + 8) (h3 : o + 8 ≤ a.stackDepth - 208 ∨ a.stackDepth - 48 ≤ o) :
@@ -146,18 +146,18 @@ theorem leave_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E)
     (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G) (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {k' : Nat}
     {g : Gprs} {F : List Fact} {s' : State} (hc : CS a 0 (p + 40) true s k' g F s') (hF : Stable (coldF HL G R) F)
     (hR : RegFacts R F) (hrbx : g.rbx = a.ctx) (hrsp : g.rsp = a.stackBase.add (p - 8)) {vm : VmState}
-    (hrsi : g.rsi = BitVec.ofNat 64 vm.pc) (h15 : g.r15 = vm.cu.toBitVec) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i)
+    (hrsi : g.rsi = BitVec.ofNat 64 vm.pc) (h15 : g.r15 = BitVec.ofInt 64 (vm.cu.toInt - β)) (hrng : -2 ^ 63 ≤ vm.cu.toInt - β ∧ vm.cu.toInt - β < 2 ^ 63) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i)
     {ec : ExitCode} (hec : ec ≠ .syscallAbort) (hb : bias < 2 ^ 31) (hl : ItemsAt img off k' (leaveItems bias epi ec.toUInt32))
-    (he : off epi < img.size) {bE : CodeBuf} (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecReach prof s' (HaltRel a ec vm) := by
+    {bE : CodeBuf} {ooc com : UInt32} (hT : TestedEpiAt img off epi ooc com bE) :
+    ExecReach prof s' (Told a β ec vm) := by
   have hr := P.room
   have z := P.runIn h.env
   refine ExecReach.trans (leave_run z hc hb hR (hF _ List.mem_cons_self fun o ho => by cases ho; decide) hrbx hrsp
-    (by omega) (by omega) hl he) fun s2 h2 => ?_
+    (by omega) (by omega) hl hT.testedIn) fun s2 h2 => ?_
   have e8 : p - 8 + 8 = p := by omega
   have e40 : p - 8 + 40 = p + 32 := by omega
   rw [e8, e40] at h2
-  refine ExecReach.of_steps (cold_haltRel P.wf (h.base P hE) h2 (Nat.le_refl _) (R := R) hem hec (fun i => ?_) hvm h15 rfl hrsi rfl
+  refine (cold_haltRel P.wf (h.base P hE) h2 (Nat.le_refl _) (R := R) hT rfl hrng hec (fun i => ?_) hvm h15 rfl hrsi rfl
     (List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨hF _ (List.mem_cons_of_mem _ (List.mem_append_left _ hGc))
       (fun o ho => by cases ho), decide_eq_true (Or.inl (by show p + 8 + 8 ≤ p + 32; omega))⟩)) List.mem_cons_self
     ((h.word P (by omega) (by have := P.top; omega) (by have := P.top; omega)).trans hE.entry))
@@ -168,11 +168,11 @@ theorem leave_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E)
 theorem ooc_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E)
     (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G) (H : HaltCode img off n bias epi)
     (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd (off (lid n 10)) s) {vm : VmState} (hpc : vm.pc = pc)
-    (hcu : cu = vm.cu.toBitVec) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i) (hb : bias < 2 ^ 31)
-    (he : off epi < img.size) {bE : CodeBuf} (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecReach prof s (HaltRel a .outOfCompute vm) :=
+    (hcu : cu = BitVec.ofInt 64 (vm.cu.toInt - β)) (hrng : -2 ^ 63 ≤ vm.cu.toInt - β ∧ vm.cu.toInt - β < 2 ^ 63) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i) (hb : bias < 2 ^ 31)
+    {bE : CodeBuf} {ooc com : UInt32} (hT : TestedEpiAt img off epi ooc com bE) :
+    ExecReach prof s (Told a β .outOfCompute vm) :=
   leave_haltRel P hE hGc h (h.run P) (fun _ hf _ => hf) (coldF_regs HL G R) h.regs.rbx h.regs.rsp
-    (h.regs.rsi.trans (by rw [hpc])) (h.regs.r15.trans hcu) hvm (by decide) hb H.ooc he hem
+    (h.regs.rsi.trans (by rw [hpc])) (h.regs.r15.trans hcu) hrng hvm (by decide) hb H.ooc hT
 
 #trjitt_verify_axioms ooc_haltRel
 
@@ -215,9 +215,9 @@ theorem div_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts
     (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G) (H : HaltCode img off n bias epi) {j : Nat} (hj : j = 11 ∨ j = 12)
     (h13 : off (lid n 13) < img.size)
     (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd (off (lid n j)) s) {vm : VmState} (hpc : vm.pc = pc)
-    (hcu : backCu md rf cu = vm.cu.toBitVec) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i) (hb : bias < 2 ^ 31)
-    (he : off epi < img.size) {bE : CodeBuf} (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecReach prof s (HaltRel a .divByZeroOrOverflow vm) := by
+    (hcu : backCu md rf cu = BitVec.ofInt 64 (vm.cu.toInt - β)) (hrng : -2 ^ 63 ≤ vm.cu.toInt - β ∧ vm.cu.toInt - β < 2 ^ 63) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i) (hb : bias < 2 ^ 31)
+    {bE : CodeBuf} {ooc com : UInt32} (hT : TestedEpiAt img off epi ooc com bE) :
+    ExecReach prof s (Told a β .divByZeroOrOverflow vm) := by
   have z := P.runIn h.env
   have L := h.regs
   obtain ⟨k, kr, q, hk, hkr, hin, ql⟩ := H.div
@@ -242,17 +242,17 @@ theorem div_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts
   have h3' := h3.cast (F' := coldF HL G R) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
   refine ExecReach.trans (refund_run (kr := (alu64ri32 .cmp r8 1).length + 6 + (alu64rr .add r15 r9).length) z h3' L.r8 L.r9
     L.r15 c3 (by rw [hk, hkr]; simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, List.length_cons, List.length_nil, x64Cu]; omega) rfl hin) fun s4 h4 => ?_
-  exact leave_haltRel P hE hGc h h4 (fun _ hf _ => hf) (coldF_regs HL G R) L.rbx L.rsp (L.rsi.trans (by rw [hpc])) hcu hvm
-    (by decide) hb ql he hem
+  exact leave_haltRel P hE hGc h h4 (fun _ hf _ => hf) (coldF_regs HL G R) L.rbx L.rsp (L.rsi.trans (by rw [hpc])) hcu hrng hvm
+    (by decide) hb ql hT
 
 /-- **An access violation.** The faulting address is in `rdx`, the width in `r14d`. -/
 theorem av_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G)
     (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G) (H : HaltCode img off n bias epi) {j : Nat} (hj : j = 14 ∨ j = 15)
     (h16 : off (lid n 16) < img.size)
     (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd (off (lid n j)) s) {vm : VmState} (hpc : vm.pc = pc)
-    (hcu : backCu md rf cu = vm.cu.toBitVec) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i) (hb : bias < 2 ^ 31)
-    (he : off epi < img.size) {bE : CodeBuf} (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    ExecReach prof s (HaltRel a .accessViolation vm) := by
+    (hcu : backCu md rf cu = BitVec.ofInt 64 (vm.cu.toInt - β)) (hrng : -2 ^ 63 ≤ vm.cu.toInt - β ∧ vm.cu.toInt - β < 2 ^ 63) (hvm : ∀ i, i < 11 → vm.getReg i.toUInt8 = R i) (hb : bias < 2 ^ 31)
+    {bE : CodeBuf} {ooc com : UInt32} (hT : TestedEpiAt img off epi ooc com bE) :
+    ExecReach prof s (Told a β .accessViolation vm) := by
   have z := P.runIn h.env
   have L := h.regs
   obtain ⟨k, kr, q, hk, hkr, hin, ql⟩ := H.av
@@ -278,8 +278,8 @@ theorem av_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts 
   have h4' := h4.cast (F' := coldF HL G R) rfl rfl fun f hf => List.mem_cons_of_mem _ hf
   refine ExecReach.trans (refund_run (kr := (alu64ri32 .cmp r8 1).length + 6 + (alu64rr .add r15 r9).length) z h4' L.r8 L.r9
     L.r15 c3 (by rw [hk, hkr]; simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, List.length_cons, List.length_nil, x64Cu]; omega) rfl hin) fun s5 h5 => ?_
-  exact leave_haltRel P hE hGc h h5 (fun _ hf _ => hf) (coldF_regs HL G R) L.rbx L.rsp (L.rsi.trans (by rw [hpc])) hcu hvm
-    (by decide) hb ql he hem
+  exact leave_haltRel P hE hGc h h5 (fun _ hf _ => hf) (coldF_regs HL G R) L.rbx L.rsp (L.rsi.trans (by rw [hpc])) hcu hrng hvm
+    (by decide) hb ql hT
 
 #trjitt_verify_axioms div_haltRel
 #trjitt_verify_axioms av_haltRel

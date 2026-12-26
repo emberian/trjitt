@@ -70,82 +70,6 @@ theorem walk_deoptPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (s
   haveI := hu
   exact walk_deoptNext ir inp t u ⟨fun _ hg => (hg.ids.deopt t ht).1⟩ ⟨fun _ hg => (hg.ids.deopt t ht).2⟩
 
-/-! ## Out-of-compute descriptors -/
-
-theorem walk_rungAt_self {B : Nat} (t : EmitState) (k pc : Nat) : Walk B t (t.rungAt k pc) := by
-  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
-
-theorem walk_rungs_self {B : Nat} (t : EmitState) (f : Nat → Nat) : ∀ n, Walk B t (t.rungs f n)
-  | 0 => .refl _ _
-  | n + 1 => (walk_rungs_self t f n).trans (walk_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
-
-theorem walk_ladder_self {B : Nat} (t : EmitState) (f : Nat → Nat) (n : Nat) : Walk B t (t.ladder f n) := by
-  unfold EmitState.ladder
-  split
-  · rw [withTargets_eq]; infer_instance
-  · exact walk_rungs_self t f n
-
-instance walk_ladder {B : Nat} {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Walk B s t] : Walk B s (t.ladder f n) := h.trans (walk_ladder_self t f n)
-
-instance walk_tick {B : Nat} {s : EmitState} (t : EmitState) (pc : Nat) [h : Walk B s t] : Walk B s (t.tick pc) := by unfold EmitState.tick; infer_instance
-
-instance len_ladder {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Len s t] : Len s (t.ladder f n) :=
-  h.walk (B := 0) (walk_ladder_self t f n)
-
-
-theorem walk_coldOocGo {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan)
-    (ePc : Nat) (targets : FixedTargets) :
-    ∀ (fuel pc : Nat) (st : EmitState), Walk B s st →
-      Walk B s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
-  | 0, pc, st, h => by
-    rw [emitX64ColdOocDesc.go]; exact h
-  | fuel + 1, pc, st, h => by
-    haveI := h
-    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Walk B s st'],
-        Walk B s (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st') :=
-      fun pc' st' h' => walk_coldOocGo ir plan ePc targets fuel pc' st' h'
-    rw [emitX64ColdOocDesc.go]
-    dsimp only
-    by_cases h1 : pc ≥ ePc
-    · simp only [h1, ↓reduceIte]; exact h
-    simp only [h1, ↓reduceIte]
-    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
-    · simp only [h2, ↓reduceIte]; infer_instance
-    simp only [h2, Bool.false_eq_true, ↓reduceIte]
-    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
-    · simp only [h3, ↓reduceIte]; infer_instance
-    simp only [h3, ↓reduceIte]
-    generalize ir.getSlot pc = op
-    simp only [Id.run_bind, Id.run_pure]
-    cases op <;> (try dsimp only) <;> first
-      | infer_instance
-      | (repeat' split) <;> first
-          | infer_instance
-          | (generalize hX : (Id.run _ : EmitState) = X
-             have hG : Walk B s X := by
-               rw [← hX]
-               refine walk_forIn_range_from _ _ _ inferInstance fun k t => ⟨?_⟩
-               simp only [Id.run_pure, stepVal]
-               split <;> infer_instance
-             infer_instance)
-
-/-- A descriptor is its label followed by emission that binds only its own ids. -/
-theorem walk_emitX64ColdOocDesc (B : Nat) (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (desc : ColdOocBlockDesc) (tgt : UInt32) :
-    Walk B (st.markTargetHere tgt) (emitX64ColdOocDesc ir plan st desc tgt) := by
-  unfold emitX64ColdOocDesc
-  dsimp only
-  split
-  · infer_instance
-  · split
-    · infer_instance
-    · haveI := walk_coldOocGo (B := B) (s := st.markTargetHere tgt) ir plan desc.endPc.toNat
-        st.targets (desc.endPc.toNat - desc.startPc.toNat + 1) desc.startPc.toNat _
-        (inferInstance : Walk B _ (((st.markTargetHere tgt).appendColdRun ir desc.startPc.toNat
-          desc.endPc.toNat desc.blockMaxCu.toNat).1.withCb fun b =>
-            emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)))
-      infer_instance
-
 /-! ## Shared, exit and fault stubs -/
 
 theorem walk_midPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
@@ -160,19 +84,44 @@ theorem walk_midPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st 
       fun _ _ _ _ => rfl, ⟨List.prefix_refl _, List.prefix_refl _, List.prefix_refl _, fun _ _ h => h, ColdOp.poolLe_addMid _ ir _ _⟩⟩
   · exact Walk.refl B st
 
-theorem walk_sharedNext {B : Nat} {s : EmitState}
+theorem walk_doorsPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState)
+    (hB : B ≤ proBound ir inp) (hdb : doorBound ir inp ≤ st.targetOffs.size) :
+    Walk B st (doorsPhase ir inp st).1 := by
+  unfold doorsPhase
+  split
+  · suffices ∀ k, k ≤ inp.headers.size → Walk B st (doorState ir inp st k).1 from this _ (Nat.le_refl _)
+    intro k hk
+    induction k with
+    | zero => exact .refl _ _
+    | succ k ih =>
+      haveI := ih (by omega)
+      change Walk B st (doorNext ir inp k (doorState ir inp st k)).1
+      unfold doorNext
+      split
+      · exact this
+      · have hd : DynAt B st (proBound ir inp + k).toUInt32 := ⟨fun hS _ => by
+          have h1 := hS.1
+          have h2 : proBound ir inp + k < doorBound ir inp := by unfold doorBound; omega
+          unfold DynId
+          rw [toUInt32_toNat_of_lt (by omega)]
+          exact ⟨by omega, by omega⟩⟩
+        haveI := hd.all
+        infer_instance
+  · exact .refl _ _
+
+theorem walk_sharedNext {B : Nat} {s : EmitState} (ir : PackedIrProg) (inp : X64Stream.Input)
     (key : SharedStub) (tid : UInt32) (st : EmitState) [h : Walk B s st] (hd : DynAt B s tid) :
-    Walk B s (sharedNext key tid st) := by
+    Walk B s (sharedNext ir inp key tid st) := by
   haveI := hd.all
   unfold sharedNext
   cases key <;> dsimp only <;> infer_instance
 
 /-- The shared stubs, up to the depth-fault label. -/
-theorem walk_sharedStubs (B : Nat) (st : EmitState) :
-    Walk B st ((stubList st).foldl (fun s kt => sharedNext kt.1 kt.2 s) st) := by
+theorem walk_sharedStubs (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
+    Walk B st ((stubList st).foldl (fun s kt => sharedNext ir inp kt.1 kt.2 s) st) := by
   refine walk_list_foldl_mem _ _ (fun u kt hkt hu => ?_) _ (Walk.refl B st)
   haveI := hu
-  exact walk_sharedNext kt.1 kt.2 u ⟨fun _ hg =>
+  exact walk_sharedNext ir inp kt.1 kt.2 u ⟨fun _ hg =>
     hg.ids.shared kt.1 kt.2 (mem_stubList.mp hkt)⟩
 
 theorem walk_exitPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
@@ -192,9 +141,8 @@ theorem walk_faultPhase (B : Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (s
   unfold faultNext; dsimp only; infer_instance
 
 #trjitt_verify_axioms walk_deoptPhase
-#trjitt_verify_axioms walk_coldOocGo
-#trjitt_verify_axioms walk_emitX64ColdOocDesc
 #trjitt_verify_axioms walk_midPhase
+#trjitt_verify_axioms walk_doorsPhase
 #trjitt_verify_axioms walk_sharedStubs
 #trjitt_verify_axioms walk_exitPhase
 #trjitt_verify_axioms walk_faultPhase

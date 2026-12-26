@@ -42,11 +42,11 @@ def repaired (cfg : AgaveConfig) (st : PackedIrState) (h : X64Xmm.Hint) (v : Fin
 section
 
 variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {L : X64Site}
-  {top n : Nat} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {b b' cb : CodeBuf}
+  {top : Nat} {n : Int} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState} {b b' cb : CodeBuf}
   {offs : Array UInt32} {ptid : UInt32}
 
 /-- The host stands between slots at the cursor `b`. -/
-structure Here (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top n : Nat) (st : PackedIrState)
+structure Here (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top : Nat) (n : Int) (st : PackedIrState)
     (a : X64Arch) (cb : CodeBuf) (offs : Array UInt32) (ptid : UInt32) (b : CodeBuf) (ms : X64Arch.MachineState) : Prop where
   inv : MemInv ver cfg a.profile.feat env HL L top st ms.1
   rel : X64Boundary ms.1 st n

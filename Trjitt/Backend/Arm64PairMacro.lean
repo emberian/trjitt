@@ -163,7 +163,7 @@ theorem At.pairLoad (X : Setting ir plan H base fb) (A : At ir plan env base sp 
   have hs1 : ({ st with coldMidBlock := false } : PackedIrState) = st := by rw [← cold]
   obtain ⟨sh, took⟩ : ∃ sh, stepPackedIr ir sys st = .contSpan 1 (Arm64SliceSim.wrote (Arm64SliceSim.wrote st r1 v1 (st.vm.pc + 1)) r2 v2 (st.vm.pc + 2)) sh := by
     rw [← A.pc] at hop hsec
-    rw [stepPackedIr_hot (sys := sys) hcu (A.num X) cold hop, hs1, X64ColdMacro.pair_plain (hca.getWin (X64Native.windowless X.cov.wf) _) hsec sys, g1, g2]
+    rw [stepPackedIr_hot (sys := sys) hcu (A.num X) cold hop, hs1, X64ColdMacro.pair_plain (hca.getWin (X64ColdMacro.windowless X.cov.wf) _) hsec sys, g1, g2]
     unfold X64ColdMacro.pairOut
     dsimp only
     rw [ite_eq_right (by omega), wrote_twice cold]
@@ -314,7 +314,7 @@ theorem At.pairStore (X : Setting ir plan H base fb) (A : At ir plan env base sp
     rw [stepPackedIr_hot (sys := sys) hcu (A.num X) cold hop, hs1]
     show ∃ sh, stepMacroOp ir st .winStorePair64 2 2 2 w.winSlot r1 r2 r3 a a1 = _
     unfold stepMacroOp
-    simp only [hca.getWin (X64Native.windowless X.cov.wf) w.winSlot, ite_self]
+    simp only [hca.getWin (X64ColdMacro.windowless X.cov.wf) w.winSlot, ite_self]
     unfold stepWinStorePairCold
     rw [hsec]
     dsimp only

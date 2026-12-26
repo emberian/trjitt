@@ -162,36 +162,38 @@ theorem fixedIds_lt (h : DriverFits ir plan) : fixedIds ir (drvInp plan) < 2 ^ 3
   have k0 := skip_fault ir (drvInp plan)
   have r1 := reach_overrun (ir := ir) (inp := drvInp plan) _ k0
   have k1 := skip_next k0 r1
-  have r2 := reach_epilogue (ir := ir) (inp := drvInp plan) _ k1
+  have r2 := reach_tested (ir := ir) (inp := drvInp plan) _ k1
   have k2 := skip_next k1 r2
-  have r3 := reach_faultShared (ir := ir) (inp := drvInp plan) _ k2
+  have r3 := reach_oocPure (ir := ir) (inp := drvInp plan) _ k2
   have k3 := skip_next k2 r3
-  have r4 := reach_oocPure (ir := ir) (inp := drvInp plan) _ k3
+  have r4 := reach_epilogue (ir := ir) (inp := drvInp plan) _ k3
   have k4 := skip_next k3 r4
-  have r5 := reach_refresh (ir := ir) (inp := drvInp plan) _ k4
+  have r5 := reach_faultShared (ir := ir) (inp := drvInp plan) _ k4
   have k5 := skip_next k4 r5
-  have r6 := reach_load (ir := ir) (inp := drvInp plan) _ k5
+  have r6 := reach_refresh (ir := ir) (inp := drvInp plan) _ k5
   have k6 := skip_next k5 r6
-  have r7 := reach_store (ir := ir) (inp := drvInp plan) _ k6
+  have r7 := reach_load (ir := ir) (inp := drvInp plan) _ k6
   have k7 := skip_next k6 r7
-  have r8 := reach_syscall (ir := ir) (inp := drvInp plan) _ k7
+  have r8 := reach_store (ir := ir) (inp := drvInp plan) _ k7
   have k8 := skip_next k7 r8
-  have r9 := reach_extLoad (ir := ir) (inp := drvInp plan) _ k8
+  have r9 := reach_syscall (ir := ir) (inp := drvInp plan) _ k8
   have k9 := skip_next k8 r9
-  have r10 := reach_extStore (ir := ir) (inp := drvInp plan) _ k9
+  have r10 := reach_extLoad (ir := ir) (inp := drvInp plan) _ k9
   have k10 := skip_next k9 r10
-  have r11 := reach_runEntry (ir := ir) (inp := drvInp plan) _ k10
+  have r11 := reach_extStore (ir := ir) (inp := drvInp plan) _ k10
   have k11 := skip_next k10 r11
-  have r12 := reach_midEntry (ir := ir) (inp := drvInp plan) _ k11
+  have r12 := reach_runEntry (ir := ir) (inp := drvInp plan) _ k11
   have k12 := skip_next k11 r12
+  have r13 := reach_midEntry (ir := ir) (inp := drvInp plan) _ k12
+  have k13 := skip_next k12 r13
   have c := core_size ir (drvInp plan)
-  have k13 : (sCore ir (drvInp plan)).targets.skip = 0 := by rw [core_targets]; exact k12
-  have r14 := reach_faultTable (ir := ir) (inp := drvInp plan) _ k13
-  have k14 := skip_next k13 r14
-  have r15 := reach_pool (ir := ir) (inp := drvInp plan) _ k14
+  have k14 : (sCore ir (drvInp plan)).targets.skip = 0 := by rw [core_targets]; exact k13
+  have r15 := reach_faultTable (ir := ir) (inp := drvInp plan) _ k14
   have k15 := skip_next k14 r15
-  have r16 := reach_pcTable (ir := ir) (inp := drvInp plan) (sMid ir (drvInp plan)).2.1
-    (sMid ir (drvInp plan)).2.2 _ k15
+  have r16 := reach_pool (ir := ir) (inp := drvInp plan) _ k15
+  have k16 := skip_next k15 r16
+  have r17 := reach_pcTable (ir := ir) (inp := drvInp plan) (sDoors ir (drvInp plan)).2
+    (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 _ k16
   have b := fixedIds_le ir (drvInp plan)
   have e := h.small.1
   have s0 := b
@@ -207,14 +209,15 @@ theorem fixedIds_lt (h : DriverFits ir plan) : fixedIds ir (drvInp plan) < 2 ^ 3
   have s10 := Nat.le_trans s9 r10.tab.size
   have s11 := Nat.le_trans s10 r11.tab.size
   have s12 := Nat.le_trans s11 r12.tab.size
-  have s13 := Nat.le_trans s12 c
-  have s14 := Nat.le_trans s13 r14.tab.size
+  have s13 := Nat.le_trans s12 r13.tab.size
+  have s14 := Nat.le_trans s13 c
   have s15 := Nat.le_trans s14 r15.tab.size
   have s16 := Nat.le_trans s15 r16.tab.size
-  exact Nat.lt_of_le_of_lt s16 e
+  have s17 := Nat.le_trans s16 r17.tab.size
+  exact Nat.lt_of_le_of_lt s17 e
 
 theorem tail_all (h : DriverFits ir plan) : Tail ir (drvInp plan)
-    [9, 0, 3, 5, 6, 18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7]
+    [9, 20, 5, 0, 3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7]
     (sFault ir (drvInp plan)) :=
   t_fault ir _ (fixedIds_lt h) (skip_fault ir _) h.small
 
@@ -229,14 +232,13 @@ theorem stage_fault (h : DriverFits ir plan) : Stage ir (drvInp plan) (sFault ir
   have g := good_fault h
   ⟨g.skip, g.base, ⟨g.wf, g.valid⟩⟩
 
-/-- The stretch from block `i` to the end of the hot loop, with the cold loop and the stubs. -/
+theorem small_deopt (h : DriverFits ir plan) : Small (sDeopt ir (drvInp plan)) :=
+  (restW ir (drvInp plan)).small (small_of_reach (tail_all h).reach h.small)
+
+/-- The stretch from block `i` to the end of the hot loop, with the deopt phase and the stubs. -/
 theorem small_hot (h : DriverFits ir plan) {i : Nat} (hi : i ≤ (drvInp plan).headers.size) :
     Small (hot ir (drvInp plan) i).1 := by
-  have hS := small_of_reach (tail_all h).reach h.small
-  have h1 := (restW ir (drvInp plan)).small hS
-  have h2 := oocW ir (drvInp plan) 0 (drvInp plan).info.coldOocDescs.size
-  rw [Nat.zero_add] at h2
-  have h3 := (deoptW ir (drvInp plan)).small (h2.small h1)
+  have h3 := (deoptW ir (drvInp plan)).small (small_deopt h)
   have h4 := hotW ir (drvInp plan) i ((drvInp plan).headers.size - i)
   rw [Nat.add_sub_cancel' hi] at h4
   exact h4.small h3
@@ -248,21 +250,20 @@ theorem good_hot (h : DriverFits ir plan) {i : Nat} (hi : i ≤ (drvInp plan).he
   have hS := small_hot h hi
   exact h1.good hS (hotStart_good ir _ (h1.small hS))
 
-theorem small_ooc (h : DriverFits ir plan) {i : Nat}
-    (hi : i ≤ (drvInp plan).info.coldOocDescs.size) : Small (sOoc ir (drvInp plan) i) := by
-  have hS := small_of_reach (tail_all h).reach h.small
-  have h1 := oocW ir (drvInp plan) i ((drvInp plan).info.coldOocDescs.size - i)
-  rw [Nat.add_sub_cancel' hi] at h1
-  exact h1.small ((restW ir (drvInp plan)).small hS)
+theorem good_deopt (h : DriverFits ir plan) :
+    Good (fixedIds ir (drvInp plan)) (sDeopt ir (drvInp plan)) :=
+  (deoptW ir _).good (small_deopt h) (good_hot h (Nat.le_refl _))
 
-theorem good_ooc (h : DriverFits ir plan) {i : Nat}
-    (hi : i ≤ (drvInp plan).info.coldOocDescs.size) :
-    Good (fixedIds ir (drvInp plan)) (sOoc ir (drvInp plan) i) := by
-  have h1 := oocW ir (drvInp plan) 0 i
+theorem good_hot_door (h : DriverFits ir plan) {i : Nat} (hi : i ≤ (drvInp plan).headers.size) :
+    Good (doorBound ir (drvInp plan)) (hot ir (drvInp plan) i).1 := by
+  have h1 := hotW_door ir (drvInp plan) 0 i
   rw [Nat.zero_add] at h1
-  have hS := small_ooc h hi
-  have hD := h1.small hS
-  exact h1.good hS ((deoptW ir _).good hD (good_hot h (Nat.le_refl _)))
+  have hS := small_hot h hi
+  exact h1.good hS (hotStart_good_door ir _ (h1.small hS))
+
+theorem good_deopt_door (h : DriverFits ir plan) :
+    Good (doorBound ir (drvInp plan)) (sDeopt ir (drvInp plan)) :=
+  (walk_deoptPhase (doorBound ir (drvInp plan)) ir _ _).good (small_deopt h) (good_hot_door h (Nat.le_refl _))
 
 /-! ## The final buffer behind a state -/
 
@@ -277,18 +278,15 @@ theorem wf_compiled (h : DriverFits ir plan) : X64RelaxFixupsWf (compileX64CodeB
 theorem grew_fault (h : DriverFits ir plan) :
     Grew (sFault ir (drvInp plan)).cb (sEnd ir (drvInp plan)).cb := (tail_all h).reach.tab.cb
 
-theorem grew_ooc (h : DriverFits ir plan) {i : Nat}
-    (hi : i ≤ (drvInp plan).info.coldOocDescs.size) :
-    Grew (sOoc ir (drvInp plan) i).cb (sEnd ir (drvInp plan)).cb := by
-  have h1 := oocW ir (drvInp plan) i ((drvInp plan).info.coldOocDescs.size - i)
-  rw [Nat.add_sub_cancel' hi] at h1
-  exact (h1.cb.trans (restW ir _).cb).trans (grew_fault h)
+theorem grew_deopt (h : DriverFits ir plan) :
+    Grew (sDeopt ir (drvInp plan)).cb (sEnd ir (drvInp plan)).cb :=
+  (restW ir _).cb.trans (grew_fault h)
 
 theorem grew_hot (h : DriverFits ir plan) {i : Nat} (hi : i ≤ (drvInp plan).headers.size) :
     Grew (hot ir (drvInp plan) i).1.cb (sEnd ir (drvInp plan)).cb := by
   have h4 := hotW ir (drvInp plan) i ((drvInp plan).headers.size - i)
   rw [Nat.add_sub_cancel' hi] at h4
-  exact (h4.cb.trans (deoptW ir _).cb).trans (grew_ooc h (i := 0) (Nat.zero_le _))
+  exact (h4.cb.trans (deoptW ir _).cb).trans (grew_deopt h)
 
 /-! ## Entries of the final table -/
 
@@ -350,33 +348,34 @@ structure LabelAt (ir : PackedIrProg) (plan : MachPlan) (tid : Nat) (b b' : Code
   inside : x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
              (compileX64CodeBuf ir plan).2[tid]!.toNat < (compileX64 ir plan).code.size
 
-/-- The cursor right behind the pure out-of-compute stub, where the window-table refresh starts:
-    every pc, descriptor, stub and trap label is at or in front of it. -/
+/-- The cursor right behind the shared fault dispatcher, where the window-table refresh starts:
+    every pc, door, stub and trap label is at or in front of it. -/
 theorem inside_refresh (h : DriverFits ir plan) :
     x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
-      (sOocPure ir (drvInp plan)).cb.bytes.size < (compileX64 ir plan).code.size := by
+      (sFaultShared ir (drvInp plan)).cb.bytes.size < (compileX64 ir plan).code.size := by
   have T := t_refresh ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _) h.small
-  have hO := t_oocPure ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _) h.small
-  have hw : CodeBufFixupsWf (sOocPure ir (drvInp plan)).cb := by
-    have r := (((r_overrun ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb.trans
+  have hO := t_faultShared ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _) h.small
+  have hw : CodeBufFixupsWf (sFaultShared ir (drvInp plan)).cb := by
+    have r := ((((r_overrun ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb.trans
+      (r_tested ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb).trans
+      (r_oocPure ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb).trans
       (r_epilogue ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb).trans
-      (r_faultShared ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb).trans
-      (r_oocPure ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb
+      (r_faultShared ir (drvInp plan) (fixedIds_lt h) (skip_fault ir _)).tab.cb
     exact (r.ext (small_of_reach hO.reach h.small).2 (stage_fault h).tab.wf).2
-  have hg : Grew (emitAlu32rr (sOocPure ir (drvInp plan)).cb .xor rax rax)
+  have hg : Grew (emitAlu32rr (sFaultShared ir (drvInp plan)).cb .xor rax rax)
       (sRefresh ir (drvInp plan)).cb := by
     unfold sRefresh refreshPhase
     rw [withCb_cb, markTargetHere_cb]
     unfold emitX64InitRegionTables
     simp only [List.foldl]
     infer_instance
-  have hpure : (emitAlu32rr (sOocPure ir (drvInp plan)).cb .xor rax rax).fixups =
-      (sOocPure ir (drvInp plan)).cb.fixups := by
-    generalize (sOocPure ir (drvInp plan)).cb = b
+  have hpure : (emitAlu32rr (sFaultShared ir (drvInp plan)).cb .xor rax rax).fixups =
+      (sFaultShared ir (drvInp plan)).cb.fixups := by
+    generalize (sFaultShared ir (drvInp plan)).cb = b
     rcases b with ⟨_, _, _⟩; rfl
-  have hlt : (sOocPure ir (drvInp plan)).cb.bytes.size <
-      (emitAlu32rr (sOocPure ir (drvInp plan)).cb .xor rax rax).bytes.size := by
-    generalize (sOocPure ir (drvInp plan)).cb = b
+  have hlt : (sFaultShared ir (drvInp plan)).cb.bytes.size <
+      (emitAlu32rr (sFaultShared ir (drvInp plan)).cb .xor rax rax).bytes.size := by
+    generalize (sFaultShared ir (drvInp plan)).cb = b
     rcases b with ⟨bs, _, _⟩
     change bs.size < ((bs.push _).push _).size
     rw [ByteArray.size_push, ByteArray.size_push]; omega
@@ -393,39 +392,41 @@ theorem tail_keep {ks : List Nat} {s : EmitState} (T : Tail ir (drvInp plan) ks 
 theorem not_at_lt {ks : List Nat} {i : Nat} (h : i < ir.numSlots) : ¬ At ir ks i :=
   fun ⟨k, _, e⟩ => by omega
 
-theorem not_at_ge {ks : List Nat} (hks : ∀ k ∈ ks, k < 20) {i : Nat} (h : ir.numSlots + 20 ≤ i) :
+theorem not_at_ge {ks : List Nat} (hks : ∀ k ∈ ks, k < 21) {i : Nat} (h : ir.numSlots + 21 ≤ i) :
     ¬ At ir ks i := fun ⟨k, hk, e⟩ => by have := hks k hk; omega
 
 theorem not_at_ne {ks : List Nat} {k : Nat} (h : k ∉ ks) : ¬ At ir ks (ir.numSlots + k) :=
   fun ⟨j, hj, e⟩ => h (by rwa [show k = j by omega])
 
-/-- An entry bound no later than the pure out-of-compute stub, and not one of the later helpers,
+/-- An entry bound no later than the shared fault dispatcher, and not one of the later helpers,
     relaxes to an offset inside the image. -/
 theorem inside_early (h : DriverFits ir plan) {i : Nat}
-    (hi : i < (sOocPure ir (drvInp plan)).targetOffs.size)
-    (hn : ¬ At ir [18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7] i) :
+    (hi : i < (sFaultShared ir (drvInp plan)).targetOffs.size)
+    (hn : ¬ At ir [18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7] i) :
     x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
       (compileX64CodeBuf ir plan).2[i]!.toNat < (compileX64 ir plan).code.size := by
   have hf := fixedIds_lt h
   have hk := skip_fault ir (drvInp plan)
-  have T := t_oocPure ir (drvInp plan) hf hk h.small
+  have T := t_faultShared ir (drvInp plan) hf hk h.small
   have r1 := (r_overrun ir (drvInp plan) hf hk).tab
-  have r2 := (r_epilogue ir (drvInp plan) hf hk).tab
-  have r3 := (r_faultShared ir (drvInp plan) hf hk).tab
-  have r4 := (r_oocPure ir (drvInp plan) hf hk).tab
-  have b4 := (small_of_reach T.reach h.small).2
+  have r2 := (r_tested ir (drvInp plan) hf hk).tab
+  have r3 := (r_oocPure ir (drvInp plan) hf hk).tab
+  have r4 := (r_epilogue ir (drvInp plan) hf hk).tab
+  have r5 := (r_faultShared ir (drvInp plan) hf hk).tab
+  have b5 := (small_of_reach T.reach h.small).2
+  have b4 := Nat.lt_of_le_of_lt r5.cb.le b5
   have b3 := Nat.lt_of_le_of_lt r4.cb.le b4
   have b2 := Nat.lt_of_le_of_lt r3.cb.le b3
   have b1 := Nat.lt_of_le_of_lt r2.cb.le b2
-  have tab := r4.ok b4 (r3.ok b3 (r2.ok b2 (r1.ok b1 (stage_fault h).tab)))
+  have tab := r5.ok b5 (r4.ok b4 (r3.ok b3 (r2.ok b2 (r1.ok b1 (stage_fault h).tab))))
   -- both the entry itself and the overrun label a dead pc falls back to are bound by then
   have hov : (drvTargets ir (drvInp plan)).overrunStub.toNat = ir.numSlots + 9 :=
     fixed_toNat ir (drvInp plan) hf (k := 9) (by decide)
   have hbase := (stage_fault h).base
-  have hsz := Nat.le_trans (Nat.le_trans (Nat.le_trans r1.size r2.size) r3.size) r4.size
+  have hsz := Nat.le_trans (Nat.le_trans (Nat.le_trans (Nat.le_trans r1.size r2.size) r3.size) r4.size) r5.size
   have hwf := wf_compiled h
-  have place : ∀ j, j < (sOocPure ir (drvInp plan)).targetOffs.size →
-      ¬ At ir [18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7] j →
+  have place : ∀ j, j < (sFaultShared ir (drvInp plan)).targetOffs.size →
+      ¬ At ir [18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7] j →
       x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
         (sEnd ir (drvInp plan)).targetOffs[j]!.toNat < (compileX64 ir plan).code.size := by
     intro j hj hnj
@@ -511,23 +512,19 @@ theorem hot_keep (h : DriverFits ir plan) {i : Nat} (hi : i ≤ (drvInp plan).he
     {t : Nat} (ht : t < fixedIds ir (drvInp plan))
     (hblk : ∀ k, i ≤ k → k < (drvInp plan).headers.size →
       t ≠ ((drvInp plan).block k).startPc.toNat)
-    (hooc : t < ir.numSlots + 20) (hdep : t ≠ ir.numSlots + 15)
-    (htail : ¬ At ir [9, 0, 3, 5, 6, 18, 1, 2, 8, 10, 11, 12, 13, 14, 19, 16, 4, 17, 7] t) :
+    (hdep : t ≠ ir.numSlots + 15)
+    (htail : ¬ At ir [9, 20, 5, 0, 3, 18, 1, 2, 8, 10, 11, 14, 19, 16, 4, 17, 7] t) :
     (sEnd ir (drvInp plan)).targetOffs[t]! = (hot ir (drvInp plan) i).1.targetOffs[t]! := by
   have hf := fixedIds_lt h
   have h4 := hotW ir (drvInp plan) i ((drvInp plan).headers.size - i)
   rw [Nat.add_sub_cancel' hi] at h4
-  have h5 := oocW ir (drvInp plan) 0 (drvInp plan).info.coldOocDescs.size
-  rw [Nat.zero_add] at h5
   have hSf := small_of_reach (tail_all h).reach h.small
   have hdf : (drvTargets ir (drvInp plan)).directDepthFault.toNat = ir.numSlots + 15 :=
     fixed_toNat ir (drvInp plan) hf (k := 15) (by decide)
   rw [tail_keep (tail_all h) (Nat.lt_of_lt_of_le ht (stage_fault h).base) htail,
-    (restW ir _).keep hSf (good_ooc h (Nat.le_refl _)) t ht (by rw [hdf]; exact hdep),
-    h5.keep (small_ooc h (Nat.le_refl _)) (good_ooc h (Nat.zero_le _)) t ht
-      (fun ⟨k, _, hk, e⟩ => by rw [oocId_toNat ir _ hf hk] at e; omega)]
+    (restW ir _).keep hSf (good_deopt h) t ht (by rw [hdf]; exact hdep)]
   change (sDeopt ir (drvInp plan)).targetOffs[t]! = _
-  rw [(deoptW ir _).keep (small_ooc h (Nat.zero_le _)) (good_hot h (Nat.le_refl _)) t ht]
+  rw [(deoptW ir _).keep (small_deopt h) (good_hot h (Nat.le_refl _)) t ht]
   exact h4.keep (small_hot h (Nat.le_refl _)) (good_hot h hi) t ht
     (fun ⟨k, h1, h2, e⟩ => hblk k h1 h2 e)
 
@@ -550,7 +547,7 @@ theorem compiled_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
     have := w2.cb; rwa [markTargetHere_cb] at this
   refine label_mk h g.wf hg (grew_hot h hi) (Nat.lt_of_lt_of_le hge (tail_all h).reach.tab.size)
     ?_ (Or.inr ?_) (fun _ => ?_)
-  · rw [hot_keep h (i := i + 1) hi hB ?_ (by omega) (by omega) (not_at_lt hlt)]
+  · rw [hot_keep h (i := i + 1) hi hB ?_ (by omega) (not_at_lt hlt)]
     · exact block_bound h hs hi
     · intro k h1 h2 e
       have := hs.inj i k hi h2 (UInt32.toNat_inj.mp e)
@@ -565,9 +562,10 @@ theorem compiled_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
   · have hf := fixedIds_lt h
     have hk := skip_fault ir (drvInp plan)
     refine inside_early h ?_ (not_at_lt hlt)
-    exact Nat.lt_of_lt_of_le hge (Nat.le_trans (Nat.le_trans (Nat.le_trans
-      (r_overrun ir _ hf hk).tab.size (r_epilogue ir _ hf hk).tab.size)
-      (r_faultShared ir _ hf hk).tab.size) (r_oocPure ir _ hf hk).tab.size)
+    exact Nat.lt_of_lt_of_le hge (Nat.le_trans (Nat.le_trans (Nat.le_trans (Nat.le_trans
+      (r_overrun ir _ hf hk).tab.size (r_tested ir _ hf hk).tab.size)
+      (r_oocPure ir _ hf hk).tab.size) (r_epilogue ir _ hf hk).tab.size)
+      (r_faultShared ir _ hf hk).tab.size)
 
 #trjitt_verify_axioms compiled_block
 
@@ -575,8 +573,8 @@ theorem compiled_block (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
 
 theorem hotStart_get (ir : PackedIrProg) (inp : X64Stream.Input) (t : Nat) :
     (hotStart ir inp).targetOffs[t]! = 0 := by
-  change (Array.replicate (proBound ir inp) (0 : UInt32))[t]! = 0
-  by_cases h : t < proBound ir inp
+  change (Array.replicate (doorBound ir inp) (0 : UInt32))[t]! = 0
+  by_cases h : t < doorBound ir inp
   · rw [getElem!_pos _ t (by rw [Array.size_replicate]; exact h), Array.getElem_replicate]
   · rw [getElem!_neg _ t (by rw [Array.size_replicate]; exact h)]; rfl
 
@@ -606,9 +604,10 @@ theorem compiled_jump (h : DriverFits ir plan) (tgt : Nat) :
   have hk := skip_fault ir (drvInp plan)
   have hb := (stage_fault h).base
   have hF := (tail_all h).reach.tab.size
-  have ho := Nat.le_trans (Nat.le_trans (Nat.le_trans
-      (r_overrun ir _ hf hk).tab.size (r_epilogue ir _ hf hk).tab.size)
-      (r_faultShared ir _ hf hk).tab.size) (r_oocPure ir _ hf hk).tab.size
+  have ho := Nat.le_trans (Nat.le_trans (Nat.le_trans (Nat.le_trans
+      (r_overrun ir _ hf hk).tab.size (r_tested ir _ hf hk).tab.size)
+      (r_oocPure ir _ hf hk).tab.size) (r_epilogue ir _ hf hk).tab.size)
+      (r_faultShared ir _ hf hk).tab.size
   have hj : jumpId ir tgt < fixedIds ir (drvInp plan) := by
     unfold jumpId fixedIds; split <;> omega
   have hlt : jumpId ir tgt < (compileX64CodeBuf ir plan).2.size := by rw [final_size]; omega
@@ -677,51 +676,11 @@ theorem compiled_bound (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
     have hkn := hs.lt k (by omega)
     have hend := hot_keep h (Nat.le_of_lt hi) hj (fun j h1 h2 e => by
       have := hs.inj k j (by omega) h2 (UInt32.toNat_inj.mp (by rw [← ek, ← e]))
-      omega) (by omega) (by omega) (not_at_lt (by omega))
+      omega) (by omega) (not_at_lt (by omega))
     rw [final_get (Or.inr (by rw [hend]; exact hne)), hend]
-
-/-! ### Out-of-compute descriptors -/
-
-/-- **Every descriptor's code sits at the offset its id is bound to.** -/
-theorem compiled_ooc (h : DriverFits ir plan) {i : Nat}
-    (hi : i < (drvInp plan).info.coldOocDescs.size) :
-    LabelAt ir plan (oocId ir (drvInp plan) i).toNat (sOoc ir (drvInp plan) i).cb
-      (sOoc ir (drvInp plan) (i + 1)).cb := by
-  have hf := fixedIds_lt h
-  have hk := skip_fault ir (drvInp plan)
-  have hn := oocId_toNat ir (drvInp plan) hf hi
-  have g := good_ooc h (Nat.le_of_lt hi)
-  have w := walk_emitX64ColdOocDesc (fixedIds ir (drvInp plan)) ir (drvInp plan).info
-    (sOoc ir (drvInp plan) i) (drvInp plan).info.coldOocDescs[i]! (oocId ir (drvInp plan) i)
-  have hS := small_ooc h (i := i + 1) hi
-  have hB : (oocId ir (drvInp plan) i).toNat < fixedIds ir (drvInp plan) := by
-    rw [hn]; unfold fixedIds; omega
-  have hF := Nat.lt_of_lt_of_le hB (stage_fault h).base
-  have h5 := oocW ir (drvInp plan) (i + 1) ((drvInp plan).info.coldOocDescs.size - (i + 1))
-  rw [Nat.add_sub_cancel' hi] at h5
-  have hSf := small_of_reach (tail_all h).reach h.small
-  have hdf : (drvTargets ir (drvInp plan)).directDepthFault.toNat = ir.numSlots + 15 :=
-    fixed_toNat ir (drvInp plan) hf (k := 15) (by decide)
-  have hg : Grew (sOoc ir (drvInp plan) i).cb (sOoc ir (drvInp plan) (i + 1)).cb := by
-    have := w.cb; rwa [markTargetHere_cb] at this
-  refine label_mk h g.wf hg (grew_ooc h hi) (Nat.lt_of_lt_of_le hF (tail_all h).reach.tab.size)
-    ?_ (Or.inl (by rw [hn]; omega)) fun _ => ?_
-  · rw [tail_keep (tail_all h) hF (not_at_ge (by decide) (by rw [hn]; omega)),
-      (restW ir _).keep hSf (good_ooc h (Nat.le_refl _)) _ hB (by rw [hdf, hn]; omega),
-      h5.keep (small_ooc h (Nat.le_refl _)) (good_ooc h hi) _ hB (fun ⟨k, h1, h2, e⟩ => by
-        rw [oocId_toNat ir _ hf h2, hn] at e; omega)]
-    change (emitX64ColdOocDesc ir (drvInp plan).info (sOoc ir (drvInp plan) i)
-      (drvInp plan).info.coldOocDescs[i]! (oocId ir (drvInp plan) i)).targetOffs[_]! = _
-    rw [w.keep hS (g.mark (small_ooc h (Nat.le_of_lt hi)).2 _) _ hB, mark_get g.skip
-      (Nat.lt_of_lt_of_le hB g.base)]
-  · refine inside_early h ?_ (not_at_ge (by decide) (by rw [hn]; omega))
-    exact Nat.lt_of_lt_of_le hF (Nat.le_trans (Nat.le_trans (Nat.le_trans
-      (r_overrun ir _ hf hk).tab.size (r_epilogue ir _ hf hk).tab.size)
-      (r_faultShared ir _ hf hk).tab.size) (r_oocPure ir _ hf hk).tab.size)
 
 #trjitt_verify_axioms compiled_jump
 #trjitt_verify_axioms compiled_bound
-#trjitt_verify_axioms compiled_ooc
 
 end Compiled
 

@@ -40,7 +40,7 @@ theorem pass_tx_run_mem_at (opt : VerifiedPackedPass packedSemantics.runFuel) (v
   have e1 : (opt.run (liftVerifiedProgramWithRaw prog text)).version = ver := hh.1.trans h1
   have e2 : (opt.run (liftVerifiedProgramWithRaw prog text)).cfg = cfg := hh.2.1.trans h2
   have S' : TxStarts (opt.run (liftVerifiedProgramWithRaw prog text)) vm :=
-    ⟨⟨S.entry.regsWf, S.entry.pc.trans (opt.entryPc_eq _).symm, S.entry.frames⟩, by rw [hh.1]; exact S.mem, by rw [hh.1, hh.2.1]; exact S.stack⟩
+    ⟨⟨S.entry.regsWf, S.entry.pc.trans (opt.entryPc_eq _).symm, S.entry.frames⟩, by rw [hh.1]; exact S.mem, S.units, by rw [hh.1, hh.2.1]; exact S.stack⟩
   have hs := opt.sound (liftVerifiedProgramWithRaw prog text) sys hwf.pcWf fuel vm S.entry
   rw [verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) sys fuel vm, hrun] at hs
   revert hs
@@ -70,15 +70,15 @@ theorem solana_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
 
 /-- **Every verified program through the Quick pipeline**, for any syscalls that write guest memory only. -/
 theorem quick_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
+    (hir : ir = OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → X64OpSimCall.AnswersMem sys cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen)
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code hsys vm code vmF pos := by
-  have h1 := optimizePackedQuick_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) (fresh_lifted prog text)
-  have h2 := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
-  generalize FusedPipeline.optimizePackedQuick = opt at *
+  have h1 := optPreset_targetIrWf .quick _ (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) (fresh_lifted prog text)
+  have h2 := (OptPreset.quick.header (liftVerifiedProgramWithRaw prog text)).1
+  generalize OptPreset.quick.pass = opt at *
   subst hir
   exact pass_tx_run_mem_at opt verified hsz h1 h2 order hcode arch hsys hwf fuel hP hmem hsize S pos hrun
 
@@ -98,7 +98,7 @@ theorem full_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cf
 
 /-- **A Solana program through the Quick pipeline**, with the built-in syscalls. -/
 theorem quick_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
+    (hir : ir = OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
@@ -132,12 +132,12 @@ theorem solana_tx_run_mem (verified : verifyProgramWithConfig ver text entry cfg
 
 /-- Through the Quick pipeline. -/
 theorem quick_solana_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedQuick.run (liftVerifiedProgramWithRaw prog text)) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
+    (hir : ir = OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMem arch ir (planOf ir) (solanaBuiltin_memorySyscalls c) cow vm code vmF pos := by
   obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
-  have hh := SameHeader.of_hdr (FusedPipeline.optimizePackedQuick_hdr (liftVerifiedProgramWithRaw prog text))
+  have hh := (OptPreset.quick.header (liftVerifiedProgramWithRaw prog text)).1
   rw [← hir] at hh
   have e1 : ir.version = ver := hh.1.trans h1
   have e2 : ir.cfg = cfg := hh.2.1.trans h2

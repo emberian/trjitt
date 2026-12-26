@@ -44,7 +44,6 @@ theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok pr
   exact key _ accepted
 
 def ir : PackedIrProg := liftVerifiedProgramWithRaw prog text
-def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
 /-- Eight bytes of input, an account of eight zero bytes at `0x400002000`, a stack and an empty heap. -/
 def mem : GuestMem :=
@@ -55,13 +54,13 @@ def mem : GuestMem :=
 def start (cu : Int64) : VmState :=
   { regs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, 0x200001000], pc := 0, cu := cu, frames := #[], mem := mem }
 
-theorem begins (cu : Int64) : TxBegins ir (start cu) := by
+theorem begins (cu : Int64) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^ 62) : TxBegins ir (start cu) := by
   have hz : (start cu).mem.stack.data.size = 262144 := canonicalStackGuestMem_stack_size .v0 262144
   have he : (start cu).mem.extRegions.size = 1 := rfl
   have one : ∀ {i}, i < (start cu).mem.extRegions.size → i = 0 := fun h => by omega
   refine ⟨⟨by show 11 ≤ 11; omega, by show 0 = ir.entryPc; decide +kernel, rfl⟩,
     { rodata := fun h => ?_, low := ?_, ro := rfl, stack := rfl, heap := rfl, input := rfl, size := fun rid => ?_, count := by omega
-      extLen := fun i hi => ?_, sorted := fun i j h1 h2 => ?_, nowrap := fun i hi => ?_, apart := fun i hi rid => ?_ }, ?_, rfl, ?_⟩
+      extLen := fun i hi => ?_, sorted := fun i j h1 h2 => ?_, nowrap := fun i hi => ?_, apart := fun i hi rid => ?_ }, hu, ?_, rfl, ?_⟩
   · exact absurd h (by decide +kernel)
   · show (0x100000000 : UInt64).toNat + 0 ≤ _; decide
   · cases rid with
@@ -82,8 +81,8 @@ theorem begins (cu : Int64) : TxBegins ir (start cu) := by
   · rw [hz]; decide +kernel
   · show (0x200001000 : UInt64) = _; decide +kernel
 
-theorem starts (cu : Int64) : TxStarts ir (start cu) :=
-  (begins cu).starts (by rw [show ir.cfg = .forVersion .v0 by decide +kernel]; exact targetConfigWf_forVersion .v0) (by decide +kernel)
+theorem starts (cu : Int64) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^ 62) : TxStarts ir (start cu) :=
+  (begins cu hu).starts (by rw [show ir.cfg = .forVersion .v0 by decide +kernel]; exact targetConfigWf_forVersion .v0) (by decide +kernel)
 
 /-- The program returned the input's eight bytes as a word, for 17 units, and left them in the account. -/
 def Copied : StepOutcome → Bool
@@ -93,12 +92,19 @@ def Copied : StepOutcome → Bool
 /-- What the guest computes: the input, read back from the account. -/
 theorem guest_run : Copied (Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm := .forVersion .v0 }) 10 (start 1000)) = true := by decide +kernel
 
+/-- `solana_tx_run_mem` for the program under another name, so that the kernel compares no two images. -/
+theorem run_of {q : PackedIrProg} (e : q = liftVerifiedProgramWithRaw prog text) (hcode : 3 * (compileX64 q (X64PlannerCover.planOf q)).code.size < 2 ^ 31)
+    (arch : X64Arch) (pos : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxStarts q vm)
+    (h : Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm := .forVersion .v0 }) 10 vm = .halt code vmF) :
+    TxRunsMem arch q (X64PlannerCover.planOf q) (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) vm code vmF pos :=
+  solana_tx_run_mem verified (targetConfigWf_forVersion .v0) (by decide +kernel) e hcode arch _ _ 10 (e ▸ S) pos h
+
 /-- **The image copies the input into the account**, which was copy-on-write, and returns what it reads there. The C caller finds the
     eight bytes behind the pointer the account table holds after the run. -/
-theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (arch : X64Arch) (pos : Nat) :
+theorem copy_run (hcode : 3 * (compileX64 ir (X64PlannerCover.planOf ir)).code.size < 2 ^ 31) (arch : X64Arch) (pos : Nat) :
     ∃ vmF : VmState, vmF.getReg 0 = 0x0807060504030201 ∧ vmF.cu = 983 ∧ vmF.mem.extRegions.size = 1 ∧
       vmF.mem.extRegions[0]!.data.data = #[1, 2, 3, 4, 5, 6, 7, 8] ∧
-      TxRunsMem arch ir plan (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) (start 1000) .ok vmF pos := by
+      TxRunsMem arch ir (X64PlannerCover.planOf ir) (solanaBuiltin_memorySyscalls { vm := .forVersion .v0 }) (fun _ => true) (start 1000) .ok vmF pos := by
   have g := guest_run
   cases h : Sbpf.runFuel prog (solanaBuiltinSyscallHandler { vm := .forVersion .v0 }) 10 (start 1000) with
   | cont vm => rw [h] at g; cases g
@@ -107,7 +113,7 @@ theorem copy_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (arch : X
     cases code <;> first
       | cases g
       | (simp only [Copied, Bool.and_eq_true, beq_iff_eq] at g
-         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, solana_tx_run_mem verified (targetConfigWf_forVersion .v0) (by decide +kernel) rfl hcode arch _ _ 10 (starts 1000) pos h⟩)
+         exact ⟨vmF, g.1.1.1, g.1.1.2, g.1.2, g.2, run_of (q := ir) rfl hcode arch pos (starts 1000 (by decide)) h⟩)
 
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms copy_run

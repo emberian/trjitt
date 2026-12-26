@@ -359,8 +359,10 @@ instance el_case {n c : Nat} {p q : CodeBuf × Array UInt32} {xs : List L} [h : 
 /-- Compute the address, put the width in `ecx` and `r14d`, call the load helper, access. -/
 def ldxItems (w : MemWidth) (av tl : UInt32) : List Item :=
   [.ins (mov64rr rax r13), .ins (alu64rr .add rax rbp), .ins (mov64rr rdx rax), .ins (mov32ri rcx w.bytes.toUInt32),
-   .ins (mov32ri r14 w.bytes.toUInt32), .rel [0xE8#8] tl, .ins (test64rr rax rax), jc .e av,
-   .ins (X64Lazy.memLoadWidth w r12 rax 0)]
+   .ins (mov32ri r14 w.bytes.toUInt32), .ins (alu64ri32 .cmp r8 1), .ins (jccRel8 .be (Int8.ofInt ((3 : Nat) : Int))),
+   .ins (alu64rr .add x64Cu r9), .rel [0xE8#8] tl, .ins (alu64ri32 .cmp r8 1),
+   .ins (jccRel8 .be (Int8.ofInt ((3 : Nat) : Int))), .ins (alu64rr .sub x64Cu r9), .ins (test64rr rax rax),
+   jc .e av, .ins (X64Lazy.memLoadWidth w r12 rax 0)]
 
 /-- The store helper sees the whole meter: in deopt mode the refund is added around the call. -/
 def stItems (w : MemWidth) (av ts : UInt32) : List Item :=
@@ -426,6 +428,32 @@ theorem stCall_emits (ts : UInt32) (op : X64AluOp) (hop : (alu64rr op x64Cu r9).
   cases call with
   | false => exact e3
   | true => exact e3.trans (en_call _ ts).out
+
+def ldBody (w : MemWidth) (av tl : UInt32) (b : CodeBuf) : CodeBuf :=
+  let b := emitMov64rr b rax r13
+  let b := emitAlu64rr b .add rax rbp
+  let b := emitMov64rr b rdx rax
+  let b := emitMov32ri b rcx w.bytes.toUInt32
+  let b := emitMov32ri b r14 w.bytes.toUInt32
+  let b := stCall tl .add true b
+  let b := stCall tl .sub false b
+  let b := emitTest64rr b rax rax
+  let b := emitJccFixup b .e av
+  match w with
+  | .b1 => emitMovzx8rm b r12 rax 0
+  | .b2 => emitMovzx16rm b r12 rax 0
+  | .b4 => emitMov32rm b r12 rax 0
+  | .b8 => emitMov64rm b r12 rax 0
+
+instance em_ld (w : MemWidth) (av tl : UInt32) (b : CodeBuf) : Em b (ldBody w av tl b) (ldxItems w av tl) := by
+  refine ⟨?_⟩
+  unfold ldBody
+  dsimp only
+  have h0 : Emits b (emitMov32ri (emitMov32ri (emitMov64rr (emitAlu64rr (emitMov64rr b rax r13) .add rax rbp) rdx rax)
+    rcx w.bytes.toUInt32) r14 w.bytes.toUInt32) _ := Em.out
+  have h1 := (h0.trans (stCall_emits tl .add rfl true _)).trans (stCall_emits tl .sub rfl false _)
+  generalize stCall tl .sub false _ = c at h1 ⊢
+  cases w <;> exact h1.trans Em.out
 
 def stBody (w : MemWidth) (av ts : UInt32) (b : CodeBuf) : CodeBuf :=
   let b := emitMov64rr b rax r12

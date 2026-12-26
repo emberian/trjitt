@@ -120,7 +120,7 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
   {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {st : PackedIrState} {off : UInt32 → Nat}
 
 /-- The joint state speaks of the guest's machine state only. -/
-theorem Live.congr {k m : Nat} {t : PackedIrState} {s : State} (e : st.vm = t.vm)
+theorem Live.congr {k : Nat} {m : Int} {t : PackedIrState} {s : State} (e : st.vm = t.vm)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk k st m s) : Live arch.profile a img ver cfg vmE bias ret thunk k t m s := by
   obtain ⟨h1, h2, HL, hI⟩ := h
   have hp := hI.inv.proc
@@ -204,14 +204,14 @@ theorem call_out {ir : PackedIrProg} {n tgt K : Nat} {epi c0 c1 c2 : UInt32} {mc
 theorem dispatch_run {n : Nat} {epi c0 c1 c2 : UInt32} {mc : X64ColdMidConfig} {prog : PackedIrProg} {pool : Nat} {tgtOf : Nat → Nat} {s0 : State}
     (D : MidDisp img off n epi mc c0 c1 c2) (hN : mc.numSlots = prog.numSlots) (h31 : prog.numSlots < 2 ^ 31)
     (T : MidTable prog img pool (off mc.pcTableTgt) a.codeBase tgtOf) (htab : off mc.pcTableTgt < img.size) (hovr : off mc.overrunStubTgt < img.size)
-    (hepi : off epi < img.size) {bE : CodeBuf} (hem : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi))
+    {bE : CodeBuf} {ooc com : UInt32} (hT : TestedEpiAt img off epi ooc com bE)
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk (off (lid n 21)) st 0 s0) (hdx : s0.cpu.gpr.rdx = BitVec.ofNat 64 st.vm.pc)
     (hle : st.vm.pc ≤ prog.numSlots) (hl : st.vm.pc < prog.numSlots → prog.isLeader st.vm.pc = true) :
     ExecReach arch.profile s0 (fun s =>
       (st.vm.pc < prog.numSlots ∧ Live arch.profile a img ver cfg vmE bias ret thunk (tgtOf st.vm.pc) st 0 s) ∨
       (st.vm.pc = prog.numSlots ∧ ¬ st.vm.cu ≤ 0 ∧ Live arch.profile a img ver cfg vmE bias ret thunk (off mc.overrunStubTgt) st 0 s) ∨
-      (st.vm.pc = prog.numSlots ∧ st.vm.cu ≤ 0 ∧ HaltRel a .outOfCompute st.vm s)) := by
+      (st.vm.pc = prog.numSlots ∧ st.vm.cu ≤ 0 ∧ Told a 0 .outOfCompute st.vm s)) := by
   have hB := h.between hwf
   obtain ⟨p, hsp, hp1, hp2, -⟩ := hB.sp hwf hroom
   have hroom' := hroom
@@ -222,7 +222,7 @@ theorem dispatch_run {n : Nat} {epi c0 c1 c2 : UInt32} {mc : X64ColdMidConfig} {
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
   obtain ⟨t1, t2, t3, t4, t5, t6, -⟩ := D.test
   have h15 : s0.cpu.gpr.r15 = st.vm.cu.toBitVec := by
-    have := hB.rel.1.2; rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.sub_zero] at this; exact this
+    have := hB.rel.1.2; rw [show BitVec.ofInt 64 0 = 0#64 from rfl, BitVec.sub_zero] at this; exact this
   krun h0.imm64 z rax mc.numSlots.toUInt64 t1 => s1 h1
   have hcmp := h1.aluJcc z (g' := { s0.cpu.gpr with rax := mc.numSlots.toUInt64.toBitVec }) (alu64rr .cmp rdx rax) .b (off c0) _ _ rfl D.in0
     (fun _ _ _ _ is => K.cmp64rr is rdx rax _ (h1.code z t2) rfl) t3
@@ -262,9 +262,8 @@ theorem dispatch_run {n : Nat} {epi c0 c1 c2 : UInt32} {mc : X64ColdMidConfig} {
       obtain ⟨v1, v2, v3, -⟩ := D.ooc
       krun h3.mov64rr z rcx rdx v1 => s4 h4
       krun h4.mov32ri z rax _ v2 => s5 h5
-      krun h5.jmp z _ hepi v3 => s6 h6
-      have hB' : Between arch.profile a img ver cfg st.vm bias ret thunk (off (lid n 21)) st (2 ^ 64 - 1 + 1) s0 :=
-        { hB with rel := ⟨⟨hB.rel.1.1, by rw [hB.rel.1.2]; rfl⟩, hB.rel.2⟩ }
+      krun h5.jmp z _ hT.testedIn v3 => s6 h6
+      have hB' : Between arch.profile a img ver cfg st.vm bias ret thunk (off (lid n 21)) st (-1 + 1) s0 := hB
       obtain ⟨p', p1, p2, x⟩ := Between.exitSite hwf hroom himg hB'
       have x' : ExitSite arch.profile a img st.vm 0 p' s0 := { x with cu := h15.trans (by simp) }
       have hpp : o + 8 = p' := by
@@ -272,11 +271,10 @@ theorem dispatch_run {n : Nat} {epi c0 c1 c2 : UInt32} {mc : X64ColdMidConfig} {
         have h3 := hwf.stack_lt
         rw [addr_add_toNat _ _ (by omega), addr_add_toNat _ _ (by omega)] at h2
         omega
-      refine (ExecReach.of_steps (epilogue_haltRel arch.profile a _ _ _ _ _ p' s6 hwf hem h6.rip
-        (epilogueEntry_of_run hwf x' (Nat.le_of_eq hpp) h6 (fun i => by
+      refine (epilogueTested_haltRel (ec := .outOfCompute) hwf x' (Nat.le_of_eq hpp) h6 (fun i => by
           match i with
           | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl)
-          (by show s0.cpu.gpr.r15 = _; simp) rfl ⟨fun _ => rfl, fun he => by cases he⟩ hdx))).mono fun t ht => .inr (.inr ⟨heq, hcu, ht⟩)
+          rfl (h15.trans (meter_full _)) (units_range _) ⟨fun _ => rfl, fun he => by cases he⟩ hdx hT).mono fun t ht => .inr (.inr ⟨heq, hcu, by unfold Told; split at ht <;> rename_i h0 <;> simp only [h0, ↓reduceIte] <;> exact ht⟩)
     · rw [decide_eq_false hcu] at fc
       kruns ExecReach.of_steps (h2.testF z fc D.in1 ⟨t4, t5, trivial⟩) => s3 h3
       refine ExecReach.of_steps ((h3.jmp z _ hovr t6).mono fun s4 h4 => .inr (.inl ⟨heq, hcu, ?_⟩))

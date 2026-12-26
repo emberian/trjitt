@@ -26,7 +26,7 @@ theorem faults_eq (st : EmitState) :
     faults st =
       if (!st.faultStubs.isEmpty) = true then
         (((faultStubsOf st).markTargetHere st.targets.faultShared).withCb fun b =>
-            emitX64FaultShared b st.targets).markTargetHere st.targets.faultTable |>.withCb fun b =>
+            emitX64FaultShared b st.targets st.targets.epilogueCommon).markTargetHere st.targets.faultTable |>.withCb fun b =>
           st.faultDescs.foldl (fun b d =>
             (((b.emitU32LE d.haltPc).emitU16LE d.cuRefund).emitU8 d.exitCode).emitU8 d.auxInfo) b
       else faultStubsOf st := by
@@ -669,7 +669,7 @@ def rtMemHelpers : EmitState :=
 
 /-- One exact single-access probe. -/
 def rtSingleton (st : EmitState) (wr : Bool) (w : MemWidth) : EmitState :=
-  emitSingleton (st.markTargetHere (probeId 0 wr w)) wr w.bytes.toUInt32
+  emitSingleton (st.markTargetHere (probeId 0 wr w)) wr w.bytes.toUInt32 rtT.epilogueCommon 0
 
 /-- The eight exact probes, the two external-window resolvers, the three run probes. -/
 def rtProbes : EmitState :=
@@ -779,7 +779,7 @@ theorem appends_rtMemHelpers (hp : PatchingHelpersAppend) :
 
 theorem appends_rtSingleton (st : EmitState) (wr : Bool) (w : MemWidth) :
     Appends AnyId st.cb (rtSingleton st wr w).cb :=
-  appends_mark (appends_emitSingleton _ _ _)
+  appends_mark (appends_emitSingleton _ _ _ _ _)
 
 theorem appends_rtProbes (hp : PatchingHelpersAppend) :
     Appends AnyId (rtMemHelpers ir owner callback table).cb

@@ -76,14 +76,14 @@ instance owes_mark {k : Nat} {s : EmitState} (t : EmitState) (id : UInt32) [h : 
   obtain ⟨_, m2, m3, _⟩ := mark_tasks t id
   exact h.quiet (n := 0) (by rw [mark_size]; omega) (markTargetHere_cb t id) m2 m3
 
-instance owes_fault {k : Nat} {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat) (e : ExitCode) (l q : UInt8)
+instance owes_fault {k : Nat} {s : EmitState} (t : EmitState) (pc : UInt32) (r : Int) (e : ExitCode) (l q : UInt8)
     [h : Owes k s t] : Owes k s (t.allocFaultStub pc r e l q).1 := by
   have := h.le
   rcases t with ⟨⟨_, o, _, f, x, _, _, _, _, _⟩, b⟩
   exact ⟨by show (o.push 0).size + _ + _ ≤ _ + b.bytes.size + ((f.push _).size + x.size) + k
             rw [Array.size_push, Array.size_push]; dsimp only [pend] at *; omega⟩
 
-instance owes_exit {k : Nat} {s : EmitState} (t : EmitState) (pc : UInt32) (r : Nat)
+instance owes_exit {k : Nat} {s : EmitState} (t : EmitState) (pc : UInt32) (r : Int)
     [h : Owes k s t] : Owes k s (t.allocExitStub pc r).1 := by
   have := h.le
   rcases t with ⟨⟨_, o, _, f, x, _, _, _, _, _⟩, b⟩
@@ -140,19 +140,19 @@ theorem owes_foldl {α : Type} (f : EmitState → α → EmitState) (hf : ∀ t 
 
 /-! ## The slot emitters -/
 
-theorem owes_aluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Nat) (s0 s1 is32 isImm : Bool)
+theorem owes_aluAt (st : EmitState) (ver : Version) (pc : UInt32) (refund : Int) (s0 s1 is32 isImm : Bool)
     (op : AluOp) (dst src : Reg) (imm : Int32) : Owes 0 st (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := by
   unfold emitAluAt
   cases op <;> dsimp only <;> infer_instance
 
 instance owes_emitAluAt {k : Nat} {s : EmitState} (st : EmitState) (ver : Version) (pc : UInt32)
-    (refund : Nat) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Owes k s st] :
+    (refund : Int) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Owes k s st] :
     Owes k s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.after (owes_aluAt ..)
 
 /-- No arm of `emitX64Op` allocates an id it does not pay for. -/
-theorem owes_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
+theorem owes_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (paid : Int) (cuB : Nat)
     (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
-    Owes 0 st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
+    Owes 0 st (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -161,9 +161,9 @@ theorem owes_op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance owes_emitX64Op {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
     (memStart : Option Nat := none) [h : Owes k s st] :
-    Owes k s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.after (owes_op ..)
+    Owes k s (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := h.after (owes_op ..)
 
 #trjitt_verify_axioms owes_op
 

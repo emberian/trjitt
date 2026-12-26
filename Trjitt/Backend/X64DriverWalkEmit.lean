@@ -9,7 +9,7 @@ the state operations (`withCb`, the target and task allocators, `markTargetHere`
 emitters built from them: every arm of `emitX64Op`, the slice loop for an arbitrary slice,
 `emitX64Slice` in its plain, singleton and guarded forms, the ordinary
 block and `emitX64Block`, then the cold emitters and runtime helpers: the translation helper,
-the window resolver, the per-block out-of-compute stepper and the shared cold stepper.
+the window resolver and the shared cold stepper.
 -/
 
 namespace Trjitt.Backend.X64DriverWalk
@@ -101,11 +101,11 @@ theorem setTargetOff_cb (st : EmitState) (tid : UInt32) (off : Nat) :
 theorem allocTarget_cb (st : EmitState) : st.allocTarget.1.cb = st.cb := by
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
 
-theorem allocFaultStub_cb (st : EmitState) (pc : UInt32) (r : Nat) (e : ExitCode) (l k : UInt8) :
+theorem allocFaultStub_cb (st : EmitState) (pc : UInt32) (r : Int) (e : ExitCode) (l k : UInt8) :
     (st.allocFaultStub pc r e l k).1.cb = st.cb := by
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
 
-theorem allocExitStub_cb (st : EmitState) (pc : UInt32) (r : Nat) :
+theorem allocExitStub_cb (st : EmitState) (pc : UInt32) (r : Int) :
     (st.allocExitStub pc r).1.cb = st.cb := by
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
 
@@ -131,11 +131,11 @@ instance grew_markTargetHere {b₀ : CodeBuf} (st : EmitState) (tid : UInt32) [h
 instance grew_allocTarget {b₀ : CodeBuf} (st : EmitState) [h : Grew b₀ st.cb] :
     Grew b₀ st.allocTarget.1.cb := by rw [allocTarget_cb]; exact h
 
-instance grew_allocFaultStub {b₀ : CodeBuf} (st : EmitState) (pc : UInt32) (r : Nat)
+instance grew_allocFaultStub {b₀ : CodeBuf} (st : EmitState) (pc : UInt32) (r : Int)
     (e : ExitCode) (l k : UInt8) [h : Grew b₀ st.cb] :
     Grew b₀ (st.allocFaultStub pc r e l k).1.cb := by rw [allocFaultStub_cb]; exact h
 
-instance grew_allocExitStub {b₀ : CodeBuf} (st : EmitState) (pc : UInt32) (r : Nat)
+instance grew_allocExitStub {b₀ : CodeBuf} (st : EmitState) (pc : UInt32) (r : Int)
     [h : Grew b₀ st.cb] : Grew b₀ (st.allocExitStub pc r).1.cb := by
   rw [allocExitStub_cb]; exact h
 
@@ -153,15 +153,11 @@ instance grew_cb_ite {b₀ : CodeBuf} {c : Prop} [Decidable c] {s t : EmitState}
     [h1 : Grew b₀ s.cb] [h2 : Grew b₀ t.cb] : Grew b₀ (if c then s else t).cb := by
   split <;> assumption
 
-instance grew_emitAluAt {b₀ : CodeBuf} (st : EmitState) (ver : Version) (pc : UInt32) (refund : Nat)
+instance grew_emitAluAt {b₀ : CodeBuf} (st : EmitState) (ver : Version) (pc : UInt32) (refund : Int)
     (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [Grew b₀ st.cb] :
     Grew b₀ (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm).cb := by
   unfold emitAluAt
   cases op <;> dsimp only <;> infer_instance
-
-instance grew_unpackColdArgs {b₀ : CodeBuf} (st : EmitState) (short wide : UInt32)
-    [Grew b₀ st.cb] : Grew b₀ (unpackColdArgs st short wide).cb := by
-  unfold unpackColdArgs; dsimp only; infer_instance
 
 /-! ## Loops -/
 
@@ -225,9 +221,9 @@ instance grew_emitX64FusedAndTest {b₀ : CodeBuf} (b : CodeBuf) (is32 isImm : B
 
 /-- Every arm of `emitX64Op` satisfies the growth law. -/
 instance grew_emitX64Op {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (pc : Nat) (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool)
+    (pc : Nat) (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool)
     (redirect : Option (UInt32 × Bool)) (memStart : Option Nat := none) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart).cb := by
+    Grew b₀ (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart).cb := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -241,9 +237,9 @@ instance grew_emitX64Op {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (
            infer_instance))
 
 theorem grows_emitX64Op (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) (op : IrOpView)
-    (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (paid : Int) (cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
     (memStart : Option Nat := none) :
-    Grows fun st => emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart :=
+    Grows fun st => emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart :=
   fun _ => inferInstance
 
 /-! ## The slice loop -/
@@ -274,15 +270,15 @@ theorem grew_goE {b₀ : CodeBuf} (ir : PackedIrProg) (env : SliceEnv) :
       exact h
 
 instance grew_emitX64SliceBody {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (st : EmitState) (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Grew b₀ st.cb] :
-    Grew b₀ (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart).cb := by
+    Grew b₀ (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart).cb := by
   rw [emitX64SliceBody_eq]
-  exact grew_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _ h
+  exact grew_goE ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _ h
 
-theorem grows_emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (sPc ePc bMax cuStart : Nat)
+theorem grows_emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (sPc ePc : Nat) (paid : Int) (cuStart : Nat)
     (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat := none) :
-    Grows fun st => emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart :=
+    Grows fun st => emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart :=
   fun _ => inferInstance
 
 /-! ## Folds over emitter states -/
@@ -314,14 +310,17 @@ instance grew_emitProbe {b₀ : CodeBuf} (st : EmitState) (slot : UInt8) (write 
     (span : UInt32) [Grew b₀ st.cb] : Grew b₀ (emitProbe st slot write span).cb := by
   unfold emitProbe; dsimp only; infer_instance
 
+instance grew_meter {b₀ : CodeBuf} (st : EmitState) (m : Meter.At) [Grew b₀ st.cb] : Grew b₀ (Meter.emit st m).cb := by
+  unfold Meter.emit; dsimp only; infer_instance
+
 instance grew_emitCoveredEdge {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (pc : Nat) (route : Option (UInt32 × UInt32 × UInt32)) [Grew b₀ st.cb] :
+    (st : EmitState) (pc : Nat) (route : Option (UInt32 × Meter.At)) [Grew b₀ st.cb] :
     Grew b₀ (emitCoveredEdge ir plan st pc route).cb := by
   unfold emitCoveredEdge
-  rcases route with _ | ⟨body, cu, ooc⟩ <;> dsimp only <;> infer_instance
+  rcases route with _ | ⟨body, m⟩ <;> dsimp only <;> infer_instance
 
-instance grew_emitSingleton {b₀ : CodeBuf} (st : EmitState) (write : Bool) (span : UInt32)
-    [Grew b₀ st.cb] : Grew b₀ (emitSingleton st write span).cb := by
+instance grew_emitSingleton {b₀ : CodeBuf} (st : EmitState) (write : Bool) (span epilogue low : UInt32)
+    [Grew b₀ st.cb] : Grew b₀ (emitSingleton st write span epilogue low).cb := by
   unfold emitSingleton; dsimp only; infer_instance
 
 instance grew_restoreWindow {b₀ : CodeBuf} (st : EmitState) (g : WindowGuardPlan)
@@ -356,18 +355,18 @@ instance grew_repairReplay {b₀ : CodeBuf} (st : EmitState) (h : X64Xmm.Hint) [
 /-- Every form of a slice: plain, singleton head, and one or two guards with their deopt
     task. -/
 instance grew_emitX64Slice {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (blk : MachBlock) (sl : MachSlice) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Slice ir plan st blk sl body route xmm).cb := by
+    (blk : MachBlock) (sl : MachSlice) (paid : Int) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) [Grew b₀ st.cb] :
+    Grew b₀ (emitX64Slice ir plan st blk sl paid body route xmm).cb := by
   unfold emitX64Slice
   cases body <;> dsimp only <;> split <;> infer_instance
 
 instance grew_emitOrdinaryBlock {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
-    [Grew b₀ st.cb] : Grew b₀ (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm).cb := by
+    (st : EmitState) (blk : MachBlock) (m : Meter.At) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan)
+    [Grew b₀ st.cb] : Grew b₀ (emitOrdinaryBlock ir plan st blk m kind body route xmm).cb := by
   unfold emitOrdinaryBlock
-  cases ooc? <;> dsimp only <;>
+  dsimp only <;>
     (generalize hX : Array.foldl _ _ _ _ _ = X
      have hG : Grew b₀ X.cb := by
        rw [← hX]
@@ -380,10 +379,10 @@ instance grew_emitOrdinaryBlock {b₀ : CodeBuf} (ir : PackedIrProg) (plan : Mac
 /-- `emitX64Block` on every path: with or without a prologue for direct calls, with or without an incoming
     vector clear, with or without the jump to a non-adjacent successor. -/
 instance grew_emitX64Block {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (i : Nat) (blk : MachBlock) (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32))
+    (i : Nat) (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) (proId? : Option UInt32) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?).cb := by
+    Grew b₀ (emitX64Block ir plan st i blk next? m kind body route xmm proId?).cb := by
   unfold emitX64Block
   dsimp only
   cases proId? <;> dsimp only <;> (
@@ -392,9 +391,9 @@ instance grew_emitX64Block {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan
     · simp only [hin, Bool.false_eq_true, ↓reduceIte]; infer_instance)
 
 theorem grows_emitX64Block (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Grows fun st => emitX64Block ir plan st i blk next? ooc? kind body route xmm proId? :=
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
+    Grows fun st => emitX64Block ir plan st i blk next? m kind body route xmm proId? :=
   fun _ => inferInstance
 
 #trjitt_verify_axioms Grows.comp
@@ -462,131 +461,6 @@ instance grew_emitX64TranslateHelper {b₀ : CodeBuf} (ver : Version) (cfg : Aga
 theorem stepVal_yield {β : Type} (b : β) : stepVal (ForInStep.yield b) = b := rfl
 
 theorem stepVal_done {β : Type} (b : β) : stepVal (ForInStep.done b) = b := rfl
-
-/-- Walk a state built from nested range loops over emitter states: the outermost loop's body
-    is one walked step, and the state it starts from is walked by the next level. -/
-macro "grew_loops1 " b:term : tactic => `(tactic| first
-  | infer_instance
-  | (generalize hX : (Id.run _ : EmitState) = X
-     suffices hG : Grew $b (EmitState.cb X) by infer_instance
-     subst hX
-     (try simp only [Id.run_bind, Id.run_pure])
-     refine forIn_range_inv (fun s : EmitState => Grew $b s.cb) _ _ _ ?_ ?_
-     rotate_left
-     · intro k s hs
-       haveI := hs
-       first
-         | (simp only [Id.run_pure, Id.run_bind, stepVal_yield]; infer_instance)
-         | ((repeat' split) <;> simp only [Id.run_pure, Id.run_bind, stepVal_yield] <;>
-             infer_instance)
-     infer_instance))
-
-macro "grew_loops2 " b:term : tactic => `(tactic| first
-  | infer_instance
-  | (generalize hX : (Id.run _ : EmitState) = X
-     suffices hG : Grew $b (EmitState.cb X) by infer_instance
-     subst hX
-     (try simp only [Id.run_bind, Id.run_pure])
-     refine forIn_range_inv (fun s : EmitState => Grew $b s.cb) _ _ _ ?_ ?_
-     rotate_left
-     · intro k s hs
-       haveI := hs
-       first
-         | (simp only [Id.run_pure, Id.run_bind, stepVal_yield]; infer_instance)
-         | ((repeat' split) <;> simp only [Id.run_pure, Id.run_bind, stepVal_yield] <;>
-             infer_instance)
-     grew_loops1 $b))
-
-macro "grew_loops3 " b:term : tactic => `(tactic| first
-  | infer_instance
-  | (generalize hX : (Id.run _ : EmitState) = X
-     suffices hG : Grew $b (EmitState.cb X) by infer_instance
-     subst hX
-     (try simp only [Id.run_bind, Id.run_pure])
-     refine forIn_range_inv (fun s : EmitState => Grew $b s.cb) _ _ _ ?_ ?_
-     rotate_left
-     · intro k s hs
-       haveI := hs
-       first
-         | (simp only [Id.run_pure, Id.run_bind, stepVal_yield]; infer_instance)
-         | ((repeat' split) <;> simp only [Id.run_pure, Id.run_bind, stepVal_yield] <;>
-             infer_instance)
-     grew_loops2 $b))
-
-/-! ## The per-block out-of-compute stepper -/
-
-theorem grew_rungAt_self (t : EmitState) (k pc : Nat) : Grew t.cb (t.rungAt k pc).cb := by
-  unfold EmitState.rungAt; dsimp only; infer_instance
-
-theorem grew_rungs_self (t : EmitState) (f : Nat → Nat) : ∀ n, Grew t.cb (t.rungs f n).cb
-  | 0 => .refl _
-  | n + 1 => (grew_rungs_self t f n).trans (grew_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
-
-instance grew_ladder {b₀ : CodeBuf} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Grew b₀ t.cb] : Grew b₀ (t.ladder f n).cb := by
-  unfold EmitState.ladder
-  split
-  · infer_instance
-  · exact h.trans (grew_rungs_self t f n)
-
-instance grew_tick {b₀ : CodeBuf} (t : EmitState) (pc : Nat) [Grew b₀ t.cb] : Grew b₀ (t.tick pc).cb := by
-  unfold EmitState.tick; infer_instance
-
-theorem grew_coldOocGo {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat)
-    (targets : FixedTargets) :
-    ∀ (fuel pc : Nat) (st : EmitState), Grew b₀ st.cb →
-      Grew b₀ (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st).cb
-  | 0, pc, st, h => by
-    rw [emitX64ColdOocDesc.go]; exact h
-  | fuel + 1, pc, st, h => by
-    haveI := h
-    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Grew b₀ st'.cb],
-        Grew b₀ (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st').cb :=
-      fun pc' st' h' => grew_coldOocGo ir plan ePc targets fuel pc' st' h'
-    rw [emitX64ColdOocDesc.go]
-    dsimp only
-    by_cases h1 : pc ≥ ePc
-    · simp only [h1, ↓reduceIte]; exact h
-    simp only [h1, ↓reduceIte]
-    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
-    · simp only [h2, ↓reduceIte]; infer_instance
-    simp only [h2, Bool.false_eq_true, ↓reduceIte]
-    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
-    · simp only [h3, ↓reduceIte]; infer_instance
-    simp only [h3, ↓reduceIte]
-    generalize ir.getSlot pc = op
-    cases op <;> (try dsimp only) <;> first
-      | infer_instance
-      | (split <;> first
-          | infer_instance
-          | (split <;> first
-              | infer_instance
-              | grew_loops3 b₀
-              | (split <;> first
-                  | infer_instance
-                  | grew_loops3 b₀
-                  | (split <;> first
-                      | infer_instance
-                      | grew_loops3 b₀))))
-
-/-- The per-block out-of-compute descriptor: the shared transfers, or the native per-slot
-    stepper with its interleaved meter checks. -/
-theorem grew_emitX64ColdOocDesc_self (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (desc : ColdOocBlockDesc) (tgt : UInt32) :
-    Grew st.cb (emitX64ColdOocDesc ir plan st desc tgt).cb := by
-  unfold emitX64ColdOocDesc
-  dsimp only
-  split
-  · infer_instance
-  · split
-    · infer_instance
-    · refine @grew_withCb _ _ _ ?_
-      refine @grew_emitJmpFixup _ _ _ ?_
-      exact grew_coldOocGo ir plan _ _ _ _ _ inferInstance
-
-instance grew_emitX64ColdOocDesc {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan)
-    (st : EmitState) (desc : ColdOocBlockDesc) (tgt : UInt32) [h : Grew b₀ st.cb] :
-    Grew b₀ (emitX64ColdOocDesc ir plan st desc tgt).cb :=
-  h.trans (grew_emitX64ColdOocDesc_self ir plan st desc tgt)
 
 /-! ## The shared cold stepper -/
 
@@ -672,8 +546,6 @@ instance grew_emptyWithCapacity (a b c : Nat) :
 #trjitt_verify_axioms grew_emitX64ResolveWindowExtHelper
 #trjitt_verify_axioms grew_emitX64TranslateHelper
 #trjitt_verify_axioms grew_emptyWithCapacity
-#trjitt_verify_axioms grew_coldOocGo
-#trjitt_verify_axioms grew_emitX64ColdOocDesc_self
 #trjitt_verify_axioms grew_emitX64ColdMidCases
 #trjitt_verify_axioms grew_emitX64ColdStepperCore_self
 

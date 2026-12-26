@@ -384,7 +384,7 @@ instance dyn_allocTarget {B : Nat} {s t : EmitState} (st : EmitState) [h : Walk 
     rw [h3]
     exact (dynId_new (h.good ((walk_allocTarget_self B st).small hA) hg) h1 hA.1).mono w.size
 
-theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Nat)
+theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Int)
     (e : ExitCode) (l k : UInt8) : Walk B st (st.allocFaultStub pc r e l k).1 := by
   refine walk_alloc (allocFaultStub_cb st pc r e l k) ?_ ?_ (fun hS hs => ?_) ?_
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
@@ -419,15 +419,15 @@ theorem walk_allocFaultStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : N
     exact ⟨Array.toList_push ▸ List.prefix_append _ _, Array.toList_push ▸ List.prefix_append _ _,
       List.prefix_refl _, fun _ _ h => h, .refl _⟩
 
-instance walk_allocFaultStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
+instance walk_allocFaultStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Int)
     (e : ExitCode) (l k : UInt8) [h : Walk B s st] : Walk B s (st.allocFaultStub pc r e l k).1 :=
   h.trans (walk_allocFaultStub_self B st pc r e l k)
 
-instance len_allocFaultStub {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
+instance len_allocFaultStub {s : EmitState} (st : EmitState) (pc : UInt32) (r : Int)
     (e : ExitCode) (l k : UInt8) [h : Len s st] : Len s (st.allocFaultStub pc r e l k).1 :=
   h.walk (walk_allocFaultStub_self 0 st pc r e l k)
 
-theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Nat) :
+theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Int) :
     Walk B st (st.allocExitStub pc r).1 := by
   refine walk_alloc (allocExitStub_cb st pc r) ?_ ?_ (fun hS hs => ?_) ?_
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; rfl
@@ -462,11 +462,11 @@ theorem walk_allocExitStub_self (B : Nat) (st : EmitState) (pc : UInt32) (r : Na
     exact ⟨List.prefix_refl _, List.prefix_refl _, Array.toList_push ▸ List.prefix_append _ _,
       fun _ _ h => h, .refl _⟩
 
-instance walk_allocExitStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
+instance walk_allocExitStub {B : Nat} {s : EmitState} (st : EmitState) (pc : UInt32) (r : Int)
     [h : Walk B s st] : Walk B s (st.allocExitStub pc r).1 :=
   h.trans (walk_allocExitStub_self B st pc r)
 
-instance len_allocExitStub {s : EmitState} (st : EmitState) (pc : UInt32) (r : Nat)
+instance len_allocExitStub {s : EmitState} (st : EmitState) (pc : UInt32) (r : Int)
     [h : Len s st] : Len s (st.allocExitStub pc r).1 := h.walk (walk_allocExitStub_self 0 st pc r)
 
 deriving instance ReflBEq, LawfulBEq for SharedStub

@@ -86,7 +86,7 @@ theorem priced (X : Setting ir plan H base fb) {st next : PackedIrState} {vmR : 
       show Side _ _ _ (Memory.write_bytes 8 (G1 0#5 + 192#64) _ _)
       rw [e0, pick_rung stop b hi.1 _ hi.2, ← hf]
       exact Side.first hc.ctx
-    refine .inr ⟨{ next.vm with cu := 0, pc := f st.vm.cu.toInt.toNat }, _, X64Native.cond_short hi.1 (by omega) (by omega) step, ⟨rfl, rfl, fun h => (by cases h)⟩, ?_⟩
+    refine .inr ⟨{ next.vm with cu := 0, pc := f st.vm.cu.toInt.toNat }, _, X64ColdMacro.cond_short hi.1 (by omega) (by omega) step, ⟨rfl, rfl, fun h => (by cases h)⟩, ?_⟩
     · refine ⟨on.at', ⟨on.err, ?_, fun k => ?_⟩, ?_, ?_, ?_, Sd.halt, fun x a b c => ?_⟩
       · rw [show xCu = 12#5 from rfl, o, none']; show 0#64 = (0 : Int64).toBitVec - 0#64; decide
       · rw [o, v _ (key k), hr k, ← gets]; rfl

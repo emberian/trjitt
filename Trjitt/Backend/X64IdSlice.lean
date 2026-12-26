@@ -58,11 +58,11 @@ theorem owes_goE (ir : PackedIrProg) (env : SliceEnv) : ∀ (fuel pc cu : Nat) (
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact owes_refl 0 _
 
 instance owes_body {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Owes k s st] :
-    Owes k s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
+    Owes k s (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.after (owes_goE ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
+  exact h.after (owes_goE ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 /-! ## Windows -/
 
@@ -74,16 +74,22 @@ theorem owes_emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UI
     Owes 0 st (emitProbe st slot write span) := by
   unfold emitProbe; dsimp only; infer_instance
 
+theorem owes_head (st : EmitState) (m : Meter.At) : Owes 0 st (Meter.emit st m) := by
+  unfold Meter.emit; dsimp only; infer_instance
+
+instance owes_meter {k : Nat} {s : EmitState} (st : EmitState) (m : Meter.At) [h : Owes k s st] : Owes k s (Meter.emit st m) :=
+  h.after (owes_head ..)
+
 theorem owes_covered (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (route : Option (UInt32 × UInt32 × UInt32)) : Owes 0 st (emitCoveredEdge ir plan st pc route) := by
+    (route : Option (UInt32 × Meter.At)) : Owes 0 st (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
-  rcases route with _ | ⟨body, cu, ooc⟩ <;> dsimp only <;> infer_instance
+  rcases route with _ | ⟨body, m⟩ <;> dsimp only <;> infer_instance
 
 instance owes_coveredEdge {k : Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (route : Option (UInt32 × UInt32 × UInt32)) [h : Owes k s st] : Owes k s (emitCoveredEdge ir plan st pc route) :=
+    (route : Option (UInt32 × Meter.At)) [h : Owes k s st] : Owes k s (emitCoveredEdge ir plan st pc route) :=
   h.after (owes_covered ..)
 
-theorem owes_singleton (st : EmitState) (write : Bool) (span : UInt32) : Owes 0 st (emitSingleton st write span) := by
+theorem owes_singleton (st : EmitState) (write : Bool) (span epilogue low : UInt32) : Owes 0 st (emitSingleton st write span epilogue low) := by
   unfold emitSingleton; dsimp only; infer_instance
 
 instance owes_restore {k : Nat} {s : EmitState} (st : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool)
@@ -103,9 +109,9 @@ theorem owes_repairReplay (st : EmitState) (h : X64Xmm.Hint) : Owes 0 st (repair
     (owes_foldl _ (fun t f => by (try dsimp only); infer_instance) _ _)
 
 /-- Every form of a slice pays for its two labels. -/
-theorem owes_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) :
-    Owes 0 st (emitX64Slice ir plan st blk sl body route xmm) := by
+theorem owes_slice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice) (paid : Int)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Owes 0 st (emitX64Slice ir plan st blk sl paid body route xmm) := by
   unfold emitX64Slice
   cases body <;> dsimp only <;>
     cases hx : ((X64Xmm.hint xmm sl.startPc.toNat).first.xmm == 0) <;>

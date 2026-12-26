@@ -19,7 +19,7 @@ open Trjitt.Backend Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.B
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64BranchSites
 open Trjitt.Emit.X64Encoder (byteToU8)
-open Trjitt.Backend.X64ColdOoc (land)
+open Trjitt.Backend.X64DriverTotal (land)
 
 /-- `forIn_range_idx` for a loop that starts at `a`. -/
 theorem forIn_range_from {β : Type} (P : Nat → β → Prop) (a n : Nat) (init : β)
@@ -370,25 +370,25 @@ theorem GroupAt.write {F B G k g : Nat} {c : CodeBuf} {val : Nat → UInt32} {v 
     · rename_i hv; rw [ite_eq_left hv]; exact raw k4 (.inr (by omega))
     · rename_i hv; rw [ite_eq_right hv, hf, hs]; exact k4
 
-/-- The value the driver writes for slot `pc`. -/
-def pcValue (ir : PackedIrProg) (inp : X64Stream.Input) (emptyOff : UInt32) (mids : Array UInt32) (pc : Nat) : UInt32 :=
+/-- The value the driver writes for slot `pc`; `doors` are the labels of the blocks' entries. -/
+def pcValue (ir : PackedIrProg) (inp : X64Stream.Input) (doors : Array UInt32) (emptyOff : UInt32) (mids : Array UInt32) (pc : Nat) : UInt32 :=
   let entry := if pc < inp.targets.size then inp.targets[pc]! else 0
   if entry == 0 then 0x40000000 ||| emptyOff
   else if entry < X64Stream.midBase then
     let id := entry-1
-    if id < inp.headers.size then inp.headers[id]!.startPc else pc.toUInt32
+    if id < inp.headers.size then doors[id]! else pc.toUInt32
   else
     let p := entry - X64Stream.midBase
     0x40000000 ||| (if p < mids.size then mids[p]! else emptyOff)
 
 /-- **What the table phase appends**: every slot of every group leads to its value. -/
-theorem pcTable_groups (ir : PackedIrProg) (inp : X64Stream.Input) (emptyOff : UInt32) (mids : Array UInt32) (st : EmitState)
+theorem pcTable_groups (ir : PackedIrProg) (inp : X64Stream.Input) (doors : Array UInt32) (emptyOff : UInt32) (mids : Array UInt32) (st : EmitState)
     (hcr : inp.info.hasCallReg = true) (hF : CodeBufFixupsWf st.cb)
-    (hS : (pcTablePhase ir inp emptyOff mids st).cb.bytes.size < 2 ^ 31) :
-    Within st.cb.fixups.size (st.cb.bytes.size + 4 * ((ir.numSlots + 255) / 256)) (pcTablePhase ir inp emptyOff mids st).cb ∧
+    (hS : (pcTablePhase ir inp doors emptyOff mids st).cb.bytes.size < 2 ^ 31) :
+    Within st.cb.fixups.size (st.cb.bytes.size + 4 * ((ir.numSlots + 255) / 256)) (pcTablePhase ir inp doors emptyOff mids st).cb ∧
     ∀ k, k < (ir.numSlots + 255) / 256 →
-      GroupAt st.cb.fixups.size (pcTablePhase ir inp emptyOff mids st).cb st.cb.bytes.size ((ir.numSlots + 255) / 256) k
-        (pcValue ir inp emptyOff mids) := by
+      GroupAt st.cb.fixups.size (pcTablePhase ir inp doors emptyOff mids st).cb st.cb.bytes.size ((ir.numSlots + 255) / 256) k
+        (pcValue ir inp doors emptyOff mids) := by
   revert hS
   unfold pcTablePhase
   dsimp only
@@ -400,9 +400,9 @@ theorem pcTable_groups (ir : PackedIrProg) (inp : X64Stream.Input) (emptyOff : U
   let B := b.bytes.size
   let G := (ir.numSlots + 255) / 256
   let P : Nat → CodeBuf → Prop := fun g c => B + 4 * G ≤ c.bytes.size ∧ F ≤ c.fixups.size ∧
-    (c.bytes.size < 2 ^ 31 → Within F (B + 4 * G) c ∧ ∀ k, k < g → GroupAt F c B G k (pcValue ir inp emptyOff mids))
+    (c.bytes.size < 2 ^ 31 → Within F (B + 4 * G) c ∧ ∀ k, k < g → GroupAt F c B G k (pcValue ir inp doors emptyOff mids))
   suffices key : ∀ c, P G c → c.bytes.size < 2 ^ 31 → Within F (B + 4 * G) c ∧
-      ∀ k, k < G → GroupAt F c B G k (pcValue ir inp emptyOff mids) by
+      ∀ k, k < G → GroupAt F c B G k (pcValue ir inp doors emptyOff mids) by
     intro hS
     refine key _ (forIn_range_idx P G _ _ ?_ ?_) hS
     · have hf : (b.emitByteArray (Trjitt.ElfReloc.zeroByteArray (4 * G))).fixups = b.fixups := by rcases b with ⟨_, _, _⟩; rfl
@@ -413,12 +413,12 @@ theorem pcTable_groups (ir : PackedIrProg) (inp : X64Stream.Input) (emptyOff : U
     · rintro g c hg ⟨h1, h2, h3⟩
       -- one group
       let c1 := c.withBytes fun bytes => Trjitt.FastByteSlab.baWriteU32LE bytes (B + 4 * g) (c.bytes.size - B).toUInt32
-      let r := cellsLoop (pcValue ir inp emptyOff mids) g c1
+      let r := cellsLoop (pcValue ir inp doors emptyOff mids) g c1
       refine ⟨tailLoop r.2 r.1, rfl, ?_⟩
       obtain ⟨w1, w2, w3, -⟩ := write_dir c (B + 4 * g) (c.bytes.size - B).toUInt32 (by omega)
       have w1 : c1.bytes.size = c.bytes.size := w1
       have w2 : c1.fixups = c.fixups := w2
-      obtain ⟨a1, a2, a3, a4, -⟩ := cells_spec c1.fixups.size 0 (pcValue ir inp emptyOff mids) g c1
+      obtain ⟨a1, a2, a3, a4, -⟩ := cells_spec c1.fixups.size 0 (pcValue ir inp doors emptyOff mids) g c1
         (fun i i1 i2 => absurd i2 (by omega))
       obtain ⟨t1, t2⟩ := tail_grow r.2 r.1
       have a3 : r.1.bytes.size = c1.bytes.size + 512 := a3
@@ -426,7 +426,7 @@ theorem pcTable_groups (ir : PackedIrProg) (inp : X64Stream.Input) (emptyOff : U
       refine ⟨by omega, by rw [a2, w2] at t2; omega, fun hS => ?_⟩
       obtain ⟨hW, hG⟩ := h3 (by omega)
       have hW1 : Within F (B + 4 * G) c1 := fun i i1 i2 => by rw [w2] at i2 ⊢; rw [w1]; exact hW i i1 i2
-      obtain ⟨b1, -, -, b4, b5⟩ := cells_spec F (B + 4 * G) (pcValue ir inp emptyOff mids) g c1 hW1
+      obtain ⟨b1, -, -, b4, b5⟩ := cells_spec F (B + 4 * G) (pcValue ir inp doors emptyOff mids) g c1 hW1
       have hW2 : Within F (B + 4 * G) r.1 := hW1.app b1 (by omega)
       have b4 : r.2.size ≤ 256 := b4
       obtain ⟨d1, d2, d3⟩ := tail_spec F (B + 4 * G) r.2 r.1 (by rw [a2, w2]; exact h2) hW2 (by omega) (by omega)
@@ -517,9 +517,9 @@ section Compiled
 variable {ir : PackedIrProg} {plan : MachPlan}
 
 /-- The value the driver wrote for slot `pc` of a compiled program: `0x40000000 + i` for a landing whose
-    cold words start at reference `i`, and the first slot of the block otherwise. -/
+    cold words start at reference `i`, and the label of the block's entry otherwise. -/
 abbrev tableValue (ir : PackedIrProg) (plan : MachPlan) (pc : Nat) : UInt32 :=
-  pcValue ir (drvInp plan) (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 pc
+  pcValue ir (drvInp plan) (sDoors ir (drvInp plan)).2 (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 pc
 
 /-- **The pc table of a compiled program**, as an indirect call reads it. A value of `0x40000000` or more is
     read back up to the marker bits; any other names a target id, and the entry is the distance from the
@@ -533,7 +533,7 @@ theorem compiled_pcEntry (h : DriverFits ir plan) (hcr : plan.hasCallReg = true)
         (Int32.ofInt ((finalAt ir plan (tableValue ir plan pc).toNat : Int) - (finalAt ir plan (ir.numSlots + 7) : Int))).toBitVec) := by
   have L := compiled_pcTable h hcr (by omega)
   have hS : (sEnd ir (drvInp plan)).cb.bytes.size < 2 ^ 31 := by rw [← (compiled_cb ir plan).1]; exact h.bytes
-  obtain ⟨hW, hG⟩ := pcTable_groups ir (drvInp plan) (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2
+  obtain ⟨hW, hG⟩ := pcTable_groups ir (drvInp plan) (sDoors ir (drvInp plan)).2 (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2
     (sPool ir (drvInp plan)) hcr L.wf hS
   have wf := wf_compiled h
   have xb : X64Ext (sPool ir (drvInp plan)).cb (compileX64CodeBuf ir plan).1 := by
@@ -550,13 +550,13 @@ theorem compiled_pcEntry (h : DriverFits ir plan) (hcr : plan.hasCallReg = true)
   have hj : pc % 256 < 256 := Nat.mod_lt _ (by decide)
   have g4 := g4 (pc % 256) hj
   rw [show pc / 256 * 256 + pc % 256 = pc by omega] at g4
-  have epc : pcValue ir (drvInp plan) (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 pc = tableValue ir plan pc := rfl
+  have epc : pcValue ir (drvInp plan) (sDoors ir (drvInp plan)).2 (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 pc = tableValue ir plan pc := rfl
   rw [epc] at g4
   have read := fun {o : Nat} {bs : List UInt8} (ho : (sPool ir (drvInp plan)).cb.bytes.size ≤ o) hr =>
     raw_final (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable) L.wf xb hcc wf hW
       (o := o) (bs := bs) ho hr
   have hgrp : grp < 2 ^ 31 := by
-    have : (pcTablePhase ir (drvInp plan) (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 (sPool ir (drvInp plan))).cb.bytes.size < 2 ^ 31 := hS
+    have : (pcTablePhase ir (drvInp plan) (sDoors ir (drvInp plan)).2 (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2 (sPool ir (drvInp plan))).cb.bytes.size < 2 ^ 31 := hS
     omega
   have dir := read (by omega) g3
   rw [← hT, show (sPool ir (drvInp plan)).cb.bytes.size + 4 * (pc / 256) - (sPool ir (drvInp plan)).cb.bytes.size =
@@ -606,7 +606,7 @@ theorem compiled_pcEntry (h : DriverFits ir plan) (hcr : plan.hasCallReg = true)
         exact toUInt32_toNat_of_lt (by omega)
       have i2' : k < (compileX64CodeBuf ir plan).1.fixups.size := by rw [← hcc.2]; exact i2
       have i3' := i3
-      rw [show (pcTablePhase ir (drvInp plan) (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2
+      rw [show (pcTablePhase ir (drvInp plan) (sDoors ir (drvInp plan)).2 (sMid ir (drvInp plan)).2.1 (sMid ir (drvInp plan)).2.2
         (sPool ir (drvInp plan))).cb.fixups = (compileX64CodeBuf ir plan).1.fixups from hcc.2] at i3'
       have w := finalizeX64CodeBuf_pcTable_x64BytesAt (targetOffs := (compileX64CodeBuf ir plan).2)
         (pcTableTargetId := (mkFixedTargets ir.numSlots).pcTable) wf i2' i3' hlt (compiled_valid h _ hlt).1

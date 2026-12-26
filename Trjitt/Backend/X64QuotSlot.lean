@@ -75,16 +75,16 @@ def QuotEff (feat : Features) (w0 : Bool) : Effect := fun st s st' t =>
     (w0 = true → t.cpu.gpr.get rdx = s.cpu.gpr.get rdx ∨ t.cpu.gpr.get rdx = xmmLo s 5)
 
 /-- **The division on the host**, at the bytes `emitX64Op` appends for it. -/
-theorem quot_host (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
+theorem quot_host (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     (hop : QuotSlot (ir.getSlot st.vm.pc)) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (h10 : SrcOk a.profile.feat ms.1 st.vm 10) (hfund : ((opCuMax (ir.getSlot st.vm.pc) : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + opCuMax (ir.getSlot st.vm.pc))) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
     SpanStep a (QuotEff a.profile.feat w0) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms (opCuMax (ir.getSlot st.vm.pc)) n
       (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   have hstep := stepPackedIr_hot (sys := sys) hcu hpc hcold (rfl : ir.getSlot st.vm.pc = _)
   have hsz := hrel.1.2.1
   generalize hs : ir.getSlot st.vm.pc = op at hop hfund hrel hstep ext ⊢
@@ -98,7 +98,7 @@ theorem quot_host (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UIn
       Writes (ScrP clob) a.profile st.vm (fun b => (emitX64MacroStraightLine b k ct ca d.val.toUInt8 r1 r2 r3 a0 a1).1) d v →
       (∀ b, (emitX64MacroStraightLine b k ct ca d.val.toUInt8 r1 r2 r3 a0 a1).2 = (clob, false)) →
       SpanStep a (QuotEff a.profile.feat w0) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms (opCuMax op) n (st.vm.pc + op.slotSpan)
-        (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+        (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb.bytes.size) := by
     intro k sp ct ca r1 r2 r3 a0 a1 d v clob e hk hc hg W hflag
     subst e
     obtain ⟨G, Φ, S, k1, k2⟩ := W b ms.1.cpu.gpr hrel.1.2.2

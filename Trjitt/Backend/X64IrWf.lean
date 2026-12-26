@@ -136,11 +136,13 @@ def hotImage (ir : PackedIrProg) : ByteArray :=
       targetOffs := Array.replicate (ir.numSlots + 21) 0
       faultDescs := #[], faultStubs := #[], exitStubs := #[], coldDeopts := #[] }
   let n := plan.blocks.size
+  let hs := plan.blocks.map X64Stream.header
+  let ms := Meter.plain ir hs
   let b := (List.range n).foldl (fun (st : EmitState) i =>
     let next := if i + 1 < n then some plan.blocks[i + 1]!.startPc.toNat else none
-    emitX64Block ir plan st i plan.blocks[i]! next (some (st.targets.coldOocBase + i.toUInt32))
+    emitX64Block ir plan st i plan.blocks[i]! next ms[i]!
       .plain none none) e
-  let linked := b.markTargetHere b.targets.epilogueCommon
+  let linked := ((b.markTargetHere b.targets.epilogueTested).markTargetHere b.targets.oocPureShared).markTargetHere b.targets.epilogueCommon
   (finalizeX64CodeBuf linked.cb linked.targetOffs linked.targets.pcTable).1
 
 /-- Host state at the first hot block under the emitter's register ABI: guest `r0..r9` in

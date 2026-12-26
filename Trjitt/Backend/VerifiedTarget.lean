@@ -62,7 +62,7 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
     ∀ (arch : Arch) (art : CompiledArtifact),
       archWf arch → art.code.size < 2 ^ 20 → codeFits arch art
   /-- For every small image and every register-only handler there is a host, and an entry state
-      with a zeroed call stack of the configured size and empty rodata, heap and input. The stack
+      with units in range, a zeroed call stack of the configured size and empty rodata, heap and input. The stack
       has its real size because compiled frame accesses carry no bounds check. -/
   abi_entry_nonvacuous :
     ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler) (vm : VmState),
@@ -71,6 +71,7 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
       CanonicalPlanWf S ir plan →
       RegisterSyscalls sys →
       EntryState ir vm →
+      UnitsOk vm →
       vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize) →
       vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64 →
       ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20 →
@@ -107,7 +108,7 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
       (code ≠ .syscallAbort → readExitCode arch ms = code.toUInt32) ∧
       (code = .syscallAbort → readExitCode arch ms ≠ 0) ∧
       readRemCu arch ms = vm.cu ∧
-      readHaltPc arch ms = vm.pc.toUInt64 ∧
+      (code ≠ .outOfCompute → readHaltPc arch ms = vm.pc.toUInt64) ∧
       (code = .ok → readRetR0 arch ms = vm.getReg 0)
 
 /-! ## 2. The class -/

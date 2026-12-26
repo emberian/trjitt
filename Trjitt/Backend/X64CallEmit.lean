@@ -23,7 +23,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64OpSimTrap
@@ -88,6 +87,8 @@ instance em_emitRet {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] :
     Em b (emitRet b1) (xs ++ [.ins (Trjitt.Emit.X64Encoder.ret)]) := ⟨h.out.ins (emitRet_bytes b1) rfl⟩
 instance em_emitMovsxd {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r s : X64Reg) :
     Em b (emitMovsxd b1 r s) (xs ++ [.ins (movsxd r s)]) := ⟨h.out.ins (emitMovsxd_bytes b1 r s) rfl⟩
+instance em_emitMovsx16_64 {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r s : X64Reg) :
+    Em b (emitMovsx16_64 b1 r s) (xs ++ [.ins (movsx16_64 r s)]) := ⟨h.out.ins (emitMovsx16_64_bytes b1 r s) rfl⟩
 instance em_emitJccRel8 {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (cc : X64Cond) (o : Int8) :
     Em b (emitJccRel8 b1 cc o) (xs ++ [.ins (jccRel8 cc o)]) := ⟨h.out.ins (emitJccRel8_bytes b1 cc o) rfl⟩
 instance em_emitJccRel32 {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (cc : X64Cond) (o : Int32) :
@@ -132,7 +133,7 @@ macro "eitems" : tactic => `(tactic|
 
 /-! ### Direct calls -/
 
-theorem callSite_emits (b : CodeBuf) (pc32 stub : UInt32) (refund : Nat) :
+theorem callSite_emits (b : CodeBuf) (pc32 stub : UInt32) (refund : Int) :
     Emits b (emitCallFixup (if refund == 0 then emitMov32ri b rcx pc32
       else emitAlu64ri32 (emitMov32ri b rcx pc32) .add x64Cu (Int32.ofInt refund)) stub)
       (callSiteItems pc32 refund stub) := by
@@ -140,7 +141,7 @@ theorem callSite_emits (b : CodeBuf) (pc32 stub : UInt32) (refund : Nat) :
   unfold callSiteItems
   eitems
 
-theorem callBack_emits (b : CodeBuf) (refund : Nat) :
+theorem callBack_emits (b : CodeBuf) (refund : Int) :
     Emits b (if refund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt refund))
       (callBackItems refund) :=
   Emits.opt (Emits.refl b) _ (emitAlu64ri32_bytes _ _ _ _) rfl
@@ -195,12 +196,12 @@ theorem exitPopRet_emits (n : Nat) (step : Int32) (b : CodeBuf) :
     simp only [heldRegs_at, backStep_at, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.map_cons, List.map_nil]
     eitems
 
-theorem exitInner_emits (n : Nat) (step : Int32) (b : CodeBuf) (refund : Nat) :
+theorem exitInner_emits (n : Nat) (step : Int32) (b : CodeBuf) (refund : Int) :
     Emits b (emitX64ExitPopRet n step (if refund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt refund)))
       (exitInnerItems n step refund) :=
   (Emits.opt (Emits.refl b) _ (emitAlu64ri32_bytes _ _ _ _) rfl).trans (exitPopRet_emits n step _)
 
-theorem exitNested_emits (n : Nat) (step : Int32) (b : CodeBuf) (exitTop : UInt32) (refund : Nat) :
+theorem exitNested_emits (n : Nat) (step : Int32) (b : CodeBuf) (exitTop : UInt32) (refund : Int) :
     Emits b (emitX64ExitPopRet n step (if refund == 0
         then emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e exitTop
         else emitAlu64ri32 (emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax
@@ -223,14 +224,47 @@ theorem toUInt32_beq_zero (n : Nat) (h : n < 2 ^ 32) : (n.toUInt32 == 0) = (n ==
   · have h1 : n.toUInt32 ≠ 0 := fun hc => h0 (by rw [← e, hc]; rfl)
     rw [beq_eq_false_iff_ne.mpr h1, beq_eq_false_iff_ne.mpr h0]
 
+theorem int32_toUInt32_beq_zero (r : Int) (h : r.natAbs < 2 ^ 31) :
+    ((Int32.ofInt r).toUInt32 == 0) = (r == 0) := by
+  have hi : (Int32.ofInt r).toInt = r := by
+    change (BitVec.ofInt 32 r).toInt = r
+    rw [BitVec.toInt_ofInt]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  by_cases h0 : r = 0
+  · subst h0; rfl
+  · have h1 : (Int32.ofInt r).toUInt32 ≠ 0 := fun hc => h0 (by
+      rw [← hi]
+      have : Int32.ofInt r = 0 := Int32.toBitVec_inj.mp (congrArg UInt32.toBitVec hc)
+      rw [this]; rfl)
+    rw [beq_eq_false_iff_ne.mpr h1, beq_eq_false_iff_ne.mpr h0]
+
 /-- The deferred stub of an `exit` at depth 0, as the driver writes it. -/
-theorem exitTop_emits (b : CodeBuf) (pc32 epi : UInt32) (refund : Nat) (h32 : refund < 2 ^ 32) :
-    Emits b (emitJmpFixup (emitAlu32rr (emitMov32ri (if refund.toUInt32 == 0 then b
-        else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 refund.toUInt32)) rcx pc32) .xor rax rax) epi)
+theorem exitTop_emits (b : CodeBuf) (pc32 epi : UInt32) (refund : Int) (h31 : refund.natAbs < 2 ^ 31) :
+    Emits b (emitJmpFixup (emitAlu32rr (emitMov32ri (if (Int32.ofInt refund).toUInt32 == 0 then b
+        else emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 (Int32.ofInt refund).toUInt32)) rcx pc32) .xor rax rax) epi)
       (exitTopItems pc32 refund epi) := by
-  rw [toUInt32_beq_zero refund h32, ofUInt32_toUInt32 refund]
+  rw [int32_toUInt32_beq_zero refund h31]
+  have e : Int32.ofUInt32 (Int32.ofInt refund).toUInt32 = Int32.ofInt refund := rfl
+  rw [e]
   apply Emits.via
   unfold exitTopItems
+  eitems
+
+/-! ### Tested epilogue and OOC exit -/
+
+theorem epilogueTest_emits (b : CodeBuf) (epi : UInt32) :
+    Emits b (emitEpilogueTest b epi) (epilogueTestItems epi) := by
+  unfold emitEpilogueTest
+  apply Emits.via
+  unfold epilogueTestItems
+  eitems
+
+theorem oocExit_emits (b : CodeBuf) :
+    Emits b (emitOocExit b) oocExitItems := by
+  unfold emitOocExit
+  dsimp only
+  apply Emits.via
+  unfold oocExitItems
   eitems
 
 /-! ### Faults -/
@@ -243,9 +277,9 @@ theorem faultStub_emits (b : CodeBuf) (refundHigh idx shared : UInt32) :
   unfold faultStubItems
   eitems
 
-theorem faultShared_emits (b : CodeBuf) (t : FixedTargets) :
-    Emits b (emitX64FaultShared b t)
-      (faultSharedItems t.faultTable t.epilogueCommon) := by
+theorem faultShared_emits (b : CodeBuf) (t : FixedTargets) (epi : UInt32) :
+    Emits b (emitX64FaultShared b t epi)
+      (faultSharedItems t.faultTable epi) := by
   unfold emitX64FaultShared
   dsimp only
   apply Emits.via
@@ -282,6 +316,8 @@ theorem faultDesc_bytes (b : CodeBuf) (d : FaultDesc) :
 #trjitt_verify_axioms ofUInt32_toUInt32
 #trjitt_verify_axioms toUInt32_beq_zero
 #trjitt_verify_axioms exitTop_emits
+#trjitt_verify_axioms epilogueTest_emits
+#trjitt_verify_axioms oocExit_emits
 #trjitt_verify_axioms faultStub_emits
 #trjitt_verify_axioms faultShared_emits
 #trjitt_verify_axioms faultDesc_bytes

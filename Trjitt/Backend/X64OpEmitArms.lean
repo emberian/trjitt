@@ -23,7 +23,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64OpSimTrap
@@ -34,11 +33,11 @@ open Trjitt.Backend.X64XmmProofs
 theorem withCb_cb (st : EmitState) (f : CodeBuf → CodeBuf) : (st.withCb f).cb = f st.cb := by
   rcases st with ⟨tk, b⟩; rfl
 
-theorem allocFaultStub_cb (st : EmitState) (h : UInt32) (r : Nat) (c : ExitCode) (l k : UInt8) :
+theorem allocFaultStub_cb (st : EmitState) (h : UInt32) (r : Int) (c : ExitCode) (l k : UInt8) :
     (st.allocFaultStub h r c l k).1.cb = st.cb := by
   rcases st with ⟨⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10⟩, b⟩; rfl
 
-theorem allocExitStub_cb (st : EmitState) (h : UInt32) (r : Nat) :
+theorem allocExitStub_cb (st : EmitState) (h : UInt32) (r : Int) :
     (st.allocExitStub h r).1.cb = st.cb := by
   rcases st with ⟨⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10⟩, b⟩; rfl
 
@@ -68,24 +67,24 @@ theorem reload_emits (b : CodeBuf) (w0 w1 : Bool) :
   · exact (h5 b).trans (h6 _)
 
 /-- The block debit outstanding after a slot, as `emitX64Op` computes it. -/
-abbrev refundOf (bmax cuB : Nat) : Nat := bmax - min bmax (cuB + 1)
+abbrev refundOf (paid : Int) (cuB : Nat) : Int := paid - (cuB + 1)
 
 section Arms
 
-variable {ir : PackedIrProg} {plan : MachPlan} {st : EmitState} {pc bmax cuB : Nat} {w0 w1 slow : Bool}
+variable {ir : PackedIrProg} {plan : MachPlan} {st : EmitState} {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool}
   {redirect : Option (UInt32 × Bool)}
 
 /-- **The `callImm` arm.** -/
 theorem callImm_emits {t : UInt32}
     (hvalid : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = false) :
-    Emits st.cb (emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect).cb
-      (callSiteItems pc.toUInt32 (refundOf bmax cuB) (st.targets.directProFor t.toNat) ++
-        callBackItems (refundOf bmax cuB)) := by
-  let R := refundOf bmax cuB
+    Emits st.cb (emitX64Op ir plan st pc (.callImm t) paid cuB w0 w1 slow redirect).cb
+      (callSiteItems pc.toUInt32 (refundOf paid cuB) (st.targets.directProFor t.toNat) ++
+        callBackItems (refundOf paid cuB)) := by
+  let R := refundOf paid cuB
   let site : CodeBuf → CodeBuf := fun b =>
     emitCallFixup (if R == 0 then emitMov32ri b rcx pc.toUInt32
       else emitAlu64ri32 (emitMov32ri b rcx pc.toUInt32) .add x64Cu (Int32.ofInt R)) (st.targets.directProFor t.toNat)
-  have e : emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect =
+  have e : emitX64Op ir plan st pc (.callImm t) paid cuB w0 w1 slow redirect =
       st.withCb fun b =>
         if R == 0 then site b else emitAlu64ri32 (site b) .sub x64Cu (Int32.ofInt R) := by
     show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = true then _
@@ -98,12 +97,12 @@ theorem callImm_emits {t : UInt32}
 /-- **The `callImm` arm at an invalid target**: one jump to a fault stub. -/
 theorem callImm_invalid_emits {t : UInt32}
     (hbad : (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty) = true) :
-    Emits st.cb (emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect).cb
-      [.rel [0xE9#8] (st.allocFaultStub pc.toUInt32 (refundOf bmax cuB) .invalidCallTarget 0
+    Emits st.cb (emitX64Op ir plan st pc (.callImm t) paid cuB w0 w1 slow redirect).cb
+      [.rel [0xE9#8] (st.allocFaultStub pc.toUInt32 (refundOf paid cuB) .invalidCallTarget 0
         faultKindUnsupported).2] := by
-  let s1 := st.allocFaultStub pc.toUInt32 (refundOf bmax cuB) .invalidCallTarget 0
+  let s1 := st.allocFaultStub pc.toUInt32 (refundOf paid cuB) .invalidCallTarget 0
     faultKindUnsupported
-  have e : emitX64Op ir plan st pc (.callImm t) bmax cuB w0 w1 slow redirect =
+  have e : emitX64Op ir plan st pc (.callImm t) paid cuB w0 w1 slow redirect =
       s1.1.withCb fun b => emitJmpFixup b s1.2 := by
     show (if (decide (t.toNat ≥ ir.numSlots) || ir.getSlot t.toNat == .empty || st.targets.directProFor t.toNat == 0xFFFFFFFF) = true then _
       else _) = _
@@ -118,13 +117,13 @@ def callxKey (ir : PackedIrProg) (plan : MachPlan) : SharedStub :=
   .callx (x64CallFrameStep ir.version plan.cfg) (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int)) plan.cfg.textVaddr
     plan.numSlots.toUInt64
 
-theorem callReg_eq {r : Sbpf.Reg} : emitX64Op ir plan st pc (.callReg r) bmax cuB w0 w1 slow redirect =
+theorem callReg_eq {r : Sbpf.Reg} : emitX64Op ir plan st pc (.callReg r) paid cuB w0 w1 slow redirect =
     (st.stubFor (callxKey ir plan)).1.withCb fun b =>
       let b := emitLoadGuestReg b rdx r
       let b := emitMov32ri b rcx pc.toUInt32
-      let b := if refundOf bmax cuB == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt (refundOf bmax cuB))
+      let b := if refundOf paid cuB == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt (refundOf paid cuB))
       let b := emitCallFixup b (st.stubFor (callxKey ir plan)).2
-      let b := if refundOf bmax cuB == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt (refundOf bmax cuB))
+      let b := if refundOf paid cuB == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt (refundOf paid cuB))
       reloadWindows b true true w0 w1 := by
   have hmax : ((plan.cfg.maxCallDepth - 1 : Nat) : Int) = if plan.cfg.maxCallDepth > 0 then (plan.cfg.maxCallDepth : Int) - 1 else 0 := by
     split <;> omega
@@ -134,25 +133,25 @@ theorem callReg_eq {r : Sbpf.Reg} : emitX64Op ir plan st pc (.callReg r) bmax cu
 
 /-- **The `callReg` arm.** -/
 theorem callReg_emits {r : Sbpf.Reg} :
-    Emits st.cb (emitX64Op ir plan st pc (.callReg r) bmax cuB w0 w1 slow redirect).cb
-      (callxSite r pc.toUInt32 (refundOf bmax cuB) (st.stubFor (callxKey ir plan)).2 ++
-        (callBackItems (refundOf bmax cuB) ++ reloadItems w0 w1)) := by
+    Emits st.cb (emitX64Op ir plan st pc (.callReg r) paid cuB w0 w1 slow redirect).cb
+      (callxSite r pc.toUInt32 (refundOf paid cuB) (st.stubFor (callxKey ir plan)).2 ++
+        (callBackItems (refundOf paid cuB) ++ reloadItems w0 w1)) := by
   rw [callReg_eq, withCb_cb, stubFor_cb]
-  have h := ((callxSite_emits st.cb r pc.toUInt32 (st.stubFor (callxKey ir plan)).2 (refundOf bmax cuB)).trans
-    (callBack_emits _ (refundOf bmax cuB))).trans (reload_emits _ w0 w1)
+  have h := ((callxSite_emits st.cb r pc.toUInt32 (st.stubFor (callxKey ir plan)).2 (refundOf paid cuB)).trans
+    (callBack_emits _ (refundOf paid cuB))).trans (reload_emits _ w0 w1)
   simpa only [List.append_assoc] using h
 
 /-- **The `callSyscall` arm.** -/
 theorem callSyscall_emits {hash : UInt32} :
-    Emits st.cb (emitX64Op ir plan st pc (.callSyscall hash) bmax cuB w0 w1 slow redirect).cb
-      (sysSiteItems hash pc.toUInt32 (refundOf bmax cuB) st.targets.syscallTramp ++
-        (callBackItems (refundOf bmax cuB) ++ reloadItems w0 w1)) := by
-  let R := refundOf bmax cuB
+    Emits st.cb (emitX64Op ir plan st pc (.callSyscall hash) paid cuB w0 w1 slow redirect).cb
+      (sysSiteItems hash pc.toUInt32 (refundOf paid cuB) st.targets.syscallTramp ++
+        (callBackItems (refundOf paid cuB) ++ reloadItems w0 w1)) := by
+  let R := refundOf paid cuB
   let site : CodeBuf → CodeBuf := fun b =>
     emitCallFixup (emitMov32ri (emitMov32ri (if R == 0 then b
       else emitAlu64ri32 b .add x64Cu (Int32.ofInt R)) rax hash) rcx pc.toUInt32)
         st.targets.syscallTramp
-  have e : emitX64Op ir plan st pc (.callSyscall hash) bmax cuB w0 w1 slow redirect =
+  have e : emitX64Op ir plan st pc (.callSyscall hash) paid cuB w0 w1 slow redirect =
       st.withCb fun b =>
         let b := site b
         let b := if R == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt R)
@@ -170,14 +169,14 @@ theorem callSyscall_emits {hash : UInt32} :
 
 /-- **The `exit` arm** of a program with internal calls. -/
 theorem exit_emits (hcalls : plan.hasInternalCalls = true) :
-    Emits st.cb (emitX64Op ir plan st pc .exit bmax cuB w0 w1 slow redirect).cb
+    Emits st.cb (emitX64Op ir plan st pc .exit paid cuB w0 w1 slow redirect).cb
       (exitItems (FrameSaves.outer (FrameSaves.codeAt st.targets.frameCodes pc)) (FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes pc))
-        (x64CallFrameStep ir.version plan.cfg) (refundOf bmax cuB) (st.allocExitStub pc.toUInt32 (refundOf bmax cuB)).2) := by
-  let R := refundOf bmax cuB
+        (x64CallFrameStep ir.version plan.cfg) (refundOf paid cuB) (st.allocExitStub pc.toUInt32 (refundOf paid cuB)).2) := by
+  let R := refundOf paid cuB
   let sx := st.allocExitStub pc.toUInt32 R
   let n := FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes pc)
   let step := x64CallFrameStep ir.version plan.cfg
-  have e : emitX64Op ir plan st pc .exit bmax cuB w0 w1 slow redirect =
+  have e : emitX64Op ir plan st pc .exit paid cuB w0 w1 slow redirect =
       if FrameSaves.outer (FrameSaves.codeAt st.targets.frameCodes pc) then sx.1.withCb fun b =>
         emitX64ExitPopRet n step (if R == 0
           then emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e sx.2
@@ -204,7 +203,7 @@ end Arms
 /-- The window registers are reloaded; nothing `Between` relates moves. -/
 theorem Between.reload {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version}
     {cfg : AgaveConfig} {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop}
-    {thunk : CallKind → Addr → Prop} {k n : Nat} {st : PackedIrState} {s : State}
+    {thunk : CallKind → Addr → Prop} {k : Nat} {n : Int} {st : PackedIrState} {s : State}
     {off : UInt32 → Nat} {r0 r1 : Bool} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (h : Between prof a img ver cfg vmE bias ret thunk k st n s)

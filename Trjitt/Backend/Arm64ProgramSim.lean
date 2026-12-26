@@ -268,6 +268,7 @@ theorem Guest.valid {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) 
   | refl => exact ⟨fun _ h => (by cases h), fun _ h => (by cases h)⟩
   | @cont st st' _ h ih => exact (stepPackedIr_preserves_valid ir sys (st' := st') ih).1 h
   | @contSpan st st' n sv _ h ih => exact ((stepPackedIr_preserves_valid ir sys (st' := st') ih).2.1 n sv h).1
+  | units c _ ih => exact ih
 
 theorem Guest.cacheless {st : PackedIrState} {g : HostSide} (G : Guest ir sys st g) : Cacheless ir st := by
   obtain ⟨vm0, -, -, h, -, -⟩ := G.from'

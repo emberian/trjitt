@@ -217,24 +217,35 @@ def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : Regist
 theorem registerHost_serves (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : RegisterSyscalls sys)
     (hmem : env.answers = true → MemSyscalls.BuiltinMem sys := by exact fun h => (Bool.false_ne_true h).elim) : ServesFaults (registerHost ver env hw hsys hmem) := takes_served
 
-/-- A handler that continues: it charges one unit. -/
-def chargeOne : SyscallHandler := fun _ vm => .cont { vm with cu := vm.cu - 1 }
+/-- A handler that continues: it charges one unit, and ends a run that has none. -/
+def chargeOne : SyscallHandler := fun _ vm => if vm.cu.toInt < 1 then .halt .outOfCompute { vm with cu := 0 } else .cont { vm with cu := vm.cu - 1 }
+
+theorem chargeOne_goes {hash : UInt32} {vm vm' : VmState} (h : chargeOne hash vm = .cont vm') : 1 ≤ vm.cu.toInt ∧ vm' = { vm with cu := vm.cu - 1 } := by
+  unfold chargeOne at h
+  split at h <;> cases h
+  exact ⟨by omega, rfl⟩
 
 /-- The hosts are not only for handlers that halt, and the handlers are ones the backend admits. -/
 theorem chargeOne_admitted : RegisterSyscalls chargeOne ∧ TargetSyscallWf chargeOne := by
-  refine ⟨⟨fun _ _ => ⟨rfl, rfl, rfl⟩, fun _ _ _ hr hc => ⟨hr, congrArg (· - 1) hc⟩⟩, ?_, ?_, (fun _ h => nomatch h), (fun _ h => by cases h; rfl), ?_⟩
-  · intro hash st st' hwf h
-    injection h with h
-    subst h
-    exact ⟨hwf, rfl, rfl⟩
-  · intro hash st st' h
-    injection h with h
-    subst h
-    rfl
-  · intro hash st st' h
-    injection h with h
-    subst h
-    exact ⟨rfl, rfl, rfl⟩
+  refine ⟨⟨fun _ vm => ?_, fun _ _ _ h hc => ?_⟩, ⟨?_, fun h => ?_, fun _ h => ?_, fun _ h => ?_, fun h => ?_, fun {hash st st'} h hu => ?_⟩⟩
+  · unfold chargeOne
+    split <;> rename_i h <;> split at h <;> cases h <;> first | exact ⟨rfl, rfl, rfl⟩ | exact ⟨by decide, rfl⟩
+  · unfold chargeOne; rw [hc]; split
+    · exact ⟨rfl, h, rfl⟩
+    · exact ⟨h, rfl⟩
+  · intro hash vm vm' hr h
+    obtain ⟨-, rfl⟩ := chargeOne_goes h
+    exact ⟨hr, rfl, rfl⟩
+  · obtain ⟨-, rfl⟩ := chargeOne_goes h; rfl
+  · unfold chargeOne at h; split at h <;> cases h; rfl
+  · obtain ⟨-, rfl⟩ := chargeOne_goes h; rfl
+  · obtain ⟨-, rfl⟩ := chargeOne_goes h; exact ⟨rfl, rfl, rfl⟩
+  · obtain ⟨h1, rfl⟩ := chargeOne_goes h
+    have e : (st.cu - 1).toInt = st.cu.toInt - 1 := by
+      rw [Int64.toInt_sub, show (1 : Int64).toInt = 1 from rfl]
+      have := hu.2
+      exact Int.bmod_eq_of_le (by omega) (by omega)
+    exact ⟨by show 0 ≤ (st.cu - 1).toInt; omega, by show (st.cu - 1).toInt < 2 ^ 62; have := hu.2; omega⟩
 
 #trjitt_verify_axioms answer_holds
 #trjitt_verify_axioms answer_mapped

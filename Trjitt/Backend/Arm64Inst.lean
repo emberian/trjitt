@@ -44,12 +44,14 @@ def adequateIn (s : Arm64Site) (order : Array UInt32) {ir : PackedIrProg} {plan 
     readHaltPc := readHaltPc
     readRetR0 := readRetR0
     codeFits_of_small := fun s art _ h => codeFits_of_small s art h
-    abi_entry_nonvacuous := fun _ _ _ _ _ hs hir _ hsys _ hm hr hS hsz =>
+    abi_entry_nonvacuous := fun _ _ _ _ _ hs hir _ hsys _ _ hm hr hS hsz =>
       host_entered hs hsz hsys hm hr hir.noGaps hir.callDepth_pos hir.callDepth_lt hir.frameSize_lt hS
     abi_entry_loads_code := fun _ _ _ e => e.at'.1
     sim_accepts_abi_entry := fun s _ _ _ host hir hp hsys hf _ _ he e => (adequateIn s _ hir hp hf).accepts s host hsys he e
     entry_loads_code := fun s _ _ _ host hir hp hsys hf _ _ h => (adequateIn s _ hir hp hf).loads s host hsys h
-    sim_observes_halt := fun s _ _ _ host hir hp hsys hf _ _ _ h => observed_reads host.ctx ((adequateIn s _ hir hp hf).holds s host hsys h).1 }
+    sim_observes_halt := fun s _ _ _ host hir hp hsys hf _ _ _ h =>
+      have ⟨h1, h2, h3, h4, h5, h6⟩ := observed_reads host.ctx ((adequateIn s _ hir hp hf).holds s host hsys h).1
+      ⟨h1, h2, h3, h4, fun _ => h5, h6⟩ }
 
 /-- **The ARM64 backend.** -/
 @[instance_reducible] instance target : VerifiedTarget Arm64Site ArmHostedState packedSemantics := targetIn fun _ => #[]

@@ -167,21 +167,6 @@ def grp32 (z : UInt32) : List Case :=
    ⟨coldOpcMov32, fun b => emitMov32rr b r12 r13, [.ins (mov32rr r12 r13)]⟩,
    ⟨coldOpcArsh32, fun b => emitShift32cl (emitMov32rr b rcx r13) .sar r12, [.ins (mov32rr rcx r13), .ins (shift32cl .sar r12)]⟩]
 
-def ldBody (w : MemWidth) (av tl : UInt32) (b : CodeBuf) : CodeBuf :=
-  let b := emitMov64rr b rax r13
-  let b := emitAlu64rr b .add rax rbp
-  let b := emitMov64rr b rdx rax
-  let b := emitMov32ri b rcx w.bytes.toUInt32
-  let b := emitMov32ri b r14 w.bytes.toUInt32
-  let b := emitCallFixup b tl
-  let b := emitTest64rr b rax rax
-  let b := emitJccFixup b .e av
-  match w with
-  | .b1 => emitMovzx8rm b r12 rax 0
-  | .b2 => emitMovzx16rm b r12 rax 0
-  | .b4 => emitMov32rm b r12 rax 0
-  | .b8 => emitMov64rm b r12 rax 0
-
 def grpMemA : List Case := [⟨coldOpcNop, fun b => b, []⟩]
 def grpMemB : List Case :=
   [⟨coldOpcLddw, fun b => emitAlu64ri32 (emitMov64mr (emitLea64Sib (emitMov64rm b r12 rdx 8) rdx rbx r11
@@ -217,10 +202,8 @@ theorem grpMem_ok : ∀ x ∈ grpMemA ++ grpMemB ++ grpEnd1 ++ grpLe64 ++ grpEnd
   simp only [List.cons_append, List.nil_append]
   grpok
 
-theorem ldBody_emits (w : MemWidth) (av tl : UInt32) (b : CodeBuf) : Emits b (ldBody w av tl b) (ldxItems w av tl) := by
-  unfold ldBody ldxItems
-  cases w <;> dsimp only <;> refine Emits.via ?_ <;>
-    simp only [List.append_assoc, List.cons_append, List.nil_append] <;> rfl
+theorem ldBody_emits (w : MemWidth) (av tl : UInt32) (b : CodeBuf) : Emits b (ldBody w av tl b) (ldxItems w av tl) :=
+  (em_ld w av tl b).out
 
 theorem grpLd_ok (av tl : UInt32) : ∀ x ∈ grpLd av tl, x.Ok := by
   unfold grpLd
@@ -336,6 +319,40 @@ def stRaw (av ts : UInt32) (w : MemWidth) (b : CodeBuf) : CodeBuf :=
       | .b4 => emitMov32mr b rax 0 r13
       | .b8 => emitMov64mr b rax 0 r13
 
+def ldRaw (av tl : UInt32) (w : MemWidth) (b : CodeBuf) : CodeBuf :=
+  let b := emitMov64rr b rax r13
+  let b := emitAlu64rr b .add rax rbp
+  let b := emitMov64rr b rdx rax
+  let b := emitMov32ri b rcx w.bytes.toUInt32
+  let b := emitMov32ri b r14 w.bytes.toUInt32
+  let b := emitAlu64ri32 b .cmp r8 1
+  let jbePreOff := b.bytes.size
+  let b := emitJccRel8 b .be 0
+  let b := emitAlu64rr b .add x64Cu r9
+  let afterPreOff := b.bytes.size
+  let preDelta : Int := (afterPreOff : Int) - ((jbePreOff + 2 : Nat) : Int)
+  let b := b.withBytes fun bytes => bytes.set! (jbePreOff + 1) (Int8.ofInt preDelta).toUInt8
+  let b := emitCallFixup b tl
+  let b := emitAlu64ri32 b .cmp r8 1
+  let jbePostOff := b.bytes.size
+  let b := emitJccRel8 b .be 0
+  let b := emitAlu64rr b .sub x64Cu r9
+  let afterPostOff := b.bytes.size
+  let postDelta : Int := (afterPostOff : Int) - ((jbePostOff + 2 : Nat) : Int)
+  let b := b.withBytes fun bytes => bytes.set! (jbePostOff + 1) (Int8.ofInt postDelta).toUInt8
+  let b := emitTest64rr b rax rax
+  let b := emitJccFixup b .e av
+  match w with
+  | .b1 => emitMovzx8rm b r12 rax 0
+  | .b2 => emitMovzx16rm b r12 rax 0
+  | .b4 => emitMov32rm b r12 rax 0
+  | .b8 => emitMov64rm b r12 rax 0
+
+theorem ldRaw_eq (av tl : UInt32) (w : MemWidth) : ldRaw av tl w = ldBody w av tl := by
+  funext b
+  simp only [ldRaw, ldBody, stCall, Bool.false_eq_true, ↓reduceIte]
+  cases w <;> rfl
+
 theorem stRaw_eq (av ts : UInt32) (w : MemWidth) : stRaw av ts w = stBody w av ts := by
   funext b
   simp only [stRaw, stBody, stCall, Bool.false_eq_true, ↓reduceIte]
@@ -345,7 +362,7 @@ theorem mem_eq (q : CodeBuf × Array UInt32) (l1 l2 l3 l4 l5 l6 l7 : UInt32) :
     emitX64ColdMemAndEndianCases q l1 l2 l3 l4 l5 l6 l7 =
       runCases l3 (runCases l2 (runCases l2 (runCases l3 (runCases l2 (runCases l1 (runCases l3 q grpMemA) grpMemB)
         grpEnd1) grpLe64) grpEnd2) (grpLd l4 l6)) (grpSt l5 l7) := by
-  simp only [runCases, grpMemA, grpMemB, grpEnd1, grpLe64, grpEnd2, grpLd, grpSt, List.foldl, ← stRaw_eq]
+  simp only [runCases, grpMemA, grpMemB, grpEnd1, grpLe64, grpEnd2, grpLd, grpSt, List.foldl, ← ldRaw_eq, ← stRaw_eq]
   unfold emitX64ColdMemAndEndianCases
   rfl
 

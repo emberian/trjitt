@@ -1,5 +1,6 @@
 import Trjitt.SvmSyscalls
 import Trjitt.Ir.MemorySyscalls
+import Trjitt.SolanaUnits
 
 /-!
 # The built-in Solana syscalls write guest memory as compiled code allows
@@ -564,6 +565,10 @@ theorem solanaBuiltin_targetWf (c : SyscallCfg) : TargetSyscallWf (solanaBuiltin
   stack := fun {hash st st'} h => by
     obtain ⟨⟨h1, h2, h3, -⟩, -⟩ := solanaBuiltin_invariants c hash st st' h
     exact ⟨h1.symm, h2.symm, h3.symm⟩
+  units := fun {hash st st'} h hu => by
+    have k := solanaBuiltin_pays c hash st
+    rw [h] at k
+    exact ⟨k.2 hu.1, Int.lt_of_le_of_lt k.1 hu.2⟩
 
 #trjitt_verify_axioms solanaBuiltin_memorySyscalls
 #trjitt_verify_axioms solanaBuiltin_keeps

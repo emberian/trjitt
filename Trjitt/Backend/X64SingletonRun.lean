@@ -4,7 +4,7 @@ import Trjitt.Backend.X64WinProbeSite
 # The stub of a lone window access on x86-64, instruction by instruction
 
 `emitSingleton` serves a slice whose only window operation is its first one. It is called with the guest
-address in `rdx` and the fault pc and block refund packed in `rcx`. `lone_run`: it comes back with a host
+address in `rdx` and the fault pc and block refund packed in `rcx`, the refund `low` too large. `lone_run`: it comes back with a host
 pointer in `rdx`, from the region table or the guessed region entry (`WinPtr`) or from the translation helper, or it stands behind
 `add rsp, 8` of its fault path with the block debit returned.
 
@@ -33,7 +33,7 @@ open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Emit.X64Ste
 
 /-- The code at image offset `T` translates an address for an access of `W` bytes: it returns the host
     pointer or 0 in `rax`, possibly under a new layout of guest memory, and `Q` relates them. Under `vk` it
-    leaves the vector registers alone. -/
+    leaves the vector registers alone. With the meter below 0 it may refuse: 0, whatever the guest does there. -/
 def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (img : ByteArray) (T W : Nat)
     (vk : Prop) (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) : Prop :=
@@ -47,7 +47,8 @@ def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
     Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
       HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
       GuestMapped ver a.profile.feat env HL' m s' ∧ TablesHold ver cfg env top s'.proc.mm.mem ∧
-      (res ≠ 0 → vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧ Q HL' m va res s')
+      (res ≠ 0 → vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧
+      (Q HL' m va res s' ∨ res = 0 ∧ (s.cpu.gpr.get x64Cu).toInt < 0))
 
 section Helper
 
@@ -66,55 +67,68 @@ theorem helper_load (h : LoadsAt a H cfg img T) (w : MemWidth) :
       hrip hax hload hm).mono ?_)
     rintro s' ⟨res, R, hvec, hchk, LT⟩
     refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped,
-      ?_, fun _ _ => ⟨hvec, rfl⟩, LT⟩
+      ?_, fun _ _ => ⟨hvec, rfl⟩, .inl LT⟩
     exact TablesHold.of_bytes hE.env htop hm LT.mapped rfl rfl (fun x hx => by
       unfold TableBytes at hx
       exact R.frames x (by omega) (by omega) (by unfold TableBytes; omega)) htab
   | none =>
     refine X64Arch.OReach.mono (h.run HL m s hi top w.bytes.toNat va h232 hE hC hrip hax hload hm
       hsv) ?_
-    rintro s' ⟨HL', res, R, -, hflat, hsv', hm', htab', hout⟩
+    rintro s' ⟨HL', res, R, -, hflat, hsv', hm', htab', hout | ⟨h0, hlow⟩⟩
+    rotate_left
+    · exact ⟨HL', res, R, hflat, hsv', hm', htab' htab, fun hne => absurd h0 hne, .inr ⟨h0, hlow⟩⟩
     have LT := loadTranslated_of_out hm' h.gaps hout
     have h0 := LT.fault hl
-    exact ⟨HL', res, R, hflat, hsv', hm', htab' htab, fun hne => absurd h0 hne, LT⟩
+    exact ⟨HL', res, R, hflat, hsv', hm', htab' htab, fun hne => absurd h0 hne, .inl LT⟩
 
 theorem helper_store (h : StoresAt a H cfg img T) (w : MemWidth) (v : UInt64) :
     HelperAt a H cfg img T w.bytes.toNat False
       (fun HL' m va res s' => Translated ver a.profile.feat cfg env HL' m w va v res s') := by
   intro HL m s hi top va _ hE hC hrip hax hload hm hsv htab
   refine X64Arch.OReach.mono (h HL m s hi top w va v hE hC hrip hax hload hm hsv htab) ?_
-  rintro s' ⟨HL', res, R, ST, ht⟩
-  exact ⟨HL', res, R, ST.flat, ST.serv hsv, ST.trans.mapped, ht, fun _ => False.elim, ST.trans⟩
+  rintro s' ⟨HL', res, R, ST | SR, ht⟩
+  · exact ⟨HL', res, R, ST.flat, ST.serv hsv, ST.trans.mapped, ht, fun _ => False.elim, .inl ST.trans⟩
+  · obtain ⟨hlow, h0, hL, hsv', hm'⟩ := SR
+    exact ⟨HL, res, R, rfl, hsv' hsv, hm', ht, fun _ => False.elim, .inr ⟨h0, hlow⟩⟩
 
 end Helper
 
 /-! ## 2. The code -/
 
-/-- From behind the guessed entry to the test of the helper's answer. -/
-def askItems (span helper : UInt32) : List Item :=
+/-- From behind the guessed entry to the refund on the meter, `low` too large. -/
+def askHead : List Item :=
   [.ins (Trjitt.Emit.X64Encoder.pop64 rcx), .ins (movqXmmFromGprBytes 6 rcx),
-   .ins (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22), .ins (alu64rr .add x64Cu rcx),
-   .ins (Trjitt.Emit.X64Encoder.mov64rr rax rdx), .ins (Trjitt.Emit.X64Encoder.mov32ri rcx span),
+   .ins (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22), .ins (alu64rr .add x64Cu rcx)]
+
+/-- The call of the helper and the test of its answer. -/
+def askTail (span helper : UInt32) : List Item :=
+  [.ins (Trjitt.Emit.X64Encoder.mov64rr rax rdx), .ins (Trjitt.Emit.X64Encoder.mov32ri rcx span),
    .rel [0xE8#8] helper, .ins (movqGprFromXmmBytes rcx 6), .ins (Trjitt.Emit.X64Encoder.test64rr rax rax)]
 
+/-- What the packed refund is too large by goes off the meter, or comes back on it. -/
+def lowItems (low : UInt32) (op : X64AluOp) : List Item := X64CallKit.optIns (low == 0) (alu64ri32 op x64Cu (Int32.ofUInt32 low))
+
+/-- From behind the guessed entry to the test of the helper's answer. -/
+def askItems (low span helper : UInt32) : List Item := askHead ++ (lowItems low .sub ++ askTail span helper)
+
 /-- The way back with a translated pointer: take the block debit again. -/
-def doneItems : List Item :=
+def doneItems (low : UInt32) : List Item :=
   [.ins (Trjitt.Emit.X64Encoder.mov64rr rdx rax), .ins (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22),
-   .ins (alu64rr .sub x64Cu rcx), .ins Trjitt.Emit.X64Encoder.ret]
+   .ins (alu64rr .sub x64Cu rcx)] ++ (lowItems low .add ++ [.ins Trjitt.Emit.X64Encoder.ret])
 
 /-- The stub in the image: the lookup from `A`, the return of a hit behind it, the miss path at `M`, which
     first tries the guessed region entry, its branch from `K` to the way back at `J` or the fault path at `N`. -/
-structure LoneCode (img : ByteArray) (off : UInt32 → Nat) (d : Int32) (wr : Bool) (span helper : UInt32)
+structure LoneCode (img : ByteArray) (off : UInt32 → Nat) (d : Int32) (wr : Bool) (low span helper : UInt32)
     (A B D F M J N : Nat) : Prop where
   look : LookCode (fun k bs => X64BytesAt img k (bs.map byteToU8)) rdx rcx d span A B D F M
   ret  : X64BytesAt img (F + (add64rm rdx rcx d).length + (Trjitt.Emit.X64Encoder.pop64 rcx).length)
            (Trjitt.Emit.X64Encoder.ret.map byteToU8)
   tries : ItemsAt img off M (tryItems wr span rdx rcx)
-  ask  : ItemsAt img off (M + tryEnd wr) (askItems span helper)
+  ask  : ItemsAt img off (M + tryEnd wr) (askItems low span helper)
   je   : JccP (fun k bs => X64BytesAt img k (bs.map byteToU8))
-           (M + tryEnd wr + X64CallKit.itemsLen (askItems span helper))
+           (M + tryEnd wr + X64CallKit.itemsLen (askItems low span helper))
            .e J N
-  done : ItemsAt img off J doneItems
+  done : ItemsAt img off J (doneItems low)
   drop : X64BytesAt img N ((alu64ri32 .add rsp 8).map byteToU8)
 
 /-! ## 3. The run -/
@@ -141,8 +155,14 @@ structure After (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : Hos
   /-- Under `vk` nothing moved, and the vector registers are kept. -/
   vec    : vk → HL' = HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y
 
-/-- The block refund in the packed argument. -/
-def packedRefund (pk : BitVec 64) : BitVec 64 := ((pk.setWidth 32) >>> 22).setWidth 64
+/-- The block refund in the packed argument, which holds `low` more. -/
+def packedRefund (low : UInt32) (pk : BitVec 64) : BitVec 64 :=
+  ((pk.setWidth 32) >>> 22).setWidth 64 - (Int32.ofUInt32 low).toBitVec.signExtend 64
+
+theorem refund_back (x r l : BitVec 64) : x + (r - l) - r + l = x := by bv_omega
+
+theorem low_zero {low : UInt32} (h : (low == 0) = true) : (Int32.ofUInt32 low).toBitVec.signExtend 64 = 0#64 := by
+  rw [eq_of_beq h]; decide +kernel
 
 section Run
 
@@ -150,11 +170,11 @@ variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {H : HostCallContract ver a.profile env sys} {cfg : AgaveConfig} {img : ByteArray}
   {HL : HostLayout} {m : GuestMem} {s : State} {hp top T A B D F M J N : Nat}
   {vk : Prop} {Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop}
-  {d : Int32} {span helper : UInt32} {off : UInt32 → Nat}
+  {d : Int32} {low span helper : UInt32} {off : UInt32 → Nat}
 
 /-- How the stub ends. -/
 inductive LoneEnd (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout)
-    (m : GuestMem) (hp top : Nat) (img : ByteArray) (span : Nat) (wr : Bool) (N : Nat) (va : UInt64) (vk : Prop)
+    (m : GuestMem) (hp top : Nat) (img : ByteArray) (low : UInt32) (span : Nat) (wr : Bool) (N : Nat) (va : UInt64) (vk : Prop)
     (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) (s t : State) : Prop
   /-- Back at the call site with the window's pointer. -/
   | hit (h : After ver cfg feat env HL HL m hp top img vk s t)
@@ -168,13 +188,13 @@ inductive LoneEnd (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : H
       (ne : t.cpu.gpr.get rdx ≠ 0) (q : Q HL' m va (t.cpu.gpr.get rdx) u)
       (mem : t.proc.mm.mem = u.proc.mm.mem) (pkru : t.cpu.pkru = u.cpu.pkru)
   /-- On the fault path, behind `add rsp, 8`: the address in `rdx`, the packed argument in `rcx`, and the
-      block refund returned to the meter. -/
+      block refund returned to the meter. The guest's access fails, or the meter is below 0. -/
   | fault (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img False s t)
       (rip : t.cpu.rip = Addr.add env.code.base (N + (alu64ri32 .add rsp 8).length))
       (keep : Keep [rax, rcx, rsp, x64Cu] s.cpu.gpr t.cpu.gpr)
       (packed : t.cpu.gpr.get rcx = s.cpu.gpr.get rcx)
-      (cu : t.cpu.gpr.get x64Cu = s.cpu.gpr.get x64Cu + packedRefund (s.cpu.gpr.get rcx))
-      (q : Q HL' m va 0 u)
+      (cu : t.cpu.gpr.get x64Cu = s.cpu.gpr.get x64Cu + packedRefund low (s.cpu.gpr.get rcx))
+      (q : Q HL' m va 0 u ∨ (t.cpu.gpr.get x64Cu).toInt < 0)
 
 theorem after_of_fast {hi : Nat} {t : State} (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top)
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
@@ -268,47 +288,104 @@ theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
         rw [hv, (hvu h).1, hv5]
         rw [vecSetXmmLo_ne _ hy]⟩ }
 
-/-- Where the helper returns to. -/
-def askRet (M : Nat) (span : UInt32) : Nat :=
-  M + (Trjitt.Emit.X64Encoder.pop64 rcx).length + 5 + (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22).length +
-    3 + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5
+/-- Behind the refund. -/
+def headEnd (M : Nat) : Nat :=
+  M + (Trjitt.Emit.X64Encoder.pop64 rcx).length + 5 + (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22).length + 3
 
-theorem askItems_end (M : Nat) (span helper : UInt32) :
-    M + X64CallKit.itemsLen (askItems span helper) = askRet M span + 5 + 3 := by
+/-- Where the helper returns to. -/
+def askRet (M : Nat) (low span : UInt32) : Nat :=
+  headEnd M + X64CallKit.itemsLen (lowItems low .sub) + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5
+
+theorem askHead_end (M : Nat) : M + X64CallKit.itemsLen askHead = headEnd M := by
   have e1 : (movqXmmFromGprBytes 6 rcx).length = 5 := by decide +kernel
-  have e2 : (movqGprFromXmmBytes rcx 6).length = 5 := by decide +kernel
   have e3 : (alu64rr .add x64Cu rcx).length = 3 := by decide +kernel
+  simp only [askHead, X64CallKit.itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, e1, e3, headEnd]
+  omega
+
+theorem askItems_end (M : Nat) (low span helper : UInt32) :
+    M + X64CallKit.itemsLen (askItems low span helper) = askRet M low span + 5 + 3 := by
+  have e2 : (movqGprFromXmmBytes rcx 6).length = 5 := by decide +kernel
   have e4 : (Trjitt.Emit.X64Encoder.mov64rr rax rdx).length = 3 := by decide +kernel
   have e5 : (Trjitt.Emit.X64Encoder.test64rr rax rax).length = 3 := by decide +kernel
   have e6 : [0xE8#8].length = 1 := rfl
-  simp only [askItems, X64CallKit.itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len,
-    e1, e2, e3, e4, e5, e6, askRet]
+  have e7 : X64CallKit.itemsLen (askTail span helper) = 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 + 5 + 3 := by
+    simp only [askTail, X64CallKit.itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, e2, e4, e5, e6]
+    omega
+  unfold askItems askRet
+  rw [X64OpSimCall.itemsLen_append, X64OpSimCall.itemsLen_append, ← Nat.add_assoc, askHead_end, e7]
   omega
+
+/-- The items of the call in the image. -/
+theorem askTail_at {M : Nat} (C : ItemsAt img off M (askItems low span helper)) :
+    ItemsAt img off M askHead ∧ ItemsAt img off (headEnd M) (lowItems low .sub) ∧
+      ItemsAt img off (headEnd M + X64CallKit.itemsLen (lowItems low .sub)) (askTail span helper) := by
+  unfold askItems at C
+  obtain ⟨c1, c2⟩ := X64CallKit.itemsAt_append.mp C
+  rw [askHead_end] at c2
+  obtain ⟨c2, c3⟩ := X64CallKit.itemsAt_append.mp c2
+  exact ⟨c1, c2, c3⟩
+
+/-- `sub r15, low` or `add r15, low`, left out when `low` is 0. -/
+theorem low_run {X : Act} {s' : State} {e : Addr} {k o : Nat} {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
+    {vs : List (BitVec 64)} (op : X64AluOp) (hop : op = .sub ∨ op = .add)
+    (h : Run X s' ⟨Addr.add e k, g, mem, vec, cf, zf⟩ o vs)
+    (c : low ≠ 0 → CodeK a.profile.feat X (Addr.add e k) (alu64ri32 op x64Cu (Int32.ofUInt32 low))) :
+    ExecReach a.profile s' (fun t => ∃ cf' zf', Run X t
+      ⟨Addr.add e (k + X64CallKit.itemsLen (lowItems low op)), g.set x64Cu (if op = .sub
+        then g.get x64Cu - (Int32.ofUInt32 low).toBitVec.signExtend 64 else g.get x64Cu + (Int32.ofUInt32 low).toBitVec.signExtend 64),
+        mem, vec, cf', zf'⟩ o vs) := by
+  by_cases h0 : (low == 0) = true
+  · refine ExecReach.refl ⟨cf, zf, ?_⟩
+    have e1 : lowItems low op = [] := by unfold lowItems X64CallKit.optIns; rw [h0]; rfl
+    rw [e1, low_zero h0, BitVec.sub_zero, BitVec.add_zero, ite_self, X64CallKit.gprs_set_get]
+    exact h
+  · have hc := c fun e => h0 (by rw [e]; rfl)
+    have e1 : k + X64CallKit.itemsLen (lowItems low op) = k + (alu64ri32 op x64Cu (Int32.ofUInt32 low)).length := by
+      unfold lowItems X64CallKit.optIns; rw [ite_eq_right h0]
+      simp only [X64CallKit.itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, Nat.add_zero]
+    rw [e1]
+    rcases hop with rfl | rfl
+    · rw [ite_eq_left rfl]
+      exact (ExecReach.of_steps (Run.reg h (K.sub64ri h.is x64Cu _ _ (h.code hc) rfl) (gprs_get_set_ne _ (by decide) _))).mono
+        fun t ht => ⟨_, _, ht⟩
+    · rw [ite_eq_right (by decide)]
+      exact (ExecReach.of_steps (Run.reg h (K.add64ri h.is x64Cu _ _ (h.code hc) rfl) (gprs_get_set_ne _ (by decide) _))).mono
+        fun t ht => ⟨_, _, ht⟩
+
+/-- The instruction of `lowItems` where there is one. -/
+theorem lowItems_at {k : Nat} {op : X64AluOp} (h : ItemsAt img off k (lowItems low op)) (h0 : low ≠ 0) :
+    X64BytesAt img k ((alu64ri32 op x64Cu (Int32.ofUInt32 low)).map byteToU8) := by
+  unfold lowItems X64CallKit.optIns at h
+  rw [ite_eq_right (by simpa using h0)] at h
+  exact h.1
 
 /-- The miss path to the helper's first instruction. -/
 theorem ask_run {q : Nat} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Memory} {cf zf : Bool} {s1 : State}
     (henv : EnvOk a.profile.feat env s) (hq : q + 8 ≤ env.stack.len)
-    (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31) (hin : askRet M span < img.size)
+    (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31) (hin : askRet M low span < img.size)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
-    (C : ItemsAt img off M (askItems span helper)) (hT : off helper < img.size)
+    (C : ItemsAt img off M (askItems low span helper)) (hT : off helper < img.size)
     (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add env.code.base M,
       pr rdx rcx s.cpu.gpr (Addr.add env.stack.base q) ov av va.toBitVec, mem, s.cpu.vec, cf, zf⟩
       q [s.cpu.gpr.get rcx]) :
     ExecReach a.profile s1 (fun t => ∃ g mem' cf' zf', Run ⟨s, FastW env (q + 8), env.stack⟩ t
       ⟨Addr.add env.code.base (off helper), g, mem', vecSetXmmLo s.cpu.vec 6 (s.cpu.gpr.get rcx), cf', zf'⟩
-      q [Addr.add env.code.base (askRet M span)] ∧
+      q [Addr.add env.code.base (askRet M low span)] ∧
       g.get rax = va.toBitVec ∧ g.get rcx = span.toBitVec.setWidth 64 ∧ g.get rdx = va.toBitVec ∧
-      g.get x64Cu = s.cpu.gpr.get x64Cu + packedRefund (s.cpu.gpr.get rcx) ∧
+      g.get x64Cu = s.cpu.gpr.get x64Cu + packedRefund low (s.cpu.gpr.get rcx) ∧
       Keep [rax, rcx, rdx, rsp, x64Cu] s.cpu.gpr g) := by
-  have h31 : askRet M span < 2 ^ 31 := Nat.lt_trans hin hsz
+  have h31 : askRet M low span < 2 ^ 31 := Nat.lt_trans hin hsz
   have hwo : Pair rdx rcx := .inl ⟨rfl, rfl⟩
   have hX : ActOk a.profile.feat ⟨s, FastW env (q + 8), env.stack⟩ :=
     ⟨henv.stack_canon, henv.stack_read, henv.stack_write⟩
   have code : ∀ {k : Nat} {bs : List Byte}, X64BytesAt img k (bs.map byteToU8) →
       CodeK a.profile.feat ⟨s, FastW env (q + 8), env.stack⟩ (Addr.add env.code.base k) bs :=
     fun h => codeK_at henv hq hload hlen h
-  simp only [askItems, ItemsAt] at C
-  obtain ⟨c1, c2, c3, c4, c5, c6, c7, -⟩ := C
+  obtain ⟨C1, C2, C3⟩ := askTail_at C
+  simp only [askHead, ItemsAt] at C1
+  obtain ⟨c1, c2, c3, c4, -⟩ := C1
+  simp only [askTail, ItemsAt] at C3
+  obtain ⟨c5, c6, c7, -⟩ := C3
   refine ExecReach.trans (ExecReach.of_steps (Run.pop hX h rcx _ (code c1) (by decide) rfl)) fun s2 h2 => ?_
   rw [pr_set_sp hwo, pr_set_o hwo] at h2
   refine ExecReach.trans (ExecReach.of_steps
@@ -319,7 +396,10 @@ theorem ask_run {q : Nat} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Mem
   rintro s4 ⟨_, _, h4⟩
   rw [pr_o hwo, pr_set_o hwo] at h4
   refine ExecReach.trans (ExecReach.of_steps
-    (Run.reg h4 (K.add64rr h4.is x64Cu rcx _ (h4.code (code c4)) rfl) rfl)) fun s5 h5 => ?_
+    (Run.reg h4 (K.add64rr h4.is x64Cu rcx _ (h4.code (code c4)) rfl) rfl)) fun s5' h5' => ?_
+  refine ExecReach.trans (low_run (low := low) .sub (.inl rfl) h5' fun h0 => code (lowItems_at C2 h0)) ?_
+  rintro s5 ⟨_, _, h5⟩
+  rw [ite_eq_left rfl, gprs_get_set_self, gprs_set_set_self] at h5
   refine ExecReach.trans (ExecReach.of_steps
     (Run.reg h5 (K.mov64rr h5.is rax rdx _ (h5.code (code c5)) rfl) rfl)) fun s6 h6 => ?_
   refine ExecReach.trans (ExecReach.of_steps
@@ -328,7 +408,11 @@ theorem ask_run {q : Nat} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Mem
   have hW : ∀ i, i < 8 → FastW env (q + 8) (Addr.add (Addr.add env.stack.base q) i) := fun i hi =>
     Or.inl (stackBelow_push henv (by omega) (by omega) i hi)
   refine (ExecReach.of_steps (Run.call hX h7 _ _ (code c7) hW (rel32_target_exact _ _ _ h31 (Nat.lt_trans hT hsz)) hTc)).mono
-    fun s8 h8 => ⟨_, _, _, _, h8, rfl, rfl, rfl, rfl, ?_⟩
+    fun s8 h8 => ⟨_, _, _, _, h8, rfl, rfl, rfl, ?_, ?_⟩
+  · refine Eq.trans (b := s.cpu.gpr.get x64Cu + ((s.cpu.gpr.get rcx).setWidth 32 >>> 22).setWidth 64 -
+      (Int32.ofUInt32 low).toBitVec.signExtend 64) rfl ?_
+    unfold packedRefund
+    rw [BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.add_assoc]
   · intro r hr
     simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hr
     obtain ⟨n1, n2, n3, n4, n5⟩ := hr
@@ -346,19 +430,19 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
-    (C : LoneCode img off d wr span helper A B D F M J N) (hT : off helper < img.size)
+    (C : LoneCode img off d wr low span helper A B D F M J N) (hT : off helper < img.size)
     (hH : HelperAt a H cfg img (off helper) span.toNat vk Q) (hw : s.cpu.gpr.get rdx = va.toBitVec)
     (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add env.code.base (M + tryEnd wr),
       pr rdx rcx s.cpu.gpr (Addr.add env.stack.base q) ov av va.toBitVec, mem, s.cpu.vec, cf, zf⟩
       q [s.cpu.gpr.get rcx]) :
-    Reach a H s1 (LoneEnd ver cfg a.profile.feat env HL m (q + 8) top img sp wr N va vk Q s) := by
+    Reach a H s1 (LoneEnd ver cfg a.profile.feat env HL m (q + 8) top img low sp wr N va vk Q s) := by
   have henv := hE.env_ok
   have hroom := hE.room
   have hbel := hE.below
   have htop := hE.topIn
   have hje := C.je
   rw [askItems_end] at hje
-  have hin : askRet (M + tryEnd wr) span + 5 + 3 < img.size := by
+  have hin : askRet (M + tryEnd wr) low span + 5 + 3 < img.size := by
     rcases hje with ⟨_, hb, _⟩ | ⟨_, hb, _⟩ <;>
       · have h1 := hb.1
         rw [List.length_map] at h1
@@ -369,7 +453,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
   have hk8 : ∀ o, q + 8 ≤ o → o + 8 ≤ env.stack.len →
       rd64 s8.proc.mm.mem (Addr.add env.stack.base o) = rd64 s.proc.mm.mem (Addr.add env.stack.base o) :=
     fun o h1 h2 => hf8.rd64 (fastW_above henv h1 h2)
-  have hw0 : rd64 s8.proc.mm.mem (Addr.add env.stack.base q) = Addr.add env.code.base (askRet (M + tryEnd wr) span) := by
+  have hw0 : rd64 s8.proc.mm.mem (Addr.add env.stack.base q) = Addr.add env.code.base (askRet (M + tryEnd wr) low span) := by
     rw [h8.is.mem]; exact h8.words 0 (by simp)
   have hE8 : Entry a.profile.feat env s8 q span.toNat :=
     { tf := h8.is.tf, ac := h8.is.ac, df := h8.is.df.trans hE.df, shstk := h8.is.shstk
@@ -418,10 +502,10 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
   have code : ∀ {k : Nat} {bs : List Byte}, X64BytesAt img k (bs.map byteToU8) →
       CodeK a.profile.feat ⟨u, FastW env (q + 8), env.stack⟩ (Addr.add env.code.base k) bs :=
     fun h => codeK_at henvu (by omega) hlu hlen h
-  have hC := C.ask
-  simp only [askItems, ItemsAt] at hC
-  obtain ⟨-, -, -, -, -, -, -, c8, c9, -⟩ := hC
-  have r0 : Run ⟨u, FastW env (q + 8), env.stack⟩ u ⟨Addr.add env.code.base (askRet (M + tryEnd wr) span), u.cpu.gpr,
+  have hC := (askTail_at C.ask).2.2
+  simp only [askTail, ItemsAt] at hC
+  obtain ⟨-, -, -, c8, c9, -⟩ := hC
+  have r0 : Run ⟨u, FastW env (q + 8), env.stack⟩ u ⟨Addr.add env.code.base (askRet (M + tryEnd wr) low span), u.cpu.gpr,
       u.proc.mm.mem, u.cpu.vec, u.cpu.rflags.cf, u.cpu.rflags.zf⟩ (q + 8) [] :=
     Run.resume R.tf R.ac R.shstk henvu.noalias (R.rip.trans hw0) R.rsp (by show q + 8 + 8 * 0 ≤ _; omega)
       (fun i hi => absurd hi (by simp))
@@ -462,8 +546,10 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
       exact addr_add_add _ _ _
     have hg : ∀ r, r ≠ rsp → r ≠ rcx → t.cpu.gpr.get r = u.cpu.gpr.get r := fun r n1 n2 => by
       rw [ht.gpr, gprs_get_set_ne _ (Ne.symm n1), gprs_get_set_ne _ (Ne.symm n2)]
+    have hcu : t.cpu.gpr.get x64Cu = s.cpu.gpr.get x64Cu + packedRefund low (s.cpu.gpr.get rcx) := by
+      rw [hg _ (by decide) (by decide), hall _ (by decide) (by decide), gcu]
     refine .fault HL' u (after_of_returned hE htr hload hlen h8.is.pkru hf8 R hflat hsvu hmu htab ht.tf ht.ac
-      (ht.df.trans R.df) ht.shstk hsp ht.pkru ht.mem ht.vec False.elim h8.is.vec) ht.rip (fun r hr => ?_) ?_ ?_ hq
+      (ht.df.trans R.df) ht.shstk hsp ht.pkru ht.mem ht.vec False.elim h8.is.vec) ht.rip (fun r hr => ?_) ?_ hcu (hq.imp id fun h => ?_)
     · simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hr
       obtain ⟨n1, n2, n3, n4⟩ := hr
       rw [hg r n3 n2, hall r n1 n3]
@@ -471,13 +557,18 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
       · subst n5; exact gdx.trans hw.symm
       · exact gk r (by simp [n1, n2, n3, n4, n5])
     · rw [ht.gpr, gprs_get_set_ne _ (by decide), gprs_get_set_self]
-    · rw [hg _ (by decide) (by decide), hall _ (by decide) (by decide), gcu]
+    · rw [hcu, ← gcu]; rw [h8.is.gpr] at h; exact h.2
   · -- the way back
+    replace hq := hq.resolve_right fun h => hz h.1
     refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
       (Run.jcc_fall r2 hje' rfl (cc_e_f (beq_eq_false_iff_ne.mpr hz))))) fun u3 r3 => ?_
     have hD := C.done
-    simp only [doneItems, ItemsAt] at hD
-    obtain ⟨d1, d2, d3, d4, -⟩ := hD
+    unfold doneItems at hD
+    obtain ⟨D1, D2⟩ := X64CallKit.itemsAt_append.mp hD
+    obtain ⟨D2, D3⟩ := X64CallKit.itemsAt_append.mp D2
+    simp only [ItemsAt] at D1 D3
+    obtain ⟨d1, d2, d3, -⟩ := D1
+    have d4 := D3.1
     refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
       (Run.reg r3 (K.mov64rr r3.is rdx rax _ (r3.code (code d1)) rfl) (gprs_get_set_ne _ (by decide) _)))) ?_
     intro u4 r4
@@ -491,7 +582,16 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
     rintro u5 ⟨_, _, r5⟩
     refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
       (Run.reg r5 (K.sub64rr r5.is x64Cu rcx _ (r5.code (code d3)) rfl) (gprs_get_set_ne _ (by decide) _)))) ?_
-    intro u6 r6
+    intro u6' r6'
+    have e3 : ∀ j : Nat, j + X64CallKit.itemsLen [.ins (Trjitt.Emit.X64Encoder.mov64rr rdx rax),
+        .ins (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22), .ins (alu64rr .sub x64Cu rcx)] =
+        j + (Trjitt.Emit.X64Encoder.mov64rr rdx rax).length + (Trjitt.Emit.X64Encoder.shift32imm .shr rcx 22).length +
+          (alu64rr .sub x64Cu rcx).length := fun j => by
+      simp only [X64CallKit.itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len]; omega
+    rw [e3] at D2 d4
+    refine X64Arch.OReach.trans (oreach_of_exec (low_run (low := low) .add (.inr rfl) r6' fun h0 => code (lowItems_at D2 h0))) ?_
+    rintro u6 ⟨_, _, r6⟩
+    rw [ite_eq_right (by decide), gprs_get_set_self, gprs_set_set_self] at r6
     have hretW : rd64 u.proc.mm.mem (Addr.add env.stack.base (q + 8)) =
         rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 8)) := by
       rw [← hk8 (q + 8) (Nat.le_refl _) (by omega)]
@@ -513,7 +613,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
       rw [ht.gpr, gprs_get_set_ne _ (by decide), gprs_get_set_self, gprs_get_set_self,
         gprs_get_set_ne _ (show rcx ≠ x64Cu by decide), gprs_get_set_ne _ (show rdx ≠ x64Cu by decide),
         gprs_get_set_ne _ (show rcx ≠ x64Cu by decide), hall _ (by decide) (by decide), gcu]
-      exact BitVec.add_sub_cancel _ _
+      exact refund_back _ _ _
     refine .done HL' u (after_of_returned hE htr hload hlen h8.is.pkru hf8 R hflat hsvu hmu htab ht.tf ht.ac
       (ht.df.trans R.df) ht.shstk (by rw [ht.gpr]; dsimp only; rw [gprs_get_set_self]) ht.pkru ht.mem ht.vec (hvu hz) h8.is.vec)
       (ht.rip.trans hretW) (fun r hr => ?_) (by rw [hdx]; exact hz) (by rw [hdx]; exact hq) ht.mem ht.pkru
@@ -532,10 +632,10 @@ theorem lone_run {wr : Bool} {va : UInt64}
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
-    (C : LoneCode img off d wr span helper A B D F M J N) (hT : off helper < img.size)
+    (C : LoneCode img off d wr low span helper A B D F M J N) (hT : off helper < img.size)
     (hH : HelperAt a H cfg img (off helper) span.toNat vk Q)
     (hrip : s.cpu.rip = Addr.add env.code.base A) (hw : s.cpu.gpr.get rdx = va.toBitVec) :
-    Reach a H s (LoneEnd ver cfg a.profile.feat env HL m hp top img span.toNat wr N va vk Q s) := by
+    Reach a H s (LoneEnd ver cfg a.profile.feat env HL m hp top img low span.toNat wr N va vk Q s) := by
   have hwo : Pair rdx rcx := .inl ⟨rfl, rfl⟩
   have henv := hE.env_ok
   have hbel := hE.below
@@ -546,7 +646,7 @@ theorem lone_run {wr : Bool} {va : UInt64}
       CodeK a.profile.feat ⟨s, FastW env hp, env.stack⟩ (Addr.add env.code.base k) bs :=
     fun h => codeK_at henv (by omega) hload hlen h
   have hMend : M + tryEnd wr < img.size := by
-    have h1 := C.ask.1.1
+    have h1 := (askTail_at C.ask).1.1.1
     rw [List.length_map] at h1
     have : 0 < (Trjitt.Emit.X64Encoder.pop64 rcx).length := by decide +kernel
     omega

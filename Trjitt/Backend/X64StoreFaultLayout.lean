@@ -323,7 +323,7 @@ local macro "store_helper_norm " h:ident : tactic =>
       (by decide : ((4 : Int32) == 0) = false), (by decide : ((3 : Int32) == 0) = false)]))
 
 /-- The bytes `emitX64TranslateHelper ver cfg true b (some refTgt)` appends when the stack-gap
-    check is off. Bytes `567 .. 570` are the unresolved `rel32` of the refresh call. -/
+    check is off. Bytes `575 .. 578` are the unresolved `rel32` of the refresh call. -/
 def storeHelperBytes : List UInt8 := [
     0x41, 0x53, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0x4C, 0x8D, 0x59, 0xFF, 0x49, 0x01, 0xC3, 0x73, 0x05,
     0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48,
@@ -348,26 +348,26 @@ def storeHelperBytes : List UInt8 := [
     0xC9, 0xFF, 0xFF, 0xFF, 0x4D, 0x85, 0xED, 0x0F, 0x84, 0x63, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED,
     0x01, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xEB, 0x49, 0x89, 0xC4, 0x4D, 0x8B, 0x2B, 0x4D, 0x29,
     0xEC, 0x0F, 0x82, 0x49, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x6B, 0x08, 0x49, 0x29, 0xCD, 0x0F, 0x82,
-    0xED, 0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87, 0xE4, 0x00, 0x00, 0x00, 0x45, 0x8B, 0x6B,
+    0xF5, 0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87, 0xEC, 0x00, 0x00, 0x00, 0x45, 0x8B, 0x6B,
     0x18, 0x41, 0x83, 0xE5, 0x03, 0x41, 0x83, 0xFD, 0x01, 0x0F, 0x84, 0x0F, 0x00, 0x00, 0x00, 0x41,
     0x83, 0xFD, 0x02, 0x0F, 0x84, 0x24, 0x00, 0x00, 0x00, 0xE9, 0x12, 0x00, 0x00, 0x00, 0x49, 0x8B,
     0x43, 0x10, 0x4C, 0x01, 0xE0, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3,
     0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x6C,
-    0x24, 0x40, 0x4D, 0x8B, 0xB5, 0xB0, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xF6, 0x0F, 0x84, 0xDE, 0xFF,
-    0xFF, 0xFF, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x4C, 0x89, 0xEF, 0x4C, 0x89,
-    0x7F, 0x58, 0x48, 0x89, 0x87, 0xF8, 0x00, 0x00, 0x00, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xC7,
-    0x87, 0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xC7, 0x47, 0x60, 0x00, 0x00, 0x00, 0x00,
-    0x66, 0x48, 0x0F, 0x7E, 0xE8, 0x50, 0x66, 0x48, 0x0F, 0x7E, 0xF0, 0x50, 0x41, 0xFF, 0xD6, 0x58,
-    0x66, 0x48, 0x0F, 0x6E, 0xF0, 0x58, 0x66, 0x48, 0x0F, 0x6E, 0xE8, 0x4D, 0x8B, 0x7D, 0x58, 0x41,
-    0x8B, 0x45, 0x60, 0x85, 0xC0, 0x0F, 0x85, 0x28, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xEF, 0x48, 0x8B,
-    0xB4, 0x24, 0xA0, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x5F,
-    0x5E, 0x5A, 0x59, 0x58, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xE9, 0xAD,
-    0xFD, 0xFF, 0xFF, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0xE9, 0x4F, 0xFF, 0xFF,
-    0xFF, 0x45, 0x8B, 0x6B, 0x18, 0x41, 0x83, 0xE5, 0x06, 0x0F, 0x85, 0x4E, 0xFF, 0xFF, 0xFF, 0xE9,
-    0x3C, 0xFF, 0xFF, 0xFF]
+    0x24, 0x40, 0x4D, 0x8B, 0xB5, 0xB0, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xFF, 0x7D, 0x03, 0x45, 0x31,
+    0xF6, 0x4D, 0x85, 0xF6, 0x0F, 0x84, 0xD6, 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41,
+    0x50, 0x41, 0x51, 0x4C, 0x89, 0xEF, 0x4C, 0x89, 0x7F, 0x58, 0x48, 0x89, 0x87, 0xF8, 0x00, 0x00,
+    0x00, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xC7, 0x87, 0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00,
+    0x00, 0xC7, 0x47, 0x60, 0x00, 0x00, 0x00, 0x00, 0x66, 0x48, 0x0F, 0x7E, 0xE8, 0x50, 0x66, 0x48,
+    0x0F, 0x7E, 0xF0, 0x50, 0x41, 0xFF, 0xD6, 0x58, 0x66, 0x48, 0x0F, 0x6E, 0xF0, 0x58, 0x66, 0x48,
+    0x0F, 0x6E, 0xE8, 0x4D, 0x8B, 0x7D, 0x58, 0x41, 0x8B, 0x45, 0x60, 0x85, 0xC0, 0x0F, 0x85, 0x28,
+    0x00, 0x00, 0x00, 0x4C, 0x89, 0xEF, 0x48, 0x8B, 0xB4, 0x24, 0xA0, 0x00, 0x00, 0x00, 0xE8, 0x00,
+    0x00, 0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0x41, 0x5E, 0x41, 0x5D,
+    0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xE9, 0xA5, 0xFD, 0xFF, 0xFF, 0x41, 0x59, 0x41, 0x58, 0x5F,
+    0x5E, 0x5A, 0x59, 0x58, 0xE9, 0x47, 0xFF, 0xFF, 0xFF, 0x45, 0x8B, 0x6B, 0x18, 0x41, 0x83, 0xE5,
+    0x06, 0x0F, 0x85, 0x46, 0xFF, 0xFF, 0xFF, 0xE9, 0x34, 0xFF, 0xFF, 0xFF]
 
 /-- Offset in the helper of the `rel32` field of `call refreshWinTables`. -/
-def storeHelperCallSlot : Nat := 567
+def storeHelperCallSlot : Nat := 575
 
 set_option linter.unusedSimpArgs false in
 set_option maxRecDepth 100000 in
@@ -385,7 +385,7 @@ theorem storeHelper_eq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt
 
 #trjitt_verify_axioms storeHelper_eq
 
-theorem storeHelperBytes_length : storeHelperBytes.length = 628 := by decide +kernel
+theorem storeHelperBytes_length : storeHelperBytes.length = 636 := by decide +kernel
 
 theorem storeHelper_bytes (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
     (hgap : (cfg.enableStackFrameGaps && decide (cfg.stackFrameSize > 0)) = false) :
@@ -395,7 +395,7 @@ theorem storeHelper_bytes (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (ref
 
 theorem storeHelper_size (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
     (hgap : (cfg.enableStackFrameGaps && decide (cfg.stackFrameSize > 0)) = false) :
-    (emitX64TranslateHelper ver cfg true b (some refTgt)).bytes.size = b.bytes.size + 628 := by
+    (emitX64TranslateHelper ver cfg true b (some refTgt)).bytes.size = b.bytes.size + 636 := by
   rw [storeHelper_bytes ver cfg b refTgt hgap, CodeBuf.pushBytes_size, storeHelperBytes_length]
 
 theorem storeHelper_pcOffs (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
@@ -404,7 +404,7 @@ theorem storeHelper_pcOffs (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (re
   rw [storeHelper_eq ver cfg b refTgt hgap]
 
 /-- The helper records exactly one fixup: target `refTgt`, kind `rel32`, at byte
-    `b.bytes.size + 567` of the buffer. -/
+    `b.bytes.size + 575` of the buffer. -/
 theorem storeHelper_fixups (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
     (hgap : (cfg.enableStackFrameGaps && decide (cfg.stackFrameSize > 0)) = false) :
     (emitX64TranslateHelper ver cfg true b (some refTgt)).fixups =
@@ -426,7 +426,7 @@ theorem byteToU8_ofNat_toNat (x : UInt8) : byteToU8 (BitVec.ofNat 8 x.toNat) = x
 
 /-- The bytes appended when the stack-gap check is on, with `sh` the shift amount
     `log2 cfg.stackFrameSize`. The first region try is 15 bytes longer; the `rel32` of the
-    refresh call is at `582 .. 585`. -/
+    refresh call is at `590 .. 593`. -/
 def storeHelperGapBytes (sh : UInt8) : List UInt8 := [
     0x41, 0x53, 0x48, 0x85, 0xC9, 0x74, 0x0E, 0x4C, 0x8D, 0x59, 0xFF, 0x49, 0x01, 0xC3, 0x73, 0x05,
     0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, 0x20, 0x50, 0x48, 0xC1, 0xE8, 0x20, 0x48,
@@ -451,24 +451,24 @@ def storeHelperGapBytes (sh : UInt8) : List UInt8 := [
     0x39, 0xD0, 0x4D, 0x0F, 0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xE9, 0xC9,
     0xFF, 0xFF, 0xFF, 0x4D, 0x85, 0xED, 0x0F, 0x84, 0x63, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED, 0x01,
     0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xEB, 0x49, 0x89, 0xC4, 0x4D, 0x8B, 0x2B, 0x4D, 0x29, 0xEC,
-    0x0F, 0x82, 0x49, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x6B, 0x08, 0x49, 0x29, 0xCD, 0x0F, 0x82, 0xED,
-    0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87, 0xE4, 0x00, 0x00, 0x00, 0x45, 0x8B, 0x6B, 0x18,
+    0x0F, 0x82, 0x49, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x6B, 0x08, 0x49, 0x29, 0xCD, 0x0F, 0x82, 0xF5,
+    0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87, 0xEC, 0x00, 0x00, 0x00, 0x45, 0x8B, 0x6B, 0x18,
     0x41, 0x83, 0xE5, 0x03, 0x41, 0x83, 0xFD, 0x01, 0x0F, 0x84, 0x0F, 0x00, 0x00, 0x00, 0x41, 0x83,
     0xFD, 0x02, 0x0F, 0x84, 0x24, 0x00, 0x00, 0x00, 0xE9, 0x12, 0x00, 0x00, 0x00, 0x49, 0x8B, 0x43,
     0x10, 0x4C, 0x01, 0xE0, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41,
     0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x6C, 0x24,
-    0x40, 0x4D, 0x8B, 0xB5, 0xB0, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xF6, 0x0F, 0x84, 0xDE, 0xFF, 0xFF,
-    0xFF, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x4C, 0x89, 0xEF, 0x4C, 0x89, 0x7F,
-    0x58, 0x48, 0x89, 0x87, 0xF8, 0x00, 0x00, 0x00, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xC7, 0x87,
-    0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xC7, 0x47, 0x60, 0x00, 0x00, 0x00, 0x00, 0x66,
-    0x48, 0x0F, 0x7E, 0xE8, 0x50, 0x66, 0x48, 0x0F, 0x7E, 0xF0, 0x50, 0x41, 0xFF, 0xD6, 0x58, 0x66,
-    0x48, 0x0F, 0x6E, 0xF0, 0x58, 0x66, 0x48, 0x0F, 0x6E, 0xE8, 0x4D, 0x8B, 0x7D, 0x58, 0x41, 0x8B,
-    0x45, 0x60, 0x85, 0xC0, 0x0F, 0x85, 0x28, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xEF, 0x48, 0x8B, 0xB4,
-    0x24, 0xA0, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E,
-    0x5A, 0x59, 0x58, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xE9, 0x9E, 0xFD,
-    0xFF, 0xFF, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0xE9, 0x4F, 0xFF, 0xFF, 0xFF,
-    0x45, 0x8B, 0x6B, 0x18, 0x41, 0x83, 0xE5, 0x06, 0x0F, 0x85, 0x4E, 0xFF, 0xFF, 0xFF, 0xE9, 0x3C,
-    0xFF, 0xFF, 0xFF]
+    0x40, 0x4D, 0x8B, 0xB5, 0xB0, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xFF, 0x7D, 0x03, 0x45, 0x31, 0xF6,
+    0x4D, 0x85, 0xF6, 0x0F, 0x84, 0xD6, 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50,
+    0x41, 0x51, 0x4C, 0x89, 0xEF, 0x4C, 0x89, 0x7F, 0x58, 0x48, 0x89, 0x87, 0xF8, 0x00, 0x00, 0x00,
+    0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xC7, 0x87, 0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0xC7, 0x47, 0x60, 0x00, 0x00, 0x00, 0x00, 0x66, 0x48, 0x0F, 0x7E, 0xE8, 0x50, 0x66, 0x48, 0x0F,
+    0x7E, 0xF0, 0x50, 0x41, 0xFF, 0xD6, 0x58, 0x66, 0x48, 0x0F, 0x6E, 0xF0, 0x58, 0x66, 0x48, 0x0F,
+    0x6E, 0xE8, 0x4D, 0x8B, 0x7D, 0x58, 0x41, 0x8B, 0x45, 0x60, 0x85, 0xC0, 0x0F, 0x85, 0x28, 0x00,
+    0x00, 0x00, 0x4C, 0x89, 0xEF, 0x48, 0x8B, 0xB4, 0x24, 0xA0, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00,
+    0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0x41, 0x5E, 0x41, 0x5D, 0x41,
+    0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xE9, 0x96, 0xFD, 0xFF, 0xFF, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E,
+    0x5A, 0x59, 0x58, 0xE9, 0x47, 0xFF, 0xFF, 0xFF, 0x45, 0x8B, 0x6B, 0x18, 0x41, 0x83, 0xE5, 0x06,
+    0x0F, 0x85, 0x46, 0xFF, 0xFF, 0xFF, 0xE9, 0x34, 0xFF, 0xFF, 0xFF]
 
 set_option linter.unusedSimpArgs false in
 set_option maxRecDepth 100000 in
@@ -478,7 +478,7 @@ theorem storeHelper_eq_gap (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (re
     emitX64TranslateHelper ver cfg true b (some refTgt) =
       ⟨CodeBuf.pushBytes b.bytes (storeHelperGapBytes (Nat.log2 cfg.stackFrameSize).toUInt8),
         b.pcOffs,
-        CodeBuf.pushFixup b.fixupData (b.bytes.size + 582).toUInt32 refTgt fixupKindRel32⟩ := by
+        CodeBuf.pushFixup b.fixupData (b.bytes.size + 590).toUInt32 refTgt fixupKindRel32⟩ := by
   store_helper_norm hgap
   rw [byteToU8_ofNat_toNat]
   rfl
@@ -514,22 +514,22 @@ def storeHelperNoRefreshBytes : List UInt8 := [
     0xC9, 0xFF, 0xFF, 0xFF, 0x4D, 0x85, 0xED, 0x0F, 0x84, 0x63, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED,
     0x01, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xEB, 0x49, 0x89, 0xC4, 0x4D, 0x8B, 0x2B, 0x4D, 0x29,
     0xEC, 0x0F, 0x82, 0x49, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x6B, 0x08, 0x49, 0x29, 0xCD, 0x0F, 0x82,
-    0xDD, 0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87, 0xD4, 0x00, 0x00, 0x00, 0x45, 0x8B, 0x6B,
+    0xE5, 0x00, 0x00, 0x00, 0x4D, 0x39, 0xEC, 0x0F, 0x87, 0xDC, 0x00, 0x00, 0x00, 0x45, 0x8B, 0x6B,
     0x18, 0x41, 0x83, 0xE5, 0x03, 0x41, 0x83, 0xFD, 0x01, 0x0F, 0x84, 0x0F, 0x00, 0x00, 0x00, 0x41,
     0x83, 0xFD, 0x02, 0x0F, 0x84, 0x24, 0x00, 0x00, 0x00, 0xE9, 0x12, 0x00, 0x00, 0x00, 0x49, 0x8B,
     0x43, 0x10, 0x4C, 0x01, 0xE0, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3,
     0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0x31, 0xC0, 0xC3, 0x4C, 0x8B, 0x6C,
-    0x24, 0x40, 0x4D, 0x8B, 0xB5, 0xB0, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xF6, 0x0F, 0x84, 0xDE, 0xFF,
-    0xFF, 0xFF, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x4C, 0x89, 0xEF, 0x4C, 0x89,
-    0x7F, 0x58, 0x48, 0x89, 0x87, 0xF8, 0x00, 0x00, 0x00, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xC7,
-    0x87, 0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xC7, 0x47, 0x60, 0x00, 0x00, 0x00, 0x00,
-    0x66, 0x48, 0x0F, 0x7E, 0xE8, 0x50, 0x66, 0x48, 0x0F, 0x7E, 0xF0, 0x50, 0x41, 0xFF, 0xD6, 0x58,
-    0x66, 0x48, 0x0F, 0x6E, 0xF0, 0x58, 0x66, 0x48, 0x0F, 0x6E, 0xE8, 0x4D, 0x8B, 0x7D, 0x58, 0x41,
-    0x8B, 0x45, 0x60, 0x85, 0xC0, 0x0F, 0x85, 0x18, 0x00, 0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x5F,
-    0x5E, 0x5A, 0x59, 0x58, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xE9, 0xBD,
-    0xFD, 0xFF, 0xFF, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0xE9, 0x5F, 0xFF, 0xFF,
-    0xFF, 0x45, 0x8B, 0x6B, 0x18, 0x41, 0x83, 0xE5, 0x06, 0x0F, 0x85, 0x5E, 0xFF, 0xFF, 0xFF, 0xE9,
-    0x4C, 0xFF, 0xFF, 0xFF]
+    0x24, 0x40, 0x4D, 0x8B, 0xB5, 0xB0, 0x00, 0x00, 0x00, 0x4D, 0x85, 0xFF, 0x7D, 0x03, 0x45, 0x31,
+    0xF6, 0x4D, 0x85, 0xF6, 0x0F, 0x84, 0xD6, 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41,
+    0x50, 0x41, 0x51, 0x4C, 0x89, 0xEF, 0x4C, 0x89, 0x7F, 0x58, 0x48, 0x89, 0x87, 0xF8, 0x00, 0x00,
+    0x00, 0x89, 0x8F, 0x00, 0x01, 0x00, 0x00, 0xC7, 0x87, 0x04, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00,
+    0x00, 0xC7, 0x47, 0x60, 0x00, 0x00, 0x00, 0x00, 0x66, 0x48, 0x0F, 0x7E, 0xE8, 0x50, 0x66, 0x48,
+    0x0F, 0x7E, 0xF0, 0x50, 0x41, 0xFF, 0xD6, 0x58, 0x66, 0x48, 0x0F, 0x6E, 0xF0, 0x58, 0x66, 0x48,
+    0x0F, 0x6E, 0xE8, 0x4D, 0x8B, 0x7D, 0x58, 0x41, 0x8B, 0x45, 0x60, 0x85, 0xC0, 0x0F, 0x85, 0x18,
+    0x00, 0x00, 0x00, 0x41, 0x59, 0x41, 0x58, 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0x41, 0x5E, 0x41, 0x5D,
+    0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xE9, 0xB5, 0xFD, 0xFF, 0xFF, 0x41, 0x59, 0x41, 0x58, 0x5F,
+    0x5E, 0x5A, 0x59, 0x58, 0xE9, 0x57, 0xFF, 0xFF, 0xFF, 0x45, 0x8B, 0x6B, 0x18, 0x41, 0x83, 0xE5,
+    0x06, 0x0F, 0x85, 0x56, 0xFF, 0xFF, 0xFF, 0xE9, 0x44, 0xFF, 0xFF, 0xFF]
 
 set_option linter.unusedSimpArgs false in
 set_option maxRecDepth 100000 in
@@ -604,14 +604,14 @@ theorem StoreHelperAt.bytesAt_rel {feat : Features} {s : State} {base : Addr} {b
     BytesAt feat s (((base.add off).add r).add k) enc := by
   rw [addr_add_add]; exact h.bytesAt_entry hload (r + k) enc henc hfix
 
-/-- The refresh call at offset `566`, with its resolved displacement. -/
+/-- The refresh call at offset `574`, with its resolved displacement. -/
 theorem StoreHelperAt.bytesAt_call {feat : Features} {s : State} {base : Addr} {buf : ByteArray}
     {off : Nat} {disp : Int32} (hload : CodeBuf.LoadedX64 feat s base buf)
     (h : StoreHelperAt buf off disp) :
-    BytesAt feat s ((base.add off).add 566) (callRel32 disp) := by
+    BytesAt feat s ((base.add off).add 574) (callRel32 disp) := by
   rw [addr_add_add]
   apply bytesAt_of_sliceAt_x64 hload
-  show CodeBuf.SliceAt buf (off + 566) (0xE8 :: CodeBuf.i32LEBytes disp)
+  show CodeBuf.SliceAt buf (off + 574) (0xE8 :: CodeBuf.i32LEBytes disp)
   have hs := h.slot
   have hb := h.bound
   rw [storeHelperBytes_length] at hb
@@ -619,15 +619,15 @@ theorem StoreHelperAt.bytesAt_call {feat : Features} {s : State} {base : Addr} {
   intro i hi
   cases i with
   | zero =>
-    have h0 := h.bytes 566 (by rw [storeHelperBytes_length]; omega) (Or.inl (by decide))
-    have h1 : storeHelperBytes[566]'(by decide +kernel) = 0xE8 := by decide +kernel
+    have h0 := h.bytes 574 (by rw [storeHelperBytes_length]; omega) (Or.inl (by decide))
+    have h1 : storeHelperBytes[574]'(by decide +kernel) = 0xE8 := by decide +kernel
     rw [Nat.add_zero, h0, List.getElem_cons_zero]
     exact h1
   | succ j =>
     have hj := hs.2 j (by simpa using hi)
     rw [List.getElem_cons_succ, ← hj]
     congr 1
-    show off + 566 + (j + 1) = off + 567 + j
+    show off + 574 + (j + 1) = off + 575 + j
     omega
 
 #trjitt_verify_axioms StoreHelperAt.bytesAt
@@ -714,7 +714,7 @@ structure SearchLoopCode (feat : Features) (s : State) (a : Addr) : Prop where
   jmpLoop  : BytesAt feat s (a.add 319) (jmpRel32 (-55))
 
 /-- Check of the candidate entry `lo - 1` (`bsDone`, offset `324`). Targets: `fail` `432`,
-    `growCheck` `609`, `hit` `414`, `cow` `445`. -/
+    `growCheck` `617`, `hit` `414`, `cow` `445`. -/
 structure CandidateCode (feat : Features) (s : State) (a : Addr) : Prop where
   testLo      : BytesAt feat s (a.add 324) (test64rr r13 r13)
   jeFail      : BytesAt feat s (a.add 327) (jccRel32 .e 99)
@@ -727,9 +727,9 @@ structure CandidateCode (feat : Features) (s : State) (a : Addr) : Prop where
   jbFail      : BytesAt feat s (a.add 353) (jccRel32 .b 73)
   loadLen     : BytesAt feat s (a.add 359) (mov64rm r13 r11 8)
   subWidth    : BytesAt feat s (a.add 363) (alu64rr .sub r13 rcx)
-  jbGrow      : BytesAt feat s (a.add 366) (jccRel32 .b 237)
+  jbGrow      : BytesAt feat s (a.add 366) (jccRel32 .b 245)
   cmpOff      : BytesAt feat s (a.add 372) (alu64rr .cmp r12 r13)
-  jaGrow      : BytesAt feat s (a.add 375) (jccRel32 .a 228)
+  jaGrow      : BytesAt feat s (a.add 375) (jccRel32 .a 236)
   loadFlags   : BytesAt feat s (a.add 381) (mov32rm r13 r11 24)
   andFlags    : BytesAt feat s (a.add 385) (alu32ri32 .and r13 3)
   cmpWritable : BytesAt feat s (a.add 389) (alu32ri32 .cmp r13 1)
@@ -759,74 +759,77 @@ structure FailCode (feat : Features) (s : State) (a : Addr) : Prop where
   xorRax : BytesAt feat s (a.add 442) (alu32rr .xor rax rax)
   ret    : BytesAt feat s (a.add 444) (ret)
 
-/-- Host callback path (`cow`, offset `445`), without the `call rel32` at offset `566`, which
+/-- Host callback path (`cow`, offset `445`), without the `call rel32` at offset `574`, which
     `StoreHelperAt.bytesAt_call` gives. `jeFail` goes to `fail` (`432`), `jneFailPop` to
-    `cowFailPop` (`595`), `jmpRetry` to the helper entry (`0`). -/
+    `cowFailPop` (`603`), `jmpRetry` to the helper entry (`0`). -/
 structure CowCode (feat : Features) (s : State) (a : Addr) : Prop where
   loadCtx         : BytesAt feat s (a.add 445) (mov64rm r13 rsp 64)
   loadTramp       : BytesAt feat s (a.add 450) (mov64rm r14 r13 0xB0)
-  testTramp       : BytesAt feat s (a.add 457) (test64rr r14 r14)
-  jeFail          : BytesAt feat s (a.add 460) (jccRel32 .e (-34))
-  pushRax         : BytesAt feat s (a.add 466) (push64 rax)
-  pushRcx         : BytesAt feat s (a.add 467) (push64 rcx)
-  pushRdx         : BytesAt feat s (a.add 468) (push64 rdx)
-  pushRsi         : BytesAt feat s (a.add 469) (push64 rsi)
-  pushRdi         : BytesAt feat s (a.add 470) (push64 rdi)
-  pushR8          : BytesAt feat s (a.add 471) (push64 r8)
-  pushR9          : BytesAt feat s (a.add 473) (push64 r9)
-  movArg          : BytesAt feat s (a.add 475) (mov64rr rdi r13)
-  storeCu         : BytesAt feat s (a.add 478) (mov64mr rdi 0x58 r15)
-  storeFaultVaddr : BytesAt feat s (a.add 482) (mov64mr rdi 0xF8 rax)
-  storeFaultLen   : BytesAt feat s (a.add 489) (mov32mr rdi 0x100 rcx)
-  storeFaultKind  : BytesAt feat s (a.add 495) (mov32mi rdi 0x104 2)
-  clearExit       : BytesAt feat s (a.add 505) (mov32mi rdi 0x60 0)
-  saveXmm5        : BytesAt feat s (a.add 512) (movqGprFromXmmBytes rax 5)
-  pushXmm5        : BytesAt feat s (a.add 517) (push64 rax)
-  saveXmm6        : BytesAt feat s (a.add 518) (movqGprFromXmmBytes rax 6)
-  pushXmm6        : BytesAt feat s (a.add 523) (push64 rax)
-  callTramp       : BytesAt feat s (a.add 524) (callReg r14)
-  popXmm6         : BytesAt feat s (a.add 527) (pop64 rax)
-  restoreXmm6     : BytesAt feat s (a.add 528) (movqXmmFromGprBytes 6 rax)
-  popXmm5         : BytesAt feat s (a.add 533) (pop64 rax)
-  restoreXmm5     : BytesAt feat s (a.add 534) (movqXmmFromGprBytes 5 rax)
-  loadCu          : BytesAt feat s (a.add 539) (mov64rm r15 r13 0x58)
-  loadExit        : BytesAt feat s (a.add 543) (mov32rm rax r13 0x60)
-  testExit        : BytesAt feat s (a.add 547) (test32rr rax rax)
-  jneFailPop      : BytesAt feat s (a.add 549) (jccRel32 .ne 40)
-  movArgRefresh   : BytesAt feat s (a.add 555) (mov64rr rdi r13)
-  loadEntryRsp    : BytesAt feat s (a.add 558) (mov64rm rsi rsp 160)
-  popR9           : BytesAt feat s (a.add 571) (pop64 r9)
-  popR8           : BytesAt feat s (a.add 573) (pop64 r8)
-  popRdi          : BytesAt feat s (a.add 575) (pop64 rdi)
-  popRsi          : BytesAt feat s (a.add 576) (pop64 rsi)
-  popRdx          : BytesAt feat s (a.add 577) (pop64 rdx)
-  popRcx          : BytesAt feat s (a.add 578) (pop64 rcx)
-  popRax          : BytesAt feat s (a.add 579) (pop64 rax)
-  popR14          : BytesAt feat s (a.add 580) (pop64 r14)
-  popR13          : BytesAt feat s (a.add 582) (pop64 r13)
-  popR12          : BytesAt feat s (a.add 584) (pop64 r12)
-  popR10          : BytesAt feat s (a.add 586) (pop64 r10)
-  popR11          : BytesAt feat s (a.add 588) (pop64 r11)
-  jmpRetry        : BytesAt feat s (a.add 590) (jmpRel32 (-595))
+  testCu          : BytesAt feat s (a.add 457) (test64rr r15 r15)
+  jgeKeep         : BytesAt feat s (a.add 460) (jccRel8 .ge 3)
+  dropTramp       : BytesAt feat s (a.add 462) (alu32rr .xor r14 r14)
+  testTramp       : BytesAt feat s (a.add 465) (test64rr r14 r14)
+  jeFail          : BytesAt feat s (a.add 468) (jccRel32 .e (-42))
+  pushRax         : BytesAt feat s (a.add 474) (push64 rax)
+  pushRcx         : BytesAt feat s (a.add 475) (push64 rcx)
+  pushRdx         : BytesAt feat s (a.add 476) (push64 rdx)
+  pushRsi         : BytesAt feat s (a.add 477) (push64 rsi)
+  pushRdi         : BytesAt feat s (a.add 478) (push64 rdi)
+  pushR8          : BytesAt feat s (a.add 479) (push64 r8)
+  pushR9          : BytesAt feat s (a.add 481) (push64 r9)
+  movArg          : BytesAt feat s (a.add 483) (mov64rr rdi r13)
+  storeCu         : BytesAt feat s (a.add 486) (mov64mr rdi 0x58 r15)
+  storeFaultVaddr : BytesAt feat s (a.add 490) (mov64mr rdi 0xF8 rax)
+  storeFaultLen   : BytesAt feat s (a.add 497) (mov32mr rdi 0x100 rcx)
+  storeFaultKind  : BytesAt feat s (a.add 503) (mov32mi rdi 0x104 2)
+  clearExit       : BytesAt feat s (a.add 513) (mov32mi rdi 0x60 0)
+  saveXmm5        : BytesAt feat s (a.add 520) (movqGprFromXmmBytes rax 5)
+  pushXmm5        : BytesAt feat s (a.add 525) (push64 rax)
+  saveXmm6        : BytesAt feat s (a.add 526) (movqGprFromXmmBytes rax 6)
+  pushXmm6        : BytesAt feat s (a.add 531) (push64 rax)
+  callTramp       : BytesAt feat s (a.add 532) (callReg r14)
+  popXmm6         : BytesAt feat s (a.add 535) (pop64 rax)
+  restoreXmm6     : BytesAt feat s (a.add 536) (movqXmmFromGprBytes 6 rax)
+  popXmm5         : BytesAt feat s (a.add 541) (pop64 rax)
+  restoreXmm5     : BytesAt feat s (a.add 542) (movqXmmFromGprBytes 5 rax)
+  loadCu          : BytesAt feat s (a.add 547) (mov64rm r15 r13 0x58)
+  loadExit        : BytesAt feat s (a.add 551) (mov32rm rax r13 0x60)
+  testExit        : BytesAt feat s (a.add 555) (test32rr rax rax)
+  jneFailPop      : BytesAt feat s (a.add 557) (jccRel32 .ne 40)
+  movArgRefresh   : BytesAt feat s (a.add 563) (mov64rr rdi r13)
+  loadEntryRsp    : BytesAt feat s (a.add 566) (mov64rm rsi rsp 160)
+  popR9           : BytesAt feat s (a.add 579) (pop64 r9)
+  popR8           : BytesAt feat s (a.add 581) (pop64 r8)
+  popRdi          : BytesAt feat s (a.add 583) (pop64 rdi)
+  popRsi          : BytesAt feat s (a.add 584) (pop64 rsi)
+  popRdx          : BytesAt feat s (a.add 585) (pop64 rdx)
+  popRcx          : BytesAt feat s (a.add 586) (pop64 rcx)
+  popRax          : BytesAt feat s (a.add 587) (pop64 rax)
+  popR14          : BytesAt feat s (a.add 588) (pop64 r14)
+  popR13          : BytesAt feat s (a.add 590) (pop64 r13)
+  popR12          : BytesAt feat s (a.add 592) (pop64 r12)
+  popR10          : BytesAt feat s (a.add 594) (pop64 r10)
+  popR11          : BytesAt feat s (a.add 596) (pop64 r11)
+  jmpRetry        : BytesAt feat s (a.add 598) (jmpRel32 (-603))
 
-/-- Failed callback (`cowFailPop`, offset `595`): drop the seven saved registers, go to `fail`. -/
+/-- Failed callback (`cowFailPop`, offset `603`): drop the seven saved registers, go to `fail`. -/
 structure CowFailCode (feat : Features) (s : State) (a : Addr) : Prop where
-  popR9   : BytesAt feat s (a.add 595) (pop64 r9)
-  popR8   : BytesAt feat s (a.add 597) (pop64 r8)
-  popRdi  : BytesAt feat s (a.add 599) (pop64 rdi)
-  popRsi  : BytesAt feat s (a.add 600) (pop64 rsi)
-  popRdx  : BytesAt feat s (a.add 601) (pop64 rdx)
-  popRcx  : BytesAt feat s (a.add 602) (pop64 rcx)
-  popRax  : BytesAt feat s (a.add 603) (pop64 rax)
-  jmpFail : BytesAt feat s (a.add 604) (jmpRel32 (-177))
+  popR9   : BytesAt feat s (a.add 603) (pop64 r9)
+  popR8   : BytesAt feat s (a.add 605) (pop64 r8)
+  popRdi  : BytesAt feat s (a.add 607) (pop64 rdi)
+  popRsi  : BytesAt feat s (a.add 608) (pop64 rsi)
+  popRdx  : BytesAt feat s (a.add 609) (pop64 rdx)
+  popRcx  : BytesAt feat s (a.add 610) (pop64 rcx)
+  popRax  : BytesAt feat s (a.add 611) (pop64 rax)
+  jmpFail : BytesAt feat s (a.add 612) (jmpRel32 (-185))
 
-/-- Out of host bounds (`growCheck`, offset `609`): `flags &&& 6 ≠ 0` goes to `cow` (`445`),
+/-- Out of host bounds (`growCheck`, offset `617`): `flags &&& 6 ≠ 0` goes to `cow` (`445`),
     otherwise to `fail` (`432`). -/
 structure GrowCheckCode (feat : Features) (s : State) (a : Addr) : Prop where
-  loadFlags : BytesAt feat s (a.add 609) (mov32rm r13 r11 24)
-  andFlags  : BytesAt feat s (a.add 613) (alu32ri32 .and r13 6)
-  jneCow    : BytesAt feat s (a.add 617) (jccRel32 .ne (-178))
-  jmpFail   : BytesAt feat s (a.add 623) (jmpRel32 (-196))
+  loadFlags : BytesAt feat s (a.add 617) (mov32rm r13 r11 24)
+  andFlags  : BytesAt feat s (a.add 621) (alu32ri32 .and r13 6)
+  jneCow    : BytesAt feat s (a.add 625) (jccRel32 .ne (-186))
+  jmpFail   : BytesAt feat s (a.add 631) (jmpRel32 (-204))
 
 theorem StoreHelperAt.regionStack {feat : Features} {s : State} {base : Addr}
     {buf : ByteArray} {off : Nat} {disp : Int32} (hload : CodeBuf.LoadedX64 feat s base buf)
@@ -975,9 +978,9 @@ theorem StoreHelperAt.candidate {feat : Features} {s : State} {base : Addr}
   jbFail := h.bytesAt_entry hload 353 (jccRel32 .b 73) (by decide +kernel) (by decide +kernel)
   loadLen := h.bytesAt_entry hload 359 (mov64rm r13 r11 8) (by decide +kernel) (by decide +kernel)
   subWidth := h.bytesAt_entry hload 363 (alu64rr .sub r13 rcx) (by decide +kernel) (by decide +kernel)
-  jbGrow := h.bytesAt_entry hload 366 (jccRel32 .b 237) (by decide +kernel) (by decide +kernel)
+  jbGrow := h.bytesAt_entry hload 366 (jccRel32 .b 245) (by decide +kernel) (by decide +kernel)
   cmpOff := h.bytesAt_entry hload 372 (alu64rr .cmp r12 r13) (by decide +kernel) (by decide +kernel)
-  jaGrow := h.bytesAt_entry hload 375 (jccRel32 .a 228) (by decide +kernel) (by decide +kernel)
+  jaGrow := h.bytesAt_entry hload 375 (jccRel32 .a 236) (by decide +kernel) (by decide +kernel)
   loadFlags := h.bytesAt_entry hload 381 (mov32rm r13 r11 24) (by decide +kernel) (by decide +kernel)
   andFlags := h.bytesAt_entry hload 385 (alu32ri32 .and r13 3) (by decide +kernel) (by decide +kernel)
   cmpWritable := h.bytesAt_entry hload 389 (alu32ri32 .cmp r13 1) (by decide +kernel) (by decide +kernel)
@@ -1017,71 +1020,74 @@ theorem StoreHelperAt.cow {feat : Features} {s : State} {base : Addr}
     CowCode feat s (base.add off) where
   loadCtx := h.bytesAt_entry hload 445 (mov64rm r13 rsp 64) (by decide +kernel) (by decide +kernel)
   loadTramp := h.bytesAt_entry hload 450 (mov64rm r14 r13 0xB0) (by decide +kernel) (by decide +kernel)
-  testTramp := h.bytesAt_entry hload 457 (test64rr r14 r14) (by decide +kernel) (by decide +kernel)
-  jeFail := h.bytesAt_entry hload 460 (jccRel32 .e (-34)) (by decide +kernel) (by decide +kernel)
-  pushRax := h.bytesAt_entry hload 466 (push64 rax) (by decide +kernel) (by decide +kernel)
-  pushRcx := h.bytesAt_entry hload 467 (push64 rcx) (by decide +kernel) (by decide +kernel)
-  pushRdx := h.bytesAt_entry hload 468 (push64 rdx) (by decide +kernel) (by decide +kernel)
-  pushRsi := h.bytesAt_entry hload 469 (push64 rsi) (by decide +kernel) (by decide +kernel)
-  pushRdi := h.bytesAt_entry hload 470 (push64 rdi) (by decide +kernel) (by decide +kernel)
-  pushR8 := h.bytesAt_entry hload 471 (push64 r8) (by decide +kernel) (by decide +kernel)
-  pushR9 := h.bytesAt_entry hload 473 (push64 r9) (by decide +kernel) (by decide +kernel)
-  movArg := h.bytesAt_entry hload 475 (mov64rr rdi r13) (by decide +kernel) (by decide +kernel)
-  storeCu := h.bytesAt_entry hload 478 (mov64mr rdi 0x58 r15) (by decide +kernel) (by decide +kernel)
-  storeFaultVaddr := h.bytesAt_entry hload 482 (mov64mr rdi 0xF8 rax) (by decide +kernel) (by decide +kernel)
-  storeFaultLen := h.bytesAt_entry hload 489 (mov32mr rdi 0x100 rcx) (by decide +kernel) (by decide +kernel)
-  storeFaultKind := h.bytesAt_entry hload 495 (mov32mi rdi 0x104 2) (by decide +kernel) (by decide +kernel)
-  clearExit := h.bytesAt_entry hload 505 (mov32mi rdi 0x60 0) (by decide +kernel) (by decide +kernel)
-  saveXmm5 := h.bytesAt_entry hload 512 (movqGprFromXmmBytes rax 5) (by decide +kernel) (by decide +kernel)
-  pushXmm5 := h.bytesAt_entry hload 517 (push64 rax) (by decide +kernel) (by decide +kernel)
-  saveXmm6 := h.bytesAt_entry hload 518 (movqGprFromXmmBytes rax 6) (by decide +kernel) (by decide +kernel)
-  pushXmm6 := h.bytesAt_entry hload 523 (push64 rax) (by decide +kernel) (by decide +kernel)
-  callTramp := h.bytesAt_entry hload 524 (callReg r14) (by decide +kernel) (by decide +kernel)
-  popXmm6 := h.bytesAt_entry hload 527 (pop64 rax) (by decide +kernel) (by decide +kernel)
-  restoreXmm6 := h.bytesAt_entry hload 528 (movqXmmFromGprBytes 6 rax) (by decide +kernel) (by decide +kernel)
-  popXmm5 := h.bytesAt_entry hload 533 (pop64 rax) (by decide +kernel) (by decide +kernel)
-  restoreXmm5 := h.bytesAt_entry hload 534 (movqXmmFromGprBytes 5 rax) (by decide +kernel) (by decide +kernel)
-  loadCu := h.bytesAt_entry hload 539 (mov64rm r15 r13 0x58) (by decide +kernel) (by decide +kernel)
-  loadExit := h.bytesAt_entry hload 543 (mov32rm rax r13 0x60) (by decide +kernel) (by decide +kernel)
-  testExit := h.bytesAt_entry hload 547 (test32rr rax rax) (by decide +kernel) (by decide +kernel)
-  jneFailPop := h.bytesAt_entry hload 549 (jccRel32 .ne 40) (by decide +kernel) (by decide +kernel)
-  movArgRefresh := h.bytesAt_entry hload 555 (mov64rr rdi r13) (by decide +kernel) (by decide +kernel)
-  loadEntryRsp := h.bytesAt_entry hload 558 (mov64rm rsi rsp 160) (by decide +kernel) (by decide +kernel)
-  popR9 := h.bytesAt_entry hload 571 (pop64 r9) (by decide +kernel) (by decide +kernel)
-  popR8 := h.bytesAt_entry hload 573 (pop64 r8) (by decide +kernel) (by decide +kernel)
-  popRdi := h.bytesAt_entry hload 575 (pop64 rdi) (by decide +kernel) (by decide +kernel)
-  popRsi := h.bytesAt_entry hload 576 (pop64 rsi) (by decide +kernel) (by decide +kernel)
-  popRdx := h.bytesAt_entry hload 577 (pop64 rdx) (by decide +kernel) (by decide +kernel)
-  popRcx := h.bytesAt_entry hload 578 (pop64 rcx) (by decide +kernel) (by decide +kernel)
-  popRax := h.bytesAt_entry hload 579 (pop64 rax) (by decide +kernel) (by decide +kernel)
-  popR14 := h.bytesAt_entry hload 580 (pop64 r14) (by decide +kernel) (by decide +kernel)
-  popR13 := h.bytesAt_entry hload 582 (pop64 r13) (by decide +kernel) (by decide +kernel)
-  popR12 := h.bytesAt_entry hload 584 (pop64 r12) (by decide +kernel) (by decide +kernel)
-  popR10 := h.bytesAt_entry hload 586 (pop64 r10) (by decide +kernel) (by decide +kernel)
-  popR11 := h.bytesAt_entry hload 588 (pop64 r11) (by decide +kernel) (by decide +kernel)
-  jmpRetry := h.bytesAt_entry hload 590 (jmpRel32 (-595)) (by decide +kernel) (by decide +kernel)
+  testCu := h.bytesAt_entry hload 457 (test64rr r15 r15) (by decide +kernel) (by decide +kernel)
+  jgeKeep := h.bytesAt_entry hload 460 (jccRel8 .ge 3) (by decide +kernel) (by decide +kernel)
+  dropTramp := h.bytesAt_entry hload 462 (alu32rr .xor r14 r14) (by decide +kernel) (by decide +kernel)
+  testTramp := h.bytesAt_entry hload 465 (test64rr r14 r14) (by decide +kernel) (by decide +kernel)
+  jeFail := h.bytesAt_entry hload 468 (jccRel32 .e (-42)) (by decide +kernel) (by decide +kernel)
+  pushRax := h.bytesAt_entry hload 474 (push64 rax) (by decide +kernel) (by decide +kernel)
+  pushRcx := h.bytesAt_entry hload 475 (push64 rcx) (by decide +kernel) (by decide +kernel)
+  pushRdx := h.bytesAt_entry hload 476 (push64 rdx) (by decide +kernel) (by decide +kernel)
+  pushRsi := h.bytesAt_entry hload 477 (push64 rsi) (by decide +kernel) (by decide +kernel)
+  pushRdi := h.bytesAt_entry hload 478 (push64 rdi) (by decide +kernel) (by decide +kernel)
+  pushR8 := h.bytesAt_entry hload 479 (push64 r8) (by decide +kernel) (by decide +kernel)
+  pushR9 := h.bytesAt_entry hload 481 (push64 r9) (by decide +kernel) (by decide +kernel)
+  movArg := h.bytesAt_entry hload 483 (mov64rr rdi r13) (by decide +kernel) (by decide +kernel)
+  storeCu := h.bytesAt_entry hload 486 (mov64mr rdi 0x58 r15) (by decide +kernel) (by decide +kernel)
+  storeFaultVaddr := h.bytesAt_entry hload 490 (mov64mr rdi 0xF8 rax) (by decide +kernel) (by decide +kernel)
+  storeFaultLen := h.bytesAt_entry hload 497 (mov32mr rdi 0x100 rcx) (by decide +kernel) (by decide +kernel)
+  storeFaultKind := h.bytesAt_entry hload 503 (mov32mi rdi 0x104 2) (by decide +kernel) (by decide +kernel)
+  clearExit := h.bytesAt_entry hload 513 (mov32mi rdi 0x60 0) (by decide +kernel) (by decide +kernel)
+  saveXmm5 := h.bytesAt_entry hload 520 (movqGprFromXmmBytes rax 5) (by decide +kernel) (by decide +kernel)
+  pushXmm5 := h.bytesAt_entry hload 525 (push64 rax) (by decide +kernel) (by decide +kernel)
+  saveXmm6 := h.bytesAt_entry hload 526 (movqGprFromXmmBytes rax 6) (by decide +kernel) (by decide +kernel)
+  pushXmm6 := h.bytesAt_entry hload 531 (push64 rax) (by decide +kernel) (by decide +kernel)
+  callTramp := h.bytesAt_entry hload 532 (callReg r14) (by decide +kernel) (by decide +kernel)
+  popXmm6 := h.bytesAt_entry hload 535 (pop64 rax) (by decide +kernel) (by decide +kernel)
+  restoreXmm6 := h.bytesAt_entry hload 536 (movqXmmFromGprBytes 6 rax) (by decide +kernel) (by decide +kernel)
+  popXmm5 := h.bytesAt_entry hload 541 (pop64 rax) (by decide +kernel) (by decide +kernel)
+  restoreXmm5 := h.bytesAt_entry hload 542 (movqXmmFromGprBytes 5 rax) (by decide +kernel) (by decide +kernel)
+  loadCu := h.bytesAt_entry hload 547 (mov64rm r15 r13 0x58) (by decide +kernel) (by decide +kernel)
+  loadExit := h.bytesAt_entry hload 551 (mov32rm rax r13 0x60) (by decide +kernel) (by decide +kernel)
+  testExit := h.bytesAt_entry hload 555 (test32rr rax rax) (by decide +kernel) (by decide +kernel)
+  jneFailPop := h.bytesAt_entry hload 557 (jccRel32 .ne 40) (by decide +kernel) (by decide +kernel)
+  movArgRefresh := h.bytesAt_entry hload 563 (mov64rr rdi r13) (by decide +kernel) (by decide +kernel)
+  loadEntryRsp := h.bytesAt_entry hload 566 (mov64rm rsi rsp 160) (by decide +kernel) (by decide +kernel)
+  popR9 := h.bytesAt_entry hload 579 (pop64 r9) (by decide +kernel) (by decide +kernel)
+  popR8 := h.bytesAt_entry hload 581 (pop64 r8) (by decide +kernel) (by decide +kernel)
+  popRdi := h.bytesAt_entry hload 583 (pop64 rdi) (by decide +kernel) (by decide +kernel)
+  popRsi := h.bytesAt_entry hload 584 (pop64 rsi) (by decide +kernel) (by decide +kernel)
+  popRdx := h.bytesAt_entry hload 585 (pop64 rdx) (by decide +kernel) (by decide +kernel)
+  popRcx := h.bytesAt_entry hload 586 (pop64 rcx) (by decide +kernel) (by decide +kernel)
+  popRax := h.bytesAt_entry hload 587 (pop64 rax) (by decide +kernel) (by decide +kernel)
+  popR14 := h.bytesAt_entry hload 588 (pop64 r14) (by decide +kernel) (by decide +kernel)
+  popR13 := h.bytesAt_entry hload 590 (pop64 r13) (by decide +kernel) (by decide +kernel)
+  popR12 := h.bytesAt_entry hload 592 (pop64 r12) (by decide +kernel) (by decide +kernel)
+  popR10 := h.bytesAt_entry hload 594 (pop64 r10) (by decide +kernel) (by decide +kernel)
+  popR11 := h.bytesAt_entry hload 596 (pop64 r11) (by decide +kernel) (by decide +kernel)
+  jmpRetry := h.bytesAt_entry hload 598 (jmpRel32 (-603)) (by decide +kernel) (by decide +kernel)
 
 theorem StoreHelperAt.cowFail {feat : Features} {s : State} {base : Addr}
     {buf : ByteArray} {off : Nat} {disp : Int32} (hload : CodeBuf.LoadedX64 feat s base buf)
     (h : StoreHelperAt buf off disp) :
     CowFailCode feat s (base.add off) where
-  popR9 := h.bytesAt_entry hload 595 (pop64 r9) (by decide +kernel) (by decide +kernel)
-  popR8 := h.bytesAt_entry hload 597 (pop64 r8) (by decide +kernel) (by decide +kernel)
-  popRdi := h.bytesAt_entry hload 599 (pop64 rdi) (by decide +kernel) (by decide +kernel)
-  popRsi := h.bytesAt_entry hload 600 (pop64 rsi) (by decide +kernel) (by decide +kernel)
-  popRdx := h.bytesAt_entry hload 601 (pop64 rdx) (by decide +kernel) (by decide +kernel)
-  popRcx := h.bytesAt_entry hload 602 (pop64 rcx) (by decide +kernel) (by decide +kernel)
-  popRax := h.bytesAt_entry hload 603 (pop64 rax) (by decide +kernel) (by decide +kernel)
-  jmpFail := h.bytesAt_entry hload 604 (jmpRel32 (-177)) (by decide +kernel) (by decide +kernel)
+  popR9 := h.bytesAt_entry hload 603 (pop64 r9) (by decide +kernel) (by decide +kernel)
+  popR8 := h.bytesAt_entry hload 605 (pop64 r8) (by decide +kernel) (by decide +kernel)
+  popRdi := h.bytesAt_entry hload 607 (pop64 rdi) (by decide +kernel) (by decide +kernel)
+  popRsi := h.bytesAt_entry hload 608 (pop64 rsi) (by decide +kernel) (by decide +kernel)
+  popRdx := h.bytesAt_entry hload 609 (pop64 rdx) (by decide +kernel) (by decide +kernel)
+  popRcx := h.bytesAt_entry hload 610 (pop64 rcx) (by decide +kernel) (by decide +kernel)
+  popRax := h.bytesAt_entry hload 611 (pop64 rax) (by decide +kernel) (by decide +kernel)
+  jmpFail := h.bytesAt_entry hload 612 (jmpRel32 (-185)) (by decide +kernel) (by decide +kernel)
 
 theorem StoreHelperAt.growCheck {feat : Features} {s : State} {base : Addr}
     {buf : ByteArray} {off : Nat} {disp : Int32} (hload : CodeBuf.LoadedX64 feat s base buf)
     (h : StoreHelperAt buf off disp) :
     GrowCheckCode feat s (base.add off) where
-  loadFlags := h.bytesAt_entry hload 609 (mov32rm r13 r11 24) (by decide +kernel) (by decide +kernel)
-  andFlags := h.bytesAt_entry hload 613 (alu32ri32 .and r13 6) (by decide +kernel) (by decide +kernel)
-  jneCow := h.bytesAt_entry hload 617 (jccRel32 .ne (-178)) (by decide +kernel) (by decide +kernel)
-  jmpFail := h.bytesAt_entry hload 623 (jmpRel32 (-196)) (by decide +kernel) (by decide +kernel)
+  loadFlags := h.bytesAt_entry hload 617 (mov32rm r13 r11 24) (by decide +kernel) (by decide +kernel)
+  andFlags := h.bytesAt_entry hload 621 (alu32ri32 .and r13 6) (by decide +kernel) (by decide +kernel)
+  jneCow := h.bytesAt_entry hload 625 (jccRel32 .ne (-186)) (by decide +kernel) (by decide +kernel)
+  jmpFail := h.bytesAt_entry hload 631 (jmpRel32 (-204)) (by decide +kernel) (by decide +kernel)
 
 #trjitt_verify_axioms StoreHelperAt.regionStack
 #trjitt_verify_axioms StoreHelperAt.regionInput
@@ -1209,9 +1215,9 @@ def storeHelperListing : List (List Byte) := [
   jccRel32 .b 73,
   mov64rm r13 r11 8,
   alu64rr .sub r13 rcx,
-  jccRel32 .b 237,
+  jccRel32 .b 245,
   alu64rr .cmp r12 r13,
-  jccRel32 .a 228,
+  jccRel32 .a 236,
   mov32rm r13 r11 24,
   alu32ri32 .and r13 3,
   alu32ri32 .cmp r13 1,
@@ -1236,8 +1242,11 @@ def storeHelperListing : List (List Byte) := [
   ret,
   mov64rm r13 rsp 64,
   mov64rm r14 r13 0xB0,
+  test64rr r15 r15,
+  jccRel8 .ge 3,
+  alu32rr .xor r14 r14,
   test64rr r14 r14,
-  jccRel32 .e (-34),
+  jccRel32 .e (-42),
   push64 rax,
   push64 rcx,
   push64 rdx,
@@ -1279,7 +1288,7 @@ def storeHelperListing : List (List Byte) := [
   pop64 r12,
   pop64 r10,
   pop64 r11,
-  jmpRel32 (-595),
+  jmpRel32 (-603),
   pop64 r9,
   pop64 r8,
   pop64 rdi,
@@ -1287,11 +1296,11 @@ def storeHelperListing : List (List Byte) := [
   pop64 rdx,
   pop64 rcx,
   pop64 rax,
-  jmpRel32 (-177),
+  jmpRel32 (-185),
   mov32rm r13 r11 24,
   alu32ri32 .and r13 6,
-  jccRel32 .ne (-178),
-  jmpRel32 (-196)]
+  jccRel32 .ne (-186),
+  jmpRel32 (-204)]
 
 /-- The listing tiles the helper: its encodings, concatenated, are `storeHelperBytes`. -/
 theorem storeHelperListing_bytes : storeHelperListing.flatten.map byteToU8 = storeHelperBytes := by
@@ -1330,7 +1339,7 @@ theorem sliceAt_of_readI32LE {buf : ByteArray} {pos : Nat} {d : Int32}
 
 set_option maxRecDepth 100000 in
 /-- The pre-fixup buffer `cb` holds the helper's output at `off`, the helper's own fixup is in
-    `cb.fixups` at `off + 567`, and every other fixup slot lies outside the helper. Then the
+    `cb.fixups` at `off + 575`, and every other fixup slot lies outside the helper. Then the
     resolved image holds the helper at `off`, its refresh call resolved to target `refTgt`. -/
 theorem StoreHelperAt.of_applyX64Rel32Fixups {ver : Version} {cfg : AgaveConfig}
     {b cb : CodeBuf} {refTgt : UInt32} {off : Nat} (targetOffs : Array UInt32)
@@ -1349,11 +1358,11 @@ theorem StoreHelperAt.of_applyX64Rel32Fixups {ver : Version} {cfg : AgaveConfig}
   obtain ⟨_, hbnd, hget⟩ := hem
   rw [hsz, Nat.add_sub_cancel_left] at hbnd hget
   have hlen := storeHelperBytes_length
-  have hslot : storeHelperCallSlot = 567 := rfl
+  have hslot : storeHelperCallSlot = 575 := rfl
   refine ⟨?_, ?_, ?_⟩
   · rw [applyX64Rel32Fixups_size cb targetOffs pcTableId, hlen]; exact hbnd
   · intro k hk hfix
-    have hk' : k < 628 := by omega
+    have hk' : k < 636 := by omega
     have hs : CodeBuf.SliceAt cb.bytes (off + k) [storeHelperBytes[k]] := by
       refine ⟨by simp only [List.length_cons, List.length_nil]; omega, fun i hi => ?_⟩
       have hi0 : i = 0 := by simp only [List.length_cons, List.length_nil] at hi; omega
@@ -1405,7 +1414,7 @@ theorem storeHelperAt_standalone (ver : Version) (cfg : AgaveConfig)
     (hgap : (cfg.enableStackFrameGaps && decide (cfg.stackFrameSize > 0)) = false) :
     StoreHelperAt
       (applyX64Rel32Fixups (emitX64TranslateHelper ver cfg true {} (some 0)) #[0] 0) 0
-      (rel32Disp 571 0) := by
+      (rel32Disp 579 0) := by
   have hemp : ({} : CodeBuf).fixups = #[] := by decide
   have hfix := storeHelper_fixups ver cfg {} 0 hgap
   rw [hemp] at hfix

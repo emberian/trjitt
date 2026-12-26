@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.SvmSyscalls
-import Trjitt.CpiSem
+import Trjitt.Ir.ReturnData
 
 /-!
 # The built-in syscalls and the meter
 
-`solanaBuiltin_units`: no built-in syscall gives units back, and one that stops the program because the units are gone leaves none.
+`solanaBuiltin_pays`: no built-in syscall gives units back, and one that stops the program because the units are gone leaves none.
 -/
 
 namespace Trjitt.SvmSyscalls
@@ -16,10 +16,10 @@ set_option autoImplicit false
 
 /-- What a syscall may do to the units of `st`. -/
 def Pays (st : VmState) : StepOutcome → Prop
-  | .cont s => s.cu.toInt ≤ st.cu.toInt
+  | .cont s => s.cu.toInt ≤ st.cu.toInt ∧ (0 ≤ st.cu.toInt → 0 ≤ s.cu.toInt)
   | .halt c s => c = .outOfCompute → s.cu.toInt ≤ 0
 
-theorem consumeCu_le {st s : VmState} {cost : UInt64} (h : consumeCu st cost = some s) : s.cu.toInt ≤ st.cu.toInt := by
+theorem consumeCu_range {st s : VmState} {cost : UInt64} (h : consumeCu st cost = some s) : s.cu.toInt ≤ st.cu.toInt ∧ 0 ≤ s.cu.toInt := by
   unfold consumeCu at h
   split at h
   · cases h
@@ -27,7 +27,7 @@ theorem consumeCu_le {st s : VmState} {cost : UInt64} (h : consumeCu st cost = s
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hc
     obtain ⟨h1, h2⟩ := hc
     cases h
-    show (Int64.ofUInt64 (st.cu.toUInt64 - cost)).toInt ≤ _
+    show (Int64.ofUInt64 (st.cu.toUInt64 - cost)).toInt ≤ _ ∧ 0 ≤ (Int64.ofUInt64 (st.cu.toUInt64 - cost)).toInt
     rw [Int64.lt_iff_toInt_lt, Int64.toInt_zero] at h1
     have h2 : cost.toNat ≤ st.cu.toUInt64.toNat := Nat.le_of_not_lt h2
     have e : (st.cu.toUInt64 - cost).toNat = st.cu.toUInt64.toNat - cost.toNat := UInt64.toNat_sub_of_le _ _ h2
@@ -37,12 +37,18 @@ theorem consumeCu_le {st s : VmState} {cost : UInt64} (h : consumeCu st cost = s
     have a4 : (st.cu.toUInt64 - cost).toNat = (st.cu.toUInt64 - cost).toBitVec.toNat := rfl
     rw [a2, BitVec.toInt_eq_toNat_cond, ← a4, e]
     rw [a1, BitVec.toInt_eq_toNat_cond, ← a3] at h1 ⊢
-    split at h1 <;> split <;> omega
+    split at h1 <;> split <;> constructor <;> omega
 
-theorem Pays.of_le {a b : VmState} (h : b.cu.toInt ≤ a.cu.toInt) {o : StepOutcome} (p : Pays b o) : Pays a o := by
+theorem consumeCu_le {st s : VmState} {cost : UInt64} (h : consumeCu st cost = some s) : s.cu.toInt ≤ st.cu.toInt := (consumeCu_range h).1
+
+theorem Pays.of_le {a b : VmState} (h : b.cu.toInt ≤ a.cu.toInt ∧ 0 ≤ b.cu.toInt) {o : StepOutcome} (p : Pays b o) : Pays a o := by
   cases o with
-  | cont => exact Int.le_trans p h
+  | cont => exact ⟨Int.le_trans p.1 h.1, fun _ => p.2 h.2⟩
   | halt => exact p
+
+theorem Pays.same {st s : VmState} (h : s.cu = st.cu) : Pays st (.cont s) := by
+  show s.cu.toInt ≤ _ ∧ _
+  rw [h]; exact ⟨Int.le_refl _, id⟩
 
 theorem gone {st : VmState} : Pays st (.halt .outOfCompute { st with cu := -1 }) := fun _ => by show (-1 : Int64).toInt ≤ 0; decide
 
@@ -51,13 +57,13 @@ theorem Pays.charge {st : VmState} {cost : UInt64} {f : VmState → StepOutcome}
     Pays st (match consumeCu st cost with | none => .halt .outOfCompute { st with cu := -1 } | some s => f s) := by
   cases e : consumeCu st cost with
   | none => exact gone
-  | some s => exact (h s).of_le (consumeCu_le e)
+  | some s => exact (h s).of_le (consumeCu_range e)
 
 theorem pays_sysvarWrite (c : SyscallCfg) (st : VmState) (d : UInt64) (b : ByteArray) (r : UInt64) : Pays st (sysvarWrite c st d b r) := by
   unfold sysvarWrite
   split
   · exact fun e => nomatch e
-  · exact Int.le_refl _
+  · exact .same rfl
 
 theorem pays_typed (c : SyscallCfg) (id : ByteArray) (size n : Nat) (cost : UInt64) (st : VmState) : Pays st (typedSysvar c id size n cost st) := by
   unfold typedSysvar
@@ -107,9 +113,9 @@ theorem pays_sysvars (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (
 /-- Hashing pays for every slice. -/
 theorem feed_units (cfg : AgaveConfig) (d : ByteArray) (o : Nat) : ∀ (k i : Nat) (st : VmState) (sha : Sha256State),
     match sha256FeedSlices cfg d o k i st sha with
-    | .ok (s, _) => s.cu.toInt ≤ st.cu.toInt
+    | .ok (s, _) => s.cu.toInt ≤ st.cu.toInt ∧ (0 ≤ st.cu.toInt → 0 ≤ s.cu.toInt)
     | .error (r, s) => r = .outOfCompute → s.cu.toInt ≤ 0
-  | 0, _, st, _ => Int.le_refl _
+  | 0, _, st, _ => ⟨Int.le_refl _, id⟩
   | k + 1, i, st, sha => by
     unfold sha256FeedSlices
     dsimp only
@@ -117,14 +123,14 @@ theorem feed_units (cfg : AgaveConfig) (d : ByteArray) (o : Nat) : ∀ (k i : Na
     cases e : consumeCu st cost with
     | none => exact fun _ => by show (-1 : Int64).toInt ≤ 0; decide
     | some s =>
-      have hs := consumeCu_le e
+      have hs := consumeCu_range e
       have on : ∀ sha', match sha256FeedSlices cfg d o k (i + 1) s sha' with
-          | .ok (s', _) => s'.cu.toInt ≤ st.cu.toInt
+          | .ok (s', _) => s'.cu.toInt ≤ st.cu.toInt ∧ (0 ≤ st.cu.toInt → 0 ≤ s'.cu.toInt)
           | .error (r, s') => r = .outOfCompute → s'.cu.toInt ≤ 0 := fun sha' => by
         have := feed_units cfg d o k (i + 1) s sha'
         revert this
         cases sha256FeedSlices cfg d o k (i + 1) s sha' with
-        | ok p => exact fun h => Int.le_trans h hs
+        | ok p => exact fun h => ⟨Int.le_trans h.1 hs.1, fun _ => h.2 hs.2⟩
         | error p => exact id
       dsimp only
       by_cases h0 : (Sbpf.readU64LE d (o + i * 16 + 8) == 0) = true
@@ -142,7 +148,7 @@ theorem pays_mainnet (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (
   · refine Pays.charge fun s => ?_
     split
     · exact fun e => nomatch e
-    · exact Int.le_refl _
+    · exact .same rfl
   split
   · refine Pays.charge fun s => ?_
     split
@@ -159,28 +165,28 @@ theorem pays_mainnet (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (
     · exact stop rfl
     · split
       · exact fun e => nomatch e
-      · have h := consumeCu_le ‹consumeCu _ _ = some _›; exact h
+      · have h := consumeCu_range ‹consumeCu _ _ = some _›; exact ⟨h.1, fun _ => h.2⟩
   split
-  · exact Pays.charge fun s => Int.le_refl _
+  · exact Pays.charge fun s => .same rfl
   split
   · refine Pays.charge fun s => ?_
     split
     · exact fun e => nomatch e
     split
     · exact fun e => nomatch e
-    · exact Int.le_refl _
+    · exact .same rfl
   split
   · refine Pays.charge fun s => ?_
     generalize (if s.returnData.size.toUInt64 < st.getReg 2 then s.returnData.size.toUInt64 else st.getReg 2) = len
     split
-    · exact Int.le_refl _
+    · exact .same rfl
     split
     · exact stop rfl
     · split
       · exact fun e => nomatch e
       split
       · exact fun e => nomatch e
-      · have h := consumeCu_le ‹consumeCu _ _ = some _›; exact h
+      · have h := consumeCu_range ‹consumeCu _ _ = some _›; exact ⟨h.1, fun _ => h.2⟩
   split
   · split
     · exact fun e => nomatch e
@@ -204,20 +210,16 @@ theorem pays_mainnet (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (
         · exact f
   · exact pays_sysvars ..
 
-/-- **The built-in syscalls keep the meter honest.** -/
-theorem solanaBuiltin_units (c : SyscallCfg) : SyscallsMetered (solanaBuiltinSyscallHandler c) ∧ Cpi.SyscallsBroke (solanaBuiltinSyscallHandler c) := by
-  have key : ∀ hash st, Pays st (solanaBuiltinSyscallHandler c hash st) := by
-    intro hash st
-    unfold solanaBuiltinSyscallHandler
-    dsimp only
-    split
-    · exact fun e => nomatch e
-    repeat' (split; (refine Pays.charge fun s => ?_; repeat' split) <;> first | (exact fun e => nomatch e) | exact Int.le_refl _)
-    exact pays_mainnet ..
-  constructor <;> intro hash st st' e <;> have k := key hash st <;> rw [e] at k
-  · exact k
-  · exact k rfl
+/-- **The built-in syscalls keep the meter in order**: none gives units back or goes on with fewer than none, and one that stops the program because the units are gone
+    leaves none. -/
+theorem solanaBuiltin_pays (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (solanaBuiltinSyscallHandler c hash st) := by
+  unfold solanaBuiltinSyscallHandler
+  dsimp only
+  split
+  · exact fun e => nomatch e
+  repeat' (split; (refine Pays.charge fun s => ?_; repeat' split) <;> first | (exact fun e => nomatch e) | exact .same rfl)
+  exact pays_mainnet ..
 
-#trjitt_verify_axioms solanaBuiltin_units
+#trjitt_verify_axioms solanaBuiltin_pays
 
 end Trjitt.SvmSyscalls

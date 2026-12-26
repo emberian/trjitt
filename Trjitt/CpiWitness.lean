@@ -25,7 +25,7 @@ theorem call_x64 (arch : X64Arch) : ∃ (a : X64Adequacy.X64Abi) (m m' : X64Adeq
     StepN (X64.machine arch programs runtime (fun _ _ _ => X64HostOracle.memoryHost _ _ _ own_memory) 1 false a) k m m' ∧
     X64Adequacy.atCleanReturn a m'.1.1 ∧ X64.Shown a m' (.ok l) ∧ Done 988 l := by
   obtain ⟨vm, hrun, hd⟩ := guest_run
-  obtain ⟨a, m, wf, room, fits, quiet, C⟩ := X64.enter arch (programs false) (small_x64 false) (begins false (d := before) (cu := 2000) rfl)
+  obtain ⟨a, m, wf, room, fits, quiet, C⟩ := X64.enter arch (programs false) (small_x64 false) (begins false (d := before) (cu := 2000) rfl) (by decide)
   obtain ⟨k, m', -, h1, h2, h3, h4⟩ := cpi_image_x64 (setting_x64 arch) 1 false wf room fits (fun h => by rw [quiet] at h; cases h) (begins false rfl).start C units hrun
   exact ⟨a, m, m', k, .of vm, C, h1, h2, X64.shown_of h3 h4, hd⟩
 

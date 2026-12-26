@@ -43,14 +43,14 @@ theorem pkWord_of {m : GuestMem} {cfg : AgaveConfig} {X Y v : UInt64} {i : Nat}
 section Rounds
 
 variable {a : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout}
-  {L : X64Site} {top n : Nat} {st : PackedIrState} {ms : X64Arch.MachineState}
+  {L : X64Site} {top : Nat} {n : Int} {st : PackedIrState} {ms : X64Arch.MachineState}
   {b cb : CodeBuf} {offs : Array UInt32} {tid tl : UInt32} {bA bB : Sbpf.Reg} {oA oB : Nat → Int32}
   {av : Nat → UInt32} {X Y : UInt64}
 
 /-- The host at the fault stub of word `j`, all earlier words loaded. -/
 def WordFault (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (HL : HostLayout)
-    (L : X64Site) (top n : Nat) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide)
+    (L : X64Site) (top : Nat) (n : Int) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide)
     (img : ByteArray) (X Y : UInt64) (stub : Nat → Nat) (j : Nat) : Prop :=
   (∀ i, i < j → st.vm.mem.loadWithCfg cfg .b8 (pkAddr X Y i) = some (pkWord st.vm.mem cfg X Y i)) ∧
   st.vm.mem.loadWithCfg cfg .b8 (pkAddr X Y j) = none ∧

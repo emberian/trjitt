@@ -81,8 +81,8 @@ theorem lea10_bytes (b : CodeBuf) (cuT cuA : UInt8) (d : Fin 10) (r2 r3 : UInt8)
 
 /-- **`leaImm64` of the frame pointer**: a load of `r10` from the host frame and one `LEA`. -/
 theorem sim_lea10 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     {span cuT cuA r2 r3 : UInt8} {a0 a1 : UInt32} {d : Fin 10}
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -91,11 +91,11 @@ theorem sim_lea10 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     (hfund : ((decodeMacroCu cuT : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + decodeMacroCu cuT))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
     SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (decodeMacroCu cuT) n (st.vm.pc + (if span == 0 then 1 else span.toNat))
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   have hmf := MacroFixed.leaImm64 (vm := st.vm) 10 r2 a0 a1
   have hform := lea10_bytes b cuT cuA d r2 r3 a0 a1
   have guest := guest_macroFixed (sys := sys) hmf hcu hpc hcold hop hfund
@@ -141,29 +141,29 @@ theorem sim_lea10 (a : X64Arch) (base : Addr) {b cb : CodeBuf}
 
 /-- **A macro at the bytes `emitX64Op` appends for it.** -/
 theorem macro_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf}
-    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {bmax cuB : Nat}
-    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Nat} {ir : PackedIrProg}
+    {offs : Array UInt32} {tid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
+    {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
     {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState}
     (hop : MacroSlot (ir.getSlot st.vm.pc)) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hsrc : SrcOk a.profile.feat ms.1 st.vm 10)
     (hfund : ((opCuMax (ir.getSlot st.vm.pc) : Nat) : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + opCuMax (ir.getSlot st.vm.pc))) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb cb)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb cb)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs b.bytes.size) ms.1) :
     SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
       (opCuMax (ir.getSlot st.vm.pc)) n (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)
-      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb.bytes.size) := by
+      (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb.bytes.size) := by
   generalize hs : ir.getSlot st.vm.pc = op at hop hfund hrel ext ⊢
   have hc : opCuMax op = match op with | .macroOp _ _ ct _ _ _ _ _ _ _ => decodeMacroCu ct | _ => 0 := by
     cases hop <;> exact Nat.max_eq_left (by assumption)
   have done : ∀ {ct sp : UInt8}, opCuMax op = decodeMacroCu ct → op.slotSpan = (if sp == 0 then 1 else sp.toNat) →
       (∀ (_ : ((decodeMacroCu ct : Nat) : Int) ≤ st.vm.cu.toInt) (_ : X64Boundary ms.1 st (n + decodeMacroCu ct))
-        (_ : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb cb),
+        (_ : X64Ext (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb cb),
         SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms (decodeMacroCu ct) n
           (st.vm.pc + (if sp == 0 then 1 else sp.toNat))
-          (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) bmax cuB w0 w1 slow redirect).cb.bytes.size)) →
+          (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 slow redirect).cb.bytes.size)) →
       SpanStep a (QuietW a.profile.feat) base (finalizeX64CodeBuf cb offs tid).1 ir sys st ms (opCuMax op) n (st.vm.pc + op.slotSpan)
-        (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op bmax cuB w0 w1 slow redirect).cb.bytes.size) := fun e1 e2 h => by
+        (x64RemapOff cb offs (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc op paid cuB w0 w1 slow redirect).cb.bytes.size) := fun e1 e2 h => by
     rw [e1] at hfund hrel ⊢
     rw [e2]
     have := h hfund hrel (by rw [hs]; exact ext)

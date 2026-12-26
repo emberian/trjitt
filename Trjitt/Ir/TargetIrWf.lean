@@ -96,8 +96,13 @@ theorem targetConfigWf_forVersion (ver : Version) : TargetConfigWf (.forVersion 
 
 /-! ## 2. Syscall handlers -/
 
+/-- Units compiled code can count: never less than none, and far from the end of a signed word. A backend may keep the meter a few units
+    off and compare it later than each instruction. -/
+abbrev UnitsOk (vm : VmState) : Prop := 0 ≤ vm.cu.toInt ∧ vm.cu.toInt < 2 ^ 62
+
 /-- What compiled code relies on across a syscall. Compiled code caches the frame pointer and the address of the
-    rodata region and does not recheck the stack region, so a handler may change none of them. -/
+    rodata region and does not recheck the stack region, so a handler may change none of them. A handler that the units do not
+    suffice for halts, and does not go on with fewer than none. -/
 structure TargetSyscallWf (sys : SyscallHandler) : Prop where
   pcWf  : SyscallPcWf sys
   fp    : ∀ {hash st st'}, sys hash st = .cont st' → st'.getReg 10 = st.getReg 10
@@ -108,9 +113,10 @@ structure TargetSyscallWf (sys : SyscallHandler) : Prop where
             st'.mem.stack.vaddr = st.mem.stack.vaddr ∧
             st'.mem.stack.data.size = st.mem.stack.data.size ∧
             st'.mem.stack.writable = st.mem.stack.writable
+  units : ∀ {hash st st'}, sys hash st = .cont st' → UnitsOk st → UnitsOk st'
 
 theorem defaultSyscallHandler_targetWf : TargetSyscallWf defaultSyscallHandler :=
-  ⟨defaultSyscallHandler_pcWf, (fun h => nomatch h), (fun _ h => by cases h; rfl), (fun _ h => nomatch h), (fun h => nomatch h)⟩
+  ⟨defaultSyscallHandler_pcWf, (fun h => nomatch h), (fun _ h => by cases h; rfl), (fun _ h => nomatch h), (fun h => nomatch h), (fun h => nomatch h)⟩
 
 /-- The two outcomes agree on kind, exit code, `r0..r10` and the meter. -/
 def SameAnswer : StepOutcome → StepOutcome → Prop

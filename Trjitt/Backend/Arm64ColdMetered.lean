@@ -154,7 +154,7 @@ theorem metered_step (X : Setting ir plan H base fb) {st : PackedIrState} {i : N
         have hq := hf' q
         rw [show RegMacro.stopAt k _ _ _ _ st.vm.pc q = st.vm.pc + q by cases k <;> first | rfl | (cases hf; done)] at hq
         rw [← hq]
-        exact X64Native.cond_short q1 (by rw [e]; exact q2) q3 g
+        exact X64ColdMacro.cond_short q1 (by rw [e]; exact q2) q3 g
       · have := sim_macro (sys := sys) (env := coldEnv ir plan isl) (n := 0) base (b := b') (offs := (fin ir plan).2) hW.operands (by rw [hop]; exact hs) L1.size hpc L1.cold (by rw [hop]; exact hfund)
           (by rw [hop, Nat.zero_add]; exact L1.rel) w z (by rw [hop]; exact e) L1.at'
         rw [hop] at this; exact this

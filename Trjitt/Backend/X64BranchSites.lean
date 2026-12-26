@@ -896,11 +896,7 @@ theorem wf_emitLocalBranch {b : CodeBuf} (hw : CodeBufFixupsWf b) (cc : Option X
 theorem sliceOp_ja_bound {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Nat} {tk : EmitTasks}
     {b : CodeBuf} {off : Int16} (hlt : pc < env.endPc) (hop : ir.getSlot pc = .ja off) :
     sliceOp ir env pc cuCur tk b =
-      ⟨tk, emitLocalBranch
-        (if (env.blockMaxCu - min env.blockMaxCu (cuCur + 1) == 0) = true then b
-         else emitAlu64ri32 b .add x64Cu
-           (Int32.ofInt (env.blockMaxCu - min env.blockMaxCu (cuCur + 1) : Nat)))
-        none (resolveJumpTarget tk.targets (jumpTargetPc pc off))
+      ⟨tk, emitLocalBranch b none (resolveJumpTarget tk.targets (jumpTargetPc pc off))
         (boundOffset ⟨tk, b⟩ (resolveJumpTarget tk.targets (jumpTargetPc pc off)))⟩ := by
   unfold sliceOp
   rw [emitX64SliceBody.go]
@@ -915,10 +911,9 @@ theorem sliceOp_ja_bound {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Nat} {
 theorem sim_ja_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
     {ptid : UInt32} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {ms : X64Arch.MachineState} {off : Int16} {env : SliceEnv} {tk : EmitTasks} {cuCur : Nat}
-    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hend : st.vm.pc < env.endPc)
+    {n : Int} (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hend : st.vm.pc < env.endPc)
     (hcold : st.coldMidBlock = false) (hop : ir.getSlot st.vm.pc = .ja off)
-    (hrefund : env.blockMaxCu - min env.blockMaxCu (cuCur + 1) < 2 ^ 31)
-    (hrel : X64Boundary ms.1 st (env.blockMaxCu - min env.blockMaxCu (cuCur + 1) + 1))
+    (hrel : X64Boundary ms.1 st (n + 1))
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (sliceOp ir env st.vm.pc cuCur tk b).cb cb)
     (hsize : cb.bytes.size < 2 ^ 31)
@@ -934,7 +929,7 @@ theorem sim_ja_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Arra
     (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
     (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs b.bytes.size) ms.1) :
-    SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms 0
+    SlotStep a (Quiet a.profile.feat) base (finalizeX64CodeBuf cb offs ptid).1 ir sys st ms n
       (jumpTargetPc st.vm.pc off)
       (x64RemapOff cb offs
         offs[(resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off)).toNat]!.toNat) := by
@@ -943,31 +938,20 @@ theorem sim_ja_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Arra
   generalize resolveJumpTarget tk.targets (jumpTargetPc st.vm.pc off) = tid
     at ext htid hv hbound hj ⊢
   generalize boundOffset ⟨tk, b⟩ tid = target at ext hbound
-  generalize hb1 : (if (env.blockMaxCu - min env.blockMaxCu (cuCur + 1) == 0) = true then b
-      else emitAlu64ri32 b .add x64Cu
-        (Int32.ofInt (env.blockMaxCu - min env.blockMaxCu (cuCur + 1) : Nat))) = b1 at ext
-  have hpure : b1.fixups = b.fixups ∧ b.bytes.size ≤ b1.bytes.size := by
-    rw [← hb1]
-    split
-    · exact ⟨rfl, Nat.le_refl _⟩
-    · exact pure_alu64ri32 _ _ _ _
-  have hw1 : CodeBufFixupsWf b1 := hw.of_appendBytes hpure.1 hpure.2
   have hle := ext.bytes.1
   have h32 := wf.sizeLt
-  have hsz2 : b1.bytes.size + 2 ≤ (emitLocalBranch b1 none tid target).bytes.size := by
+  have hsz2 : b.bytes.size + 2 ≤ (emitLocalBranch b none tid target).bytes.size := by
     rw [emitLocalBranch_none]
     split
     · rw [emitBackEdge_size]; exact Nat.le_refl _
     · rw [emitJmpRelaxFixup_size]; omega
-  have ext1 : X64Ext b1 cb := (ext_emitLocalBranch b1 none tid target (by omega)).trans ext
-  have site := jmpSite_local (ptid := ptid) hw1 wf ext htid hv (fun hshort => by
+  have site := jmpSite_local (ptid := ptid) hw wf ext htid hv (fun hshort => by
     refine hbound (fun h0 => ?_)
     rw [h0] at hshort
     revert hshort
     simp [shortBackEdge])
-  refine sim_ja a base hcu hpc hcold hop hrefund hrel hw wf (by rw [hb1]; exact ext1)
-    (by rw [hb1]; exact site) hj himg ?_ hat
-  exact Nat.lt_of_le_of_lt (x64RemapOff_le_self _ _ _) (by omega)
+  exact sim_ja a base hcu hpc hcold hop hrel site hj himg
+    (Nat.lt_of_le_of_lt (x64RemapOff_le_self _ _ _) (by omega)) hat
 
 /-- **The block debit from the production call, with no site hypothesis**: `sim_header` at
     the header's emission, the out-of-compute landing identified as the remapped offset bound to
@@ -997,45 +981,6 @@ theorem sim_header_emitted (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : 
   exact sim_header a base cost hcost hw wf ext hsize (jccSite .l hw1 wf ext hooc hv) hj himg
     hrel hat
 
-/-- **A funded block prefix from the production calls**: `sim_block` with the debit's site
-    discharged. -/
-theorem sim_block_emitted (a : X64Arch) {E : Effect}
-    {I : PackedIrState → ZellicX86.State → Prop}
-    (hE : ∀ st s st' t, E st s st' t → I st s → I st' t)
-    (hQ : ∀ st s t, X64Frame a.profile.feat defaultZoneMap hotMask 0 s t → I st s → I st t)
-    {base : Addr} {frag : Frag} (hsim : SlotSim a E base frag)
-    {ir : PackedIrProg} {env : SliceEnv} {b cb : CodeBuf} {offs : Array UInt32}
-    {ptid ooc : UInt32} (sys : SyscallHandler) {pcEnd offEnd len n : Nat}
-    {st : PackedIrState} {ms : X64Arch.MachineState}
-    (cost : UInt32) (hcost : cost.toNat = n + len) (hcost31 : cost.toNat < 2 ^ 31)
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
-    (ext : X64Ext (emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc) cb)
-    (hsize : cb.bytes.size < 2 ^ 31)
-    (hooc : ooc.toNat < offs.size) (hv : ValidX64TargetOff cb offs[ooc.toNat]!.toNat)
-    (hj : x64RemapOff cb offs offs[ooc.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size)
-    (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
-    (lay : Laid frag ir env cb st.vm.pc
-      (emitJccRelaxFixup (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) .l ooc).bytes.size
-      pcEnd offEnd len)
-    (hcold : st.coldMidBlock = false)
-    (hfund : (cost.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
-    (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
-      (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hI : I st ms.1) :
-    ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat),
-      ContPath ir sys (fun q => frag ir env q (ir.getSlot q)) len st st' ∧
-      st'.vm.pc = pcEnd ∧ st'.coldMidBlock = false ∧
-      st'.vm.cu.toInt = st.vm.cu.toInt - len ∧
-      StepN a.machine k ms mt ∧ X64Boundary mt.1 st' n ∧
-      X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
-        (x64RemapOff cb offs offEnd) mt.1 ∧ I st' mt.1 := by
-  have hpure := pure_alu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)
-  have hw1 : CodeBufFixupsWf (emitAlu64ri32 b .sub x64Cu (Int32.ofUInt32 cost)) :=
-    hw.of_appendBytes hpure.1 hpure.2
-  exact sim_block a hE hQ hsim sys cost hcost hcost31 hw wf ext hsize
-    (jccSite .l hw1 wf ext hooc hv) hj himg lay hcold hfund hrel hat hI
-
 #trjitt_verify_axioms wf_of_ext_count
 #trjitt_verify_axioms emittedAt_ext
 #trjitt_verify_axioms pin_spec
@@ -1056,6 +1001,4 @@ theorem sim_block_emitted (a : X64Arch) {E : Effect}
 #trjitt_verify_axioms sliceOp_ja_bound
 #trjitt_verify_axioms sim_ja_emitted
 #trjitt_verify_axioms sim_header_emitted
-#trjitt_verify_axioms sim_block_emitted
-
 end Trjitt.Backend.X64BranchSites

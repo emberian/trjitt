@@ -46,7 +46,7 @@ structure Given (Ps : Array Prog) (prog : VerifiedProgram) (C : PathCode) (M : M
   data   : ∀ p P, C.data = some p → Ps[p]? = some P → DataAt P prog.cfg vm.mem
 
 theorem set_of_begins (H : Compiled Ps D paths text prog C) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm) : Set Ps prog C M vm := by
-  obtain ⟨he, hm, hs, hw, hr⟩ := S
+  obtain ⟨he, hm, -, hs, hw, hr⟩ := S
   obtain ⟨f2, f3, -, -⟩ := X64PlannerCover.lifted_stack H.verified
   have hz : stackLen = 262144 := by unfold stackLen; rfl
   exact { pc := he.pc, sane := ⟨he.regsWf, hm.stack, by rw [hs, f2, f3, hz], hw⟩, r10 := by rw [hr, f3]; decide, frames := he.frames, loaded := hG.loaded, mapped := hG.mapped, data := hG.data }
@@ -86,7 +86,7 @@ theorem x64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset)
   | quick => exact X64ProgramWitness.quick_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small e.symm #[] hcode arch hsys hwf fuel hP hmem hsize T pos hrun
 
 theorem set_of_begins_assuming {assumed : List Fact} (H : CompiledAssuming Ps D paths text prog C assumed) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm) : Set Ps prog C M vm := by
-  obtain ⟨he, hm, hs, hw, hr⟩ := S
+  obtain ⟨he, hm, -, hs, hw, hr⟩ := S
   obtain ⟨f2, f3, -, -⟩ := X64PlannerCover.lifted_stack H.verified
   have hz : stackLen = 262144 := by unfold stackLen; rfl
   exact { pc := he.pc, sane := ⟨he.regsWf, hm.stack, by rw [hs, f2, f3, hz], hw⟩, r10 := by rw [hr, f3]; decide, frames := he.frames, loaded := hG.loaded, mapped := hG.mapped, data := hG.data }

@@ -1,7 +1,7 @@
 import Trjitt.Backend.Arm64ColdPlaced
 import Trjitt.Backend.Arm64ColdParts
 import Trjitt.Backend.Arm64PureOoc
-import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64GuestFacts
 
 /-!
 # Underfunded blocks of a compiled ARM64 program
@@ -285,7 +285,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
     obtain ⟨n', u4, r4, ho⟩ := Leaving.halts X hcode L.caller g0 h3
     exact (show Go u3 _ from ⟨n', u4, r4, code, vm, hr, by rcases hcode with rfl | rfl | rfl <;> decide, ho⟩).lift
   obtain ⟨k2, u, r2', code, vm, hr, ho⟩ := go
-  obtain ⟨vm', hd, al⟩ := X64ColdBroke.fated_of_replay hW.operands hW.noGaps _ (Nat.le_refl _) hq hu ⟨rfl, L.cold, L.cold⟩ hpc (by omega) (by have := L.size; omega) Gu.valid Gu.cacheless hr
+  obtain ⟨vm', hd, al⟩ := X64ColdMacro.fated_of_replay hW.operands hW.noGaps _ (Nat.le_refl _) hq hu ⟨rfl, L.cold, L.cold⟩ hpc (by omega) (by have := L.size; omega) Gu.valid Gu.cacheless hr
   refine .inl ⟨code, vm', hd, k + k2, (u, m.2), ?_, (stepN_oracle H m.2 run).trans r2', Failed.alike ho al⟩
   rcases Nat.eq_zero_or_pos (k + k2) with h0 | h0
   · have := (stepN_oracle H m.2 run).trans r2'

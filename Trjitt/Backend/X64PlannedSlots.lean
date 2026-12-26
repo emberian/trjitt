@@ -13,11 +13,12 @@ namespace Trjitt.Backend.X64PlannedCover
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64Emit Trjitt.Backend.X64EmitOps Trjitt.Backend.FrameGuest Trjitt.Backend.X64ReturnSites
-open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ProgramSim Trjitt.Backend.ColdOp
+open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64ProgramSim Trjitt.Backend.ColdOp
 open Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64PlannedSlices
 open Trjitt.Backend.MachPlanWindowProofs (branches)
 open Trjitt.Backend.X64Xmm (SlotRule HeadRule SliceRule Told covers_spec maskOf framesOf guardList)
 open Trjitt.Backend.X64Safe (fastOf)
+open Trjitt.Backend.X64ColdBroke (runTakes runTakes_yes takes_any)
 
 variable {ir : PackedIrProg}
 
@@ -151,7 +152,7 @@ theorem plain_slot (wf : TargetIrWf ir) {xmm : X64Xmm.Plan} {q : Nat} (hq : q < 
 theorem span_of (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) : (ir.getSlot q).slotStride = (ir.getSlot q).slotSpan := by
   have hw := wf.operands q hq
   cases ir.getSlot q with
-  | macroOp k sp => exact X64Native.span_eq k sp _ _ _ _ _ _ _ _
+  | macroOp k sp => exact X64ColdMacro.span_eq k sp _ _ _ _ _ _ _ _
   | _ => rfl
 
 /-! ## 2. The vector plan at a slot -/

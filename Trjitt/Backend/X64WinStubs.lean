@@ -72,7 +72,7 @@ structure ResolverOk (prof : Profile) (env : HostEnv) (ir : PackedIrProg) (plan 
 theorem resolver_ok (h : DriverFits ir plan) (prof : Profile) {env : HostEnv} (hlen : (compileX64 ir plan).code.size ≤ env.code.len)
     {wr : Bool} (hq : flagOf (sSyscall ir (drvInp plan)) wr = true) : ResolverOk prof env ir plan wr := by
   obtain ⟨b, L⟩ := compiled_resolver h hq
-  have hk : resolverNo wr < 20 := by cases wr <;> decide
+  have hk : resolverNo wr < 21 := by cases wr <;> decide
   have e : (resolverId (drvTargets ir (drvInp plan)) wr).toNat = ir.numSlots + resolverNo wr := by
     have := fixed_toNat ir (drvInp plan) (fixedIds_lt h) hk
     cases wr <;> exact this
@@ -132,7 +132,7 @@ theorem compiled_probe (h : DriverFits ir plan) (prof : Profile) {env : HostEnv}
   have hsz := U.size
   have gv := U.grew
   have keep := U.keep
-  have ev : sharedNext (.window g.winSlot g.writable g.span) tid u =
+  have ev : sharedNext ir (drvInp plan) (.window g.winSlot g.writable g.span) tid u =
       emitProbe (u.markTargetHere tid) g.winSlot g.writable g.span := rfl
   rw [ev] at L hsm hsz gv keep
   have hsk : (u.markTargetHere tid).targets.skip = 0 := by rw [markTargetHere_targets]; exact U.skip

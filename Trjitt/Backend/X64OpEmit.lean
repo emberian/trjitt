@@ -22,7 +22,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64OpSimTrap
@@ -305,7 +304,7 @@ theorem rsbPcTable_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (tabl
   rw [hPd, dispatchItems_split]
   simp only [List.append_assoc, List.cons_append, List.nil_append]
 
-theorem callxSite_emits (b : CodeBuf) (reg : Sbpf.Reg) (pc32 stub : UInt32) (refund : Nat) :
+theorem callxSite_emits (b : CodeBuf) (reg : Sbpf.Reg) (pc32 stub : UInt32) (refund : Int) :
     Emits b (emitCallFixup (if refund == 0 then emitMov32ri (emitLoadGuestReg b rdx reg) rcx pc32
         else emitAlu64ri32 (emitMov32ri (emitLoadGuestReg b rdx reg) rcx pc32) .add x64Cu (Int32.ofInt refund)) stub)
       (callxSite reg pc32 refund stub) := by
@@ -315,12 +314,12 @@ theorem callxSite_emits (b : CodeBuf) (reg : Sbpf.Reg) (pc32 stub : UInt32) (ref
 
 theorem callxStub_emits (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : FixedTargets) :
     Emits b (emitX64CallxStub b step maxD tv ns t)
-      (callxStub step maxD tv ns t.directDepthFault t.pcTable t.coldMidShared t.epilogueCommon) := by
+      (callxStub step maxD tv ns t.directDepthFault t.pcTable t.coldMidShared t.epilogueTested) := by
   have h1 : ∀ c : CodeBuf, Emits c (emitX64CalleeFrame 5 step (emitMov64rm (emitX64TargetCheck (emitAlu64rr (emitImm64Compact
         (emitShift64imm (emitX64TargetCheck (emitAlu64rr (emitImm64Compact (emitJccFixup (emitAlu64ri32 (emitMov64rm c rax rsp
-          (frameOffCallDepth + 8)) .cmp rax maxD) .ae t.directDepthFault) rax tv) .sub rdx rax) .ae t.epilogueCommon) .shr rdx 3)
-            rax ns) .cmp rdx rax) .b t.epilogueCommon) rax rsp (frameOffCallDepth + 8)))
-      (callxChecks maxD tv ns t.directDepthFault t.epilogueCommon ++ (.ins (mov64rm rax rsp 48) :: calleeItems 5 step)) := by
+          (frameOffCallDepth + 8)) .cmp rax maxD) .ae t.directDepthFault) rax tv) .sub rdx rax) .ae t.epilogueTested) .shr rdx 3)
+            rax ns) .cmp rdx rax) .b t.epilogueTested) rax rsp (frameOffCallDepth + 8)))
+      (callxChecks maxD tv ns t.directDepthFault t.epilogueTested ++ (.ins (mov64rm rax rsp 48) :: calleeItems 5 step)) := by
     intro c
     unfold emitX64CalleeFrame emitX64TargetCheck
     simp only [heldRegs_at, List.foldl_cons, List.foldl_nil]

@@ -1,12 +1,12 @@
 import Trjitt.Backend.X64ColdCost
-import Trjitt.Backend.X64ColdBroke
+import Trjitt.Backend.X64ColdTakes
 import Trjitt.Backend.X64ExitLabels
 
 /-!
 # How much each cold phase appends
 
-`Grown c s t`: at most `c` bytes of code, and nothing queued. `run_sizes` bounds what a run adds to the pool, `desc_grown` what an
-out-of-compute descriptor writes when the pool takes its block, and the `grown_` lemmas the shared code, each from any state.
+`Grown c s t`: at most `c` bytes of code, and nothing queued. `run_sizes` bounds what a run adds to the pool, `deopt_grown` what a queued
+replay writes when the pool takes its slice, and the `grown_` lemmas the shared code, each from any state.
 -/
 
 namespace Trjitt.Backend.X64ColdFits
@@ -18,9 +18,7 @@ open Trjitt.Backend Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64CodeBuf
 open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdStepper
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs
 open Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal Trjitt.Backend.ColdOp
-open Trjitt.Backend.X64ColdOoc (PureDesc) 
 open Trjitt.Backend.X64ColdBroke (runTakes runTakes_yes takes_any)
-open Trjitt.Backend.X64ColdCompiled (bytes_size)
 
 set_option maxHeartbeats 2000000
 set_option maxRecDepth 8192
@@ -111,15 +109,6 @@ theorem grown_code (s : EmitState) (f : CodeBuf → CodeBuf) {c : Nat} (h : Cost
   ⟨by rw [withCb_cb]; exact h.le, by rw [withCb_tasks], by rw [withCb_tasks], by rw [withCb_tasks], by rw [withCb_tasks],
     by rw [withCb_tasks], by rw [withCb_tasks]⟩
 
-/-- The two labels of an unpacking entry, and the code behind them. -/
-theorem grown_unpack (s : EmitState) (t w : UInt32) (f : CodeBuf → CodeBuf) {c k : Nat} (h : Costs (unpackCode s.cb) (f (unpackCode s.cb)) c)
-    (hk : c + 256 ≤ k) : Grown k s ((unpackColdArgs s t w).withCb f) := by
-  have e : unpackColdArgs s t w = ((s.markTargetHere t).withCb unpackCode).markTargetHere w := rfl
-  rw [e]
-  have h1 := (grown_label s t unpackCode (c := 256) (by unfold unpackCode; exact Costs.mono inferInstance (by decide))).1
-  have ec : ((s.markTargetHere t).withCb unpackCode).cb = unpackCode s.cb := by rw [withCb_cb, markTargetHere_cb]
-  exact (h1.trans (grown_label _ w f (by rw [ec]; exact h)).1).mono (by omega)
-
 theorem grown_mark (s : EmitState) (tid : UInt32) : Grown 0 s (s.markTargetHere tid) := by
   have h := (grown_label s tid id (Costs.refl _)).1
   rcases hm : s.markTargetHere tid with ⟨tk, b⟩
@@ -132,54 +121,6 @@ theorem grown_foldl {α : Type} (f : EmitState → α → EmitState) {c : Nat} (
     obtain ⟨h1, h2⟩ := grown_foldl f hf l (f s a)
     obtain ⟨h3, h4⟩ := hf s a
     exact ⟨(h3.trans h1).mono (by rw [List.length_cons, Nat.mul_add]; omega), h2.trans h4⟩
-
-/-! ## The descriptors -/
-
-/-- A descriptor the emitter writes as one transfer: a pure block, or one whose words the pool takes. -/
-def descOk (ir : PackedIrProg) (d : ColdOocBlockDesc) : Bool :=
-  decide (d.blockMaxCu.toNat ≤ 1) || isPureFixedSlotOocBlock ir d.startPc.toNat d.endPc.toNat ||
-    runTakes ir d.startPc.toNat d.endPc.toNat d.blockMaxCu.toNat
-
-/-- The slots the descriptors run over, two more for each. -/
-def descSpan (ds : Array ColdOocBlockDesc) : Nat → Nat
-  | 0 => 0
-  | j + 1 => descSpan ds j + (ds[j]!.endPc.toNat - ds[j]!.startPc.toNat + 2)
-
-theorem desc_grown (ir : PackedIrProg) (info : MachPlan) (s : EmitState) (d : ColdOocBlockDesc) (tgt : UInt32) (h : descOk ir d = true) :
-    Grown 96 s (emitX64ColdOocDesc ir info s d tgt) ∧
-      (emitX64ColdOocDesc ir info s d tgt).coldRawPool.words.size ≤ s.coldRawPool.words.size + 16 * (d.endPc.toNat - d.startPc.toNat + 2) ∧
-      (emitX64ColdOocDesc ir info s d tgt).coldRawPool.refs.size ≤ s.coldRawPool.refs.size + 6 * (d.endPc.toNat - d.startPc.toNat + 2) := by
-  unfold emitX64ColdOocDesc
-  dsimp only
-  have gm := grown_mark s tgt
-  have pm := (mark_tasks s tgt).2.2.2.2.2
-  split
-  · obtain ⟨g1, g2⟩ := grown_label s tgt (fun b => emitColdTransfer b d.startPc d.blockMaxCu s.targets.oocPureShared s.targets.oocPureWide)
-      (costs_transfer _ _ _ _ _)
-    refine ⟨g1.mono (by decide), ?_, ?_⟩ <;> rw [g2] <;> omega
-  · rename_i hc
-    have hok : runTakes ir d.startPc.toNat d.endPc.toNat d.blockMaxCu.toNat = true := by
-      unfold descOk at h
-      rcases Bool.or_eq_true _ _ ▸ h with h | h
-      · exact absurd h hc
-      · exact h
-    rw [← pm]
-    generalize s.markTargetHere tgt = m at gm
-    rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
-    have hok' := takes_any crp (runTakes_yes hok).2
-    simp only [EmitState.appendColdRun, (runTakes_yes hok).1, EmitState.offerColdRun, appendAt_eq, hok', ↓reduceIte]
-    obtain ⟨r1, r2⟩ := run_sizes ir d.endPc.toNat d.blockMaxCu.toNat (d.endPc.toNat - d.startPc.toNat + 1) crp d.startPc.toNat 0
-    refine ⟨?_, ?_, ?_⟩
-    · refine Grown.mono (c := 0 + 96) (k := 96) (gm.trans ⟨?_, rfl, rfl, rfl, rfl, rfl, rfl⟩) (by decide)
-      have c1 : Costs cb (emitMov32ri cb rax crp.refs.size.toUInt32) _ := inferInstance
-      have c2 := costs_transfer (emitMov32ri cb rax crp.refs.size.toUInt32) d.startPc d.blockMaxCu s.targets.coldOocStepShared s.targets.oocStepWide
-      have := c1.le; have := c2.le
-      show (emitColdTransfer _ _ _ _ _).bytes.size ≤ cb.bytes.size + 96
-      omega
-    · show (crp.appendRun ir _ _ _).1.words.size ≤ crp.words.size + _
-      exact Nat.le_trans r1 (by omega)
-    · show (crp.appendRun ir _ _ _).1.refs.size ≤ crp.refs.size + _
-      exact Nat.le_trans r2 (by omega)
 
 /-! ## The phases, from any state -/
 
@@ -198,9 +139,12 @@ theorem grown_overrun : Grown 256 st (overrunPhase ir inp st) := by
 
 theorem grown_epilogue : Grown 1024 st (epiloguePhase ir inp st) := (grown_label st _ _ (costs_epilogue _)).1
 
-theorem grown_faultShared : Grown 1024 st (faultSharedPhase ir inp st) := (grown_label st _ _ (costs_faultShared _ _)).1
+theorem grown_faultShared : Grown 1024 st (faultSharedPhase ir inp st) := (grown_label st _ _ (costs_faultShared _ _ _)).1
 
-theorem grown_oocPure : Grown 2048 st (oocPurePhase ir inp st) := grown_unpack st _ _ _ (costs_oocPure _ _) (by decide)
+theorem grown_tested : Grown 64 st (testedPhase ir inp st) :=
+  (grown_label st _ _ (by unfold emitEpilogueTest; exact Costs.mono inferInstance (by decide))).1
+
+theorem grown_oocPure : Grown 256 st (oocPurePhase ir inp st) := (grown_label st _ _ (costs_oocExit _)).1
 
 theorem grown_refresh : Grown 4096 st (refreshPhase ir inp st) := (grown_label st _ _ (costs_refresh _ _ _ _ _ _ _)).1
 
@@ -212,15 +156,10 @@ theorem grown_store : Grown 20480 st (storePhase ir inp st) :=
   (grown_label st _ _ (.mk (Nat.le_trans (costs_translate _ _ _ _ _).le
     (by have := (costs_extFast true st.cb (frameOffCtx + 16)).le; omega)))).1
 
-theorem grown_runEntry : Grown 1024 st (runEntryPhase ir inp st) := by
+theorem grown_runEntry : Grown 256 st (runEntryPhase ir inp st) := by
   unfold runEntryPhase
   split
-  · have h1 := grown_unpack st (drvTargets ir inp).coldOocStepShared (drvTargets ir inp).oocStepWide
-      (fun b => emitX64ColdOocEntry b (drvTargets ir inp).coldStepCore) (costs_oocEntry _ _) (k := 512) (by decide)
-    have h2 := (grown_label ((unpackColdArgs st (drvTargets ir inp).coldOocStepShared (drvTargets ir inp).oocStepWide).withCb
-      fun b => emitX64ColdOocEntry b (drvTargets ir inp).coldStepCore) (drvTargets ir inp).coldDeoptStepShared
-      (fun b => emitX64ColdDeoptEntry b (drvTargets ir inp).coldStepCore) (costs_deoptEntry _ _)).1
-    exact (h1.trans h2).mono (by decide)
+  · exact (grown_label st _ _ (costs_deoptEntry _ _)).1
   · exact (Grown.refl _).mono (by decide)
 
 /-- The depth-fault pad behind the shared stubs. -/
@@ -318,7 +257,7 @@ theorem costs_callxStub (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : 
 
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :
-    Grown 1920 st (sharedNext key tid st) ∧ (sharedNext key tid st).coldRawPool = st.coldRawPool := by
+    Grown 1920 st (sharedNext ir inp key tid st) ∧ (sharedNext ir inp key tid st).coldRawPool = st.coldRawPool := by
   unfold sharedNext
   have hm : Grown 0 st (st.markTargetHere tid) ∧ (st.markTargetHere tid).coldRawPool = st.coldRawPool :=
     ⟨grown_mark st tid, (mark_tasks st tid).2.2.2.2.2⟩
@@ -370,16 +309,28 @@ theorem grown_extStore : Grown 24576 st (extStorePhase ir inp st) := by
 
 /-! ### Queued replays -/
 
-/-- A replay the driver writes as one transfer: an ordinary slice the pool takes to its end, with no vector register to restore. -/
+/-- A task the driver writes as one transfer: a second look at the meter, or the replay of an ordinary slice the pool takes to its end, with
+    no vector register to restore. -/
 def taskOk (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) : Bool :=
-  linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (runTakes ir t.startPc.toNat t.endPc.toNat 0 &&
-    ((X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).repair.isEmpty))
+  t.look.isSome || (linearDeoptEnd ir t.startPc.toNat t.endPc.toNat == t.endPc.toNat && (runTakes ir t.startPc.toNat t.endPc.toNat 0 &&
+    ((X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).invalidate == 0 && (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat).repair.isEmpty)))
 
 theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
     Grown 256 st (deoptNext ir inp t st) ∧
       (deoptNext ir inp t st).coldRawPool.words.size ≤ st.coldRawPool.words.size + 16 * (t.endPc.toNat - t.startPc.toNat + 1) ∧
       (deoptNext ir inp t st).coldRawPool.refs.size ≤ st.coldRawPool.refs.size + 6 * (t.endPc.toNat - t.startPc.toNat + 1) := by
-  simp only [taskOk, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at h
+  cases hk : t.look with
+  | some mark =>
+    have e : deoptNext ir inp t st = (st.markTargetHere t.targetId).withCb fun b =>
+        emitJmpRelaxFixup (emitJccRelaxFixup (emitAlu64ri32 b .cmp x64Cu mark) .l (drvTargets ir inp).oocPureShared) t.rejoinTgt := by
+      unfold deoptNext; simp only [hk]; rfl
+    obtain ⟨g1, g2⟩ := grown_label st t.targetId (fun b =>
+        emitJmpRelaxFixup (emitJccRelaxFixup (emitAlu64ri32 b .cmp x64Cu mark) .l (drvTargets ir inp).oocPureShared) t.rejoinTgt)
+      (c := 256) (Costs.mono inferInstance (by decide))
+    rw [e, g2]
+    exact ⟨g1, by omega, by omega⟩
+  | none =>
+  simp only [taskOk, hk, Option.isSome_none, Bool.false_or, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at h
   obtain ⟨h2, h3, h4, h5⟩ := h
   have hrep : ∀ s : EmitState, repairReplay s (X64Xmm.hint (drvXmm ir inp) t.startPc.toNat) = s := fun s => by
     unfold repairReplay clearWindows; rw [h4, h5]; rfl
@@ -387,15 +338,15 @@ theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
   obtain ⟨m, g1, g2, em⟩ : ∃ m : EmitState, Grown 64 st m ∧ m.coldRawPool = st.coldRawPool ∧ st.markTargetHere t.targetId = m :=
     ⟨_, (grown_mark _ _).mono (by decide), (mark_tasks _ _).2.2.2.2.2, rfl⟩
   have eN : deoptNext ir inp t st = ((m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).1.withCb fun b =>
-      emitColdTransfer (emitMov32ri b rax (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.1) t.startPc
-        (if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat) else 0)
-        (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt := by
+      emitDeoptTransfer (emitMov32ri b rax (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.1) t.startPc
+        (t.paid - t.cuConsumedBefore.toNat)
+        (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt := by
     have hc : (m.appendColdRun ir t.startPc.toNat t.endPc.toNat 0).2.2 = true := by
       rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
       simp only [EmitState.appendColdRun, (runTakes_yes h3).1, ↓reduceIte]
       exact takes_any crp (runTakes_yes h3).2
     unfold deoptNext
-    simp only [h2, hrep, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
+    simp only [hk, h2, hrep, ↓reduceIte, beq_self_eq_true, Id.run, em, hc]
     rfl
   rw [eN]
   clear eN em
@@ -405,15 +356,13 @@ theorem deopt_grown (t : ColdDeoptTask) (h : taskOk ir inp t = true) :
   rcases m with ⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩
   obtain ⟨r1, r2⟩ := run_sizes ir t.endPc.toNat 0 (t.endPc.toNat - t.startPc.toNat + 1) crp t.startPc.toNat 0
   refine ⟨?_, r1, r2⟩
-  have hcall : ∀ (b : CodeBuf) (pc cu x y : UInt32), Costs b (emitColdTransfer b pc cu x y true) 64 := fun b pc cu x y => by
-    unfold emitColdTransfer; simp only [↓reduceIte]; exact Costs.mono inferInstance (by decide)
   have k0 : Grown 0 (⟨⟨T, o, fd, f, x, cd, ss, crp, wl, ws⟩, cb⟩ : EmitState)
       ⟨⟨T, o, fd, f, x, cd, ss, (crp.appendRun ir t.startPc.toNat t.endPc.toNat 0).1, wl, ws⟩, cb⟩ := ⟨Nat.le_refl _, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have k1 : ∀ (s : EmitState) (r cu : UInt32), Grown 128 s (s.withCb fun b => emitColdTransfer (emitMov32ri b rax r) t.startPc cu
-      (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true) := fun s r cu => grown_code _ _ (.mk (by
+  have k1 : ∀ (s : EmitState) (r : UInt32) (cu : Int), Grown 128 s (s.withCb fun b => emitDeoptTransfer (emitMov32ri b rax r) t.startPc cu
+      (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore) := fun s r cu => grown_code _ _ (.mk (by
     have c1 : Costs s.cb (emitMov32ri s.cb rax r) _ := inferInstance
     have := c1.le
-    have := (hcall (emitMov32ri s.cb rax r) t.startPc cu (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore).le
+    have := (costs_deoptTransfer (emitMov32ri s.cb rax r) t.startPc cu (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore).le
     omega))
   have k2 : ∀ (s : EmitState), Grown 16 s (s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt) := fun s => grown_code _ _ inferInstance
   exact ((g1.trans k0).trans ((k1 _ _ _).trans (k2 _))).mono (by decide)

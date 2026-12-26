@@ -130,6 +130,13 @@ structure FrontAt (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : Syscal
   tlIn    : off tl < img.size
   loads   : X64OpSimSlow.LoadsAt arch H cfg img (off tl)
 
+/-- What stands around the label `T` a system call goes to: behind it a look at the meter, and 9 bytes in front of it the way out for a
+    guest that cannot pay, which drops the return address first. -/
+structure LookAt (img : ByteArray) (off : UInt32 → Nat) (T : Nat) (ooc : UInt32) : Prop where
+  test : ItemsAt img off T [.ins (test64rr x64Cu x64Cu), .ins (jccRel8 .s (Int8.ofInt (-((14 : Nat) : Int))))]
+  room : 9 ≤ T
+  out  : ItemsAt img off (T - 9) [.ins (alu64ri32 .add rsp 8), .rel [0xE9#8] ooc]
+
 section
 
 variable {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -225,13 +232,13 @@ variable {arch : X64Arch} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
   {st : PackedIrState} {off : UInt32 → Nat} {sys : SyscallHandler}
 
 /-- The registers at the gate. -/
-def arrivedGprs (a : X64Abi) (g : Gprs) (q refund : Nat) (hash pc32 : UInt32) : Gprs :=
+def arrivedGprs (a : X64Abi) (g : Gprs) (q : Nat) (refund : Int) (hash pc32 : UInt32) : Gprs :=
   { g with
     rax := hash.toBitVec.setWidth 64, rcx := pc32.toBitVec.setWidth 64
     r15 := g.r15 + (Int32.ofInt refund).toBitVec.signExtend 64
     rsp := a.stackBase.add (q + 16) }
 
-theorem arrived_get {g : Gprs} {q refund : Nat} {hash pc32 : UInt32} {r : X64Reg} (h1 : ¬ r = rax) (h2 : ¬ r = rcx) (h3 : ¬ r = rsp)
+theorem arrived_get {g : Gprs} {q : Nat} {refund : Int} {hash pc32 : UInt32} {r : X64Reg} (h1 : ¬ r = rax) (h2 : ¬ r = rcx) (h3 : ¬ r = rsp)
     (h4 : ¬ r = r15) : (arrivedGprs a g q refund hash pc32).get r = g.get r := by
   have e : arrivedGprs a g q refund hash pc32 = (((g.set rax (hash.toBitVec.setWidth 64)).set rcx (pc32.toBitVec.setWidth 64)).set r15
       (g.r15 + (Int32.ofInt refund).toBitVec.signExtend 64)).set rsp (a.stackBase.add (q + 16)) := rfl
@@ -342,7 +349,7 @@ private theorem syscallDone_rebased {HL HL' : HostLayout} {kR : Nat} {o : StepOu
     rw [d9 d hd', hspB, hsp0, addr_add_add]
     exact keep_word hwf hkeep (q + 24 + d) (by omega) (by omega) (Or.inl (by omega))
 
-private theorem between_rebased {HL HL' : HostLayout} {q kS refund : Nat} {s0 s4 s0' : State}
+private theorem between_rebased {HL HL' : HostLayout} {q kS : Nat} {refund : Int} {s0 s4 s0' : State}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hHL : LayoutOf a HL)
@@ -468,11 +475,11 @@ set_option maxRecDepth 8192 in
 set_option maxHeartbeats 1500000 in
 /-- **A system call from the gate on.** `s0` is the call site and `s3` the gate's first instruction. -/
 theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {q F kS kR refund : Nat} {s0 s3 : State} {T X w : BitVec 64}
+    {HL : HostLayout} {q F kS kR : Nat} {refund : Int} {s0 s3 : State} {T X w : BitVec 64}
     {hash pc32 refresh epi l s tl : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
+    (hrefund : refund.natAbs < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
     (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
     (hcu : ¬ st.vm.cu ≤ 0)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
@@ -565,9 +572,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       cu := by
         rw [g4 r15 (by decide)]
         show s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64 = _
-        have hc : s0.cpu.gpr.r15 = st.vm.cu.toBitVec - BitVec.ofNat 64 (refund + 1) := h.rel.1.2
-        rw [hc, sext_ofInt_nat refund hrefund, Trjitt.Backend.Arm64OpSim.cu_refund_step st.vm.cu refund, BitVec.sub_add_cancel]
-        rfl
+        exact h.paid hrefund
       rsp := g4 rsp (by decide) }
     have E := probeEntry_of_arrival hwf hroom himg hkR h hHL hgm hsp A
     have hE4 := h4.env z
@@ -711,7 +716,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       (fun f hf => facts4 f (frameWords_sub f hf))
 
 /-- The frame and the context at a syscall site. -/
-theorem site_words {HL : HostLayout} {kS n : Nat} {s0 : State} (hwf : AbiWf a) (hroom : StackRoom a cfg)
+theorem site_words {HL : HostLayout} {kS : Nat} {n : Int} {s0 : State} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st n s0)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0) :
     ∃ q, s0.cpu.gpr.get rsp = a.stackBase.add (q + 24) ∧ q + 24 + 264 ≤ a.stackDepth ∧
@@ -744,10 +749,10 @@ theorem site_words {HL : HostLayout} {kS n : Nat} {s0 : State} (hwf : AbiWf a) (
 /-- **A system call from any site that has the hash in `eax` and its pc in `rcx`**, `s0` being the state the site's
     code starts from and `s2` the `call` itself. -/
 theorem syscall_from {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {kS k3 refund : Nat} {s0 : State} {hash pc32 tramp refresh epi l s tl : UInt32}
+    {HL : HostLayout} {kS k3 : Nat} {refund : Int} {s0 : State} {hash pc32 tramp ooc refresh epi l s tl : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
+    (hrefund : refund.natAbs < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
     (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
     (hcu : ¬ st.vm.cu ≤ 0)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
@@ -760,7 +765,7 @@ theorem syscall_from {H : HostCallContract ver arch.profile (oracleEnv a) sys}
         rax := hash.toBitVec.setWidth 64, rcx := pc32.toBitVec.setWidth 64
         r15 := s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64 } FF))
     (hcall : CodeBuf.SliceAt img k3 ((callRel32 (rel32Disp (k3 + 5) (off tramp))).map byteToU8))
-    (FR : FrontAt arch H cfg img off (off tramp) bias refresh epi l s tl)
+    (LK : LookAt img off (off tramp) ooc) (FR : FrontAt arch H cfg img off (off tramp + 5) bias refresh epi l s tl)
     (hkR : k3 + 5 < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
@@ -773,8 +778,27 @@ theorem syscall_from {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   refine X64Arch.OReachSide.trans ((oreach_of_execReach H (hin z hH)) _) ?_
   rintro s2 _ ⟨h2, rfl⟩
   refine X64Arch.OReachSide.trans ((oreach_of_execReach H (sysCall_arrive z h2 (by kclear) hsp rfl
-    (Nat.lt_of_le_of_lt (Nat.le_add_right _ _) FR.lt) hcall)) _) ?_
+    (by have := FR.lt; omega) hcall)) _) ?_
+  rintro s3' _ ⟨h3', rfl⟩
+  -- the guest can pay
+  have hT := LK.test
+  simp only [ItemsAt] at hT
+  obtain ⟨t1, t2, -⟩ := hT
+  have e3 : (test64rr x64Cu x64Cu).length = 3 := rfl
+  have hmsb : (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64).msb = false := by
+    rw [h.paid hrefund, BitVec.msb_eq_toInt]
+    have h1 : 0 < st.vm.cu.toInt := Int64.lt_iff_toInt_lt.mp (Int64.not_le.mp hcu)
+    have h2 := st.vm.cu.toInt_lt
+    have e1 : (1 : Int64).toInt = 1 := by decide
+    have e2 : (st.vm.cu - 1).toBitVec.toInt = st.vm.cu.toInt - 1 := by
+      show (st.vm.cu - 1).toInt = _
+      rw [Int64.toInt_sub, e1, Int.bmod_eq_of_le (by omega) (by omega)]
+    rw [e2]; exact decide_eq_false (by omega)
+  refine X64Arch.OReachSide.trans ((oreach_of_execReach H (ExecReach.of_steps (h3'.testJs8_back z x64Cu 14 (by decide)
+    (by rw [e3]; have := LK.room; omega) (by rw [e3]; have := FR.lt; omega) t1 t2))) _) ?_
   rintro s3 _ ⟨h3, rfl⟩
+  rw [e3] at h3
+  replace h3 := h3.cast (k' := off tramp + 5) (ite_eq_right fun e => Bool.false_ne_true (hmsb.symm.trans e)) rfl fun _ hf => hf
   exact front_run hwf hroom himg hrefund hbias hpc hkeeps hgap hmem hcu h hHL hgm hsv htr hsp hp1 rfl rfl hX h3 FR hkR hrf hepi hemR hemE
 
 /-- **`callSyscall`, the whole call over the oracle machine.** From between slots at a syscall
@@ -783,10 +807,10 @@ theorem syscall_from {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     returns to the call site, between slots again, or unwinds to the C caller with the
     handler's exit code. -/
 theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sys}
-    {HL : HostLayout} {kS refund : Nat} {s0 : State} {hash pc32 tramp refresh epi l s tl : UInt32}
+    {HL : HostLayout} {kS : Nat} {refund : Int} {s0 : State} {hash pc32 tramp ooc refresh epi l s tl : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
+    (hrefund : refund.natAbs < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
     (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
     (hcu : ¬ st.vm.cu ≤ 0)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
@@ -795,7 +819,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (FR : FrontAt arch H cfg img off (off tramp) bias refresh epi l s tl)
+    (LK : LookAt img off (off tramp) ooc) (FR : FrontAt arch H cfg img off (off tramp + 5) bias refresh epi l s tl)
     (hkR : kS + itemsLen (sysSiteItems hash pc32 refund tramp) < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
@@ -810,7 +834,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
       kS + itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) + (mov32ri rax hash).length +
         (mov32ri rcx pc32).length + 5 := by unfold sysSiteItems; klen
   rw [e5] at hkR ⊢
-  refine syscall_from hwf hroom himg hrefund hbias hpc hkeeps hgap hmem hcu h hHL hgm hsv htr (fun {q FF} z hH => ?_) c4 FR hkR hrf hepi hemR hemE
+  refine syscall_from hwf hroom himg hrefund hbias hpc hkeeps hgap hmem hcu h hHL hgm hsv htr (fun {q FF} z hH => ?_) c4 LK FR hkR hrf hepi hemR hemE
   have h0 := CS.start (lo := q) (c := true) z h.rip hH
   kruns h0.optAdd z _ x64Cu _ (optRefund_zero refund) c1 => s1 h1
   krun h1.mov32ri z rax hash c2 => s2 h2

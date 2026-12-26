@@ -117,10 +117,10 @@ static void generate(unsigned version, int callx) {
 }
 
 /* The run ended as the interpreter's did: the same kind of end at the same place, units, stack, and r0 where it ended well. */
+/* Out of units, an image answers for the code and the meter: place and memory mean nothing then. */
 static int same_end(const struct end *want, int64_t rc, const TrjittNativeCtx *s, const uint8_t *stack) {
     return rc >= 0 && rc == (int64_t)s->exit_code && s->exit_code == (uint32_t)want->code && s->cu == (int64_t)want->cu &&
-           s->halt_pc == want->pc && (want->code != TRJITT_HOST_EXIT_OK || s->regs[0] == want->r[0]) &&
-           !memcmp(stack, want->stack, sizeof want->stack);
+           (want->code == TRJITT_HOST_EXIT_OOC || (s->halt_pc == want->pc && !memcmp(stack, want->stack, sizeof want->stack))) && (want->code != TRJITT_HOST_EXIT_OK || s->regs[0] == want->r[0]);
 }
 
 /* `same_end` tells each part of an end from the others: above all, one failure from another. */
@@ -130,9 +130,11 @@ static int check_same_end(void) {
     TrjittNativeCtx s = {.exit_code = TRJITT_HOST_EXIT_OOC, .halt_pc = 7};
     int ok = same_end(&want, 1, &s, stack) && !same_end(&want, -10, &s, stack) && !same_end(&want, 0, &s, stack);
     s.exit_code = TRJITT_HOST_EXIT_CALL_DEPTH; ok = ok && !same_end(&want, 4, &s, stack); s.exit_code = TRJITT_HOST_EXIT_OOC;
-    s.halt_pc = 8; ok = ok && !same_end(&want, 1, &s, stack); s.halt_pc = 7;
+    s.halt_pc = 8; ok = ok && same_end(&want, 1, &s, stack); s.halt_pc = 7;
     s.cu = 1; ok = ok && !same_end(&want, 1, &s, stack); s.cu = 0;
-    stack[sizeof stack - 1] = 1; ok = ok && !same_end(&want, 1, &s, stack); stack[sizeof stack - 1] = 0;
+    want.code = 4; s.exit_code = 4; ok = ok && same_end(&want, 4, &s, stack);
+    s.halt_pc = 8; ok = ok && !same_end(&want, 4, &s, stack); s.halt_pc = 7;
+    stack[sizeof stack - 1] = 1; ok = ok && !same_end(&want, 4, &s, stack); stack[sizeof stack - 1] = 0;
     want.code = 0; s.exit_code = 0; s.regs[0] = 1; return ok && !same_end(&want, 0, &s, stack);
 }
 

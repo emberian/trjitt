@@ -18,10 +18,9 @@ Closes Zen 5 binary-size bloat and `direct_mapping` (`10 × 1 MB`) window-guard 
    - Skips all 4 redundant flat-region probes, enforces a 64-bit wrap guard (`vaddr + (span - 1)`),
      enforces `ext_regions_ptr != NULL` and `(!writable) || ((flags & 3) == 1)` (WRITABLE and NOT COW!),
      and returns `rax = host_ptr + (vaddr - vm_addr)` directly for caching into `rdx`/`rcx` (`x64Win0`/`x64Win1`)!
-2. **`emitX64ColdOocEntry` / `emitX64ColdDeoptEntry` / `emitX64ColdStepperCore`:**
+2. **`emitX64ColdStepperCore`** (`X64Emit.emitDeoptEntry` in front of it):
    - Single per-program compact Zen 5 interpreter loop executing canonical 8-byte `ColdOp64` words
-     from `.cold_raw_pool`, replacing per-block native OOC clones (10-byte stub per OOC block!) and
-     per-slice native cold deopt clones (12–15-byte stub per guarded slice!).
+     from `.cold_raw_pool`, replacing per-slice native cold deopt clones (12–15-byte stub per guarded slice!).
    - Uses symbolic `CodeBuf` integer target IDs (`emitJmpFixup`/`emitJccFixup`/`emitLeaRipFixup`),
      working cleanly with both non-shrinking `applyX64Rel32Fixups` and 2-pass `finalizeX64CodeBuf`.
 -/
@@ -259,19 +258,6 @@ def emitX64RsbCallPcTableSeq (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
     bytes1.set! (jmpOff + 1) (Int8.ofInt jmpDelta).toUInt8
   emitJmpReg b rdx
 
-/-- Both entries receive EAX = stream offset. OOC arrives by JMP and
-    restores the entry debit. Deopt arrives by CALL and keeps a refund. -/
-def emitX64ColdOocEntry (b : CodeBuf) (coldStepCoreTgt : UInt32) : CodeBuf :=
-  let b := emitAlu64rr b .add x64Cu rcx
-  let b := emitAlu32rr b .xor rcx rcx
-  emitJmpFixup (emitPush64 b rcx) coldStepCoreTgt
-
-def emitX64ColdDeoptEntry (b : CodeBuf) (coldStepCoreTgt : UInt32) : CodeBuf :=
-  let b := emitMov32rr b rcx rdx
-  let b := emitShift32imm b .shr rcx 22
-  let b := emitAlu32ri32 b .and rdx 0x3fffff
-  emitJmpFixup b coldStepCoreTgt
-
 /-- Entry stub for `coldMidShared` (entered via `CALL rdx` from `.callReg` or mid-block call).
     Reads `(poolByteOff, startPc)` from callee `[rsp + 16/24]`, pushes mode marker `1` (`MIDBLOCK`),
     zeroes `rcx` (`refundRem = 0`), and jumps directly to `coldStepCore`. -/
@@ -508,7 +494,23 @@ def emitX64ColdMemAndEndianCases (st : CodeBuf × Array UInt32)
       let b := emitMov64rr b rdx rax                 -- preserved across `translateLoad` for `fault_vaddr`!
       let b := emitMov32ri b rcx w.bytes.toUInt32
       let b := emitMov32ri b r14 w.bytes.toUInt32    -- preserved across `translateLoad` for `fault_len`!
+      -- In `DEOPT` mode (`r8 > 1`), temporarily restore `r9` (`refundRem`) onto `r15` so
+      -- `EXT_REGION_LAZY_READ` inside `translateLoad` observes exact guest `ctx.cu`.
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePreOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .add x64Cu r9
+      let afterPreOff := b.bytes.size
+      let preDelta : Int := (afterPreOff : Int) - ((jbePreOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePreOff + 1) (Int8.ofInt preDelta).toUInt8
       let b := emitCallFixup b translateLoad
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePostOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .sub x64Cu r9
+      let afterPostOff := b.bytes.size
+      let postDelta : Int := (afterPostOff : Int) - ((jbePostOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePostOff + 1) (Int8.ofInt postDelta).toUInt8
       let b := emitTest64rr b rax rax
       let b := emitJccFixup b .e lblTrapAvLoad
       match w with

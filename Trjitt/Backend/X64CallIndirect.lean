@@ -24,7 +24,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## `callReg`, assembled -/
@@ -73,7 +72,7 @@ section
 
 variable {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : AgaveConfig}
   {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
-  {k n : Nat} {st : PackedIrState} {s : State} {off : UInt32 → Nat}
+  {k : Nat} {n : Int} {st : PackedIrState} {s : State} {off : UInt32 → Nat}
 
 theorem hostRegOf_lt {r : Sbpf.Reg} (h : r.toNat < 10) : hostRegOf r = hostReg ⟨r.toNat, h⟩ := by
   unfold hostRegOf
@@ -120,7 +119,7 @@ theorem items_inside {k' : Nat} {r b : X64Reg} {d : Int32} (h : CodeBuf.SliceAt 
 
 /-- **From the callee's frame to its first instruction**: the lookup of the slot in `rdx` and the dispatch. `kR` is where the callee
     returns to, `s0` the state between two slots before the call. -/
-theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR refund tgt K q : Nat} {s0 s4 : State} {g : Gprs}
+theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR tgt K q : Nat} {refund : Int} {s0 s4 : State} {g : Gprs}
     {table coldMid : UInt32} {e : BitVec 32} {x y : BitVec 64} (hkd : kd = .indirect ∨ kd = .mid)
     (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
@@ -135,7 +134,7 @@ theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR refund tgt K
       (indirectFrame a g q kR a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase
         ((x64CallFrameStep ver cfg).toBitVec.signExtend 64)) s4)
     (gregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
-    (grdx : g.rdx = BitVec.ofNat 64 tgt) (gcu : g.r15 = s0.cpu.gpr.get x64Cu + BitVec.ofNat 64 refund)
+    (grdx : g.rdx = BitVec.ofNat 64 tgt) (gcu : g.r15 = s0.cpu.gpr.get x64Cu + BitVec.ofInt 64 refund)
     (grbp : g.rbp = s0.cpu.gpr.get x64FrameTop)
     (hcode : ItemsAt img off kL (lookupItems table ++ dispatchItems coldMid))
     (hentry : PcEntry img (off table) tgt e)
@@ -172,7 +171,7 @@ theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR refund tgt K
   have land : ∀ (kT : Nat) (g' : Gprs) (F : List Fact) (s6 : State),
       CS a (q - 8) (q + 112) false s0 kT g' F s6 →
       (∀ i : Fin 10, g'.get (hostReg i) = s0.cpu.gpr.get (hostReg i)) →
-      g'.get x64Cu = s0.cpu.gpr.get x64Cu + BitVec.ofNat 64 refund →
+      g'.get x64Cu = s0.cpu.gpr.get x64Cu + BitVec.ofInt 64 refund →
       g'.get x64FrameTop = s0.cpu.gpr.get x64FrameTop + (callFrameBump ver cfg).toBitVec →
       g'.get rsp = a.stackBase.add q →
       (∀ f ∈ indirectFrame a g q kR
@@ -252,7 +251,7 @@ theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR refund tgt K
 /-- **A call out of the middle of a block**, behind its checks, in the shared stepper. `s0` is between slots with the block's debit
     `refund` still out; `s3` is at the frame sequence, with the call depth in `rax`, the slot in `rdx` and the debit given back. The run
     ends at the callee's first slot, or at the shared cold entry, one guest frame deeper. -/
-theorem callTail_called {ir : PackedIrProg} {kd : CallKind} {kS kC refund tgt K q : Nat} {s0 s3 : State} {g : Gprs}
+theorem callTail_called {ir : PackedIrProg} {kd : CallKind} {kS kC tgt K q : Nat} {refund : Int} {s0 s3 : State} {g : Gprs}
     {table coldMid : UInt32} {e : BitVec 32} (hkd : kd = .indirect ∨ kd = .mid)
     (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
@@ -265,7 +264,7 @@ theorem callTail_called {ir : PackedIrProg} {kd : CallKind} {kS kC refund tgt K 
     (h3 : CS a (q - 8) (q + 112) false s0 kC g (callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size)
       (st.vm.getReg 10).toBitVec a.frameBase) s3)
     (gregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i)) (grax : g.rax = BitVec.ofNat 64 st.vm.frames.size)
-    (grdx : g.rdx = BitVec.ofNat 64 tgt) (gcu : g.r15 = s0.cpu.gpr.get x64Cu + BitVec.ofNat 64 refund)
+    (grdx : g.rdx = BitVec.ofNat 64 tgt) (gcu : g.r15 = s0.cpu.gpr.get x64Cu + BitVec.ofInt 64 refund)
     (grbp : g.rbp = s0.cpu.gpr.get x64FrameTop) (grsp : g.rsp = a.stackBase.add (q + 112))
     (hcode : ItemsAt img off kC (callTailItems (x64CallFrameStep ver cfg) table coldMid))
     (hentry : PcEntry img (off table) tgt e)
@@ -296,7 +295,7 @@ theorem callTail_called {ir : PackedIrProg} {kd : CallKind} {kS kC refund tgt K 
     htt hct hret hmid hth
 
 /-- A run that only moved scratch registers keeps the exit site. -/
-theorem exitSite_of_run {vm : VmState} {refund p lo hi kE : Nat} {c : Bool} {s0 : State} {g : Gprs}
+theorem exitSite_of_run {vm : VmState} {refund : Int} {p lo hi kE : Nat} {c : Bool} {s0 : State} {g : Gprs}
     {F : List Fact} (hwf : AbiWf a) (h0 : ExitSite prof a img vm refund p s0) (hhi : hi ≤ p)
     (hc : CS a lo hi c s0 kE g F s)
     (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
@@ -326,13 +325,13 @@ theorem exitSite_of_run {vm : VmState} {refund p lo hi kE : Nat} {c : Bool} {s0 
 
 /-- **An indirect call, call depth and target in range.** The site and the shared stub run to the callee's first slot (a leader), or to
     the shared cold entry (any other slot), one guest frame deeper. `hentry` is the layout's fact about the pc table. -/
-theorem callx_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
+theorem callx_called {ir : PackedIrProg} {kS tgt K : Nat} {refund : Int} {s0 : State}
     {reg : Sbpf.Reg} {pc32 stub depthFault table coldMid epi : UInt32} {e : BitVec 32}
     (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
-    (hrefund : refund < 2 ^ 31) (hslots : ir.numSlots < 2 ^ 31) (hreg : reg.toNat < 11)
+    (hrefund : refund.natAbs < 2 ^ 31) (hslots : ir.numSlots < 2 ^ 31) (hreg : reg.toNat < 11)
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hlo : ¬ st.vm.getReg reg < cfg.textVaddr)
@@ -368,7 +367,7 @@ theorem callx_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
   have h0 := CS.start (lo := q - 8) (c := false) z h.rip hH
   refine ExecReach.trans (callxSite_run (v := st.vm.getReg reg) z h0 (by omega) hsp (by unfold callerHeader; kmem)
     (h.guestReg hreg) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
-  rw [sext_ofInt_nat refund hrefund] at h1
+  rw [sext_ofInt refund hrefund] at h1
   refine ExecReach.trans (callxChecks_run (q := q) (v := st.vm.getReg reg) (d := BitVec.ofNat 64 st.vm.frames.size) z h1 rfl rfl
     (by unfold callerHeader; kmem) hdf hepi (items_inside cload) cchk) fun s2 h2 => ?_
   rw [ite_eq_right (by rw [maxDepth_sext _ hmax, hdn]; omega),
@@ -382,25 +381,26 @@ theorem callx_called {ir : PackedIrProg} {kS refund tgt K : Nat} {s0 : State}
     rfl rfl rfl cland hentry hleader htt hct (fun _ => hret) (fun hx => by cases hx) hth
 
 /-- **An indirect call that halts**: with the call depth used up the C caller sees `callDepthExceeded`, with a target below the text or past
-    the last slot `invalidCallTarget`. -/
-theorem callx_fault {kS refund : Nat} {s0 : State} {reg : Sbpf.Reg} {nslots : UInt64}
-    {pc32 stub depthFault table coldMid epi : UInt32} {step : Int32} {bE : CodeBuf}
+    the last slot `invalidCallTarget`. Behind either stands the tested epilogue: a guest that could only pay for the call with the `β` units
+    the meter does not have is reported to have run out. -/
+theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {nslots : UInt64}
+    {pc32 stub depthFault table coldMid tested ooc epi : UInt32} {step : Int32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
-    (hmax : cfg.maxCallDepth < 2 ^ 31) (hrefund : refund < 2 ^ 31) (hreg : reg.toNat < 11)
-    (hpc : st.vm.pc = pc32.toNat)
-    (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
+    (hmax : cfg.maxCallDepth < 2 ^ 31) (hrefund : refund.natAbs < 2 ^ 31) (hreg : reg.toNat < 11)
+    (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62) (hpc : st.vm.pc = pc32.toNat)
+    (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + β + 1) s0)
     (hsite : ItemsAt img off kS (callxSite reg pc32 refund stub))
     (hstub : ItemsAt img off (off stub) (callxStub step (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int))
-      cfg.textVaddr nslots depthFault table coldMid epi))
-    (hpad : ItemsAt img off (off depthFault) (depthFaultItems epi))
-    (hst : off stub < img.size) (hdf : off depthFault < img.size) (hepi : off epi < img.size)
-    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi))
+      cfg.textVaddr nslots depthFault table coldMid tested))
+    (hpad : ItemsAt img off (off depthFault) (depthFaultItems tested))
+    (hst : off stub < img.size) (hdf : off depthFault < img.size) (hT : TestedEpiAt img off tested ooc epi bE)
     (hbad : st.vm.frames.size + 1 ≥ cfg.maxCallDepth ∨
       st.vm.getReg reg < cfg.textVaddr ∨
       nslots.toNat ≤ (st.vm.getReg reg - cfg.textVaddr).toNat / 8) :
-    ExecReach prof s0 (HaltRel a
-      (if st.vm.frames.size + 1 ≥ cfg.maxCallDepth then .callDepthExceeded else .invalidCallTarget)
-      { st.vm with cu := st.vm.cu - 1 }) := by
+    ExecReach prof s0 (if 0 ≤ st.vm.cu.toInt - 1 - β
+      then HaltRel a (if st.vm.frames.size + 1 ≥ cfg.maxCallDepth then .callDepthExceeded else .invalidCallTarget)
+        { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) }
+      else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
   obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
   obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hwf hroom
   have hroom' := hroom
@@ -430,16 +430,19 @@ theorem callx_fault {kS refund : Nat} {s0 : State} {reg : Sbpf.Reg} {nslots : UI
   have h0 := CS.start (lo := q + 104) (c := false) z h.rip hH
   refine ExecReach.trans (callxSite_run (v := st.vm.getReg reg) z h0 (Nat.le_refl _) hsp2 (by unfold callerHeader; kmem)
     (h.guestReg hreg) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
-  rw [sext_ofInt_nat refund hrefund] at h1
+  rw [sext_ofInt refund hrefund] at h1
   refine ExecReach.trans (callxChecks_run (q := q) (v := st.vm.getReg reg) (d := BitVec.ofNat 64 st.vm.frames.size) z h1 rfl rfl
-    (by unfold callerHeader; kmem) hdf hepi (items_inside cload) cchk) fun s2 h2 => ?_
+    (by unfold callerHeader; kmem) hdf hT.testedIn (items_inside cload) cchk) fun s2 h2 => ?_
   rw [maxDepth_sext _ hmax, hdn] at h2
   have keep : ∀ (u v w y : BitVec 64) (i : Fin 10),
-      ({ s0.cpu.gpr with rax := u, rcx := v, rdx := w, rsp := y, r15 := s0.cpu.gpr.r15 + BitVec.ofNat 64 refund } : Gprs).get (hostReg i) =
+      ({ s0.cpu.gpr with rax := u, rcx := v, rdx := w, rsp := y, r15 := s0.cpu.gpr.r15 + BitVec.ofInt 64 refund } : Gprs).get (hostReg i) =
         s0.cpu.gpr.get (hostReg i) := by
     intro u v w y i
     match i with
     | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
+  have hcu : s0.cpu.gpr.r15 + BitVec.ofInt 64 refund = BitVec.ofInt 64 (st.vm.cu.toInt - 1 - β) := by
+    rw [show s0.cpu.gpr.r15 = _ from h.rel.1.2, show st.vm.cu.toInt - 1 - β = st.vm.cu.toInt - (1 + β) by omega,
+      ← meter_back st.vm.cu refund (1 + β), show refund + (1 + β) = refund + β + 1 by omega]
   by_cases hdep : st.vm.frames.size + 1 ≥ cfg.maxCallDepth
   · rw [ite_eq_left hdep]
     rw [ite_eq_left (by omega)] at h2
@@ -447,16 +450,16 @@ theorem callx_fault {kS refund : Nat} {s0 : State} {reg : Sbpf.Reg} {nslots : UI
     obtain ⟨d1, d2, d3, -⟩ := hpad
     krun h2.addri z rsp 8 d1 => s3 h3
     krun h3.mov32ri z rax _ d2 => s4 h4
-    krun h4.jmp z (off epi) hepi d3 => s5 h5
+    krun h4.jmp z (off tested) hT.testedIn d3 => s5 h5
     have esp : a.stackBase.add (q + 104) + (8 : Int32).toBitVec.signExtend 64 = s0.cpu.gpr.rsp := by
       rw [show (8 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 8 by decide +kernel]; exact (addr_add_add _ _ _).trans hsp2.symm
-    exact ExecReach.of_steps (epilogue_haltRel prof a img bE (off epi) _ _ (q + 112) s5 hwf hemE
-      h5.rip (epilogueEntry_of_run hwf x (Nat.le_refl _) h5 (keep _ _ _ _) rfl esp ⟨fun _ => rfl, fun he => by cases he⟩ hpc64))
+    exact epilogueTested_haltRel (vm := { st.vm with cu := st.vm.cu - 1 }) hwf x (Nat.le_refl _) h5 (keep _ _ _ _) esp hcu ⟨by omega, by omega⟩
+      ⟨fun _ => rfl, fun he => by cases he⟩ hpc64 hT
   · rw [ite_eq_right hdep]
     rw [ite_eq_right (by omega), ite_eq_left (hbad.resolve_left hdep)] at h2
     obtain ⟨y, h2⟩ := h2
-    exact ExecReach.of_steps (epilogue_haltRel prof a img bE (off epi) _ _ (q + 112) s2 hwf hemE
-      h2.rip (epilogueEntry_of_run hwf x (Nat.le_refl _) h2 (keep _ _ _ _) rfl hsp2.symm ⟨fun _ => rfl, fun he => by cases he⟩ hpc64))
+    exact epilogueTested_haltRel (vm := { st.vm with cu := st.vm.cu - 1 }) hwf x (Nat.le_refl _) h2 (keep _ _ _ _) hsp2.symm hcu ⟨by omega, by omega⟩
+      ⟨fun _ => rfl, fun he => by cases he⟩ hpc64 hT
 
 end
 

@@ -24,7 +24,7 @@ set_option maxHeartbeats 2000000
 set_option maxRecDepth 8192
 set_option linter.unusedSimpArgs false
 
-attribute [local irreducible] sHot sDeopt sOoc sMid sShared sExit sFault sOverrun sEpilogue sFaultShared sOocPure
+attribute [local irreducible] sHot sDeopt sMid sDoors sShared sExit sFault sOverrun sTested sOocPure sEpilogue sFaultShared
   sRefresh sLoad sStore sSyscall sExtLoad sExtStore sRunEntry sMidEntry sCore sFaultTable sPool sEnd hotStart hot
 
 section Front
@@ -35,9 +35,9 @@ theorem owes_front : Owes inp.headers.size (hotStart ir inp) (sShared ir inp) :=
 by
   have h1 : Owes inp.headers.size (hotStart ir inp) (sHot ir inp) := by unfold sHot; exact owes_hot ir inp _
   have h2 : Owes 0 (sHot ir inp) (sDeopt ir inp) := by unfold sDeopt; exact owes_deopt ir inp _
-  have h3 : Owes 0 (sDeopt ir inp) (sOoc ir inp inp.info.coldOocDescs.size) := by unfold sOoc; exact owes_ooc ir inp _ _
-  have h4 : Owes 0 (sOoc ir inp inp.info.coldOocDescs.size) (sMid ir inp).1 := by unfold sMid; exact owes_mid ir inp _
-  have h5 : Owes 0 (sMid ir inp).1 (sShared ir inp) := by unfold sShared; exact owes_shared ir inp _
+  have h3 : Owes 0 (sDeopt ir inp) (sMid ir inp).1 := by unfold sMid; exact owes_mid ir inp _
+  have h4 : Owes 0 (sMid ir inp).1 (sDoors ir inp).1 := by unfold sDoors; exact owes_doors ir inp _
+  have h5 : Owes 0 (sDoors ir inp).1 (sShared ir inp) := by unfold sShared; exact owes_shared ir inp _
   exact (((h1.after h2).after h3).after h4).after h5
 
 /-- A loop of stubs adds a byte or more for each and no id. -/
@@ -62,7 +62,7 @@ theorem exitNext_pay (s : EmitState) (e : ExitStubTask) :
   rw [withCb_cb, markTargetHere_cb]
   have : Big s.cb (emitJmpFixup (emitAlu32rr (emitMov32ri (if e.cuRefund == 0 then s.cb
     else emitAlu64ri32 s.cb .add x64Cu (Int32.ofUInt32 e.cuRefund)) rcx e.haltPc) .xor rax rax)
-    (drvTargets ir inp).epilogueCommon) := inferInstance
+    (drvTargets ir inp).epilogueTested) := inferInstance
   exact Nat.le_trans (by omega) this.le
 
 theorem faultNext_pay (s : EmitState) (f : FaultStubTask) :
@@ -79,19 +79,19 @@ theorem faultNext_pay (s : EmitState) (f : FaultStubTask) :
 /-- The pending stubs pay with their code. -/
 theorem ids_fault (hfit : fixedIds ir inp + inp.headers.size < 0xFFFFFFFF) :
     (sFault ir inp).targetOffs.size ≤
-      fixedIds ir inp + inp.headers.size + (sFault ir inp).cb.bytes.size := by
+      fixedIds ir inp + 2 * inp.headers.size + (sFault ir inp).cb.bytes.size := by
   have h1 := owes_hot_pro ir inp inp.headers.size
   have h2 : Owes 0 (sHot ir inp) (sShared ir inp) := by
     have a : Owes 0 (sHot ir inp) (sDeopt ir inp) := by unfold sDeopt; exact owes_deopt ir inp _
-    have b : Owes 0 (sDeopt ir inp) (sOoc ir inp inp.info.coldOocDescs.size) := by unfold sOoc; exact owes_ooc ir inp _ _
-    have c : Owes 0 (sOoc ir inp inp.info.coldOocDescs.size) (sMid ir inp).1 := by unfold sMid; exact owes_mid ir inp _
-    have d : Owes 0 (sMid ir inp).1 (sShared ir inp) := by unfold sShared; exact owes_shared ir inp _
+    have b : Owes 0 (sDeopt ir inp) (sMid ir inp).1 := by unfold sMid; exact owes_mid ir inp _
+    have c : Owes 0 (sMid ir inp).1 (sDoors ir inp).1 := by unfold sDoors; exact owes_doors ir inp _
+    have d : Owes 0 (sDoors ir inp).1 (sShared ir inp) := by unfold sShared; exact owes_shared ir inp _
     exact ((a.after b).after c).after d
   have h2l := h2.le
   have hcnt : (drvPro ir inp).2 ≤ X64DirectPro.countProIds (drvPro ir inp).1 inp.headers inp.headers.size := X64DirectPro.buildDirectProMap_count_le ir inp.headers (fixedIds ir inp) hfit
-  have h0 : (hotStart ir inp).targetOffs.size = fixedIds ir inp + (drvPro ir inp).2 := by
-    unfold hotStart proBound
-    change (Array.replicate (fixedIds ir inp + (drvPro ir inp).2) (0 : UInt32)).size = _
+  have h0 : (hotStart ir inp).targetOffs.size = fixedIds ir inp + (drvPro ir inp).2 + inp.headers.size := by
+    unfold hotStart doorBound proBound
+    change (Array.replicate (fixedIds ir inp + (drvPro ir inp).2 + inp.headers.size) (0 : UInt32)).size = _
     exact Array.size_replicate
   have eX : sExit ir inp = (sShared ir inp).exitStubs.toList.foldl (fun s e => exitNext ir inp e s) (sShared ir inp) := by
     unfold sExit exitPhase; rw [Array.foldl_toList]

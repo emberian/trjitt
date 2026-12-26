@@ -155,7 +155,7 @@ theorem addr_run {X : Act} {src : Sbpf.Reg} {disp : Int32} {e : Addr} {k o : Nat
 
 /-- **From the block to the helper.** -/
 theorem site_call {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List Byte}
-    {off H T F n : Nat} (hsrc : src.toNat < 11)
+    {off H T F : Nat} {n : Int} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg prof.feat env HL L top st s) (hrel : X64Boundary s st n)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
@@ -387,7 +387,7 @@ theorem Back.memInv {HL' : HostLayout} {off' : Nat} {va : UInt64} {res : BitVec 
 
 /-- **Landing of a translated access**: `test; jne; add rsp, 8`. The block state is back, with the
     pointer in `rax`. -/
-theorem site_hit {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {va : UInt64}
+theorem site_hit {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List Byte} {va : UInt64}
     {res : BitVec 64} {s' : State}
     (hI : MemInv ver cfg prof.feat env HL L top st s) (hrel : X64Boundary s st n)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)
@@ -451,7 +451,7 @@ theorem site_hit {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {v
 /-- **The miss path**: `test; jne; pop rax; mov rcx, [rsp + 8]; mov [rcx + 0xF8], rax; jmp`. The
     host stands at the fault stub with the block state back and the faulting address in
     `ctx.fault_vaddr`. -/
-theorem site_miss {HL' : HostLayout} {off H T F n : Nat} {hd tail : List Byte} {va : UInt64}
+theorem site_miss {HL' : HostLayout} {off H T F : Nat} {n : Int} {hd tail : List Byte} {va : UInt64}
     {s' : State}
     (hI : MemInv ver cfg prof.feat env HL L top st s) (hrel : X64Boundary s st n)
     (hhi : s.cpu.gpr.get rsp = Addr.add env.stack.base hi) (hroom : helperRoom ≤ hi) (hle : hi ≤ top)

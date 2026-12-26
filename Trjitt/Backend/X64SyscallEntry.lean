@@ -23,7 +23,6 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 open Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64CallKit
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## `callSyscall`, assembled over the oracle machine -/
@@ -97,13 +96,13 @@ theorem SysAt.of_cs {q k : Nat} {s0 s : State} {g : Gprs} {F : List Fact} (z : R
   ⟨h.env z, h.wrote.mono fun _ => zone_sysW, h.gpr, h.rip, h.df, h.held⟩
 
 /-- **What the callback finds** satisfies the contract's syscall entry, at the callback. -/
-theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T X : BitVec 64}
+theorem sysEntry_of_in {q kR kH : Nat} {refund : Int} {s0 s : State} {hash : UInt32} {T X : BitVec 64}
     {pcv : BitVec 64} {HL : HostLayout} {k : Nat} {g' : Gprs}
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk k st (refund + 1) s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth)
     (hal : (a.stackBase.toNat + (q + 24)) % 16 = 0)
-    (hrefund : refund < 2 ^ 31)
+    (hrefund : refund.natAbs < 2 ^ 31)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
@@ -173,9 +172,7 @@ theorem sysEntry_of_in {q kR kH refund : Nat} {s0 s : State} {hash : UInt32} {T 
         ((get_r14 _).symm.trans (hr ⟨9, by decide⟩))
     · exact fact (.w64 (.ctx 80) (st.vm.getReg 10).toBitVec) (by kmem)
   · refine (fact (.w64 (.ctx 0x58) _) (by kmem)).trans ?_
-    have hcu : s0.cpu.gpr.r15 = st.vm.cu.toBitVec - BitVec.ofNat 64 (refund + 1) := h.rel.1.2
-    rw [hcu, sext_ofInt_nat refund hrefund, cu_refund_step st.vm.cu refund, BitVec.sub_add_cancel]
-    rfl
+    exact h.paid hrefund
   · obtain ⟨n1, n2, n3⟩ := X64HostOracle.mappedBytes_not_scratch hgm (envOk_of_hostEnv hwf henv) hx
     refine hw.frame.read x fun hz => ?_
     have n1' : ¬ (a.ctx.toNat ≤ x.toNat ∧ x.toNat < a.ctx.toNat + 0x68) := n1

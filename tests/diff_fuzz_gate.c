@@ -1222,7 +1222,7 @@ static ExecSummary run_jit_prog(const TrjittHostProgram *prog, const FuzzProg *p
 }
 
 static DiffKind compare_outcomes(const FuzzProg *p, const ExecSummary *ref, const ExecWorld *rw,
-                            const ExecSummary *got, const ExecWorld *gw,
+                            const ExecSummary *got, const ExecWorld *gw, int exact,
                             char *why, size_t why_cap) {
     if (got->exit_code == UINT32_MAX || ref->exit_code == UINT32_MAX) {
         snprintf(why, why_cap, "host error rc got=%" PRId64 " ref=%" PRId64, got->cu, ref->cu);
@@ -1237,6 +1237,12 @@ static DiffKind compare_outcomes(const FuzzProg *p, const ExecSummary *ref, cons
         snprintf(why, why_cap, "cu got=%" PRId64 " ref=%" PRId64 " (exit=%u)",
                  got->cu, ref->cu, got->exit_code);
         return DIFF_CU;
+    }
+    /* An image that runs out of units answers for the code, the meter and its system calls. An interpreter (`exact`) for everything. */
+    if (!exact && ref->exit_code == TRJITT_HOST_EXIT_OOC) {
+        if (got->transcript == ref->transcript) return DIFF_NONE;
+        snprintf(why, why_cap, "syscall transcript got=0x%" PRIx64 " ref=0x%" PRIx64 " (out of units)", got->transcript, ref->transcript);
+        return DIFF_TRANSCRIPT;
     }
     if (got->halt_pc != ref->halt_pc) {
         snprintf(why, why_cap, "halt_pc got=%" PRIu64 " ref=%" PRIu64 " (exit=%u)",
@@ -1928,7 +1934,7 @@ static ProbeVerdict run_probe(const ProbeCase *pc, char *why, size_t why_cap) {
         if (pc->baseline_skew) bw->hctx.native.regs[7] += 1ULL;
         const ExecSummary base = run_jit_prog(prog, &p, bw, 0);
         char diff[120] = {0};
-        if (compare_outcomes(&p, &ref, rw, &base, bw, diff, sizeof(diff)) != DIFF_NONE ||
+        if (compare_outcomes(&p, &ref, rw, &base, bw, 0, diff, sizeof(diff)) != DIFF_NONE ||
             bw->callx_entries != rw->callx_entries) {
             snprintf(why, why_cap, "cu %" PRId64 ": %s", cu, diff[0] ? diff : "callx entries differ");
             v = PROBE_BASELINE_FAILURE;
@@ -1944,7 +1950,7 @@ static ProbeVerdict run_probe(const ProbeCase *pc, char *why, size_t why_cap) {
         if (pc->baseline_skew) mw->hctx.native.regs[7] += 1ULL;
         const ExecSummary got = run_jit_prog(prog, &p, mw, 0);
         fired += mw->mutation_fired;
-        const DiffKind d = compare_outcomes(&p, &base, bw, &got, mw, diff, sizeof(diff));
+        const DiffKind d = compare_outcomes(&p, &base, bw, &got, mw, 0, diff, sizeof(diff));
         if (d == DIFF_NONE) continue;
         snprintf(why, why_cap, "cu %" PRId64 ": %s", cu, diff);
         v = (mw->mutation_fired != 0U && ((int)d & pc->expect) != 0) ? PROBE_KILLED : PROBE_MISATTRIBUTED;
@@ -1994,7 +2000,7 @@ static int run_saved_register_sensitivity(void) {
         init_world(gw, p, 2000, MUT_NONE);
         const ExecSummary base = run_jit_prog(prog, p, gw, 0);
         trjitt_host_free(prog);
-        if (compare_outcomes(p, &ref, rw, &base, gw, why, sizeof(why)) != DIFF_NONE) {
+        if (compare_outcomes(p, &ref, rw, &base, gw, 0, why, sizeof(why)) != DIFF_NONE) {
             fprintf(stderr, "saved-register self-test: BASELINE_FAILURE program %u: %s\n", idx, why);
             bad = 1;
             break;
@@ -2005,7 +2011,7 @@ static int run_saved_register_sensitivity(void) {
             if (gw->mutation_fired == 0U) continue;
             fired[p->sbpf_ver][m - MUT_LOSE_R6]++;
             killed[p->sbpf_ver][m - MUT_LOSE_R6] +=
-                (uint32_t)(compare_outcomes(p, &ref, rw, &got, gw, why, sizeof(why)) != DIFF_NONE);
+                (uint32_t)(compare_outcomes(p, &ref, rw, &got, gw, 0, why, sizeof(why)) != DIFF_NONE);
         }
     }
     for (uint32_t v = 0U; v < 4U && !bad; v++) {
@@ -2741,11 +2747,12 @@ static void emit_mem_wrappers(FuzzProg *p, uint32_t ver,
     emit_raw(p, 0x95U, 0U, 0U, 0, 0);
 }
 
-/* Every observable of a wrapper run, for every exit; r0 counts when the program ends well, the fault when it ends in one. */
+/* Every observable of a wrapper run, for every exit but out of units, where place and memory mean nothing; r0 counts when the program ends well, the fault when it ends in one. */
 static DiffKind compare_wrapper_worlds(const WrapperGateWorld *ref, const WrapperGateWorld *got) {
     const TrjittNativeCtx *rc = &ref->hctx.native, *gc = &got->hctx.native;
     if (gc->exit_code != rc->exit_code) return DIFF_EXIT;
     if (gc->cu != rc->cu) return DIFF_CU;
+    if (rc->exit_code == TRJITT_HOST_EXIT_OOC) return DIFF_NONE;
     if (gc->halt_pc != rc->halt_pc) return DIFF_HALT;
     if (rc->exit_code == TRJITT_HOST_EXIT_OK && gc->regs[0] != rc->regs[0]) return DIFF_R0;
     if (rc->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL &&
@@ -2759,9 +2766,9 @@ static DiffKind compare_wrapper_worlds(const WrapperGateWorld *ref, const Wrappe
     return DIFF_NONE;
 }
 
-/* The comparison tells each observable from the others, on halts of both kinds. */
+/* The comparison tells each observable from the others, on halts of both kinds, and lets them pass where a run is out of units. */
 static int check_wrapper_comparator(WrapperGateWorld *a, WrapperGateWorld *b) {
-    for (uint32_t code = TRJITT_HOST_EXIT_OK; code <= TRJITT_HOST_EXIT_OOC; code++) {
+    for (uint32_t code = TRJITT_HOST_EXIT_OK; code <= TRJITT_HOST_EXIT_DIV_ZERO; code++) {
         for (int field = 0; field < 9; field++) {
             static const DiffKind want[9] = {
                 DIFF_NONE, DIFF_EXIT, DIFF_CU, DIFF_HALT, DIFF_STACK, DIFF_HEAP, DIFF_ACCT, DIFF_ACCT, DIFF_ACCT
@@ -2780,7 +2787,7 @@ static int check_wrapper_comparator(WrapperGateWorld *a, WrapperGateWorld *b) {
             case 8: b->r3_wr[255] ^= 1U; break;
             default: break;
             }
-            if (compare_wrapper_worlds(a, b) != want[field]) {
+            if (compare_wrapper_worlds(a, b) != (code == TRJITT_HOST_EXIT_OOC && field > 2 ? DIFF_NONE : want[field])) {
                 fprintf(stderr, "wrapper-mem-call-gate: the comparison misses field %d at exit %u\n", field, code);
                 return 1;
             }
@@ -3219,7 +3226,7 @@ static void *fuzz_worker(void *arg) {
                     init_world(gw, p, cu, MUT_NONE);
                     ExecSummary sem = run_jit_prog(sem_prog, p, gw, 0);
                     loc_sem[st.recursion][ver]++;
-                    if (compare_outcomes(p, &ref, rw, &sem, gw, why, sizeof(why)) != DIFF_NONE) {
+                    if (compare_outcomes(p, &ref, rw, &sem, gw, 1, why, sizeof(why)) != DIFF_NONE) {
                         pthread_mutex_lock(&sh->io_lock);
                         if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
                             fprintf(stderr, "MISMATCH prog=%u ver=v%u mode=ExecSem cu=%" PRId64 ": %s\n",
@@ -3238,7 +3245,7 @@ static void *fuzz_worker(void *arg) {
                     loc_rec[ver]   += (uint64_t)st.recursion;
                     loc_dense[ver] += (uint64_t)st.dense;
                     loc_rm[ver]    += (uint64_t)use_rm_wrap;
-                    if (compare_outcomes(p, &ref, rw, &got, gw, why, sizeof(why)) != DIFF_NONE) {
+                    if (compare_outcomes(p, &ref, rw, &got, gw, 0, why, sizeof(why)) != DIFF_NONE) {
                         pthread_mutex_lock(&sh->io_lock);
                         if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
                             fprintf(stderr, "MISMATCH prog=%u ver=v%u mode=%s cu=%" PRId64 ": %s\n",

@@ -164,14 +164,14 @@ theorem Holds.keep {HL : HostLayout} {w0 w1 : Bool} {g : WindowGuardPlan} {st st
 
 variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {cb : CodeBuf} {offs : Array UInt32}
   {tid : UInt32} {L : X64Site} {top : Nat} {st : PackedIrState} {ms : X64Arch.MachineState}
-  {ir : PackedIrProg} {n : Nat} {HL : HostLayout}
+  {ir : PackedIrProg} {n : Int} {HL : HostLayout}
 
 /-- **A slot with a vector register, on the host.** The registers are kept but `rax` and the one written, the vector registers but
     the one a copy goes to, and that copy is good. -/
 theorem mirror_host {s : EmitState} (hop : MirrorOp fast F xmm cs st.vm.pc (ir.getSlot st.vm.pc))
     (hg : ir.cfg.enableStackFrameGaps = false) (hbias : s.targets.frameBias = L.bias)
     (hb : L.bias ≤ 3968) (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
-    (hcold : st.coldMidBlock = false) (hpc : st.vm.pc < ir.numSlots) (hfund : ((n + 1 : Nat) : Int) ≤ st.vm.cu.toInt)
+    (hcold : st.coldMidBlock = false) (hpc : st.vm.pc < ir.numSlots) (hfund : 1 ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + 1)) (hM : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1) (hF : fast = true → FramePos F st)
     (hC : AllHold ir.cfg HL cs st ms.1) (hw : CodeBufFixupsWf s.cb) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (mirrorOut xmm st.vm.pc (ir.getSlot st.vm.pc) s).cb cb)

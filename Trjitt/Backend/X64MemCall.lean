@@ -221,8 +221,8 @@ def gate : List Asm := [
 /-- Call-depth guard: caller may go one frame deeper (`call_depth < maxCallDepth - 1`). -/
 def depth (deepest : UInt8) : List Asm := [.ins (cmpRsp8 48 deepest), .jcc .ae lOut]
 
-/-- Pre-syscall budget guard: guest has at least `units` remaining (`r15 ≥ 0` on entry, so
-    unsigned `<` matches signed `<` and lets short-budget runs fall back to the real wrapper). -/
+/-- Budget guard: from 0 up to `units` left the real wrapper runs and stops where it should. The test has no sign:
+    below 0 it passes, and the next exit or test of the meter ends the run without units. -/
 def budget (units : Nat) : List Asm := [.ins (alu64ri32 .cmp r15 (Int32.ofNat units)), .jcc .b lOut]
 
 /-- Alignment check for `memcmp`'s result word `[r10 + 4092]`: `(r10 & 3) == 0`. -/

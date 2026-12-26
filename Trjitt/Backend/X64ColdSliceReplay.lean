@@ -25,7 +25,7 @@ open Trjitt.Backend.TargetCfgSim Trjitt.Backend.CodeSep Trjitt.Backend.X64SliceS
 open Trjitt.Backend.X64LayoutProofs Trjitt.Backend.X64DriverWalk Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimTrap
 open Trjitt.Backend.X64ColdSim hiding sOoc
-open Trjitt.Backend.X64ColdOoc (land land_fixed as_list l_mov32ri emitItems_append)
+open Trjitt.Backend.X64ColdOoc (as_list l_mov32ri emitItems_append)
 open Trjitt.Backend.X64BlockRun
 open Trjitt.Backend.X64OpSimMem (FramePos)
 open Trjitt.Backend.X64CondBranch (TargetOk)
@@ -103,7 +103,7 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {sy
 
 /-- Between slots of the compiled image. -/
 abbrev LiveC (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (ret : Nat → Addr → Prop)
-    (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (n : Nat) (s : State) : Prop :=
+    (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (n : Int) (s : State) : Prop :=
   Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk k st n s
 
 /-- Where a cursor of the emission lands. -/
@@ -113,7 +113,7 @@ abbrev offOf (ir : PackedIrProg) (plan : MachPlan) (s : EmitState) : Nat :=
 /-- **At the rejoin label of a slice**: between slots with `n` units outstanding, the forwarded frame slots in their vector
     registers and the invalidated windows zero. -/
 def Rejoined (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (ret : Nat → Addr → Prop)
-    (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (st : PackedIrState) (n : Nat) (s : State) : Prop :=
+    (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (st : PackedIrState) (n : Int) (s : State) : Prop :=
   LiveC arch a ir plan vmE ret thunk (land ir plan d.rejoinTgt) st n s ∧
     ∃ v, ∀ y, X64XmmProofs.xmmLo s y = repaired ir.cfg st (hintOf ir plan d) v y
 
@@ -123,19 +123,20 @@ theorem oreach_step {s : State} {P : State → Prop}
   obtain ⟨k, mt, h1, h2⟩ := h (s, pos) rfl
   exact ⟨k, (mt, g), X64Arch.stepN_oracle_of_machine arch H g h1, h2, rfl⟩
 
-/-- **The call of the stepper and back.** -/
+/-- **The call of the stepper and back**, for a guest with `β` units more than the meter: a run that ends below 0 may be cut short. -/
 theorem call_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg)
     (hgap : ir.cfg.enableStackFrameGaps = false) (hir : PackedIrWf ir) (hop : OperandWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hok : runTakes ir d.startPc.toNat d.endPc.toNat 0 = true)
     (hk : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → KnownAt ir q)
-    (hlen : ∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → toks.length ≤ (owed d).toNat) {st : PackedIrState} {s : State}
-    (hpc : st.vm.pc = d.startPc.toNat) (hfund : ((owed d).toNat : Int) ≤ st.vm.cu.toInt)
-    (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) st (owed d).toNat s) :
+    {st : PackedIrState} {s : State} {β : Int} (hsm : (owed d).natAbs < 2 ^ 31)
+    (hpc : st.vm.pc = d.startPc.toNat) (hfund : ∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → (toks.length : Int) ≤ st.vm.cu.toInt)
+    (hrng : (∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → -2 ^ 62 < st.vm.cu.toInt - toks.length - β) ∧ st.vm.cu.toInt - β < 2 ^ 62)
+    (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) st (owed d + β) s) :
     ∃ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks ∧ (∀ t ∈ toks, ColdTok ir.version t) ∧
-      X64Arch.OReach arch H s (fun s' => match runToks ir sys toks st with
-        | .cont st' => LiveC arch a ir plan vmE ret thunk (offOf ir plan (callSt ir plan l1 d)) st' ((owed d).toNat - toks.length) s'
-        | .halt code vm => HaltRel a code vm s'
-        | _ => False) := by
+      X64Arch.OReach arch H s (fun s' => (match runToks ir sys toks st with
+        | .cont st' => LiveC arch a ir plan vmE ret thunk (offOf ir plan (callSt ir plan l1 d)) st' (owed d + β - toks.length) s'
+        | .halt code vm => Told a β code vm s'
+        | _ => False) ∨ Cut a ir sys β toks st s') := by
   have c1 : (callSt ir plan l1 d).cb = emitItems (entrySt ir plan l1 d).cb (deoptSite (entrySt ir plan l1 d).coldRawPool.refs.size.toUInt32
     d.startPc (owed d) (ir.numSlots + 14).toUInt32 (ir.numSlots + 16).toUInt32) := (afterCall_facts ir (drvInp plan) d (entrySt ir plan l1 d) (runTakes_yes hok).1).1
   have c2 : (callSt ir plan l1 d).coldRawPool = _ := (afterCall_facts ir (drvInp plan) d (entrySt ir plan l1 d) (runTakes_yes hok).1).2
@@ -185,7 +186,7 @@ theorem call_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hS : ServesFa
   unfold LiveC at hL ⊢
   rw [hcfg] at hL ⊢
   rw [hend']
-  exact deopt_run I N hwf himg hL hat (by rw [← hend']; exact X.call.ins) hpc rfl rfl (by rw [e17]; exact hstream) htoks (hlen _ hrun) hfund
+  exact deopt_run I N hwf himg hsm hL hat (by rw [← hend']; exact X.call.ins) hpc rfl rfl (by rw [e17]; exact hstream) htoks (hfund _ hrun) ⟨hrng.1 _ hrun, hrng.2⟩
 
 /-- **The repair and the jump back**, behind the replay's code `x`. -/
 theorem repair_run (h : DriverFits ir plan) {x : EmitState} (hT : x.targets = drvTargets ir (drvInp plan)) (cx : Cur ir plan x.cb)
@@ -193,7 +194,7 @@ theorem repair_run (h : DriverFits ir plan) {x : EmitState} (hT : x.targets = dr
     (cj : X64Ext (emitJmpRelaxFixup (repairReplay x (hintOf ir plan d)).cb d.rejoinTgt) (compileX64CodeBuf ir plan).1)
     (hj : d.rejoinTgt.toNat < (compileX64CodeBuf ir plan).2.size ∧ land ir plan d.rejoinTgt < (compileX64 ir plan).code.size)
     (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
-    {F n : Nat} {st : PackedIrState} {s : State} (hF : (hintOf ir plan d).repair ≠ [] → FramePos F st)
+    {F : Nat} {n : Int} {st : PackedIrState} {s : State} (hF : (hintOf ir plan d).repair ≠ [] → FramePos F st)
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true)
     (hL : LiveC arch a ir plan vmE ret thunk (offOf ir plan x) st n s) :
     X64Arch.OReach arch H s (Rejoined arch a ir plan vmE ret thunk d st n) := by
@@ -220,42 +221,43 @@ structure Replays (ir : PackedIrProg) (plan : MachPlan) (F : Nat) (d : ColdDeopt
   linear   : linearDeoptEnd ir d.startPc.toNat d.endPc.toNat = d.endPc.toNat
   takes    : runTakes ir d.startPc.toNat d.endPc.toNat 0 = true
   known    : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → KnownAt ir q
-  before   : d.cuConsumedBefore.toNat ≤ d.blockMaxCu.toNat
-  /-- The words cost no more than the slice has debited. -/
-  paid     : ∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → toks.length ≤ d.blockMaxCu.toNat - d.cuConsumedBefore.toNat
+  look     : d.look = none
+  small    : (owed d).natAbs < 2 ^ 31
   slots    : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true
 
-/-- **The cold replay of a slice.** The host stands at the label the slice's guards branch to, with the slice's share of the block
-    debit outstanding and funded. The host follows the guest over the slice's words: to the rejoin label, or to a halt that it
-    reports to the C caller. A store's copy-on-write callback may run on the way. -/
+/-- **The cold replay of a slice.** The host stands at the label the slice's guards branch to, with the debit in front of the slice
+    outstanding and the slice funded, by `β` units that only `st` has if need be. The host follows the guest over the slice's words:
+    to the rejoin label, or to a halt that it reports to the C caller. A store's copy-on-write callback may run on the way. -/
 theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
     (hir : PackedIrWf ir) (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) {F : Nat} (R : Replays ir plan F d) {st : PackedIrState} {s : State}
     (hpc : st.vm.pc = d.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hfund : ((d.blockMaxCu.toNat - d.cuConsumedBefore.toNat : Nat) : Int) ≤ st.vm.cu.toInt)
+    {β : Int} (hfund : ∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → (toks.length : Int) ≤ st.vm.cu.toInt)
+    (hrng : (∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → -2 ^ 62 < st.vm.cu.toInt - toks.length - β) ∧ st.vm.cu.toInt - β < 2 ^ 62)
     (hF : (hintOf ir plan d).repair ≠ [] → ∀ toks st1, RunOver ir d.endPc.toNat d.startPc.toNat toks →
       runToks ir sys toks st = .cont st1 → FramePos F st1)
-    (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) st (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat) s) :
+    (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) st (owed d + β) s) :
     ∃ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks ∧ (∀ t ∈ toks, ColdTok ir.version t) ∧
-      X64Arch.OReach arch H s (fun s' => match runToks ir sys toks st with
-        | .cont st1 => Rejoined arch a ir plan vmE ret thunk d st1 (d.blockMaxCu.toNat - d.cuConsumedBefore.toNat - toks.length) s'
-        | .halt code vm => HaltRel a code vm s'
-        | _ => False) := by
-  have X := task_laid h hsw hl R.linear R.takes
-  have eo := owed_toNat R.before
-  obtain ⟨toks, hrun, htoks, hreach⟩ := call_run h X hS hcfg hgap hir hop hwf himg R.takes R.known (fun t ht => by rw [eo]; exact R.paid t ht)
-    hpc (by rw [eo]; exact hfund) (by rw [eo]; exact hL)
+      X64Arch.OReach arch H s (fun s' => (match runToks ir sys toks st with
+        | .cont st1 => Rejoined arch a ir plan vmE ret thunk d st1 (owed d + β - toks.length) s'
+        | .halt code vm => Told a β code vm s'
+        | _ => False) ∨ Cut a ir sys β toks st s') := by
+  have X := task_laid h hsw hl R.look R.linear R.takes
+  obtain ⟨toks, hrun, htoks, hreach⟩ := call_run h X hS hcfg hgap hir hop hwf himg R.takes R.known R.small hpc hfund hrng hL
   refine ⟨toks, hrun, htoks, X64Arch.OReach.trans hreach fun s1 h1 => ?_⟩
-  rw [eo] at h1
+  rcases h1 with h1 | h1
+  rotate_left
+  · exact X64Arch.OReach.refl (.inr h1)
   revert h1
   cases hr : runToks ir sys toks st with
-  | halt code vm => exact fun h1 => X64Arch.OReach.refl h1
+  | halt code vm => exact fun h1 => X64Arch.OReach.refl (.inl h1)
   | contSpan => exact fun h1 => h1.elim
   | haltSpan => exact fun h1 => h1.elim
   | cont st1 =>
     intro h1
     dsimp only at h1 ⊢
-    exact repair_run h X.targets X.call X.repair X.jump X.rejoin hcfg hgap (F := F) (fun hf => hF hf toks st1 hrun hr) R.slots h1
+    exact (repair_run h X.targets X.call X.repair X.jump X.rejoin hcfg hgap (F := F) (fun hf => hF hf toks st1 hrun hr) R.slots h1).mono
+      fun _ h2 => .inl h2
 
 end Runs
 

@@ -3,9 +3,8 @@ import Trjitt.Backend.X64DriverWalkEmit
 /-!
 # The sequential driver keeps the growth law
 
-`layout 1` is walked phase by phase: prologue, hot blocks, cold deopt slices, cold
-out-of-compute descriptors, shared stubs, exit and fault stubs, the runtime helpers, and the
-tables. The pass-one buffer of `compileX64` is reached from the empty buffer, so it is well
+`layout 1` is walked phase by phase: prologue, hot blocks, cold deopt slices, the
+doors of indirect calls, shared stubs, exit and fault stubs, the runtime helpers, and the tables. The pass-one buffer of `compileX64` is reached from the empty buffer, so it is well
 formed for relaxation whenever it is shorter than 4 GiB.
 -/
 
@@ -109,8 +108,14 @@ macro "walk_tail" : tactic => `(tactic| (
       haveI := hs
       rcases a with ⟨key, tid⟩
       cases key <;> simp only [Id.run_pure, stepVal] <;> infer_instance
-    -- cold out-of-compute descriptors
-    loop_range
+    -- doors (when hasCallReg = true)
+    first
+      | (refine forIn_range_inv (fun r : EmitState × Array UInt32 => Grew E₀ r.1.cb) _ _ _ ?_ ?_
+         rotate_left
+         · intro i r hs
+           haveI := hs
+           (repeat' split) <;> simp only [Id.run_pure, stepVal] <;> infer_instance)
+      | skip
     -- cold deopt slices
     refine forIn_array_inv (fun s : EmitState => Grew E₀ s.cb) _ _ _ ?_ ?_
     rotate_left
@@ -199,84 +204,5 @@ theorem ext_compileX64CodeBuf_of_grew (ir : PackedIrProg) (plan : MachPlan) {b :
 #trjitt_verify_axioms relaxWf_compileX64CodeBuf
 #trjitt_verify_axioms wf_compileX64CodeBuf
 #trjitt_verify_axioms ext_compileX64CodeBuf_of_grew
-
-/-! ## The covered-block simulation without the relaxation hypothesis -/
-
-section Payoff
-
-open ZellicX86
-open Trjitt.Tactics
-open Trjitt.Tactics.ZellicX86Sim
-open Trjitt.Emit.X64Step
-open Trjitt.Emit.X64Stepper
-open Trjitt.Backend.X64Proofs
-open Trjitt.Backend.X64Rel
-open Trjitt.Backend.CfgTraceSim
-open Trjitt.Backend.Arm64SliceSim (ContPath)
-
-/-- **A funded entry into a covered block of a compiled program**, with the pass-one buffer's
-    well-formedness for relaxation supplied by the driver walk. The remaining premises about
-    the driver are the block's own cursor (`hw`, `ext`) and the bindings of the two target ids
-    the block branches to. -/
-theorem coveredBlock_trace_compiled_wf (a : X64Arch) (base : Addr) (L : X64Site)
-    (ir : PackedIrProg) (planE planC : MachPlan) (est : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc : UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) {pcJ cuJ len : Nat} {off : Int16} (sys : SyscallHandler)
-    {entry : PackedIrState → X64Arch.MachineState → Prop}
-    {halt : ExitCode → VmState → X64Arch.MachineState → Prop}
-    (hin : (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0)
-    (hs : blk.slices.isEmpty = true)
-    (hrun : Run (coveredIn planC) ir (blockEnv planE blk xmm) blk.startPc.toNat 0 pcJ cuJ len)
-    (hja : ir.getSlot pcJ = .ja off) (hpcJ : pcJ < blk.endPc.toNat)
-    (hend : blk.endPc.toNat ≤ pcJ + 1) (hnumJ : pcJ < ir.numSlots)
-    (hcostLo : len + 1 ≤ blk.blockMaxCu.toNat) (hcost31 : blk.blockMaxCu.toNat < 2 ^ 31)
-    (hw : CodeBufFixupsWf est.cb)
-    (ext : X64Ext (emitX64Block ir planE est i blk next? (some ooc) kind body route xmm).cb (compileX64CodeBuf ir planC).1)
-    (hsize : (compileX64CodeBuf ir planC).1.bytes.size < 2 ^ 31)
-    (himg : (compileX64 ir planC).code.size < 2 ^ 31)
-    (hooc : ooc.toNat < (compileX64CodeBuf ir planC).2.size)
-    (hvooc : ValidX64TargetOff (compileX64CodeBuf ir planC).1
-      (compileX64CodeBuf ir planC).2[ooc.toNat]!.toNat)
-    (hjooc : x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-      (compileX64CodeBuf ir planC).2[ooc.toNat]!.toNat < (compileX64 ir planC).code.size)
-    (htid : (resolveJumpTarget (est.markTargetHere blk.startPc).targets
-      (jumpTargetPc pcJ off)).toNat < (compileX64CodeBuf ir planC).2.size)
-    (hv : ValidX64TargetOff (compileX64CodeBuf ir planC).1
-      (compileX64CodeBuf ir planC).2[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-        (jumpTargetPc pcJ off)).toNat]!.toNat)
-    (hbound : boundOffset (est.markTargetHere blk.startPc)
-        (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)) ≠ 0 →
-      (compileX64CodeBuf ir planC).2[(resolveJumpTarget (est.markTargetHere blk.startPc).targets
-        (jumpTargetPc pcJ off)).toNat]! =
-        boundOffset (est.markTargetHere blk.startPc)
-          (resolveJumpTarget (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)))
-    (hj : x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-        (compileX64CodeBuf ir planC).2[(resolveJumpTarget
-          (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)).toNat]!.toNat <
-      (compileX64 ir planC).code.size)
-    {st : PackedIrState} {ms : X64Arch.MachineState}
-    (hpc : st.vm.pc = blk.startPc.toNat) (hcold : st.coldMidBlock = false)
-    (hfund : (blk.blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
-    (hrel : X64Boundary ms.1 st 0)
-    (hat : X64At a.profile.feat base (compileX64 ir planC).code
-      (x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-        est.cb.bytes.size) ms.1)
-    (hI : Inv a.profile.feat L st ms.1)
-    (hentry : ∀ (st' : PackedIrState) (mt : X64Arch.MachineState),
-      st'.vm.pc = jumpTargetPc pcJ off → st'.coldMidBlock = false → X64Boundary mt.1 st' 0 →
-      X64At a.profile.feat base (compileX64 ir planC).code
-        (x64RemapOff (compileX64CodeBuf ir planC).1 (compileX64CodeBuf ir planC).2
-          (compileX64CodeBuf ir planC).2[(resolveJumpTarget
-            (est.markTargetHere blk.startPc).targets (jumpTargetPc pcJ off)).toNat]!.toNat) mt.1 →
-      Inv a.profile.feat L st' mt.1 → entry st' mt) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-      CfgTrace a.machine Bnd ir planC sys entry halt blk.blockMaxCu.toNat st mt :=
-  coveredBlock_trace_compiled a base L ir planE planC est i blk next? ooc kind body route xmm sys hin hs hrun hja hpcJ hend hnumJ hcostLo hcost31 hw
-    (relaxWf_compileX64CodeBuf ir planC (Nat.lt_trans hsize (by decide))) ext hsize himg hooc hvooc
-    hjooc htid hv hbound hj hpc hcold hfund hrel hat hI hentry
-
-#trjitt_verify_axioms coveredBlock_trace_compiled_wf
-
-end Payoff
 
 end Trjitt.Backend.X64DriverWalk

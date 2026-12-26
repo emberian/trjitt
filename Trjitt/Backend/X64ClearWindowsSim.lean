@@ -24,10 +24,10 @@ open Trjitt.Backend.X64ColdRepair Trjitt.Backend.X64XmmProofs
 
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout}
-  {L : X64Site} {top n : Nat} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState}
+  {L : X64Site} {top : Nat} {n : Int} {st : PackedIrState} {a : X64Arch} {ms : X64Arch.MachineState}
 
 /-- The host between slots, at offset `k` of the image. -/
-def Stands (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top n : Nat) (a : X64Arch)
+def Stands (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top : Nat) (n : Int) (a : X64Arch)
     (ir : PackedIrProg) (plan : MachPlan) (st : PackedIrState) (k : Nat) (s : State) : Prop :=
   MemInv ver cfg a.profile.feat env HL L top st s ∧ X64Boundary s st n ∧ X64At a.profile.feat env.code.base (compileX64 ir plan).code k s
 

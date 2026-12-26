@@ -209,11 +209,27 @@ theorem jump_past (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
   · show s.cpu.gpr.r15 = _
     rw [L.r15]; simp
 
+/-- In the middle of a block the meter is the guest's. -/
+theorem meter_full (c : Int64) : c.toBitVec = BitVec.ofInt 64 (c.toInt - 0) := by
+  rw [Int.sub_zero]; exact BitVec.ofInt_toInt.symm
+
+theorem units_range (c : Int64) : -2 ^ 63 ≤ c.toInt - 0 ∧ c.toInt - 0 < 2 ^ 63 := by
+  have h1 := c.le_toInt; have h2 := c.toInt_lt; omega
+
+theorem units_left {c : Int64} (h : ¬ c ≤ 0) : 1 ≤ c.toInt ∧ 0 ≤ (c - 1).toInt := by
+  have h1 : 1 ≤ c.toInt := Int64.lt_iff_toInt_lt.mp (Int64.not_le.mp h)
+  rw [Arm64SliceSim.cu_pred_toInt h1]; omega
+
+theorem told_of_halt {ec : ExitCode} {vm : VmState} (hcu : 0 ≤ vm.cu.toInt) (h : HaltRel a ec vm s) : Told a 0 ec vm s := by
+  unfold Told
+  rw [Int.sub_zero, ite_eq_left hcu, Int64.ofInt_toInt]
+  exact h
+
 /-- **Past the last slot, out of compute.** -/
 theorem jump_ooc (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) (M : MidCode img off n bias pool mc j hh)
     (hN : mc.numSlots < 2 ^ 31) (hge : mc.numSlots ≤ st.vm.pc) (hpc : st.vm.pc < 2 ^ 64)
     (hcu : st.vm.cu ≤ 0) (h : InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st s) :
-    ExecReach arch.profile s (HaltRel a .outOfCompute st.vm) := by
+    ExecReach arch.profile s (Told a 0 .outOfCompute st.vm) := by
   obtain ⟨E, HL, HL', q, st0, rd, S, hsz, hk, hflat, h⟩ := h
   obtain ⟨kD, Rd⟩ := ready_of I S 1#64 (wordAt a E q)
   have P := Rd.place
@@ -231,8 +247,8 @@ theorem jump_ooc (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
   rw [decide_eq_true hcu] at fc
   kruns ExecReach.of_steps (h2.testT z fc (Rd.core.inside 10 (by decide) (by decide)) ⟨c4, c5, trivial⟩) => s3 h3
   have h4 := h.of_cs (rd' := rd) (pc' := st.vm.pc) P Rd.stk h3 ⟨L.rbx, L.rsp, L.rsi, L.r8, L.r9, L.r15, L.rdi⟩ (coldF_regs HL' _ _) fun _ hf _ => hf
-  obtain ⟨bE, hem⟩ := Rd.epil
-  exact ooc_haltRel P Rd.entry Rd.ctx Rd.halt h4 rfl rfl (fun i hi => regOf_num st.vm hi) Rd.biasLt Rd.epiIn hem
+  obtain ⟨bE, ooc, com, hem⟩ := Rd.epil
+  exact ooc_haltRel P Rd.entry Rd.ctx Rd.halt h4 rfl (meter_full _) (units_range _) (fun i hi => regOf_num st.vm hi) Rd.biasLt hem
 
 /-! ## One word -/
 
@@ -246,7 +262,7 @@ theorem InMid.ready (I : ColdImage arch H cfg img off n core pool tl ts epi mid 
 theorem word_ooc (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) {w : Nat} {op : UInt8}
     (hop : CodeBuf.SliceAt img w [op]) (hm : mid.isSome = true) (hcu : st.vm.cu ≤ 0)
     (h : AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26)) w st s) :
-    ExecReach arch.profile s (HaltRel a .outOfCompute st.vm) := by
+    ExecReach arch.profile s (Told a 0 .outOfCompute st.vm) := by
   obtain ⟨⟨E, HL, HL', q, st0, rd, S, hsz, hk, hflat, h⟩, hrdx⟩ := h
   obtain ⟨kD, Rd⟩ := InMid.ready I S
   have P := Rd.place
@@ -257,8 +273,8 @@ theorem word_ooc (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
   unfold meterNext at h1
   rw [ite_eq_right (by decide), ite_eq_left hcu] at h1
   have h2 := h.of_cs (rd' := rd) (pc' := st.vm.pc) P Rd.stk h1 ⟨L.rbx, L.rsp, L.rsi, L.r8, L.r9, L.r15, L.rdi⟩ (coldF_regs HL' _ _) fun _ hf _ => hf
-  obtain ⟨bE, hem⟩ := Rd.epil
-  exact ooc_haltRel P Rd.entry Rd.ctx Rd.halt h2 rfl rfl (fun i hi => regOf_num st.vm hi) Rd.biasLt Rd.epiIn hem
+  obtain ⟨bE, ooc, com, hem⟩ := Rd.epil
+  exact ooc_haltRel P Rd.entry Rd.ctx Rd.halt h2 rfl (meter_full _) (units_range _) (fun i hi => regOf_num st.vm hi) Rd.biasLt hem
 
 /-- What a straight-line instruction leaves alone in the guest. -/
 theorem straight_kept {p : PackedIrProg} (sys : SyscallHandler) {i : Insn} {tok : Token} (he : encodeColdInsn p.version i = some tok)
@@ -299,7 +315,7 @@ theorem straight_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid
     (h : AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26)) w st s) :
     X64Arch.OReach arch H s (fun s' => match stepOpView prog sys (IrOpView.ofInsn i) st true with
       | .cont st' => InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st' s'
-      | .halt code vm => HaltRel a code vm s'
+      | .halt code vm => Told a 0 code vm s'
       | _ => False) := by
   obtain ⟨⟨E, HL, HL', q, st0, rd, S, hsz, hk, hflat, h⟩, hrdx⟩ := h
   obtain ⟨kD, Rd⟩ := InMid.ready I S
@@ -308,9 +324,9 @@ theorem straight_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid
   have hopc : (unpackColdWord tok.1).opc ≠ 0 := (ColdTok.insn hi he).opc_ne
   refine X64Arch.OReach.trans (lift_exec (word_decode P Rd.core (P.runIn h.env) h.codeR (h.run P) L (.inr ⟨st.vm.cu, rfl, hcu⟩)
     (fun e => absurd (e.symm.trans hm) (by decide)) hT.word hopc hrdx)) fun s1 h1 => ?_
-  refine X64Arch.OReach.trans (insn_step Rd hver hcfg hi he (by rw [hk.size]; exact hsz) true h (by unfold backCu; rw [ite_eq_right (by decide)]) hT h1)
-    fun s2 h2 => ?_
-  unfold Stepped at h2
+  refine X64Arch.OReach.trans (insn_step Rd hver hcfg hi he (by rw [hk.size]; exact hsz) true h (β := 0) (units_left hcu).1
+    ⟨by have := (units_left hcu).1; omega, (units_range _).2⟩ (by unfold backCu; rw [ite_eq_right (by decide)]; exact meter_full _) hT h1) fun s2 h2 => ?_
+  replace h2 := h2.resolve_right fun hd => by have := (units_left hcu).1; have := hd.1; omega
   split at h2
   · rename_i st' heq
     obtain ⟨HL2, e2, h2⟩ := h2

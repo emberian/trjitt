@@ -13,7 +13,7 @@ open Trjitt.Backend.PlannedIr (chain_ranges win_slot reg_lt span_ok width_pos ac
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach
 open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64Emit Trjitt.Backend.X64EmitOps Trjitt.Backend.FrameGuest Trjitt.Backend.X64ReturnSites
-open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64ProgramSim Trjitt.Backend.ColdOp
+open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64CoverCheck Trjitt.Backend.X64ProgramSim Trjitt.Backend.ColdOp
 open Trjitt.Backend.X64PlannedSlices Trjitt.Backend.X64PlannerCover
 open Trjitt.Backend.MachPlanWindowProofs
 open Trjitt.Backend.X64Xmm (SlotRule HeadRule SliceRule guardList KindFits)
@@ -110,7 +110,7 @@ theorem access_op (wf : TargetIrWf ir) {xmm : X64Xmm.Plan} {gs : List WindowGuar
       rw [ea] at e3 e4
       change g.winSlot = ws at e1; change g.baseReg = base at e2; change g.minOff.toInt + _ = _ at e3
       subst e1; subst e2
-      exact .pair (X64Native.windowless wf) g hg d1 d2 _ _ _ _ _ _ _ h3 (by omega) e4 (by omega)
+      exact .pair (X64ColdMacro.windowless wf) g hg d1 d2 _ _ _ _ _ _ _ h3 (by omega) e4 (by omega)
     · obtain ⟨⟨rfl, rfl, rfl⟩, base, off, d, h3, hlo, hd⟩ := T
       obtain ⟨g', G⟩ := cover_storePair C h1 h2 hop h3
       obtain ⟨g, hg, rfl⟩ := List.mem_map.mp G.mem
@@ -121,7 +121,7 @@ theorem access_op (wf : TargetIrWf ir) {xmm : X64Xmm.Plan} {gs : List WindowGuar
       rw [ea] at e3 e4
       change g.winSlot = ws at e1; change g.baseReg = base at e2; change g.minOff.toInt + _ = _ at e3
       subst e1; subst e2
-      exact .storePair (X64Native.windowless wf) g hg _ _ (reg_lt hw.1.1.1.1.2) (reg_lt hw.1.1.1.2) _ _ _ _ _ _ _ h3 (by omega) e4 (by omega) (small hlo) e5
+      exact .storePair (X64ColdMacro.windowless wf) g hg _ _ (reg_lt hw.1.1.1.1.2) (reg_lt hw.1.1.1.2) _ _ _ _ _ _ _ h3 (by omega) e4 (by omega) (small hlo) e5
   | _ => cases ha
 
 /-- The planner's test of a register against an operation. -/
@@ -499,7 +499,7 @@ theorem kind_taken {plan : MachPlan} {i : Nat} {k : SliceKind} (E : WindowEdges.
 theorem routed_reuse {plan : MachPlan} {i : Nat} (h : routedAt ir (drvInp plan) i = true) : (drvEdges ir (drvInp plan))[i]!.reuseNext = true := by
   unfold routedAt at h
   simp only [Bool.and_eq_true] at h
-  exact h.1.1
+  exact h.1
 
 theorem takes_reuse {plan : MachPlan} {i : Nat} (h : takesB ir plan i = true) : 0 < i ∧ (drvEdges ir (drvInp plan))[i - 1]!.reuseNext = true := by
   unfold takesB at h
@@ -686,7 +686,7 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
         op := ⟨r2, r3, a0, a1, ?_, ⟨w3, t3, oa, da, ?_, ?_⟩, ⟨w1, t1, ob, db, ?_, ?_⟩, ?_, ?_⟩
         stop := hstop
         last := by rw [eE]; show sl.endPc.toNat = _; omega
-        bare := X64Native.windowless wf
+        bare := X64ColdMacro.windowless wf
         certs := ?_
         repair := fun f hf => ?_ }
     · refine Bool.eq_false_iff.mpr fun h => ?_
@@ -804,9 +804,9 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
 
 /-! ## 4. The program -/
 
-/-- **Every block of a plan is covered**, its underfunded entry included. -/
+/-- **Every block of a plan is covered.** -/
 theorem block_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buildMachPlan ir cfg).blocks.size) :
-    X64ProgramSim.BlockOk ir (buildMachPlan ir cfg) (fastOf ir) i ∧ ColdOk ir (buildMachPlan ir cfg) i := by
+    X64ProgramSim.BlockOk ir (buildMachPlan ir cfg) (fastOf ir) i := by
   have V := view (cfg := cfg) wf F hi
   have hm := Array.getElem_mem_toList hi
   rw [← getElem!_pos _ i hi] at hm
@@ -817,7 +817,7 @@ theorem block_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   have eb := ofPlan_block (buildMachPlan ir cfg) i hi
   have eS : ((drvInp (buildMachPlan ir cfg)).block i).startPc = (buildMachPlan ir cfg).blocks[i]!.startPc := by rw [show (drvInp (buildMachPlan ir cfg)).block i = _ from eb]; rfl
   have eE : ((drvInp (buildMachPlan ir cfg)).block i).endPc = (buildMachPlan ir cfg).blocks[i]!.endPc := by rw [show (drvInp (buildMachPlan ir cfg)).block i = _ from eb]; rfl
-  refine ⟨⟨?_, fun c hc => ?_, fun q h1 h2 => ⟨span_of wf (by omega), fun hf w dst off e => ?_⟩⟩, X64MacroTotal.coldOk_of_targetIrWf wf hle str⟩
+  refine ⟨?_, fun c hc => ?_, fun q h1 h2 => ⟨span_of wf (by omega), fun hf w dst off e => ?_⟩⟩
   · -- its slices
     cases hne : ((drvInp (buildMachPlan ir cfg)).block i).slices.isEmpty with
     | false => exact .inr ⟨rfl, slices_partition_of_plan ir cfg wf F hi hne fun sl hsl => slice_ok wf F hi hne hsl⟩
@@ -890,14 +890,14 @@ theorem mid_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg with r
       · right; rw [e])
     rw [h2] at this; exact this
 
-/-- **Every planned program is covered**, blocks the guest cannot pay for included, whatever the order its blocks are laid out in. -/
+/-- **Every planned program is covered**, whatever the order its blocks are laid out in. -/
 theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg with rpoOrder := #[] }) (canon : LaidPlanWf packedSemantics ir (buildMachPlan ir cfg))
     (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) :
-    X64ProgramSim.Covered ir (buildMachPlan ir cfg) (fastOf ir) ∧ ∀ i, i < (buildMachPlan ir cfg).blocks.size → ColdOk ir (buildMachPlan ir cfg) i := by
+    X64ProgramSim.Covered ir (buildMachPlan ir cfg) (fastOf ir) := by
   have F := wf.heads entry
   have hsz : (drvInp (buildMachPlan ir cfg)).headers.size = (buildMachPlan ir cfg).blocks.size := ofPlan_headers_size _
   have key := fun i hi => block_ok (cfg := cfg) wf F (i := i) hi
-  refine ⟨⟨wf, canon, entry, fits, ?_, fun i hi hp => ?_, fun h => wf.frameSafe (by simpa using h), fun h => by unfold fastOf; simp [h], fun i hi => (key i hi).1, fun hc => ?_⟩, fun i hi => (key i hi).2⟩
+  refine ⟨wf, canon, entry, fits, ?_, fun i hi hp => ?_, fun h => wf.frameSafe (by simpa using h), fun h => by unfold fastOf; simp [h], key, fun hc => ?_⟩
   · by_cases h0 : 0 < (buildMachPlan ir cfg).blocks.size
     · exact (view (cfg := cfg) wf F h0).front rfl
     · have : (buildMachPlan ir cfg).blocks.size = 0 := by omega
@@ -917,7 +917,7 @@ theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg wi
     obtain ⟨pid, hp⟩ := Option.ne_none_iff_exists'.mp hp
     obtain ⟨h1, h2, h3⟩ := X64DriverTotal.proIdAt_some ir _ hp
     have e := getElem!_pos (drvPro ir (drvInp (buildMachPlan ir cfg))).1 ((drvInp (buildMachPlan ir cfg)).headers[i]!).startPc.toNat h1
-    rw [dif_pos h1, ← e, h3]
+    rw [dite_eq_left h1, ← e, h3]
     exact bne_iff_ne.mpr h2
   · exact mid_of_planned wf flags entry hc
 

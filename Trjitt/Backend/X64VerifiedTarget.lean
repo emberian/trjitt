@@ -110,15 +110,15 @@ namespace Trjitt.Backend.X64Target
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.EndToEnd
 open X64Machine X64Emit Arm64MemCallProofs.MovExit
 
-/-- Test the block in isolation. The epilogue label is bound at the
-    end of the block. The debit succeeds, so the OOC edge is not taken. -/
+/-- Test the block in isolation. The label of the way out is bound at the
+    end of the block. The guest can pay, so the other edge is not taken. -/
 def hotBlock :=
   let e : EmitState :=
     { cb := {}, targets := mkFixedTargets 2, targetOffs := Array.replicate 23 0
       faultDescs := #[], faultStubs := #[], exitStubs := #[], coldDeopts := #[] }
-  let b := emitX64Block ir plan e 0 plan.blocks[0]! none (some e.targets.coldOocBase)
+  let b := emitX64Block ir plan e 0 plan.blocks[0]! none (Meter.plain ir #[X64Stream.header plan.blocks[0]!])[0]!
     .plain none none
-  let linked := b.markTargetHere b.targets.epilogueCommon
+  let linked := (b.markTargetHere b.targets.epilogueTested).markTargetHere b.targets.oocPureShared
   finalizeX64CodeBuf linked.cb linked.targetOffs linked.targets.pcTable
 
 def hotEntry : X64Arch.MachineState :=

@@ -162,6 +162,19 @@ theorem movsxd (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst src
   refine ⟨_, rfl, ⟨rip_step hrip rfl, ?_, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
   simp
 
+/-- `MOVSX r64, r16`. -/
+theorem movsx16_64 (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst src : X64Reg)
+    (hc : BytesAt prof.feat s (Addr.add e k) (Trjitt.Emit.X64Encoder.movsx16_64 dst src)) :
+    ExecSteps prof 1 s (fun s' => Is pk df s'
+      ⟨Addr.add e (k + 4), g.set dst (((g.get src).setWidth 16).signExtend 64), mem, vec,
+        cf, zf⟩) := by
+  kit_open h
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_movsx16_64 prof.feat f dst src) ?_
+  trjitt_x86_req
+  refine ⟨_, rfl, ⟨rip_step hrip rfl, ?_, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+  simp
+
 /-- `SHR r32, imm8` by 1 to 31. -/
 theorem shr32 (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst : X64Reg) (imm : UInt8)
     (h0 : imm.toNat ≠ 0) (h1 : imm.toNat < 32)
@@ -189,6 +202,115 @@ theorem shr32 (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst : X6
     refine ⟨_, rfl, _, _, ⟨rip_step hrip rfl, ?_, rfl, rfl, rfl, rfl, by simp [Rflags.arith, htf],
       by simp [Rflags.arith, hac], by simp [Rflags.arith], rfl, hss⟩⟩
     simp [hmod]
+
+/-- `TEST r64, r64; JS rel8`: the branch is taken when bit 63 is set. -/
+theorem testJs8 (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (r : X64Reg) (off : Int8)
+    (kt : Nat)
+    (hc1 : BytesAt prof.feat s (Addr.add e k) (Trjitt.Emit.X64Encoder.test64rr r r))
+    (hc2 : ∀ s1 : State, s1.proc.mm.mem = s.proc.mm.mem → s1.cpu.pkru = s.cpu.pkru →
+      BytesAt prof.feat s1 (Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length))
+        (jccRel8 .s off))
+    (hkt : Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length + 2) +
+      off.toBitVec.signExtend 64 = Addr.add e kt)
+    (hcan : Addr.canonical prof.feat.la57 (Addr.add e kt) = true) :
+    ExecSteps prof 2 s (fun s' => ∃ cf' zf', Is pk df s'
+      ⟨if (g.get r).msb then Addr.add e kt
+        else Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length + 2),
+        g, mem, vec, cf', zf'⟩) := by
+  have step1 : ExecSteps prof 1 s (fun s' => (∃ cf' zf', Is pk df s'
+      ⟨Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length), g, mem, vec, cf', zf'⟩) ∧
+      s'.cpu.rflags.sf = (g.get r).msb) := by
+    kit_open h
+    rw [← hrip] at hc1
+    refine ExecSteps.one_of_bytesAt htf hc1 (fun f => decode_test64rr prof.feat f r r) ?_
+    trjitt_x86_req
+    refine ⟨_, rfl, ⟨_, _, rip_step hrip rfl, rfl, rfl, rfl, rfl, rfl, by simp [Rflags.arith, htf],
+      by simp [Rflags.arith, hac], by simp [Rflags.arith], rfl, hss⟩, ?_⟩
+    simp [Rflags.arith]
+  refine ExecSteps.trans (n1 := 1) (n2 := 1) step1 fun s1 ⟨⟨c1, z1, h1⟩, hsf⟩ => ?_
+  have hc := hc2 s1 (h1.mem.trans h.mem.symm) (h1.pkru.trans h.pkru.symm)
+  clear hc1 hc2 h step1
+  generalize hb : (g.get r).msb = b at hsf ⊢
+  clear hb
+  kit_open h1
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_jccRel8 prof.feat f .s off) ?_
+  have hsext : BitVec.ofNat 64 (Decode.sext 8 64 off.toUInt8.toNat) = off.toBitVec.signExtend 64 :=
+    decode_sext8_64_toNat off.toBitVec
+  have hcond : ({ s1.cpu.rflags with rf := false } : Rflags).cond X64Cond.s.code = b := by
+    show s1.cpu.rflags.sf = b
+    rw [hsf]
+  have hnext := rip_step hrip (rfl : _ + 2 = _)
+  cases b with
+  | false =>
+    trjitt_x86_req
+    simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+    trjitt_x86_req
+    exact ⟨_, rfl, _, _, ⟨hnext, rfl, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+  | true =>
+    have hcan' : Addr.canonical prof.feat.la57
+        (Addr.add s1.cpu.rip 2 + off.toBitVec.signExtend 64) = true := by
+      rw [hnext, hkt]; exact hcan
+    trjitt_x86_req
+    simp only [hcond, hsext, hcan', Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    trjitt_x86_req
+    refine ⟨_, rfl, _, _, ⟨?_, rfl, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+    simp only [hsext]
+    rw [← hkt, ← hnext]
+
+/-- `TEST r64, r64; JGE rel32`: the branch is taken when bit 63 is clear. -/
+theorem testJge32 (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (r : X64Reg) (off : Int32)
+    (kt : Nat)
+    (hc1 : BytesAt prof.feat s (Addr.add e k) (Trjitt.Emit.X64Encoder.test64rr r r))
+    (hc2 : ∀ s1 : State, s1.proc.mm.mem = s.proc.mm.mem → s1.cpu.pkru = s.cpu.pkru →
+      BytesAt prof.feat s1 (Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length))
+        (jccRel32 .ge off))
+    (hkt : Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length + 6) +
+      off.toBitVec.signExtend 64 = Addr.add e kt)
+    (hcan : Addr.canonical prof.feat.la57 (Addr.add e kt) = true) :
+    ExecSteps prof 2 s (fun s' => ∃ cf' zf', Is pk df s'
+      ⟨if (g.get r).msb then Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length + 6)
+        else Addr.add e kt,
+        g, mem, vec, cf', zf'⟩) := by
+  have step1 : ExecSteps prof 1 s (fun s' => (∃ cf' zf', Is pk df s'
+      ⟨Addr.add e (k + (Trjitt.Emit.X64Encoder.test64rr r r).length), g, mem, vec, cf', zf'⟩) ∧
+      s'.cpu.rflags.sf = (g.get r).msb ∧ s'.cpu.rflags.of = false) := by
+    kit_open h
+    rw [← hrip] at hc1
+    refine ExecSteps.one_of_bytesAt htf hc1 (fun f => decode_test64rr prof.feat f r r) ?_
+    trjitt_x86_req
+    refine ⟨_, rfl, ⟨_, _, rip_step hrip rfl, rfl, rfl, rfl, rfl, rfl, by simp [Rflags.arith, htf],
+      by simp [Rflags.arith, hac], by simp [Rflags.arith], rfl, hss⟩, ?_, ?_⟩ <;> simp [Rflags.arith]
+  refine ExecSteps.trans (n1 := 1) (n2 := 1) step1 fun s1 ⟨⟨c1, z1, h1⟩, hsf, hof⟩ => ?_
+  have hc := hc2 s1 (h1.mem.trans h.mem.symm) (h1.pkru.trans h.pkru.symm)
+  clear hc1 hc2 h step1
+  generalize hb : (g.get r).msb = b at hsf ⊢
+  clear hb
+  kit_open h1
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_jccRel32 prof.feat f .ge off) ?_
+  have hsext : BitVec.ofNat 64 (Decode.sext 32 64 off.toUInt32.toNat) = off.toBitVec.signExtend 64 := by
+    simpa using decode_sext32_64_toNat off.toUInt32
+  have hcond : ({ s1.cpu.rflags with rf := false } : Rflags).cond X64Cond.ge.code = !b := by
+    show (s1.cpu.rflags.sf == s1.cpu.rflags.of) = !b
+    rw [hsf, hof]; cases b <;> rfl
+  have hnext := rip_step hrip (rfl : _ + 6 = _)
+  cases b with
+  | false =>
+    have hcan' : Addr.canonical prof.feat.la57
+        (Addr.add s1.cpu.rip 6 + off.toBitVec.signExtend 64) = true := by
+      rw [hnext, hkt]; exact hcan
+    trjitt_x86_req
+    simp only [hcond, hsext, hcan', Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+    trjitt_x86_req
+    refine ⟨_, rfl, _, _, ⟨?_, rfl, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+    simp only [hsext]
+    rw [← hkt, ← hnext]
+  | true =>
+    trjitt_x86_req
+    simp only [hcond, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    trjitt_x86_req
+    exact ⟨_, rfl, _, _, ⟨hnext, rfl, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
 
 end KY
 
@@ -749,6 +871,42 @@ theorem CS.testJe_t (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (
   have := h.testJe z r tgt ht hc1 hc2
   rwa [ite_eq_left hx] at this
 
+/-- `test r, r; jge tgt`: taken when `r` is nonnegative as a signed 64-bit integer. -/
+theorem CS.testJge (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
+    (tgt : Nat) (ht : tgt < img.size)
+    (hc1 : CodeBuf.SliceAt img k ((test64rr r r).map byteToU8))
+    (hc2 : CodeBuf.SliceAt img (k + (test64rr r r).length)
+      ((jccRel32 .ge (rel32Disp (k + (test64rr r r).length + 6) tgt)).map byteToU8)) :
+    ExecSteps prof 2 s (CS a lo hi c s0
+      (if (g.get r).msb then k + (test64rr r r).length + 6 else tgt) g F) := by
+  have hc1' := h.code z hc1
+  have he := (h.env z).loaded
+  obtain ⟨mem, vec, cf, zf, is, fr, hF⟩ := h
+  refine (KY.testJge32 is r _ tgt hc1' (fun s1 hm hp => bytesAt_of_sliceAt_x64
+    (loadedX64_of_same_mem_pkru he hm hp) hc2) (rel_exact z hc2.1 ht) (code_canon z ht)).mono
+      fun s' ⟨c', z', h'⟩ => ⟨mem, vec, c', z', ?_, fr, hF⟩
+  cases hb : (g.get r).msb <;> rw [hb] at h' <;> exact h'
+
+theorem CS.testJge_t (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
+    (tgt : Nat) (ht : tgt < img.size)
+    (hc1 : CodeBuf.SliceAt img k ((test64rr r r).map byteToU8))
+    (hc2 : CodeBuf.SliceAt img (k + (test64rr r r).length)
+      ((jccRel32 .ge (rel32Disp (k + (test64rr r r).length + 6) tgt)).map byteToU8))
+    (hx : (g.get r).msb = false) :
+    ExecSteps prof 2 s (CS a lo hi c s0 tgt g F) := by
+  have := h.testJge z r tgt ht hc1 hc2
+  rw [hx] at this; simpa only [Bool.false_eq_true, ↓reduceIte] using this
+
+theorem CS.testJge_f (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
+    (tgt : Nat) (ht : tgt < img.size)
+    (hc1 : CodeBuf.SliceAt img k ((test64rr r r).map byteToU8))
+    (hc2 : CodeBuf.SliceAt img (k + (test64rr r r).length)
+      ((jccRel32 .ge (rel32Disp (k + (test64rr r r).length + 6) tgt)).map byteToU8))
+    (hx : (g.get r).msb = true) :
+    ExecSteps prof 2 s (CS a lo hi c s0 (k + (test64rr r r).length + 6) g F) := by
+  have := h.testJge z r tgt ht hc1 hc2
+  rw [hx] at this; simpa only [↓reduceIte] using this
+
 theorem CS.testJe_f (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
     (tgt : Nat) (ht : tgt < img.size)
     (hc1 : CodeBuf.SliceAt img k ((test64rr r r).map byteToU8))
@@ -859,6 +1017,12 @@ theorem CS.movsxd (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (ds
     ExecSteps prof 1 s (CS a lo hi c s0 (k + 3)
       (g.set dst (((g.get src).setWidth 32).signExtend 64)) F) :=
   h.reg fun _ _ _ _ is => (KY.movsxd is dst src (h.code z hc)).mono fun _ h' => ⟨_, _, _, h'⟩
+
+theorem CS.movsx16_64 (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (dst src : X64Reg)
+    (hc : CodeBuf.SliceAt img k ((Trjitt.Emit.X64Encoder.movsx16_64 dst src).map byteToU8)) :
+    ExecSteps prof 1 s (CS a lo hi c s0 (k + 4)
+      (g.set dst (((g.get src).setWidth 16).signExtend 64)) F) :=
+  h.reg fun _ _ _ _ is => (KY.movsx16_64 is dst src (h.code z hc)).mono fun _ h' => ⟨_, _, _, h'⟩
 
 /-- `mov r32, [base + disp]` of four image bytes. -/
 theorem CS.loadImg32 (z : RunIn prof a img hi s0) (hR : X86SpanPerm prof.feat s0 a.codeSpan .read)
@@ -1237,6 +1401,36 @@ theorem CS.testJns8_neg (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F 
     ExecSteps prof 2 s (CS a lo hi c s0 (k + (test32rr r r).length + 2) g F) := by
   have := h.testJns8 z r n hn ht hc1 hc2
   rwa [ite_eq_left hx] at this
+
+theorem rel8_neg (b : Addr) (fall m : Nat) (hm : m ≤ 128) (hmk : m ≤ fall) :
+    b.add fall + (Int8.ofInt (-(m : Int))).toBitVec.signExtend 64 = b.add (fall - m) := by
+  have h8 : (Int8.ofInt (-(m : Int))).toBitVec.toInt = -(m : Int) := by
+    change (BitVec.ofInt 8 (-(m : Int))).toInt = _
+    rw [BitVec.toInt_ofInt]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  have hs : (Int8.ofInt (-(m : Int))).toBitVec.signExtend 64 = -BitVec.ofNat 64 m := by
+    rw [← BitVec.ofInt_toInt (x := (Int8.ofInt (-(m : Int))).toBitVec.signExtend 64),
+      BitVec.toInt_signExtend_of_le (by omega), h8, BitVec.ofInt_neg, BitVec.ofInt_natCast]
+  rw [hs, ← BitVec.sub_eq_add_neg]
+  exact addr_add_sub b fall m hmk
+
+/-- `test r64, r64; js -m`. -/
+theorem CS.testJs8_back (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
+    (m : Nat) (hm : m ≤ 128) (hmk : m ≤ k + (test64rr r r).length + 2)
+    (ht : k + (test64rr r r).length + 2 - m < img.size)
+    (hc1 : CodeBuf.SliceAt img k ((test64rr r r).map byteToU8))
+    (hc2 : CodeBuf.SliceAt img (k + (test64rr r r).length)
+      ((jccRel8 .s (Int8.ofInt (-(m : Int)))).map byteToU8)) :
+    ExecSteps prof 2 s (CS a lo hi c s0
+      (if (g.get r).msb then k + (test64rr r r).length + 2 - m
+        else k + (test64rr r r).length + 2) g F) := by
+  have hc1' := h.code z hc1
+  have he := (h.env z).loaded
+  obtain ⟨mem, vec, cf, zf, is, fr, hF⟩ := h
+  refine (KY.testJs8 is r _ _ hc1' (fun s1 hm' hp => bytesAt_of_sliceAt_x64
+    (loadedX64_of_same_mem_pkru he hm' hp) hc2) (rel8_neg _ _ m hm hmk) (code_canon z ht)).mono
+      fun s' ⟨c', z', h'⟩ => ⟨mem, vec, c', z', ?_, fr, hF⟩
+  cases hb : (g.get r).msb <;> rw [hb] at h' <;> exact h'
 
 theorem CS.testJns8_pos (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
     (n : Nat) (hn : n < 128) (ht : k + (test32rr r r).length + 2 + n < img.size)

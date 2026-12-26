@@ -5,7 +5,7 @@ import Trjitt.Backend.X64ExitLabels
 # Emission that keeps the labels bound before it
 
 `Leaves L` is emission that rebinds no label that was there before, but those in `L`. The code of a deopt task binds its own
-labels (`leaves_deoptNext`), and the phases behind it bind none of them (`leaves_desc`, `stubs_keep`).
+labels (`leaves_deoptNext`), and the phases behind it bind none of them (`leaves_doors`, `stubs_keep`).
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
@@ -89,11 +89,11 @@ instance leaves_mark (t : EmitState) (id : UInt32) [h : Leaves L s t] [n : Binds
     · exact hL h
     · omega
 
-instance leaves_fault (t : EmitState) (pc : UInt32) (r : Nat) (e : ExitCode) (l q : UInt8) [h : Leaves L s t] :
+instance leaves_fault (t : EmitState) (pc : UInt32) (r : Int) (e : ExitCode) (l q : UInt8) [h : Leaves L s t] :
     Leaves L s (t.allocFaultStub pc r e l q).1 := by
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.grow (.inr rfl) rfl
 
-instance leaves_exit (t : EmitState) (pc : UInt32) (r : Nat) [h : Leaves L s t] : Leaves L s (t.allocExitStub pc r).1 := by
+instance leaves_exit (t : EmitState) (pc : UInt32) (r : Int) [h : Leaves L s t] : Leaves L s (t.allocExitStub pc r).1 := by
   rcases t with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact h.grow (.inr rfl) rfl
 
 instance leaves_stubFor (t : EmitState) (key : SharedStub) [h : Leaves L s t] : Leaves L s (t.stubFor key).1 := by
@@ -141,18 +141,18 @@ theorem leaves_foldl {L : List Nat} {α : Type} (f : EmitState → α → EmitSt
 
 /-! ## The slot emitters -/
 
-theorem leaves_aluAt (L : List Nat) (st : EmitState) (ver : Version) (pc : UInt32) (refund : Nat) (s0 s1 is32 isImm : Bool)
+theorem leaves_aluAt (L : List Nat) (st : EmitState) (ver : Version) (pc : UInt32) (refund : Int) (s0 s1 is32 isImm : Bool)
     (op : AluOp) (dst src : Reg) (imm : Int32) : Leaves L st (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := by
   unfold emitAluAt
   cases op <;> dsimp only <;> infer_instance
 
 instance leaves_emitAluAt {L : List Nat} {s : EmitState} (st : EmitState) (ver : Version) (pc : UInt32)
-    (refund : Nat) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Leaves L s st] :
+    (refund : Int) (s0 s1 is32 isImm : Bool) (op : AluOp) (dst src : Reg) (imm : Int32) [h : Leaves L s st] :
     Leaves L s (emitAluAt st ver pc refund s0 s1 is32 isImm op dst src imm) := h.trans (leaves_aluAt ..)
 
-theorem leaves_op (L : List Nat) (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (bmax cuB : Nat)
+theorem leaves_op (L : List Nat) (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) (op : IrOpView) (paid : Int) (cuB : Nat)
     (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool)) (memStart : Option Nat) :
-    Leaves L st (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := by
+    Leaves L st (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := by
   unfold emitX64Op
   rcases redirect with _ | ⟨dest, inv⟩ <;> cases op <;> dsimp only <;> first
     | infer_instance
@@ -161,9 +161,9 @@ theorem leaves_op (L : List Nat) (ir : PackedIrProg) (plan : MachPlan) (st : Emi
         | (simp only [Id.run_bind, Id.run_pure]; infer_instance))
 
 instance leaves_emitX64Op {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (op : IrOpView) (bmax cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
+    (op : IrOpView) (paid : Int) (cuB : Nat) (w0 w1 slow : Bool) (redirect : Option (UInt32 × Bool))
     (memStart : Option Nat := none) [h : Leaves L s st] :
-    Leaves L s (emitX64Op ir plan st pc op bmax cuB w0 w1 slow redirect memStart) := h.trans (leaves_op ..)
+    Leaves L s (emitX64Op ir plan st pc op paid cuB w0 w1 slow redirect memStart) := h.trans (leaves_op ..)
 
 theorem leaves_sliceOp (L : List Nat) (ir : PackedIrProg) (env : SliceEnv) (pc cu : Nat) (tk : EmitTasks) (b : CodeBuf) :
     Leaves L ⟨tk, b⟩ (sliceOp ir env pc cu tk b) := by
@@ -194,11 +194,11 @@ theorem leaves_goE (L : List Nat) (ir : PackedIrProg) (env : SliceEnv) : ∀ (fu
     · rw [go_done ir env pc cu (fuel + 1) tk b (by omega)]; exact .refl L _
 
 instance leaves_body {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (sPc ePc bMax cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
+    (sPc ePc : Nat) (paid : Int) (cuStart : Nat) (w0 w1 slow : Bool) (xmm : X64Xmm.Plan)
     (memStart : Option Nat := none) [h : Leaves L s st] :
-    Leaves L s (emitX64SliceBody ir plan st sPc ePc bMax cuStart w0 w1 slow xmm memStart) := by
+    Leaves L s (emitX64SliceBody ir plan st sPc ePc paid cuStart w0 w1 slow xmm memStart) := by
   rw [emitX64SliceBody_eq]
-  exact h.trans (leaves_goE L ir ⟨plan, ePc, bMax, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
+  exact h.trans (leaves_goE L ir ⟨plan, ePc, paid, w0, w1, slow, xmm, memStart⟩ _ _ _ _ _)
 
 instance leaves_clear {L : List Nat} {s : EmitState} (st : EmitState) (mask : UInt16) [h : Leaves L s st] : Leaves L s (clearWindows st mask) :=
   h.of_tasks (clearWindows_tasks st mask)
@@ -220,31 +220,35 @@ instance leaves_repair {L : List Nat} {s : EmitState} (st : EmitState) (h : X64X
 
 /-! ## The code of one task -/
 
-/-- Behind the label the guards branch to. -/
+/-- Behind the label the guards branch to, or the head of a block. -/
 def deoptTail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : EmitState :=
-  let sp := t.startPc.toNat
-  let ep := t.endPc.toNat
-  let r := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
-  let s := if r.2.2 then
-      let cost : UInt32 := if t.blockMaxCu.toNat ≥ t.cuConsumedBefore.toNat then
-        UInt32.ofNat (t.blockMaxCu.toNat - t.cuConsumedBefore.toNat) else 0
-      r.1.withCb fun b => emitColdTransfer (emitMov32ri b rax r.2.1) t.startPc cost
-        (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore true
-    else emitX64SliceBody ir inp.info r.1 sp ep t.blockMaxCu.toNat t.cuConsumedBefore.toNat false false true
-  (repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
+  match t.look with
+  | some mark => s.withCb fun b => emitJmpRelaxFixup (emitJccRelaxFixup (emitAlu64ri32 b .cmp x64Cu mark) .l
+      (drvTargets ir inp).oocPureShared) t.rejoinTgt
+  | none =>
+    let sp := t.startPc.toNat
+    let ep := t.endPc.toNat
+    let r := if linearDeoptEnd ir sp ep == ep then s.appendColdRun ir sp ep 0 else (s, 0, false)
+    let s := if r.2.2 then
+        r.1.withCb fun b => emitDeoptTransfer (emitMov32ri b rax r.2.1) t.startPc (t.paid - t.cuConsumedBefore.toNat)
+          (drvTargets ir inp).coldDeoptStepShared (drvTargets ir inp).coldStepCore
+      else emitX64SliceBody ir inp.info r.1 sp ep t.paid t.cuConsumedBefore.toNat false false true
+    (repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)).withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
 
 theorem deoptNext_split (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) :
     deoptNext ir inp t s = deoptTail ir inp t (s.markTargetHere t.targetId) := by
   unfold deoptNext deoptTail
   simp only [Id.run_pure, Id.run_bind]
-  split <;> (try split) <;> rfl
+  cases t.look with
+  | some mark => rfl
+  | none => dsimp only; split <;> (try split) <;> rfl
 
 theorem leaves_tail (L : List Nat) (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) :
     Leaves L s (deoptTail ir inp t s) := by
-  unfold deoptTail; dsimp only; infer_instance
+  unfold deoptTail; split <;> ((try dsimp only); infer_instance)
 
 theorem grew_tail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) : Grew s.cb (deoptTail ir inp t s).cb := by
-  unfold deoptTail; dsimp only; infer_instance
+  unfold deoptTail; split <;> ((try dsimp only); infer_instance)
 
 theorem leaves_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (s : EmitState) :
     Leaves (taskIds t) s (deoptNext ir inp t s) := by
@@ -255,145 +259,10 @@ theorem leaves_deoptNext (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDe
 
 /-! ## Later phases -/
 
-
-theorem leaves_rungAt_self {L : List Nat} (t : EmitState) (k pc : Nat) : Leaves L t (t.rungAt k pc) := by
-  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
-
-theorem leaves_rungs_self {L : List Nat} (t : EmitState) (f : Nat → Nat) : ∀ n, Leaves L t (t.rungs f n)
-  | 0 => .refl _ _
-  | n + 1 => (leaves_rungs_self t f n).trans (leaves_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
-
-theorem leaves_ladder_self {L : List Nat} (t : EmitState) (f : Nat → Nat) (n : Nat) : Leaves L t (t.ladder f n) := by
-  unfold EmitState.ladder
-  split
-  · rw [withTargets_eq]; infer_instance
-  · exact leaves_rungs_self t f n
-
-instance leaves_ladder {L : List Nat} {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Leaves L s t] : Leaves L s (t.ladder f n) := h.trans (leaves_ladder_self t f n)
-
-instance leaves_tick {L : List Nat} {s : EmitState} (t : EmitState) (pc : Nat) [h : Leaves L s t] : Leaves L s (t.tick pc) := by unfold EmitState.tick; infer_instance
-
-theorem leaves_coldGo {L : List Nat} {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
-    ∀ (fuel pc : Nat) (st : EmitState), Leaves L s st → Leaves L s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
-  | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h
-  | fuel + 1, pc, st, h => by
-    haveI := h
-    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Leaves L s st'],
-        Leaves L s (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st') :=
-      fun pc' st' h' => leaves_coldGo ir plan ePc targets fuel pc' st' h'
-    rw [emitX64ColdOocDesc.go]
-    dsimp only
-    by_cases h1 : pc ≥ ePc
-    · simp only [h1, ↓reduceIte]; exact h
-    simp only [h1, ↓reduceIte]
-    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
-    · simp only [h2, ↓reduceIte]; infer_instance
-    simp only [h2, Bool.false_eq_true, ↓reduceIte]
-    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
-    · simp only [h3, ↓reduceIte]; infer_instance
-    simp only [h3, ↓reduceIte]
-    generalize ir.getSlot pc = op
-    simp only [Id.run_bind, Id.run_pure]
-    cases op <;> (try dsimp only) <;> first
-      | infer_instance
-      | (repeat' split) <;> first
-          | infer_instance
-          | (generalize hX : (Id.run _ : EmitState) = X
-             have hG : Leaves L s X := by
-               rw [← hX]
-               refine leaves_loop _ _ _ inferInstance fun k t => ⟨?_⟩
-               simp only [Id.run_pure, stepVal]
-               split <;> infer_instance
-             infer_instance)
-
-theorem leaves_desc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (desc : ColdOocBlockDesc) (tgt : UInt32) :
-    Leaves [tgt.toNat] st (emitX64ColdOocDesc ir plan st desc tgt) := by
-  haveI : ∀ u, Binds [tgt.toNat] st u tgt := fun u => ⟨fun _ _ => .inl List.mem_cons_self⟩
-  unfold emitX64ColdOocDesc
-  dsimp only
-  split
-  · infer_instance
-  · split
-    · infer_instance
-    · haveI := leaves_coldGo (L := [tgt.toNat]) (s := st) ir plan desc.endPc.toNat st.targets (desc.endPc.toNat - desc.startPc.toNat + 1)
-        desc.startPc.toNat _ (inferInstance : Leaves _ st (((st.markTargetHere tgt).appendColdRun ir desc.startPc.toNat
-          desc.endPc.toNat desc.blockMaxCu.toNat).1.withCb fun b =>
-            emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)))
-      infer_instance
-
 theorem tidy_tail (ir : PackedIrProg) (inp : X64Stream.Input) (t : ColdDeoptTask) (st : EmitState) : Tidy st (deoptNext ir inp t st) := by
   unfold deoptNext
   simp only [Id.run_pure, Id.run_bind]
   (repeat' split) <;> (simp only [Id.run_pure]; infer_instance)
-
-
-theorem tidy_rungAt_self  (t : EmitState) (k pc : Nat) : Tidy t (t.rungAt k pc) := by
-  unfold EmitState.rungAt; simp only [withTargets_eq]; infer_instance
-
-theorem tidy_rungs_self  (t : EmitState) (f : Nat → Nat) : ∀ n, Tidy t (t.rungs f n)
-  | 0 => .refl _
-  | n + 1 => (tidy_rungs_self t f n).trans (tidy_rungAt_self (t.rungs f n) (n + 1) (f (n + 1)))
-
-theorem tidy_ladder_self  (t : EmitState) (f : Nat → Nat) (n : Nat) : Tidy t (t.ladder f n) := by
-  unfold EmitState.ladder
-  split
-  · rw [withTargets_eq]; infer_instance
-  · exact tidy_rungs_self t f n
-
-instance tidy_ladder {s : EmitState} (t : EmitState) (f : Nat → Nat) (n : Nat) [h : Tidy s t] : Tidy s (t.ladder f n) := h.trans (tidy_ladder_self t f n)
-
-instance tidy_tick {s : EmitState} (t : EmitState) (pc : Nat) [h : Tidy s t] : Tidy s (t.tick pc) := by unfold EmitState.tick; infer_instance
-
-theorem tidy_coldGo {s : EmitState} (ir : PackedIrProg) (plan : MachPlan) (ePc : Nat) (targets : FixedTargets) :
-    ∀ (fuel pc : Nat) (st : EmitState), Tidy s st → Tidy s (emitX64ColdOocDesc.go ir plan ePc targets pc fuel st)
-  | 0, pc, st, h => by rw [emitX64ColdOocDesc.go]; exact h
-  | fuel + 1, pc, st, h => by
-    haveI := h
-    haveI ih : ∀ (pc' : Nat) (st' : EmitState) [Tidy s st'],
-        Tidy s (emitX64ColdOocDesc.go ir plan ePc targets pc' fuel st') :=
-      fun pc' st' h' => tidy_coldGo ir plan ePc targets fuel pc' st' h'
-    rw [emitX64ColdOocDesc.go]
-    dsimp only
-    by_cases h1 : pc ≥ ePc
-    · simp only [h1, ↓reduceIte]; exact h
-    simp only [h1, ↓reduceIte]
-    by_cases h2 : (ir.getSlot pc == IrOpView.empty) = true
-    · simp only [h2, ↓reduceIte]; infer_instance
-    simp only [h2, Bool.false_eq_true, ↓reduceIte]
-    by_cases h3 : opCuMax (ir.getSlot pc) ≤ 1
-    · simp only [h3, ↓reduceIte]; infer_instance
-    simp only [h3, ↓reduceIte]
-    generalize ir.getSlot pc = op
-    simp only [Id.run_bind, Id.run_pure]
-    cases op <;> (try dsimp only) <;> first
-      | infer_instance
-      | (repeat' split) <;> first
-          | infer_instance
-          | (generalize hX : (Id.run _ : EmitState) = X
-             have hG : Tidy s X := by
-               rw [← hX]
-               refine tidy_loop _ _ _ inferInstance fun k t => ⟨?_⟩
-               simp only [Id.run_pure, stepVal]
-               split <;> infer_instance
-             infer_instance)
-
-theorem tidy_desc (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (desc : ColdOocBlockDesc) (tgt : UInt32) :
-    Tidy st (emitX64ColdOocDesc ir plan st desc tgt) := by
-  unfold emitX64ColdOocDesc
-  dsimp only
-  split
-  · infer_instance
-  · split
-    · infer_instance
-    · haveI := tidy_coldGo (s := st) ir plan desc.endPc.toNat st.targets (desc.endPc.toNat - desc.startPc.toNat + 1)
-        desc.startPc.toNat _ (inferInstance : Tidy st (((st.markTargetHere tgt).appendColdRun ir desc.startPc.toNat
-          desc.endPc.toNat desc.blockMaxCu.toNat).1.withCb fun b =>
-            emitAlu64ri32 b .add x64Cu (Int32.ofUInt32 desc.blockMaxCu)))
-      infer_instance
-
-theorem tidy_ooc (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : ∀ i, Tidy st (oocState ir inp st i)
-  | 0 => .refl _
-  | i + 1 => (tidy_ooc ir inp st i).trans (tidy_desc ..)
 
 theorem mid_tasks (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : (midPhase ir inp st).1.targetOffs = st.targetOffs ∧
     ∀ i, StubId (midPhase ir inp st).1 i ↔ StubId st i := by
@@ -401,6 +270,40 @@ theorem mid_tasks (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
   split
   · rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩; exact ⟨rfl, fun _ => Iff.rfl⟩
   · exact ⟨rfl, fun _ => Iff.rfl⟩
+
+/-- The doors bind reserved labels in `[proBound, doorBound)`, keep `targetOffs.size` and every id `≥ doorBound`, and queue no stub. -/
+theorem doors_tasks (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
+    (doorsPhase ir inp st).1.targetOffs.size = st.targetOffs.size ∧
+    (doorsPhase ir inp st).1.targets = st.targets ∧
+    (st.targets.skip = 0 → st.targetOffs.size < 2 ^ 32 → doorBound ir inp ≤ st.targetOffs.size →
+      ∀ i, doorBound ir inp ≤ i → (doorsPhase ir inp st).1.targetOffs[i]! = st.targetOffs[i]!) ∧
+    ∀ i, StubId (doorsPhase ir inp st).1 i ↔ StubId st i := by
+  unfold doorsPhase
+  split
+  · suffices ∀ k, k ≤ inp.headers.size →
+        (doorState ir inp st k).1.targetOffs.size = st.targetOffs.size ∧
+        (doorState ir inp st k).1.targets = st.targets ∧
+        (st.targets.skip = 0 → st.targetOffs.size < 2 ^ 32 → doorBound ir inp ≤ st.targetOffs.size →
+          ∀ i, doorBound ir inp ≤ i → (doorState ir inp st k).1.targetOffs[i]! = st.targetOffs[i]!) ∧
+        ∀ i, StubId (doorState ir inp st k).1 i ↔ StubId st i from this _ (Nat.le_refl _)
+    intro k hk
+    induction k with
+    | zero => exact ⟨rfl, rfl, fun _ _ _ _ _ => rfl, fun _ => Iff.rfl⟩
+    | succ k ih =>
+      obtain ⟨hsz, ht, hkp, hst⟩ := ih (by omega)
+      have hstep_eq : doorState ir inp st (k + 1) = doorNext ir inp k (doorState ir inp st k) := rfl
+      rw [hstep_eq]
+      unfold doorNext
+      split
+      · exact ⟨hsz, ht, hkp, hst⟩
+      · dsimp only
+        obtain ⟨_, m2, m3, m4, _⟩ := mark_tasks (doorState ir inp st k).1 (proBound ir inp + k).toUInt32
+        refine ⟨by rw [withCb_tasks, mark_size, hsz], by rw [withCb_tasks, markTargetHere_targets, ht], fun hsk h32 hdb i hi => ?_, fun i => ?_⟩
+        · have hlt : proBound ir inp + k < doorBound ir inp := by unfold doorBound; omega
+          have hne : (proBound ir inp + k).toUInt32.toNat ≠ i := by rw [toUInt32_toNat_of_lt (by omega)]; omega
+          rw [withCb_tasks, mark_offs _ _ (by rw [ht]; exact hsk), set!_get!_ne _ hne, hkp hsk h32 hdb i hi]
+        · rw [← hst i]; unfold StubId; rw [withCb_tasks, m2, m3, m4]
+  · exact ⟨rfl, rfl, fun _ _ _ _ _ => rfl, fun _ => Iff.rfl⟩
 
 section Compiled
 variable {ir : PackedIrProg} {plan : MachPlan} (h : DriverFits ir plan)
@@ -413,28 +316,38 @@ theorem stubId_dyn {B : Nat} {t : EmitState} (g : Good B t) {i : Nat} (hi : Stub
   · exact (g.ids.exit e he).2
   · exact (g.ids.shared k v hk).2
 
-/-- The stubs leave every id alone that is none of theirs. -/
-theorem stubs_keep {i : Nat} (hB : fixedIds ir (drvInp plan) ≤ i) (hi : i < (sMid ir (drvInp plan)).1.targetOffs.size)
-    (hn : ¬ StubId (sMid ir (drvInp plan)).1 i) : (sFault ir (drvInp plan)).targetOffs[i]! = (sMid ir (drvInp plan)).1.targetOffs[i]! := by
+/-- What follows the deopt slices leaves every id alone that no stub waits for. -/
+theorem stubs_keep {i : Nat} (hB : doorBound ir (drvInp plan) ≤ i) (hi : i < (sDeopt ir (drvInp plan)).targetOffs.size)
+    (hn : ¬ StubId (sDeopt ir (drvInp plan)) i) : (sFault ir (drvInp plan)).targetOffs[i]! = (sDeopt ir (drvInp plan)).targetOffs[i]! := by
+  have hBfix : fixedIds ir (drvInp plan) ≤ i := by unfold doorBound proBound at hB; omega
+  obtain ⟨m1, m2⟩ := mid_tasks ir (drvInp plan) (sDeopt ir (drvInp plan))
+  obtain ⟨dsz, -, dkp, d2⟩ := doors_tasks ir (drvInp plan) (sMid ir (drvInp plan)).1
+  have m1 : (sMid ir (drvInp plan)).1.targetOffs = (sDeopt ir (drvInp plan)).targetOffs := m1
+  have hsD := (stub_stages h).sDoors.1
+  have e0 : (sDoors ir (drvInp plan)).1.targetOffs[i]! = (sDeopt ir (drvInp plan)).targetOffs[i]! := by
+    rw [← m1]; exact dkp (stub_stages h).mid.skip (stub_stages h).sMid.1 (doorBound_le_sMid ir (drvInp plan)) i hB
+  rw [← e0]
+  replace hn : ¬ StubId (sDoors ir (drvInp plan)).1 i := fun hx => hn ((m2 i).mp ((d2 i).mp hx))
+  replace hi : i < (sDoors ir (drvInp plan)).1.targetOffs.size := by show i < (doorsPhase _ _ _).1.targetOffs.size; rw [dsz, m1]; exact hi
   have S := stub_stages h
-  have H := shared_step
+  have H := shared_step ir (drvInp plan)
   have X := exit_step ir (drvInp plan)
-  obtain ⟨_, zP, _, exP, faP, _⟩ := H.fold_facts (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1
-  have k0 := H.fold_keep (i := i) (stubList (sMid ir (drvInp plan)).1) (sMid ir (drvInp plan)).1 S.sStubs.1 S.mid.skip hi
+  obtain ⟨_, zP, _, exP, faP, _⟩ := H.fold_facts (stubList (sDoors ir (drvInp plan)).1) (sDoors ir (drvInp plan)).1
+  have k0 := H.fold_keep (i := i) (stubList (sDoors ir (drvInp plan)).1) (sDoors ir (drvInp plan)).1 S.sStubs.1 S.doors.skip hi
     fun b hb e => hn (.inr (.inr ⟨b.1, b.2, mem_stubList.mp hb, e⟩))
   have hsh : (sShared ir (drvInp plan)).targetOffs = ((sStubs ir (drvInp plan)).markTargetHere
       (drvTargets ir (drvInp plan)).directDepthFault).targetOffs := by rw [shared_eq, withCb_tasks]
   obtain ⟨_, m2, m3, _⟩ := mark_tasks (sStubs ir (drvInp plan)) (drvTargets ir (drvInp plan)).directDepthFault
-  have hexS : (sShared ir (drvInp plan)).exitStubs = (sMid ir (drvInp plan)).1.exitStubs := by
+  have hexS : (sShared ir (drvInp plan)).exitStubs = (sDoors ir (drvInp plan)).1.exitStubs := by
     rw [shared_eq, withCb_tasks, m3]; exact exP
-  have hfaS : (sShared ir (drvInp plan)).faultStubs = (sMid ir (drvInp plan)).1.faultStubs := by
+  have hfaS : (sShared ir (drvInp plan)).faultStubs = (sDoors ir (drvInp plan)).1.faultStubs := by
     rw [shared_eq, withCb_tasks, m2]; exact faP
   have hP : i < (sStubs ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le hi zP
   have iS : i < (sShared ir (drvInp plan)).targetOffs.size := by rw [hsh, mark_size]; exact hP
   have hdf : (drvTargets ir (drvInp plan)).directDepthFault.toNat = ir.numSlots + 15 :=
     fixed_toNat ir (drvInp plan) (fixedIds_lt h) (k := 15) (by decide)
   have k1 : (sShared ir (drvInp plan)).targetOffs[i]! = (sStubs ir (drvInp plan)).targetOffs[i]! := by
-    rw [hsh, mark_offs _ _ S.stubs.skip, set!_get!_ne _ (by rw [hdf]; unfold fixedIds at hB; omega)]
+    rw [hsh, mark_offs _ _ S.stubs.skip, set!_get!_ne _ (by rw [hdf]; unfold fixedIds at hBfix; omega)]
   have hEsz := S.sExit.1
   have hEf := exit_fold ir (drvInp plan)
   rw [hEf] at hEsz

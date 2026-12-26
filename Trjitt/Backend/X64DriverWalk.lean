@@ -12,7 +12,7 @@ back edge with its pinning, and for an in-place patch of a byte the emitter itse
 after `b₀`. Instances let type-class resolution walk a nest of emitter applications.
 
 A helper that patches its own displacements after the fact (`emitCheckedLoadPtr`,
-`emitX64OocPureShared`, `emitX64SyscallTramp`, a conditional branch with a refund) is not a
+`emitX64SyscallTramp`, a conditional branch with a refund) is not a
 byte prefix of its result at any cursor strictly inside it, so `X64Ext` from such an interior
 cursor to a later buffer is false. Every patch lands at or after the cursor the helper was
 entered with and happens before the helper returns, so the helper as a whole satisfies `Grew`
@@ -1050,33 +1050,9 @@ instance grew_emitX64EpilogueCommon {b₀ : CodeBuf} (b : CodeBuf) [Grew b₀ b]
     Grew b₀ (emitX64EpilogueCommon b) := by
   unfold emitX64EpilogueCommon; dsimp only; infer_instance
 
-instance grew_emitX64FaultShared {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) [Grew b₀ b] :
-    Grew b₀ (emitX64FaultShared b t) := by
+instance grew_emitX64FaultShared {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (e : UInt32) [Grew b₀ b] :
+    Grew b₀ (emitX64FaultShared b t e) := by
   unfold emitX64FaultShared; dsimp only; infer_instance
-
-instance grew_emitColdTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc cu short wide : UInt32)
-    (isCall : Bool) [Grew b₀ b] : Grew b₀ (emitColdTransfer b pc cu short wide isCall) := by
-  unfold emitColdTransfer
-  cases isCall <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
-
-instance grew_emitSpentArgs {b₀ : CodeBuf} (b : CodeBuf) (pc : UInt32) [Grew b₀ b] : Grew b₀ (emitSpentArgs b pc) := by
-  unfold emitSpentArgs; infer_instance
-
-instance grew_emitSpentGate {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (pc : UInt32) [Grew b₀ b] : Grew b₀ (emitSpentGate b t pc) := by
-  unfold emitSpentGate; infer_instance
-
-instance grew_emitShortGate {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (pc : UInt32) (n : Nat) [Grew b₀ b] :
-    Grew b₀ (emitShortGate b t pc n) := by
-  unfold emitShortGate; infer_instance
-
-instance grew_emitRung {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) (k : Nat) (pc next : UInt32) [Grew b₀ b] :
-    Grew b₀ (emitRung b t k pc next) := by
-  unfold emitRung; dsimp only; infer_instance
-
-/-- The `jle` over the partial-refund path is patched once the landing is known. -/
-instance grew_emitX64OocPureShared {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) [Grew b₀ b] :
-    Grew b₀ (emitX64OocPureShared b t) := by
-  unfold emitX64OocPureShared; dsimp only; infer_instance
 
 set_option synthInstance.maxSize 4096 in
 set_option synthInstance.maxHeartbeats 400000 in
@@ -1100,21 +1076,30 @@ theorem grew_pieces3 (l s tl : UInt32) (is : List X64CallKit.Item) :
     refine fun b => Grew.trans ?_ (ih _)
     cases i <;> (simp only [X64MemRoutine.emitPiece3]; infer_instance)
 
-theorem front_first (b : CodeBuf) (l s tl : UInt32) :
-    Grew (emitX64List b (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16)) (X64MemRoutine.emitX64MemFront b l s tl) := by
-  have e : X64MemRoutine.frontCode = .ins (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16) :: X64MemRoutine.frontCode.tail := by
-    unfold X64MemRoutine.frontCode X64MemRoutine.frontItems X64MemRoutine.gateItems
-    simp only [List.cons_append, List.tail_cons]
-  unfold X64MemRoutine.emitX64MemFront
-  rw [e, List.foldl_cons]
-  exact grew_pieces3 _ _ _ _ _
-
 instance grew_emitSyscallFront {b₀ : CodeBuf} (cfg : AgaveConfig) (b : CodeBuf) (t : FixedTargets) [h : Grew b₀ b] :
     Grew b₀ (emitSyscallFront cfg b t) := by
   unfold emitSyscallFront
+  dsimp only
+  have g : Grew b₀ (emitJccRel8 (emitTest64rr b x64Cu x64Cu) .s (-14)) := inferInstance
   split
-  · exact h
-  · exact h.trans (grew_pieces3 _ _ _ _ b)
+  · exact g
+  · exact g.trans (grew_pieces3 _ _ _ _ _)
+
+instance grew_emitDeoptTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc : UInt32) (refund : Int) (short wide : UInt32) [Grew b₀ b] :
+    Grew b₀ (emitDeoptTransfer b pc refund short wide) := by
+  unfold emitDeoptTransfer; infer_instance
+
+instance grew_emitDeoptEntry {b₀ : CodeBuf} (b : CodeBuf) (core : UInt32) [Grew b₀ b] : Grew b₀ (emitDeoptEntry b core) := by
+  unfold emitDeoptEntry; dsimp only; infer_instance
+
+instance grew_emitEpilogueTest {b₀ : CodeBuf} (b : CodeBuf) (e : UInt32) [Grew b₀ b] : Grew b₀ (emitEpilogueTest b e) := by
+  unfold emitEpilogueTest; infer_instance
+
+instance grew_emitOocExit {b₀ : CodeBuf} (b : CodeBuf) [Grew b₀ b] : Grew b₀ (emitOocExit b) := by
+  unfold emitOocExit; dsimp only; infer_instance
+
+instance grew_emitSyscallOoc {b₀ : CodeBuf} (b : CodeBuf) (t : FixedTargets) [Grew b₀ b] : Grew b₀ (emitSyscallOoc b t) := by
+  unfold emitSyscallOoc; infer_instance
 
 theorem grew_foldl {b₀ : CodeBuf} (f : CodeBuf → X64Reg → CodeBuf) (hf : ∀ b r, Grew b (f b r)) :
     ∀ (l : List X64Reg) (b : CodeBuf), Grew b₀ b → Grew b₀ (l.foldl f b)
@@ -1173,14 +1158,6 @@ instance grew_emitX64RsbCallPcTableSeq {b₀ : CodeBuf} (ver : Version) (cfg : A
     Grew b₀ (X64ColdStepper.emitX64RsbCallPcTableSeq ver cfg b t m) := by
   unfold X64ColdStepper.emitX64RsbCallPcTableSeq; dsimp only; infer_instance
 
-instance grew_emitX64ColdOocEntry {b₀ : CodeBuf} (b : CodeBuf) (t : UInt32) [Grew b₀ b] :
-    Grew b₀ (X64ColdStepper.emitX64ColdOocEntry b t) := by
-  unfold X64ColdStepper.emitX64ColdOocEntry; dsimp only; infer_instance
-
-instance grew_emitX64ColdDeoptEntry {b₀ : CodeBuf} (b : CodeBuf) (t : UInt32) [Grew b₀ b] :
-    Grew b₀ (X64ColdStepper.emitX64ColdDeoptEntry b t) := by
-  unfold X64ColdStepper.emitX64ColdDeoptEntry; dsimp only; infer_instance
-
 instance grew_emitX64ColdMidEntry {b₀ : CodeBuf} (b : CodeBuf) (t : UInt32) [Grew b₀ b] :
     Grew b₀ (X64ColdStepper.emitX64ColdMidEntry b t) := by
   unfold X64ColdStepper.emitX64ColdMidEntry; dsimp only; infer_instance
@@ -1207,7 +1184,6 @@ instance grew_emitX64ColdMidEntry {b₀ : CodeBuf} (b : CodeBuf) (t : UInt32) [G
 #trjitt_verify_axioms grew_emitX64Entry
 #trjitt_verify_axioms grew_emitX64EpilogueCommon
 #trjitt_verify_axioms grew_emitX64FaultShared
-#trjitt_verify_axioms grew_emitX64OocPureShared
 #trjitt_verify_axioms grew_emitX64SyscallTramp
 #trjitt_verify_axioms grew_emitX64CalleePrologue
 #trjitt_verify_axioms grew_emitBranchWithOptionalRefund

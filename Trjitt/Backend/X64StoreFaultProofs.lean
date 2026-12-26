@@ -725,9 +725,9 @@ structure ExtCode (P : Nat → List Byte → Prop) : Prop where
   jb_below : P 353 (jccRel32 .b 73)
   load_len : P 359 (Trjitt.Emit.X64Encoder.mov64rm r13 r11 8)
   sub_len  : P 363 (alu64rr .sub r13 rcx)
-  jb_len   : P 366 (jccRel32 .b 237)
+  jb_len   : P 366 (jccRel32 .b 245)
   cmp_off  : P 372 (alu64rr .cmp r12 r13)
-  ja_off   : P 375 (jccRel32 .a 228)
+  ja_off   : P 375 (jccRel32 .a 236)
   load_fl  : P 381 (Trjitt.Emit.X64Encoder.mov32rm r13 r11 24)
   and3     : P 385 (alu32ri32 .and r13 3)
   cmp1     : P 389 (alu32ri32 .cmp r13 1)
@@ -750,10 +750,10 @@ structure ExtCode (P : Nat → List Byte → Prop) : Prop where
   fpop11   : P 440 (Trjitt.Emit.X64Encoder.pop64 r11)
   fxor     : P 442 (alu32rr .xor rax rax)
   fret     : P 444 Trjitt.Emit.X64Encoder.ret
-  g_load   : P 609 (Trjitt.Emit.X64Encoder.mov32rm r13 r11 24)
-  g_and    : P 613 (alu32ri32 .and r13 6)
-  g_jne    : P 617 (jccRel32 .ne (-178))
-  g_jmp    : P 623 (jmpRel32 (-196))
+  g_load   : P 617 (Trjitt.Emit.X64Encoder.mov32rm r13 r11 24)
+  g_and    : P 621 (alu32ri32 .and r13 6)
+  g_jne    : P 625 (jccRel32 .ne (-186))
+  g_jmp    : P 631 (jmpRel32 (-204))
 
 theorem ExtCode.imp {P Q : Nat → List Byte → Prop} (h : ∀ k bs, P k bs → Q k bs)
     (c : ExtCode P) : ExtCode Q := by
@@ -1209,13 +1209,13 @@ theorem ext_bounds (F : ExtFrame prof.feat X ctx lo n tab ext)
           mem, vec, cf', zf'⟩ lo vs) ∧
       (¬ ((g.get rcx).toNat ≤ (ext i).len.toNat ∧
           r12v.toNat ≤ ((ext i).len - g.get rcx).toNat) →
-        Run X s' ⟨Addr.add e 609,
+        Run X s' ⟨Addr.add e 617,
           searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v
             ((ext i).len - g.get rcx) r14v,
           mem, vec, cf', zf'⟩ lo vs)) := by
   have hn := table_bound F.tabCanon
   dsimp only [searchRegs] at h
-  have hgrow : Addr.canonical prof.feat.la57 (Addr.add e 609) = true :=
+  have hgrow : Addr.canonical prof.feat.la57 (Addr.add e 617) = true :=
     C.g_load.canon (by decide +kernel)
   have hpre : ExecSteps prof 2 s (fun s' =>
       Run X s' ⟨Addr.add e 366,
@@ -1238,13 +1238,13 @@ theorem ext_bounds (F : ExtFrame prof.feat X ctx lo n tab ext)
   dsimp only [searchRegs] at h2
   kit_norm at h2
   by_cases hb : (ext i).len.toNat < g.rcx.toNat
-  · have hj := K.jcc32_taken h2.is .b 237 372 609 (h2.code C.jb_len) rfl
-      (cc_b_t (decide_eq_true hb)) (tgt_fwd _ _ 237 _ (by decide +kernel)) hgrow
+  · have hj := K.jcc32_taken h2.is .b 245 372 617 (h2.code C.jb_len) rfl
+      (cc_b_t (decide_eq_true hb)) (tgt_fwd _ _ 245 _ (BitVec.eq_of_toNat_eq rfl)) hgrow
     refine (ExecReach.of_steps (Run.reg h2 hj rfl)).mono ?_
     intro s3 h3
     refine ⟨_, _, fun hin => absurd hin.1 (Nat.not_le_of_lt hb),
       fun _ => by dsimp only [searchRegs]; kit_norm_goal; exact h3⟩
-  · have hj := K.jcc32_fall h2.is .b 237 372 (h2.code C.jb_len) rfl
+  · have hj := K.jcc32_fall h2.is .b 245 372 (h2.code C.jb_len) rfl
       (cc_b_f (decide_eq_false hb))
     refine ExecReach.trans (ExecReach.of_steps (Run.reg h2 hj rfl)) ?_
     intro s3 h3
@@ -1260,8 +1260,8 @@ theorem ext_bounds (F : ExtFrame prof.feat X ctx lo n tab ext)
         intro heq
         rw [heq] at ha
         exact Nat.lt_irrefl _ ha
-      have hj2 := K.jcc32_taken h4.is .a 228 381 609 (h4.code C.ja_off) rfl (cc_a_t hcf hzf)
-        (tgt_fwd _ _ 228 _ (by decide +kernel)) hgrow
+      have hj2 := K.jcc32_taken h4.is .a 236 381 617 (h4.code C.ja_off) rfl (cc_a_t hcf hzf)
+        (tgt_fwd _ _ 236 _ (BitVec.eq_of_toNat_eq rfl)) hgrow
       refine (ExecReach.of_steps (Run.reg h4 hj2 rfl)).mono ?_
       intro s5 h5
       refine ⟨_, _, fun hin => absurd hin.2 (Nat.not_le_of_lt ha),
@@ -1271,7 +1271,7 @@ theorem ext_bounds (F : ExtFrame prof.feat X ctx lo n tab ext)
         by_cases hlt : r12v.toNat < ((ext i).len - g.rcx).toNat
         · exact Or.inl (decide_eq_true hlt)
         · exact Or.inr (beq_iff_eq.mpr (BitVec.eq_of_toNat_eq (by omega)))
-      have hj2 := K.jcc32_fall h4.is .a 228 381 (h4.code C.ja_off) rfl (cc_a_f hbe)
+      have hj2 := K.jcc32_fall h4.is .a 236 381 (h4.code C.ja_off) rfl (cc_a_f hbe)
       refine (ExecReach.of_steps (Run.reg h4 hj2 rfl)).mono ?_
       intro s5 h5
       refine ⟨_, _, fun _ => by dsimp only [searchRegs]; kit_norm_goal; exact h5,
@@ -1399,21 +1399,21 @@ theorem ext_perm_fail (F : ExtFrame prof.feat X ctx lo n tab ext)
 theorem ext_grow_prefix (F : ExtFrame prof.feat X ctx lo n tab ext)
     (C : ExtCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs))
     {vs : List (BitVec 64)} {r10v r12v r13v r14v : BitVec 64} {i : Nat} (hi : i < n)
-    (h : Run X s ⟨Addr.add e 609,
+    (h : Run X s ⟨Addr.add e 617,
       searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v r13v r14v,
       mem, vec, cf, zf⟩ lo vs) :
     ExecSteps prof 2 s (fun s' =>
-      Run X s' ⟨Addr.add e 617,
+      Run X s' ⟨Addr.add e 625,
         searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v
           (((ext i).flags &&& 6).setWidth 64) r14v,
         mem, vec, false, (ext i).flags &&& 6 == 0⟩ lo vs) := by
   have hn := table_bound F.tabCanon
   dsimp only [searchRegs] at h
-  kstep (Run.load32 h r13 r11 24 613 ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags C.g_load F.tabR
+  kstep (Run.load32 h r13 r11 24 621 ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags C.g_load F.tabR
     (show 32 * i + 24 + 4 ≤ 32 * n by omega) (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_24)
     ((h.kept32 (F.tabK (32 * i + 24) 4 (by omega))).trans
       (by have := (F.entries i hi).2.2.2; rwa [addr_add_add] at this))) => s1 h1
-  have h2 := K.and32ri h1.is r13 6 617 (h1.code C.g_and)
+  have h2 := K.and32ri h1.is r13 6 625 (h1.code C.g_and)
   refine (Run.reg h1 h2 (by kit_rsp)).mono ?_
   intro s2 h2
   kit_norm at h2
@@ -1427,7 +1427,7 @@ theorem ext_grow_fail (F : ExtFrame prof.feat X ctx lo n tab ext)
     (C : ExtCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs))
     {r10v r12v r13v r14v v11 : BitVec 64} {i : Nat} (hi : i < n)
     (hfl : (ext i).flags &&& 6 = 0)
-    (h : Run X s ⟨Addr.add e 609,
+    (h : Run X s ⟨Addr.add e 617,
       searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v r13v r14v,
       mem, vec, cf, zf⟩ lo [g.get r14, g.get r13, g.get r12, g.get r10, v11]) :
     ExecReach prof s (ExtExit X lo g vec v11 0) := by
@@ -1441,9 +1441,9 @@ theorem ext_grow_fail (F : ExtFrame prof.feat X ctx lo n tab ext)
           (((ext i).flags &&& 6).setWidth 64) r14v,
         mem, vec, false, (ext i).flags &&& 6 == 0⟩
         lo [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
-    kreg h2 (K.jcc32_fall h2.is .ne (-178) 623 (h2.code C.g_jne) rfl (cc_ne_f hz)) => s3 h3
-    have h4 := K.jmp32 h3.is (-196) 628 432 (h3.code C.g_jmp)
-      (tgt_abs _ 628 432 _ (by decide +kernel)) (C.fpop14.canon (by decide +kernel))
+    kreg h2 (K.jcc32_fall h2.is .ne (-186) 631 (h2.code C.g_jne) rfl (cc_ne_f hz)) => s3 h3
+    have h4 := K.jmp32 h3.is (-204) 636 432 (h3.code C.g_jmp)
+      (tgt_abs _ 636 432 _ (by decide +kernel)) (C.fpop14.canon (by decide +kernel))
     refine (Run.reg h3 h4 rfl).mono ?_
     intro s4 h4
     dsimp only [searchRegs]
@@ -1459,7 +1459,7 @@ theorem ext_grow_cow (F : ExtFrame prof.feat X ctx lo n tab ext)
     {vs : List (BitVec 64)} {r10v r12v r13v r14v : BitVec 64} {i : Nat} (hi : i < n)
     (hfl : (ext i).flags &&& 6 ≠ 0)
     (hcow : Addr.canonical prof.feat.la57 (Addr.add e 445) = true)
-    (h : Run X s ⟨Addr.add e 609,
+    (h : Run X s ⟨Addr.add e 617,
       searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v r13v r14v,
       mem, vec, cf, zf⟩ lo vs) :
     ExecReach prof s (fun s' => ∃ r13v' cf' zf',
@@ -1470,8 +1470,8 @@ theorem ext_grow_cow (F : ExtFrame prof.feat X ctx lo n tab ext)
   intro s2 h2
   dsimp only [searchRegs] at h2
   have hz : ((ext i).flags &&& 6 == 0) = false := beq_eq_false_iff_ne.mpr hfl
-  have h3 := K.jcc32_taken h2.is .ne (-178) 623 445 (h2.code C.g_jne) rfl (cc_ne_t hz)
-    (tgt_abs _ 623 445 _ (by decide +kernel)) hcow
+  have h3 := K.jcc32_taken h2.is .ne (-186) 631 445 (h2.code C.g_jne) rfl (cc_ne_t hz)
+    (tgt_abs _ 631 445 _ (by decide +kernel)) hcow
   refine (ExecReach.of_steps (Run.reg h2 h3 rfl)).mono ?_
   intro s3 h3
   exact ⟨_, _, _, by dsimp only [searchRegs]; exact h3⟩
@@ -1909,7 +1909,7 @@ theorem insnAt_of_helperAt {feat : Features} {s : State} {env : HostEnv} {buf : 
     (henc : (X64StoreFaultLayout.storeHelperBytes.drop k).take enc.length = enc.map byteToU8)
     (hfix : k + enc.length ≤ X64StoreFaultLayout.storeHelperCallSlot ∨
       X64StoreFaultLayout.storeHelperCallSlot + 4 ≤ k)
-    (hk : k + enc.length ≤ 628) : InsnAt feat s env off k enc := by
+    (hk : k + enc.length ≤ 636) : InsnAt feat s env off k enc := by
   refine ⟨h.bytesAt_entry hload k enc henc hfix, ?_⟩
   have hb := h.bound
   rw [X64StoreFaultLayout.storeHelperBytes_length] at hb

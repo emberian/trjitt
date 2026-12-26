@@ -312,7 +312,7 @@ theorem jccRelax_size (b : CodeBuf) (cc : X64Cond) (id : UInt32) :
 theorem runtime_singleton_loaded {base : Addr} (hi : ImgOk ir owner callback table base)
     (feat : Features) (i : Nat) (hlt : i < (rtSteps ir owner callback table).length)
     (wr : Bool) (span : UInt32) (hspan : span < 0x80000000)
-    (hbody : (rtSteps ir owner callback table)[i].2 = fun st => emitSingleton st wr span) :
+    (hbody : (rtSteps ir owner callback table)[i].2 = fun st => emitSingleton st wr span rtT.epilogueCommon 0) :
     ∃ missOff, SingletonHitLoaded (runtime ir owner callback table).1 base feat (tblDisp wr)
       (Int32.ofUInt32 span) (stageOff ir owner callback table i) 6 6 6 missOff := by
   obtain ⟨miss, fault, hm, -, hcb, hT, -⟩ := twoLabels_stage hi.patch i hlt _ _ _
@@ -383,7 +383,7 @@ def singletonStage (wr : Bool) (w : MemWidth) : Nat :=
 theorem singletonStage_step (wr : Bool) (w : MemWidth) :
     ∃ h : singletonStage wr w < (rtSteps ir owner callback table).length,
       (rtSteps ir owner callback table)[singletonStage wr w] =
-        (probeId 0 wr w, fun st => emitSingleton st wr w.bytes.toUInt32) := by
+        (probeId 0 wr w, fun st => emitSingleton st wr w.bytes.toUInt32 rtT.epilogueCommon 0) := by
   cases wr <;> cases w <;> exact ⟨by rw [rtSteps_length]; decide, rfl⟩
 
 /-- **Every single-access probe of the linked runtime honours `ProbeContract`**, at the address

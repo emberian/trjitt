@@ -1,4 +1,6 @@
 import Trjitt.Backend.X64PlannedCover
+import Trjitt.Backend.X64Ways
+import Trjitt.Backend.X64DriverInstance
 import Trjitt.Backend.TargetAdequacy
 import Trjitt.Backend.X64AbiCall
 import Trjitt.Backend.X64OracleHost
@@ -21,7 +23,7 @@ import Trjitt.Ir.TargetIrWfPasses
   Its two hypotheses say that the image is small. The emitter keys its shared stubs and cold words by a hash
   map, whose index is a machine word of unknown width, so the kernel cannot compute the size.
 
-Every meter is allowed. Low ones run through the cold stepper. `X64TxRunUniversal` has the statements about every verified program.
+Every meter a caller may pass is allowed (`UnitsOk`), however low. `X64TxRunUniversal` has the statements about every verified program.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -32,7 +34,7 @@ open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.X64SliceSim Trjitt.Bac
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64RunSlots Trjitt.Backend.X64DriverTotal
 open Trjitt.Backend.X64EntryLive Trjitt.Backend.X64ProgramSim Trjitt.Backend.X64WholeSim
-open Trjitt.Backend.X64ColdBroke Trjitt.Backend.X64CoverCheck
+open Trjitt.Backend.X64CoverCheck
 
 /-! ## Any checked program -/
 
@@ -52,6 +54,7 @@ structure Begins (ir : PackedIrProg) (vm : VmState) : Prop where
   entry : EntryState ir vm
   mem   : vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize)
   r10   : vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64
+  units : UnitsOk vm
 
 /-- **The image runs as the guest does.** `abiEntry` is a C call of the image. It returns to the C caller with the exit
     code, meter, halt pc and result of the guest's run, or the guest's fuel ran out first. -/
@@ -64,21 +67,21 @@ def Runs (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHa
 
 /-- **Every checked program with a small image**, on every x86-64 machine of the model. -/
 theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
-    (hC : X64ProgramSim.Covered ir plan fast ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i)
+    (hC : X64ProgramSim.Covered ir plan fast)
     (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : Begins ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     Runs arch ir plan hsys vm code vmF pos := by
-  obtain ⟨he, hm, hr10⟩ := S
+  obtain ⟨he, hm, hr10, hu⟩ := S
   obtain ⟨f2, f3, f4, f5⟩ := F
   have hA := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (by rw [f2]; decide) (by rw [f2, f3]; decide) hm hsize
   have X : Setting arch (callAbi ir.cfg.maxCallDepth) ir plan fast
       (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys) :=
-    ⟨hC.1, registerHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, fun h => nomatch h⟩
+    ⟨hC, registerHost_serves _ _ _ hsys, hwf, hA.wf, hA.room, hA.pre.env.imgFits, (fun h => nomatch h), hwf.units⟩
   have h10 : (vm.getReg 10).toNat = 0x200001000 := by rw [hr10, f3]; decide
   have hsz : vm.mem.stack.data.size = 262144 := by rw [hm, canonicalStackGuestMem_stack_size, f2, f3]
-  exact program_whole_run X (brokes X hC.2) (ridesAll X (brokes X hC.2)) fuel (m := ((_, pos), .of vm)) he
+  exact program_whole_run X (ways X) fuel (m := ((_, pos), .of vm)) he hu
     (fun _ => ⟨by rw [hm]; rfl, by rw [hsz]; decide, by
       have eb : FrameGuest.stackBase.toNat = 0x200000000 := by decide
       constructor <;> rw [eb] <;> first
@@ -114,7 +117,7 @@ theorem wf : TargetIrWf ir :=
 
 theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt
 
-theorem covered : X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+theorem covered : X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) :=
   X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt).laid (by decide +kernel) fits
 
 theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
@@ -174,7 +177,7 @@ theorem frameSafe : Trjitt.Ir.FrameSafe ir := lifted_frameSafe verified wf rfl
 
 /-- **The program is covered**, blocks the guest cannot pay for included. -/
 theorem covered (fits : DriverFits ir plan) :
-    X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) ∧ ∀ i, i < plan.blocks.size → ColdOk ir plan i :=
+    X64ProgramSim.Covered ir plan (X64Safe.fastOf ir) :=
   X64PlannedCover.covered_of_planned wf (buildBlockBoundsCfg_callFlagsWf ir) (buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt).laid (by decide +kernel) fits
 
 /-- **Calls, memory, a syscall and `exit`, compiled and run.** -/
@@ -186,22 +189,35 @@ theorem witness_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids 
 
 /-! ## A handler -/
 
-/-- A syscall that costs 100 units and goes on. It can leave the meter below zero. -/
-def charge : SyscallHandler := fun _ vm => .cont { vm with cu := vm.cu - 100 }
+/-- A syscall that costs 100 units. -/
+def charge : SyscallHandler := fun _ vm => if vm.cu.toInt < 100 then .halt .outOfCompute { vm with cu := 0 } else .cont { vm with cu := vm.cu - 100 }
 
 theorem charge_register : RegisterSyscalls charge where
-  quiet := fun _ _ => ⟨rfl, rfl, rfl⟩
-  visible := fun _ _ _ h hc => ⟨h, congrArg (· - 100) hc⟩
+  quiet := fun _ vm => by unfold charge; split <;> rename_i h <;> split at h <;> cases h <;> first | exact ⟨rfl, rfl, rfl⟩ | exact ⟨by decide, rfl⟩
+  visible := fun _ _ _ h hc => by unfold charge; rw [hc]; split; · exact ⟨rfl, h, rfl⟩
+                                  · exact ⟨h, rfl⟩
+
+theorem charge_goes {hash : UInt32} {vm vm' : VmState} (h : charge hash vm = .cont vm') : 100 ≤ vm.cu.toInt ∧ vm' = { vm with cu := vm.cu - 100 } := by
+  unfold charge at h
+  split at h <;> cases h
+  exact ⟨by omega, rfl⟩
 
 theorem charge_wf : TargetSyscallWf charge where
   pcWf := by
     intro hash vm vm' hr h
-    cases h
+    obtain ⟨-, rfl⟩ := charge_goes h
     exact ⟨hr, rfl, rfl⟩
-  fp := fun h => by cases h; rfl
-  haltFp := fun _ h => nomatch h
-  rodata := fun _ h => by cases h; rfl
-  stack := fun h => by cases h; exact ⟨rfl, rfl, rfl⟩
+  fp := fun h => by obtain ⟨-, rfl⟩ := charge_goes h; rfl
+  haltFp := fun _ h => by unfold charge at h; split at h <;> cases h; rfl
+  rodata := fun _ h => by obtain ⟨-, rfl⟩ := charge_goes h; rfl
+  stack := fun h => by obtain ⟨-, rfl⟩ := charge_goes h; exact ⟨rfl, rfl, rfl⟩
+  units := fun {hash st st'} h hu => by
+    obtain ⟨h1, rfl⟩ := charge_goes h
+    have e : (st.cu - 100).toInt = st.cu.toInt - 100 := by
+      rw [Int64.toInt_sub, show (100 : Int64).toInt = 100 from rfl]
+      have := hu.2
+      exact Int.bmod_eq_of_le (by omega) (by omega)
+    exact ⟨by show 0 ≤ (st.cu - 100).toInt; omega, by show (st.cu - 100).toInt < 2 ^ 62; have := hu.2; omega⟩
 
 /-- `witness_run` with that handler. -/
 theorem charged_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids : (compileX64CodeBuf ir plan).2.size < 2 ^ 32)

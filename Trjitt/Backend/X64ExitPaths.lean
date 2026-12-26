@@ -22,36 +22,36 @@ open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
 open Trjitt.Backend.X64Proofs
 open Trjitt.Backend.X64HostOracle (rd64 rd32 rd64_congr rd32_congr span_add_toNat)
 open Trjitt.Backend.X64StoreFault
-open Trjitt.Backend.Arm64OpSim (cu_refund_step)
+open Trjitt.Backend.X64Rel (cu_debit_step)
 open Trjitt.Backend.Arm64SliceSim (stepPackedIr_hot)
 
 /-! ## What the leaf `exit` arm emits -/
 
 /-- The fixup-free part of the leaf `exit` lowering: refund, halt pc, exit code. -/
-def exitLeafPure (b : CodeBuf) (refund pc : Nat) : CodeBuf :=
+def exitLeafPure (b : CodeBuf) (refund : Int) (pc : Nat) : CodeBuf :=
   let b := if refund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt refund)
   let b := emitMov32ri b rcx pc.toUInt32
   emitAlu32rr b .xor rax rax
 
-/-- Without internal calls, `emitX64Op` lowers `exit` to `exitLeafPure` and a jump to the
-    shared epilogue; the refund is the block debit left after this slot. -/
+/-- Without internal calls, `emitX64Op` lowers `exit` to `exitLeafPure` and a jump to
+    `epilogueTested`; the refund is the block debit left after this slot. -/
 theorem emitX64Op_exit_leaf {ir : PackedIrProg} {plan : MachPlan} {tk : EmitTasks} {b : CodeBuf}
-    {pc : Nat} {bmax cuB : Nat} {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)}
+    {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)}
     (hleaf : plan.hasInternalCalls = false) :
-    emitX64Op ir plan ⟨tk, b⟩ pc .exit bmax cuB w0 w1 slow redirect =
-      ⟨tk, emitJmpFixup (exitLeafPure b (bmax - min bmax (cuB + 1)) pc)
-        tk.targets.epilogueCommon⟩ := by
+    emitX64Op ir plan ⟨tk, b⟩ pc .exit paid cuB w0 w1 slow redirect =
+      ⟨tk, emitJmpFixup (exitLeafPure b (paid - (cuB + 1)) pc)
+        tk.targets.epilogueTested⟩ := by
   show (if (!plan.hasInternalCalls) = true then _ else _) = _
   rw [hleaf]
   rfl
 
-def exitRefundInsns (refund : Nat) : List (List Byte) :=
+def exitRefundInsns (refund : Int) : List (List Byte) :=
   if refund == 0 then [] else [alu64ri32 .add x64Cu (Int32.ofInt refund)]
 
 def exitTailInsns (pc32 : UInt32) : List (List Byte) :=
   [Trjitt.Emit.X64Encoder.mov32ri rcx pc32, alu32rr .xor rax rax]
 
-theorem exitLeafPure_bytes (b : CodeBuf) (refund pc : Nat) :
+theorem exitLeafPure_bytes (b : CodeBuf) (refund : Int) (pc : Nat) :
     (exitLeafPure b refund pc).bytes = CodeBuf.pushBytes b.bytes
       ((exitRefundInsns refund ++ exitTailInsns pc.toUInt32).flatten.map byteToU8) := by
   unfold exitLeafPure exitRefundInsns exitTailInsns
@@ -77,14 +77,18 @@ theorem guest_exit_top {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIr
 
 /-! ## Host steps -/
 
-theorem sext_ofInt_nat (n : Nat) (h : n < 2 ^ 31) :
-    (Int32.ofInt (n : Int)).toBitVec.signExtend 64 = BitVec.ofNat 64 n := by
-  have h32 : (Int32.ofInt (n : Int)).toBitVec.toInt = (n : Int) := by
-    change (BitVec.ofInt 32 (n : Int)).toInt = _
+theorem sext_ofInt (n : Int) (h : n.natAbs < 2 ^ 31) :
+    (Int32.ofInt n).toBitVec.signExtend 64 = BitVec.ofInt 64 n := by
+  have h32 : (Int32.ofInt n).toBitVec.toInt = n := by
+    change (BitVec.ofInt 32 n).toInt = _
     rw [BitVec.toInt_ofInt]
     exact Int.bmod_eq_of_le (by omega) (by omega)
-  rw [← BitVec.ofInt_toInt (x := (Int32.ofInt (n : Int)).toBitVec.signExtend 64),
-      BitVec.toInt_signExtend_of_le (by omega), h32, BitVec.ofInt_natCast]
+  rw [← BitVec.ofInt_toInt (x := (Int32.ofInt n).toBitVec.signExtend 64),
+      BitVec.toInt_signExtend_of_le (by omega), h32]
+
+theorem sext_ofInt_nat (n : Nat) (h : n < 2 ^ 31) :
+    (Int32.ofInt (n : Int)).toBitVec.signExtend 64 = BitVec.ofNat 64 n :=
+  (sext_ofInt n (by omega)).trans (BitVec.ofInt_natCast 64 n)
 
 theorem zext_pc32 (pc : Nat) (h : pc < 2 ^ 32) :
     pc.toUInt32.toBitVec.setWidth 64 = BitVec.ofNat 64 pc := by
@@ -131,10 +135,10 @@ end Tail
     `EpilogueEntry` without the exit code and halt pc, and with `refund` units of the block
     debit still to be returned to the meter. -/
 structure ExitSite (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState)
-    (refund spOff : Nat) (s : State) : Prop where
+    (refund : Int) (spOff : Nat) (s : State) : Prop where
   env       : HostEnv prof a img s
   regs      : ∀ i : Fin 10, s.cpu.gpr.get (hostReg i) = (vm.getReg i.val.toUInt8).toBitVec
-  cu        : s.cpu.gpr.get r15 = vm.cu.toBitVec - BitVec.ofNat 64 refund
+  cu        : s.cpu.gpr.get r15 = vm.cu.toBitVec - BitVec.ofInt 64 refund
   sp        : s.cpu.gpr.get rsp = a.stackBase.add spOff
   spFits    : spOff + 56 ≤ a.stackDepth + 8
   slotCtx   : load64 s.proc.mm.mem (a.stackBase.add (spOff + 8)) = a.ctx
@@ -146,8 +150,8 @@ structure ExitSite (prof : Profile) (a : X64Abi) (img : ByteArray) (vm : VmState
     to `rel`) reach the first instruction of the epilogue at image offset `offE` in
     `EpilogueEntry` for exit code `.ok`, in three steps, or four when there is a refund. -/
 theorem exitLeaf_epilogueEntry (prof : Profile) (a : X64Abi) (img : ByteArray) (b : CodeBuf)
-    (refund pc off offE spOff : Nat) (rel : Int32) (vm : VmState) (s : State)
-    (hwf : AbiWf a) (hrefund : refund < 2 ^ 31) (hpc : pc < 2 ^ 32) (hvpc : vm.pc = pc)
+    (refund : Int) (pc off offE spOff : Nat) (rel : Int32) (vm : VmState) (s : State)
+    (hwf : AbiWf a) (hrefund : refund.natAbs < 2 ^ 31) (hpc : pc < 2 ^ 32) (hvpc : vm.pc = pc)
     (hem : EmittedAt b (exitLeafPure b refund pc) img off)
     (hj : CodeBuf.SliceAt img
       (off + (exitRefundInsns refund ++ exitTailInsns pc.toUInt32).flatten.length)
@@ -220,7 +224,7 @@ theorem exitLeaf_epilogueEntry (prof : Profile) (a : X64Abi) (img : ByteArray) (
     refine ExecSteps.step (h0.reg st1) fun s1 h1 => ?_
     refine fin s1 _ _ _ (fun r hr => gprs_get_set_ne _ (Ne.symm hr) _) ?_
       (h1.cast (by rw [hins, ← endOff_eq]; rfl))
-    rw [gprs_get_set_self, hpre.cu, sext_ofInt_nat refund hrefund]
+    rw [gprs_get_set_self, hpre.cu, sext_ofInt refund hrefund]
     simp [BitVec.sub_add_cancel]
 
 #trjitt_verify_axioms emitX64Op_exit_leaf
@@ -237,7 +241,7 @@ theorem exitLeaf_epilogueEntry (prof : Profile) (a : X64Abi) (img : ByteArray) (
     saved registers, so they are a separate hypothesis. -/
 theorem exitSite_of_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vmE : VmState)
     (bias : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
-    (st : PackedIrState) (refund : Nat) (s : State)
+    (st : PackedIrState) (refund : Int) (s : State)
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
     (hrel : X64Rel.X64Rel prof.feat (a.site vmE bias ret thunk) s st (refund + 1))
     (hproc : X64Rel.X64ProcInv s)
@@ -266,7 +270,7 @@ theorem exitSite_of_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vmE : V
       ac := hproc.ac
       shstk := hproc.shstk }
     regs := fun i => hrel.1.1.2.2 i
-    cu := hrel.1.2.trans (cu_refund_step st.vm.cu refund)
+    cu := hrel.1.2.trans (cu_debit_step st.vm.cu refund)
     sp := hsp
     spFits := by omega
     slotCtx := by rw [← hslot 8]; exact hh.ctx
@@ -283,9 +287,9 @@ theorem exitSite_of_rel (prof : Profile) (a : X64Abi) (img : ByteArray) (vmE : V
 theorem exit_leaf_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b bE : CodeBuf)
     (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vmE : VmState)
     (bias : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
-    (refund off offE : Nat) (rel : Int32) (s : State)
+    (refund : Int) (off offE : Nat) (rel : Int32) (s : State)
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hpc32 : st.vm.pc < 2 ^ 32)
+    (hrefund : refund.natAbs < 2 ^ 31) (hpc32 : st.vm.pc < 2 ^ 32)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .exit) (hfr : st.vm.frames.size = 0)
     (hem : EmittedAt b (exitLeafPure b refund st.vm.pc) img off)
@@ -321,10 +325,10 @@ theorem exit_leaf_haltRel (prof : Profile) (a : X64Abi) (img : ByteArray) (b bE 
 theorem exit_leaf_stepN (arch : X64Arch) (a : X64Abi) (img : ByteArray) (b bE : CodeBuf)
     (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vmE : VmState)
     (bias : Nat) (ret : Nat → Addr → Prop) (thunk : X64Rel.CallKind → Addr → Prop)
-    (refund off offE : Nat) (rel : Int32) (s : State)
+    (refund : Int) (off offE : Nat) (rel : Int32) (s : State)
     (pos : Nat)
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
-    (hrefund : refund < 2 ^ 31) (hpc32 : st.vm.pc < 2 ^ 32)
+    (hrefund : refund.natAbs < 2 ^ 31) (hpc32 : st.vm.pc < 2 ^ 32)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .exit) (hfr : st.vm.frames.size = 0)
     (hem : EmittedAt b (exitLeafPure b refund st.vm.pc) img off)

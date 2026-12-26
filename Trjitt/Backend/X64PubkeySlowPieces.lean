@@ -86,7 +86,7 @@ instance grew_pkRounds {b : CodeBuf} {bA bB : Sbpf.Reg} {oA oB : Nat → Int32} 
 section Rounds
 
 variable {a : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout}
-  {L : X64Site} {top n : Nat} {st : PackedIrState} {ms : X64Arch.MachineState}
+  {L : X64Site} {top : Nat} {n : Int} {st : PackedIrState} {ms : X64Arch.MachineState}
   {b cb : CodeBuf} {offs : Array UInt32} {tid tl : UInt32}
 
 theorem ea_zero (x : BitVec 64) : x + (0 : Int32).toBitVec.signExtend 64 = Addr.add x 0 := by

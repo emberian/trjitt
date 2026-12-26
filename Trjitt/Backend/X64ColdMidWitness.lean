@@ -35,7 +35,7 @@ def midSlotB (ir : PackedIrProg) (plan : MachPlan) (K : Nat → List Cert) (tg :
 
 /-- `MidOk`, for a program with indirect calls the planner's walk met. -/
 def midB (ir : PackedIrProg) (plan : MachPlan) (K : Nat → List Cert) : Bool :=
-  !(plan.hasCallReg && (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone) || (decide (ir.numSlots < 2 ^ 30) && ((drvInp plan).targets.size == ir.numSlots &&
+  !(plan.hasCallReg && (Reach.mask ir (FastFrontend.buildBlockBoundsCfg ir)).isNone) || (decide (ir.numSlots + 2 * plan.blocks.size + 21 < 2 ^ 30) && ((drvInp plan).targets.size == ir.numSlots &&
     (List.range ir.numSlots).all (midSlotB ir plan K (drvInp plan).targets)))
 
 theorem midB_sound {ir : PackedIrProg} {plan : MachPlan} (h : midB ir plan (certsAt ir plan) = true) (hcr : CallxLive ir plan) : MidOk ir plan := by

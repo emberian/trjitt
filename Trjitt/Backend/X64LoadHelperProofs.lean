@@ -386,7 +386,7 @@ theorem lext_hit (F : ExtFrame prof.feat X ctx lo n tab ext)
   kit_norm at h8
   exact ⟨_, _, _, by kit_norm_goal; exact h8, hf⟩
 
-/-- The `flags & 8` check at `k0 + 523` on an out-of-bounds candidate entry `i`:
+/-- The `flags & 8` check at `k0 + 531` on an out-of-bounds candidate entry `i`:
     when `(ext i).flags &&& 8 = 0` it jumps to `k0 + 178` (`lext_fail`); otherwise it jumps to
     the callback block at `k0 + 191`. -/
 theorem lext_grow_check (F : ExtFrame prof.feat X ctx lo n tab ext)
@@ -394,7 +394,7 @@ theorem lext_grow_check (F : ExtFrame prof.feat X ctx lo n tab ext)
     {r10v r12v r13v r14v v11 : BitVec 64} {i : Nat} (hi : i < n)
     (hlazy : (ext i).flags &&& 8 ≠ 0 →
       Addr.canonical prof.feat.la57 (Addr.add e (k0 + 191)) = true)
-    (h : Run X s ⟨Addr.add e (k0 + 523),
+    (h : Run X s ⟨Addr.add e (k0 + 531),
       searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v r13v r14v,
       mem, vec, cf, zf⟩ lo [g.get r14, g.get r13, g.get r12, g.get r10, v11]) :
     ExecReach prof s (fun s' =>
@@ -407,18 +407,18 @@ theorem lext_grow_check (F : ExtFrame prof.feat X ctx lo n tab ext)
   have hfail : Addr.canonical prof.feat.la57 (Addr.add e (k0 + 178)) = true :=
     C.fpop14.canon (by decide +kernel)
   have hpre : ExecSteps prof 2 s (fun s' =>
-      Run X s' ⟨Addr.add e (k0 + 531),
+      Run X s' ⟨Addr.add e (k0 + 539),
         searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i)) r12v
           (((ext i).flags &&& 8).setWidth 64) r14v,
         mem, vec, false, (ext i).flags &&& 8 == 0⟩ lo
         [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
     dsimp only [searchRegs] at h
-    kstep (Run.load32 h r13 r11 24 (k0 + 527) ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags C.g_load
+    kstep (Run.load32 h r13 r11 24 (k0 + 535) ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags C.g_load
       F.tabR (show 32 * i + 24 + 4 ≤ 32 * n by omega)
       (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_24)
       ((h.kept32 (F.tabK (32 * i + 24) 4 (by omega))).trans
         (by have := (F.entries i hi).2.2.2; rwa [addr_add_add] at this))) => s1 h1
-    have h2 := K.and32ri h1.is r13 8 (k0 + 531) (h1.code C.g_and)
+    have h2 := K.and32ri h1.is r13 8 (k0 + 539) (h1.code C.g_and)
     refine (Run.reg h1 h2 (by kit_rsp)).mono ?_
     intro s2 h2
     kit_norm at h2
@@ -437,8 +437,8 @@ theorem lext_grow_check (F : ExtFrame prof.feat X ctx lo n tab ext)
           [g.get r14, g.get r13, g.get r12, g.get r10, v11]) := by
       kstep (Run.jcc_fall h2 C.g_jne rfl (cc_ne_f hz)) => s3 h3
       dsimp only [searchRegs] at h3
-      have h4 := K.jmp32 h3.is (-364) (k0 + 542) (k0 + 178) (h3.code C.g_jmp)
-        (tgt_rel _ k0 542 178 _ (by decide +kernel)) hfail (by omega)
+      have h4 := K.jmp32 h3.is (-372) (k0 + 550) (k0 + 178) (h3.code C.g_jmp)
+        (tgt_rel _ k0 550 178 _ (by decide +kernel)) hfail (by omega)
       refine (Run.reg h3 h4 rfl).mono ?_
       intro s4 h4
       dsimp only [searchRegs]
@@ -483,7 +483,7 @@ theorem lext_search (F : ExtFrame prof.feat X ctx lo n tab ext)
   have hn := table_bound F.tabCanon
   have hfail : Addr.canonical prof.feat.la57 (Addr.add e (k0 + 178)) = true :=
     C.fpop14.canon (by decide +kernel)
-  have hgrow : Addr.canonical prof.feat.la57 (Addr.add e (k0 + 523)) = true :=
+  have hgrow : Addr.canonical prof.feat.la57 (Addr.add e (k0 + 531)) = true :=
     C.g_load.canon (by decide +kernel)
   have hpre : ExecSteps prof 5 s (fun s' => ∃ mem', Run X s' ⟨Addr.add e (k0 + 13),
       searchRegs g (Addr.add X.stack.base lo) (g.get r10) ctx (g.get r12) (g.get r13) (g.get r14),
@@ -614,7 +614,7 @@ theorem lext_search (F : ExtFrame prof.feat X ctx lo n tab ext)
           searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v r13v r14v,
           mem', vec, cf', zf'⟩ lo [g.get r14, g.get r13, g.get r12, g.get r10, v11])
   have finish_oob : ∀ (s4 : State) (r13v cf4 zf4 : _), ¬ InEntry g (ext i) →
-      Run X s4 ⟨Addr.add e (k0 + 523),
+      Run X s4 ⟨Addr.add e (k0 + 531),
         searchRegs g (Addr.add X.stack.base lo) r10v (Addr.add tab (32 * i))
           (g.get rax - (ext i).vmAddr) r13v r14v', m1, vec, cf4, zf4⟩ lo
         [g.get r14, g.get r13, g.get r12, g.get r10, v11] →
@@ -1247,41 +1247,58 @@ theorem lazy_head {lo n : Nat} {tab : Addr} {ext : Nat → ExtEntry}
     (h : Run X st ⟨Addr.add e (k0 + 191),
       searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v r13v r14v,
       mem, vec, cf, zf⟩ lo vs) :
-    ExecSteps prof 3 st (fun s' => Run X s' ⟨Addr.add e (k0 + 206),
-      searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx tr,
-      mem, vec, false, tr &&& tr == 0⟩ lo vs) := by
+    ExecReach prof st (fun s' => Run X s' ⟨Addr.add e (k0 + 214),
+      searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx (gated (g.get r15) tr),
+      mem, vec, false, gated (g.get r15) tr &&& gated (g.get r15) tr == 0⟩ lo vs) := by
   have hX := F.act
   have hin := F.slotIn
   dsimp only [searchRegs] at h
-  kstep (Run.load64 h r13 rsp 64 (k0 + 196) X.stack (lo + 64) ctx C.ctx hX.read (by omega)
-    (ea_off rfl sext_i32_64) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
-  kstep (Run.load64 h1 r14 r13 0xB0 (k0 + 203) ⟨ctx, 0x918⟩ 0xB0 tr C.tramp F.ctxR
-    (show 0xB0 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0xB0)
-    ((h1.kept64 (F.ctxK 0xB0 8 (by decide))).trans htr)) => s2 h2
-  have h3 := K.test64rr h2.is r14 r14 (k0 + 206) (h2.code C.test)
-  refine (Run.reg h2 h3 rfl).mono ?_
-  intro s3 h3
-  dsimp only [searchRegs]
-  exact h3
+  have hpre : ExecSteps prof 2 st (fun s2 => Run X s2 ⟨Addr.add e (k0 + 203),
+      searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx tr, mem, vec, cf, zf⟩ lo vs) := by
+    kstep (Run.load64 h r13 rsp 64 (k0 + 196) X.stack (lo + 64) ctx C.ctx hX.read (by omega)
+      (ea_off rfl sext_i32_64) ((h.kept64 F.slotK).trans F.slot)) => s1 h1
+    exact Run.load64 h1 r14 r13 0xB0 (k0 + 203) ⟨ctx, 0x918⟩ 0xB0 tr C.tramp F.ctxR
+      (show 0xB0 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0xB0)
+      ((h1.kept64 (F.ctxK 0xB0 8 (by decide))).trans htr)
+  refine ExecReach.trans (ExecReach.of_steps hpre) ?_
+  intro s2 h2
+  have hcu : (searchRegs g (Addr.add X.stack.base lo) r10v r11v r12v ctx tr).get r15 = g.get r15 := rfl
+  have h3 := K.test_jge8 h2.is r15 3 (k0 + 206) (k0 + 208) (k0 + 211)
+    (fun s1 e1 e2 => ⟨(h2.code C.testCu).of_same_mem_pkru e1 e2, (h2.code C.jgeCu).of_same_mem_pkru e1 e2⟩)
+    (tgt_fwd _ _ 3 _ (by decide +kernel)) (C.test.canon (by decide +kernel))
+  rw [hcu] at h3
+  refine ExecReach.trans (ExecReach.of_steps h3) fun s3 i3 => ?_
+  have h3 : Run X s3 ⟨_, _, _, _, _, _⟩ lo vs := ⟨i3, h2.frame, h2.sp, h2.fit, h2.words⟩
+  unfold gated
+  by_cases hlow : (g.get r15).toInt < 0
+  · simp only [hlow, ↓reduceIte] at h3 ⊢
+    refine ExecReach.trans (ExecReach.of_steps (Run.reg h3 (K.xor32rr h3.is r14 r14 (k0 + 211) (h3.code C.drop)) rfl))
+      fun s4 h4 => ?_
+    rw [xor_self_zext] at h4
+    exact (ExecReach.of_steps (Run.reg h4 (K.test64rr h4.is r14 r14 (k0 + 214) (h4.code C.test)) rfl)).mono
+      fun s5 h5 => h5
+  · simp only [hlow, ↓reduceIte] at h3 ⊢
+    exact (ExecReach.of_steps (Run.reg h3 (K.test64rr h3.is r14 r14 (k0 + 214) (h3.code C.test)) rfl)).mono
+      fun s5 h5 => h5
 
 theorem lazy_saves (hX : ActOk prof.feat X)
     (C : LazyCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0)
     (hW : ∀ o, q ≤ o → o + 8 ≤ q + 192 → ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i))
     (h13 : g.get r13 = ctx)
-    (h : Run X st ⟨Addr.add e (k0 + 212), g, mem, vec, cf, zf⟩ (q + 192) vs) :
+    (h : Run X st ⟨Addr.add e (k0 + 220), g, mem, vec, cf, zf⟩ (q + 192) vs) :
     ExecSteps prof 8 st (fun s' => ∃ mem',
-      Run X s' ⟨Addr.add e (k0 + 224), (g.set rsp (Addr.add X.stack.base (q + 136))).set rdi ctx,
+      Run X s' ⟨Addr.add e (k0 + 232), (g.set rsp (Addr.add X.stack.base (q + 136))).set rdi ctx,
         mem', vec, cf, zf⟩ (q + 136)
         (g.get r9 :: g.get r8 :: g.get rdi :: g.get rsi :: g.get rdx :: g.get rcx ::
           g.get rax :: vs)) := by
-  kstep (Run.push hX h rax (k0 + 213) C.pushRax (hW (q + 184) (by omega) (by omega))) => s1 h1
-  kstep (Run.push hX h1 rcx (k0 + 214) C.pushRcx (hW (q + 176) (by omega) (by omega))) => s2 h2
-  kstep (Run.push hX h2 rdx (k0 + 215) C.pushRdx (hW (q + 168) (by omega) (by omega))) => s3 h3
-  kstep (Run.push hX h3 rsi (k0 + 216) C.pushRsi (hW (q + 160) (by omega) (by omega))) => s4 h4
-  kstep (Run.push hX h4 rdi (k0 + 217) C.pushRdi (hW (q + 152) (by omega) (by omega))) => s5 h5
-  kstep (Run.push hX h5 r8 (k0 + 219) C.pushR8 (hW (q + 144) (by omega) (by omega))) => s6 h6
-  kstep (Run.push hX h6 r9 (k0 + 221) C.pushR9 (hW (q + 136) (by omega) (by omega))) => s7 h7
-  have h8 := K.mov64rr h7.is rdi r13 (k0 + 224) (h7.code C.arg)
+  kstep (Run.push hX h rax (k0 + 221) C.pushRax (hW (q + 184) (by omega) (by omega))) => s1 h1
+  kstep (Run.push hX h1 rcx (k0 + 222) C.pushRcx (hW (q + 176) (by omega) (by omega))) => s2 h2
+  kstep (Run.push hX h2 rdx (k0 + 223) C.pushRdx (hW (q + 168) (by omega) (by omega))) => s3 h3
+  kstep (Run.push hX h3 rsi (k0 + 224) C.pushRsi (hW (q + 160) (by omega) (by omega))) => s4 h4
+  kstep (Run.push hX h4 rdi (k0 + 225) C.pushRdi (hW (q + 152) (by omega) (by omega))) => s5 h5
+  kstep (Run.push hX h5 r8 (k0 + 227) C.pushR8 (hW (q + 144) (by omega) (by omega))) => s6 h6
+  kstep (Run.push hX h6 r9 (k0 + 229) C.pushR9 (hW (q + 136) (by omega) (by omega))) => s7 h7
+  have h8 := K.mov64rr h7.is rdi r13 (k0 + 232) (h7.code C.arg)
   refine (Run.reg h7 h8 (by kit_rsp)).mono ?_
   intro s8 h8
   kit_norm at h8
@@ -1345,9 +1362,9 @@ theorem LoadCtxArgs.push (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
 theorem lazy_args (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     (C : LazyCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0) {o : Nat}
     (hdi : g.get rdi = ctx)
-    (h : Run X st ⟨Addr.add e (k0 + 224), g, mem, vec, cf, zf⟩ o vs) :
+    (h : Run X st ⟨Addr.add e (k0 + 232), g, mem, vec, cf, zf⟩ o vs) :
     ExecSteps prof 5 st (fun s' => ∃ mem',
-      Run X s' ⟨Addr.add e (k0 + 258), g, mem', vec, cf, zf⟩ o vs ∧
+      Run X s' ⟨Addr.add e (k0 + 266), g, mem', vec, cf, zf⟩ o vs ∧
       LoadCtxArgs ctx mem' (g.get r15) (g.get rax) ((g.get rcx).setWidth 32)) := by
   have low : ∀ o' n, 0x58 ≤ o' → o' + n ≤ 0x64 → ∀ i, i < n →
       X.W (Addr.add (Addr.add ctx o') i) := fun o' n h1 h2 i hi => by
@@ -1355,27 +1372,27 @@ theorem lazy_args (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
   have high : ∀ o' n, 0xF8 ≤ o' → o' + n ≤ 0x108 → ∀ i, i < n →
       X.W (Addr.add (Addr.add ctx o') i) := fun o' n h1 h2 i hi => by
     rw [addr_add_add]; exact F.highW _ (by omega) (by omega)
-  have t1 := K.mov64mr h.is rdi 0x58 r15 (k0 + 228) ⟨ctx, 0x918⟩ 0x58 (h.code C.stCu) (h.perm F.write)
+  have t1 := K.mov64mr h.is rdi 0x58 r15 (k0 + 236) ⟨ctx, 0x918⟩ 0x58 (h.code C.stCu) (h.perm F.write)
     (by show 0x58 + 8 ≤ 0x918; decide) (ea_base hdi sext_i32_0x58)
   refine ExecSteps.step (Run.ctx64 F hX (d := 0x58) (by decide)
     (low 0x58 8 (by decide) (by decide)) h t1) ?_
   intro s1 h1
-  have t2 := K.mov64mr h1.is rdi 0xF8 rax (k0 + 235) ⟨ctx, 0x918⟩ 0xF8 (h1.code C.stVaddr)
+  have t2 := K.mov64mr h1.is rdi 0xF8 rax (k0 + 243) ⟨ctx, 0x918⟩ 0xF8 (h1.code C.stVaddr)
     (h1.perm F.write) (by show 0xF8 + 8 ≤ 0x918; decide) (ea_base hdi sext_i32_0xF8)
   refine ExecSteps.step (Run.ctx64 F hX (d := 0xF8) (by decide)
     (high 0xF8 8 (by decide) (by decide)) h1 t2) ?_
   intro s2 h2
-  have t3 := K.mov32mr h2.is rdi 0x100 rcx (k0 + 241) ⟨ctx, 0x918⟩ 0x100 (h2.code C.stLen)
+  have t3 := K.mov32mr h2.is rdi 0x100 rcx (k0 + 249) ⟨ctx, 0x918⟩ 0x100 (h2.code C.stLen)
     (h2.perm F.write) (by show 0x100 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x100)
   refine ExecSteps.step (Run.ctx32 F hX (d := 0x100) (by decide)
     (high 0x100 4 (by decide) (by decide)) h2 t3) ?_
   intro s3 h3
-  have t4 := K.mov32mi h3.is rdi 0x104 1 (k0 + 251) ⟨ctx, 0x918⟩ 0x104 (h3.code C.stKind)
+  have t4 := K.mov32mi h3.is rdi 0x104 1 (k0 + 259) ⟨ctx, 0x918⟩ 0x104 (h3.code C.stKind)
     (h3.perm F.write) (by show 0x104 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x104)
   refine ExecSteps.step (Run.ctx32 F hX (d := 0x104) (by decide)
     (high 0x104 4 (by decide) (by decide)) h3 t4) ?_
   intro s4 h4
-  have t5 := K.mov32mi h4.is rdi 0x60 0 (k0 + 258) ⟨ctx, 0x918⟩ 0x60 (h4.code C.stExit)
+  have t5 := K.mov32mi h4.is rdi 0x60 0 (k0 + 266) ⟨ctx, 0x918⟩ 0x60 (h4.code C.stExit)
     (h4.perm F.write) (by show 0x60 + 4 ≤ 0x918; decide) (ea_base hdi sext_i32_0x60)
   refine (Run.ctx32 F hX (d := 0x60) (by decide)
     (low 0x60 4 (by decide) (by decide)) h4 t5).mono ?_
@@ -1387,10 +1404,10 @@ theorem lazy_save_xmms {s0 : State} (hX : ActOk prof.feat X) (F : CtxFrame prof.
     (C : LazyCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0)
     (hW : ∀ o, q ≤ o → o + 8 ≤ q + 192 → ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i))
     {cu va : BitVec 64} {len : BitVec 32} (ha : LoadCtxArgs ctx mem cu va len)
-    (h : Run X st ⟨Addr.add e (k0 + 258), g, mem, s0.cpu.vec, cf, zf⟩ (q + 136) vs) :
+    (h : Run X st ⟨Addr.add e (k0 + 266), g, mem, s0.cpu.vec, cf, zf⟩ (q + 136) vs) :
     ∀ (n : Nat) (hn : n ≤ 16),
       ExecReach prof st (fun s' => ∃ g' mem',
-        Run X s' ⟨Addr.add e (k0 + 258 + 6 * n), g', mem', s0.cpu.vec, cf, zf⟩ (q + 136 - 8 * n)
+        Run X s' ⟨Addr.add e (k0 + 266 + 6 * n), g', mem', s0.cpu.vec, cf, zf⟩ (q + 136 - 8 * n)
           (savedXmms s0 n hn ++ vs) ∧
         LoadCtxArgs ctx mem' cu va len ∧ Keep [rax, rsp] g g') := by
   intro n
@@ -1407,18 +1424,18 @@ theorem lazy_save_xmms {s0 : State} (hX : ActOk prof.feat X) (F : CtxFrame prof.
     have hsp_eq : q + 136 - 8 * k = (q + 136 - 8 * (k + 1)) + 8 := by omega
     rw [hsp_eq] at h1
     have hfit1 := h1.fit
-    have t1 := K.movqGprFromXmm h1.is rax x (k0 + 258 + 6 * k + 5) (h1.code (C.getX x))
-      (by show k0 + 258 + 6 * k + 5 = k0 + 258 + 6 * k + 5; rfl)
+    have t1 := K.movqGprFromXmm h1.is rax x (k0 + 266 + 6 * k + 5) (h1.code (C.getX x))
+      (by show k0 + 266 + 6 * k + 5 = k0 + 266 + 6 * k + 5; rfl)
     refine ExecReach.trans (ExecReach.of_steps
       (Run.reg h1 t1 (gprs_get_set_ne _ (by decide) _))) ?_
     intro s2 h2
-    have t2 := Run.push hX h2 rax (k0 + 258 + 6 * (k + 1))
+    have t2 := Run.push hX h2 rax (k0 + 266 + 6 * (k + 1))
       (by
         have hc := C.pushX x
         rw [hx] at hc
         exact hc)
       (hW (q + 136 - 8 * (k + 1)) (by omega) (by omega))
-      (by show (k0 + 258 + 6 * k + 5) + 1 = k0 + 258 + 6 * (k + 1); omega)
+      (by show (k0 + 266 + 6 * k + 5) + 1 = k0 + 266 + 6 * (k + 1); omega)
     refine (ExecReach.of_steps t2).mono ?_
     intro s3 h3
     have hax : (g1.set rax ((s0.cpu.vec.zmm (xmmOf x.val)).setWidth 64)).get rax = xmmLo s0 x :=
@@ -1432,16 +1449,16 @@ theorem lazy_save_xmms {s0 : State} (hX : ActOk prof.feat X) (F : CtxFrame prof.
     rw [gprs_get_set_ne _ (Ne.symm hr2), gprs_get_set_ne _ (Ne.symm hr1)]
     exact hk1 r hr
 
-/-- The block from `k0 + 212` (past the null test) to the trampoline entry at `g.get r14`. -/
+/-- The block from `k0 + 220` (past the null test) to the trampoline entry at `g.get r14`. -/
 theorem lazy_block {s0 : State} (hX : ActOk prof.feat X) (F : CtxFrame prof.feat X ctx)
     (C : LazyCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0)
     (hW : ∀ o, q ≤ o → o + 8 ≤ q + 192 → ∀ i, i < 8 → X.W (Addr.add (Addr.add X.stack.base o) i))
     (h13 : g.get r13 = ctx)
     (hcan : Addr.canonical prof.feat.la57 (g.get r14) = true)
-    (h : Run X st ⟨Addr.add e (k0 + 212), g, mem, s0.cpu.vec, cf, zf⟩ (q + 192) vs) :
+    (h : Run X st ⟨Addr.add e (k0 + 220), g, mem, s0.cpu.vec, cf, zf⟩ (q + 192) vs) :
     ExecReach prof st (fun s' => ∃ g' mem',
       Run X s' ⟨g.get r14, g', mem', s0.cpu.vec, cf, zf⟩ q
-        (Addr.add e (k0 + 357) :: (savedXmms s0 16 (by decide) ++
+        (Addr.add e (k0 + 365) :: (savedXmms s0 16 (by decide) ++
           (g.get r9 :: g.get r8 :: g.get rdi :: g.get rsi :: g.get rdx :: g.get rcx ::
             g.get rax :: vs))) ∧
       LoadCtxArgs ctx mem' (g.get r15) (g.get rax) ((g.get rcx).setWidth 32) ∧
@@ -1453,14 +1470,14 @@ theorem lazy_block {s0 : State} (hX : ActOk prof.feat X) (F : CtxFrame prof.feat
   rintro s5 ⟨m5, h5, a5⟩
   refine ExecReach.trans (lazy_save_xmms hX F C hW a5 h5 16 (by decide)) ?_
   rintro s6 ⟨g6, m6, h6, a6, hk6⟩
-  rw [show k0 + 258 + 6 * 16 = k0 + 354 by omega, show q + 136 - 8 * 16 = q + 8 by omega] at h6
+  rw [show k0 + 266 + 6 * 16 = k0 + 362 by omega, show q + 136 - 8 * 16 = q + 8 by omega] at h6
   have hfit6 := h6.fit
   have hr14 : g6.get r14 = g.get r14 := by
     rw [hk6 r14 (by decide)]
     rfl
-  have tc := K.callReg h6.is r14 (k0 + 357) X.stack q (h6.code C.call) (h6.perm hX.write)
+  have tc := K.callReg h6.is r14 (k0 + 365) X.stack q (h6.code C.call) (h6.perm hX.write)
     (by omega) h6.sp (by rw [hr14]; exact hcan)
-    (by show (k0 + 354) + (callReg r14).length = k0 + 357; rw [show (callReg r14).length = 3 by decide])
+    (by show (k0 + 362) + (callReg r14).length = k0 + 365; rw [show (callReg r14).length = 3 by decide])
   refine (ExecReach.of_steps (Run.pushed hX h6 tc (hW q (by omega) (by omega)))).mono ?_
   intro s7 h7
   rw [hr14] at h7
@@ -1476,7 +1493,7 @@ theorem lazy_block {s0 : State} (hX : ActOk prof.feat X) (F : CtxFrame prof.feat
   have hbp : (g6.set rsp (Addr.add X.stack.base q)).get rbp = g.get rbp := by
     rw [gprs_get_set_ne _ (by decide), hk6 rbp (by decide)]
     rfl
-  have ha7 := a6.push hX F (o := q) (v := Addr.add e (k0 + 357)) h6.frame.noalias (by omega)
+  have ha7 := a6.push hX F (o := q) (v := Addr.add e (k0 + 365)) h6.frame.noalias (by omega)
   have hcu_eq : ((g.set rsp (Addr.add X.stack.base (q + 136))).set rdi ctx).get r15 = g.get r15 :=
     rfl
   have hax_eq : ((g.set rsp (Addr.add X.stack.base (q + 136))).set rdi ctx).get rax = g.get rax :=
@@ -1491,30 +1508,30 @@ theorem lazy_restore_xmms {s0 : State} (hX : ActOk prof.feat X)
     (C : LazyCodeP (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0) :
     ∀ (n : Nat) (hn : n ≤ 16) (st0 : State) (g0 : Gprs) (v0 : VecRegs) (cf0 zf0 : Bool),
       (∀ y : Fin 16, n ≤ y.val → (v0.zmm (xmmOf y.val)).setWidth 64 = xmmLo s0 y) →
-      Run X st0 ⟨Addr.add e (k0 + 357 + 6 * (16 - n)), g0, mem, v0, cf0, zf0⟩ (q + 136 - 8 * n)
+      Run X st0 ⟨Addr.add e (k0 + 365 + 6 * (16 - n)), g0, mem, v0, cf0, zf0⟩ (q + 136 - 8 * n)
         (savedXmms s0 n hn ++ vs) →
       ExecReach prof st0 (fun s' => ∃ g' vec' cf' zf',
-        Run X s' ⟨Addr.add e (k0 + 453), g', mem, vec', cf', zf'⟩ (q + 136) vs ∧
+        Run X s' ⟨Addr.add e (k0 + 461), g', mem, vec', cf', zf'⟩ (q + 136) vs ∧
         (∀ y : Fin 16, (vec'.zmm (xmmOf y.val)).setWidth 64 = xmmLo s0 y) ∧
         Keep [rax, rsp] g0 g') := by
   intro n
   induction n with
   | zero =>
     intro _ st0 g0 v0 cf0 zf0 hv h0
-    rw [show k0 + 357 + 6 * (16 - 0) = k0 + 453 by omega, show q + 136 - 8 * 0 = q + 136 by omega] at h0
+    rw [show k0 + 365 + 6 * (16 - 0) = k0 + 461 by omega, show q + 136 - 8 * 0 = q + 136 by omega] at h0
     exact ExecReach.refl ⟨g0, v0, cf0, zf0, h0, fun y => hv y (Nat.zero_le _), fun _ _ => rfl⟩
   | succ k ih =>
     intro hk st0 g0 v0 cf0 zf0 hv h0
     let x : Fin 16 := ⟨k, hk⟩
     have hx : x.val = k := rfl
     have hsp : q + 136 - 8 * k = (q + 136 - 8 * (k + 1)) + 8 := by omega
-    have hip1 : k0 + 357 + 6 * (16 - (k + 1)) = k0 + 357 + 6 * (15 - x.val) := by rw [hx]; omega
+    have hip1 : k0 + 365 + 6 * (16 - (k + 1)) = k0 + 365 + 6 * (15 - x.val) := by rw [hx]; omega
     rw [hip1] at h0
-    have t1 := Run.pop hX h0 rax (k0 + 357 + 6 * (15 - x.val) + 1) (C.popX x) (hk := rfl)
+    have t1 := Run.pop hX h0 rax (k0 + 365 + 6 * (15 - x.val) + 1) (C.popX x) (hk := rfl)
     refine ExecReach.trans (ExecReach.of_steps t1) ?_
     intro s1 h1
     rw [← hsp] at h1
-    have t2 := K.movqXmmFromGpr h1.is x rax (k0 + 357 + 6 * (16 - k)) (h1.code (C.setX x))
+    have t2 := K.movqXmmFromGpr h1.is x rax (k0 + 365 + 6 * (16 - k)) (h1.code (C.setX x))
       (by rw [hx]; omega)
     refine ExecReach.trans (ExecReach.of_steps (Run.reg h1 t2 rfl)) ?_
     intro s2 h2
@@ -1545,13 +1562,13 @@ theorem lazy_reload {s0 : State} (hX : ActOk prof.feat X)
     (hcu : rd64 X.s0.proc.mm.mem (Addr.add ctx 0x58) = cu)
     (hec : rd32 X.s0.proc.mm.mem (Addr.add ctx 0x60) = ec)
     (h13 : g.get r13 = ctx)
-    (h : Run X st ⟨Addr.add e (k0 + 357), g, mem, vec, cf, zf⟩ (q + 8)
+    (h : Run X st ⟨Addr.add e (k0 + 365), g, mem, vec, cf, zf⟩ (q + 8)
       (savedXmms s0 16 (by decide) ++ vs)) :
     ExecReach prof st (fun s' => ∃ g' vec',
-      Run X s' ⟨Addr.add e (k0 + 463), g', mem, vec', false, ec &&& ec == 0⟩ (q + 136) vs ∧
+      Run X s' ⟨Addr.add e (k0 + 471), g', mem, vec', false, ec &&& ec == 0⟩ (q + 136) vs ∧
       (∀ y : Fin 16, (vec'.zmm (xmmOf y.val)).setWidth 64 = xmmLo s0 y) ∧
       g'.get r15 = cu ∧ g'.get r13 = ctx ∧ g'.get rbx = g.get rbx ∧ g'.get rbp = g.get rbp) := by
-  have hstart : Run X st ⟨Addr.add e (k0 + 357 + 6 * (16 - 16)), g, mem, vec, cf, zf⟩
+  have hstart : Run X st ⟨Addr.add e (k0 + 365 + 6 * (16 - 16)), g, mem, vec, cf, zf⟩
       (q + 136 - 8 * 16) (savedXmms s0 16 (by decide) ++ vs) := by
     simpa using h
   refine ExecReach.trans (lazy_restore_xmms hX C 16 (by decide) st g vec cf zf
@@ -1561,15 +1578,15 @@ theorem lazy_reload {s0 : State} (hX : ActOk prof.feat X)
   have hbx' : g1.get rbx = g.get rbx := hk1 rbx (by decide)
   have hbp' : g1.get rbp = g.get rbp := hk1 rbp (by decide)
   have hsteps : ExecSteps prof 3 s1 (fun s' =>
-      Run X s' ⟨Addr.add e (k0 + 463), (g1.set r15 cu).set rax (ec.setWidth 64),
+      Run X s' ⟨Addr.add e (k0 + 471), (g1.set r15 cu).set rax (ec.setWidth 64),
         mem, vec1, false, ec &&& ec == 0⟩ (q + 136) vs) := by
-    kstep (Run.load64 h1 r15 r13 0x58 (k0 + 457) ⟨ctx, 0x918⟩ 0x58 cu C.ldCu hR
+    kstep (Run.load64 h1 r15 r13 0x58 (k0 + 465) ⟨ctx, 0x918⟩ 0x58 cu C.ldCu hR
       (show 0x58 + 8 ≤ 0x918 by decide) (ea_base h13' sext_i32_0x58)
       ((h1.kept64 (hKeep 0x58 8 (by decide))).trans hcu)) => s2 h2
-    kstep (Run.load32 h2 rax r13 0x60 (k0 + 461) ⟨ctx, 0x918⟩ 0x60 ec C.ldExit hR
+    kstep (Run.load32 h2 rax r13 0x60 (k0 + 469) ⟨ctx, 0x918⟩ 0x60 ec C.ldExit hR
       (show 0x60 + 4 ≤ 0x918 by decide) (ea_base h13' sext_i32_0x60)
       ((h2.kept32 (hKeep 0x60 4 (by decide))).trans hec)) => s3 h3
-    have t3 := K.test32rr h3.is rax rax (k0 + 463) (h3.code C.tstExit)
+    have t3 := K.test32rr h3.is rax rax (k0 + 471) (h3.code C.tstExit)
     refine (Run.reg h3 t3 rfl).mono ?_
     intro s4 h4
     kit_norm at h4
@@ -1592,7 +1609,7 @@ theorem lazy_fail_tail {s0 : State} (hX : ActOk prof.feat X)
     (hretK : ∀ i, i < 8 → ¬ X.W (Addr.add (Addr.add X.stack.base (q + 232)) i))
     (hcan : Addr.canonical prof.feat.la57
       (rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (q + 232))) = true)
-    (h : Run X st ⟨Addr.add e (k0 + 509), g, mem, vec, cf, zf⟩ (q + 136) (savedRegs s0)) :
+    (h : Run X st ⟨Addr.add e (k0 + 517), g, mem, vec, cf, zf⟩ (q + 136) (savedRegs s0)) :
     ExecSteps prof 15 st (fun s' => ∃ cf' zf',
       Is X.s0.cpu.pkru X.s0.cpu.rflags.df s'
         ⟨rd64 X.s0.proc.mm.mem (Addr.add X.stack.base (q + 232)),
@@ -1601,15 +1618,15 @@ theorem lazy_fail_tail {s0 : State} (hX : ActOk prof.feat X)
       MemFrame X.W X.s0.proc.mm.mem mem) := by
   obtain ⟨hbx, hbp, h15⟩ := hk
   unfold savedRegs at h
-  kstep (Run.pop hX h r9 (k0 + 511) C.fpopR9) => s1 h1
-  kstep (Run.pop hX h1 r8 (k0 + 513) C.fpopR8) => s2 h2
-  kstep (Run.pop hX h2 rdi (k0 + 514) C.fpopRdi) => s3 h3
-  kstep (Run.pop hX h3 rsi (k0 + 515) C.fpopRsi) => s4 h4
-  kstep (Run.pop hX h4 rdx (k0 + 516) C.fpopRdx) => s5 h5
-  kstep (Run.pop hX h5 rcx (k0 + 517) C.fpopRcx) => s6 h6
-  kstep (Run.pop hX h6 rax (k0 + 518) C.fpopRax) => s7 h7
-  kreg h7 (K.jmp32 h7.is (-345) (k0 + 523) (k0 + 178) (h7.code C.fjmp)
-    (tgt_rel _ k0 523 178 _ (by decide +kernel)) (D.fpop14.canon (by decide +kernel)) (by omega)) => s8 h8
+  kstep (Run.pop hX h r9 (k0 + 519) C.fpopR9) => s1 h1
+  kstep (Run.pop hX h1 r8 (k0 + 521) C.fpopR8) => s2 h2
+  kstep (Run.pop hX h2 rdi (k0 + 522) C.fpopRdi) => s3 h3
+  kstep (Run.pop hX h3 rsi (k0 + 523) C.fpopRsi) => s4 h4
+  kstep (Run.pop hX h4 rdx (k0 + 524) C.fpopRdx) => s5 h5
+  kstep (Run.pop hX h5 rcx (k0 + 525) C.fpopRcx) => s6 h6
+  kstep (Run.pop hX h6 rax (k0 + 526) C.fpopRax) => s7 h7
+  kreg h7 (K.jmp32 h7.is (-353) (k0 + 531) (k0 + 178) (h7.code C.fjmp)
+    (tgt_rel _ k0 531 178 _ (by decide +kernel)) (D.fpop14.canon (by decide +kernel)) (by omega)) => s8 h8
   kstep (Run.pop hX h8 r14 (k0 + 180) D.fpop14) => s9 h9
   kstep (Run.pop hX h9 r13 (k0 + 182) D.fpop13) => s10 h10
   kstep (Run.pop hX h10 r12 (k0 + 184) D.fpop12) => s11 h11
@@ -1634,30 +1651,30 @@ theorem lazy_retry_tail {s0 : State} {lower : Bool} (hX : ActOk prof.feat X)
     (hk : KeptRegs s0 g)
     (htop : Addr.canonical prof.feat.la57 (Addr.add e 0) = true)
     (hsp : s0.cpu.gpr.get rsp = Addr.add X.stack.base (q + 232))
-    (h : Run X st ⟨Addr.add e (loadExtOff lower + 485), g, mem, vec, cf, zf⟩ (q + 136)
+    (h : Run X st ⟨Addr.add e (loadExtOff lower + 493), g, mem, vec, cf, zf⟩ (q + 136)
       (savedRegs s0)) :
     ExecSteps prof 13 st (fun s' =>
       Run X s' ⟨Addr.add e 0, s0.cpu.gpr, mem, vec, cf, zf⟩ (q + 232) []) := by
   obtain ⟨hbx, hbp, h15⟩ := hk
   unfold savedRegs at h
-  kstep (Run.pop hX h r9 (loadExtOff lower + 487) C.popR9) => s1 h1
-  kstep (Run.pop hX h1 r8 (loadExtOff lower + 489) C.popR8) => s2 h2
-  kstep (Run.pop hX h2 rdi (loadExtOff lower + 490) C.popRdi) => s3 h3
-  kstep (Run.pop hX h3 rsi (loadExtOff lower + 491) C.popRsi) => s4 h4
-  kstep (Run.pop hX h4 rdx (loadExtOff lower + 492) C.popRdx) => s5 h5
-  kstep (Run.pop hX h5 rcx (loadExtOff lower + 493) C.popRcx) => s6 h6
-  kstep (Run.pop hX h6 rax (loadExtOff lower + 494) C.popRax) => s7 h7
-  kstep (Run.pop hX h7 r14 (loadExtOff lower + 496) C.popR14) => s8 h8
-  kstep (Run.pop hX h8 r13 (loadExtOff lower + 498) C.popR13) => s9 h9
-  kstep (Run.pop hX h9 r12 (loadExtOff lower + 500) C.popR12) => s10 h10
-  kstep (Run.pop hX h10 r10 (loadExtOff lower + 502) C.popR10) => s11 h11
-  kstep (Run.pop hX h11 r11 (loadExtOff lower + 504) C.popR11) => s12 h12
-  have hjmp : Addr.add e (loadExtOff lower + 509) +
-      (Int32.ofInt (-(Int.ofNat (loadExtOff lower + 509)))).toBitVec.signExtend 64 =
+  kstep (Run.pop hX h r9 (loadExtOff lower + 495) C.popR9) => s1 h1
+  kstep (Run.pop hX h1 r8 (loadExtOff lower + 497) C.popR8) => s2 h2
+  kstep (Run.pop hX h2 rdi (loadExtOff lower + 498) C.popRdi) => s3 h3
+  kstep (Run.pop hX h3 rsi (loadExtOff lower + 499) C.popRsi) => s4 h4
+  kstep (Run.pop hX h4 rdx (loadExtOff lower + 500) C.popRdx) => s5 h5
+  kstep (Run.pop hX h5 rcx (loadExtOff lower + 501) C.popRcx) => s6 h6
+  kstep (Run.pop hX h6 rax (loadExtOff lower + 502) C.popRax) => s7 h7
+  kstep (Run.pop hX h7 r14 (loadExtOff lower + 504) C.popR14) => s8 h8
+  kstep (Run.pop hX h8 r13 (loadExtOff lower + 506) C.popR13) => s9 h9
+  kstep (Run.pop hX h9 r12 (loadExtOff lower + 508) C.popR12) => s10 h10
+  kstep (Run.pop hX h10 r10 (loadExtOff lower + 510) C.popR10) => s11 h11
+  kstep (Run.pop hX h11 r11 (loadExtOff lower + 512) C.popR11) => s12 h12
+  have hjmp : Addr.add e (loadExtOff lower + 517) +
+      (Int32.ofInt (-(Int.ofNat (loadExtOff lower + 517)))).toBitVec.signExtend 64 =
       Addr.add e 0 := by
     cases lower <;> exact tgt_abs _ _ 0 _ (by decide +kernel)
-  have h13 := K.jmp32 h12.is (Int32.ofInt (-(Int.ofNat (loadExtOff lower + 509))))
-    (loadExtOff lower + 509) 0 (h12.code C.jmpTop) hjmp htop (by omega)
+  have h13 := K.jmp32 h12.is (Int32.ofInt (-(Int.ofNat (loadExtOff lower + 517))))
+    (loadExtOff lower + 517) 0 (h12.code C.jmpTop) hjmp htop (by omega)
   refine (Run.reg h12 h13 rfl).mono ?_
   intro s13 h13
   refine h13.congr_g ?_
@@ -1695,7 +1712,7 @@ theorem lazy_null
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
     (hm : GuestMapped ver prof.feat env L m s)
     (hneed : LoadNeedsHost L m vaddr width)
-    (htr : env.tramp s.proc.mm.mem = 0) :
+    (htr : gated (s.cpu.gpr.get r15) (env.tramp s.proc.mm.mem) = 0) :
     ExecReach prof s (Exit env (lo + 40) s 0) := by
   have henv := hE.env
   have htop := hE.top
@@ -1704,12 +1721,14 @@ theorem lazy_null
   have F := extFrame_of_entry hE hm
   refine ExecReach.trans (load_to_lazy hE hrip hrax hC hK hm hneed) ?_
   rintro s1 ⟨_, _, _, _, _, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ExecReach.of_steps (lazy_head F K' htr h1)) ?_
+  refine ExecReach.trans (lazy_head F K' (tr := env.tramp s.proc.mm.mem) rfl h1) ?_
   intro s2 h2
-  have hj := K.jcc32_taken h2.is .e (-34)
-    (loadExtOff ver.lowerRodataVaddr + 212) (loadExtOff ver.lowerRodataVaddr + 178)
-    (h2.code K'.jeNull) rfl (cc_e_t (by decide))
-    (tgt_rel _ (loadExtOff ver.lowerRodataVaddr) 212 178 _ (by decide +kernel))
+  have he : gated (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get r15)
+      (env.tramp s.proc.mm.mem) = 0 := htr
+  have hj := K.jcc32_taken h2.is .e (-42)
+    (loadExtOff ver.lowerRodataVaddr + 220) (loadExtOff ver.lowerRodataVaddr + 178)
+    (h2.code K'.jeNull) rfl (cc_e_t (by rw [he]; decide))
+    (tgt_rel _ (loadExtOff ver.lowerRodataVaddr) 220 178 _ (by decide +kernel))
     (C.ext.fpop14.canon (by decide +kernel)) (by omega)
   refine ExecReach.trans (ExecReach.of_steps (Run.reg h2 hj rfl)) ?_
   intro s3 h3
@@ -1723,10 +1742,11 @@ theorem lazy_reach {lo hi : Nat} (hlo : hi = lo + 40)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
     (hm : GuestMapped ver prof.feat env L m s)
     (hneed : LoadNeedsHost L m vaddr width)
-    (hne : env.tramp s.proc.mm.mem ≠ 0) :
+    (hne : env.tramp s.proc.mm.mem ≠ 0)
+    (hcu : ¬ (s.cpu.gpr.get r15).toInt < 0) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
       Run ⟨s, StackBelow env hi, env.stack⟩ s1
-        ⟨Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 212),
+        ⟨Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 220),
           g, mem, s.cpu.vec, cf, zf⟩ lo
         [s.cpu.gpr.get r14, s.cpu.gpr.get r13, s.cpu.gpr.get r12, s.cpu.gpr.get r10,
           s.cpu.gpr.get r11] ∧
@@ -1739,11 +1759,14 @@ theorem lazy_reach {lo hi : Nat} (hlo : hi = lo + 40)
   have K0 := hK.imp (codeK_of_insnAt (hi := lo + 40) henv (by omega))
   refine ExecReach.trans (load_to_lazy hE hrip hrax hC hK hm hneed) ?_
   rintro s1 ⟨_, _, _, _, _, m1, c1, z1, h1⟩
-  refine ExecReach.trans (ExecReach.of_steps (lazy_head F0 K0 (tr := env.tramp s.proc.mm.mem)
-    rfl h1)) ?_
+  refine ExecReach.trans (lazy_head F0 K0 (tr := env.tramp s.proc.mm.mem)
+    rfl h1) ?_
   intro s2 h2
-  refine (ExecReach.of_steps (Run.reg h2 (K.jcc32_fall h2.is .e (-34)
-    (loadExtOff ver.lowerRodataVaddr + 212)
+  have hgate : gated (((s.cpu.gpr.set rsp (Addr.add env.stack.base (lo + 32))).set r11 env.ctx).get r15)
+      (env.tramp s.proc.mm.mem) = env.tramp s.proc.mm.mem := if_neg hcu
+  rw [hgate] at h2
+  refine (ExecReach.of_steps (Run.reg h2 (K.jcc32_fall h2.is .e (-42)
+    (loadExtOff ver.lowerRodataVaddr + 220)
     (h2.code K0.jeNull) rfl (cc_e_f (and_self_ne hne)) (by omega)) rfl)).mono ?_
   intro s3 h3
   refine ⟨_, _, _, _, h3, rfl, rfl, ?_⟩
@@ -1758,12 +1781,13 @@ theorem lazy_enter
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : LoadNeedsHost L m vaddr width) :
+    (hneed : LoadNeedsHost L m vaddr width)
+    (hcu : ¬ (s.cpu.gpr.get r15).toInt < 0) :
     ExecReach prof s (fun s1 => ∃ g mem cf zf,
       Run ⟨s, CallbackW env (q + 232), env.stack⟩ s1
         ⟨env.tramp s.proc.mm.mem, g, mem, s.cpu.vec, cf, zf⟩ q
         (lazyCalleeWords s (Addr.add (Addr.add env.code.base off)
-          (loadExtOff ver.lowerRodataVaddr + 357))) ∧
+          (loadExtOff ver.lowerRodataVaddr + 365))) ∧
       LoadCtxArgs env.ctx mem (s.cpu.gpr.get r15) (s.cpu.gpr.get rax)
         ((s.cpu.gpr.get rcx).setWidth 32) ∧
       g.get rdi = env.ctx ∧ g.get r13 = env.ctx ∧ g.get rbx = s.cpu.gpr.get rbx ∧
@@ -1789,7 +1813,7 @@ theorem lazy_enter
       CallbackW env (q + 232) (Addr.add (Addr.add env.stack.base o) i) := fun o _ h2 i hi =>
     Or.inl (stackBelow_push henv (hi := q + 232) (by omega) (by omega) i hi)
   refine ExecReach.trans (lazy_reach (lo := q + 192) (by omega) hE hrip hrax hC hK hm hneed
-    hR.tramp.ne) ?_
+    hR.tramp.ne hcu) ?_
   rintro s3 ⟨g, m3, c3, z3, h3, g13, g14, gk⟩
   have h3 := h3.mono (X' := ⟨s, CallbackW env (q + 232), env.stack⟩) rfl rfl
     (fun a ha => Or.inl ha)
@@ -1811,18 +1835,19 @@ theorem lazy_to_callee
     (hC : LoadHelperCode (InsnAt prof.feat s env off) ver.lowerRodataVaddr)
     (hK : LazyCodeP (InsnAt prof.feat s env off) (loadExtOff ver.lowerRodataVaddr))
     (hm : GuestMapped ver prof.feat env L m s)
-    (hneed : LoadNeedsHost L m vaddr width) :
+    (hneed : LoadNeedsHost L m vaddr width)
+    (hcu : ¬ (s.cpu.gpr.get r15).toInt < 0) :
     ExecReach prof s (fun s1 =>
       LoadFaultEntry ver prof.feat env L m vaddr width (s.cpu.gpr.get r15) s1 ∧
       AtCallback env s1 ∧
       LazyAtCallee env q
-        (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 357)) s s1) := by
+        (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 365)) s s1) := by
   have henv := hE.env
   have htop := hE.top
   have hcs := henv.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
-  refine (lazy_enter hE hR hrip hrax hC hK hm hneed).mono ?_
+  refine (lazy_enter hE hR hrip hrax hC hK hm hneed hcu).mono ?_
   rintro s6 ⟨g6, m6, c6, z6, h6, a6, gdi, g13, gbx, gbp⟩
   have eg : s6.cpu.gpr = g6 := h6.is.gpr
   have em : s6.proc.mm.mem = m6 := h6.is.mem
@@ -1941,12 +1966,12 @@ theorem lazy_after_reload
     (hat : LoadHelperAt ver.lowerRodataVaddr buf off disp)
     (hE : Entry prof.feat env s (q + 232) width)
     (hA : LazyAtCallee env q
-      (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 357)) s s1)
+      (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 365)) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
     (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15) :
     ExecReach prof t (fun s' => ∃ g' vec',
       Run ⟨t, StackBelow env (q + 136), env.stack⟩ s'
-        ⟨Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 463),
+        ⟨Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 471),
           g', t.proc.mm.mem, vec', false,
           env.exitCode t.proc.mm.mem &&& env.exitCode t.proc.mm.mem == 0⟩ (q + 136)
         (savedRegs s) ∧
@@ -1974,7 +1999,7 @@ theorem lazy_failed
     (hat : LoadHelperAt ver.lowerRodataVaddr buf off disp)
     (hE : Entry prof.feat env s (q + 232) width)
     (hA : LazyAtCallee env q
-      (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 357)) s s1)
+      (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 365)) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
     (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15)
     (hregs : RegsKept env s.proc.mm.mem t.proc.mm.mem)
@@ -2003,7 +2028,7 @@ theorem lazy_failed
   have hz : (env.exitCode t.proc.mm.mem &&& env.exitCode t.proc.mm.mem == 0) = false := by
     rw [BitVec.and_self]; exact beq_eq_false_iff_ne.mpr hec
   have hj := K.jcc32_taken h7.is .ne 40
-    (loadExtOff ver.lowerRodataVaddr + 469) (loadExtOff ver.lowerRodataVaddr + 509)
+    (loadExtOff ver.lowerRodataVaddr + 477) (loadExtOff ver.lowerRodataVaddr + 517)
     (h7.code C.jneFail) rfl (cc_ne_t hz)
     (tgt_fwd _ _ 40 _ (by decide +kernel)) (C.fpopR9.canon (by decide +kernel)) (by omega)
   refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 hj rfl)) ?_
@@ -2048,13 +2073,13 @@ theorem lazy_served
     (hat : LoadHelperAt ver.lowerRodataVaddr buf off disp)
     (hem : X64Proofs.EmittedAt bRef (X64CodeBuf.emitRet (X64EmitOps.emitX64InitRegionTables ver
       cfg bRef rdi X64EmitOps.frameOffRoWinTbl X64EmitOps.frameOffWrWinTbl rsi)) buf refOff)
-    (hdisp : Addr.add env.code.base (off + (loadExtOff ver.lowerRodataVaddr + 485)) +
+    (hdisp : Addr.add env.code.base (off + (loadExtOff ver.lowerRodataVaddr + 493)) +
       disp.toBitVec.signExtend 64 = Addr.add env.code.base refOff)
     (hE : Entry prof.feat env s (q + 232) width)
     (hR : CallbackReady prof.feat env (q + 232) top s)
     (hrip : s.cpu.rip = Addr.add env.code.base off)
     (hA : LazyAtCallee env q
-      (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 357)) s s1)
+      (Addr.add (Addr.add env.code.base off) (loadExtOff ver.lowerRodataVaddr + 365)) s s1)
     (hV : SysVReturn prof.feat env s1 t) (henv : EnvOk prof.feat env t)
     (hcu : env.cu t.proc.mm.mem = s.cpu.gpr.get r15)
     (hec : env.exitCode t.proc.mm.mem = 0) :
@@ -2088,32 +2113,32 @@ theorem lazy_served
   rintro s7 ⟨g7, vec7, h7, hv7, hk7, h13⟩
   have hz : (env.exitCode t.proc.mm.mem &&& env.exitCode t.proc.mm.mem == 0) = true := by
     rw [hec]; decide
-  refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 (K.jcc32_fall h7.is .ne 40 (k0 + 469)
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h7 (K.jcc32_fall h7.is .ne 40 (k0 + 477)
     (h7.code C.jneFail) rfl (cc_ne_f hz) (by omega)) rfl)) ?_
   intro s8 h8
-  refine ExecReach.trans (ExecReach.of_steps (Run.reg h8 (K.mov64rr h8.is rdi r13 (k0 + 472)
+  refine ExecReach.trans (ExecReach.of_steps (Run.reg h8 (K.mov64rr h8.is rdi r13 (k0 + 480)
     (h8.code C.argRef) (by omega)) (by kit_rsp))) ?_
   intro s9 h9
   rw [h13] at h9
-  refine ExecReach.trans (ExecReach.of_steps (Run.load64 h9 rsi rsp 160 (k0 + 480) env.stack
+  refine ExecReach.trans (ExecReach.of_steps (Run.load64 h9 rsi rsp 160 (k0 + 488) env.stack
     (q + 296) (Addr.add env.stack.base top) C.entRsp hX.read (by omega)
     (ea_off (o := q + 136) (d := 160) h9.sp sext_i32_160)
     ((h9.kept64 (stackBelow_above henv (by omega) (by omega))).trans hslot)
-    (by show (k0 + 472) + (mov64rm rsi rsp 160).length = k0 + 480; rw [show (mov64rm rsi rsp 160).length = 8 by decide]))) ?_
+    (by show (k0 + 480) + (mov64rm rsi rsp 160).length = k0 + 488; rw [show (mov64rm rsi rsp 160).length = 8 by decide]))) ?_
   intro s10 h10
-  have hcallB : BytesAt prof.feat s10 (Addr.add env.code.base (off + (k0 + 480))) (callRel32 disp) := by
+  have hcallB : BytesAt prof.feat s10 (Addr.add env.code.base (off + (k0 + 488))) (callRel32 disp) := by
     have hb := hat.bound
     rw [loadHelperBytes_length] at hb
     refine h10.code ⟨by rw [← addr_add_add]; exact hat.bytesAt_call hloadt, fun i hi => ?_⟩
     have hi5 : i < 5 := hi
     rw [addr_add_add]
     exact fun h => callbackW_code henv (hi := q + 136) (by omega)
-      (show off + (k0 + 480) + i < env.code.len by omega) (Or.inl h)
+      (show off + (k0 + 488) + i < env.code.len by omega) (Or.inl h)
   have i10 := h10.is
   rw [addr_add_add] at i10
   have hcanR : Addr.canonical prof.feat.la57 (Addr.add env.code.base refOff) = true :=
     (hloadt refOff hrefL).1
-  have tc := K.callRel32 i10 disp (off + (k0 + 485)) refOff env.stack (q + 128) hcallB
+  have tc := K.callRel32 i10 disp (off + (k0 + 493)) refOff env.stack (q + 128) hcallB
     (h10.perm hX.write) (by omega) h10.sp hdisp hcanR (by omega)
   refine ExecReach.trans (ExecReach.of_steps (Run.pushed hX h10 tc
     (stackBelow_push henv (by omega) (by omega)))) ?_
@@ -2143,11 +2168,11 @@ theorem lazy_served
   have hsi : s11.cpu.gpr.get rsi = (refreshAbi env top).frameBase := by
     rw [h11.is.gpr, refreshAbi_frameBase]; rfl
   have hret11 : rd64 s11.proc.mm.mem (Addr.add env.stack.base (q + 128)) =
-      Addr.add (Addr.add env.code.base off) (k0 + 485) := by
+      Addr.add (Addr.add env.code.base off) (k0 + 493) := by
     rw [h11.is.mem, addr_add_add]
     exact h11.words 0 (by simp)
   have hcan485 : Addr.canonical prof.feat.la57
-      (Addr.add (Addr.add env.code.base off) (k0 + 485)) = true := C.popR9.canon (by decide +kernel)
+      (Addr.add (Addr.add env.code.base off) (k0 + 493)) = true := C.popR9.canon (by decide +kernel)
   refine ExecReach.trans (X64Adequacy.refreshHelper_words prof (refreshAbi env top) buf
     (fun k => rd64 s11.proc.mm.mem (Addr.add env.ctx (8 * k))) bRef ver cfg refOff (q + 128) hwf
     hem _ s11 h11.is.rip hAE (fun _ _ => rfl) hdi hsi
@@ -2175,7 +2200,7 @@ theorem lazy_served
   have hX12 : ActOk prof.feat ⟨s12, fun _ => False, env.stack⟩ :=
     ⟨henv12.stack_canon, henv12.stack_read, henv12.stack_write⟩
   have h12 : Run ⟨s12, fun _ => False, env.stack⟩ s12
-      ⟨Addr.add (Addr.add env.code.base off) (k0 + 485), s12.cpu.gpr, s12.proc.mm.mem, s12.cpu.vec,
+      ⟨Addr.add (Addr.add env.code.base off) (k0 + 493), s12.cpu.gpr, s12.proc.mm.mem, s12.cpu.vec,
         s12.cpu.rflags.cf, s12.cpu.rflags.zf⟩ (q + 136) (savedRegs s) := by
     refine Run.resume t12.is.tf t12.is.ac t12.is.shstk henv12.noalias t12.is.rip
       (by rw [t12.is.gpr]; exact hsp12) (by show q + 136 + 8 * 12 ≤ env.stack.len; omega) ?_
@@ -2282,7 +2307,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
     (hat : LoadHelperAt ver.lowerRodataVaddr buf off disp)
     (hem : X64Proofs.EmittedAt bRef (X64CodeBuf.emitRet (X64EmitOps.emitX64InitRegionTables ver
       cfg bRef rdi X64EmitOps.frameOffRoWinTbl X64EmitOps.frameOffWrWinTbl rsi)) buf refOff)
-    (hdisp : Addr.add env.code.base (off + (loadExtOff ver.lowerRodataVaddr + 485)) +
+    (hdisp : Addr.add env.code.base (off + (loadExtOff ver.lowerRodataVaddr + 493)) +
       disp.toBitVec.signExtend 64 = Addr.add env.code.base refOff)
     (hroom232 : 232 ≤ hi)
     (hE : Entry a.profile.feat env s hi width)
@@ -2297,7 +2322,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
       L'.flatPtr = L.flatPtr ∧ L'.Servable a.profile.feat env m s' ∧
       GuestMapped ver a.profile.feat env L' m s' ∧
       (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
-      LoadOut L' m addr width res) := by
+      (LoadOut L' m addr width res ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
   have hbelow := hR.below
   have hroom := hR.room
   have henv := hE.env
@@ -2313,8 +2338,27 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
       intro b hb
       unfold StackBelow TableBytes at hb
       omega
+    by_cases hlow : (s.cpu.gpr.get r15).toInt < 0
+    · refine X64Arch.OReach.mono (lift (lazy_null (lo := q + 192) hE hrip hrax
+        (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed (if_pos hlow))) ?_
+      rintro s5 hx
+      obtain ⟨hpk5, hchk5, _, hrd5⟩ := exit_frame hx
+      have hm5 : GuestMapped ver a.profile.feat env L m s5 :=
+        mapped_of_stackFrame hm henv hpk5
+          (by obtain ⟨_, _, _, _, his, _, _, _, hfr⟩ := hx; rw [his.mem]; exact hfr)
+          (fun b hb => by unfold StackBelow at hb; omega)
+      have hbytes : ∀ b, TableBytes env top b →
+          s5.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b := fun b hb =>
+        hrd5 b (by unfold StackBelow; unfold TableBytes at hb; omega)
+      have hvec5 : s5.cpu.vec = s.cpu.vec := by
+        obtain ⟨_, _, _, _, his, _, _, _, _⟩ := hx
+        exact his.vec
+      exact ⟨L, 0, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx,
+        fun x => by unfold xmmLo; rw [hvec5], rfl,
+        hserv.frame hpk5 hchk5 (fun _ => rfl) rfl, hm5,
+        fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes, Or.inr ⟨rfl, hlow⟩⟩
     refine X64Arch.OReach.trans (lift (lazy_to_callee hE hR hrip hrax
-      (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed)) ?_
+      (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed hlow)) ?_
     rintro s1 ⟨hF, hAt, hA⟩
     have hserv1 : L.Servable a.profile.feat env m s1 :=
       hserv.frame hA.pkru hA.frame.check (fun _ => rfl) rfl
@@ -2367,7 +2411,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
           (hkeep.trans (regsKept_of_stack henvt fun a ha => hf4.read a fun hb => ha (hstkT a hb))) hx,
         fun x => (show xmmLo s5 x = xmmLo s4 x by unfold xmmLo; rw [hvec5]).trans (hr.xmms x),
         hflat, (hservt.frame hpk4 hf4.check (fun _ => rfl) rfl).frame hpk5 hchk5 (fun _ => rfl) rfl,
-        hm5, fun _ => hT5, hout⟩
+        hm5, fun _ => hT5, Or.inl hout⟩
     · obtain ⟨hopen, hcnt, hext⟩ := hshut hec
       obtain ⟨_, hflat_miss, c, hc, hnotb, _⟩ := hneed
       refine X64Arch.OReach.mono (lift (lazy_failed (top := top) hload hlen hat hE hA hV henvt hcu
@@ -2391,7 +2435,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
         rw [hext]
         exact hnotb
       exact ⟨L', 0, hret, hxmms, hflat, hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, hm5,
-        fun hT => hT.of_bytes henv hroom hm hm5 hflat hopen hbytes, hout⟩
+        fun hT => hT.of_bytes henv hroom hm hm5 hflat hopen hbytes, Or.inl hout⟩
   · refine X64Arch.OReach.mono (lift (load_helper_quiet a.profile ver env L m s off hi width addr
       hE hrip hrax (loadHelperCode_of_at hload hlen hat) hm hneed)) ?_
     rintro s5 ⟨res, hx, hout⟩
@@ -2409,7 +2453,7 @@ theorem load_helper_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : Sy
     exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx,
       fun x => by unfold xmmLo; rw [hvec5], rfl,
       hserv.frame hpk5 hchk5 (fun _ => rfl) rfl, hm5,
-      fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes, hout⟩
+      fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes, Or.inl hout⟩
 
 #trjitt_verify_axioms load_helper_host
 

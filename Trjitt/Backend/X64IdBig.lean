@@ -294,8 +294,8 @@ instance big_emitX64MacroStraightLine {b₀ : CodeBuf} (b : CodeBuf) (kind : Mac
     Big b₀ (emitX64MacroStraightLine b kind ct ca r0 r1 r2 r3 a0 a1).1 := h.then (inferInstance : Grew b (emitX64MacroStraightLine b kind ct ca r0 r1 r2 r3 a0 a1).1)
 instance big_emitX64MacroStraightLineToBuf {b₀ : CodeBuf} (b : CodeBuf) (kind : MacroKind) (ct ca : UInt8) (r0 r1 r2 r3 : UInt8) (a0 a1 : UInt32) (s0 s1 : Bool) [h : Big b₀ b] :
     Big b₀ (emitX64MacroStraightLineToBuf b kind ct ca r0 r1 r2 r3 a0 a1 s0 s1) := h.then (inferInstance : Grew b (emitX64MacroStraightLineToBuf b kind ct ca r0 r1 r2 r3 a0 a1 s0 s1))
-instance big_emitColdTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc cu short wide : UInt32) (isCall : Bool) [h : Big b₀ b] :
-    Big b₀ (emitColdTransfer b pc cu short wide isCall) := h.then (inferInstance : Grew b (emitColdTransfer b pc cu short wide isCall))
+instance big_emitDeoptTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc : UInt32) (refund : Int) (short wide : UInt32) [h : Big b₀ b] :
+    Big b₀ (emitDeoptTransfer b pc refund short wide) := h.then (inferInstance : Grew b (emitDeoptTransfer b pc refund short wide))
 instance big_emitX64ExitPopRet {b₀ : CodeBuf} (n : Nat) (step : Int32) (b : CodeBuf) [h : Big b₀ b] :
     Big b₀ (emitX64ExitPopRet n step b) := h.then (inferInstance : Grew b (emitX64ExitPopRet n step b))
 instance big_emitX64CalleePrologue {b₀ : CodeBuf} (n : Nat) (ver : Version) (cfg : AgaveConfig) (fault : UInt32) (b : CodeBuf) [h : Big b₀ b] :

@@ -7,7 +7,7 @@ import Trjitt.AxiomGate
 /-!
 # A run keeps to the codes of `FrameSaves`
 
-`kept_of_runs`: in every reachable state the innermost frame holds as many registers as an `exit` at the guest's slot takes from
+`kept_of_nearly`: in every reachable state the innermost frame holds as many registers as an `exit` at the guest's slot takes from
 it, the others still have the value the caller had in them, and the call stack is empty only where the code allows for it.
 Each call record is related to the activation above it only (`Kept`), so a return leaves the relation one record further down.
 -/
@@ -602,17 +602,18 @@ theorem atExit_of_inv {st : PackedIrState} (I : Inv p M st) (hlt : st.vm.pc < p.
   · have := (hc hcold hlt).2
     rw [reverse_pop h0] at this; exact this
 
-theorem kept_of_runs {sys : SyscallHandler} (wf : TargetIrWf p) (hsys : TargetSyscallWf sys) {st : PackedIrState}
-    (h : Reach.Runs p sys st) (hlt : st.vm.pc < p.numSlots) : AtExit p (codeAt (frameSaves p)) st := by
+theorem kept_of_nearly {sys : SyscallHandler} (wf : TargetIrWf p) (hsys : TargetSyscallWf sys) {st : PackedIrState}
+    (h : Reach.Nearly p sys st) (hlt : st.vm.pc < p.numSlots) : AtExit p (codeAt (frameSaves p)) st := by
   refine atExit_of_inv ?_ hlt
   clear hlt
   induction h with
   | entry he => exact ⟨he.regsWf, fun h => (by cases h), _, fun _ => rfl, by rw [he.frames, he.pc]; exact (closed p).entry⟩
   | next _ hs ih => exact (step_inv (closed p) wf.text hsys.pcWf hsys.fp ih).1 _ hs
   | span _ hs ih => exact (step_inv (closed p) wf.text hsys.pcWf hsys.fp ih).2 _ _ _ hs
+  | units c _ ih => exact ih.atCu c
 
 #trjitt_verify_axioms Inv.atCu
 #trjitt_verify_axioms atExit_of_inv
-#trjitt_verify_axioms kept_of_runs
+#trjitt_verify_axioms kept_of_nearly
 
 end Trjitt.Backend.FrameSaves

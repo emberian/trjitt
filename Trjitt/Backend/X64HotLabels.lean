@@ -1,6 +1,5 @@
 import Trjitt.Backend.X64ColdDeoptAt
 import Trjitt.Backend.X64WinFlags
-import Trjitt.Backend.X64BlockChain
 
 /-!
 # Labels bound inside a block
@@ -17,7 +16,7 @@ open Trjitt.Emit.X64Encoder
 open Trjitt.Backend Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64CodeBuf
 open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64ColdStepper
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64LayoutProofs
-open Trjitt.Backend.X64DriverWalk Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64BlockRun
+open Trjitt.Backend.X64DriverWalk Trjitt.Backend.TargetCfgSim
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 8000000
@@ -36,10 +35,13 @@ instance leaves_probeSite (st : EmitState) (g : WindowGuardPlan) (spill : Bool) 
     [h : Leaves L s st] : Leaves L s (emitProbeSite st g spill deopt) := by
   unfold emitProbeSite; dsimp only; infer_instance
 
+instance leaves_meter (st : EmitState) (m : Meter.At) [h : Leaves L s st] : Leaves L s (Meter.emit st m) := by
+  unfold Meter.emit; dsimp only; infer_instance
+
 instance leaves_coveredEdge (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat)
-    (route : Option (UInt32 × UInt32 × UInt32)) [h : Leaves L s st] : Leaves L s (emitCoveredEdge ir plan st pc route) := by
+    (route : Option (UInt32 × Meter.At)) [h : Leaves L s st] : Leaves L s (emitCoveredEdge ir plan st pc route) := by
   unfold emitCoveredEdge
-  rcases route with _ | ⟨body, cu, ooc⟩ <;> dsimp only <;> infer_instance
+  rcases route with _ | ⟨body, m⟩ <;> dsimp only <;> infer_instance
 
 instance leaves_restore (st : EmitState) (g : WindowGuardPlan) (u : X64Xmm.Use) (spill : Bool)
     (miss : UInt32) [h : Leaves L s st] : Leaves L s (restoreWindow st g u spill miss) := by
@@ -50,9 +52,9 @@ instance leaves_saveWindows (st : EmitState) (h : X64Xmm.Hint) [Leaves L s st] :
 
 end
 
-theorem leaves_slice {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice)
-    (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
-    (hb : ∀ id, body = some id → ∀ t, Binds L st t id) : Leaves L st (emitX64Slice ir plan st blk sl body route xmm) := by
+theorem leaves_slice {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (sl : MachSlice) (paid : Int)
+    (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan)
+    (hb : ∀ id, body = some id → ∀ t, Binds L st t id) : Leaves L st (emitX64Slice ir plan st blk sl paid body route xmm) := by
   unfold emitX64Slice
   cases body with
   | none =>
@@ -68,31 +70,24 @@ theorem leaves_slice {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : 
 theorem Binds.later {L : List Nat} {s u : EmitState} {id : UInt32} (h : ∀ t, Binds L s t id) (w : Leaves L s u)
     (hs : s.targets.skip = 0) (hid : id.toNat ∈ L ∨ u.targetOffs.size ≤ id.toNat) : ∀ t, Binds L u t id := fun _ => ⟨fun _ _ => hid⟩
 
-theorem leaves_ordinary {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (ooc? : Option UInt32)
-    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan)
+theorem leaves_ordinary {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock) (m : Meter.At)
+    (kind : SliceKind) (body : Option UInt32) (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan)
     (hb : ∀ id, body = some id → id.toNat ∈ L) :
-    Leaves L st (emitOrdinaryBlock ir plan st blk ooc? kind body route xmm) := by
+    Leaves L st (emitOrdinaryBlock ir plan st blk m kind body route xmm) := by
   have fold : ∀ t, Leaves L st t → Leaves L st (blk.slices.foldl (fun acc sl =>
-      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } body route xmm
-      else emitX64Slice ir plan acc blk sl (xmm := xmm)) t) := by
+      if sl.startPc == blk.startPc then emitX64Slice ir plan acc blk { sl with kind } m.paid body route xmm
+      else emitX64Slice ir plan acc blk sl m.paid (xmm := xmm)) t) := by
     intro t ht
     rw [← Array.foldl_toList]
     refine ht.trans (leaves_foldl _ _ (fun u sl _ => ?_) _)
     split
-    · exact leaves_slice _ _ _ _ _ _ _ _ fun id he _ => ⟨fun _ _ => .inl (hb id he)⟩
-    · exact leaves_slice _ _ _ _ _ _ _ _ fun id he => nomatch he
+    · exact leaves_slice _ _ _ _ _ _ _ _ _ fun id he _ => ⟨fun _ _ => .inl (hb id he)⟩
+    · exact leaves_slice _ _ _ _ _ _ _ _ _ fun id he => nomatch he
   unfold emitOrdinaryBlock
-  cases ooc? with
-  | none =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
-  | some ooc =>
-    dsimp only
-    split
-    · infer_instance
-    · exact fold _ (by infer_instance)
+  dsimp only
+  split
+  · infer_instance
+  · exact fold _ (by infer_instance)
 
 theorem leaves_open {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (inc : UInt16) (pc : UInt32) (proId? : Option UInt32)
@@ -111,15 +106,15 @@ theorem leaves_open {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : E
     split <;> infer_instance
 
 theorem leaves_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
-    (next? : Option Nat) (ooc? : Option UInt32) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × UInt32 × UInt32)) (xmm : X64Xmm.Plan) (proId? : Option UInt32)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32)
     (hp : blk.startPc.toNat ∈ L) (hb : ∀ id, body = some id → id.toNat ∈ L)
     (hpro : ∀ pid, proId? = some pid → pid.toNat ∈ L) :
-    Leaves L st (emitX64Block ir plan st i blk next? ooc? kind body route xmm proId?) := by
+    Leaves L st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
   rw [emitX64Block_split]
   refine (leaves_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? hp hpro).trans ?_
   generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := leaves_ordinary (L := L) ir plan t blk ooc? kind body route xmm hb
+  have ord := leaves_ordinary (L := L) ir plan t blk m kind body route xmm hb
   unfold blockRest
   dsimp only
   haveI := ord
@@ -217,10 +212,10 @@ section Final
 variable {ir : PackedIrProg} {plan : MachPlan}
 
 /-- A label nothing is waiting for keeps the offset the hot code gave it, up to the shared runtime code. -/
-theorem free_keep (h : DriverFits ir plan) {i : Nat} (hB : fixedIds ir (drvInp plan) ≤ i)
+theorem free_keep (h : DriverFits ir plan) {i : Nat} (hB : doorBound ir (drvInp plan) ≤ i)
     (hi : i < (sHot ir (drvInp plan)).targetOffs.size) (hp : ¬ Pending (sHot ir (drvInp plan)) i) :
     i < (sFault ir (drvInp plan)).targetOffs.size ∧ (sFault ir (drvInp plan)).targetOffs[i]! = (sHot ir (drvInp plan)).targetOffs[i]! := by
-  have hSm : Small (sDeopt ir (drvInp plan)) := small_ooc h (Nat.zero_le _)
+  have hSm : Small (sDeopt ir (drvInp plan)) := small_deopt h
   have hskH : (sHot ir (drvInp plan)).targets.skip = 0 := (good_hot h (Nat.le_refl _)).skip
   have L1 : Leaves ((sHot ir (drvInp plan)).coldDeopts.toList.flatMap taskIds) (sHot ir (drvInp plan)) (sDeopt ir (drvInp plan)) := by
     unfold sDeopt deoptPhase
@@ -230,41 +225,16 @@ theorem free_keep (h : DriverFits ir plan) {i : Nat} (hB : fixedIds ir (drvInp p
     obtain ⟨d, hd, hx⟩ := List.mem_flatMap.mp hx
     exact hp (.inr ⟨d, Array.mem_toList_iff.mp hd, hx⟩)
   have e1 := L1.keep hSm.1 hskH i hi hnl
-  have hskS : (sDeopt ir (drvInp plan)).targets.skip = 0 := by rw [L1.targets]; exact hskH
-  have k2 : ∀ j, j ≤ plan.coldOocDescs.size → (sOoc ir (drvInp plan) j).targetOffs[i]! = (sHot ir (drvInp plan)).targetOffs[i]! ∧
-      i < (sOoc ir (drvInp plan) j).targetOffs.size ∧ (sOoc ir (drvInp plan) j).targets.skip = 0 := by
-    intro j; induction j with
-    | zero => exact fun _ => ⟨e1, Nat.lt_of_lt_of_le hi L1.size, hskS⟩
-    | succ j ih =>
-      intro hj
-      obtain ⟨x1, x2, x3⟩ := ih (by omega)
-      have L := leaves_desc ir (drvInp plan).info (sOoc ir (drvInp plan) j) (drvInp plan).info.coldOocDescs[j]! (oocId ir (drvInp plan) j)
-      have hSj := small_ooc h (i := j + 1) hj
-      refine ⟨?_, Nat.lt_of_lt_of_le x2 L.size, by have := L.targets; exact (congrArg (·.skip) this).trans x3⟩
-      rw [← x1]
-      refine L.keep hSj.1 x3 i x2 fun hx => ?_
-      rw [List.mem_singleton, oocId_toNat ir _ (fixedIds_lt h) hj] at hx
-      have hj' : j < plan.coldOocDescs.size := hj
-      have eB : fixedIds ir (drvInp plan) = ir.numSlots + 20 + plan.coldOocDescs.size := rfl
-      omega
-  obtain ⟨x1, x2, x3⟩ := k2 _ (Nat.le_refl _)
-  obtain ⟨m1, m2⟩ := mid_tasks ir (drvInp plan) (sOoc ir (drvInp plan) plan.coldOocDescs.size)
-  have m1' : (sMid ir (drvInp plan)).1.targetOffs = (sOoc ir (drvInp plan) plan.coldOocDescs.size).targetOffs := m1
-  have iM : i < (sMid ir (drvInp plan)).1.targetOffs.size := by rw [m1']; exact x2
-  have hno : ¬ StubId (sMid ir (drvInp plan)).1 i := fun hx => by
-    have hx := (m2 i).mp hx
+  have iS : i < (sDeopt ir (drvInp plan)).targetOffs.size := Nat.lt_of_lt_of_le hi L1.size
+  have hno : ¬ StubId (sDeopt ir (drvInp plan)) i := fun hx => by
     have t1 : Tidy (sHot ir (drvInp plan)) (sDeopt ir (drvInp plan)) := by
       unfold sDeopt deoptPhase
       rw [← Array.foldl_toList]
       exact tidy_foldl _ (fun t a => tidy_tail ir _ a t) _ _
-    have t2 := t1.trans (tidy_ooc ir (drvInp plan) (sDeopt ir (drvInp plan)) plan.coldOocDescs.size)
-    rcases t2.stubs (small_ooc h (Nat.le_refl _)).1 hskH i hx with hy | hy
+    rcases t1.stubs hSm.1 hskH i hx with hy | hy
     · exact hp (.inl hy)
     · omega
-  have hF : (sMid ir (drvInp plan)).1.targetOffs.size ≤ (sFault ir (drvInp plan)).targetOffs.size := by
-    have w := restW ir (drvInp plan)
-    rw [m1']; exact w.size
-  exact ⟨Nat.lt_of_lt_of_le iM hF, by rw [stubs_keep h hB iM hno, m1', x1]⟩
+  exact ⟨Nat.lt_of_lt_of_le iS (restW ir (drvInp plan)).size, by rw [stubs_keep h hB iS hno, e1]⟩
 
 end Final
 

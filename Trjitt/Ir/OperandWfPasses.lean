@@ -747,7 +747,11 @@ theorem optimizePackedFusedFull_operandWf (p : PackedIrProg) (h : OperandWf p) :
     OperandWf (optimizePackedFusedFull.run p) := by
   rw [optimizePackedFusedFull_run_eq]
   exact macroAndBranchFusionPass_operandWf _ (deadDefElimPass_operandWf _ (chainWindowPass_operandWf _
-    (optimizePackedForwardWin_operandWf _ (directEntries_operandWf _ h))))
+    (optimizePackedForwardWin_operandWf _
+      (StackAliasFold.stackAliasFoldPass_operandWf _
+        (LeafInline.leafInlinePass_operandWf _
+          (IntrinsicCollapse.intrinsicCollapsePass_operandWf _
+            (directEntries_operandWf _ h)))))))
 
 /-- **Optimized IR of a verified program is operand-well-formed.** -/
 theorem verifyProgramWithConfig_optimized_operandWf (ver : Version) (text : ByteArray)

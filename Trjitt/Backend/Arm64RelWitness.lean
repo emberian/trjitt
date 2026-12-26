@@ -251,6 +251,7 @@ theorem call_entry_rel (ret : Nat → BitVec 64) :
     arm64Rel_of_checks ret (fun h => absurd h (by decide))
       (fun i hi => absurd hi (Nat.not_lt_zero i)) hchk⟩
 
+set_option maxRecDepth 4096 in
 /-- **Inside the callee.** After the caller's `callImm` the guest has one call frame, and at
     the callee's block header the host satisfies the full relation: call depth 1, the stack
     pointer one 64-byte frame below the frame base, the saved `r6..r10` and pinned frame

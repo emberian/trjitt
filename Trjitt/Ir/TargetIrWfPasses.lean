@@ -244,15 +244,66 @@ theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.speci
   | callReg | callSyscall => exact after pc hpc (by rw [ha]; rfl)
   | _ => exact hw
 
+theorem intrinsicCollapseCore_calls (p : PackedIrProg) :
+    KeepsCalls (IntrinsicCollapse.intrinsicCollapsePass.run p) p :=
+  .of_slots (IntrinsicCollapse.intrinsicCollapsePass_hdr p) (intrinsicCollapseCore_flow p) fun q _ hc => by
+    rcases IntrinsicCollapse.intrinsicCollapsePass_slot_cases p q with
+      heq | ⟨dst, val, op', (⟨_, _, hop⟩ | ⟨_, hop⟩), hf, hget⟩
+    · exact heq
+    · exfalso; rw [hget, hop] at hc
+      rcases (RodataFold.foldConstLoadOp_eval p.version dst val 0 op' hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
+        (rcases hc with hc | hc <;> cases hc)
+    · exfalso; rw [hget, hop] at hc
+      rcases (RodataFold.foldConstLoadOp_eval p.version dst val 0 op' hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
+        (rcases hc with hc | hc <;> cases hc)
+
+private theorem leafSlotRel_calls {ver : Version} {op' op : IrOpView}
+    (hsr : LeafInline.LeafSlotRel ver op' op) (hc : op'.isCall = true ∨ op.isCall = true) :
+    op' = op := by
+  match hsr with
+  | .refl _ => rfl
+  | .ldxToConst dst _ _ val op2 hf =>
+    rcases (RodataFold.foldConstLoadOp_eval ver dst val 0 op2 hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
+      (rcases hc with hc | hc <;> cases hc)
+  | .ldxToMovReg .. | .ldxRebase .. | .stxRebase .. | .stImmRebase .. =>
+    rcases hc with hc | hc <;> cases hc
+
+theorem leafInlineCore_calls (p : PackedIrProg) :
+    KeepsCalls (LeafInline.leafInlinePass.run p) p :=
+  .of_slots (LeafInline.leafInlinePass_hdr p) (leafInlineCore_flow p) fun q _ hc =>
+    leafSlotRel_calls (LeafInline.leafInlinePass_slotRel p q) hc
+
+private theorem stackAliasSlotRel_calls {op' op : IrOpView}
+    (h : StackAliasFold.StackAliasSlotRel op' op) (hc : op'.isCall = true ∨ op.isCall = true) :
+    op' = op := by
+  cases h with
+  | refl => rfl
+  | ldx _ _ _ _ _ | stx _ _ _ _ _ | stImm _ _ _ _ _ =>
+    rcases hc with hc | hc <;> cases hc
+
+theorem stackAliasFold_calls (p : PackedIrProg) :
+    KeepsCalls (StackAliasFold.stackAliasFoldPass.run p) p :=
+  .of_slots (StackAliasFold.stackAliasFoldPass_hdr p) (stackAliasFold_flow p) fun q _ hc =>
+    stackAliasSlotRel_calls (StackAliasFold.stackAliasFoldPass_slotRel p q) hc
+
 /-- **The full pipeline keeps the calls and `TextWf`.** -/
 theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : KeepsCalls (optimizePackedFusedFull.run p) p := by
   rw [optimizePackedFusedFull_run_eq]
   have w1 := DirectEntries.specialize.wf p hwf
   have h1 := directEntries_calls p
   generalize DirectEntries.specialize.run p = p1 at w1 h1 ⊢
-  have w2 := optimizePackedForwardWin.wf p1 w1
-  have h2 := (optimizePackedForwardWin_calls p1).trans h1
-  generalize optimizePackedForwardWin.run p1 = p2 at w2 h2 ⊢
+  have w1a := IntrinsicCollapse.intrinsicCollapsePass.wf p1 w1
+  have h1a := (intrinsicCollapseCore_calls p1).trans h1
+  generalize IntrinsicCollapse.intrinsicCollapsePass.run p1 = p1a at w1a h1a ⊢
+  have w1b := LeafInline.leafInlinePass.wf p1a w1a
+  have h1b := (leafInlineCore_calls p1a).trans h1a
+  generalize LeafInline.leafInlinePass.run p1a = p1b at w1b h1b ⊢
+  have w1c := StackAliasFold.stackAliasFoldPass.wf p1b w1b
+  have h1c := (stackAliasFold_calls p1b).trans h1b
+  generalize StackAliasFold.stackAliasFoldPass.run p1b = p1c at w1c h1c ⊢
+  have w2 := optimizePackedForwardWin.wf p1c w1c
+  have h2 := (optimizePackedForwardWin_calls p1c).trans h1c
+  generalize optimizePackedForwardWin.run p1c = p2 at w2 h2 ⊢
   have w3 := chainWindowPass.wf p2 w2
   have h3 := (chainWindowPass_calls p2).trans h2
   generalize chainWindowPass.run p2 = p3 at w3 h3 ⊢
@@ -267,6 +318,7 @@ theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : 
 -- evaluate it.
 attribute [local irreducible] optimizePackedFusedFull macroAndBranchFusionPass deadDefElimPass
   chainWindowPass optimizePackedForwardWin optimizePackedQuick DirectEntries.specialize
+  IntrinsicCollapse.intrinsicCollapsePass LeafInline.leafInlinePass StackAliasFold.stackAliasFoldPass
 
 /-- A pass that keeps the header, the slot-wise contracts and every `callx` keeps `TargetIrWf`. -/
 theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHeader p' p)

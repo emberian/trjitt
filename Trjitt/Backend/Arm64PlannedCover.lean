@@ -234,8 +234,7 @@ theorem slices_of_planned (wf : TargetIrWf ir) (F : HeadsWf ir) {i k : Nat} (hi 
         have hlt := A.lt
         obtain ⟨m, hm⟩ : ∃ m, sl.endPc.toNat - sl.startPc.toNat = m + 1 := ⟨sl.endPc.toNat - sl.startPc.toNat - 1, by omega⟩
         rw [hm] at l
-        unfold WindowEdges.cleanLoads at l
-        rw [hop] at l; cases l
+        rw [WindowEdges.cleanLoads, hop] at l; cases l
     have G0 := spanGuard_covers id wa false a oa 8 a0.toUInt16 32 (by decide) (by decide)
     have G1 := spanGuard_covers id wb false b ob 0 (a0 >>> 16).toUInt16 32 (by decide) (by decide)
     dsimp only at G0 G1

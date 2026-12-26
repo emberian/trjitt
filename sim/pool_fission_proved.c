@@ -52,24 +52,31 @@ typedef struct FxPreOp {
  * paths write themselves, a reserve or a balance, is of the rest: it would end the stamp with every run. So is one on an account
  * that a guard ties to the fee payer, whose next one brings other accounts. `partition_eval` and
  * `chunkScopedVersionGuard_sound`, `Trjitt/Decompile/VersionGuardMemo.lean`. An account's words are bits as in `TrjittPathStamp.dirty`. */
-#define FX_PRE_ACCTS 8U
+#define FX_PRE_ACCTS 16U
+#define FX_STAMPED_MAGIC 0x53544D5050415448ULL
 typedef struct FxPreAcct { uint64_t words; uint32_t acct; } FxPreAcct;
 
 struct FxProved {
     trjitt_fn_t     fn;
+    trjitt_fn_t     fn_stamped;             /* dual entrypoint with dominating pure guards elided (`TapeStamped.lean`) */
     uint32_t        base;                   /* the frame's offset in the stack */
+    uint32_t        base_stamped;
+    uint32_t        stamped_off;            /* byte offset of `fn_stamped` from `fn` in the contiguous code image */
     uint32_t        n_in, n_leaf, n_map;
+    uint32_t        n_in_st, n_map_st, n_st_acct;
     uint32_t        joined_mask, n_pre;
     const FxPreOp  *pre;
     uint32_t        n_pure, n_dyn, n_acct;  /* no accounts: not split */
     const FxPreOp  *pure, *dyn;
     FxPreAcct       acct[FX_PRE_ACCTS];
+    FxPreAcct       st_acct[FX_PRE_ACCTS];  /* Lean-certified stamped accounts + word masks for `fn_stamped` */
     uint64_t        serial;                 /* another path may come to lie where this one was */
-    const FxIn     *in;
-    const FxLeafOut *leaf;
-    const TrjittExtRegion *map;             /* `region_index`: the slot, for an account; the host's pointer is filled in for each run */
-    const uint8_t  *data;                   /* of the program whose functions are re-run */
+    const FxIn     *in, *in_st;
+    const FxLeafOut *leaf, *leaf_st;
+    const TrjittExtRegion *map, *map_st;    /* `region_index`: the slot, for an account; the host's pointer is filled in for each run */
+    const uint8_t  *data, *data_st;         /* of the program whose functions are re-run */
     uint64_t        data_len, data_at;
+    uint64_t        data_st_len, data_st_at;
 };
 
 /* ---- the two system calls ---- */
@@ -117,8 +124,11 @@ typedef struct FxProvedTls {
     TrjittNativeCtx ctx;
     TrjittExtRegion map[TRJITT_SIM_MAX_TX_ACCOUNTS + 8U];
     const FxProved *last_map;
+    uint8_t         last_map_st;
     /* The versions at which the pure guards of a path held, and for which of its leaves. Found by both: the pools of one path take turns. */
     struct FxPreSeen { const FxProved *p; uint64_t serial, version[FX_PRE_ACCTS]; uint32_t live; } seen[128];
+    /* The versions at which the proved full entrypoint `p->fn` succeeded, witnessing every dominating guard elided in `p->fn_stamped`. */
+    struct FxStSeen  { const FxProved *p; uint64_t serial, version[FX_PRE_ACCTS]; } st_seen[128];
     uint64_t        n_asked, n_known;
 } FxProvedTls;
 
@@ -127,6 +137,7 @@ static _Thread_local FxProvedTls fx_proved_tls;
 void fx_proved_warm(void) {
     FxProvedTls *t = &fx_proved_tls;
     t->last_map = NULL;
+    t->last_map_st = 0U;
     memset(&t->ctx, 0, sizeof(t->ctx));
     t->stack[0] = 0U;
 }
@@ -199,48 +210,150 @@ static inline int fx_pre_holds(const FxProved *p, const FxSlots *slots, const Tr
     return (live & pure) != 0U;
 }
 
-int fx_proved_run(const FxProved *p, const FxSlots *slots, const TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left, int say) {
-    if (!say && !fx_pre_holds(p, slots, stamps, from)) return 0;
-    FxProvedTls *const t = &fx_proved_tls;
-    uint8_t *const f = t->stack + p->base;
-    for (uint32_t i = 0U; i < p->n_in; i++) {
-        const FxIn *q = &p->in[i];
+static inline void fx_proved_copy_inputs(uint8_t *f, const FxIn *in, uint32_t n_in, const FxSlots *slots) {
+    for (uint32_t i = 0U; i < n_in; i++) {
+        const FxIn *q = &in[i];
         uint8_t *to = f + 8U * q->word;
         if (q->lam) { memcpy(to, &slots->lamports[q->slot], 8U); continue; }
-        const uint8_t *from = (const uint8_t *)((uintptr_t)slots->at[q->slot] + q->off);
-        if (q->bytes == 8U * q->n) { memcpy(to, from, q->bytes); continue; }
+        const uint8_t *src = (const uint8_t *)((uintptr_t)slots->at[q->slot] + q->off);
+        if (q->bytes == 8U * q->n) { memcpy(to, src, q->bytes); continue; }
         memset(to, 0, 8U * q->n);
-        if (q->bytes) memcpy(to, from, q->bytes);
+        if (q->bytes) memcpy(to, src, q->bytes);
     }
+}
+
+#if defined(FX_PRE_CHECK) || defined(FX_STAMPED_CHECK)
+static void fx_stamped_verify_parity(const FxProved *p, const FxSlots *slots, const TrjittNativeCtx *c_st, const uint8_t *f_st) {
+    static _Thread_local uint8_t ref_stack[FX_IMG_STACK] __attribute__((aligned(64)));
+    TrjittNativeCtx ref_ctx;
+    TrjittExtRegion ref_map[TRJITT_SIM_MAX_TX_ACCOUNTS + 8U];
+    uint8_t *const f_ref = ref_stack + p->base;
+    fx_proved_copy_inputs(f_ref, p->in, p->n_in, slots);
+    memset(&ref_ctx, 0, sizeof(ref_ctx));
+    ref_ctx.regs[10] = 0x200001000ULL;
+    ref_ctx.cu = FX_IMG_CU;
+    ref_ctx.fault_kind = TRJITT_FAULT_NONE;
+    ref_ctx.stack_ptr = ref_ctx.stack_wptr = ref_stack;
+    ref_ctx.stack_len = ref_ctx.stack_wlen = FX_IMG_STACK;
+    ref_ctx.rodata_ptr = (uint8_t *)(uintptr_t)p->data;
+    ref_ctx.rodata_len = p->data_len;
+    ref_ctx.rodata_vaddr = p->data ? p->data_at : 0x100000000ULL;
+    ref_ctx.syscall_trampoline = derive;
+    if (p->n_map) {
+        memcpy(ref_map, p->map, p->n_map * sizeof(*ref_map));
+        ref_ctx.ext_regions_ptr = ref_map;
+        ref_ctx.ext_regions_count = p->n_map;
+        trjitt_host_guess_regions(&ref_ctx);
+        for (uint32_t i = 0U; i < p->n_map; i++) if (ref_map[i].region_index < FX_SLOTS)
+            ref_map[i].host_ptr = (uint8_t *)((uintptr_t)slots->at[ref_map[i].region_index] + (ref_map[i].region_index < FX_SLOT_KEYS ? 8U : 0U));
+    }
+    p->fn(&ref_ctx);
+    if (c_st->exit_code != ref_ctx.exit_code || c_st->regs[0] != ref_ctx.regs[0]) {
+        fprintf(stderr, "fission: stamped entrypoint disagreed with full entrypoint (exit %u vs %u, r0 %llu vs %llu)\n",
+                c_st->exit_code, ref_ctx.exit_code, (unsigned long long)c_st->regs[0], (unsigned long long)ref_ctx.regs[0]);
+        abort();
+    }
+    const uint64_t n = c_st->regs[0] - 1ULL;
+    if (c_st->exit_code == TRJITT_HOST_EXIT_OK && n < p->n_leaf) {
+        const FxLeafOut *ls = &p->leaf_st[n], *lr = &p->leaf[n];
+        #define VAL_AT(buf_, kind_, x_) __extension__ ({ uint64_t v_ = (x_); if ((kind_) == 0U) memcpy(&v_, (buf_) + 8U * v_, 8U); v_; })
+        const uint64_t us = VAL_AT(f_st, ls->kind, ls->units), ur = VAL_AT(f_ref, lr->kind, lr->units);
+        if (us != ur || ls->n != lr->n) {
+            fprintf(stderr, "fission: stamped entrypoint disagreed on units/outputs (%llu vs %llu, %u vs %u)\n",
+                    (unsigned long long)us, (unsigned long long)ur, ls->n, lr->n);
+            abort();
+        }
+        for (uint32_t j = 0U; j < ls->n; j++) {
+            const FxOut *os = &ls->put[j], *or_ = &lr->put[j];
+            const uint64_t vs = VAL_AT(f_st, os->kind, os->x), vr = VAL_AT(f_ref, or_->kind, or_->x);
+            const uint64_t ds = os->moves != 2U ? VAL_AT(f_st, os->moves, os->d) : 0ULL;
+            const uint64_t dr = or_->moves != 2U ? VAL_AT(f_ref, or_->moves, or_->d) : 0ULL;
+            if (os->slot != or_->slot || os->at != or_->at || os->w != or_->w || vs != vr || (os->moves != 2U) != (or_->moves != 2U) || ds != dr) {
+                fprintf(stderr, "fission: stamped entrypoint disagreed on output %u\n", j);
+                abort();
+            }
+        }
+        #undef VAL_AT
+    }
+}
+#endif
+
+int fx_proved_run(const FxProved *p, const FxSlots *slots, const TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left, int say) {
+    FxProvedTls *const t = &fx_proved_tls;
+    int use_stamped = 0, st_known = 0;
+    uint64_t st_ver[FX_PRE_ACCTS];
+    struct FxStSeen *se = NULL;
+    if (stamps && p->fn_stamped && p->n_st_acct) {
+        st_known = 1;
+        uint64_t h = p->serial;
+        for (uint32_t i = 0U; i < p->n_st_acct; i++) {
+            const TrjittPathStamp *s = &stamps[from ? from[p->st_acct[i].acct] : p->st_acct[i].acct];
+            st_ver[i] = s->version;
+            st_known &= s->version != 0ULL && !(s->dirty & p->st_acct[i].words);
+            h = (h ^ s->version) * 0x9E3779B97F4A7C15ULL;
+            h ^= h >> 32;
+        }
+        se = &t->st_seen[h % 128U];
+        const int st_same = se->p == p && se->serial == p->serial &&
+                            memcmp(se->version, st_ver, p->n_st_acct * sizeof(*st_ver)) == 0;
+        t->n_asked++;
+        if (st_same && st_known) {
+            t->n_known++;
+            use_stamped = 1;
+        } else if (!say && (!p->joined_mask || fx_pre_live(p->pre, p->n_pre, p->joined_mask, slots) == 0U)) {
+            return 0;
+        }
+    } else if (!say && !fx_pre_holds(p, slots, stamps, from)) {
+        return 0;
+    }
+    const uint32_t base = use_stamped ? p->base_stamped : p->base;
+    const FxIn *const in = use_stamped ? p->in_st : p->in;
+    const uint32_t n_in = use_stamped ? p->n_in_st : p->n_in;
+    const TrjittExtRegion *const map = use_stamped ? p->map_st : p->map;
+    const uint32_t n_map = use_stamped ? p->n_map_st : p->n_map;
+    const uint8_t *const ro = use_stamped ? p->data_st : p->data;
+    const uint64_t ro_len = use_stamped ? p->data_st_len : p->data_len;
+    const uint64_t ro_at = use_stamped ? p->data_st_at : p->data_at;
+    uint8_t *const f = t->stack + base;
+    fx_proved_copy_inputs(f, in, n_in, slots);
     TrjittNativeCtx *c = &t->ctx;
     memset(c, 0, offsetof(TrjittNativeCtx, region_guess));
     c->regs[10] = 0x200001000ULL;
     c->cu = FX_IMG_CU;
     c->fault_kind = TRJITT_FAULT_NONE;
     c->stack_ptr = c->stack_wptr = t->stack; c->stack_len = c->stack_wlen = FX_IMG_STACK;
-    c->rodata_ptr = (uint8_t *)(uintptr_t)p->data; c->rodata_len = p->data_len; c->rodata_vaddr = p->data ? p->data_at : 0x100000000ULL;
+    c->rodata_ptr = (uint8_t *)(uintptr_t)ro; c->rodata_len = ro_len; c->rodata_vaddr = ro ? ro_at : 0x100000000ULL;
     c->syscall_trampoline = derive;
-    if (p->n_map) {
-        if (t->last_map != p) {
-            memcpy(t->map, p->map, p->n_map * sizeof(*t->map));
+    if (n_map) {
+        if (t->last_map != p || t->last_map_st != (uint8_t)use_stamped) {
+            memcpy(t->map, map, n_map * sizeof(*t->map));
             memset(c->region_guess, 0, sizeof(c->region_guess));
-            c->ext_regions_ptr = t->map; c->ext_regions_count = p->n_map;
+            c->ext_regions_ptr = t->map; c->ext_regions_count = n_map;
             trjitt_host_guess_regions(c);
             t->last_map = p;
+            t->last_map_st = (uint8_t)use_stamped;
         } else {
-            c->ext_regions_ptr = t->map; c->ext_regions_count = p->n_map;
+            c->ext_regions_ptr = t->map; c->ext_regions_count = n_map;
         }
-        for (uint32_t i = 0U; i < p->n_map; i++) if (t->map[i].region_index < FX_SLOTS)
+        for (uint32_t i = 0U; i < n_map; i++) if (t->map[i].region_index < FX_SLOTS)
             t->map[i].host_ptr = (uint8_t *)((uintptr_t)slots->at[t->map[i].region_index] + (t->map[i].region_index < FX_SLOT_KEYS ? 8U : 0U));
     }
-    p->fn(c);
+    (use_stamped ? p->fn_stamped : p->fn)(c);
+#if defined(FX_PRE_CHECK) || defined(FX_STAMPED_CHECK)
+    if (use_stamped) fx_stamped_verify_parity(p, slots, c, f);
+#endif
     const uint64_t n = c->regs[0] - 1ULL;
     if (c->exit_code != TRJITT_HOST_EXIT_OK || n >= p->n_leaf) {
         if (say) fprintf(stderr, "fission: proved code ended with %u and r0 = %llu at slot %llu after %lld instructions; fault %u at %#llx, %u bytes; system call %#x\n", c->exit_code, (unsigned long long)c->regs[0],
                          (unsigned long long)c->halt_pc, (long long)(FX_IMG_CU - c->cu), c->fault_kind, (unsigned long long)c->fault_vaddr, c->fault_len, c->syscall_id);
         return 0;
     }
-    const FxLeafOut *l = &p->leaf[n];
+    if (!use_stamped && se && st_known) {
+        se->p = p;
+        se->serial = p->serial;
+        memcpy(se->version, st_ver, p->n_st_acct * sizeof(*st_ver));
+    }
+    const FxLeafOut *l = &(use_stamped ? p->leaf_st : p->leaf)[n];
     uint8_t *const log = (uint8_t *)left + FX_LOG_AT;
     #define VALUE(kind_, x_) __extension__ ({ uint64_t v_ = (x_); if ((kind_) == 0U) memcpy(&v_, f + 8U * v_, 8U); v_; })
     for (const FxOut *o = l->put, *end = o + l->n; o < end; o++) {
@@ -365,8 +478,9 @@ static const FxPreOp *fx_pre_part(const FxPreOp *ops, uint32_t n, const uint8_t 
     *n_out = k;
     return out;
 }
+static uint64_t fx_proved_serial;
+
 static void fx_pre_split(FxProved *p, const FxTapeX *const *x, uint32_t n_x, void *(*take)(void *user, size_t n), void *user) {
-    static uint64_t serial;
     uint8_t need[FX_PRE_MAX_OPS], pure[FX_PRE_MAX_OPS] = { 0 }, dyn[FX_PRE_MAX_OPS] = { 0 };
     uint32_t n_acct = 0U;
     uint64_t hot[FX_SLOT_KEYS] = { 0 };
@@ -374,7 +488,6 @@ static void fx_pre_split(FxProved *p, const FxTapeX *const *x, uint32_t n_x, voi
         const TrjittFissionOp *o = &x[l]->ops[i];
         if (fx_is_logged(o)) hot[o->imm >> 24] |= o->op == TRJITT_FX_STOREX ? UINT64_MAX : fx_words(o->imm & 0xFFFFFFU, o->aux);
     }
-    p->serial = __atomic_add_fetch(&serial, 1ULL, __ATOMIC_RELAXED);
     /* Whose accounts come with the fee payer: another one brings others. */
     uint8_t payers[FX_SLOT_KEYS] = { 1U };
     for (uint32_t pass = 0U; pass < 2U; pass++) for (uint32_t g = 0U; g < p->n_pre; g++) {
@@ -486,6 +599,50 @@ static void fx_build_pre(FxProved *p, const FxTapeX *const *x, uint32_t n_x, con
     fx_pre_split(p, x, n_x, take, user);
 }
 
+static int fx_parse_inputs(uint64_t *w, uint64_t *at_p, uint64_t n_in, const uint64_t len[FX_SLOTS], FxIn *in, uint32_t *n_out) {
+    uint64_t at = *at_p;
+    qsort(w + at, (size_t)n_in, 16U, by_address);
+    *n_out = 0U;
+    for (uint64_t i = 0U; i < n_in; i++, at += 2U) {
+        const uint64_t slot = w[at + 1U] >> 24;
+        const uint32_t off = (uint32_t)(w[at + 1U] & 0xFFFFFFULL);
+        if (slot >= FX_SLOTS || w[at] >= 512ULL) return 0;
+        const uint8_t lam = (uint8_t)fx_is_lamports((uint32_t)slot, off);
+        const uint32_t bytes = off >= len[slot] ? 0U : len[slot] - off < 8U ? (uint32_t)(len[slot] - off) : 8U;
+        if (lam && off) return 0;
+        FxIn *q = *n_out ? &in[*n_out - 1U] : NULL;
+        if (q && !lam && !q->lam && q->slot == slot && q->bytes == 8U * q->n && q->off + q->bytes == off && q->word + q->n == w[at]) { q->n++; q->bytes += bytes; }
+        else in[(*n_out)++] = (FxIn){ .off = off, .bytes = bytes, .word = (uint16_t)w[at], .n = 1U, .slot = (uint8_t)slot, .lam = lam };
+    }
+    *at_p = at;
+    return 1;
+}
+
+static int fx_parse_leaves(const uint64_t *w, uint64_t *at_p, uint64_t n_leaf, const FxTapeX *const *x, FxLeafOut *leaf, void *(*take)(void *user, size_t n), void *user) {
+    uint64_t at = *at_p;
+    for (uint64_t i = 0U; i < n_leaf; i++) {
+        const uint64_t k = w[at];
+        FxOut *o = (FxOut *)take(user, (size_t)(k + 1U) * sizeof(*o));
+        if (!o) return 0;
+        leaf[i] = (FxLeafOut){ .put = o, .n = (uint32_t)k, .kind = (uint8_t)w[at + 1U], .units = w[at + 2U] };
+        at += 3U;
+        FxLogAt la;
+        memset(&la, 0, sizeof(la));
+        uint32_t s = 0U;
+        for (uint64_t j = 0U; j < k; j++, at += 6U, s++) {
+            while (s < x[i]->n_ops && x[i]->ops[s].op != TRJITT_FX_STORE && x[i]->ops[s].op != TRJITT_FX_STOREX) s++;
+            if (s == x[i]->n_ops || x[i]->ops[s].imm != w[at + 1U] || x[i]->ops[s].aux != w[at]) return 0;
+            const TrjittFissionOp *t = &x[i]->ops[s];
+            const int logged = fx_is_logged(t);
+            if (!logged && t->op == TRJITT_FX_STOREX) return 0;
+            const uint32_t to = logged ? fx_log_step(&la, t) : t->imm & 0xFFFFFFU;
+            o[j] = (FxOut){ .at = to, .slot = (uint8_t)(t->imm >> 24), .w = (uint8_t)w[at], .kind = (uint8_t)w[at + 2U], .x = w[at + 3U], .moves = logged && la.fresh ? (uint8_t)w[at + 4U] : 2U, .d = w[at + 5U] };
+        }
+    }
+    *at_p = at;
+    return 1;
+}
+
 /* What `w[0 .. n)` says, where the runs of all threads and processes find it. `x[0 .. n_x)`: the tapes it was made of. `len[s]`: how long the memory of
  * slot `s` is. `joined`: bit i is set if path i is in the code. NULL when there is no room, or something is read or written that no slot stands for. */
 const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t *joined, void *(*take)(void *user, size_t n), void *user) {
@@ -498,26 +655,19 @@ const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTa
     FxLeafOut *leaf = (FxLeafOut *)take(user, (size_t)n_leaf * sizeof(*leaf));
     TrjittExtRegion *map = (TrjittExtRegion *)take(user, (size_t)(n_slot + n_prog + 1U) * sizeof(*map));
     if (!p || !in || !leaf || !map) return NULL;
+    memset(p, 0, sizeof(*p));
+    p->serial = __atomic_add_fetch(&fx_proved_serial, 1ULL, __ATOMIC_RELAXED);
     *joined = 0U;
     for (uint64_t i = 0U; i < n_leaf; i++) *joined |= (uint32_t)(w[at++] != 0ULL) << i;
-    qsort(w + at, (size_t)n_in, 16U, by_address);
-    for (uint64_t i = 0U; i < n_in; i++, at += 2U) {
-        const uint64_t slot = w[at + 1U] >> 24;
-        const uint32_t off = (uint32_t)(w[at + 1U] & 0xFFFFFFULL);
-        if (slot >= FX_SLOTS || w[at] >= 512ULL) return NULL;
-        const uint8_t lam = (uint8_t)fx_is_lamports((uint32_t)slot, off);
-        const uint32_t bytes = off >= len[slot] ? 0U : len[slot] - off < 8U ? (uint32_t)(len[slot] - off) : 8U;
-        if (lam && off) return NULL;
-        FxIn *q = p->n_in ? &in[p->n_in - 1U] : NULL;
-        if (q && !lam && !q->lam && q->slot == slot && q->bytes == 8U * q->n && q->off + q->bytes == off && q->word + q->n == w[at]) { q->n++; q->bytes += bytes; }
-        else in[p->n_in++] = (FxIn){ .off = off, .bytes = bytes, .word = (uint16_t)w[at], .n = 1U, .slot = (uint8_t)slot, .lam = lam };
-    }
+    if (!fx_parse_inputs(w, &at, n_in, len, in, &p->n_in)) return NULL;
     for (uint64_t i = 0U; i < n_slot; i++, at++) {
         if (w[at] >= FX_SLOTS) return NULL;
         const uint64_t skip = w[at] < FX_SLOT_KEYS ? 8ULL : 0ULL;
         if (len[w[at]] <= skip) continue;
         map[p->n_map++] = (TrjittExtRegion){ .vm_addr = FX_AT_ACCOUNTS + (w[at] << 24) + skip, .len = len[w[at]] - skip, .region_index = (uint32_t)w[at] };
     }
+    struct { uint64_t num, va, size; const uint8_t *ptr; } prog_info[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    uint32_t n_prog_info = 0U;
     for (uint64_t i = 0U; i < n_prog; i++) {
         const uint64_t num = w[at], va = w[at + 1U], size = w[at + 2U];
         uint8_t *d = (uint8_t *)take(user, (size_t)size + 8U);
@@ -525,34 +675,84 @@ const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTa
         memcpy(d, w + at + 3U, (size_t)size);
         at += 3U + (size + 7U) / 8U;
         if (num == own) { p->data = d; p->data_len = size; p->data_at = va; }
+        if (n_prog_info < TRJITT_SIM_MAX_TX_ACCOUNTS) prog_info[n_prog_info++] = (__typeof__(prog_info[0])){ num, va, size, d };
         map[p->n_map++] = (TrjittExtRegion){ .vm_addr = FX_AT_ACCOUNTS + ((FX_DATA_SLOT + num) << 24), .len = size, .host_ptr = d, .region_index = (uint32_t)(FX_DATA_SLOT + num) };
     }
     /* in the order of their addresses */
     for (uint32_t i = 1U; i < p->n_map; i++) for (uint32_t j = i; j > 0U && map[j - 1U].vm_addr > map[j].vm_addr; j--) { const TrjittExtRegion t = map[j]; map[j] = map[j - 1U]; map[j - 1U] = t; }
-    for (uint64_t i = 0U; i < n_leaf; i++) {
-        const uint64_t k = w[at];
-        FxOut *o = (FxOut *)take(user, (size_t)(k + 1U) * sizeof(*o));
-        if (!o) return NULL;
-        leaf[i] = (FxLeafOut){ .put = o, .n = (uint32_t)k, .kind = (uint8_t)w[at + 1U], .units = w[at + 2U] };
-        at += 3U;
-        /* the results are the stores of the tape, one for one: each goes where the log of the tape has it */
-        FxLogAt la;
-        memset(&la, 0, sizeof(la));
-        uint32_t s = 0U;
-        for (uint64_t j = 0U; j < k; j++, at += 6U, s++) {
-            while (s < x[i]->n_ops && x[i]->ops[s].op != TRJITT_FX_STORE && x[i]->ops[s].op != TRJITT_FX_STOREX) s++;
-            if (s == x[i]->n_ops || x[i]->ops[s].imm != w[at + 1U] || x[i]->ops[s].aux != w[at]) return NULL;
-            const TrjittFissionOp *t = &x[i]->ops[s];
-            const int logged = fx_is_logged(t);
-            if (!logged && t->op == TRJITT_FX_STOREX) return NULL;
-            const uint32_t to = logged ? fx_log_step(&la, t) : t->imm & 0xFFFFFFU;
-            o[j] = (FxOut){ .at = to, .slot = (uint8_t)(t->imm >> 24), .w = (uint8_t)w[at], .kind = (uint8_t)w[at + 2U], .x = w[at + 3U], .moves = logged && la.fresh ? (uint8_t)w[at + 4U] : 2U, .d = w[at + 5U] };
-        }
-    }
-    if (at + (native + 7U) / 8U > n) return NULL;
+    if (!fx_parse_leaves(w, &at, n_leaf, x, leaf, take, user)) return NULL;
+    const uint64_t full_at = at;
+    const uint64_t full_words = (native + 7U) / 8U;
+    if (full_at + full_words > n) return NULL;
+    at = full_at + full_words;
     p->in = in; p->leaf = leaf; p->map = map; p->n_leaf = (uint32_t)n_leaf; p->base = (uint32_t)(4096U * nest);
     fx_build_pre(p, x, n_x, len, *joined, take, user);
-    p->fn = (trjitt_fn_t)(uintptr_t)fx_code_publish(code, (const uint8_t *)(w + at), (size_t)native);
-    if (fx_proved_tls.last_map == p) fx_proved_tls.last_map = NULL;
+
+    /* Optional trailing proved stamped entrypoint (`TapeHost.lean` / `TapeStamped.lean`). */
+    const uint8_t *st_code_src = NULL;
+    uint64_t st_native = 0ULL;
+    if (at + 8U <= n && w[at] == FX_STAMPED_MAGIC) {
+        const uint64_t st_nest = w[at + 1U], st_n_in = w[at + 2U], st_n_slot = w[at + 3U], st_n_prog = w[at + 4U], st_n_acct = w[at + 5U], st_own = w[at + 6U], st_nat = w[at + 7U];
+        uint64_t sat = at + 8U;
+        if (st_n_in <= 512U && st_n_slot + st_n_prog <= TRJITT_SIM_MAX_TX_ACCOUNTS && st_n_acct > 0U && st_n_acct <= FX_PRE_ACCTS && st_nat > 0U &&
+            sat + 2U * st_n_acct + 2U * st_n_in + st_n_slot + st_n_prog <= n) {
+            FxIn *in_st = (FxIn *)take(user, (size_t)(st_n_in + 1U) * sizeof(*in_st));
+            FxLeafOut *leaf_st = (FxLeafOut *)take(user, (size_t)n_leaf * sizeof(*leaf_st));
+            TrjittExtRegion *map_st = (TrjittExtRegion *)take(user, (size_t)(st_n_slot + st_n_prog + 1U) * sizeof(*map_st));
+            int ok = in_st && leaf_st && map_st;
+            for (uint64_t i = 0U; ok && i < st_n_acct; i++, sat += 2U) {
+                if (w[sat] >= FX_SLOT_KEYS) ok = 0;
+                else p->st_acct[i] = (FxPreAcct){ .words = w[sat + 1U], .acct = (uint32_t)w[sat] };
+            }
+            if (ok) ok = fx_parse_inputs(w, &sat, st_n_in, len, in_st, &p->n_in_st);
+            uint32_t n_map_st = 0U;
+            for (uint64_t i = 0U; ok && i < st_n_slot; i++, sat++) {
+                if (w[sat] >= FX_SLOTS) { ok = 0; break; }
+                const uint64_t skip = w[sat] < FX_SLOT_KEYS ? 8ULL : 0ULL;
+                if (len[w[sat]] <= skip) continue;
+                map_st[n_map_st++] = (TrjittExtRegion){ .vm_addr = FX_AT_ACCOUNTS + (w[sat] << 24) + skip, .len = len[w[sat]] - skip, .region_index = (uint32_t)w[sat] };
+            }
+            for (uint64_t i = 0U; ok && i < st_n_prog; i++, sat++) {
+                const uint64_t num = w[sat];
+                uint32_t k = 0U;
+                while (k < n_prog_info && prog_info[k].num != num) k++;
+                if (k == n_prog_info) { ok = 0; break; }
+                if (num == st_own) { p->data_st = prog_info[k].ptr; p->data_st_len = prog_info[k].size; p->data_st_at = prog_info[k].va; }
+                map_st[n_map_st++] = (TrjittExtRegion){ .vm_addr = FX_AT_ACCOUNTS + ((FX_DATA_SLOT + num) << 24), .len = prog_info[k].size, .host_ptr = (uint8_t *)(uintptr_t)prog_info[k].ptr, .region_index = (uint32_t)(FX_DATA_SLOT + num) };
+            }
+            for (uint32_t i = 1U; ok && i < n_map_st; i++) for (uint32_t j = i; j > 0U && map_st[j - 1U].vm_addr > map_st[j].vm_addr; j--) { const TrjittExtRegion t = map_st[j]; map_st[j] = map_st[j - 1U]; map_st[j - 1U] = t; }
+            if (ok) ok = fx_parse_leaves(w, &sat, n_leaf, x, leaf_st, take, user);
+            if (ok && sat + (st_nat + 7U) / 8U <= n) {
+                p->in_st = in_st; p->leaf_st = leaf_st; p->map_st = map_st; p->n_map_st = n_map_st;
+                p->base_stamped = (uint32_t)(4096U * st_nest); p->n_st_acct = (uint32_t)st_n_acct;
+                st_code_src = (const uint8_t *)(w + sat);
+                st_native = st_nat;
+            }
+        }
+    }
+
+    if (st_code_src) {
+        const size_t st_off = ((size_t)native + 63U) & ~(size_t)63U;
+        const size_t total = st_off + (size_t)st_native;
+        uint8_t *comb = (uint8_t *)malloc(total);
+        if (comb) {
+            memcpy(comb, (const uint8_t *)(w + full_at), (size_t)native);
+            if (st_off > (size_t)native) memset(comb + native, 0, st_off - (size_t)native);
+            memcpy(comb + st_off, st_code_src, (size_t)st_native);
+            uint8_t *pub = (uint8_t *)fx_code_publish(code, comb, total);
+            free(comb);
+            if (pub) {
+                p->fn = (trjitt_fn_t)(uintptr_t)pub;
+                p->fn_stamped = (trjitt_fn_t)(uintptr_t)(pub + st_off);
+                p->stamped_off = (uint32_t)st_off;
+            }
+        }
+        if (!p->fn) p->n_st_acct = 0U;
+    }
+    if (!p->fn) {
+        p->fn = (trjitt_fn_t)(uintptr_t)fx_code_publish(code, (const uint8_t *)(w + full_at), (size_t)native);
+        p->n_st_acct = 0U;
+    }
+    if (fx_proved_tls.last_map == p) { fx_proved_tls.last_map = NULL; fx_proved_tls.last_map_st = 0U; }
     return p->fn ? p : NULL;
 }

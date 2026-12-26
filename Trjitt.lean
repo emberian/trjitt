@@ -729,3 +729,7 @@ import Trjitt.Ir.SkewMeter
 import Trjitt.Backend.X64SkewMeterPlan
 import Trjitt.Ir.SkewElide
 import Trjitt.Decompile.SkewWaveState
+import Trjitt.Ir.StackAliasFold
+import Trjitt.Ir.LeafInlineCore
+import Trjitt.Ir.LeafInline
+import Trjitt.Ir.IntrinsicCollapseCore

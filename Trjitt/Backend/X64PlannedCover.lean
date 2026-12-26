@@ -179,17 +179,27 @@ theorem held_of (wf : TargetIrWf ir) {sl : MachSlice} (hlt : sl.startPc.toNat < 
 /-! ## 2. Checks handed from block to block -/
 
 theorem loads_at {k : SliceKind} : ∀ {n pc : Nat}, WindowEdges.cleanLoads ir k pc n = true → ∀ q, pc ≤ q → q < pc + n →
-    ∃ ws w d b o dl, ir.getSlot q = .fastWinLoad ws w d b o dl ∧ d.toNat < 10 ∧ WindowEdges.preservesBase k d = true
-  | 0, _, _ => fun q h1 h2 => by omega
-  | n + 1, pc, h => fun q h1 h2 => by
-    unfold WindowEdges.cleanLoads at h
-    split at h
-    · rename_i hop
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-      by_cases e : q = pc
-      · rw [e]; exact ⟨_, _, _, _, _, _, hop, h.1.1, h.1.2⟩
-      · exact loads_at h.2 q (by omega) (by omega)
-    · cases h
+    WindowEdges.cleanSlot k (ir.getSlot q) = true :=
+  WindowEdges.cleanLoads_at
+
+theorem cleanSlot_access {k : SliceKind} {op : IrOpView} (h : WindowEdges.cleanSlot k op = true) (ha : op.isAccess = true) :
+    ∃ ws w d b o dl, op = .fastWinLoad ws w d b o dl := by
+  cases op <;> simp only [WindowEdges.cleanSlot, IrOpView.isAccess, Bool.false_eq_true] at h ha <;>
+    first | exact False.elim h | exact False.elim ha | exact ⟨_, _, _, _, _, _, rfl⟩
+
+theorem cleanSlot_stride_span {k : SliceKind} {op : IrOpView} (h : WindowEdges.cleanSlot k op = true) :
+    op.slotStride = op.slotSpan := by
+  cases op <;> simp only [WindowEdges.cleanSlot, Bool.false_eq_true] at h <;> first | exact False.elim h | rfl
+
+theorem cleanSlot_clobbers {k : SliceKind} {op : IrOpView} (h : WindowEdges.cleanSlot k op = true) :
+    opClobbersWinRegs op = (false, false) := by
+  cases op <;> simp only [WindowEdges.cleanSlot, Bool.and_eq_true, Bool.false_eq_true] at h <;>
+    first | exact False.elim h | skip
+  case alu64Imm op _ _ => cases op <;> first | rfl | cases h.1.1
+  case alu64Reg op _ _ => cases op <;> first | rfl | cases h.1.1
+  case alu32Imm op _ _ => cases op <;> first | rfl | cases h.1.1
+  case alu32Reg op _ _ => cases op <;> first | rfl | cases h.1.1
+  all_goals rfl
 
 theorem small_ok {g : WindowGuardPlan} (h : WindowEdges.small g = true) : g.clobbersHostReg = false ∧ g.writable = false ∧ g.baseReg.toNat < 11 ∧ 0 < g.span.toNat ∧ g.span.toNat ≤ 128 := by
   unfold WindowEdges.small at h
@@ -266,19 +276,24 @@ theorem keeps_base {k : SliceKind} {d : Reg} (h : WindowEdges.preservesBase k d 
     · exact bne_iff_ne.mp h.1
     · rw [List.mem_singleton.mp hg]; exact bne_iff_ne.mp h.2
 
-/-- Loads that write no base register, behind `k`. -/
+/-- Clean operations write no base register, behind `k`. -/
 theorem loads_free {k : SliceKind} {s e : Nat} (h : WindowEdges.cleanLoads ir k s (e - s) = true) (hs : ∀ g ∈ guardsOf k, g.baseReg.toNat < 11) {q : Nat} (h1 : s ≤ q) (h2 : q < e) :
     ∀ g ∈ guardsOf k, (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0 := fun g hg => by
-  obtain ⟨ws, w, d, b, o, dl, hop, hd, hp⟩ := loads_at h q h1 (by omega)
-  rw [hop]
-  have hb := hs g hg
-  have hne := keeps_base hp g hg
-  have := bits_apart ⟨d.toNat, hd⟩ ⟨g.baseReg.toNat, hb⟩ fun e => hne (UInt8.toNat_inj.mp e)
-  have e1 : ∀ r : Reg, r.toNat.toUInt8 = r := fun r => UInt8.toNat_inj.mp (by simp [Nat.toUInt8, UInt8.toNat_ofNat', Nat.mod_eq_of_lt r.toNat_lt])
-  rw [show (⟨d.toNat, hd⟩ : Fin 10).val.toUInt8 = d from e1 d, show (⟨g.baseReg.toNat, hb⟩ : Fin 11).val.toUInt8 = g.baseReg from e1 _] at this
-  exact this
+  have hc := loads_at h q h1 (by omega)
+  have regZero : ∀ {d : Reg}, d.toNat < 10 → WindowEdges.preservesBase k d = true →
+      IrOpView.regBit d &&& IrOpView.regBit g.baseReg = 0 := fun {d} hd hp => by
+    have hb := hs g hg
+    have hne := keeps_base hp g hg
+    have := bits_apart ⟨d.toNat, hd⟩ ⟨g.baseReg.toNat, hb⟩ fun e => hne (UInt8.toNat_inj.mp e)
+    have e1 : ∀ r : Reg, r.toNat.toUInt8 = r := fun r => UInt8.toNat_inj.mp (by simp [UInt8.toNat_ofNat', Nat.mod_eq_of_lt r.toNat_lt])
+    rwa [show (⟨d.toNat, hd⟩ : Fin 10).val.toUInt8 = d from e1 d, show (⟨g.baseReg.toNat, hb⟩ : Fin 11).val.toUInt8 = g.baseReg from e1 _] at this
+  cases hop : ir.getSlot q <;> rw [hop] at hc <;> simp only [WindowEdges.cleanSlot, Bool.and_eq_true, decide_eq_true_eq, Bool.false_eq_true] at hc <;>
+    first | exact False.elim hc | skip
+  case fastWinLoad | fastFrameLoad | endian => exact regZero hc.1 hc.2
+  case alu64Imm | alu64Reg | alu32Imm | alu32Reg => exact regZero hc.1.2 hc.2
+  case fastFrameStoreReg | fastFrameStoreImm | nop => simp [IrOpView.defRegMask]
 
-/-- **A slice of checked loads behind wider guards.** -/
+/-- **A slice of clean window-preserving operations behind wider guards.** -/
 theorem held_wide {sl : MachSlice} {k0 k : SliceKind} (T : Held ir sl k0) (hc : WindowEdges.coversSlice k k0 = true) (he : WindowEdges.eligible k = true)
     (hl : WindowEdges.cleanLoads ir k sl.startPc.toNat (sl.endPc.toNat - sl.startPc.toNat) = true) : Held ir sl k := by
   obtain ⟨-, e1, e2⟩ := eligible_ok he
@@ -286,7 +301,7 @@ theorem held_wide {sl : MachSlice} {k0 k : SliceKind} (T : Held ir sl k0) (hc : 
     obtain ⟨g, hg, e⟩ := covers_back hc f hf
     rw [e]; exact (T.good g hg).1
   refine ⟨T.ops, fun xmm q h1 h2 ha => ?_, T.head, fun g hg q h1 h2 => ?_, fun g hg => ?_, e2, fun g hk hw => ?_⟩
-  · obtain ⟨ws, w, d, b, o, dl, hop, -⟩ := loads_at hl q h1.le (by have := h1.le; omega)
+  · obtain ⟨ws, w, d, b, o, dl, hop⟩ := cleanSlot_access (loads_at hl q h1.le (by have := h1.le; omega)) ha
     have A := T.access xmm q h1 h2 ha
     rw [hop] at A ⊢
     cases A with
@@ -594,11 +609,6 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   -- the edge out of the block and the one into it
   have out : (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.reuseNext = true → WindowEdges.Edge ir ((drvInp (buildMachPlan ir cfg)).block i) ((drvInp (buildMachPlan ir cfg)).block (i + 1))
       (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i + 1]!.kind (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.kind := fun h => (edges_spec _ _ h).2
-  have loadsOnly : ∀ {k : SliceKind}, WindowEdges.cleanLoads ir k x.startPc.toNat (x.endPc.toNat - x.startPc.toNat) = true → opensB (buildMachPlan ir cfg) i (X64Stream.localSlice sl) = true →
-      ∃ ws w d b o dl, ir.getSlot sl.startPc.toNat = .fastWinLoad ws w d b o dl := fun h h' => by
-    have e := first h'
-    obtain ⟨ws, w, d, b, o, dl, hop, -⟩ := loads_at h x.startPc.toNat (Nat.le_refl _) (by rw [e] at hAlt; omega)
-    exact ⟨ws, w, d, b, o, dl, by rw [e]; exact hop⟩
   have outLoads : (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.reuseNext = true → WindowEdges.cleanLoads ir (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.kind x.startPc.toNat (x.endPc.toNat - x.startPc.toNat) = true := fun h => by
     have := (out h).loads; rw [ex] at this; exact this
   have inLoads : 0 < i → (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i - 1]!.reuseNext = true → WindowEdges.cleanLoads ir (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.kind x.startPc.toNat (x.endPc.toNat - x.startPc.toNat) = true := fun h0 h => by
@@ -607,9 +617,9 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   cases A.kind with
   | plain hk head ops =>
     have hr : opensB (buildMachPlan ir cfg) i (X64Stream.localSlice sl) = true → (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.reuseNext = false := fun h => Bool.eq_false_iff.mpr fun h' => by
-      obtain ⟨ws, w, d, b, o, dl, hop⟩ := loadsOnly (outLoads h') h
-      have := (ops _ (.refl _) A.lt).1
-      rw [winInfo_load hop] at this; cases this
+      have hc := (out h').covers
+      rw [ex, ← first h, local_plain.mpr hk] at hc
+      cases (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.kind <;> simp [WindowEdges.coversSlice] at hc
     refine .plain (k0 (fun _ => local_plain.mpr hk) fun h => by rw [kind_at (hr h), fk h]; exact local_plain.mpr hk) fun q h1 h2 => ?_
     change Strides ir sl.startPc.toNat q at h1; change q < sl.endPc.toNat at h2
     obtain ⟨o1, o2⟩ := ops q h1 h2
@@ -635,8 +645,9 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
   | key id hk =>
     obtain ⟨wa, wb, r2, r3, a0, a1, a, b, w3, t3, oa, da, w1, t1, ob, db, hop, e3, e4, hne', hk'⟩ := key_slot wf (by omega) hk
     have noLoad : ∀ {k : SliceKind}, WindowEdges.cleanLoads ir k x.startPc.toNat (x.endPc.toNat - x.startPc.toNat) = true → opensB (buildMachPlan ir cfg) i (X64Stream.localSlice sl) = true → False := fun h h' => by
-      obtain ⟨_, _, _, _, _, _, h⟩ := loadsOnly h h'
-      rw [hop] at h; cases h
+      have e := first h'
+      have hc := loads_at h x.startPc.toNat (Nat.le_refl _) (by rw [e] at hAlt; omega)
+      rw [← e, hop] at hc; cases hc
     have hr : opensB (buildMachPlan ir cfg) i (X64Stream.localSlice sl) = true → (drvEdges ir (drvInp (buildMachPlan ir cfg)))[i]!.reuseNext = false :=
       fun h => Bool.eq_false_iff.mpr fun h' => noLoad (outLoads h') h
     have hw := operands_pubkey wf.operands (show sl.startPc.toNat < ir.numSlots by omega) hop
@@ -780,10 +791,8 @@ theorem slice_ok (wf : TargetIrWf ir) (F : HeadsWf ir) {i : Nat} (hi : i < (buil
             have hl2 := Ed.loads'
             have scan : sliceClobbersWinRegs ir ((drvInp (buildMachPlan ir cfg)).block (i + 1)).slices[0]!.startPc.toNat ((drvInp (buildMachPlan ir cfg)).block (i + 1)).slices[0]!.endPc.toNat = (false, false) := by
               refine scan_none (fun q h3 h4 => ?_) fun q h3 h4 => ?_
-              · obtain ⟨_, _, _, _, _, _, hop, -⟩ := loads_at hl2 q h3.le (by have := h3.le; omega)
-                rw [hop]; rfl
-              · obtain ⟨_, _, _, _, _, _, hop, -⟩ := loads_at hl2 q h3.le (by have := h3.le; omega)
-                rw [hop]; rfl
+              · exact cleanSlot_stride_span (loads_at hl2 q h3.le (by have := h3.le; omega))
+              · exact cleanSlot_clobbers (loads_at hl2 q h3.le (by have := h3.le; omega))
             unfold spills
             rw [hsm, scan]
             split <;> rfl }

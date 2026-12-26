@@ -1,5 +1,8 @@
 import Trjitt.Ir.FrameOps
 import Trjitt.Ir.DirectEntries
+import Trjitt.Ir.IntrinsicCollapseCore
+import Trjitt.Ir.LeafInlineCore
+import Trjitt.Ir.StackAliasFold
 import Trjitt.AxiomGate
 import Trjitt.FastByteSlab
 import Trjitt.ArenaSlabs
@@ -5892,11 +5895,15 @@ private def quickBlockBoundsLoop (p : PackedIrProg) :
 
 private def runOptimizePackedQuickLinear (p : PackedIrProg) : PackedIrProg :=
   if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then
-    let mprot := buildFusedMacroProt p
-    (runQuickFrameWinAcc p mprot h.1).prog
+    let p1 := StackAliasFold.runStackAliasFold p
+    have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+    have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+      rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    let mprot := buildFusedMacroProt p1
+    (runQuickFrameWinAcc p1 mprot hsz1).prog
   else p
 
-/-- Single-pass linear frame and dual-window lowering for `OptPreset.quick`.
+/-- Single-pass linear `r10` stack-alias fold + frame and dual-window lowering for `OptPreset.quick`.
     Skips CFG construction, `ExactFlow`, forward RPO dataflow, dominator recoloring,
     backward liveness, dead-definition removal, and macro search. -/
 def optimizePackedQuick : VerifiedPackedPass packedSemantics.runFuel where
@@ -5906,21 +5913,35 @@ def optimizePackedQuick : VerifiedPackedPass packedSemantics.runFuel where
     unfold runOptimizePackedQuickLinear
     split
     · rename_i h
-      exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr.entryPc_eq
+      let p1 := StackAliasFold.runStackAliasFold p
+      have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+      have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+        rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+      exact (runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1).hdr.entryPc_eq.trans hhdr1.entryPc_eq
     · rfl
   wf         := fun p hwf => by
     unfold runOptimizePackedQuickLinear
     split
     · rename_i h
-      exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr.wf hwf
+      let p1 := StackAliasFold.runStackAliasFold p
+      have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+      have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+        rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+      exact (runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1).hdr.wf (hhdr1.wf hwf)
     · exact hwf
-  sound      := fun p sys _hsys fuel vm _hentry => by
+  sound      := fun p sys hsys fuel vm hentry => by
     unfold runOptimizePackedQuickLinear
     split
     · rename_i h
-      let mprot := buildFusedMacroProt p
-      exact fusedFrameWinAcc_sound p mprot (buildFusedMacroProt_spec p) h.1
-        (runQuickFrameWinAcc p mprot h.1) sys fuel vm
+      let p1 := StackAliasFold.runStackAliasFold p
+      have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+      have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+        rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+      let mprot := buildFusedMacroProt p1
+      exact OutcomeObsEq.trans
+        (fusedFrameWinAcc_sound p1 mprot (buildFusedMacroProt_spec p1) hsz1
+          (runQuickFrameWinAcc p1 mprot hsz1) sys fuel vm)
+        (StackAliasFold.runStackAliasFold_sound p sys hsys fuel vm hentry)
     · exact OutcomeObsEq.refl _
 
 theorem optimizePackedQuick_numSlots_eq (p : PackedIrProg) :
@@ -5929,7 +5950,11 @@ theorem optimizePackedQuick_numSlots_eq (p : PackedIrProg) :
   unfold runOptimizePackedQuickLinear
   split
   · rename_i h
-    exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr.numSlots_eq
+    let p1 := StackAliasFold.runStackAliasFold p
+    have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+    have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+      rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    exact (runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1).hdr.numSlots_eq.trans hhdr1.numSlots_eq
   · rfl
 
 def optimizePackedFused := fusedPass false
@@ -6042,14 +6067,33 @@ private def runFullShared (p : PackedIrProg) : PackedIrProg :=
   simp only [runFull, fullSpec, VerifiedPackedPass.compose, runFullShared, eliminateAndFuse_eq,
     macroAndBranchFusionPass, deadDefElimPass]
 
+/-- Pre-window verified IR passes for `OptPreset.full`:
+    1. `DirectEntries.specialize` (shrink indirect-call landing sites),
+    2. `IntrinsicCollapse.intrinsicCollapsePass` (compile-time 128-bit `__multi3`/`Udiv128` folding
+       before inlining/rebasing so `__multi3`'s original `[r10-16]`/`[r10-8]` spills stay intact),
+    3. `LeafInline.leafInlinePass` (caller-frame propagation across leaf helpers),
+    4. `StackAliasFold.stackAliasFoldPass` (`O(N)` per-block `r10`-offset stack-alias folding
+       so rebased/inlined `[r_alias + off]` accesses lower to `[r10 + off']` for `FrameBounds`
+       and `fastSpillForwardSpec`). -/
+def fullPrePasses : VerifiedPackedPass packedSemantics.runFuel :=
+  VerifiedPackedPass.compose
+    (VerifiedPackedPass.compose
+      (VerifiedPackedPass.compose DirectEntries.specialize IntrinsicCollapse.intrinsicCollapsePass)
+      LeafInline.leafInlinePass)
+    StackAliasFold.stackAliasFoldPass
+
 def optimizePackedFusedFull : VerifiedPackedPass packedSemantics.runFuel :=
-  VerifiedPackedPass.compose DirectEntries.specialize { fullSpec with run := runFull }
+  VerifiedPackedPass.compose fullPrePasses { fullSpec with run := runFull }
 
 theorem optimizePackedFusedFull_numSlots_eq (p : PackedIrProg) :
     (optimizePackedFusedFull.run p).numSlots = p.numSlots := by
-  dsimp only [optimizePackedFusedFull, runFull, fullSpec, fullWindows, VerifiedPackedPass.compose]
+  dsimp only [optimizePackedFusedFull, fullPrePasses, runFull, fullSpec, fullWindows,
+    VerifiedPackedPass.compose]
   rw [macroAndBranchFusionPass_numSlots_eq, deadDefElimPass_numSlots_eq,
-    chainWindowPass_numSlots_eq, optimizePackedForwardWin_numSlots_eq]
+    chainWindowPass_numSlots_eq, optimizePackedForwardWin_numSlots_eq,
+    StackAliasFold.stackAliasFoldPass_numSlots_eq,
+    LeafInline.leafInlinePass_numSlots_eq,
+    IntrinsicCollapse.intrinsicCollapsePass_numSlots_eq]
   rfl
 
 #trjitt_verify_axioms runFull_eq_shared
@@ -6380,47 +6424,90 @@ theorem optimizePackedQuick_hdr (p : PackedIrProg) : ProgHeaderEq (optimizePacke
   unfold runOptimizePackedQuickLinear
   split
   · rename_i h
-    exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).hdr
+    let p1 := StackAliasFold.runStackAliasFold p
+    have h1 := StackAliasFold.runStackAliasFold_hdr p
+    have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+      rw [h1.slotsSz_eq, h1.numSlots_eq]; exact h.1
+    have h2 := (runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1).hdr
+    exact ⟨h2.version_eq.trans h1.version_eq, h2.cfg_eq.trans h1.cfg_eq,
+      h2.entryPc_eq.trans h1.entryPc_eq, h2.numSlots_eq.trans h1.numSlots_eq,
+      h2.leaders_eq.trans h1.leaders_eq, h2.rawText_eq.trans h1.rawText_eq,
+      h2.slotsSz_eq.trans h1.slotsSz_eq⟩
   · exact ProgHeaderEq.refl p
+
+private theorem stackAliasSlotRel_frameOps {ver : Version} {cfg : AgaveConfig} {op' op : IrOpView}
+    (h : StackAliasFold.StackAliasSlotRel op' op) (hf : FrameOpOk ver cfg op) :
+    FrameOpOk ver cfg op' := by
+  cases h with
+  | refl => exact hf
+  | ldx _ _ _ _ _ => trivial
+  | stx _ _ _ _ _ => trivial
+  | stImm _ _ _ _ _ => trivial
 
 /-- The quick pipeline emits unchecked frame accesses only for fixed-frame programs and only
     inside the current frame. -/
 theorem optimizePackedQuick_frameOps (p : PackedIrProg)
-    (q : Nat) (hq : q < p.numSlots)
-    (hf : FrameOpOk p.version p.cfg (p.getSlot q)) :
-    FrameOpOk p.version p.cfg ((optimizePackedQuick.run p).getSlot q) := by
-  change FrameOpOk p.version p.cfg ((runOptimizePackedQuickLinear p).getSlot q)
+    (_q : Nat) (_hq : _q < p.numSlots)
+    (hf : FrameOpOk p.version p.cfg (p.getSlot _q)) :
+    FrameOpOk p.version p.cfg ((optimizePackedQuick.run p).getSlot _q) := by
+  change FrameOpOk p.version p.cfg ((runOptimizePackedQuickLinear p).getSlot _q)
   unfold runOptimizePackedQuickLinear
   split
   · rename_i h
-    let acc := runQuickFrameWinAcc p (buildFusedMacroProt p) h.1
-    rcases acc.frameOk q with h2 | h2
-    · rw [h2]; exact hf
-    · exact h2
+    let p1 := StackAliasFold.runStackAliasFold p
+    have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+    have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+      rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    have h1 : FrameOpOk p.version p.cfg (p1.getSlot _q) :=
+      stackAliasSlotRel_frameOps (StackAliasFold.runStackAliasFold_slotRel p _q) hf
+    let acc := runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1
+    rcases acc.frameOk _q with h2 | h2
+    · rw [h2]; exact h1
+    · rw [hhdr1.version_eq, hhdr1.cfg_eq] at h2; exact h2
   · exact hf
 
 theorem optimizePackedQuick_version_eq (p : PackedIrProg) :
     (optimizePackedQuick.run p).version = p.version :=
   (optimizePackedQuick_hdr p).version_eq
 
-/-- Every slot of the quick pipeline's output is lowered directly by the frame and window pass. -/
+private theorem stackAliasSlotRel_to_forward {op' op : IrOpView}
+    (h : StackAliasFold.StackAliasSlotRel op' op) : ForwardSlotRel op' op := by
+  refine ⟨op, op', op', CopySlotRel.refl op, ?_, SpillSlotRel.refl op', RedStoreSlotRel.refl op'⟩
+  cases h with
+  | refl => exact OriginSlotRel.refl _
+  | ldx w dst base off off' => exact OriginSlotRel.ldx w dst base off 10 off' (by decide)
+  | stx w base src off off' => exact OriginSlotRel.stx w base src off 10 off' (by decide)
+  | stImm w base off off' imm => exact OriginSlotRel.stImm w base off imm 10 off' (by decide)
+
+/-- Every slot of the quick pipeline's output is `r10`-alias-folded and lowered by the frame and window pass. -/
 theorem optimizePackedQuick_slotRel (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
     ∃ mid, ForwardSlotRel mid (p.getSlot q) ∧
       FusedFrameWinSlotRel ((optimizePackedQuick.run p).getSlot q) mid := by
-  refine ⟨p.getSlot q, ForwardSlotRel.refl _, ?_⟩
-  change FusedFrameWinSlotRel ((runOptimizePackedQuickLinear p).getSlot q) (p.getSlot q)
+  change ∃ mid, ForwardSlotRel mid (p.getSlot q) ∧
+    FusedFrameWinSlotRel ((runOptimizePackedQuickLinear p).getSlot q) mid
   unfold runOptimizePackedQuickLinear
   split
   · rename_i h
-    exact (runQuickFrameWinAcc p (buildFusedMacroProt p) h.1).slotRel q hq
-  · exact Or.inl rfl
+    let p1 := StackAliasFold.runStackAliasFold p
+    have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
+    have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+      rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
+    refine ⟨p1.getSlot q, stackAliasSlotRel_to_forward (StackAliasFold.runStackAliasFold_slotRel p q), ?_⟩
+    exact (runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1).slotRel q
+      (by rw [hhdr1.numSlots_eq]; exact hq)
+  · exact ⟨p.getSlot q, ForwardSlotRel.refl _, Or.inl rfl⟩
 
-/-- The full pipeline is its five stages in order. -/
+/-- The full pipeline is its eight stages in order. -/
 theorem optimizePackedFusedFull_run_eq (p : PackedIrProg) :
     optimizePackedFusedFull.run p =
       macroAndBranchFusionPass.run (deadDefElimPass.run
-        (chainWindowPass.run (optimizePackedForwardWin.run (DirectEntries.specialize.run p)))) := by
-  (dsimp only [optimizePackedFusedFull, runFull, fullSpec, fullWindows, VerifiedPackedPass.compose]) <;> rfl
+        (chainWindowPass.run (optimizePackedForwardWin.run
+          (StackAliasFold.stackAliasFoldPass.run
+            (LeafInline.leafInlinePass.run
+              (IntrinsicCollapse.intrinsicCollapsePass.run
+                (DirectEntries.specialize.run p))))))) := by
+  (dsimp only [optimizePackedFusedFull, fullPrePasses, runFull, fullSpec, fullWindows,
+    VerifiedPackedPass.compose]) <;> rfl
 
 #trjitt_verify_axioms fusedForwardSpec_rewriteOp_rel
 #trjitt_verify_axioms optimizePackedForwardWin_version_eq
@@ -6572,7 +6659,7 @@ private def witnessFullMacroProg : PackedIrProg :=
   ] [0]
 
 private def witnessFullMacroPreDce : PackedIrProg :=
-  fullWindows.run (DirectEntries.specialize.run witnessFullMacroProg)
+  fullWindows.run (fullPrePasses.run witnessFullMacroProg)
 
 private def witnessFullMacroOpt : PackedIrProg :=
   optimizePackedFusedFull.run witnessFullMacroProg
@@ -6690,6 +6777,41 @@ theorem witness_v1_dyn_stack_win :
     witnessV1DynStackWinQuick.getSlot 6 = .frameBump 32 := by
   decide
 
+/-- **Witness 6 (`StackAliasFold` Lowers `[r1 + 8]` via `r1 = r10 - 96` in BOTH `quick` & `full`):**
+    `r1 = r10; r1 += -96; r0 = *(u64 *)(r1 + 8); exit` folds to `.fastFrameLoad .b8 0 (-88)`
+    in BOTH `optimizePackedQuick` (single-pass linear `O(N)`) AND `optimizePackedFusedFull`
+    (with dead `r1 = r10; r1 += -96` also eliminated to `.nop 1` by DCE)! -/
+private def witnessStackAliasPipeProg : PackedIrProg :=
+  mkFusedWitnessProg [
+    .alu64Reg .mov 1 10,
+    .alu64Imm .add 1 (-96),
+    .ldx .b8 0 1 8,
+    .exit
+  ] [0]
+
+private def witnessStackAliasQuickOpt : PackedIrProg :=
+  optimizePackedQuick.run witnessStackAliasPipeProg
+
+private def witnessStackAliasFullPreDce : PackedIrProg :=
+  fullWindows.run (fullPrePasses.run witnessStackAliasPipeProg)
+
+private def witnessStackAliasFullOpt : PackedIrProg :=
+  optimizePackedFusedFull.run witnessStackAliasPipeProg
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 2000000 in
+theorem witness_stack_alias_in_quick_and_full :
+    witnessStackAliasQuickOpt.getSlot 2 = .fastFrameLoad .b8 0 (-88) ∧
+    witnessStackAliasFullOpt.getSlot 0 = .nop 1 ∧
+    witnessStackAliasFullOpt.getSlot 1 = .nop 1 ∧
+    witnessStackAliasFullOpt.getSlot 2 = .fastFrameLoad .b8 0 (-88) := by
+  have hquick : witnessStackAliasQuickOpt.getSlot 2 = .fastFrameLoad .b8 0 (-88) := by decide
+  have hfullEq : witnessStackAliasFullOpt =
+      macroAndBranchFusionPass.run (runDeadDefElim witnessStackAliasFullPreDce) := rfl
+  rw [hfullEq, runDeadDefElim_straight (p := witnessStackAliasFullPreDce)
+    (by decide) (by decide) (by decide) (m := exitUseMask) (by decide) (by decide)]
+  exact ⟨hquick, by decide⟩
+
 end NonVacuityWitnesses
 
 /-! ## 6. Axiom-Purity Gates (`[propext, Classical.choice, Quot.sound]` Only) -/
@@ -6709,6 +6831,7 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms fusedForwardPass_numSlots_eq
 #trjitt_verify_axioms optimizePackedFused
 #trjitt_verify_axioms optimizePackedFused_numSlots_eq
+#trjitt_verify_axioms fullPrePasses
 #trjitt_verify_axioms optimizePackedFusedFull
 #trjitt_verify_axioms optimizePackedFusedFull_numSlots_eq
 #trjitt_verify_axioms witness_fused_all_passes_fire
@@ -6716,5 +6839,6 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms witness_fused_full_macro
 #trjitt_verify_axioms witness_r10_stack_arg_and_3way_wins
 #trjitt_verify_axioms witness_v1_dyn_stack_win
+#trjitt_verify_axioms witness_stack_alias_in_quick_and_full
 
 end Trjitt.Ir.FusedPipeline

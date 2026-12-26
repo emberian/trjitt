@@ -460,6 +460,41 @@ def execSemProgCAbi (prog : VerifiedProgram) (ctxPtr : UInt64) : IO UInt64 := do
   }
   execSemLoop prog ctxPtr lowerRo snap.hasTrampoline snap.hasCow none initVm
 
+/-- Resume a prepared `VerifiedProgram` directly through formal `Trjitt.Sbpf.runFuel` from an
+    arbitrary `(resumePc, frames)` call-stack state (`framesBuf`: `depth` packed frames of
+    6 little-endian `UInt64`s `[returnPc, savedR6, savedR7, savedR8, savedR9, savedR10]`,
+    outermost first matching `VmState.frames`). -/
+@[export trjitt_cabi_sem_resume]
+def execSemResumeCAbi (prog : VerifiedProgram) (ctxPtr : UInt64) (resumePc : UInt64)
+    (framesBuf : ByteArray) : IO UInt64 := do
+  let lowerRo : UInt8 := if prog.version.lowerRodataVaddr then 1 else 0
+  let rawSnap ← rawSemLoadCtx ctxPtr lowerRo
+  let snap := decodeRawSnapshot rawSnap
+  let rd64 (off : Nat) : UInt64 :=
+    (List.range 8).foldl (fun acc j => acc ||| ((framesBuf.get! (off + j)).toUInt64 <<< (8 * j).toUInt64)) 0
+  let nFrames := framesBuf.size / 48
+  let frames : Array CallFrame := Id.run do
+    let mut fs := Array.mkEmpty nFrames
+    for i in [0:nFrames] do
+      let base := 48 * i
+      fs := fs.push {
+        returnPc := (rd64 base).toNat
+        savedR6  := rd64 (base + 8)
+        savedR7  := rd64 (base + 16)
+        savedR8  := rd64 (base + 24)
+        savedR9  := rd64 (base + 32)
+        savedR10 := rd64 (base + 40)
+      }
+    return fs
+  let initVm : VmState := {
+    regs := snap.regs
+    pc := resumePc.toNat
+    cu := snap.cu
+    frames := frames
+    mem := snap.mem
+  }
+  execSemLoop prog ctxPtr lowerRo snap.hasTrampoline snap.hasCow none initVm
+
 #trjitt_verify_axioms semVerifyErrorToCode_lt_zero
 #trjitt_verify_axioms semVerifyErrorToCode_ne_zero
 #trjitt_verify_axioms prepareSemProgCAbi_ok_iff

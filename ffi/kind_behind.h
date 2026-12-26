@@ -219,14 +219,18 @@ extern lean_object *trjitt_cabi_keep_behind(lean_obj_arg elf, lean_obj_arg job, 
 /* The code's own words are zero when it starts, so nobody has to keep them: they are cleared after a miss. All else that it names is kept. */
 static int64_t behind_spans(TrjittBehind *b) {
     const TrjittKind *k = b->kind;
+    if (k->n_own > TRJITT_KIND_OWN_MAX || k->jnl < TRJITT_KIND_STACK_AT || k->jnl_end < k->jnl) return -10;
     const uint64_t jnl = k->jnl - TRJITT_KIND_STACK_AT, end = k->jnl_end - TRJITT_KIND_STACK_AT;
     int apart = end > jnl;                              /* the journal is no part of a range of own words */
     for (uint64_t i = 0; i < k->n_own; i++) {
+        if (k->own[2U * i + 1U] > TRJITT_KIND_OWN_BYTES || k->own[2U * i] > TRJITT_KIND_STACK_LEN - k->own[2U * i + 1U]) return -10;
         b->own[b->n_own++] = (KindSpan){ k->own[2U * i], k->own[2U * i + 1U] };
         if (k->own[2U * i] <= jnl && end <= k->own[2U * i] + k->own[2U * i + 1U]) apart = 0;
     }
-    if (apart) b->own[b->n_own++] = (KindSpan){ jnl, end - jnl };
-    if (apart && end - jnl > TRJITT_KIND_OWN_BYTES) return -10;
+    if (apart) {
+        if (end - jnl > TRJITT_KIND_OWN_BYTES || jnl > TRJITT_KIND_STACK_LEN - (end - jnl)) return -10;
+        b->own[b->n_own++] = (KindSpan){ jnl, end - jnl };
+    }
     uint8_t *line = calloc(TRJITT_KIND_LINES + 1U, 1U);
     if (!line) return -10;
     for (uint64_t l = 0; l < TRJITT_KIND_LINES; l++) line[l] = (uint8_t)(k->lines[l / 64ULL] >> (l % 64ULL) & 1ULL);

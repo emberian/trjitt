@@ -1348,7 +1348,7 @@ static void generate_deep_recursion_prog(FuzzProg *p, uint64_t *rng, uint32_t pr
 
 static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
     uint64_t rng = mix64(base_seed ^ ((uint64_t)prog_idx * UINT64_C(0x9E3779B97F4A7C15))) | 1ULL;
-    if ((prog_idx % 32U) == 0U) {
+    if ((prog_idx % 31U) == 0U) {
         generate_deep_recursion_prog(p, &rng, prog_idx);
         return;
     }
@@ -2060,7 +2060,14 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
     for (int gm = 0; gm < 6; gm++) {
         for (size_t m = 1; m < n_modes; m++) {
             init_same_page_world(got_w, gm);
-            if (trjitt_host_exec(progs[m], &got_w->hctx.native) != 0) {
+            trjitt_fn_t fn = (gm > 0) ? trjitt_host_fn_ptr(progs[m]) : NULL;
+            if (fn != NULL) {
+                got_w->hctx.native.exit_code   = 0U;
+                got_w->hctx.native.fault_vaddr = 0ULL;
+                got_w->hctx.native.fault_len   = 0U;
+                got_w->hctx.native.fault_kind  = TRJITT_FAULT_NONE;
+                fn(&got_w->hctx.native);
+            } else if (trjitt_host_exec(progs[m], &got_w->hctx.native) != 0) {
                 fprintf(stderr, "same-page-gate: exec error mode=%s guess_mode=%d\n", modes[m].name, gm);
                 return 1;
             }
@@ -2117,6 +2124,476 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
 }
 
 typedef struct {
+    TrjittHostCtx   hctx;
+    TrjittExtRegion ext[4];
+    _Alignas(16) uint8_t ro[RO_BYTES];
+    _Alignas(16) uint8_t stack[MAX_STACK_BYTES];
+    _Alignas(16) uint8_t heap[HEAP_BYTES];
+    _Alignas(16) uint8_t r0_hdr[96];
+    _Alignas(16) uint8_t r1_lazy[160];
+    _Alignas(16) uint8_t r2_cow_sh[160];
+    _Alignas(16) uint8_t r2_cow_pr[160];
+    _Alignas(16) uint8_t r3_wr[256];
+    int             r1_opened;
+    int             r2_upgraded;
+    uint32_t        sys_calls;
+    uint32_t        lazy_faults;
+    uint32_t        cow_faults;
+} WrapperGateWorld;
+
+static uint8_t *wrap_resolve_slice(WrapperGateWorld *w, uint64_t va, uint64_t len, int wr) {
+    TrjittNativeCtx *c = &w->hctx.native;
+    uint64_t tag = va >> 32;
+    uint64_t off = va & UINT64_C(0xFFFFFFFF);
+    if (tag == 0ULL || tag == 1ULL) {
+        if (!wr && va >= c->rodata_vaddr && va - c->rodata_vaddr <= c->rodata_len &&
+            len <= c->rodata_len - (va - c->rodata_vaddr)) {
+            return c->rodata_ptr + (va - c->rodata_vaddr);
+        }
+    }
+    if (tag == 2ULL) {
+        uint64_t lim = wr ? c->stack_wlen : c->stack_len;
+        if (off <= lim && len <= lim - off) return (wr ? c->stack_wptr : c->stack_ptr) + off;
+        return NULL;
+    }
+    if (tag == 3ULL) {
+        uint64_t lim = wr ? c->heap_wlen : c->heap_len;
+        if (off <= lim && len <= lim - off) return (wr ? c->heap_wptr : c->heap_ptr) + off;
+        return NULL;
+    }
+    for (uint64_t i = 0; i < c->ext_regions_count; i++) {
+        TrjittExtRegion *er = &w->ext[i];
+        uint64_t cap = (i == 1ULL) ? 160ULL : er->len;
+        if (va >= er->vm_addr && va - er->vm_addr <= cap && len <= cap - (va - er->vm_addr)) {
+            if (!wr && er->len == 0ULL && (er->flags & TRJITT_EXT_REGION_LAZY_READ) != 0U) {
+                er->len = 160ULL;
+                er->flags &= ~TRJITT_EXT_REGION_LAZY_READ;
+                w->r1_opened = 1;
+            }
+            if (wr) {
+                if ((er->flags & TRJITT_EXT_REGION_COW) != 0U) {
+                    memcpy(w->r2_cow_pr, w->r2_cow_sh, 160U);
+                    er->host_ptr = w->r2_cow_pr;
+                    er->flags = TRJITT_EXT_REGION_WRITABLE;
+                    w->r2_upgraded = 1;
+                } else if ((er->flags & TRJITT_EXT_REGION_WRITABLE) == 0U) {
+                    return NULL;
+                }
+            }
+            return (uint8_t *)er->host_ptr + (va - er->vm_addr);
+        }
+    }
+    return NULL;
+}
+
+static int64_t wrapper_gate_host_cb(TrjittNativeCtx *c) {
+    WrapperGateWorld *w = (WrapperGateWorld *)c->user_data;
+    if (c->fault_kind == TRJITT_FAULT_LOAD_AV) {
+        w->lazy_faults++;
+        uint64_t va  = c->fault_vaddr;
+        uint64_t len = c->fault_len;
+        if (!w->r1_opened && va >= w->ext[1].vm_addr &&
+            va + len <= w->ext[1].vm_addr + 160ULL) {
+            w->ext[1].len = 160ULL;
+            w->ext[1].flags &= ~TRJITT_EXT_REGION_LAZY_READ;
+            w->r1_opened = 1;
+            c->exit_code = TRJITT_HOST_EXIT_OK;
+            return 0;
+        }
+        return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+    }
+    if (c->fault_kind == TRJITT_FAULT_STORE_AV) {
+        w->cow_faults++;
+        uint64_t va  = c->fault_vaddr;
+        uint64_t len = c->fault_len;
+        if (!w->r2_upgraded && va >= w->ext[2].vm_addr &&
+            va + len <= w->ext[2].vm_addr + 160ULL) {
+            memcpy(w->r2_cow_pr, w->r2_cow_sh, 160U);
+            w->ext[2].host_ptr = w->r2_cow_pr;
+            w->ext[2].flags    = TRJITT_EXT_REGION_WRITABLE;
+            w->r2_upgraded      = 1;
+            c->exit_code       = TRJITT_HOST_EXIT_OK;
+            return 0;
+        }
+        return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+    }
+    w->sys_calls++;
+    uint32_t sid = c->syscall_id;
+    uint64_t n   = c->regs[3];
+    int64_t cost = (int64_t)((n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL);
+    if (c->cu < cost) {
+        c->cu = 0;
+        return stop_with(c, TRJITT_HOST_EXIT_OOC);
+    }
+    c->cu -= cost;
+    if (sid == SYS_SOL_MEMCPY || sid == SYS_SOL_MEMMOVE) {
+        if (sid == SYS_SOL_MEMCPY) {
+            uint64_t diff = (c->regs[1] >= c->regs[2]) ? (c->regs[1] - c->regs[2]) : (c->regs[2] - c->regs[1]);
+            if (diff < n) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        }
+        if (n > 0ULL) {
+            uint8_t *src = wrap_resolve_slice(w, c->regs[2], n, 0);
+            uint8_t *dst = wrap_resolve_slice(w, c->regs[1], n, 1);
+            if (!src || !dst) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            memmove(dst, src, (size_t)n);
+        }
+        c->regs[0] = 0ULL;
+        return 0;
+    }
+    if (sid == SYS_SOL_MEMSET) {
+        if (n > 0ULL) {
+            uint8_t *dst = wrap_resolve_slice(w, c->regs[1], n, 1);
+            if (!dst) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            memset(dst, (int)(c->regs[2] & 0xFFULL), (size_t)n);
+        }
+        c->regs[0] = 0ULL;
+        return 0;
+    }
+    if (sid == SYS_SOL_MEMCMP) {
+        if ((c->regs[4] & 3ULL) != 0ULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        uint8_t *res = wrap_resolve_slice(w, c->regs[4], 4ULL, 1);
+        if (!res) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        int32_t d = 0;
+        if (n > 0ULL) {
+            uint8_t *s1 = wrap_resolve_slice(w, c->regs[1], n, 0);
+            uint8_t *s2 = wrap_resolve_slice(w, c->regs[2], n, 0);
+            if (!s1 || !s2) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            for (uint64_t i = 0; i < n; i++) {
+                if (s1[i] != s2[i]) { d = (int32_t)s1[i] - (int32_t)s2[i]; break; }
+            }
+        }
+        memcpy(res, &d, 4U);
+        c->regs[0] = 0ULL;
+        return 0;
+    }
+    return stop_with(c, TRJITT_HOST_EXIT_INVALID_CALL);
+}
+
+static void init_wrapper_gate_world(WrapperGateWorld *w, uint32_t ver, int64_t cu, int answer_mem) {
+    memset(w, 0, sizeof(*w));
+    for (size_t i = 0; i < RO_BYTES; i++) w->ro[i] = (uint8_t)(0x33U + i * 9U);
+    for (size_t i = 0; i < HEAP_BYTES; i++) w->heap[i] = (uint8_t)(0x71U ^ (uint8_t)(i * 3U));
+    for (size_t i = 0; i < 96U; i++) w->r0_hdr[i] = (uint8_t)(0xA5U + i);
+    for (size_t i = 0; i < 160U; i++) {
+        w->r1_lazy[i]   = (uint8_t)(0x10U + i * 5U);
+        w->r2_cow_sh[i] = (uint8_t)(0xC0U + i * 3U);
+    }
+    for (size_t i = 0; i < 256U; i++) w->r3_wr[i] = (uint8_t)(0x5AU ^ (uint8_t)i);
+
+    w->ext[0] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 0ULL, .len = 96ULL,
+        .host_ptr = w->r0_hdr, .flags = 0U, .region_index = 0U
+    };
+    w->ext[1] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 96ULL, .len = 0ULL,
+        .host_ptr = w->r1_lazy, .flags = TRJITT_EXT_REGION_LAZY_READ, .region_index = 1U
+    };
+    w->ext[2] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 256ULL, .len = 160ULL,
+        .host_ptr = w->r2_cow_sh, .flags = TRJITT_EXT_REGION_COW, .region_index = 2U
+    };
+    w->ext[3] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 416ULL, .len = 256ULL,
+        .host_ptr = w->r3_wr, .flags = TRJITT_EXT_REGION_WRITABLE, .region_index = 3U
+    };
+
+    TrjittNativeCtx *c = &w->hctx.native;
+    c->regs[10]           = MM_STACK_START + FRAME_SIZE;
+    c->cu                 = cu;
+    c->halt_pc            = answer_mem ? TRJITT_HOST_ANSWER_MEM : 0ULL;
+    c->syscall_trampoline = wrapper_gate_host_cb;
+    c->user_data          = w;
+    c->rodata_ptr         = w->ro;
+    c->rodata_len         = RO_BYTES;
+    c->rodata_vaddr       = (ver == 3U) ? 0ULL : MM_RODATA_LEGACY;
+    c->stack_ptr          = w->stack;
+    c->stack_wptr         = w->stack;
+    c->stack_len          = 16U * FRAME_SIZE;
+    c->stack_wlen         = 16U * FRAME_SIZE;
+    c->heap_ptr           = w->heap;
+    c->heap_wptr          = w->heap;
+    c->heap_len           = HEAP_BYTES;
+    c->heap_wlen          = HEAP_BYTES;
+    c->ext_regions_ptr    = w->ext;
+    c->ext_regions_count  = 4ULL;
+    w->hctx.host_data     = w;
+    trjitt_host_guess_regions(c);
+}
+
+static void emit_mem_wrappers(FuzzProg *p, uint32_t ver,
+                              uint32_t *pc_cpy, uint32_t *pc_mov,
+                              uint32_t *pc_set, uint32_t *pc_cmp) {
+    /* sol_memcpy_ wrapper (4 slots) */
+    *pc_cpy = p->n_slots;
+    emit_raw(p, 0xbfU, 6U, 1U, 0, 0);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCPY);
+    emit_raw(p, 0xbfU, 0U, 6U, 0, 0);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+
+    /* sol_memmove_ wrapper (4 slots) */
+    *pc_mov = p->n_slots;
+    emit_raw(p, 0xbfU, 6U, 1U, 0, 0);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMMOVE);
+    emit_raw(p, 0xbfU, 0U, 6U, 0, 0);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+
+    /* sol_memset_ wrapper (5 slots) */
+    *pc_set = p->n_slots;
+    emit_raw(p, 0xbfU, 6U, 1U, 0, 0);
+    emit_raw(p, 0x57U, 2U, 0U, 0, 255);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMSET);
+    emit_raw(p, 0xbfU, 0U, 6U, 0, 0);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+
+    /* sol_memcmp_ wrapper (8 slots) */
+    *pc_cmp = p->n_slots;
+    emit_raw(p, opc_stimm(ver, 2U), 10U, 0U, -4, 0);
+    emit_raw(p, 0xbfU, 4U, 10U, 0, 0);
+    emit_raw(p, 0x07U, 4U, 0U, 0, -4);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCMP);
+    emit_raw(p, opc_ldx(ver, 2U), 0U, 10U, -4, 0);
+    emit_raw(p, 0x67U, 0U, 0U, 0, 32);
+    emit_raw(p, 0xc7U, 0U, 0U, 0, 32);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+}
+
+static int run_wrapper_mem_call_gate(void) {
+    static const uint32_t vers[2] = { 0U, 3U };
+    static const ModeSpec modes[] = {
+        { "ExecSem", TRJITT_HOST_FLAG_EXEC_SEMANTICS },
+        { "Quick",   TRJITT_HOST_FLAG_QUICK          },
+        { "Full",    0U                              },
+#if defined(__x86_64__)
+        { "Lazy",    TRJITT_HOST_FLAG_LAZY           },
+#endif
+    };
+    const size_t n_modes = sizeof(modes) / sizeof(modes[0]);
+    WrapperGateWorld *ref_w = (WrapperGateWorld *)calloc(1, sizeof(*ref_w));
+    WrapperGateWorld *got_w = (WrapperGateWorld *)calloc(1, sizeof(*got_w));
+    if (!ref_w || !got_w) abort();
+
+    for (size_t vi = 0; vi < 2U; vi++) {
+        uint32_t ver = vers[vi];
+        FuzzProg fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.sbpf_ver   = ver;
+        fp.max_depth  = 8U;
+        fp.text_vaddr = MM_RODATA_LEGACY;
+
+        uint32_t patch_pcs[12];
+        uint32_t patch_kind[12];
+        size_t n_patches = 0U;
+
+        emit_raw(&fp, 0xbfU, 7U, 3U, 0, 0);
+        emit_raw(&fp, 0xbfU, 1U, 10U, 0, 0);
+        emit_raw(&fp, 0x07U, 1U, 0U, 0, -64);
+        emit_raw(&fp, 0xb7U, 2U, 0U, 0, 0x1AB);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 32);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 2U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+        emit_raw(&fp, 0xbfU, 8U, 0U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_HEAP_START + 16ULL);
+        emit_lddw(&fp, 2U, ((ver == 3U) ? 0ULL : MM_RODATA_LEGACY) + 8ULL);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 32);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 0U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+        emit_raw(&fp, 0xafU, 8U, 0U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_HEAP_START + 16ULL);
+        emit_lddw(&fp, 2U, ((ver == 3U) ? 0ULL : MM_RODATA_LEGACY) + 8ULL);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 32);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 3U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+        emit_raw(&fp, 0x0fU, 8U, 0U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_HEAP_START + 16ULL);
+        emit_raw(&fp, 0xbfU, 2U, 10U, 0, 0);
+        emit_raw(&fp, 0x07U, 2U, 0U, 0, -64);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 32);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 3U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+        emit_raw(&fp, 0x0fU, 8U, 0U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_INPUT_START + 416ULL);
+        emit_lddw(&fp, 2U, MM_INPUT_START + 96ULL);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 48);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 0U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_INPUT_START + 480ULL);
+        emit_lddw(&fp, 2U, MM_INPUT_START + 96ULL);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 48);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 0U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_INPUT_START + 256ULL);
+        emit_lddw(&fp, 2U, MM_INPUT_START + 0ULL);
+        emit_raw(&fp, 0xb7U, 3U, 0U, 0, 24);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 1U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_HEAP_START + 128ULL);
+        emit_lddw(&fp, 2U, MM_INPUT_START + 416ULL);
+        emit_raw(&fp, 0xbfU, 3U, 7U, 0, 0);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 0U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fp, 1U, MM_HEAP_START + 128ULL);
+        emit_lddw(&fp, 2U, MM_INPUT_START + 416ULL);
+        emit_raw(&fp, 0xbfU, 3U, 7U, 0, 0);
+        patch_pcs[n_patches] = fp.n_slots; patch_kind[n_patches++] = 3U;
+        emit_raw(&fp, 0x85U, 0U, 1U, 0, 0);
+        emit_raw(&fp, 0x0fU, 8U, 0U, 0, 0);
+
+        emit_raw(&fp, 0xbfU, 0U, 8U, 0, 0);
+        emit_raw(&fp, 0x95U, 0U, 0U, 0, 0);
+
+        uint32_t w_pcs[4];
+        emit_mem_wrappers(&fp, ver, &w_pcs[0], &w_pcs[1], &w_pcs[2], &w_pcs[3]);
+        for (size_t pi = 0; pi < n_patches; pi++) {
+            uint32_t cpc = patch_pcs[pi];
+            int32_t rel = (int32_t)w_pcs[patch_kind[pi]] - (int32_t)cpc - 1;
+            uint32_t urel = (uint32_t)rel;
+            memcpy(fp.code + (size_t)cpc * 8U + 4U, &urel, 4U);
+        }
+
+        for (uint32_t max_d = 1U; max_d <= 4U; max_d += 3U) {
+            TrjittHostProgram *progs[4] = {NULL, NULL, NULL, NULL};
+            for (size_t m = 0; m < n_modes; m++) {
+                TrjittHostConfig cfg = {
+                    .text_vaddr = fp.text_vaddr, .max_call_depth = max_d,
+                    .stack_frame_size = FRAME_SIZE, .flags = modes[m].flag
+                };
+                if (trjitt_host_compile_with_config(fp.code, (uint64_t)fp.n_slots * 8ULL, 0ULL, ver, &cfg, &progs[m]) != 0) {
+                    fprintf(stderr, "wrapper-mem-call-gate: compile failed ver=%u mode=%s\n", ver, modes[m].name);
+                    return 1;
+                }
+            }
+
+            static const uint64_t dyn_lens[4] = { 0ULL, 19ULL, 64ULL, 120ULL };
+            for (size_t li = 0; li < 4U; li++) {
+                for (int64_t cu = 0; cu <= 220; cu += (cu < 45 ? 1 : 35)) {
+                    init_wrapper_gate_world(ref_w, ver, cu, 0);
+                    ref_w->hctx.native.regs[3] = dyn_lens[li];
+                    int64_t rrc = trjitt_host_exec(progs[0], &ref_w->hctx.native);
+                    if (rrc < 0 || (uint64_t)rrc != ref_w->hctx.native.exit_code) return 1;
+
+                    for (int ans = 0; ans <= 1; ans++) {
+                        for (size_t m = 1; m < n_modes; m++) {
+                            init_wrapper_gate_world(got_w, ver, cu, ans);
+                            got_w->hctx.native.regs[3] = dyn_lens[li];
+                            int64_t grc = trjitt_host_exec(progs[m], &got_w->hctx.native);
+                            if (grc < 0 || (uint64_t)grc != got_w->hctx.native.exit_code) return 1;
+
+                            const TrjittNativeCtx *rc = &ref_w->hctx.native;
+                            const TrjittNativeCtx *gc = &got_w->hctx.native;
+                            int ok = (gc->exit_code == rc->exit_code && gc->cu == rc->cu);
+                            if (rc->exit_code == TRJITT_HOST_EXIT_OK) {
+                                ok = ok && (gc->regs[0] == rc->regs[0]) &&
+                                     (memcmp(got_w->heap, ref_w->heap, HEAP_BYTES) == 0) &&
+                                     (memcmp(got_w->r3_wr, ref_w->r3_wr, 256U) == 0) &&
+                                     (got_w->r2_upgraded == ref_w->r2_upgraded) &&
+                                     (!got_w->r2_upgraded || memcmp(got_w->r2_cow_pr, ref_w->r2_cow_pr, 160U) == 0);
+                            } else {
+                                ok = ok && (gc->halt_pc == rc->halt_pc);
+                            }
+                            if (!ok) {
+                                fprintf(stderr,
+                                        "wrapper-mem-call-gate: MISMATCH ver=%u depth=%u mode=%s ans=%d len=%" PRIu64
+                                        " cu=%" PRId64 " exit=%u/%u rem_cu=%" PRId64 "/%" PRId64
+                                        " halt=%" PRIu64 "/%" PRIu64 " r0=0x%" PRIx64 "/0x%" PRIx64 "\n",
+                                        ver, max_d, modes[m].name, ans, dyn_lens[li], cu,
+                                        gc->exit_code, rc->exit_code, gc->cu, rc->cu,
+                                        gc->halt_pc, rc->halt_pc, gc->regs[0], rc->regs[0]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            for (size_t m = 0; m < n_modes; m++) trjitt_host_free(progs[m]);
+        }
+
+        FuzzProg fast_fp;
+        memset(&fast_fp, 0, sizeof(fast_fp));
+        fast_fp.sbpf_ver   = ver;
+        fast_fp.max_depth  = 8U;
+        fast_fp.text_vaddr = MM_RODATA_LEGACY;
+
+        uint32_t fp_pcs[4];
+        emit_raw(&fast_fp, 0xbfU, 1U, 10U, 0, 0);
+        emit_raw(&fast_fp, 0x07U, 1U, 0U, 0, -64);
+        emit_raw(&fast_fp, 0xb7U, 2U, 0U, 0, 0x5CU);
+        emit_raw(&fast_fp, 0xb7U, 3U, 0U, 0, 32);
+        fp_pcs[0] = fast_fp.n_slots; emit_raw(&fast_fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fast_fp, 1U, MM_INPUT_START + 416ULL);
+        emit_raw(&fast_fp, 0xbfU, 2U, 10U, 0, 0);
+        emit_raw(&fast_fp, 0x07U, 2U, 0U, 0, -64);
+        emit_raw(&fast_fp, 0xb7U, 3U, 0U, 0, 32);
+        fp_pcs[1] = fast_fp.n_slots; emit_raw(&fast_fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fast_fp, 1U, MM_HEAP_START + 64ULL);
+        emit_lddw(&fast_fp, 2U, MM_INPUT_START + 416ULL);
+        emit_raw(&fast_fp, 0xb7U, 3U, 0U, 0, 32);
+        fp_pcs[2] = fast_fp.n_slots; emit_raw(&fast_fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_lddw(&fast_fp, 1U, MM_HEAP_START + 64ULL);
+        emit_lddw(&fast_fp, 2U, MM_INPUT_START + 416ULL);
+        emit_raw(&fast_fp, 0xb7U, 3U, 0U, 0, 32);
+        fp_pcs[3] = fast_fp.n_slots; emit_raw(&fast_fp, 0x85U, 0U, 1U, 0, 0);
+
+        emit_raw(&fast_fp, 0x95U, 0U, 0U, 0, 0);
+        uint32_t fw_pcs[4];
+        emit_mem_wrappers(&fast_fp, ver, &fw_pcs[0], &fw_pcs[1], &fw_pcs[2], &fw_pcs[3]);
+        static const uint32_t fkinds[4] = { 2U, 0U, 1U, 3U };
+        for (size_t pi = 0; pi < 4U; pi++) {
+            int32_t rel = (int32_t)fw_pcs[fkinds[pi]] - (int32_t)fp_pcs[pi] - 1;
+            uint32_t urel = (uint32_t)rel;
+            memcpy(fast_fp.code + (size_t)fp_pcs[pi] * 8U + 4U, &urel, 4U);
+        }
+
+        TrjittHostConfig fcfg = {
+            .text_vaddr = fast_fp.text_vaddr, .max_call_depth = 8U,
+            .stack_frame_size = FRAME_SIZE, .flags = 0U
+        };
+        TrjittHostProgram *fprog = NULL;
+        if (trjitt_host_compile_with_config(fast_fp.code, (uint64_t)fast_fp.n_slots * 8ULL, 0ULL, ver, &fcfg, &fprog) != 0) {
+            return 1;
+        }
+        init_wrapper_gate_world(got_w, ver, 200, 1);
+        if (trjitt_host_exec(fprog, &got_w->hctx.native) != 0 ||
+            got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
+            got_w->hctx.native.regs[0] != 0ULL ||
+            got_w->sys_calls != 0U) {
+            fprintf(stderr, "wrapper-mem-call-gate: expected 0 syscalls on fast wrapper path (ver=%u exit=%u r0=%" PRIu64 " sys=%u)\n",
+                    ver, got_w->hctx.native.exit_code, got_w->hctx.native.regs[0], got_w->sys_calls);
+            return 1;
+        }
+        trjitt_fn_t ffn = trjitt_host_fn_ptr(fprog);
+        if (ffn != NULL) {
+            init_wrapper_gate_world(got_w, ver, 200, 1);
+            got_w->hctx.native.region_guess[0] = (3U << 16) | 0U;
+            ffn(&got_w->hctx.native);
+            if (got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
+                got_w->hctx.native.regs[0] != 0ULL ||
+                got_w->sys_calls != 0U) {
+                fprintf(stderr, "wrapper-mem-call-gate: expected 0 syscalls on direct fn_ptr fast wrapper path (ver=%u exit=%u r0=%" PRIu64 " sys=%u)\n",
+                        ver, got_w->hctx.native.exit_code, got_w->hctx.native.regs[0], got_w->sys_calls);
+                return 1;
+            }
+        }
+        trjitt_host_free(fprog);
+    }
+
+    free(ref_w);
+    free(got_w);
+    printf("[wrapper-mem-call-gate] v0/v3 memcpy/memmove/memset/memcmp wrapper calls + OOC/depth/LAZY_READ/CoW + 0-syscall fast hit PASSED\n");
+    return 0;
+}
+
+typedef struct {
     uint32_t          total_progs;
     uint64_t          seed;
     int               only_prog;
@@ -2160,7 +2637,7 @@ static void *fuzz_worker(void *arg) {
         loc_vers[p->sbpf_ver & 3U]++;
 
         /* Probe full budget on C reference interpreter to determine `used_cu` for the 0..max CU sweep. */
-        int64_t probe_max = ((idx % 32U) == 0U) ? 1600 : 400;
+        int64_t probe_max = ((idx % 31U) == 0U) ? 1600 : 400;
         init_world(rw, p, probe_max, MUT_NONE);
         ExecSummary full_ref = run_ref_interp(p, rw);
         int64_t used_cu = probe_max - full_ref.cu;
@@ -2168,7 +2645,7 @@ static void *fuzz_worker(void *arg) {
 
         int64_t budgets[64];
         size_t n_budgets = 0U;
-        if (idx < 64U || (idx % 256U) == 0U) {
+        if (idx < 64U || (idx % 251U) == 0U) {
             /* Exhaustive unit-by-unit CU sweep `0 .. min(used_cu + 2, 62)`! */
             int64_t lim = used_cu + 2;
             if (lim > 62) lim = 62;
@@ -2208,7 +2685,7 @@ static void *fuzz_worker(void *arg) {
 
         /* Stratified 4-way check against formal Lean `TRJITT_HOST_FLAG_EXEC_SEMANTICS`. */
         TrjittHostProgram *sem_prog = NULL;
-        if (!compile_bad && (idx % 64U) == 0U) {
+        if (!compile_bad && (idx % 61U) == 0U) {
             TrjittHostConfig scfg = {
                 .text_vaddr       = p->text_vaddr,
                 .max_call_depth   = p->max_depth,
@@ -2318,9 +2795,11 @@ int main(int argc, char **argv) {
 
     if (self_mut) {
         if (run_same_page_mru_and_bad_guess_gate() != 0) return 1;
+        if (run_wrapper_mem_call_gate() != 0) return 1;
         return run_self_test_mutations();
     }
-    if (only_idx < 0 && run_same_page_mru_and_bad_guess_gate() != 0) {
+    if (only_idx < 0 &&
+        (run_same_page_mru_and_bad_guess_gate() != 0 || run_wrapper_mem_call_gate() != 0)) {
         return 1;
     }
 

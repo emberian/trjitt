@@ -125,6 +125,55 @@ theorem deadDefElimPass_flow (p : PackedIrProg) (q : Nat) :
 theorem deadDefElimPass_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) : HeadsWf (deadDefElimPass.run p) :=
   F.of_hdr hwf (deadDef_structure p).1 fun q _ => deadDefElimPass_flow p q
 
+theorem intrinsicCollapseCore_flow (p : PackedIrProg) (q : Nat) (_hq : q < p.numSlots) :
+    FlowSub ((IntrinsicCollapse.intrinsicCollapsePass.run p).getSlot q) (p.getSlot q) := by
+  rcases IntrinsicCollapse.intrinsicCollapsePass_slot_cases p q with
+    heq | ⟨dst, val, op', (⟨_, _, hop⟩ | ⟨_, hop⟩), hf, hget⟩
+  · rw [heq]; exact .refl _
+  · rw [hget, hop]
+    rcases (RodataFold.foldConstLoadOp_eval p.version dst val 0 op' hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
+      exact ⟨rfl, rfl, fun h => by cases h⟩
+  · rw [hget, hop]
+    rcases (RodataFold.foldConstLoadOp_eval p.version dst val 0 op' hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
+      exact ⟨rfl, rfl, fun h => by cases h⟩
+
+theorem intrinsicCollapseCore_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) :
+    HeadsWf (IntrinsicCollapse.intrinsicCollapsePass.run p) :=
+  F.of_hdr hwf (IntrinsicCollapse.intrinsicCollapsePass_hdr p) (intrinsicCollapseCore_flow p)
+
+private theorem leafSlotRel_flow {ver : Version} {op' op : IrOpView}
+    (hsr : LeafInline.LeafSlotRel ver op' op) : FlowSub op' op := by
+  refine ⟨hsr.slotStride_eq, hsr.beq_empty_eq, fun ht => ?_⟩
+  match hsr with
+  | .refl _ => exact ⟨ht, fun _ _ => rfl⟩
+  | .ldxToConst dst _ _ val op2 hf =>
+    rcases (RodataFold.foldConstLoadOp_eval ver dst val 0 op2 hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
+      cases ht
+  | .ldxToMovReg .. | .ldxRebase .. | .stxRebase .. | .stImmRebase .. => cases ht
+
+theorem leafInlineCore_flow (p : PackedIrProg) (q : Nat) (_hq : q < p.numSlots) :
+    FlowSub ((LeafInline.leafInlinePass.run p).getSlot q) (p.getSlot q) :=
+  leafSlotRel_flow (LeafInline.leafInlinePass_slotRel p q)
+
+theorem leafInlineCore_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) :
+    HeadsWf (LeafInline.leafInlinePass.run p) :=
+  F.of_hdr hwf (LeafInline.leafInlinePass_hdr p) (leafInlineCore_flow p)
+
+private theorem stackAliasSlotRel_flow {op' op : IrOpView}
+    (h : StackAliasFold.StackAliasSlotRel op' op) : FlowSub op' op := by
+  cases h with
+  | refl => exact .refl _
+  | ldx _ _ _ _ _ | stx _ _ _ _ _ | stImm _ _ _ _ _ =>
+    exact ⟨rfl, rfl, fun h => by cases h⟩
+
+theorem stackAliasFold_flow (p : PackedIrProg) (q : Nat) (_hq : q < p.numSlots) :
+    FlowSub ((StackAliasFold.stackAliasFoldPass.run p).getSlot q) (p.getSlot q) :=
+  stackAliasSlotRel_flow (StackAliasFold.stackAliasFoldPass_slotRel p q)
+
+theorem stackAliasFold_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) :
+    HeadsWf (StackAliasFold.stackAliasFoldPass.run p) :=
+  F.of_hdr hwf (StackAliasFold.stackAliasFoldPass_hdr p) (stackAliasFold_flow p)
+
 /-! ## 2. Programs whose slots are their own decoded text -/
 
 theorem eq_empty {op : IrOpView} (h : (op == .empty) = true) : op = .empty := by

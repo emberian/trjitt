@@ -68,27 +68,23 @@ theorem regBit_apart {a b : Reg} (h : a ≠ b) (ha : a.toNat < 11) (hb : b.toNat
   have := key ⟨a.toNat, ha⟩ ⟨b.toNat, hb⟩ (fun e => h (UInt8.toNat_inj.mp (Fin.mk.inj e)))
   simpa using this
 
-/-- **The loads of a slice that hands its windows on** leave the windows' base registers alone, the last one too. -/
+/-- **The operations of a slice that hands its windows on** leave the windows' base registers alone, the last one too. -/
 theorem clean_base {k : SliceKind} {g : WindowGuardPlan} (hg : g ∈ guardsOf k) (hb : g.baseReg.toNat < 11) : ∀ (n pc : Nat), cleanLoads ir k pc n = true →
-    ∀ q, pc ≤ q → q < pc + n → (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0 ∧ (ir.getSlot q).slotStride = 1
-  | 0, _, _, _, _, _ => by omega
-  | n + 1, pc, h, q, h1, h2 => by
-    unfold cleanLoads at h
-    split at h
-    · rename_i ws w dst b o d hs
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-      obtain ⟨⟨a1, a2⟩, a3⟩ := h
-      by_cases e : q = pc
-      · subst e
-        rw [hs]
-        refine ⟨regBit_apart ?_ (by omega) hb, rfl⟩
-        cases k <;> simp only [guardsOf, List.not_mem_nil, List.mem_cons, or_false] at hg <;> simp only [preservesBase, Bool.and_eq_true, bne_iff_ne, ne_eq] at a2
-        · rw [hg]; exact a2
-        · rcases hg with rfl | rfl
-          · exact a2.1
-          · exact a2.2
-      · exact clean_base hg hb n (pc + 1) a3 q (by omega) (by omega)
-    · cases h
+    ∀ q, pc ≤ q → q < pc + n → (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0 ∧ (ir.getSlot q).slotStride = 1 := fun n pc h q h1 h2 => by
+  have hc := WindowEdges.cleanLoads_at h q h1 h2
+  have regZero : ∀ {dst : Reg}, dst.toNat < 10 → preservesBase k dst = true →
+      IrOpView.regBit dst &&& IrOpView.regBit g.baseReg = 0 := fun {dst} hd hp => by
+    refine regBit_apart ?_ (by omega) hb
+    cases k <;> simp only [guardsOf, List.not_mem_nil, List.mem_cons, or_false] at hg <;> simp only [preservesBase, Bool.and_eq_true, bne_iff_ne, ne_eq] at hp
+    · rw [hg]; exact hp
+    · rcases hg with rfl | rfl
+      · exact hp.1
+      · exact hp.2
+  cases hop : ir.getSlot q <;> rw [hop] at hc <;> simp only [WindowEdges.cleanSlot, Bool.and_eq_true, decide_eq_true_eq, Bool.false_eq_true] at hc <;>
+    first | exact False.elim hc | skip
+  case fastWinLoad | fastFrameLoad | endian => exact ⟨regZero hc.1 hc.2, rfl⟩
+  case alu64Imm | alu64Reg | alu32Imm | alu32Reg => exact ⟨regZero hc.1.2 hc.2, rfl⟩
+  case fastFrameStoreReg | fastFrameStoreImm | nop => exact ⟨by simp [IrOpView.defRegMask], rfl⟩
 
 /-- What the plan says of a slice that hands its windows on. -/
 structure Shared (ir : PackedIrProg) (plan : MachPlan) (isl : UInt32) (i : Nat) : Prop where

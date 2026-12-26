@@ -297,7 +297,7 @@ theorem CodeBufFixupsWf.emitRel32Fixup {b : CodeBuf} (h : CodeBufFixupsWf b)
     CodeBufFixupsWf (b.emitRel32Fixup targetId kind) := by
   have hpo : b.bytes.size.toUInt32.toNat = b.bytes.size := TargetCfgSim.toUInt32_toNat_of_lt hsize
   have hsz : (b.emitRel32Fixup targetId kind).bytes.size = b.bytes.size + 4 := by
-    simp [CodeBuf.emitRel32Fixup, CodeBuf.emitU32LE, ByteArray.size_push, Nat.add_assoc]
+    simp [CodeBuf.emitRel32Fixup, CodeBuf.emitU32LE, ByteArray.size_push]
   exact h.of_pushFixup b.bytes.size.toUInt32 targetId kind
     (CodeBuf.toArray_pushFixup b.fixupData _ _ _) (by omega) (by omega)
 
@@ -1138,12 +1138,78 @@ theorem holdsWindows_weaken {arena : NativeArena} {vm : VmState} {ptr : UInt8 �
   · exact checkedWindow_shrink h valid
   · exact ⟨checkedWindow_shrink h.1 valid.1, checkedWindow_shrink h.2 valid.2⟩
 
+private theorem offsetOf_of_layout {r1 r2 : MemRegion} (hv : r1.vaddr = r2.vaddr)
+    (hs : r1.data.size = r2.data.size) (vaddr len : UInt64) :
+    r2.offsetOf vaddr len = r1.offsetOf vaddr len := by
+  simp only [MemRegion.offsetOf, hv, hs]
+
+private theorem regionDisjoint_of_layout {r1 r2 : MemRegion} (hv : r1.vaddr = r2.vaddr)
+    (hs : r1.data.size = r2.data.size) (winStart : UInt64) (span : Nat) :
+    regionDisjoint r2 winStart span = regionDisjoint r1 winStart span := by
+  simp only [regionDisjoint, hv, hs]
+
 private theorem moveWindow {arena : NativeArena} {vm vm' : VmState} {ptr : BitVec 64}
-    {g : WindowGuardPlan} (mem : vm'.mem = vm.mem)
+    {g : WindowGuardPlan} (layout : MemLayoutEq vm.mem vm'.mem)
     (base : vm'.getReg g.baseReg = vm.getReg g.baseReg)
     (h : CheckedWinPtrValid arena vm g ptr) : CheckedWinPtrValid arena vm' g ptr := by
-  simp only [CheckedWinPtrValid, WinValid, mem, base] at h ⊢
-  exact h
+  rcases layout with ⟨sv, ss, sw, iv, is, iw, hv, hs, hw, rv, rs, rw⟩
+  obtain ⟨rid, hostOff, hp, hwv, hb⟩ := h
+  refine ⟨rid, hostOff, hp, ?_, ?_⟩
+  · simp only [WinValid, base] at hwv ⊢
+    obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hwv
+    refine ⟨h1, h2, h3, ?_, ?_, ?_⟩
+    · cases rid with
+      | rodata => simp only [getRegion] at h4 ⊢; rwa [offsetOf_of_layout rv rs]
+      | stack  => simp only [getRegion] at h4 ⊢; rwa [offsetOf_of_layout sv ss]
+      | heap   => simp only [getRegion] at h4 ⊢; rwa [offsetOf_of_layout hv hs]
+      | input  => simp only [getRegion] at h4 ⊢; rwa [offsetOf_of_layout iv is]
+    · intro hwr
+      obtain ⟨hw1, hw2⟩ := h5 hwr
+      refine ⟨?_, hw2⟩
+      cases rid with
+      | rodata => simp only [getRegion] at hw1 ⊢; rw [← rw]; exact hw1
+      | stack  => simp only [getRegion] at hw1 ⊢; rw [← sw]; exact hw1
+      | heap   => simp only [getRegion] at hw1 ⊢; rw [← hw]; exact hw1
+      | input  => simp only [getRegion] at hw1 ⊢; rw [← iw]; exact hw1
+    · cases rid with
+      | stack  => trivial
+      | input  => simp only at h6 ⊢; rwa [regionDisjoint_of_layout sv ss]
+      | heap   =>
+        simp only at h6 ⊢
+        exact ⟨by rw [regionDisjoint_of_layout sv ss]; exact h6.1,
+               by rw [regionDisjoint_of_layout iv is]; exact h6.2⟩
+      | rodata =>
+        simp only at h6 ⊢
+        exact ⟨by rw [regionDisjoint_of_layout sv ss]; exact h6.1,
+               by rw [regionDisjoint_of_layout iv is]; exact h6.2.1,
+               by rw [regionDisjoint_of_layout hv hs]; exact h6.2.2⟩
+  · cases rid with
+    | rodata => simp only [getRegion] at hb ⊢; rw [← rs]; exact hb
+    | stack  => simp only [getRegion] at hb ⊢; rw [← ss]; exact hb
+    | heap   => simp only [getRegion] at hb ⊢; rw [← hs]; exact hb
+    | input  => simp only [getRegion] at hb ⊢; rw [← is]; exact hb
+
+private theorem holdsWindows_sameRegs {arena : NativeArena} {ptr : UInt8 → BitVec 64}
+    {k : SliceKind} {vm vm' : VmState} (layout : MemLayoutEq vm.mem vm'.mem)
+    (hregs : vm'.regs = vm.regs) (valid : HoldsWindows arena vm ptr k) :
+    HoldsWindows arena vm' ptr k := by
+  have hb : ∀ r, vm'.getReg r = vm.getReg r := fun r => by simp only [VmState.getReg, hregs]
+  cases k with
+  | plain => trivial
+  | guarded1 a => exact moveWindow layout (hb a.baseReg) valid
+  | guarded2 a b => exact ⟨moveWindow layout (hb a.baseReg) valid.1, moveWindow layout (hb b.baseReg) valid.2⟩
+
+private theorem holdsWindows_setReg {arena : NativeArena} {ptr : UInt8 → BitVec 64}
+    {k : SliceKind} {vm vm' : VmState} {dst : Reg} {v : UInt64}
+    (valid : HoldsWindows arena vm ptr k) (hmem : vm'.mem = vm.mem) (hregs : vm'.regs = (vm.setReg dst v).regs)
+    (kept : preservesBase k dst = true) :
+    HoldsWindows arena vm' ptr k := by
+  have hget : ∀ r, vm'.getReg r = (vm.setReg dst v).getReg r := fun r => by
+    simp only [VmState.getReg, hregs]
+  cases k <;> simp only [preservesBase, Bool.and_eq_true, bne_iff_ne, HoldsWindows] at kept valid ⊢
+  · exact moveWindow (hmem ▸ memLayoutEq_refl vm.mem) ((hget _).trans (vmState_getReg_setReg_ne vm dst _ v (Ne.symm kept))) valid
+  · exact ⟨moveWindow (hmem ▸ memLayoutEq_refl vm.mem) ((hget _).trans (vmState_getReg_setReg_ne vm dst _ v (Ne.symm kept.1))) valid.1,
+           moveWindow (hmem ▸ memLayoutEq_refl vm.mem) ((hget _).trans (vmState_getReg_setReg_ne vm dst _ v (Ne.symm kept.2))) valid.2⟩
 
 /-- Exact packed paths through the guarded loads before a conditional. -/
 inductive LoadPath (ir : PackedIrProg) (sys : SyscallHandler) :
@@ -1169,23 +1235,37 @@ theorem cleanLoads_preserve {arena : NativeArena} {ptr : UInt8 → BitVec 64}
   | nil => exact valid
   | @next pc n s t u hpc hs hw _ ih =>
     have step := normal_cont hpc hw hs
-    rw [cleanLoads] at clean
-    split at clean <;> try contradiction
-    rename_i ws width dst base orig delta hop
-    simp only [Bool.and_eq_true] at clean
+    rw [cleanLoads, Bool.and_eq_true] at clean
     apply ih clean.2
-    rw [hop,stepOpView] at step
-    simp only at step
-    split at step
-    · contradiction
-    · rename_i v _
-      injection step with et
+    have hcl := clean.1
+    cases hop : ir.getSlot pc <;> rw [hop] at hcl step <;>
+      simp only [cleanSlot, Bool.and_eq_true, Bool.false_eq_true] at hcl <;>
+      first | exact False.elim hcl | skip
+    case fastWinLoad | fastFrameLoad | alu64Imm | alu64Reg | alu32Imm | alu32Reg =>
+      simp only [stepOpView] at step
+      split at step
+      · contradiction
+      · injection step with et
+        subst t
+        exact holdsWindows_setReg valid rfl rfl hcl.2
+    case endian =>
+      simp only [stepOpView, PackedStepOutcome.cont.injEq] at step
       subst t
-      have kept := clean.1.2
-      cases k <;> simp only [preservesBase, Bool.and_eq_true, bne_iff_ne, HoldsWindows] at kept valid ⊢
-      · exact moveWindow (vm := s.vm) rfl (vmState_getReg_setReg_ne s.vm dst _ v (Ne.symm kept)) valid
-      · exact ⟨moveWindow (vm := s.vm) rfl (vmState_getReg_setReg_ne s.vm dst _ v (Ne.symm kept.1)) valid.1,
-               moveWindow (vm := s.vm) rfl (vmState_getReg_setReg_ne s.vm dst _ v (Ne.symm kept.2)) valid.2⟩
+      exact holdsWindows_setReg valid rfl rfl hcl.2
+    case nop =>
+      simp only [stepOpView, stepMacroFixed, stepMacroCond] at step
+      repeat' split at step
+      all_goals first
+        | contradiction
+        | (injection step with et; subst t; exact holdsWindows_sameRegs (memLayoutEq_refl s.vm.mem) rfl valid)
+    case fastFrameStoreReg | fastFrameStoreImm =>
+      simp only [stepOpView] at step
+      split at step
+      · contradiction
+      · rename_i mem' hstore
+        injection step with et
+        subst t
+        exact holdsWindows_sameRegs (extMemLayoutEq_guestMem_storeWithCfg hstore).1 rfl valid
 
 /-- Only the not-taken edge receives a body label. All other ways into
     the child use its canonical entry and must run the guard. -/

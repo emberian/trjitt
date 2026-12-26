@@ -30,6 +30,20 @@ theorem arm64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset) (h
   generalize e : irOf o prog text = ir at hcode hP ⊢
   exact Arm64ProgramWitness.target_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small (some o) #[] e.symm hsys hwf ra hmem hcode fuel hP T hrun
 
+/-- **Stamped kept paths on ARM64**, for the image of either pipeline, called wherever the placement `P` has it. -/
+theorem arm64_stamped_paths_run {assumed : List Fact} (H : CompiledAssuming Ps D paths text prog C assumed) (o : OptPreset)
+    (hcode : (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code.size ≠ 0)
+    (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) (ra : BitVec 64) {P : Arm64ProgramSim.TxPlacement}
+    (hmem : P.answers = true → MemSyscalls.BuiltinMem sys)
+    (hP : P.Wf (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code (.forVersion .v0) vm.mem)
+    (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm)
+    (hAss : ∀ T, Values Ps D M T → ∀ f ∈ assumed, f.Holds Ps D T) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
+    Arm64ProgramWitness.TxRunsMemAt P .v0 (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code hsys hmem ra vm code vmF ∧ Follows Ps paths C M code vmF := by
+  refine ⟨?_, compiled_assuming_follows H hD S hG hAss hrun⟩
+  have T := H.starts S
+  generalize e : irOf o prog text = ir at hcode hP ⊢
+  exact Arm64ProgramWitness.target_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small (some o) #[] e.symm hsys hwf ra hmem hcode fuel hP T hrun
+
 /-- What `nativeOf` gives for x86-64 is the image of `x64_paths_run`. -/
 theorem native_x64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 2 prog text = .ok b) :
     b = (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code ∧ 3 * (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < 2 ^ 31 := by
@@ -88,11 +102,50 @@ theorem lowerTapes_compiled {ts : Array FissionTape} {r : Ready} (h : lowerTapes
       simp only [← c3, Array.getElem_map]
     · cases h
 
+/-- When `lowerTapes` emits a stamped entrypoint `st`, it satisfies `CompiledAssuming`, `fullDominates`, and `assumedCovered`. -/
+theorem lowerTapes_stamped_compiled {ts : Array FissionTape} {r : Ready} {st : StampedReady}
+    (h : lowerTapes Ps ts = .ok r) (hst : r.stamped = some st) :
+    CompiledAssuming Ps r.plan.dag r.plan.paths st.text st.prog st.code st.assumed ∧
+      fullDominates Ps r.prog r.plan.dag r.code st.assumed = true ∧
+      assumedCovered r.plan.dag st.assumed st.accts.toList = true := by
+  unfold lowerTapes at h
+  cases hp : mergeTapes ts with
+  | error e => rw [hp] at h; cases h
+  | ok p =>
+  rw [hp] at h
+  cases hl : lowerDeep Ps p with
+  | error e => simp only [bind, Except.bind, hl] at h; cases h
+  | ok L =>
+  simp only [bind, Except.bind, hl] at h
+  split at h
+  · cases h
+  · rename_i prog hv
+    split at h
+    · cases h
+      dsimp only at hst
+      unfold buildStampedReady at hst
+      dsimp only at hst
+      split at hst
+      · cases hst
+      · split at hst
+        · cases hst
+        · split at hst
+          · cases hst
+          · rename_i Lst _ progSt hvSt
+            split at hst
+            · rename_i hok
+              cases hst
+              exact ⟨⟨hvSt, hok.1, hok.2.1⟩, hok.2.2.1, hok.2.2.2⟩
+            · cases hst
+    · cases h
+
 end
 
 #trjitt_verify_axioms arm64_paths_run
+#trjitt_verify_axioms arm64_stamped_paths_run
 #trjitt_verify_axioms native_x64
 #trjitt_verify_axioms native_arm64
 #trjitt_verify_axioms lowerTapes_compiled
+#trjitt_verify_axioms lowerTapes_stamped_compiled
 
 end Trjitt.Decompile.TapeCode

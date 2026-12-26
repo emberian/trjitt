@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.Decompile.TapeCompiled
+import Trjitt.Decompile.TapeStamped
 import Trjitt.Decompile.FissionTapeSound
 import Trjitt.Backend.X64TxRunUniversal
 import Trjitt.Ir.OptPreset
@@ -23,6 +23,12 @@ structure Compiled (Ps : Array Prog) (D : Dag) (paths : Array Path) (text : Byte
   verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok prog
   small    : text.size / 8 < 2 ^ 23
   checked  : codeOk Ps prog D paths C = true
+
+/-- Checked stamped paths: dominating version-pure facts `assumed` are elided and verified by `codeOkAssuming`. -/
+structure CompiledAssuming (Ps : Array Prog) (D : Dag) (paths : Array Path) (text : ByteArray) (prog : VerifiedProgram) (C : PathCode) (assumed : List Fact) : Prop where
+  verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok prog
+  small    : text.size / 8 < 2 ^ 23
+  checked  : codeOkAssuming Ps prog D paths C assumed = true
 
 /-- What a run that ended as `code`, `vmF` says of the tapes on the memory `M`. -/
 def Follows (Ps : Array Prog) (paths : Array Path) (C : PathCode) (M : Mem) (code : ExitCode) (vmF : VmState) : Prop :=
@@ -79,6 +85,38 @@ theorem x64_paths_run (H : Compiled Ps D paths text prog C) (o : OptPreset)
   | full => exact X64ProgramWitness.full_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small e.symm #[] hcode arch hsys hwf fuel hP hmem hsize T pos hrun
   | quick => exact X64ProgramWitness.quick_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small e.symm #[] hcode arch hsys hwf fuel hP hmem hsize T pos hrun
 
+theorem set_of_begins_assuming {assumed : List Fact} (H : CompiledAssuming Ps D paths text prog C assumed) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm) : Set Ps prog C M vm := by
+  obtain ⟨he, hm, hs, hw, hr⟩ := S
+  obtain ⟨f2, f3, -, -⟩ := X64PlannerCover.lifted_stack H.verified
+  have hz : stackLen = 262144 := by unfold stackLen; rfl
+  exact { pc := he.pc, sane := ⟨he.regsWf, hm.stack, by rw [hs, f2, f3, hz], hw⟩, r10 := by rw [hr, f3]; decide, frames := he.frames, loaded := hG.loaded, mapped := hG.mapped, data := hG.data }
+
+theorem CompiledAssuming.starts {assumed : List Fact} (H : CompiledAssuming Ps D paths text prog C assumed) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) : X64ProgramWitness.TxStarts (liftVerifiedProgramWithRaw prog text) vm := by
+  have h2 : (liftVerifiedProgramWithRaw prog text).cfg = .forVersion .v0 := (verifyProgramWithConfig_raw_operandOk H.verified).2.1
+  obtain ⟨f2, f3, -, -⟩ := X64PlannerCover.lifted_stack H.verified
+  exact S.starts (by rw [h2]; exact targetConfigWf_forVersion .v0) (by rw [f2, f3]; decide)
+
+theorem compiled_assuming_follows {assumed : List Fact} (H : CompiledAssuming Ps D paths text prog C assumed) (hD : C.acts.derives = true → Derives sys) (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm)
+    (hAss : ∀ T, Values Ps D M T → ∀ f ∈ assumed, f.Holds Ps D T) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) : Follows Ps paths C M code vmF := by
+  intro e h0
+  subst e
+  exact code_sound_assuming H.checked hD (set_of_begins_assuming H S hG) hAss hrun h0
+
+/-- **Stamped kept paths on x86-64**, for the image of either pipeline, called wherever the placement `P` has it. -/
+theorem x64_stamped_paths_run {assumed : List Fact} (H : CompiledAssuming Ps D paths text prog C assumed) (o : OptPreset)
+    (hcode : 3 * (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < 2 ^ 31)
+    (arch : X64Arch) (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (hD : C.acts.derives = true → Derives sys) {P : X64EntryLive.TxPlacement}
+    (hP : P.Wf (.forVersion .v0) vm.mem) (hmem : P.answers = true → X64OpSimCall.AnswersMem sys (.forVersion .v0)) (hsize : (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < P.codeLen)
+    (S : TxBegins (liftVerifiedProgramWithRaw prog text) vm) (hG : Given Ps prog C M vm)
+    (hAss : ∀ T, Values Ps D M T → ∀ f ∈ assumed, f.Holds Ps D T) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
+    X64ProgramWitness.TxRunsMemAt arch P .v0 (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code hsys vm code vmF pos ∧ Follows Ps paths C M code vmF := by
+  refine ⟨?_, compiled_assuming_follows H hD S hG hAss hrun⟩
+  have T := H.starts S
+  generalize e : irOf o prog text = ir at hcode hsize ⊢
+  cases o with
+  | full => exact X64ProgramWitness.full_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small e.symm #[] hcode arch hsys hwf fuel hP hmem hsize T pos hrun
+  | quick => exact X64ProgramWitness.quick_tx_run_mem_at H.verified (targetConfigWf_forVersion .v0) H.small e.symm #[] hcode arch hsys hwf fuel hP hmem hsize T pos hrun
+
 /-- **The certificate in front**: when the run ends as path `n`, and `c` is a certificate of its tape, then on the accounts' memory `M` the
 transaction runs on the reference machine, with its inner calls, to the accounts and the units the results of the run give, or fails as recorded. -/
 theorem path_does_what_programs_do {c : Cert} {base : Handlers} (hc : certifyFissionTape Ps c = true) (hS : ∀ P ∈ Ps, ∀ n, BaseOk c.shape M P (base P n))
@@ -95,6 +133,8 @@ end
 
 #trjitt_verify_axioms compiled_follows
 #trjitt_verify_axioms x64_paths_run
+#trjitt_verify_axioms compiled_assuming_follows
+#trjitt_verify_axioms x64_stamped_paths_run
 #trjitt_verify_axioms path_does_what_programs_do
 
 end Trjitt.Decompile.TapeCode

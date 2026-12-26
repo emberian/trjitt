@@ -393,6 +393,15 @@ theorem optimizePackedFusedFull_shape (p : PackedIrProg) (hwf : PackedIrWf p) (h
   have w := DirectEntries.specialize.wf p hwf
   have h : Fresh (DirectEntries.specialize.run p) := fun q hq => h q hq
   generalize DirectEntries.specialize.run p = p at w h ⊢
+  have w := IntrinsicCollapse.intrinsicCollapsePass.wf p w
+  have h := IntrinsicCollapse.intrinsicCollapsePass_fresh p h
+  generalize IntrinsicCollapse.intrinsicCollapsePass.run p = p at w h ⊢
+  have w := LeafInline.leafInlinePass.wf p w
+  have h := LeafInline.leafInlinePass_fresh p h
+  generalize LeafInline.leafInlinePass.run p = p at w h ⊢
+  have w := StackAliasFold.stackAliasFoldPass.wf p w
+  have h := StackAliasFold.stackAliasFoldPass_fresh p h
+  generalize StackAliasFold.stackAliasFoldPass.run p = p at w h ⊢
   have w := optimizePackedForwardWin.wf p w
   have h := optimizePackedForwardWin_fresh p h
   generalize optimizePackedForwardWin.run p = p at w h ⊢

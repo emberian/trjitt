@@ -261,35 +261,6 @@ theorem entrySet_calls (p : PackedIrProg) : KeepsCalls { p with leaders := Direc
 theorem directEntries_calls (p : PackedIrProg) : KeepsCalls (DirectEntries.specialize.run p) p :=
   (KeepsCalls.of_more { p with leaders := DirectEntries.entrySet p } (DirectEntries.landingSet p) fun _ => DirectEntries.splitSet_mono p _).trans (entrySet_calls p)
 
-theorem intrinsicCollapseCore_calls (p : PackedIrProg) :
-    KeepsCalls (IntrinsicCollapse.intrinsicCollapsePass.run p) p :=
-  .of_slots (IntrinsicCollapse.intrinsicCollapsePass_hdr p) (intrinsicCollapseCore_flow p) fun q _ hc => by
-    rcases IntrinsicCollapse.intrinsicCollapsePass_slot_cases p q with
-      heq | ⟨dst, val, op', (⟨_, _, hop⟩ | ⟨_, hop⟩), hf, hget⟩
-    · exact heq
-    · exfalso; rw [hget, hop] at hc
-      rcases (RodataFold.foldConstLoadOp_eval p.version dst val 0 op' hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
-        (rcases hc with hc | hc <;> cases hc)
-    · exfalso; rw [hget, hop] at hc
-      rcases (RodataFold.foldConstLoadOp_eval p.version dst val 0 op' hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
-        (rcases hc with hc | hc <;> cases hc)
-
-private theorem leafSlotRel_calls {ver : Version} {op' op : IrOpView}
-    (hsr : LeafInline.LeafSlotRel ver op' op) (hc : op'.isCall = true ∨ op.isCall = true) :
-    op' = op := by
-  match hsr with
-  | .refl _ => rfl
-  | .ldxToConst dst _ _ val op2 hf =>
-    rcases (RodataFold.foldConstLoadOp_eval ver dst val 0 op2 hf).2.2 with ⟨_, rfl, _⟩ | ⟨_, rfl, _⟩ <;>
-      (rcases hc with hc | hc <;> cases hc)
-  | .ldxToMovReg .. | .ldxRebase .. | .stxRebase .. | .stImmRebase .. =>
-    rcases hc with hc | hc <;> cases hc
-
-theorem leafInlineCore_calls (p : PackedIrProg) :
-    KeepsCalls (LeafInline.leafInlinePass.run p) p :=
-  .of_slots (LeafInline.leafInlinePass_hdr p) (leafInlineCore_flow p) fun q _ hc =>
-    leafSlotRel_calls (LeafInline.leafInlinePass_slotRel p q) hc
-
 private theorem stackAliasSlotRel_calls {op' op : IrOpView}
     (h : StackAliasFold.StackAliasSlotRel op' op) (hc : op'.isCall = true ∨ op.isCall = true) :
     op' = op := by
@@ -326,7 +297,7 @@ theorem optimizePackedFusedFull_calls (p : PackedIrProg) (hwf : PackedIrWf p) : 
 -- evaluate it.
 attribute [local irreducible] optimizePackedFusedFull macroAndBranchFusionPass deadDefElimPass
   chainWindowPass optimizePackedForwardWin optimizePackedQuick DirectEntries.specialize
-  IntrinsicCollapse.intrinsicCollapsePass LeafInline.leafInlinePass StackAliasFold.stackAliasFoldPass
+  StackAliasFold.stackAliasFoldPass
 
 /-- A pass that keeps the header, the slot-wise contracts and every `callx` keeps `TargetIrWf`. -/
 theorem TargetIrWf.of_pass {p' p : PackedIrProg} (h : TargetIrWf p) (hh : SameHeader p' p)

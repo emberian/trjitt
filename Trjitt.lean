@@ -765,6 +765,10 @@ import Trjitt.Backend.X64FundedUdiv128
 import Trjitt.Backend.Arm64MeterSim
 import Trjitt.Frontend.VerifiedFrontend
 import Trjitt.Frontend.StructuredImp
+import Trjitt.Ir.GeneralMiddleend
+import Trjitt.Frontend.MultiTarget
+import Trjitt.Frontend.MultiTargetStages
+import Trjitt.Frontend.MultiTargetRuns
 import Trjitt.Ir.BaseOffsetFold
 import Trjitt.Ir.LoopLicm
 import Trjitt.Backend.LoopWindowHoist

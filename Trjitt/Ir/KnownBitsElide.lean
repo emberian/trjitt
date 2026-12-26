@@ -454,10 +454,17 @@ private def scan (p : PackedIrProg) : Nat → Nat → Nat → BitSet → Facts �
       let bs' := if t < p.numSlots then bs.set t else bs
       scan p fuel (pc+1) (fence pc lim op) bs' (transfer p.version x op) (emit acc pc (patch p.version x op))
 
+/-- A final conditional can fall off the end. Rewriting it to an explicit
+zero-displacement jump would violate the backend's in-range target rule. -/
+@[inline] private def endsOpen (p : PackedIrProg) : Bool :=
+  match p.getSlot (p.numSlots - 1) with
+  | .jcc64Imm .. | .jcc64Reg .. => true
+  | _ => false
+
 /-- Use 32-bit byte offsets only for programs whose 16-byte slab fits. -/
 def run (p : PackedIrProg) : PackedIrProg :=
   if p.slots.size = 16 * p.numSlots ∧ (p.numSlots+7)/8 ≤ p.leaders.bytes.size ∧
-      p.numSlots < 2^28 ∧ p.rawText.size = 8 * p.numSlots then
+      p.numSlots < 2^28 ∧ p.rawText.size = 8 * p.numSlots ∧ endsOpen p = false then
     (scan p p.numSlots 0 0 (p.leaders.set p.entryPc) {} p).getD p
   else p
 
@@ -591,29 +598,34 @@ private theorem Built.emp {p q : PackedIrProg} (b : Built p q p.numSlots) (i : N
       rcases he with rfl | ⟨_,rfl⟩ <;> cases a <;> first | rfl | contradiction
   · rfl
 
+private theorem Built.protected {p q : PackedIrProg} (b : Built p q p.numSlots)
+    {i j : Nat} (hj : i < j) (hk : j ≤ fence i (trace p i).lim (p.getSlot i)) :
+    q.getSlot j = p.getSlot j := by
+  rw [b.slot]; split
+  · have hw : facts p j = {} := wide hj hk
+    rw [result,hw]
+    have kn (tag : UInt8) (ht : tag ≠ 0) (c : JmpCond) (d s : Reg) : (0 == key tag c d s) = false := by
+      apply beq_eq_false_iff_ne.mpr
+      intro e
+      have hb := congrArg byte0 e.symm
+      rw [key,byte0_packLo] at hb
+      exact ht hb
+    have cz (tag : UInt8) (ht : tag ≠ 0) (c : JmpCond) (d s : Reg) : compareKey 0 tag c d s = 0 := by
+      simp [compareKey,kn tag ht]
+    cases p.getSlot j with
+    | jcc64Imm c d off v =>
+      simp [patch,resolve,hit,cz 2 (by decide),branch]
+    | jcc64Reg c d s off => simp [patch,cz 1 (by decide),branch]
+    | alu32Reg a d s => cases a <;> rfl
+    | _ => rfl
+  · rfl
+
 private theorem Built.tails {p q : PackedIrProg} (b : Built p q p.numSlots) (i : Nat)
     (h : ∃ k sp ct ca r0 r1 r2 r3 a0 a1, p.getSlot i = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) :
     q.getSlot (i+1) = p.getSlot (i+1) ∧ q.getSlot (i+3) = p.getSlot (i+3) := by
   obtain ⟨_,_,_,_,_,_,_,_,_,_,he⟩ := h
-  have hsame (j : Nat) (hj : i < j) (hk : j ≤ i+3) : q.getSlot j = p.getSlot j := by
-    rw [b.slot]; split
-    · have hw : facts p j = {} := wide hj (by rw [he]; simp only [fence]; omega)
-      rw [result,hw]
-      have kn (tag : UInt8) (ht : tag ≠ 0) (c : JmpCond) (d s : Reg) : (0 == key tag c d s) = false := by
-        apply beq_eq_false_iff_ne.mpr
-        intro e
-        have hb := congrArg byte0 e.symm
-        rw [key,byte0_packLo] at hb
-        exact ht hb
-      have cz (tag : UInt8) (ht : tag ≠ 0) (c : JmpCond) (d s : Reg) : compareKey 0 tag c d s = 0 := by
-        simp [compareKey,kn tag ht]
-      cases p.getSlot j with
-      | jcc64Imm c d off v =>
-        simp [patch,resolve,hit,cz 2 (by decide),branch]
-      | jcc64Reg c d s off => simp [patch,cz 1 (by decide),branch]
-      | alu32Reg a d s => cases a <;> rfl
-      | _ => rfl
-    · rfl
+  have hsame (j : Nat) (hj : i < j) (hk : j ≤ i+3) : q.getSlot j = p.getSlot j :=
+    b.protected hj (by rw [he]; simp only [fence]; omega)
   exact ⟨hsame _ (by omega) (by omega), hsame _ (by omega) (by omega)⟩
 
 private theorem Built.step {p q : PackedIrProg} (b : Built p q p.numSlots) (sys : SyscallHandler)
@@ -1049,16 +1061,69 @@ private theorem Built.sound {p q : PackedIrProg} (b : Built p q p.numSlots)
     · change Ready p vm.pc
       rw [entry.pc]; exact (stop_entry p hs).ready
 
-theorem header (p : PackedIrProg) : ProgHeaderEq (run p) p := by
+private theorem run_spec (p : PackedIrProg) : Built p (run p) p.numSlots ∨ run p = p := by
   unfold run; split
   · rename_i hs
     cases h : scan p p.numSlots 0 0 (p.leaders.set p.entryPc) {} p with
-    | none => exact .refl _
-    | some q => exact (scan_spec p hs.1 _ 0 p q (by omega)
-        ⟨.refl _,fun _ => by simp,fun _ h => by omega⟩ h).hdr
-  · exact .refl _
+    | none => exact .inr rfl
+    | some q => exact .inl (scan_spec p hs.1 _ 0 p q (by omega)
+        ⟨.refl _,fun _ => by simp,fun _ h => by omega⟩ h)
+  · exact .inr rfl
 
+/-- Every interior slot of a macro stays available for replay. -/
+theorem inside (p : PackedIrProg) (i j : Nat) {kind sp ct ca r0 r1 r2 r3 a0 a1}
+    (he : p.getSlot i = .macroOp kind sp ct ca r0 r1 r2 r3 a0 a1)
+    (hj : i < j) (hk : j ≤ i + sp.toNat) : (run p).getSlot j = p.getSlot j := by
+  rcases run_spec p with b | e
+  · exact b.protected hj (by rw [he]; simp only [fence]; omega)
+  · rw [e]
 
+inductive Edit : IrOpView → IrOpView → Prop where
+  | keep (op) : Edit op op
+  | mov (d s) : Edit (.nop 1) (.alu32Reg .mov d s)
+  | imm (c d off i u) (h : u = .nop 1 ∨ u = .ja off ∨ u = .ja 0) :
+      Edit u (.jcc64Imm c d off i)
+  | reg (c d s off u) (h : u = .nop 1 ∨ u = .ja off ∨ u = .ja 0) :
+      Edit u (.jcc64Reg c d s off)
+
+/-- The operand and branch alternatives of the scan, independent of facts. -/
+theorem slots (p : PackedIrProg) (i : Nat) : Edit ((run p).getSlot i) (p.getSlot i) := by
+  rcases run_spec p with b | e
+  · rw [b.slot]; split
+    · unfold result
+      generalize p.getSlot i = op
+      cases op with
+      | alu32Reg a d s =>
+        cases a <;> simp only [patch] <;> try exact .keep _
+        split <;> first | exact .keep _ | exact .mov _ _
+      | jcc64Imm | jcc64Reg =>
+        simp only [patch, branch]
+        repeat' split
+        all_goals first | exact .keep _ | exact .imm _ _ _ _ _ (by simp) | exact .reg _ _ _ _ _ (by simp)
+      | _ => exact .keep _
+    · exact .keep _
+  · rw [e]; exact .keep _
+
+theorem final_edit (p : PackedIrProg) :
+    (run p).getSlot (p.numSlots - 1) = p.getSlot (p.numSlots - 1) ∨
+      (run p).getSlot (p.numSlots - 1) = .nop 1 := by
+  by_cases h : endsOpen p = false
+  · have e := slots p (p.numSlots - 1)
+    unfold endsOpen at h
+    generalize p.getSlot (p.numSlots - 1) = op at h e ⊢
+    generalize (run p).getSlot (p.numSlots - 1) = u at e ⊢
+    cases e <;> first | exact .inl rfl | exact .inr rfl | cases h
+  · rw [show run p = p from ite_eq_right (fun hu => h hu.2.2.2.2)]
+    exact .inl rfl
+
+#trjitt_verify_axioms final_edit
+#trjitt_verify_axioms inside
+#trjitt_verify_axioms slots
+
+theorem header (p : PackedIrProg) : ProgHeaderEq (run p) p := by
+  rcases run_spec p with b | e
+  · exact b.hdr
+  · rw [e]; exact .refl _
 /-! Lower the scan to scalar loop parameters. The decoder laws below allow
 reading just the fields consumed by each tag, including noncanonical words. -/
 
@@ -1490,7 +1555,7 @@ private theorem rapid_eq (p : PackedIrProg) (sz : p.slots.size = 16 * p.numSlots
 
 private def fastRun (p : PackedIrProg) : PackedIrProg :=
   if p.slots.size = 16 * p.numSlots ∧ (p.numSlots+7)/8 ≤ p.leaders.bytes.size ∧
-      p.numSlots < 2^28 ∧ p.rawText.size = 8 * p.numSlots then
+      p.numSlots < 2^28 ∧ p.rawText.size = 8 * p.numSlots ∧ endsOpen p = false then
     let bs := p.leaders.set p.entryPc
     ((rapid p (0+p.numSlots).toUInt32 0 0 bs.bytes 0 0 0 0 false p.slots).map (fun b => { p with slots := b })).getD p
   else p

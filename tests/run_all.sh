@@ -192,6 +192,9 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainne
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenLifecycle
+only "$oleans" "$nooleans" l MultiTargetCompiler
+rv64='command -v "${QEMU_RISCV64:-qemu-riscv64-static}" > /dev/null && command -v "${CLANG:-clang-19}" > /dev/null && command -v ld.lld > /dev/null'
+only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $nooleans" add rv64_multitarget "" python3 tests/rv64_multitarget.py
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all Arm64ExtIsaAudit arm64_ext_isa_audit run-arm64-funded run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \

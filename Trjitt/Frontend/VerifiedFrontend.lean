@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.ExportsProved
+import Trjitt.Backend.Rv64Target
 import Trjitt.SkewSpan
 
 /-!
@@ -123,6 +123,33 @@ namespace VerifiedFrontend
 variable {P S Fuel Err : Type} (F : VerifiedFrontend P S Fuel Err)
   {p : P} {ir : PackedIrProg} {sys : SyscallHandler} {fuel : Fuel} {x y : S} {code : ExitCode}
 
+/-- Packed execution equivalence alone does not justify native emission.
+Bundle a pass with the stronger guarantee its backend consumers require. -/
+structure Pipeline where
+  pass : VerifiedPackedPass packedSemantics.runFuel
+  wf : ∀ i, TargetIrWf i → Fresh i → TargetIrWf (pass.run i)
+
+namespace Pipeline
+
+def identity : Pipeline := ⟨.id _, fun _ h _ => h⟩
+
+def preset (o : OptPreset) : Pipeline := ⟨o.pass, optPreset_targetIrWf o⟩
+instance : Coe OptPreset Pipeline := ⟨preset⟩
+abbrev quick := preset .quick
+abbrev full := preset .full
+
+/-- Add a transformation before fusion. -/
+def prepend (tail : Pipeline) (p : VerifiedPackedPass packedSemantics.runFuel)
+    (pres : ∀ i, TargetIrWf i → Fresh i → TargetIrWf (p.run i) ∧ Fresh (p.run i)) : Pipeline :=
+  ⟨p.compose tail.pass, fun i h f => (pres i h f).elim (tail.wf _)⟩
+
+/-- A post-pass must also handle the fused tails left by the pipeline. -/
+def append (head : Pipeline) (p : VerifiedPackedPass packedSemantics.runFuel)
+    (pres : ∀ i, TargetIrWf i → TargetIrWf (p.run i)) : Pipeline :=
+  ⟨head.pass.compose p, fun i h f => pres _ (head.wf i h f)⟩
+
+end Pipeline
+
 /-- Plan construction is parallel. The planner's result is independent of the worker count. -/
 def plan (workers : Nat) (i : PackedIrProg) : MachPlan :=
   buildMachPlanWithWorkers workers i (FastFrontend.buildBlockBoundsCfg i)
@@ -131,23 +158,23 @@ theorem plan_eq (workers : Nat) (i : PackedIrProg) : plan workers i = ExportsPro
   buildMachPlanWithWorkers_eq _ _ _
 
 /-- Use the production architecture selector, including the ARM branch-range check. -/
-def image (arch : UInt32) (o : OptPreset) (workers : Nat) (order : Array UInt32)
+def image (arch : UInt32) (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (i : PackedIrProg) : CompiledArtifact :=
   let q := o.pass.run i
   compileFor arch order q (plan workers q)
 
-def compile (arch : UInt32) (o : OptPreset) (workers : Nat) (order : Array UInt32)
+def compile (arch : UInt32) (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (src : P) : Except Err CompiledArtifact :=
   (F.lower src).map (image arch o workers order)
 
-theorem compile_ok (arch : UInt32) (o : OptPreset) (workers : Nat) (order : Array UInt32)
+theorem compile_ok (arch : UInt32) (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (h : F.lower p = .ok ir) :
     F.compile arch o workers order p = .ok (image arch o workers order ir) := by
   rw [compile, h]; rfl
 
 /-- Bytes-only API. Pass the hint to the parallel planner directly and let
 the x86 emitter consume the block stream without storing a second plan. -/
-def compileBytes (arch : UInt32) (o : OptPreset) (workers : Nat) (order : Array UInt32)
+def compileBytes (arch : UInt32) (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (src : P) : Except Err ByteArray := do
   let q := o.pass.run (← F.lower src)
   let cfg := { FastFrontend.buildBlockBoundsCfg q with rpoOrder := order }
@@ -157,7 +184,7 @@ def compileBytes (arch : UInt32) (o : OptPreset) (workers : Nat) (order : Array 
   return ByteArray.empty
 
 /-- The fast path returns precisely the bytes of the verified artifact. -/
-theorem compileBytes_ok (arch : UInt32) (o : OptPreset) (workers : Nat) (order : Array UInt32)
+theorem compileBytes_ok (arch : UInt32) (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (h : F.lower p = .ok ir) :
     F.compileBytes arch o workers order p = .ok (image arch o workers order ir).code := by
   simp only [compileBytes, h, image, plan_eq, buildMachPlanWithWorkers_eq, x64Bytes_eq]
@@ -175,15 +202,15 @@ theorem compileBytes_ok (arch : UInt32) (o : OptPreset) (workers : Nat) (order :
     rw [ite_eq_right h1, ite_eq_right h2]
     rfl
 
-theorem optimized (o : OptPreset) (h : F.lower p = .ok ir) : TargetIrWf (o.pass.run ir) :=
-  optPreset_targetIrWf o ir (F.wf h).1 (F.wf h).2
+theorem optimized (o : Pipeline) (h : F.lower p = .ok ir) : TargetIrWf (o.pass.run ir) :=
+  o.wf ir (F.wf h).1 (F.wf h).2
 
 theorem canonical (workers : Nat) {i : PackedIrProg} (h : TargetIrWf i) :
     CanonicalPlanWf packedSemantics i (plan workers i) := by
   rw [plan_eq]
   exact buildMachPlan_canonicalWf i h.toPackedIrWf h.numSlots_lt
 
-theorem runs (o : OptPreset) (h : F.lower p = .ok ir) (hsys : TargetSyscallWf sys)
+theorem runs (o : Pipeline) (h : F.lower p = .ok ir) (hsys : TargetSyscallWf sys)
     (ha : F.Allows sys) (hx : F.Starts p x) (hy : F.Halts p sys fuel x code y) :
     Realizes (o.pass.run ir) sys (F.initial x) code (F.result y) := by
   obtain ⟨n, loc, w, hw, obs, side⟩ := F.simulate h hsys ha hx hy
@@ -197,7 +224,7 @@ theorem runs (o : OptPreset) (h : F.lower p = .ok ir) (hsys : TargetSyscallWf sy
 /-- Any verified target, including targets parameterized by a layout policy.
 The second alternative is the packed runner's artificial step cutoff. -/
 theorem compile_to_target_sound {Arch M : Type} (vt : VerifiedTarget Arch M packedSemantics)
-    (o : OptPreset) (workers : Nat) (h : F.lower p = .ok ir) {s : Arch}
+    (o : Pipeline) (workers : Nat) (h : F.lower p = .ok ir) {s : Arch}
     (fit : vt.codeFits s (vt.compile s (o.pass.run ir) (plan workers (o.pass.run ir))))
     (hsys : TargetSyscallWf sys) (ha : F.Allows sys)
     (host : vt.Host s (vt.compile s (o.pass.run ir) (plan workers (o.pass.run ir)))
@@ -245,8 +272,8 @@ def Arm64Ends {s : Arm64Site} {art : CompiledArtifact} {ver : Version} {cfg : Ag
       Arm64ProgramSim.HostReads host.env v.mem m'.1 ∧ m'.2 = .of v)) ∨
   (c = .outOfCompute ∧ ¬ v.cu ≤ 0)
 
-/-- Zellic x86-64, for either pipeline, every worker count and every block order. -/
-theorem compile_to_x64_ends (o : OptPreset) (workers : Nat) (order : Array UInt32)
+/-- Zellic x86-64, for every pipeline, every worker count and every block order. -/
+theorem compile_to_x64_ends (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (h : F.lower p = .ok ir) (fit : 3 * (image 2 o workers order ir).code.size < 2 ^ 31)
     {s : Site} (hsys : TargetSyscallWf sys) (ha : F.Allows sys)
     (host : Host s (image 2 o workers order ir) (o.pass.run ir).version (o.pass.run ir).cfg sys)
@@ -271,7 +298,7 @@ theorem compile_to_x64_ends (o : OptPreset) (workers : Nat) (order : Array UInt3
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
 /-- LNSym ARMv8-A. A nonempty image passed the emitter's reach check. -/
-theorem compile_to_arm64_ends (o : OptPreset) (workers : Nat) (order : Array UInt32)
+theorem compile_to_arm64_ends (o : Pipeline) (workers : Nat) (order : Array UInt32)
     (h : F.lower p = .ok ir) (fit : (image 1 o workers order ir).code.size ≠ 0)
     {s : Arm64Site} (hsys : TargetSyscallWf sys) (ha : F.Allows sys)
     (host : Arm64Host s (image 1 o workers order ir) (o.pass.run ir).version (o.pass.run ir).cfg sys)
@@ -293,6 +320,73 @@ theorem compile_to_arm64_ends (o : OptPreset) (workers : Nat) (order : Array UIn
     exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (side hq (.inl rfl))⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
+/-- Typed CPU selection is separate from the two production C ABI tags.
+RV64 emits its own fixed layout and uses no parallel block planner. -/
+inductive Cpu where
+  | x64 | arm64 | rv64
+  deriving Repr, BEq
+
+def nativeImage (cpu : Cpu) (o : Pipeline) (workers : Nat) (order : Array UInt32)
+    (i : PackedIrProg) : CompiledArtifact :=
+  match cpu with
+  | .x64 => image 2 o workers order i
+  | .arm64 => image 1 o workers order i
+  | .rv64 => Rv64.compile (o.pass.run i)
+
+def compileTo (cpu : Cpu) (o : Pipeline) (workers : Nat) (order : Array UInt32)
+    (src : P) : Except Err CompiledArtifact :=
+  (F.lower src).map (nativeImage cpu o workers order)
+
+theorem compileTo_ok (cpu : Cpu) (o : Pipeline) (workers : Nat) (order : Array UInt32)
+    (h : F.lower p = .ok ir) :
+    F.compileTo cpu o workers order p = .ok (nativeImage cpu o workers order ir) := by
+  rw [compileTo, h]; rfl
+
+abbrev compileToX64 (o : Pipeline) (workers : Nat) (order : Array UInt32) :=
+  F.compileTo .x64 o workers order
+abbrev compileToArm64 (o : Pipeline) (workers : Nat) (order : Array UInt32) :=
+  F.compileTo .arm64 o workers order
+abbrev compileToRv64 (o : Pipeline) := F.compileTo .rv64 o 1 #[]
+
+theorem compileToRv64_ok (o : Pipeline) (h : F.lower p = .ok ir) :
+    F.compileToRv64 o p = .ok (Rv64.target.compile .fixed (o.pass.run ir)
+      (plan 1 (o.pass.run ir))) :=
+  F.compileTo_ok .rv64 o 1 #[] h
+
+abbrev compileToX64_ends := @compile_to_x64_ends
+abbrev compileToArm64_ends := @compile_to_arm64_ends
+
+def Rv64Ends (i : PackedIrProg) (sys : SyscallHandler) (vm : VmState)
+    (c : ExitCode) (v : VmState) : Prop :=
+  (∃ k m, 1 ≤ k ∧ StepN (Rv64.machine (Rv64.runtime i sys)) k
+      (Rv64.start (Rv64.compile i) vm) m ∧ Rv64.atCleanReturn m ∧
+    Reads (Rv64.readExitCode m) (Rv64.readRemCu m) (Rv64.readHaltPc m) (Rv64.readRetR0 m) c v ∧
+    (c = .ok → m.host.vm.mem = v.mem ∧
+      (SyscallsMetered sys → HostSide.of m.host.vm = .of v))) ∨
+    (c = .outOfCompute ∧ ¬ v.cu ≤ 0)
+
+/-- The checked RV64 image runs from the concrete entry state on the
+byte-fetching machine with the backend's private ECALL environment. -/
+theorem compileToRv64_ends (o : Pipeline) (h : F.lower p = .ok ir)
+    (fit : (Rv64.emit (o.pass.run ir)).size ≠ 0)
+    (hsys : TargetSyscallWf sys) (ha : F.Allows sys) (hx : F.Starts p x)
+    (hy : F.Halts p sys fuel x code y) :
+    ∃ loc, Rv64Ends (o.pass.run ir) sys (F.initial x) code (F.result y loc) := by
+  obtain ⟨n, loc, v, hv, obs, side⟩ := F.runs o h hsys ha hx hy
+  refine ⟨loc, ?_⟩
+  rcases Rv64.packed_rv64_ends (F.optimized o h) fit
+      ((F.entry h hx).transport (o.pass.entryPc_eq ir)) hv with
+    ⟨k, m, hk, hs, clean, reads, final⟩ | ⟨hc, hn⟩
+  · refine .inl ⟨k, m, hk, hs, clean, reads.of_obs obs, fun ok => ?_⟩
+    rw [final ok]
+    exact ⟨obs.2.2.2.1, fun hq => side hq (.inl ok)⟩
+  · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
+
+abbrev compile_to_rv64_ends := @compileToRv64_ends
+
+#trjitt_verify_axioms compileTo_ok
+#trjitt_verify_axioms compileToRv64_ok
+#trjitt_verify_axioms compileToRv64_ends
 #trjitt_verify_axioms Realizes.lockstep
 #trjitt_verify_axioms Realizes.of_skew
 #trjitt_verify_axioms compile_ok
@@ -333,7 +427,8 @@ theorem sbpfFrontend_compile (T : ExportsProved.Text) (o : OptPreset)
     sbpfFrontend.compile arch o workers order T =
       .ok (compileFor arch order (T.ir o) (ExportsProved.planFor (T.ir o))) := by
   rw [sbpfFrontend.compile_ok _ _ _ _ (ir := liftVerifiedProgramWithRaw T.prog T.text) rfl]
-  simp only [VerifiedFrontend.image, VerifiedFrontend.plan_eq, ExportsProved.Text.ir]
+  simp only [VerifiedFrontend.image, VerifiedFrontend.plan_eq, VerifiedFrontend.Pipeline.preset,
+    ExportsProved.Text.ir]
 
 #trjitt_verify_axioms sbpfFrontend
 #trjitt_verify_axioms sbpfFrontend_compile

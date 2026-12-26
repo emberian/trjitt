@@ -90,7 +90,8 @@ private theorem arm64_fit_of {ir : PackedIrProg}
   have hp := buildMachPlan_canonicalWf _ w.toPackedIrWf w.numSlots_lt
   have fit := Arm64CoverCheck.outputB_of_small w hp.laid h.2
   have laid (i : PackedIrProg) (m : MachPlan) : X64Safe.laid #[] i m = m := rfl
-  simp only [VerifiedFrontend.image, ExportsProved.compileFor_arm64,
+  simp only [VerifiedFrontend.image, VerifiedFrontend.Pipeline.quick,
+    VerifiedFrontend.Pipeline.preset, ExportsProved.compileFor_arm64,
     Arm64TargetCompile.compileArm64Target, laid, VerifiedFrontend.plan_eq, ExportsProved.planFor,
     Arm64TargetCompile.compile_fast fit]
   exact h
@@ -204,3 +205,6 @@ example : (lower (.assign 0 (rightDeep 4))).toOption.isSome = true ∧
     (lower (.assign 0 (rightDeep 5))).toOption.isSome = false := by decide +kernel
 
 end Trjitt.StructuredImp.Tests
+
+/-- Everything above is checked when this file is elaborated. `--run` needs an entry point. -/
+def main : IO Unit := IO.println "StructuredImp: PASS"

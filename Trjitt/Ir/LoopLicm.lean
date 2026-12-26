@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Ir.DomWindowHoist
 import Trjitt.Ir.FastFrontend
-import Std.Data.HashSet.Basic
+import Std.Data.TreeSet.Basic
 import Trjitt.Backend.X64EmitOps
 
 /-!
@@ -50,8 +50,10 @@ private def dominates (d : RpoDomInfo) (h : Nat) : Nat → Nat → Bool
     if b == h then true else if b ≥ d.numBlocks then false
     else dominates d h k (d.getIdom b).toNat
 
+-- Ordered membership keeps the logical pass executable in the kernel.
+-- Hash buckets use a platform-dependent USize. Neither set is iterated.
 private def collect (preds : Array (List Nat)) :
-    Nat → List Nat → Std.HashSet Nat → List Nat → List Nat
+    Nat → List Nat → Std.TreeSet Nat → List Nat → List Nat
   | _, [], _, out => out
   | 0, _::_, _, _ => []
   | k+1, b::todo, seen, out =>
@@ -99,7 +101,7 @@ def graph (p : PackedIrProg) : Graph := Id.run do
   for h in [:n] do
     let back := latches[h]!
     if !back.isEmpty then
-      let body := collect preds (3*n+1) back ((∅ : Std.HashSet Nat).insert h) [h]
+      let body := collect preds (3*n+1) back ((∅ : Std.TreeSet Nat).insert h) [h]
       if !body.isEmpty then
         loops := loops.push (Loop.mk h back body (preds[h]!.filter fun b => !back.contains b))
   return ⟨cfg, d, ops, preds, loops⟩
@@ -212,7 +214,7 @@ def eligible (a : Analysis) (x : Nat) : Bool :=
     an alternate latch writing a source or destination vetoes the entire loop. -/
 def candidates (p : PackedIrProg) (g : Graph) : List Nat := Id.run do
   let mut out := []
-  let mut seen : Std.HashSet Nat := ∅
+  let mut seen : Std.TreeSet Nat := ∅
   for l in g.loops do
     if l.entries.isEmpty then continue
     if l.blocks.length > 512 then continue
@@ -924,7 +926,27 @@ private theorem sound (h : Rewritten a p') (hsys : SyscallPcWf sys) (fuel : Nat)
       have hb : Barrier a vm.pc := by rw [he.pc]; exact a.sound.entryBarr
       exact False.elim (blocked hb (cl _ m).1)
 
+/-- Only redundant definitions are changed. Native clients also need
+this slot relation to transport operand and instruction-boundary proofs. -/
+theorem slots (p : PackedIrProg) (x : Nat) :
+    (optimize p).getSlot x = p.getSlot x ∨
+      ((∃ f, gen (p.getSlot x) = some f) ∧
+        (optimize p).getSlot x = replacement (p.getSlot x)) := by
+  by_cases h : p.numSlots < 2^32
+  · rcases (optimized h).slots x with e | ⟨ok, e⟩
+    · exact .inl e
+    refine .inr ⟨?_, e⟩
+    unfold eligible readSlot at ok
+    split at ok
+    · contradiction
+    · rename_i f hg
+      exact ⟨f, hg⟩
+  · rw [optimize, dite_eq_right h]
+    exact .inl rfl
+
 end Proof
+
+#trjitt_verify_axioms slots
 
 def loopLicmPass : VerifiedPackedPass packedSemantics.runFuel where
   name := "loopLicm"

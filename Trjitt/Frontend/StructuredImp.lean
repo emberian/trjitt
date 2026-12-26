@@ -299,20 +299,47 @@ private def write : List Instr → Nat → PackedIrProg → Except CompileErr Pa
     if i.reaches pc ir.numSlots then write rest (pc + 1) (ir.setSlot pc i.op)
     else .error .branchRange
 
-private def blank (n : Nat) : PackedIrProg :=
-  { version := .v0, cfg := config, entryPc := 0, numSlots := n,
+/-- Seed the targets of backward transfers for forward scans, which
+cannot discover a loop entry in time by reading the latch. Isolating a
+memory effect gives it a one-unit budget test. A short budget then
+requires no dictionary of operations for partial replay of that block. -/
+private def markStarts : List Instr → Nat → BitSet → BitSet
+  | [], _, bs => bs
+  | i :: xs, pc, bs =>
+    let bs' := match i with
+      | .test _ d | .jump d => if d < 0 then bs.set ((pc : Int) + 1 + d).toNat else bs
+      | .act (.load ..) | .act (.store ..) => (bs.set pc).set (pc+1)
+      | _ => bs
+    markStarts xs (pc+1) bs'
+
+@[simp] private theorem markStarts_size (xs : List Instr) (pc : Nat) (bs : BitSet) :
+    (markStarts xs pc bs).bytes.size = bs.bytes.size := by
+  induction xs generalizing pc bs with
+  | nil => rfl
+  | cons i xs ih =>
+    cases i with
+    | act a => cases a <;> simp [markStarts, ih]
+    | test _ d | jump d =>
+      by_cases hd : d < 0 <;> simp [markStarts, hd, ih]
+
+private def blank (cfg : AgaveConfig) (n : Nat) (xs : List Instr) : PackedIrProg :=
+  { version := .v0, cfg, entryPc := 0, numSlots := n,
     slots := zeroByteArray (16 * n), rawText := zeroByteArray (8 * n),
-    leaders := (BitSet.empty n).set 0 }
+    leaders := (markStarts xs 0 (BitSet.empty n)).set 0 }
 
 /-- Build the slab directly. The planner discovers the remaining leaders from
 direct transfers. A displacement must fit before it is narrowed to 16 bits. -/
-def lower (p : Stmt) : Except CompileErr PackedIrProg :=
+def lowerWith (cfg : AgaveConfig) (p : Stmt) : Except CompileErr PackedIrProg :=
   if pressure p > 5 then .error .tooManyTemporaries
   else
     let b := program p
-    if b.size < 2 ^ 23 then write (b.push []) 0 (blank b.size)
+    if b.size < 2 ^ 23 then
+      let xs := b.push []
+      write xs 0 (blank cfg b.size xs)
     else .error .tooManySlots
 
+
+def lower := lowerWith config
 
 /-! ## Placement and well-formedness -/
 
@@ -366,13 +393,14 @@ private structure Header (ir : PackedIrProg) (n : Nat) : Prop where
   wf : PackedIrWf ir
   slots : ir.numSlots = n
   ver : ir.version = .v0
-  cfg : ir.cfg = config
+  cfg : TargetConfigWf ir.cfg
   entry : ir.entryPc = 0
   bits : (n + 7) / 8 ≤ ir.leaders.bytes.size
 
-private theorem blank_header {n : Nat} (hn : 0 < n) : Header (blank n) n := by
-  refine ⟨⟨by simp [blank], by simp [blank], hn, ?_⟩, rfl, rfl, rfl, rfl, by simp [blank]⟩
-  exact BitSet.test_set_self (BitSet.empty n) 0 (by simp; omega)
+private theorem blank_header {cfg : AgaveConfig} (hc : TargetConfigWf cfg) {n : Nat}
+    {xs : List Instr} (hn : 0 < n) : Header (blank cfg n xs) n := by
+  refine ⟨⟨by simp [blank], by simp [blank], hn, ?_⟩, rfl, rfl, hc, rfl, by simp [blank]⟩
+  exact BitSet.test_set_self (markStarts xs 0 (BitSet.empty n)) 0 (by simp; omega)
 
 private theorem Header.set {n : Nat} (h : Header ir n) (i : Instr) :
     Header (ir.setSlot pc i.op) n :=
@@ -399,15 +427,15 @@ private theorem write_spec {n : Nat} {xs : List Instr} {out : PackedIrProg}
         rw [keep q (by omega), PackedIrProg.getSlot_setSlot_ne _ _ _ _ (by omega)]
     · cases w
 
-private theorem lowered (h : lower p = .ok ir) :
+private theorem lowered {cfg : AgaveConfig} (hw : TargetConfigWf cfg) (h : lowerWith cfg p = .ok ir) :
     Header ir (program p).size ∧ Has ir 0 (program p) ∧ (program p).size < 2 ^ 23 := by
-  unfold lower at h
+  unfold lowerWith at h
   split at h
   · cases h
   dsimp only at h
   split at h
   · rename_i small
-    obtain ⟨hdr, place, -⟩ := write_spec (blank_header (by show 0 < (emit p).size + 1; omega))
+    obtain ⟨hdr, place, -⟩ := write_spec (blank_header hw (by show 0 < (emit p).size + 1; omega))
       (by rw [(program p).len, Nat.zero_add]; exact Nat.le_refl _) h
     exact ⟨hdr, place, small⟩
   · cases h
@@ -442,8 +470,8 @@ private theorem Instr.shape (i : Instr) :
 
 /-- All operations have unit stride. In particular every possible leader is
 an operation head, and cold indirect-call decoding is unreachable. -/
-theorem lower_wf (h : lower p = .ok ir) : TargetIrWf ir ∧ Fresh ir := by
-  obtain ⟨H, P, small⟩ := lowered h
+theorem lowerWith_wf {cfg : AgaveConfig} (hw : TargetConfigWf cfg) (h : lowerWith cfg p = .ok ir) : TargetIrWf ir ∧ Fresh ir := by
+  obtain ⟨H, P, small⟩ := lowered hw h
   have atSlot : ∀ q, q < ir.numSlots → ∃ i, Slot ir q i := by
     intro q hq
     exact Placed.atIndex P q (Nat.zero_le _) (by rw [Nat.zero_add, Block.len, ← H.slots]; exact hq)
@@ -456,7 +484,7 @@ theorem lower_wf (h : lower p = .ok ir) : TargetIrWf ir ∧ Fresh ir := by
     rintro ⟨q, r, hq, e⟩
     obtain ⟨i, hi⟩ := atSlot q hq
     exact i.shape.2.2.2.2 r (hi.get.symm.trans e)
-  have cfg : TargetConfigWf ir.cfg := H.cfg.symm ▸ targetConfigWf_forVersion .v0
+  have cfg := H.cfg
   refine ⟨⟨H.wf, ?_, fresh.tails, fun q hq => (fresh q hq).2, ?_,
     fun e => (noIndirect e).elim, fun e => (noIndirect e).elim, ?_,
     by rw [H.slots]; exact small, cfg.noGaps, cfg.callDepth_pos, cfg.callDepth_lt, cfg.frameSize_lt⟩, fresh⟩
@@ -478,6 +506,10 @@ theorem lower_wf (h : lower p = .ok ir) : TargetIrWf ir ∧ Fresh ir := by
       rw [hi.get, i.shape.2.2.2.1] at a
       exact a
 
+theorem lower_wf (h : lower p = .ok ir) : TargetIrWf ir ∧ Fresh ir :=
+  lowerWith_wf (targetConfigWf_forVersion .v0) h
+
+#trjitt_verify_axioms lowerWith_wf
 #trjitt_verify_axioms lower_wf
 
 /-! ## Simulation
@@ -541,7 +573,7 @@ private theorem alu_eq (op : Bin) (imm : Bool) (a b : UInt64) :
 private theorem div_eq (op : Bin) (a b : UInt64) :
     divFaultKind64 op.alu a b = FAULT_DIV_BY_ZERO := by cases op <;> rfl
 
-private theorem action_step (hv : ir.version = .v0) (hc : ir.cfg = config)
+private theorem action_step (hv : ir.version = .v0) (hc : TargetConfigWf ir.cfg)
     (hs : Independent sys) (a : Action) (s : State) (pc : Nat) :
     stepOpView ir sys a.op {vm := s.vm pc} =
       (a.exec (handler sys) s.tick).out pc := by
@@ -552,10 +584,18 @@ private theorem action_step (hv : ir.version = .v0) (hc : ir.cfg = config)
       simp only [Action.exec, Arg.value, State.vm, VmState.getReg, State.read, State.tick]
       split <;> rename_i h <;> rw [h] <;> rfl
   | load w d b off =>
-    simp only [Action.op, stepOpView, hc, Action.exec, State.vm, VmState.getReg, State.read, State.tick]
+    have same : GuestMem.loadWithCfg ir.cfg = GuestMem.loadWithCfg config := by
+      funext m w addr
+      simp [GuestMem.loadWithCfg, hc.noGaps, show config.enableStackFrameGaps = false from rfl]
+    simp only [Action.op, stepOpView, same, loadFaultVm, MemRegion.isStackGapFault, hc.noGaps,
+      Action.exec, State.vm, VmState.getReg, State.read, State.tick]
     split <;> rename_i h <;> rw [h] <;> rfl
   | store w b r off =>
-    simp only [Action.op, stepOpView, hc, Action.exec, State.vm, VmState.getReg, State.read, State.tick]
+    have same : GuestMem.storeWithCfg ir.cfg = GuestMem.storeWithCfg config := by
+      funext m w addr val
+      simp [GuestMem.storeWithCfg, hc.noGaps, show config.enableStackFrameGaps = false from rfl]
+    simp only [Action.op, stepOpView, same, storeFaultVm, MemRegion.isStackGapFault, hc.noGaps,
+      Action.exec, State.vm, VmState.getReg, State.read, State.tick]
     split <;> rename_i h <;> rw [h] <;> rfl
   | callSyscall k =>
     simp only [Action.op, stepOpView, Action.exec]
@@ -565,7 +605,7 @@ private theorem action_step (hv : ir.version = .v0) (hc : ir.cfg = config)
     cases sys k (s.tick.vm 0) <;> rfl
   | ret => rfl
 
-private theorem sim_action (hv : ir.version = .v0) (hc : ir.cfg = config) (hs : Independent sys)
+private theorem sim_action (hv : ir.version = .v0) (hc : TargetConfigWf ir.cfg) (hs : Independent sys)
     {a : Action} (h : Has ir pc (one (.act a))) (s : State) :
     Sim ir sys pc (pc + 1) s (a.eval (handler sys) s) := by
   intro d v post
@@ -637,7 +677,7 @@ private theorem sim_test {g : Guard} {d : Int} {q : Nat}
     · simp only [hg, jump] at e post
       exact Runs.step e (b s.tick c t post)
 
-private theorem sim_expr (hv : ir.version = .v0) (hc : ir.cfg = config) (hs : Independent sys)
+private theorem sim_expr (hv : ir.version = .v0) (hc : TargetConfigWf ir.cfg) (hs : Independent sys)
     (e : Expr) (k : Nat) (h : Has ir pc (e.emit k)) (s : State) :
     Sim ir sys pc (pc + (e.emit k).size) s (e.eval (handler sys) k s) := by
   induction e generalizing pc k s with
@@ -684,7 +724,7 @@ private theorem sim_loop {g : Guard} {a : Block} {body again : State → Flow}
   intro u
   exact (ia ha u).bind fun v => sim_jump jump (by omega) back v
 
-private theorem sim_exec (hv : ir.version = .v0) (hc : ir.cfg = config) (hs : Independent sys)
+private theorem sim_exec (hv : ir.version = .v0) (hc : TargetConfigWf ir.cfg) (hs : Independent sys)
     (fuel : Nat) (p : Stmt) (h : Has ir pc (emit p)) (s : State) :
     Sim ir sys pc (pc + (emit p).size) s (exec (handler sys) fuel p s) := by
   induction fuel generalizing p pc s with
@@ -710,36 +750,49 @@ private theorem sim_exec (hv : ir.version = .v0) (hc : ir.cfg = config) (hs : In
 
 /-- A terminating source run has an exact packed execution. Only its clock
 and halt location are existential. In particular faults and host data agree. -/
-theorem lower_simulates (h : lower p = .ok ir) (hs : Independent sys) {fuel : Nat}
+theorem lowerWith_simulates {cfg : AgaveConfig} (hw : TargetConfigWf cfg)
+    (h : lowerWith cfg p = .ok ir) (hs : Independent sys) {fuel : Nat}
     (run : eval p (handler sys) fuel s = .stop c t) :
     ∃ n loc, packedSemantics.runFuel ir sys n (s.vm 0) = .halt c (t.vm loc) := by
-  obtain ⟨H, P, -⟩ := lowered h
+  obtain ⟨H, P, -⟩ := lowered hw h
   obtain ⟨body, last⟩ := P.parts
   have sim : Sim ir sys 0 (0 + (emit p).size + 1) s (eval p (handler sys) fuel s) :=
     (sim_exec H.ver H.cfg hs fuel p body s).bind fun u => sim_action H.ver H.cfg hs last u
   rw [run] at sim
   exact sim c t ⟨rfl, rfl⟩
 
+theorem lower_simulates (h : lower p = .ok ir) (hs : Independent sys) {fuel : Nat}
+    (run : eval p (handler sys) fuel s = .stop c t) :
+    ∃ n loc, packedSemantics.runFuel ir sys n (s.vm 0) = .halt c (t.vm loc) :=
+  lowerWith_simulates (targetConfigWf_forVersion .v0) h hs run
+
+#trjitt_verify_axioms lowerWith_simulates
 #trjitt_verify_axioms lower_simulates
 
 /-! ## From AST evaluation to a native return -/
 
-def frontend : VerifiedFrontend Stmt State Nat CompileErr where
-  lower := lower
+/-- StructuredImp has no guest function calls. A client can choose a
+compact stack layout. The source and target use contiguous addressing. -/
+def frontendWith (cfg : AgaveConfig) (hw : TargetConfigWf cfg) : VerifiedFrontend Stmt State Nat CompileErr where
+  lower := lowerWith cfg
   initial s := s.vm 0
   result := State.vm
   Starts _ s := 11 ≤ s.regs.size
   Allows := Independent
   Halts p sys n s c t := eval p (handler sys) n s = .stop c t
-  wf := lower_wf
-  entry h hx := ⟨hx, (lowered h).1.entry.symm, rfl⟩
+  wf := lowerWith_wf hw
+  entry h hx := ⟨hx, (lowered hw h).1.entry.symm, rfl⟩
   simulate h _ hs _ run := by
-    obtain ⟨n, loc, e⟩ := lower_simulates h hs run
+    obtain ⟨n, loc, e⟩ := lowerWith_simulates hw h hs run
     exact VerifiedFrontend.Realizes.exactRun (loc := loc) (fuel := n) e
+
+def frontend := frontendWith config (targetConfigWf_forVersion .v0)
+
+#trjitt_verify_axioms frontendWith
 
 open VerifiedFrontend (image X64Ends Arm64Ends)
 
-theorem structuredImp_x64_machine_sound (o : OptPreset) (workers : Nat) (order : Array UInt32)
+theorem structuredImp_x64_machine_sound (o : VerifiedFrontend.Pipeline) (workers : Nat) (order : Array UInt32)
     (h : lower p = .ok ir) (fit : 3 * (image 2 o workers order ir).code.size < 2 ^ 31)
     {site : X64AdequacyBundle.Site} (hsys : TargetSyscallWf sys) (ha : Independent sys)
     (host : X64AdequacyBundle.Host site (image 2 o workers order ir)
@@ -751,7 +804,7 @@ theorem structuredImp_x64_machine_sound (o : OptPreset) (workers : Nat) (order :
   frontend.compile_to_x64_ends (p := p) (x := s) (y := t) (fuel := fuel)
     o workers order h fit hsys ha host hx hm run
 
-theorem structuredImp_arm64_machine_sound (o : OptPreset) (workers : Nat) (order : Array UInt32)
+theorem structuredImp_arm64_machine_sound (o : VerifiedFrontend.Pipeline) (workers : Nat) (order : Array UInt32)
     (h : lower p = .ok ir) (fit : (image 1 o workers order ir).code.size ≠ 0)
     {site : Arm64AdequacyBundle.Arm64Site} (hsys : TargetSyscallWf sys) (ha : Independent sys)
     (host : Arm64AdequacyBundle.Arm64Host site (image 1 o workers order ir)
@@ -763,6 +816,15 @@ theorem structuredImp_arm64_machine_sound (o : OptPreset) (workers : Nat) (order
   frontend.compile_to_arm64_ends (p := p) (x := s) (y := t) (fuel := fuel)
     o workers order h fit hsys ha host hx hm run
 
+theorem structuredImp_rv64_machine_sound (o : VerifiedFrontend.Pipeline)
+    (h : lower p = .ok ir) (fit : (Rv64.emit (o.pass.run ir)).size ≠ 0)
+    (hsys : TargetSyscallWf sys) (ha : Independent sys) (hx : 11 ≤ s.regs.size)
+    {fuel : Nat} (run : eval p (handler sys) fuel s = .stop c t) :
+    ∃ loc, VerifiedFrontend.Rv64Ends (o.pass.run ir) sys (s.vm 0) c (t.vm loc) :=
+  frontend.compileToRv64_ends (p := p) (x := s) (y := t) (fuel := fuel)
+    o h fit hsys ha hx run
+
+#trjitt_verify_axioms structuredImp_rv64_machine_sound
 #trjitt_verify_axioms frontend
 #trjitt_verify_axioms structuredImp_x64_machine_sound
 #trjitt_verify_axioms structuredImp_arm64_machine_sound

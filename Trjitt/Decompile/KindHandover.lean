@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.AxiomGate
 import Trjitt.Decompile.KindWeave
-import Trjitt.Decompile.KindJournal
+import Trjitt.Decompile.KindUndo
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Ir.PackedSem
 
@@ -27,12 +27,12 @@ This module extends merged trace graphs with **verified mid-execution handover l
   empty call stack, exact memory, and exact return data (`MatchesHandover q hs`), so continuing
   `P` from `q` for any fuel `n` equals running `P` from `p₀` for `k + n`.
 * `handover_packed_resume_sound` composes directly with `SlotSpecialize.resumeBase` and
-  `liftVerifiedProgram`, proving that handing over to the compiled native image entered at
+  `liftVerifiedProgram`, proving that handing over to the packed IR image entered at
   `hs.pc` preserves every observable outcome (`OutcomeObsEq`) at every fuel, including every
   out-of-compute and fault boundary.
 * `handover_journal_commit_sound` composes with `KindJournal.Takes`: at a handover cut-point
-  the runtime commits the staged prefix in place (discarding the undo journal with zero rollback),
-  while retaining full account rollback on any earlier `.miss`.
+  `journalMemory` commits the staged prefix in place. On a miss it runs `undoProg` on the
+  dirty memory and restores all account bytes, given the stored journal and undo ABI.
 * `weaveH` / `knitH` / `knitH_follows` provide constructive proof-carrying graph synthesis with
   handover leaves (zero post-hoc re-checking), illustrated by a concrete multi-branch DeFi swap
   witness (`defiSwapProg`).
@@ -785,7 +785,7 @@ theorem FollowsH.sound {S : CallSpec} (hS : Obeys sys S) {G : HGraph} {A : Array
 
 /-! ## 5. Direct composition with compiled `PackedIrProg` resumption & journal commit -/
 
-/-- **Compiled native handover (`handover_packed_resume_sound`).**
+/-- **Packed IR handover (`handover_packed_resume_sound`).**
     Composes `FollowsH.sound` with `liftVerifiedProgram` and `SlotSpecialize.resumeBase`:
     when a handover-enabled trace graph hits `.handover hs`, entering the compiled packed IR
     image `resumeBase (liftVerifiedProgram P) hs.pc` directly at `q` (with `MatchesHandover q hs`)
@@ -811,30 +811,80 @@ theorem handover_packed_resume_sound {S : CallSpec} (hS : Obeys sys S)
   rw [h2, ← hcont e] at h1
   exact h1
 
-/-- **Journal commit vs. rollback (`handover_journal_commit_sound`).**
-    If a prefix ran while logging account writes in an undo journal `Takes L p.mem ps hs.mem`:
-    1. On a verified `.handover hs` cut-point, the host commits `hs.mem` in place (discarding `ps`
-       without executing `undoProg`) and resumes `P` at `hs.pc` with exact state `q.mem = hs.mem`.
-    2. On an earlier `.miss`, `Takes L p.mem ps m` retains full rollback safety: once `ps` is
-       drained (`[]`), all account regions match `p.mem` (`MemRel (OwnAddr L) m' p.mem`). -/
+/-- Run the actual undo image on the journal left by a failed prefix. The logical
+    journal is `hJ.takes`, with zero-address slots filtered out. Keep the byte
+    relation from `undo_all` through the final jump, move and exit. -/
+theorem rollback_journal {Y : Lay} {m₀ m : GuestMem} {es : List (UInt64 × UInt64)}
+    (hY : Y.wf L = true) (h0 : World L m₀) (hJ : Jnl L Y m₀ es m)
+    {u : VmState} (hu : UndoStarts Y m u) :
+    ∃ k z, k ≤ 9 * Y.pairs + 3 ∧ (∀ e, runFuel undoProg sys (k + e) u = .halt .ok z) ∧
+      MemRel (OwnAddr L) z.mem m₀ ∧ SameAccounts z.mem m₀ := by
+  obtain ⟨-, -, -, -, i0, -, -, -, -, -, -, -, -, i9, i10⟩ := undo_code
+  have hW := h0.same hJ.takes.lay
+  have hc := hu.units
+  have g0 : Go sys u 0 0 (fun r => u.regs[r]!) m := ⟨u, .nil u, by simp, hu.pc, hu.size, hu.frames, hu.mem, fun _ _ => rfl⟩
+  obtain ⟨n, R, m', h1, h2, h3, h4, h5⟩ := undo_all hY Y.pairs 0 _ m es g0 hu.regs.1 hu.regs.2
+    ⟨hJ.room, Nat.le_refl _, hJ.held, hJ.free, hJ.away, hJ.takes, hW⟩ (by omega)
+  have t := h2.jccr (by omega) (by decide) (by decide) i0
+  rw [show evalJcc64 .eq (R (1 : Reg).toNat) (R (2 : Reg).toNat) = true by rw [show R (1 : Reg).toNat = Y.jnl from h3, show R (2 : Reg).toNat = Y.jnl from h4]; simp [evalJcc64]] at t
+  obtain ⟨w, s1, s2, s3, s4, s5, s6, -⟩ := t.alu (by omega) (by decide) (by decide) i9 (v := 1) rfl
+  have hpos : 0 < w.cu := by rw [Int64.lt_iff_toInt_lt, s2]; show (0 : Int) < _; omega
+  have e : stepInsn undoProg sys w = .halt .ok { w with cu := w.cu - 1 } := by
+    unfold stepInsn
+    rw [ite_eq_right (not_le_zero hpos), ite_eq_right (slots_ok s3 (by decide)), s3]
+    show (match undoProg.insns[10]! with | none => _ | some i => _) = _
+    rw [i10]
+    dsimp only
+    rw [ite_eq_right (by simp [s5])]
+  refine ⟨n + 1 + 1 + 1, { w with cu := w.cu - 1 }, by omega, fun k => ?_, ?_⟩
+  · rw [Nat.add_assoc, s1.run, Nat.add_comm 1 k, runFuel, e]
+  · change MemRel _ w.mem _ ∧ SameAccounts w.mem _
+    rw [s6]
+    exact ⟨h5, accounts_same (h0.same h5.lay) h5⟩
+
+/-- Account memory selected at the host boundary. A positive outcome commits
+    in place, even with zero undo fuel. Only a miss executes the undo image. -/
+def journalMemory (sys : SyscallHandler) (result : Option HOutcome) (fuel : Nat) (u : VmState) :
+    Option GuestMem :=
+  match result with
+  | some (.handover hs) => some hs.mem
+  | some (.done out) => some out.mem
+  | none =>
+    match runFuel undoProg sys fuel u with
+    | .halt .ok z => some z.mem
+    | _ => none
+
+/-- Commit a handover in place or run the undo image on a miss. Both clauses concern
+    the same invocation. The graph interpreter returns `none` on a miss (including
+    exhaustion) and erases the dirty memory. The host supplies that memory and the
+    physical journal `Jnl`, which includes `Takes` for exactly its live entries. -/
 theorem handover_journal_commit_sound {S : CallSpec} (hS : Obeys sys S)
     {G : HGraph} {A : Array KSt} {F : Nat} (hC : FollowsH P L S G A F)
-    {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F < 2 ^ 62) (hcu : 0 ≤ p.cu.toInt)
-    {hs : HandoverState} {ps : List (UInt64 × UInt64)}
-    (h : hrun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId =
-      some (.handover hs))
-    (hjnl : Takes L p.mem ps hs.mem) :
-    (∃ k q, Steps P sys k p q ∧ MatchesHandover q hs ∧ q.mem = hs.mem ∧
-      SameLay q.mem p.mem ∧
-      (∀ ix, (regionAt q.mem ix).writable = false →
-        (regionAt q.mem ix).data = (regionAt p.mem ix).data) ∧
-      ∀ e, runFuel P sys (k + e) p = runFuel P sys e q) ∧
-    (∀ m', Takes L p.mem [] m' → MemRel (OwnAddr L) m' p.mem) := by
-  obtain ⟨k, q, hsteps, _, hmatch, hcont⟩ := hC.sound hS hp hf hcu h trivial
-  exact ⟨⟨k, q, hsteps, hmatch, hmatch.mem,
+    {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F < 2 ^ 62) (hcu : 0 ≤ p.cu.toInt) :
+    let result := hrun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId
+    (∀ hs ps, result = some (.handover hs) → Takes L p.mem ps hs.mem →
+      ∃ k q, Steps P sys k p q ∧ hs.pc < P.numSlots ∧ MatchesHandover q hs ∧ q.mem = hs.mem ∧
+        (∀ fuel u, journalMemory sys result fuel u = some q.mem) ∧ SameLay q.mem p.mem ∧
+        (∀ ix, (regionAt q.mem ix).writable = false →
+          (regionAt q.mem ix).data = (regionAt p.mem ix).data) ∧
+        ∀ e, runFuel P sys (k + e) p = runFuel P sys e q) ∧
+    (result = none → ∀ Y m_dirty ps u, Y.wf L = true → Jnl L Y p.mem ps m_dirty →
+      UndoStarts Y m_dirty u →
+      ∃ k z, k ≤ 9 * Y.pairs + 3 ∧ (∀ e, runFuel undoProg sys (k + e) u = .halt .ok z) ∧
+        (∀ e, journalMemory sys result (k + e) u = some z.mem) ∧
+        MemRel (OwnAddr L) z.mem p.mem ∧ SameAccounts z.mem p.mem) := by
+  intro result
+  refine ⟨?_, ?_⟩
+  rotate_left
+  · intro missed Y m_dirty ps u hY hJ hu
+    obtain ⟨k, z, bound, run, restored⟩ := rollback_journal (sys := sys) hY hp.world hJ hu
+    exact ⟨k, z, bound, run, fun e => by rw [missed, journalMemory, run e], restored⟩
+  intro hs ps h hjnl
+  obtain ⟨k, q, hsteps, hpc, hmatch, hcont⟩ := hC.sound hS hp hf hcu h trivial
+  exact ⟨k, q, hsteps, hpc, hmatch, hmatch.mem,
+    fun _ _ => by rw [h, journalMemory, hmatch.mem],
     by rw [hmatch.mem]; exact hjnl.lay,
-    by rw [hmatch.mem]; exact hjnl.fixed,
-    hcont⟩, fun _ ht => ht.done⟩
+    by rw [hmatch.mem]; exact hjnl.fixed, hcont⟩
 
 end
 
@@ -1256,6 +1306,7 @@ end Trjitt.Decompile.Kind
 #trjitt_verify_axioms Trjitt.Decompile.Kind.hrun_sound
 #trjitt_verify_axioms Trjitt.Decompile.Kind.FollowsH.sound
 #trjitt_verify_axioms Trjitt.Decompile.Kind.handover_packed_resume_sound
+#trjitt_verify_axioms Trjitt.Decompile.Kind.rollback_journal
 #trjitt_verify_axioms Trjitt.Decompile.Kind.handover_journal_commit_sound
 #trjitt_verify_axioms Trjitt.Decompile.Kind.weaveH_tracks
 #trjitt_verify_axioms Trjitt.Decompile.Kind.knitH_follows

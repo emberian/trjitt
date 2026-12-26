@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindCodeSound
+import Trjitt.Decompile.KindBuild
 import Trjitt.Decompile.KindHandover
 import Trjitt.Decompile.VersionGuardMemo
 import Trjitt.AxiomGate
@@ -7,15 +8,15 @@ import Trjitt.AxiomGate
 /-!
 # Version-stamped entry-guard hoisting and elision for merged trace graphs (`Graph` & `HGraph`)
 
-Even when a synthesized `TrjittKind` skips `kind_facts` (`TRJITT_KIND_FACTS_HOLD`), node 0 of its
-`Graph` / `HGraph` still begins with dominating `.load w (.k addr)` + pure ALU/endian + single-sided
-`.br ... .miss` checks over immutable account-header ranges (`addr ≥ 0x400000000`: owner,
-discriminator, mint, vault pubkeys, account header flags/lengths).
+The builders put a dispatch edge at node 0, sometimes behind bounds checks. Follow
+that edge, using its argument count after trimming, and leave every dispatch check
+in place. Graphs with guards directly at node 0 also work. The selected node must
+be single-entry. A later jump or call continuation could see changed memory.
 
 This module implements and proves machine-checked dual-entry hoisting for BOTH `Graph` and `HGraph`:
 
 1. `PureGuardPrefix`, `stripEntryGuards`, `stripHEntryGuards`:
-   Peels the dominating pure account-input prefix of node 0, collects its exact `(addr, width)`
+   Peels the dominating pure account-input prefix of the selected node, collects its exact `(addr, width)`
    `guardRanges` and `VersionGuardMemo` chunk mask (`chunksIn`), folds 64-bit equality guards
    (`v + c == k`) into constants, and drops dead pure loads, dead pure ALU/endian ops, and all
    elided single-sided `.miss` branches while compactly remapping remaining live variables.
@@ -23,12 +24,12 @@ This module implements and proves machine-checked dual-entry hoisting for BOTH `
    Bridges `VersionGuardMemo.guardMemoOk` (exact version match or `SameHead ∧ Dirtied shift dirty ∧
    (guardChunks &&& dirty) = 0`) directly to `PrefixHolds`.
 3. `prefixHolds_of_gtree_some` & `prefixHolds_of_htree_some`:
-   Any successful full-entry evaluation of node 0 on `m_seen` witnesses `PrefixHolds ver m_seen pf`.
+   Any successful full-entry evaluation of the selected node on `m_seen` witnesses `PrefixHolds ver m_seen pf`.
 4. `stripEntryGuards_cert` & `stripGraph_grun_eq`:
-   Whenever `PrefixHolds ver m pf` holds, executing `G.withNode0 stripped` yields the exact same
-   `grun` result as executing `G`, provided the graph never returns to node 0.
+   Whenever `PrefixHolds ver m pf` holds, executing `G.withEntry r` yields the exact same
+   `grun` result as executing `G`, with no re-entry to either node.
 5. `kindStampedEntry_sound` (`[AxiomGate OK]`):
-   Composes `QFollows.sound` (for lowered sBPF code `Q_st` of `G.withNode0 stripped`),
+   Composes `QFollows.sound` (for lowered sBPF code `Q_st` of `G.withEntry r`),
    `stripGraph_grun_eq`, and `Answers P sys L G F`, proving full `Undoable` + exact `SameEnd`.
 6. `stripHEntryGuards_cert`, `stripHGraph_hrun_eq` & `kindHStampedEntry_sound` (`[AxiomGate OK]`):
    The identical theorem for handover-enabled `HGraph`s (`FollowsH`).
@@ -44,7 +45,7 @@ deriving instance DecidableEq for GTree
 /-- Where account inputs begin in guest virtual memory (`0x400000000`). -/
 abbrev inputBase : UInt64 := 0x400000000
 
-/-- A pure operation in node 0's dominating prefix that depends only on constants and
+/-- A pure operation in the selected node's dominating prefix that depends only on constants and
     fixed-address account-input loads (`addr ≥ 0x400000000`). -/
 inductive PrefixOp where
   | load (w : MemWidth) (addr : UInt64)
@@ -57,7 +58,7 @@ def PrefixOp.toGOp : PrefixOp → GOp
   | .alu w32 imm op a b => .alu w32 imm op a b
   | .endian e a => .endian e a
 
-/-- A single-sided `.miss` branch in node 0's dominating prefix whose condition depends solely on
+/-- A single-sided `.miss` branch in the selected node's dominating prefix whose condition depends solely on
     prefix pure values and constants. `keepYes = true` means the `no` arm was `.miss`. -/
 structure PrefixGuard where
   w32 : Bool
@@ -67,15 +68,15 @@ structure PrefixGuard where
   keepYes : Bool
   deriving DecidableEq, Repr, Inhabited
 
-/-- One step peeled from node 0's entry prefix. -/
+/-- One step peeled from the selected node's entry prefix. -/
 inductive PrefixStep where
   | op (o : PrefixOp)
   | guard (g : PrefixGuard)
   deriving DecidableEq, Repr, Inhabited
 
-/-- The extracted dominating pure-guard prefix of node 0. -/
+/-- The extracted dominating pure-guard prefix of the selected node. -/
 structure PureGuardPrefix where
-  /-- Number of entry parameters `n0 = startSize L`. -/
+  /-- Number of parameters at the guard-bearing node. -/
   n0 : Nat
   /-- Steps in execution order. -/
   steps : List PrefixStep
@@ -529,85 +530,184 @@ def eqsOfPrefix (n0 : Nat) (ps : List PrefixStep) : Array (Option UInt64) :=
       | none => eqs
     | .op _ => eqs
 
-structure StrippedNode0 where
+structure StrippedNode where
   prefix_ : PureGuardPrefix
   eqs : Array (Option UInt64)
   body : GTree
   stripped : GTree
+  deriving DecidableEq
 
-structure StrippedHNode0 where
+structure StrippedHNode where
   prefix_ : PureGuardPrefix
   eqs : Array (Option UInt64)
   body : HTree
   stripped : HTree
+  deriving DecidableEq
 
-def stripEntryGuards (n0 : Nat) (node0 : GTree) : Option StrippedNode0 :=
-  let (ps, body) := peelGPrefix n0 n0 node0
+def stripNodeGuards (n0 : Nat) (node : GTree) : Option StrippedNode :=
+  let (ps, body) := peelGPrefix n0 n0 node
   let hasGuard := ps.any fun | .guard _ => true | .op _ => false
   if !hasGuard then none
   else
     let eqs := eqsOfPrefix n0 ps
     let stripped := rebuildGStripped n0 ps body
-    if gstripCertOk n0 ps eqs node0 body stripped then
+    if gstripCertOk n0 ps eqs node body stripped then
       some ⟨⟨n0, ps⟩, eqs, body, stripped⟩
     else none
 
-def stripHEntryGuards (n0 : Nat) (node0 : HTree) : Option StrippedHNode0 :=
-  let (ps, body) := peelHPrefix n0 n0 node0
+def stripHNodeGuards (n0 : Nat) (node : HTree) : Option StrippedHNode :=
+  let (ps, body) := peelHPrefix n0 n0 node
   let hasGuard := ps.any fun | .guard _ => true | .op _ => false
   if !hasGuard then none
   else
     let eqs := eqsOfPrefix n0 ps
     let stripped := rebuildHStripped n0 ps body
-    if hstripCertOk n0 ps eqs node0 body stripped then
+    if hstripCertOk n0 ps eqs node body stripped then
       some ⟨⟨n0, ps⟩, eqs, body, stripped⟩
     else none
 
-/-- A successful strip supplies exactly the certificate consumed by
-    `stripGraph_grun_eq`, including the arity used by the memoized prefix. -/
-theorem stripEntryGuards_cert {n0 : Nat} {t : GTree} {r : StrippedNode0}
-    (h : stripEntryGuards n0 t = some r) :
+/-- A successful strip certifies the arity and the substitution. -/
+theorem stripNodeGuards_cert {n0 : Nat} {t : GTree} {r : StrippedNode}
+    (h : stripNodeGuards n0 t = some r) :
     r.prefix_.n0 = n0 ∧ gstripCertOk n0 r.prefix_.steps r.eqs t r.body r.stripped = true := by
-  simp only [stripEntryGuards] at h
+  simp only [stripNodeGuards] at h
   split at h
   · cases h
   · split at h
     · cases h; exact ⟨rfl, by assumption⟩
     · cases h
 
-theorem stripHEntryGuards_cert {n0 : Nat} {t : HTree} {r : StrippedHNode0}
-    (h : stripHEntryGuards n0 t = some r) :
+theorem stripHNodeGuards_cert {n0 : Nat} {t : HTree} {r : StrippedHNode}
+    (h : stripHNodeGuards n0 t = some r) :
     r.prefix_.n0 = n0 ∧ hstripCertOk n0 r.prefix_.steps r.eqs t r.body r.stripped = true := by
-  simp only [stripHEntryGuards] at h
+  simp only [stripHNodeGuards] at h
   split at h
   · cases h
   · split at h
     · cases h; exact ⟨rfl, by assumption⟩
     · cases h
 
-def gtreeNoZero : GTree → Bool
-  | .op _ k => gtreeNoZero k
-  | .br _ _ _ _ y n => gtreeNoZero y && gtreeNoZero n
-  | .jump j _ => j != 0
-  | .call _ _ _ j _ => j != 0
+
+/-- The entry index and arity, with the checks preceding its jump left in place. -/
+def GTree.dispatch : GTree → Option (Nat × Nat)
+  | .jump j args => some (j, args.size)
+  | .br _ _ _ _ .miss t => t.dispatch
+  | .br _ _ _ _ t .miss => t.dispatch
+  | _ => none
+
+def HTree.dispatch : HTree → Option (Nat × Nat)
+  | .jump j args => some (j, args.size)
+  | _ => none
+
+/-- After leaving the entry, neither the dispatcher nor the stripped node may
+    be reached again, even as the continuation of a system call. -/
+def away (entry j : Nat) : Bool := j != 0 && j != entry
+
+def GTree.awayFrom (d : Nat) : GTree → Bool
+  | .op _ k => k.awayFrom d
+  | .br _ _ _ _ y n => y.awayFrom d && n.awayFrom d
+  | .jump j _ | .call _ _ _ j _ => away d j
   | .done _ _ | .miss => true
 
-def noJumpToZero (G : Graph) : Bool := G.nodes.all gtreeNoZero
+def Graph.singleEntry (G : Graph) (d : Nat) : Bool :=
+  (List.range G.nodes.size).all fun i =>
+    (i == 0 && d != 0) || (G.nodes.getD i .miss).awayFrom d
 
-def htreeNoZero : HTree → Bool
-  | .op _ k => htreeNoZero k
-  | .br _ _ _ _ y n => htreeNoZero y && htreeNoZero n
-  | .jump j _ => j != 0
-  | .call _ _ _ j _ => j != 0
+structure StrippedEntry extends StrippedNode where
+  index : Nat
+  deriving DecidableEq
+
+def Graph.withEntry (G : Graph) (r : StrippedEntry) : Graph :=
+  ⟨G.nodes.setIfInBounds r.index r.stripped⟩
+
+def stripEntryGuards (n0 : Nat) (G : Graph) : Option StrippedEntry := do
+  let (d, arity) := (G.nodes.getD 0 .miss).dispatch.getD (0, n0)
+  guard (d < G.nodes.size && (d != 0 || arity == n0) && G.singleEntry d)
+  let r ← stripNodeGuards arity (G.nodes.getD d .miss)
+  guard (!r.prefix_.ranges.isEmpty)
+  return ⟨r, d⟩
+
+theorem stripEntryGuards_cert {n0 : Nat} {G : Graph} {r : StrippedEntry}
+    (h : stripEntryGuards n0 G = some r) :
+    r.index < G.nodes.size ∧ G.singleEntry r.index = true ∧
+    ((r.index = 0 ∧ n0 = r.prefix_.n0) ∨
+     (r.index ≠ 0 ∧ (G.nodes.getD 0 .miss).dispatch = some (r.index, r.prefix_.n0))) ∧
+    r.prefix_.ranges ≠ [] ∧
+    gstripCertOk r.prefix_.n0 r.prefix_.steps r.eqs (G.nodes.getD r.index .miss) r.body r.stripped = true := by
+  unfold stripEntryGuards at h
+  generalize hd : (G.nodes.getD 0 .miss).dispatch = o at h
+  cases o with
+  | none =>
+    simp only [Option.getD_none, guard, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨_, hg, v, hv, _, hr, rfl⟩ := h
+    obtain ⟨ha, hc⟩ := stripNodeGuards_cert hv
+    simp at hg hr
+    exact ⟨hg.1, hg.2, .inl ⟨rfl, ha.symm⟩, hr, ha.symm ▸ hc⟩
+  | some q =>
+    obtain ⟨d, arity⟩ := q
+    simp only [Option.getD_some, guard, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨_, hg, v, hv, _, hr, rfl⟩ := h
+    obtain ⟨ha, hc⟩ := stripNodeGuards_cert hv
+    simp at hg hr
+    refine ⟨hg.1, hg.2.2, ?_, hr, ha.symm ▸ hc⟩
+    by_cases hz : d = 0
+    · exact .inl ⟨hz, (hg.2.1.resolve_left (fun ne => ne hz)).symm.trans ha.symm⟩
+    · exact .inr ⟨hz, by simp only [hd, ha]⟩
+
+def HTree.awayFrom (d : Nat) : HTree → Bool
+  | .op _ k => k.awayFrom d
+  | .br _ _ _ _ y n => y.awayFrom d && n.awayFrom d
+  | .jump j _ | .call _ _ _ j _ => away d j
   | .done _ _ | .handover .. | .miss => true
 
-def noHJumpToZero (G : HGraph) : Bool := G.nodes.all htreeNoZero
+def HGraph.singleEntry (G : HGraph) (d : Nat) : Bool :=
+  (List.range G.nodes.size).all fun i =>
+    (i == 0 && d != 0) || (G.nodes.getD i .miss).awayFrom d
 
-def Graph.withNode0 (G : Graph) (stripped : GTree) : Graph :=
-  { G with nodes := G.nodes.setIfInBounds 0 stripped }
+structure StrippedHEntry extends StrippedHNode where
+  index : Nat
+  deriving DecidableEq
 
-def HGraph.withNode0 (G : HGraph) (stripped : HTree) : HGraph :=
-  { G with nodes := G.nodes.setIfInBounds 0 stripped }
+def HGraph.withEntry (G : HGraph) (r : StrippedHEntry) : HGraph :=
+  ⟨G.nodes.setIfInBounds r.index r.stripped⟩
+
+def stripHEntryGuards (n0 : Nat) (G : HGraph) : Option StrippedHEntry := do
+  let (d, arity) := (G.nodes.getD 0 .miss).dispatch.getD (0, n0)
+  guard (d < G.nodes.size && (d != 0 || arity == n0) && G.singleEntry d)
+  let r ← stripHNodeGuards arity (G.nodes.getD d .miss)
+  guard (!r.prefix_.ranges.isEmpty)
+  return ⟨r, d⟩
+
+theorem stripHEntryGuards_cert {n0 : Nat} {G : HGraph} {r : StrippedHEntry}
+    (h : stripHEntryGuards n0 G = some r) :
+    r.index < G.nodes.size ∧ G.singleEntry r.index = true ∧
+    ((r.index = 0 ∧ n0 = r.prefix_.n0) ∨
+     (r.index ≠ 0 ∧ (G.nodes.getD 0 .miss).dispatch = some (r.index, r.prefix_.n0))) ∧
+    r.prefix_.ranges ≠ [] ∧
+    hstripCertOk r.prefix_.n0 r.prefix_.steps r.eqs (G.nodes.getD r.index .miss) r.body r.stripped = true := by
+  unfold stripHEntryGuards at h
+  generalize hd : (G.nodes.getD 0 .miss).dispatch = o at h
+  cases o with
+  | none =>
+    simp only [Option.getD_none, guard, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨_, hg, v, hv, _, hr, rfl⟩ := h
+    obtain ⟨ha, hc⟩ := stripHNodeGuards_cert hv
+    simp at hg hr
+    exact ⟨hg.1, hg.2, .inl ⟨rfl, ha.symm⟩, hr, ha.symm ▸ hc⟩
+  | some q =>
+    obtain ⟨d, arity⟩ := q
+    simp only [Option.getD_some, guard, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨_, hg, v, hv, _, hr, rfl⟩ := h
+    obtain ⟨ha, hc⟩ := stripHNodeGuards_cert hv
+    simp at hg hr
+    refine ⟨hg.1, hg.2.2, ?_, hr, ha.symm ▸ hc⟩
+    by_cases hz : d = 0
+    · exact .inl ⟨hz, (hg.2.1.resolve_left (fun ne => ne hz)).symm.trans ha.symm⟩
+    · exact .inr ⟨hz, by simp only [hd, ha]⟩
 
 /-! ## 4. Soundness proofs -/
 
@@ -1058,7 +1158,7 @@ private theorem htreeHasPrefix_eval (ver : Version) (m : GuestMem) (ρ : Vals) :
   | .guard _ :: _, .op .., _, _, _, hp, _ | .guard _ :: _, .jump .., _, _, _, hp, _ | .guard _ :: _, .done .., _, _, _, hp, _ | .guard _ :: _, .call .., _, _, _, hp, _ | .guard _ :: _, .handover .., _, _, _, hp, _ | .guard _ :: _, .miss, _, _, _, hp, _ =>
     by cases hp
 
-/-- **Witness from a full-entry run**: if `gtree` on node 0 returns `some res`, then `PrefixHolds`
+/-- **Witness from a full-entry run**: if `gtree` on the selected node returns `some res`, then `PrefixHolds`
     holds on `m`. -/
 theorem prefixHolds_of_gtree_some {ver : Version} {m : GuestMem} {ρ : Vals}
     {ps : List PrefixStep} {orig body : GTree} {res : Res}
@@ -1118,7 +1218,7 @@ theorem prefixHolds_of_gtree_some {ver : Version} {m : GuestMem} {ρ : Vals}
         | _ => cases hp
   exact go ps orig #[] (by simpa using hp) (by simpa using ht)
 
-/-- **Witness from a full-entry `HGraph` run**: if `htree` on node 0 returns `some res`, then
+/-- **Witness from a full-entry `HGraph` run**: if `htree` on the selected node returns `some res`, then
     `PrefixHolds` holds on `m`. -/
 theorem prefixHolds_of_htree_some {ver : Version} {m : GuestMem} {ρ : Vals}
     {ps : List PrefixStep} {orig body : HTree} {res : HRes}
@@ -1624,57 +1724,274 @@ private theorem envRel_init (ρ : Vals) :
 
 /-! ## 7. Graph-level & `HGraph`-level equivalence (`grun` & `hrun`) -/
 
-private theorem gtreeNoZero_res {ver : Version} :
+
+private theorem GTree.dispatch_sound {t : GTree} {d a : Nat}
+    (hd : t.dispatch = some (d, a)) (ver : Version) (ρ : Vals) (m : GuestMem) :
+    gtree ver t ρ m = none ∨ ∃ vs : Vals, vs.size = a ∧ gtree ver t ρ m = some (.jump d vs m) := by
+  induction t with
+  | jump j args =>
+    simp only [GTree.dispatch, Option.some.injEq, Prod.mk.injEq] at hd
+    obtain ⟨rfl, rfl⟩ := hd
+    exact .inr ⟨_, Array.size_map, rfl⟩
+  | br w c x y l r ihl ihr =>
+    simp only [gtree]
+    by_cases hl : l = .miss
+    · subst l
+      rw [GTree.dispatch] at hd
+      split
+      · exact .inl rfl
+      · exact ihr hd
+    by_cases hr : r = .miss
+    · subst r
+      rw [GTree.dispatch] at hd <;> try exact hl
+      split
+      · exact ihl hd
+      · exact .inl rfl
+    · unfold GTree.dispatch at hd
+      split at hd <;> grind
+  | _ => cases hd
+
+private theorem gtree_away {ver : Version} {d : Nat} :
     ∀ {t : GTree} {ρ : Vals} {m : GuestMem} {res : Res},
-      gtreeNoZero t = true → gtree ver t ρ m = some res →
+      t.awayFrom d = true → gtree ver t ρ m = some res →
       match res with
-      | .jump j _ _ => j ≠ 0
-      | .call _ _ _ j _ _ _ => j ≠ 0
+      | .jump j _ _ => away d j = true
+      | .call _ _ _ j _ _ _ => away d j = true
       | .done .. => True
   | .op o k, ρ, m, res, hnz, ht => by
-    simp only [gtreeNoZero] at hnz
+    simp only [GTree.awayFrom] at hnz
     simp only [gtree, Option.bind_eq_some_iff] at ht
     obtain ⟨q, _, hk⟩ := ht
-    exact gtreeNoZero_res hnz hk
+    exact gtree_away hnz hk
   | .br w32 c a b y n, ρ, m, res, hnz, ht => by
-    simp only [gtreeNoZero, Bool.and_eq_true] at hnz
+    simp only [GTree.awayFrom, Bool.and_eq_true] at hnz
     simp only [gtree] at ht
     split at ht
-    · exact gtreeNoZero_res hnz.1 ht
-    · exact gtreeNoZero_res hnz.2 ht
+    · exact gtree_away hnz.1 ht
+    · exact gtree_away hnz.2 ht
   | .jump j args, ρ, m, res, hnz, ht => by
-    simp only [gtreeNoZero, bne_iff_ne] at hnz
+    simp only [GTree.awayFrom] at hnz
     simp only [gtree, Option.some.injEq] at ht; subst ht; exact hnz
   | .call h regs u j args, ρ, m, res, hnz, ht => by
-    simp only [gtreeNoZero, bne_iff_ne] at hnz
+    simp only [GTree.awayFrom] at hnz
     simp only [gtree, Option.some.injEq] at ht; subst ht; exact hnz
   | .done r u, ρ, m, res, _, ht => by
     simp only [gtree, Option.some.injEq] at ht; subst ht; trivial
   | .miss, _, _, _, _, ht => by simp [gtree] at ht
 
-private theorem htreeNoZero_res {ver : Version} :
+private theorem Graph.away_get {G : Graph} {d i : Nat} (h : G.singleEntry d = true)
+    (hi : i ≠ 0 ∨ d = 0) : (G.nodes.getD i .miss).awayFrom d = true := by
+  by_cases hl : i < G.nodes.size
+  · have e := List.all_eq_true.mp h i (List.mem_range.mpr hl)
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at e
+    exact e.resolve_left fun ⟨e, h⟩ => h (hi.resolve_left (fun ne => ne e))
+  · simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_of_not_lt hl), GTree.awayFrom]
+
+private theorem gseg_away {ver : Version} {G : Graph} {r : StrippedEntry}
+    (hs : G.singleEntry r.index = true) :
+    ∀ (f i : Nat) (ρ : Vals) (m : GuestMem), away r.index i = true →
+      gseg ver (G.withEntry r) f i ρ m = gseg ver G f i ρ m ∧
+      ∀ h regs u j args vs m', gseg ver G f i ρ m = some (.call h regs u j args vs m') → away r.index j = true
+  | 0, _, _, _, _ => ⟨rfl, by intros; contradiction⟩
+  | f + 1, i, ρ, m, hi => by
+    simp only [away, Bool.and_eq_true, bne_iff_ne] at hi
+    have hnd : (G.withEntry r).nodes.getD i .miss = G.nodes.getD i .miss := by
+      simp [Graph.withEntry, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds_ne hi.2.symm]
+    unfold gseg
+    rw [hnd]
+    cases ht : gtree ver (G.nodes.getD i .miss) ρ m with
+    | none => exact ⟨rfl, by intros; contradiction⟩
+    | some res =>
+      have ha := gtree_away (Graph.away_get hs (.inl hi.1)) ht
+      cases res with
+      | jump j vs m' => exact gseg_away hs f j vs m' ha
+      | call _ _ _ _ _ _ _ =>
+        refine ⟨rfl, fun _ _ _ _ _ _ _ he => ?_⟩
+        cases he
+        exact ha
+      | _ => exact ⟨rfl, fun _ _ _ _ _ _ _ e => by cases e⟩
+
+private theorem grun_away {ver : Version} {sys : SyscallHandler} {G : Graph} {r : StrippedEntry}
+    (hs : G.singleEntry r.index = true) :
+    ∀ (f n j : Nat) (ρ : Vals) (m : GuestMem) (rd rp : ByteArray), away r.index j = true →
+      grun ver sys (G.withEntry r) f n j ρ m rd rp = grun ver sys G f n j ρ m rd rp
+  | _, 0, _, _, _, _, _, _ => rfl
+  | f, n + 1, j, ρ, m, rd, rp, hj => by
+    unfold grun
+    obtain ⟨e, ec⟩ := gseg_away (ver := ver) (r := r) hs f j ρ m hj
+    rw [e]
+    cases ht : gseg ver G f j ρ m with
+    | none => rfl
+    | some res =>
+      cases res with
+      | call _ _ _ _ _ _ _ =>
+        dsimp only
+        split
+        · split
+          · exact grun_away hs f n _ _ _ _ _ (ec _ _ _ _ _ _ _ ht)
+          · rfl
+        · rfl
+      | _ => rfl
+
+/-- The stub consumes exactly one node on both paths. A failed bound or
+    exhausted fuel is represented by a zero-fuel segment on both sides. -/
+private theorem gseg_dispatch {G : Graph} {r : StrippedEntry} (ver : Version) (f : Nat) (ρ : Vals) (m : GuestMem)
+    (hd : (r.index = 0 ∧ ρ.size = r.prefix_.n0) ∨
+      (r.index ≠ 0 ∧ (G.nodes.getD 0 .miss).dispatch = some (r.index, r.prefix_.n0))) :
+    ∃ (k : Nat) (vs : Vals), vs.size = r.prefix_.n0 ∧
+      gseg ver G f 0 ρ m = gseg ver G k r.index vs m ∧
+      gseg ver (G.withEntry r) f 0 ρ m = gseg ver (G.withEntry r) k r.index vs m := by
+  rcases hd with ⟨hz, ha⟩ | ⟨hz, hd⟩
+  · exact ⟨f, ρ, ha, by rw [hz], by rw [hz]⟩
+  have hnd : (G.withEntry r).nodes.getD 0 .miss = G.nodes.getD 0 .miss := by
+    simp [Graph.withEntry, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds_ne hz]
+  cases f with
+  | zero => exact ⟨0, Array.replicate _ 0, Array.size_replicate, rfl, rfl⟩
+  | succ f =>
+    rcases GTree.dispatch_sound hd ver ρ m with he | ⟨vs, ha, he⟩
+    · exact ⟨0, Array.replicate _ 0, Array.size_replicate, by simp only [gseg, he], by simp only [gseg, hnd, he]⟩
+    · exact ⟨f, vs, ha, by simp only [gseg, he], by simp only [gseg, hnd, he]⟩
+
+/-- Full entry success certifies the prefix on the original memory, including
+    when the selected node is behind the initial edge. -/
+theorem prefixHolds_of_grun {G : Graph} {r : StrippedEntry} {ver : Version} {sys : SyscallHandler}
+    {f n : Nat} {ρ : Vals} {m : GuestMem} {rd rp : ByteArray} {out : Outcome}
+    (hc : stripEntryGuards ρ.size G = some r)
+    (h : grun ver sys G f n 0 ρ m rd rp = some out) : PrefixHolds ver m r.prefix_ := by
+  obtain ⟨_, _, hd, _, hcert⟩ := stripEntryGuards_cert hc
+  obtain ⟨k, vs, ha, he, _⟩ := gseg_dispatch ver f ρ m hd
+  cases n with
+  | zero => cases h
+  | succ n =>
+    unfold grun at h
+    rw [he] at h
+    cases k with
+    | zero => cases h
+    | succ k =>
+      unfold gseg at h
+      cases ht : gtree ver (G.nodes.getD r.index .miss) vs m with
+      | none => rw [ht] at h; cases h
+      | some res =>
+        simp only [gstripCertOk, Bool.and_eq_true] at hcert
+        have e := prefixHolds_of_gtree_some (ps := r.prefix_.steps) (body := r.body)
+          (by rw [ha]; exact hcert.1.1) ht
+        rw [ha] at e
+        exact e
+
+/-- A stamp hit changes neither the result nor the fuel budget. -/
+theorem stripGraph_grun_eq {ver : Version} {sys : SyscallHandler} {G : Graph}
+    {r : StrippedEntry} {f n : Nat} {ρ : Vals} {m : GuestMem} {rd rp : ByteArray}
+    (hc : stripEntryGuards ρ.size G = some r) (hp : PrefixHolds ver m r.prefix_) :
+    grun ver sys (G.withEntry r) f n 0 ρ m rd rp = grun ver sys G f n 0 ρ m rd rp := by
+  obtain ⟨hpos, hnz, hd, _, hcert⟩ := stripEntryGuards_cert hc
+  obtain ⟨k, vs, ha, he, he'⟩ := gseg_dispatch ver f ρ m hd
+  cases n with
+  | zero => rfl
+  | succ n =>
+    unfold grun
+    rw [he, he']
+    cases k with
+    | zero => rfl
+    | succ k =>
+      let ps := r.prefix_.steps
+      let eqs := r.eqs
+      let body := r.body
+      let stripped := r.stripped
+      have hpf : PrefixHolds ver m ⟨vs.size, ps⟩ := by rw [ha]; exact hp
+      rw [← ha] at hcert
+      simp only [gstripCertOk, Bool.and_eq_true] at hcert
+      obtain ⟨⟨hpref, heqj⟩, hwalk⟩ := hcert
+      obtain ⟨valsEnd, hvals⟩ := Option.isSome_iff_exists.mp hpf
+      have hsc := gtreeHasPrefix_scoped hpref
+      have heqVal : ∀ i c, eqs.getD i none = some c → vs.size ≤ i ∧ valsEnd.getD (i - vs.size) 0 = c :=
+        fun i c hi => eqsJustified_val hsc heqj hvals hi
+      have hpref0 : gtreeHasPrefix vs.size (vs.size + (#[] : Vals).size) ps (G.nodes.getD r.index .miss) body = true := by
+        simpa only [Array.size_empty, Nat.add_zero] using hpref
+      have hrel := gstripWalk_sound ver m vs heqVal rfl (vals := #[]) hwalk (by simpa using envRel_init vs) hvals (G.nodes.getD r.index .miss) hpref0
+      have hev0 := gtreeHasPrefix_eval ver m vs (vals := #[]) hpref0 hvals
+      simp only [Array.append_empty] at hev0
+      rw [← hev0] at hrel
+      have hnode : (G.withEntry r).nodes.getD r.index .miss = stripped := by
+        simp [Graph.withEntry, Array.getD_eq_getD_getElem?, hpos, stripped]
+      have hnz0 := Graph.away_get (i := r.index) hnz (Classical.em _ |>.symm)
+      unfold gseg
+      rw [hnode]
+      cases ht1 : gtree ver (G.nodes.getD r.index .miss) vs m with
+      | none =>
+        rw [ht1] at hrel
+        cases ht2 : gtree ver stripped vs m with
+        | none => rfl
+        | some _ => rw [ht2] at hrel; exact hrel.elim
+      | some res1 =>
+        rw [ht1] at hrel
+        cases ht2 : gtree ver stripped vs m with
+        | none => rw [ht2] at hrel; cases res1 <;> exact hrel.elim
+        | some res2 =>
+          rw [ht2] at hrel
+          have hres_nz := gtree_away hnz0 ht1
+          cases res1 <;> cases res2
+          all_goals first | exact hrel.elim | skip
+          · obtain ⟨rfl, rfl, rfl⟩ := hrel
+            dsimp only
+            obtain ⟨es, ec⟩ := gseg_away (ver := ver) (r := r) hnz k _ _ _ hres_nz
+            rw [es]
+            cases hs : gseg ver G k _ _ _ with
+            | none => rfl
+            | some r =>
+              cases r with
+              | jump _ _ _ => rfl
+              | done _ _ _ => rfl
+              | call h regs u j' args ρ' m' =>
+                have hj' := ec _ _ _ _ _ _ _ hs
+                dsimp only
+                split
+                · split
+                  · exact grun_away hnz f n j' _ _ _ _ hj'
+                  · rfl
+                · rfl
+          · obtain ⟨rfl, rfl, rfl⟩ := hrel; rfl
+          · obtain ⟨rfl, rfl, rfl, rfl, rfl, hargs⟩ := hrel
+            dsimp only
+            split
+            · split
+              · rw [hargs]
+                exact grun_away hnz f n _ _ _ _ _ hres_nz
+              · rfl
+            · rfl
+
+private theorem HTree.dispatch_sound {t : HTree} {d a : Nat}
+    (hd : t.dispatch = some (d, a)) (ver : Version) (ρ : Vals) (m : GuestMem) :
+    htree ver t ρ m = none ∨ ∃ vs : Vals, vs.size = a ∧ htree ver t ρ m = some (.jump d vs m) := by
+  cases t with
+  | jump j args =>
+    simp only [HTree.dispatch, Option.some.injEq, Prod.mk.injEq] at hd
+    obtain ⟨rfl, rfl⟩ := hd
+    exact .inr ⟨_, Array.size_map, rfl⟩
+  | _ => cases hd
+
+private theorem htree_away {ver : Version} {d : Nat} :
     ∀ {t : HTree} {ρ : Vals} {m : GuestMem} {res : HRes},
-      htreeNoZero t = true → htree ver t ρ m = some res →
+      t.awayFrom d = true → htree ver t ρ m = some res →
       match res with
-      | .jump j _ _ => j ≠ 0
-      | .call _ _ _ j _ _ _ => j ≠ 0
+      | .jump j _ _ => away d j = true
+      | .call _ _ _ j _ _ _ => away d j = true
       | .done .. | .handover .. => True
   | .op o k, ρ, m, res, hnz, ht => by
-    simp only [htreeNoZero] at hnz
+    simp only [HTree.awayFrom] at hnz
     simp only [htree, Option.bind_eq_some_iff] at ht
     obtain ⟨q, _, hk⟩ := ht
-    exact htreeNoZero_res hnz hk
+    exact htree_away hnz hk
   | .br w32 c a b y n, ρ, m, res, hnz, ht => by
-    simp only [htreeNoZero, Bool.and_eq_true] at hnz
+    simp only [HTree.awayFrom, Bool.and_eq_true] at hnz
     simp only [htree] at ht
     split at ht
-    · exact htreeNoZero_res hnz.1 ht
-    · exact htreeNoZero_res hnz.2 ht
+    · exact htree_away hnz.1 ht
+    · exact htree_away hnz.2 ht
   | .jump j args, ρ, m, res, hnz, ht => by
-    simp only [htreeNoZero, bne_iff_ne] at hnz
+    simp only [HTree.awayFrom] at hnz
     simp only [htree, Option.some.injEq] at ht; subst ht; exact hnz
   | .call h regs u j args, ρ, m, res, hnz, ht => by
-    simp only [htreeNoZero, bne_iff_ne] at hnz
+    simp only [HTree.awayFrom] at hnz
     simp only [htree, Option.some.injEq] at ht; subst ht; exact hnz
   | .done r u, ρ, m, res, _, ht => by
     simp only [htree, Option.some.injEq] at ht; subst ht; trivial
@@ -1682,318 +1999,163 @@ private theorem htreeNoZero_res {ver : Version} :
     simp only [htree, Option.some.injEq] at ht; subst ht; trivial
   | .miss, _, _, _, _, ht => by simp [htree] at ht
 
-private theorem gseg_ne_zero {ver : Version} {G : Graph} {stripped : GTree}
-    (hnz : noJumpToZero G = true) :
-    ∀ (f j : Nat) (ρ : Vals) (m : GuestMem), j ≠ 0 →
-      gseg ver (G.withNode0 stripped) f j ρ m = gseg ver G f j ρ m
-  | 0, _, _, _, _ => rfl
-  | f + 1, j, ρ, m, hj => by
-    have hnd : (G.withNode0 stripped).nodes.getD j .miss = G.nodes.getD j .miss := by
-      simp [Graph.withNode0, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds_ne (Ne.symm hj)]
-    unfold gseg
-    rw [hnd]
-    cases ht : gtree ver (G.nodes.getD j .miss) ρ m with
-    | none => rfl
-    | some res =>
-      cases res with
-      | done _ _ _ => rfl
-      | call _ _ _ _ _ _ _ => rfl
-      | jump j' ρ' m' =>
-        have hj' : j' ≠ 0 := by
-          by_cases hlt : j < G.nodes.size
-          · have hg : G.nodes.getD j .miss = G.nodes[j] := by simp [Array.getD_eq_getD_getElem?, hlt]
-            rw [hg] at ht
-            exact gtreeNoZero_res (Array.all_eq_true'.mp hnz _ (Array.getElem_mem hlt)) ht
-          · have hg : G.nodes.getD j .miss = .miss := by simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : G.nodes.size ≤ j)]
-            rw [hg] at ht; simp [gtree] at ht
-        exact gseg_ne_zero hnz f j' ρ' m' hj'
+private theorem HGraph.away_get {G : HGraph} {d i : Nat} (h : G.singleEntry d = true)
+    (hi : i ≠ 0 ∨ d = 0) : (G.nodes.getD i .miss).awayFrom d = true := by
+  by_cases hl : i < G.nodes.size
+  · have e := List.all_eq_true.mp h i (List.mem_range.mpr hl)
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at e
+    exact e.resolve_left fun ⟨e, h⟩ => h (hi.resolve_left (fun ne => ne e))
+  · simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_of_not_lt hl), HTree.awayFrom]
 
-private theorem grun_ne_zero {ver : Version} {sys : SyscallHandler} {G : Graph} {stripped : GTree}
-    (hnz : noJumpToZero G = true) :
-    ∀ (f n j : Nat) (ρ : Vals) (m : GuestMem) (rd rp : ByteArray), j ≠ 0 →
-      grun ver sys (G.withNode0 stripped) f n j ρ m rd rp = grun ver sys G f n j ρ m rd rp
-  | _, 0, _, _, _, _, _, _ => rfl
-  | f, n + 1, j, ρ, m, rd, rp, hj => by
-    unfold grun
-    rw [gseg_ne_zero hnz f j ρ m hj]
-    cases hs : gseg ver G f j ρ m with
-    | none => rfl
-    | some res =>
-      cases res with
-      | jump _ _ _ => rfl
-      | done _ _ _ => rfl
-      | call h regs u j' args ρ' m' =>
-        have hj' : j' ≠ 0 := by
-          have rec_nz : ∀ (k i : Nat) (ρ0 : Vals) (m0 : GuestMem),
-              gseg ver G k i ρ0 m0 = some (.call h regs u j' args ρ' m') → j' ≠ 0 := by
-            intro k
-            induction k with
-            | zero => intro _ _ _ hs0; simp [gseg] at hs0
-            | succ k ih =>
-              intro i ρ0 m0 hs0
-              unfold gseg at hs0
-              cases ht : gtree ver (G.nodes.getD i .miss) ρ0 m0 with
-              | none => rw [ht] at hs0; cases hs0
-              | some r =>
-                rw [ht] at hs0
-                cases r with
-                | jump i' ρ1 m1 => exact ih i' ρ1 m1 hs0
-                | done _ _ _ => cases hs0
-                | call h0 rs0 u0 j0 a0 ρ1 m1 =>
-                  cases hs0
-                  by_cases hlt : i < G.nodes.size
-                  · have hg : G.nodes.getD i .miss = G.nodes[i] := by simp [Array.getD_eq_getD_getElem?, hlt]
-                    rw [hg] at ht
-                    exact gtreeNoZero_res (Array.all_eq_true'.mp hnz _ (Array.getElem_mem hlt)) ht
-                  · have hg : G.nodes.getD i .miss = .miss := by simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : G.nodes.size ≤ i)]
-                    rw [hg] at ht; simp [gtree] at ht
-          exact rec_nz f j ρ m hs
-        dsimp only
-        split
-        · split
-          · exact grun_ne_zero hnz f n j' _ _ _ _ hj'
-          · rfl
-        · rfl
-
-private theorem hseg_ne_zero {ver : Version} {G : HGraph} {stripped : HTree}
-    (hnz : noHJumpToZero G = true) :
-    ∀ (f j : Nat) (ρ : Vals) (m : GuestMem), j ≠ 0 →
-      hseg ver (G.withNode0 stripped) f j ρ m = hseg ver G f j ρ m
-  | 0, _, _, _, _ => rfl
-  | f + 1, j, ρ, m, hj => by
-    have hnd : (G.withNode0 stripped).nodes.getD j .miss = G.nodes.getD j .miss := by
-      simp [HGraph.withNode0, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds_ne (Ne.symm hj)]
+private theorem hseg_away {ver : Version} {G : HGraph} {r : StrippedHEntry}
+    (hs : G.singleEntry r.index = true) :
+    ∀ (f i : Nat) (ρ : Vals) (m : GuestMem), away r.index i = true →
+      hseg ver (G.withEntry r) f i ρ m = hseg ver G f i ρ m ∧
+      ∀ h regs u j args vs m', hseg ver G f i ρ m = some (.call h regs u j args vs m') → away r.index j = true
+  | 0, _, _, _, _ => ⟨rfl, by intros; contradiction⟩
+  | f + 1, i, ρ, m, hi => by
+    simp only [away, Bool.and_eq_true, bne_iff_ne] at hi
+    have hnd : (G.withEntry r).nodes.getD i .miss = G.nodes.getD i .miss := by
+      simp [HGraph.withEntry, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds_ne hi.2.symm]
     unfold hseg
     rw [hnd]
-    cases ht : htree ver (G.nodes.getD j .miss) ρ m with
-    | none => rfl
+    cases ht : htree ver (G.nodes.getD i .miss) ρ m with
+    | none => exact ⟨rfl, by intros; contradiction⟩
     | some res =>
+      have ha := htree_away (HGraph.away_get hs (.inl hi.1)) ht
       cases res with
-      | done _ _ _ => rfl
-      | call _ _ _ _ _ _ _ => rfl
-      | handover _ _ _ _ => rfl
-      | jump j' ρ' m' =>
-        have hj' : j' ≠ 0 := by
-          by_cases hlt : j < G.nodes.size
-          · have hg : G.nodes.getD j .miss = G.nodes[j] := by simp [Array.getD_eq_getD_getElem?, hlt]
-            rw [hg] at ht
-            exact htreeNoZero_res (Array.all_eq_true'.mp hnz _ (Array.getElem_mem hlt)) ht
-          · have hg : G.nodes.getD j .miss = .miss := by simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : G.nodes.size ≤ j)]
-            rw [hg] at ht; simp [htree] at ht
-        exact hseg_ne_zero hnz f j' ρ' m' hj'
+      | jump j vs m' => exact hseg_away hs f j vs m' ha
+      | call _ _ _ _ _ _ _ =>
+        refine ⟨rfl, fun _ _ _ _ _ _ _ he => ?_⟩
+        cases he
+        exact ha
+      | _ => exact ⟨rfl, fun _ _ _ _ _ _ _ e => by cases e⟩
 
-private theorem hrun_ne_zero {ver : Version} {sys : SyscallHandler} {G : HGraph} {stripped : HTree}
-    (hnz : noHJumpToZero G = true) :
-    ∀ (f n j : Nat) (ρ : Vals) (m : GuestMem) (rd rp : ByteArray), j ≠ 0 →
-      hrun ver sys (G.withNode0 stripped) f n j ρ m rd rp = hrun ver sys G f n j ρ m rd rp
+private theorem hrun_away {ver : Version} {sys : SyscallHandler} {G : HGraph} {r : StrippedHEntry}
+    (hs : G.singleEntry r.index = true) :
+    ∀ (f n j : Nat) (ρ : Vals) (m : GuestMem) (rd rp : ByteArray), away r.index j = true →
+      hrun ver sys (G.withEntry r) f n j ρ m rd rp = hrun ver sys G f n j ρ m rd rp
   | _, 0, _, _, _, _, _, _ => rfl
   | f, n + 1, j, ρ, m, rd, rp, hj => by
     unfold hrun
-    rw [hseg_ne_zero hnz f j ρ m hj]
-    cases hs : hseg ver G f j ρ m with
+    obtain ⟨e, ec⟩ := hseg_away (ver := ver) (r := r) hs f j ρ m hj
+    rw [e]
+    cases ht : hseg ver G f j ρ m with
     | none => rfl
     | some res =>
       cases res with
-      | jump _ _ _ => rfl
-      | done _ _ _ => rfl
-      | handover _ _ _ _ => rfl
-      | call h regs u j' args ρ' m' =>
-        have hj' : j' ≠ 0 := by
-          have rec_nz : ∀ (k i : Nat) (ρ0 : Vals) (m0 : GuestMem),
-              hseg ver G k i ρ0 m0 = some (.call h regs u j' args ρ' m') → j' ≠ 0 := by
-            intro k
-            induction k with
-            | zero => intro _ _ _ hs0; simp [hseg] at hs0
-            | succ k ih =>
-              intro i ρ0 m0 hs0
-              unfold hseg at hs0
-              cases ht : htree ver (G.nodes.getD i .miss) ρ0 m0 with
-              | none => rw [ht] at hs0; cases hs0
-              | some r =>
-                rw [ht] at hs0
-                cases r with
-                | jump i' ρ1 m1 => exact ih i' ρ1 m1 hs0
-                | done _ _ _ => cases hs0
-                | handover _ _ _ _ => cases hs0
-                | call h0 rs0 u0 j0 a0 ρ1 m1 =>
-                  cases hs0
-                  by_cases hlt : i < G.nodes.size
-                  · have hg : G.nodes.getD i .miss = G.nodes[i] := by simp [Array.getD_eq_getD_getElem?, hlt]
-                    rw [hg] at ht
-                    exact htreeNoZero_res (Array.all_eq_true'.mp hnz _ (Array.getElem_mem hlt)) ht
-                  · have hg : G.nodes.getD i .miss = .miss := by simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : G.nodes.size ≤ i)]
-                    rw [hg] at ht; simp [htree] at ht
-          exact rec_nz f j ρ m hs
+      | call _ _ _ _ _ _ _ =>
         dsimp only
         split
         · split
-          · exact hrun_ne_zero hnz f n j' _ _ _ _ hj'
+          · exact hrun_away hs f n _ _ _ _ _ (ec _ _ _ _ _ _ _ ht)
           · rfl
         · rfl
+      | _ => rfl
 
-/-- **Graph equivalence under `PrefixHolds`**: when node 0's pure guard prefix holds on `m` and no
-    node jumps back to 0, running `G.withNode0 stripped` produces the exact same `grun` outcome as `G`. -/
-theorem stripGraph_grun_eq {ver : Version} {sys : SyscallHandler} {G : Graph}
-    {ps : List PrefixStep} {eqs : Array (Option UInt64)} {body stripped : GTree}
-    {f n : Nat} {ρ : Vals} {m : GuestMem} {rd rp : ByteArray}
-    (hpos : 0 < G.nodes.size)
-    (hnz : noJumpToZero G = true)
-    (hcert : gstripCertOk ρ.size ps eqs (G.nodes.getD 0 .miss) body stripped = true)
-    (hpf : PrefixHolds ver m ⟨ρ.size, ps⟩) :
-    grun ver sys (G.withNode0 stripped) f n 0 ρ m rd rp = grun ver sys G f n 0 ρ m rd rp := by
+/-- The stub consumes exactly one node on both paths. A failed bound or
+    exhausted fuel is represented by a zero-fuel segment on both sides. -/
+private theorem hseg_dispatch {G : HGraph} {r : StrippedHEntry} (ver : Version) (f : Nat) (ρ : Vals) (m : GuestMem)
+    (hd : (r.index = 0 ∧ ρ.size = r.prefix_.n0) ∨
+      (r.index ≠ 0 ∧ (G.nodes.getD 0 .miss).dispatch = some (r.index, r.prefix_.n0))) :
+    ∃ (k : Nat) (vs : Vals), vs.size = r.prefix_.n0 ∧
+      hseg ver G f 0 ρ m = hseg ver G k r.index vs m ∧
+      hseg ver (G.withEntry r) f 0 ρ m = hseg ver (G.withEntry r) k r.index vs m := by
+  rcases hd with ⟨hz, ha⟩ | ⟨hz, hd⟩
+  · exact ⟨f, ρ, ha, by rw [hz], by rw [hz]⟩
+  have hnd : (G.withEntry r).nodes.getD 0 .miss = G.nodes.getD 0 .miss := by
+    simp [HGraph.withEntry, Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds_ne hz]
+  cases f with
+  | zero => exact ⟨0, Array.replicate _ 0, Array.size_replicate, rfl, rfl⟩
+  | succ f =>
+    rcases HTree.dispatch_sound hd ver ρ m with he | ⟨vs, ha, he⟩
+    · exact ⟨0, Array.replicate _ 0, Array.size_replicate, by simp only [hseg, he], by simp only [hseg, hnd, he]⟩
+    · exact ⟨f, vs, ha, by simp only [hseg, he], by simp only [hseg, hnd, he]⟩
+
+/-- Full entry success certifies the prefix on the original memory, including
+    when the selected node is behind the initial edge. -/
+theorem prefixHolds_of_hrun {G : HGraph} {r : StrippedHEntry} {ver : Version} {sys : SyscallHandler}
+    {f n : Nat} {ρ : Vals} {m : GuestMem} {rd rp : ByteArray} {out : HOutcome}
+    (hc : stripHEntryGuards ρ.size G = some r)
+    (h : hrun ver sys G f n 0 ρ m rd rp = some out) : PrefixHolds ver m r.prefix_ := by
+  obtain ⟨_, _, hd, _, hcert⟩ := stripHEntryGuards_cert hc
+  obtain ⟨k, vs, ha, he, _⟩ := hseg_dispatch ver f ρ m hd
   cases n with
-  | zero => rfl
+  | zero => cases h
   | succ n =>
-    cases f with
-    | zero => rfl
-    | succ f =>
-      simp only [gstripCertOk, Bool.and_eq_true] at hcert
-      obtain ⟨⟨hpref, heqj⟩, hwalk⟩ := hcert
-      obtain ⟨valsEnd, hvals⟩ := Option.isSome_iff_exists.mp hpf
-      have hsc := gtreeHasPrefix_scoped hpref
-      have heqVal : ∀ i c, eqs.getD i none = some c → ρ.size ≤ i ∧ valsEnd.getD (i - ρ.size) 0 = c :=
-        fun i c hi => eqsJustified_val hsc heqj hvals hi
-      have hpref0 : gtreeHasPrefix ρ.size (ρ.size + (#[] : Vals).size) ps (G.nodes.getD 0 .miss) body = true := by
-        simpa only [Array.size_empty, Nat.add_zero] using hpref
-      have hrel := gstripWalk_sound ver m ρ heqVal rfl (vals := #[]) hwalk (by simpa using envRel_init ρ) hvals (G.nodes.getD 0 .miss) hpref0
-      have hev0 := gtreeHasPrefix_eval ver m ρ (vals := #[]) hpref0 hvals
-      simp only [Array.append_empty] at hev0
-      rw [← hev0] at hrel
-      have hnode0 : (G.withNode0 stripped).nodes.getD 0 .miss = stripped := by
-        simp [Graph.withNode0, Array.getD_eq_getD_getElem?, hpos]
-      have hnz0 : gtreeNoZero (G.nodes.getD 0 .miss) = true := by
-        have hget : G.nodes.getD 0 .miss = G.nodes[0] := by simp [Array.getD_eq_getD_getElem?, hpos]
-        rw [hget]
-        exact Array.all_eq_true'.mp hnz _ (Array.getElem_mem hpos)
-      unfold grun
-      show (match gseg ver (G.withNode0 stripped) (f + 1) 0 ρ m with | _ => _) =
-           (match gseg ver G (f + 1) 0 ρ m with | _ => _)
-      unfold gseg
-      rw [hnode0]
-      cases ht1 : gtree ver (G.nodes.getD 0 .miss) ρ m with
-      | none =>
-        rw [ht1] at hrel
-        cases ht2 : gtree ver stripped ρ m with
-        | none => rfl
-        | some _ => rw [ht2] at hrel; exact hrel.elim
-      | some res1 =>
-        rw [ht1] at hrel
-        cases ht2 : gtree ver stripped ρ m with
-        | none => rw [ht2] at hrel; cases res1 <;> exact hrel.elim
-        | some res2 =>
-          rw [ht2] at hrel
-          have hres_nz := gtreeNoZero_res hnz0 ht1
-          cases res1 <;> cases res2
-          all_goals first | exact hrel.elim | skip
-          · obtain ⟨rfl, rfl, rfl⟩ := hrel
-            dsimp only
-            rw [gseg_ne_zero hnz f _ _ _ hres_nz]
-            cases hs : gseg ver G f _ _ _ with
-            | none => rfl
-            | some r =>
-              cases r with
-              | jump _ _ _ => rfl
-              | done _ _ _ => rfl
-              | call h regs u j' args ρ' m' =>
-                have hj' : j' ≠ 0 := by
-                  have rec_nz : ∀ (k i : Nat) (ρ0 : Vals) (m0 : GuestMem),
-                      gseg ver G k i ρ0 m0 = some (.call h regs u j' args ρ' m') → j' ≠ 0 := by
-                    intro k
-                    induction k with
-                    | zero => intro _ _ _ hs0; simp [gseg] at hs0
-                    | succ k ih =>
-                      intro i ρ0 m0 hs0
-                      unfold gseg at hs0
-                      cases ht : gtree ver (G.nodes.getD i .miss) ρ0 m0 with
-                      | none => rw [ht] at hs0; cases hs0
-                      | some r =>
-                        rw [ht] at hs0
-                        cases r with
-                        | jump i' ρ1 m1 => exact ih i' ρ1 m1 hs0
-                        | done _ _ _ => cases hs0
-                        | call _ _ _ _ _ _ _ =>
-                          cases hs0
-                          by_cases hlt : i < G.nodes.size
-                          · have hg : G.nodes.getD i .miss = G.nodes[i] := by simp [Array.getD_eq_getD_getElem?, hlt]
-                            rw [hg] at ht
-                            exact gtreeNoZero_res (Array.all_eq_true'.mp hnz _ (Array.getElem_mem hlt)) ht
-                          · have hg : G.nodes.getD i .miss = .miss := by simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : G.nodes.size ≤ i)]
-                            rw [hg] at ht; simp [gtree] at ht
-                  exact rec_nz f _ _ _ hs
-                dsimp only
-                split
-                · split
-                  · exact grun_ne_zero hnz (f + 1) n j' _ _ _ _ hj'
-                  · rfl
-                · rfl
-          · obtain ⟨rfl, rfl, rfl⟩ := hrel; rfl
-          · obtain ⟨rfl, rfl, rfl, rfl, rfl, hargs⟩ := hrel
-            dsimp only
-            split
-            · split
-              · rw [hargs]
-                exact grun_ne_zero hnz (f + 1) n _ _ _ _ _ hres_nz
-              · rfl
-            · rfl
+    unfold hrun at h
+    rw [he] at h
+    cases k with
+    | zero => cases h
+    | succ k =>
+      unfold hseg at h
+      cases ht : htree ver (G.nodes.getD r.index .miss) vs m with
+      | none => rw [ht] at h; cases h
+      | some res =>
+        simp only [hstripCertOk, Bool.and_eq_true] at hcert
+        have e := prefixHolds_of_htree_some (ps := r.prefix_.steps) (body := r.body)
+          (by rw [ha]; exact hcert.1.1) ht
+        rw [ha] at e
+        exact e
 
-/-- **`HGraph` equivalence under `PrefixHolds`**: when node 0's pure guard prefix holds on `m` and
-    no node jumps back to 0, running `G.withNode0 stripped` produces the exact same `hrun` outcome as `G`. -/
+/-- A stamp hit changes neither the result nor the fuel budget. -/
 theorem stripHGraph_hrun_eq {ver : Version} {sys : SyscallHandler} {G : HGraph}
-    {ps : List PrefixStep} {eqs : Array (Option UInt64)} {body stripped : HTree}
-    {f n : Nat} {ρ : Vals} {m : GuestMem} {rd rp : ByteArray}
-    (hpos : 0 < G.nodes.size)
-    (hnz : noHJumpToZero G = true)
-    (hcert : hstripCertOk ρ.size ps eqs (G.nodes.getD 0 .miss) body stripped = true)
-    (hpf : PrefixHolds ver m ⟨ρ.size, ps⟩) :
-    hrun ver sys (G.withNode0 stripped) f n 0 ρ m rd rp = hrun ver sys G f n 0 ρ m rd rp := by
+    {r : StrippedHEntry} {f n : Nat} {ρ : Vals} {m : GuestMem} {rd rp : ByteArray}
+    (hc : stripHEntryGuards ρ.size G = some r) (hp : PrefixHolds ver m r.prefix_) :
+    hrun ver sys (G.withEntry r) f n 0 ρ m rd rp = hrun ver sys G f n 0 ρ m rd rp := by
+  obtain ⟨hpos, hnz, hd, _, hcert⟩ := stripHEntryGuards_cert hc
+  obtain ⟨k, vs, ha, he, he'⟩ := hseg_dispatch ver f ρ m hd
   cases n with
   | zero => rfl
   | succ n =>
-    cases f with
+    unfold hrun
+    rw [he, he']
+    cases k with
     | zero => rfl
-    | succ f =>
+    | succ k =>
+      let ps := r.prefix_.steps
+      let eqs := r.eqs
+      let body := r.body
+      let stripped := r.stripped
+      have hpf : PrefixHolds ver m ⟨vs.size, ps⟩ := by rw [ha]; exact hp
+      rw [← ha] at hcert
       simp only [hstripCertOk, Bool.and_eq_true] at hcert
       obtain ⟨⟨hpref, heqj⟩, hwalk⟩ := hcert
       obtain ⟨valsEnd, hvals⟩ := Option.isSome_iff_exists.mp hpf
       have hsc := htreeHasPrefix_scoped hpref
-      have heqVal : ∀ i c, eqs.getD i none = some c → ρ.size ≤ i ∧ valsEnd.getD (i - ρ.size) 0 = c :=
+      have heqVal : ∀ i c, eqs.getD i none = some c → vs.size ≤ i ∧ valsEnd.getD (i - vs.size) 0 = c :=
         fun i c hi => eqsJustified_val hsc heqj hvals hi
-      have hpref0 : htreeHasPrefix ρ.size (ρ.size + (#[] : Vals).size) ps (G.nodes.getD 0 .miss) body = true := by
+      have hpref0 : htreeHasPrefix vs.size (vs.size + (#[] : Vals).size) ps (G.nodes.getD r.index .miss) body = true := by
         simpa only [Array.size_empty, Nat.add_zero] using hpref
-      have hrel := hstripWalk_sound ver m ρ heqVal rfl (vals := #[]) hwalk (by simpa using envRel_init ρ) hvals (G.nodes.getD 0 .miss) hpref0
-      have hev0 := htreeHasPrefix_eval ver m ρ (vals := #[]) hpref0 hvals
+      have hrel := hstripWalk_sound ver m vs heqVal rfl (vals := #[]) hwalk (by simpa using envRel_init vs) hvals (G.nodes.getD r.index .miss) hpref0
+      have hev0 := htreeHasPrefix_eval ver m vs (vals := #[]) hpref0 hvals
       simp only [Array.append_empty] at hev0
       rw [← hev0] at hrel
-      have hnode0 : (G.withNode0 stripped).nodes.getD 0 .miss = stripped := by
-        simp [HGraph.withNode0, Array.getD_eq_getD_getElem?, hpos]
-      have hnz0 : htreeNoZero (G.nodes.getD 0 .miss) = true := by
-        have hget : G.nodes.getD 0 .miss = G.nodes[0] := by simp [Array.getD_eq_getD_getElem?, hpos]
-        rw [hget]
-        exact Array.all_eq_true'.mp hnz _ (Array.getElem_mem hpos)
-      unfold hrun
-      show (match hseg ver (G.withNode0 stripped) (f + 1) 0 ρ m with | _ => _) =
-           (match hseg ver G (f + 1) 0 ρ m with | _ => _)
+      have hnode : (G.withEntry r).nodes.getD r.index .miss = stripped := by
+        simp [HGraph.withEntry, Array.getD_eq_getD_getElem?, hpos, stripped]
+      have hnz0 := HGraph.away_get (i := r.index) hnz (Classical.em _ |>.symm)
       unfold hseg
-      rw [hnode0]
-      cases ht1 : htree ver (G.nodes.getD 0 .miss) ρ m with
+      rw [hnode]
+      cases ht1 : htree ver (G.nodes.getD r.index .miss) vs m with
       | none =>
         rw [ht1] at hrel
-        cases ht2 : htree ver stripped ρ m with
+        cases ht2 : htree ver stripped vs m with
         | none => rfl
         | some _ => rw [ht2] at hrel; exact hrel.elim
       | some res1 =>
         rw [ht1] at hrel
-        cases ht2 : htree ver stripped ρ m with
+        cases ht2 : htree ver stripped vs m with
         | none => rw [ht2] at hrel; cases res1 <;> exact hrel.elim
         | some res2 =>
           rw [ht2] at hrel
-          have hres_nz := htreeNoZero_res hnz0 ht1
+          have hres_nz := htree_away hnz0 ht1
           cases res1 <;> cases res2
           all_goals first | exact hrel.elim | skip
           · obtain ⟨rfl, rfl, rfl⟩ := hrel
             dsimp only
-            rw [hseg_ne_zero hnz f _ _ _ hres_nz]
-            cases hs : hseg ver G f _ _ _ with
+            obtain ⟨es, ec⟩ := hseg_away (ver := ver) (r := r) hnz k _ _ _ hres_nz
+            rw [es]
+            cases hs : hseg ver G k _ _ _ with
             | none => rfl
             | some r =>
               cases r with
@@ -2001,36 +2163,11 @@ theorem stripHGraph_hrun_eq {ver : Version} {sys : SyscallHandler} {G : HGraph}
               | done _ _ _ => rfl
               | handover _ _ _ _ => rfl
               | call h regs u j' args ρ' m' =>
-                have hj' : j' ≠ 0 := by
-                  have rec_nz : ∀ (k i : Nat) (ρ0 : Vals) (m0 : GuestMem),
-                      hseg ver G k i ρ0 m0 = some (.call h regs u j' args ρ' m') → j' ≠ 0 := by
-                    intro k
-                    induction k with
-                    | zero => intro _ _ _ hs0; simp [hseg] at hs0
-                    | succ k ih =>
-                      intro i ρ0 m0 hs0
-                      unfold hseg at hs0
-                      cases ht : htree ver (G.nodes.getD i .miss) ρ0 m0 with
-                      | none => rw [ht] at hs0; cases hs0
-                      | some r =>
-                        rw [ht] at hs0
-                        cases r with
-                        | jump i' ρ1 m1 => exact ih i' ρ1 m1 hs0
-                        | done _ _ _ => cases hs0
-                        | handover _ _ _ _ => cases hs0
-                        | call _ _ _ _ _ _ _ =>
-                          cases hs0
-                          by_cases hlt : i < G.nodes.size
-                          · have hg : G.nodes.getD i .miss = G.nodes[i] := by simp [Array.getD_eq_getD_getElem?, hlt]
-                            rw [hg] at ht
-                            exact htreeNoZero_res (Array.all_eq_true'.mp hnz _ (Array.getElem_mem hlt)) ht
-                          · have hg : G.nodes.getD i .miss = .miss := by simp [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega : G.nodes.size ≤ i)]
-                            rw [hg] at ht; simp [htree] at ht
-                  exact rec_nz f _ _ _ hs
+                have hj' := ec _ _ _ _ _ _ _ hs
                 dsimp only
                 split
                 · split
-                  · exact hrun_ne_zero hnz (f + 1) n j' _ _ _ _ hj'
+                  · exact hrun_away hnz f n j' _ _ _ _ hj'
                   · rfl
                 · rfl
           · obtain ⟨rfl, rfl, rfl⟩ := hrel; rfl
@@ -2039,7 +2176,7 @@ theorem stripHGraph_hrun_eq {ver : Version} {sys : SyscallHandler} {G : HGraph}
             split
             · split
               · rw [hargs]
-                exact hrun_ne_zero hnz (f + 1) n _ _ _ _ _ hres_nz
+                exact hrun_away hnz f n _ _ _ _ _ hres_nz
               · rfl
             · rfl
           · obtain ⟨rfl, rfl, rfl, rfl⟩ := hrel; rfl
@@ -2143,37 +2280,41 @@ theorem prefixHolds_of_versionGuardMemo {ver : Version} {m₁ m₂ : GuestMem} {
 
 /-- **Main Theorem A2 (`kindStampedEntry_sound`)**:
     Given a graph `G` satisfying `Answers P sys L G F` (e.g. from `build_answers`), its stripped
-    stamped graph `G_st = G.withNode0 stripped` lowered to verified sBPF code `Q_st` via `QFollows`,
-    and `PrefixHolds P.version p.mem ⟨startSize L, ps⟩` (guaranteed on a stamp hit by
-    `prefixHolds_of_versionGuardMemo` + an earlier full run via `prefixHolds_of_gtree_some`):
-    1. However `Q_st` ends, its undo journal rolls back all account writes (`Undoable L Y p.mem z.mem`).
+    stamped graph `G_st = G.withEntry r` lowered to verified sBPF code `Q_st` via `QFollows`,
+    and `PrefixHolds P.version p.mem r.prefix_` (guaranteed on a stamp hit by
+    `prefixHolds_of_versionGuardMemo` + an earlier full run via `prefixHolds_of_grun`):
+    1. However `Q_st` ends, it satisfies `Undoable`. With journaling enabled, the undo image restores accounts.
     2. Whenever `Q_st` ends `.ok` with `r0 = 1`, the original program `P` halts `.ok` from `p` with
        the exact same return value, compute units, return data, and accounts (`SameEnd Y y z`). -/
 theorem kindStampedEntry_sound {P Q_st : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {C : CallSpec}
     {Y : Lay} {G : Graph} {A : Array QSt} {F : Nat}
-    {ps : List PrefixStep} {eqs : Array (Option UInt64)} {body stripped : GTree}
+    {r : StrippedEntry}
     (hS : Obeys sys C)
     (hG : Answers P sys L G F)
-    (hpos : 0 < G.nodes.size)
-    (hnz : noJumpToZero G = true)
-    (hcert : gstripCertOk (startSize L) ps eqs (G.nodes.getD 0 .miss) body stripped = true)
-    (hN : QFollows Q_st L C P.version Y (G.withNode0 stripped) A)
+    (hcert : stripEntryGuards (startSize L) G = some r)
+    (hN : QFollows Q_st L C P.version Y (G.withEntry r) A)
     {p q z : VmState} (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt)
     (hq : CodeBegins Q_st L Y p q)
-    (hpf : PrefixHolds P.version p.mem ⟨startSize L, ps⟩)
+    (hpf : PrefixHolds P.version p.mem r.prefix_)
     {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62)
     (hrun : runFuel Q_st (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧
+      (Y.free = false → ∀ u, UndoStarts Y z.mem u →
+        ∃ k w, k ≤ 9 * Y.pairs + 3 ∧ (∀ e, runFuel undoProg sys (k + e) u = .halt .ok w) ∧
+          MemRel (OwnAddr L) w.mem p.mem ∧ SameAccounts w.mem p.mem) ∧
       (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
   have hsz : (startVals L p).size = startSize L := startVals_size hp
   obtain ⟨s, hs, h0⟩ := hN.start
   have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_begins (Q := Q_st) hN.lay hp hq)
   rw [startArgs_ev hp] at e
   obtain ⟨h1, h2⟩ := code_run hN.gaps hS hN.lay hN.wf hN.nodes n 0 s _ _ q hs e hrun
-  refine ⟨h1, fun a b => ?_⟩
+  refine ⟨h1, ?_, fun a b => ?_⟩
+  · intro hfree u hu
+    obtain ⟨es, hJ⟩ := h1.2.resolve_left (by simp [hfree])
+    exact rollback_journal hN.lay (h1.1.same hJ.takes.lay.symm) hJ hu
   obtain ⟨n', out, g1, g2⟩ := h2 a b
   rw [hN.version, hq.data.1, hq.data.2] at g1
-  rw [stripGraph_grun_eq hpos hnz (by rw [hsz]; exact hcert) (by rw [hsz]; exact hpf)] at g1
+  rw [stripGraph_grun_eq (r := r) (by rw [hsz]; exact hcert) hpf] at g1
   obtain ⟨k, y, y1, y2, y3, y4, y5, y6⟩ := hG hp hn hcu g1 g2.paid
   refine ⟨k, y, y1, by rw [g2.ret, y2], by rw [g2.units, y3], ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩, ?_⟩
   have hW : World L z.mem := h1.1
@@ -2184,20 +2325,18 @@ theorem kindStampedEntry_sound {P Q_st : VerifiedProgram} {sys : SyscallHandler}
 
 /-- **Main Theorem A2 for `HGraph` (`kindHStampedEntry_sound`)**:
     For any handover-enabled trace graph `G` satisfying `FollowsH P L S G A F`, its stripped
-    stamped graph `G.withNode0 stripped` produces the exact same `.done` / `.handover` outcomes
-    whenever `PrefixHolds P.version p.mem ⟨2, ps⟩` holds. -/
+    stamped graph `G.withEntry r` produces the exact same `.done` / `.handover` outcomes
+    whenever `PrefixHolds P.version p.mem r.prefix_` holds. -/
 theorem kindHStampedEntry_sound {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec}
     {G : HGraph} {A : Array KSt} {F : Nat}
-    {ps : List PrefixStep} {eqs : Array (Option UInt64)} {body stripped : HTree}
+    {r : StrippedHEntry}
     (hS : Obeys sys S)
     (hC : FollowsH P L S G A F)
-    (hpos : 0 < G.nodes.size)
-    (hnz : noHJumpToZero G = true)
-    (hcert : hstripCertOk 2 ps eqs (G.nodes.getD 0 .miss) body stripped = true)
+    (hcert : stripHEntryGuards 2 G = some r)
     {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F < 2 ^ 62) (hcu : 0 ≤ p.cu.toInt)
-    (hpf : PrefixHolds P.version p.mem ⟨2, ps⟩)
+    (hpf : PrefixHolds P.version p.mem r.prefix_)
     {out : HOutcome}
-    (h : hrun P.version sys (G.withNode0 stripped) f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out)
+    (h : hrun P.version sys (G.withEntry r) f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out)
     (ho : out.unitsOk) :
     match out with
     | .done o =>
@@ -2208,13 +2347,84 @@ theorem kindHStampedEntry_sound {P : VerifiedProgram} {sys : SyscallHandler} {L 
       ∃ k q, Steps P sys k p q ∧ hs.pc < P.numSlots ∧ MatchesHandover q hs ∧
         ∀ e, runFuel P sys (k + e) p = runFuel P sys e q := by
   have h' : hrun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out := by
-    rw [← stripHGraph_hrun_eq (ρ := #[p.regs[2]!, p.cu.toUInt64]) hpos hnz hcert hpf]
+    rw [← stripHGraph_hrun_eq (ρ := #[p.regs[2]!, p.cu.toUInt64]) hcert hpf]
     exact h
   have hres := hC.sound hS hp hf hcu h' ho
   cases out with
   | done o => exact hres
   | handover hs => exact hres
 
+namespace StampWitness
+open DefiWitness
+
+def prog : VerifiedProgram :=
+  { defiSwapProg with
+    numSlots := 4, isLeader := Array.replicate 4 true,
+    pcToBlock := Array.replicate 4 (some 0),
+    insns := #[some (.ldx .b8 3 1 0), some (.jcc64Imm .ne 3 1 7), some .exit, some .exit] }
+
+def seenHot : Seen := { Seen.new prog with flags := ⟨#[1, 5, 1, 0, 0]⟩ }
+
+def built : Graph := (build prog defiLims defiCallSpec seenHot false 1 20 [] 0).graph
+
+def advice (σ : KSt) (_ _ : Unit) : HAdvice × (Unit × Unit) × Unit :=
+  (match σ.pc with
+    | 0 => .ops [.load .b8 (.k inputBase)]
+    | 1 => .branch false .ne (.v 2 0) (.k 7) false true
+    | _ => .done (.k 0) (.v 1 (0 - 3)), ((), ()), ())
+
+def knitted : HGraph × Array KSt :=
+  knitH #[(WovenH.make prog defiLims defiCallSpec advice 3 (startSt prog defiLims) () ()).1]
+    (fun _ => (1, startArgs defiLims))
+
+def guardSteps (n : Nat) : List PrefixStep :=
+  [.op (.load .b8 inputBase), .guard ⟨false, .ne, .v n 0, .k 7, false⟩]
+
+def hot : GuestMem :=
+  { (default : GuestMem) with input := ⟨inputBase, ⟨#[7, 0, 0, 0, 0, 0, 0, 0]⟩, true⟩ }
+
+/-- Trimming drops the unused r2. The jump passes just the budget, so the
+    loaded account word has index 1, not the pre-trim index 2. -/
+theorem built_strip :
+    ∃ r, stripEntryGuards 2 built = some r ∧ r.index = 1 ∧
+      r.prefix_.steps = guardSteps 1 ∧ r.prefix_.ranges = [(inputBase, .b8)] ∧
+      r.stripped = .done (.k 0) (.v 0 (0 - 3)) ∧ PrefixHolds .v3 hot r.prefix_ := by
+  let t := GTree.done (.k 0) (.v 0 (0 - 3))
+  exact ⟨⟨⟨⟨1, guardSteps 1⟩, #[none, some 7], t, t⟩, 1⟩, by unfold t; cbv, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- The same program knitted with both parameters retained. -/
+theorem knitted_strip :
+    FollowsH prog defiLims defiCallSpec knitted.1 knitted.2 3 ∧
+    ∃ r, stripHEntryGuards 2 knitted.1 = some r ∧ r.index = 1 ∧
+      r.prefix_.steps = guardSteps 2 ∧ r.prefix_.ranges = [(inputBase, .b8)] ∧
+      r.stripped = .done (.k 0) (.v 1 (0 - 3)) ∧ PrefixHolds .v3 hot r.prefix_ := by
+  let t := HTree.done (.k 0) (.v 1 (0 - 3))
+  exact ⟨knitH_follows (P := prog) (L := defiLims) (C := defiCallSpec) (n := 3) rfl
+      #[(WovenH.make prog defiLims defiCallSpec advice 3 (startSt prog defiLims) () ()).1]
+      (fun _ => (1, startArgs defiLims)),
+    ⟨⟨⟨2, guardSteps 2⟩, #[none, none, some 7], t, t⟩, 1⟩, by unfold t; decide +kernel, rfl, rfl, rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms built_strip
+#trjitt_verify_axioms knitted_strip
+
+end StampWitness
+
+#trjitt_verify_axioms GTree.dispatch_sound
+#trjitt_verify_axioms gtree_away
+#trjitt_verify_axioms Graph.away_get
+#trjitt_verify_axioms gseg_away
+#trjitt_verify_axioms grun_away
+#trjitt_verify_axioms gseg_dispatch
+#trjitt_verify_axioms prefixHolds_of_grun
+#trjitt_verify_axioms HTree.dispatch_sound
+#trjitt_verify_axioms htree_away
+#trjitt_verify_axioms HGraph.away_get
+#trjitt_verify_axioms hseg_away
+#trjitt_verify_axioms hrun_away
+#trjitt_verify_axioms hseg_dispatch
+#trjitt_verify_axioms prefixHolds_of_hrun
+#trjitt_verify_axioms stripNodeGuards_cert
+#trjitt_verify_axioms stripHNodeGuards_cert
 #trjitt_verify_axioms stripEntryGuards_cert
 #trjitt_verify_axioms stripHEntryGuards_cert
 #trjitt_verify_axioms prefixHolds_of_gtree_some

@@ -7,7 +7,7 @@ import Trjitt.SbpfEncode
 # Starting behind the prefix, with phases (`Trjitt.Ir.SlotSpecialize`)
 
 `specializePhases` starts like `specializeBehind`: a call enters the residual with a snapshot of the state behind the work all calls have in common. What follows is a residual with
-phases and bail-outs. `specializePhases_sound` is the guarantee, against the original program.
+phases and bail-outs. `checkPhased_sound` is the guarantee, against the original program.
 -/
 
 namespace Trjitt.Ir.SlotSpecialize
@@ -78,7 +78,7 @@ theorem spent_of_dies {P : PackedIrProg} {sys : SyscallHandler} {st : VmState} {
 * what the original ends with other than running out of compute units, the residual ends with, or it gives up;
 * where one of them ends inside a system call without the units for it, the other runs out of units too, perhaps at an instruction (`Spent`). The runtime has
   different errors for the two, so a host whose residual ran out of units runs the original program;
-* when it gives up, it has invoked nothing. -/
+* on a bailout other than fuel or compute exhaustion, changing every cross-program invocation handler leaves the entire result unchanged, starting at reentry. -/
 theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {r : Phased} (h : checkPhased c allow M env P r = none)
     (hui : r.state.mem.input = env.template.mem.input) (hro : r.state.mem.rodata = env.template.mem.rodata) {sys : SyscallHandler} (hh : PhaseHost c allow M sys) {st : VmState}
     (hm : env.Matches st) (hcu : (r.needs : Int) ≤ st.cu.toInt) {cu : Int64} (hd : cu.toInt = st.cu.toInt - r.debit)
@@ -89,7 +89,11 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
         (k = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ Spent P sys st)) ∧
     (∀ f k w, packedSemantics.runFuel P sys f st = .halt k w → k ≠ .outOfCompute →
       (∃ f' k' v, packedSemantics.runFuel r.prog sys f' (reentryState st r.state cu) = .halt k' v ∧ (GaveUp r.prog v ∨ (k' = k ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)))) ∨
-        (k = .syscallAbort ∧ w.cu.toInt ≤ 0 ∧ Spent r.prog sys (reentryState st r.state cu))) := by
+        (k = .syscallAbort ∧ w.cu.toInt ≤ 0 ∧ Spent r.prog sys (reentryState st r.state cu))) ∧
+    ∀ sys', SameOutside sys sys' → ∀ f k v,
+      packedSemantics.runFuel r.prog sys f (reentryState st r.state cu) = .halt k v →
+      k ≠ .outOfCompute → GaveUp r.prog v →
+      packedSemantics.runFuel r.prog sys' f (reentryState st r.state cu) = .halt k v := by
   unfold checkPhased at h
   dsimp only at h
   split at h
@@ -138,12 +142,20 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   have hstEq : Prov.start r.state (env.marks.onlyInput r.state) = Prov.start r.state env.marks := rfl
   have o2 : On (srcBytes st.mem) (reentryState st r.state cu) { vm := reentryState st r.state cu } ⟨r.state, env.marks.onlyInput r.state, .start r.state env.marks, 0⟩ :=
     ⟨hrel, hstEq ▸ hsrcEq ▸ Copy.startAll hrel.mem (s := reentryState st r.state cu) rfl, rfl, rfl, rfl, by simp, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  obtain ⟨s2, p2, l2⟩ := (phaseRun_run hh.model hh.exact hh.poor r.extra _ b _ k2 hb o2 (by show ((0 : Nat) : Int) ≤ _; rw [hdd]; omega)).1 (by rw [hdd]; omega)
-  have e := agree_sound (agreeBy_agree k3) p1 (p2.relabel r.cert.φ.at) rfl (by rw [hdd]; show _ - (a.k : Int) = _ - (b.k : Int); omega) rfl rfl rfl rfl rfl
-  have es : s2 = { vm := s2.vm } := by
-    have a1 := p2.win0; have a2 := p2.win1; have a3 := p2.warm
-    obtain ⟨v, w0, w1, w⟩ := s2
+  -- Replay the residual entry under *both* handlers. A Twin identifies one common
+  -- cut and fuel debit, so the suffix theorem applies at exactly that cut.
+  have entry := fun {sys'} (hq : SameOutside sys sys') =>
+    phaseRun_same hq hh.model hh.exact hh.poor r.extra _ b _ k2 hb o2
+      (by show ((0 : Nat) : Int) ≤ _; rw [hdd]; omega) (by rw [hdd]; omega)
+  have plain : ∀ s, On (srcBytes st.mem) (reentryState st r.state cu) s b → s = { vm := s.vm } := by
+    intro s hs
+    have a1 := hs.win0; have a2 := hs.win1; have a3 := hs.warm
+    obtain ⟨v, w0, w1, w⟩ := s
     simp only at a1 a2 a3; subst a1 a2 a3; rfl
+  obtain ⟨s2, p2, twin⟩ := entry (sys' := sys) (fun _ _ _ => rfl)
+  have l2 := twin.leads
+  have e := agree_sound (agreeBy_agree k3) p1 (p2.relabel r.cert.φ.at) rfl (by rw [hdd]; show _ - (a.k : Int) = _ - (b.k : Int); omega) rfl rfl rfl rfl rfl
+  have es := plain s2 p2
   have e1 : s1 = { vm := r.cert.φ.map s2.vm } := by rw [← e]; rw [es]; rfl
   rw [e1] at l1
   rw [es] at l2
@@ -154,8 +166,12 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := scan_agrees P g0
   have hbase : ∀ f, OutcomeObsEq (packedSemantics.runFuel (openBase P) sys f st) (packedSemantics.runFuel P sys f st) := fun f => DirectEntries.run_eq P sys (everywhere P.numSlots) hag f st
   -- the kept code of the residual
-  obtain ⟨q1, q2, -⟩ := phases_sound hc (PhaseHost.silent hh) p2.rel (hland s2.vm J2 j1)
-  constructor
+  have suffix := fun (s : PackedIrState) (hs : On (srcBytes st.mem) (reentryState st r.state cu) s b)
+      (J : Nat) (hj : ∀ f, packedSemantics.runFuel r.prog sys (J + f) (reentryState st r.state cu) =
+        packedSemantics.runFuel r.prog sys f s.vm) =>
+    phases_sound hc (PhaseHost.silent hh) hs.rel (hland s.vm J hj)
+  have q := suffix s2 p2 J2 j1
+  refine ⟨?_, ?_, ?_⟩
   · intro f k v hr hk
     by_cases g : f < J2
     · obtain ⟨w, hw⟩ := j2 f g
@@ -163,7 +179,7 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       rw [hw] at hr; cases hr; exact absurd rfl hk
     have hr : packedSemantics.runState r.prog sys f { vm := reentryState st r.state cu } = .halt k v := hr
     rw [show f = J2 + (f - J2) by omega, j1] at hr
-    rcases q1 _ k v hr hk with h' | ⟨f', h'⟩ | ⟨h', d⟩
+    rcases q.1 _ k v hr hk with h' | ⟨f', h'⟩ | ⟨h', d⟩
     · exact .inl h'
     rotate_left
     · rcases h' with h' | ⟨h1, h2, -⟩
@@ -200,7 +216,7 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       by_cases g : f < J1
       · obtain ⟨w', hw⟩ := i2 f g; rw [hw] at hB; cases hB; exact absurd rfl hk
       rw [show f = J1 + (f - J1) by omega, i1] at hB
-      rcases q2 _ k' u hB hk with ⟨f', k2, v, h1, h2⟩ | ⟨h1, d⟩
+      rcases q.2.1 _ k' u hB hk with ⟨f', k2, v, h1, h2⟩ | ⟨h1, d⟩
       rotate_left
       · rcases h1 with h1 | ⟨h1, h2, -⟩
         · exact absurd h1 hk
@@ -208,6 +224,123 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       refine .inl ⟨J2 + f', k2, v, (j1 f').trans h1, h2.imp id fun ⟨h3, h4⟩ => ?_⟩
       subst h4
       exact ⟨h3, ⟨x1.symm, x2.symm, x3.symm, x4.symm⟩, fun hok => (x5 hok).symm⟩
+
+  · intro sys' hq f k v hr hk hg
+    obtain ⟨s, hs, J, _, hj, hj', early⟩ := entry hq
+    rw [plain s hs] at hj hj'
+    change packedSemantics.runState _ _ f _ = _ at hr ⊢
+    by_cases hlt : f < J
+    · obtain ⟨w, hw⟩ := early f hlt
+      rw [hw] at hr
+      cases hr
+      exact absurd rfl hk
+    rw [show f = J + (f - J) by omega, hj] at hr
+    rw [show f = J + (f - J) by omega, hj']
+    exact (suffix s hs J hj).2.2 sys' hq _ k v hr hk hg
+
+/-! ## Invocation trace
+
+`SameOutside` quantifies over handlers that can stop the machine on the
+first invocation. Use one to exclude actual dispatch, including cold text
+and the case where the invocation itself would halt. -/
+
+/-- Does this packed step dispatch a CPI? The cold path decodes raw text. -/
+def dispatchesCpi (P : PackedIrProg) (s : PackedIrState) : Bool :=
+  if s.vm.cu ≤ 0 then false
+  else if s.vm.pc ≥ P.numSlots then false
+  else if s.coldMidBlock && !P.isLeader s.vm.pc then
+    if P.getSlot s.vm.pc == .empty then false
+    else match decodeAtWithMode P.version P.rawText s.vm.pc P.version.staticSyscalls with
+      | .ok i => invokes (.ofInsn i)
+      | .error _ => false
+  else invokes (P.getSlot s.vm.pc)
+
+/-- Every executed step avoids both CPI hashes. A fused step consumes its
+    extra fuel before any following step is reached. -/
+def NoInvocation (P : PackedIrProg) (sys : SyscallHandler) : Nat → PackedIrState → Prop
+  | 0, _ => True
+  | f + 1, s => dispatchesCpi P s = false ∧
+    match stepPackedIr P sys s with
+    | .cont t => NoInvocation P sys f t
+    | .contSpan k t _ => k ≤ f → NoInvocation P sys (f - k) t
+    | .halt .. | .haltSpan .. => True
+termination_by f _ => f
+decreasing_by all_goals omega
+
+private def stopAtCpi (sys : SyscallHandler) : SyscallHandler := fun h s =>
+  if isCpiHash h then .halt .outOfCompute s else sys h s
+
+private theorem stopAtCpi_step (P : PackedIrProg) (sys : SyscallHandler) (s : PackedIrState) :
+    (dispatchesCpi P s = false ∧ stepPackedIr P (stopAtCpi sys) s = stepPackedIr P sys s) ∨
+    ∃ v, stepPackedIr P (stopAtCpi sys) s = .halt .outOfCompute v := by
+  have op (i : IrOpView) (t : PackedIrState) (cold : Bool) :
+      (invokes i = false ∧ stepOpView P (stopAtCpi sys) i t cold = stepOpView P sys i t cold) ∨
+      ∃ v, stepOpView P (stopAtCpi sys) i t cold = .halt .outOfCompute v := by
+    cases i with
+    | callSyscall h =>
+      cases hi : isCpiHash h with
+      | false =>
+        exact .inl ⟨hi, by simp only [stepOpView, stopAtCpi, hi, Bool.false_eq_true, ↓reduceIte]⟩
+      | true =>
+        simp only [stepOpView, stopAtCpi, hi, ↓reduceIte]
+        exact .inr ⟨_, rfl⟩
+    | _ => exact .inl ⟨rfl, rfl⟩
+  unfold dispatchesCpi stepPackedIr
+  split
+  · exact .inl ⟨rfl, rfl⟩
+  split
+  · exact .inl ⟨rfl, rfl⟩
+  split
+  · split
+    · exact .inl ⟨rfl, rfl⟩
+    cases decodeAtWithMode P.version P.rawText s.vm.pc P.version.staticSyscalls with
+    | ok i => exact op (.ofInsn i) s true
+    | error _ => exact .inl ⟨rfl, rfl⟩
+  · exact op _ _ _
+
+private theorem stopAtCpi_run {P : PackedIrProg} {sys : SyscallHandler} {k : ExitCode} {v : VmState}
+    (hk : k ≠ .outOfCompute) (f : Nat) (s : PackedIrState)
+    (hr : packedSemantics.runState P (stopAtCpi sys) f s = .halt k v) :
+    NoInvocation P sys f s := by
+  induction f using Nat.strongRecOn generalizing s with
+  | ind f ih =>
+    cases f with
+    | zero => exact by rw [NoInvocation]; trivial
+    | succ f =>
+      rw [PackedSemantics.runState] at hr
+      rcases stopAtCpi_step P sys s with ⟨h, hs⟩ | ⟨w, hw⟩
+      · rw [NoInvocation]
+        refine ⟨h, ?_⟩
+        rw [show packedSemantics.step P (stopAtCpi sys) s = stepPackedIr P sys s from hs] at hr
+        cases he : stepPackedIr P sys s with
+        | cont t => rw [he] at hr; exact ih _ (by omega) t hr
+        | contSpan j t short =>
+          rw [he] at hr
+          intro hj
+          simp only [hj, ↓reduceIte] at hr
+          exact ih _ (by omega) t hr
+        | halt | haltSpan => trivial
+      · rw [show packedSemantics.step P (stopAtCpi sys) s = .halt .outOfCompute w from hw] at hr
+        cases hr
+        exact absurd rfl hk
+
+/-- An ordinary bailout is safe to retry as far as CPI is concerned.
+    The trace starts at the actual reentry state, before the residual prefix. -/
+theorem checkPhased_noInvocation {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {r : Phased} (h : checkPhased c allow M env P r = none)
+    (hui : r.state.mem.input = env.template.mem.input) (hro : r.state.mem.rodata = env.template.mem.rodata) {sys : SyscallHandler} (hh : PhaseHost c allow M sys) {st : VmState}
+    (hm : env.Matches st) (hcu : (r.needs : Int) ≤ st.cu.toInt) {cu : Int64} (hd : cu.toInt = st.cu.toInt - r.debit)
+    (hland : ∀ s J, (∀ f, packedSemantics.runFuel r.prog sys (J + f) (reentryState st r.state cu) = packedSemantics.runFuel r.prog sys f s) →
+      KeptLand r.prog r.cert.K r.L r.cert.φ.n sys { vm := s })
+    {f : Nat} {k : ExitCode} {v : VmState}
+    (hr : packedSemantics.runFuel r.prog sys f (reentryState st r.state cu) = .halt k v)
+    (hk : k ≠ .outOfCompute) (hg : GaveUp r.prog v) :
+    NoInvocation r.prog sys f { vm := reentryState st r.state cu } := by
+  have same : SameOutside sys (stopAtCpi sys) := fun h s he => by simp [stopAtCpi, he]
+  exact stopAtCpi_run hk _ _ ((checkPhased_sound h hui hro hh hm hcu hd hland).2.2 _ same f k v hr hk hg)
+
+#trjitt_verify_axioms stopAtCpi_step
+#trjitt_verify_axioms stopAtCpi_run
+#trjitt_verify_axioms checkPhased_noInvocation
 
 /-! ## 3. The search (untrusted) -/
 

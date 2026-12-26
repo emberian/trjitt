@@ -202,13 +202,13 @@ theorem calledLanding {ir : PackedIrProg} {kd : CallKind} {kS kL kR refund tgt K
     rcases hkd with rfl | rfl
     · refine h.called (kd := .indirect) (q := q) (refund := refund) hwf hroom hpl himg hsp
         (by show q + 112 + 264 ≤ _; omega) (by omega) hc g1 g2 g3' g4 hhead
-        (.of_all t0 w64 w72 w80 w88 w96 (fun hk => ?_) (fun hx => by cases hx))
+        (.of_all (fun _ _ => nofun) t0 w64 w72 w80 w88 w96 (fun hk => ?_) (fun hx => by cases hx))
       show ret (st.vm.pc + 1) (load64 s6.proc.mm.mem ((a.stackBase.add q).add 104))
       rw [hq104]
       simpa only [popTail, List.flatten_nil, List.length_nil, Nat.add_zero] using hret hk
     · refine h.called (kd := .mid) (q := q) (refund := refund) hwf hroom hpl himg hsp
         (by show q + 112 + 264 ≤ _; omega) (by omega) hc g1 g2 g3' g4 hhead
-        (.of_all t0 w64 w72 w80 w88 w96 (fun hk => absurd rfl hk) (fun _ => ?_))
+        (.of_all (fun _ _ => nofun) t0 w64 w72 w80 w88 w96 (fun hk => absurd rfl hk) (fun _ => ?_))
       rw [addr_add_add, zone_load hwf hc.wrote (by omega) (by omega)]
       exact hmid rfl
   have wz : ∀ {s6 : State}, Wrote (Zone a (q - 8) (q + 112) false) s0 s6 →

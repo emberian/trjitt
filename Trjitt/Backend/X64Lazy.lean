@@ -175,7 +175,7 @@ def callThunk (st : EmitState) (ir : PackedIrProg) (indirect : Bool) (dest : UIn
       let b := emitAlu64rr b .cmp rdx rax
       let b := emitJccFixup b .ae invalid
       emitMov64rm b rax rsp (frameOffCallDepth + 8)
-    emitJmpFixup (emitX64CalleeFrame (callFrameStep ir.version ir.cfg) b) dest
+    emitJmpFixup (emitX64CalleeFrame 5 (callFrameStep ir.version ir.cfg) b) dest
   (st.markTargetHere invalid).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     emitJmpFixup (emitMov32ri b rax ExitCode.invalidCallTarget.toUInt32) t.epilogueCommon
@@ -252,7 +252,7 @@ def runtime (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × A
   st := (st.markTargetHere t.oocPureWide).withCb fun b =>
     let b := emitMov64rm b rax rsp frameOffCallDepth
     let b := emitJccFixup (emitTest64rr b rax rax) .e t.epilogueCommon
-    emitX64ExitPopRet b
+    emitX64ExitPopRet 5 0 b
   st := (st.markTargetHere t.directDepthFault).withCb fun b =>
     let b := emitAlu64ri32 b .add rsp 8
     emitJmpFixup (emitMov32ri b rax ExitCode.callDepthExceeded.toUInt32) t.epilogueCommon

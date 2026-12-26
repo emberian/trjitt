@@ -759,12 +759,13 @@ instance appends_emitX64FaultShared {P : UInt32 → Prop} {b₀ : CodeBuf} (b : 
   unfold emitX64FaultShared; dsimp only; infer_instance
 
 instance appends_emitX64ExitPopRet {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
-    [Appends P b₀ b] : Appends P b₀ (emitX64ExitPopRet b) := by
-  unfold emitX64ExitPopRet; dsimp only; infer_instance
+    [Appends P b₀ b] : Appends P b₀ (emitX64ExitPopRet 5 0 b) := by
+  simp only [emitX64ExitPopRet, heldRegs_at, backStep_at, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.foldl_cons, List.foldl_nil]
+  infer_instance
 
 instance appends_emitX64CalleeFrame {P : UInt32 → Prop} {b₀ : CodeBuf} (step : Int32) (b : CodeBuf)
-    [Appends P b₀ b] : Appends P b₀ (emitX64CalleeFrame step b) := by
-  unfold emitX64CalleeFrame; dsimp only; infer_instance
+    [Appends P b₀ b] : Appends P b₀ (emitX64CalleeFrame 5 step b) := by
+  simp only [emitX64CalleeFrame, heldRegs_at, List.foldl_cons, List.foldl_nil]; infer_instance
 
 instance appends_emitX64InitRegionSlot {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
     (tblOff : Int32) (tag : Nat) (ctxBase : X64Reg) (p l : Int32) (chk : Bool) (tblBase : X64Reg)

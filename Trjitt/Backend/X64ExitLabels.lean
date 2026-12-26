@@ -317,10 +317,12 @@ theorem compiled_directPro (h : DriverFits ir plan) (hs : StartsWf ir (drvInp pl
     (hp : proIdAt ir (drvInp plan) i = some pid)
     (hclear : clearAt ir (drvInp plan) i = 0) :
     ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan pid)
-      (proItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
+      (proItems (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) ((drvInp plan).block i).startPc.toNat))
+        (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
         (X64ColdStepper.x64CallFrameStep ir.version plan.cfg) (ir.numSlots + 15).toUInt32) ∧
     land ir plan pid < (compileX64 ir plan).code.size ∧
-    land ir plan pid + itemsLen (proItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
+    land ir plan pid + itemsLen (proItems (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) ((drvInp plan).block i).startPc.toNat))
+        (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
       (X64ColdStepper.x64CallFrameStep ir.version plan.cfg) (ir.numSlots + 15).toUInt32) =
       finalAt ir plan ((drvInp plan).block i).startPc.toNat ∧
     pid.toNat < (compileX64CodeBuf ir plan).2.size ∧
@@ -334,12 +336,14 @@ theorem compiled_directPro (h : DriverFits ir plan) (hs : StartsWf ir (drvInp pl
     omega
   have hok := X64DirectPro.buildDirectProMap_ok ir (drvInp plan).headers (fixedIds ir (drvInp plan)) hproFit
   have hpidRange := proId_range ir (drvInp plan) hproFit hp
-  have key : ∀ st : EmitState, blockHead ir (hotPlan (drvInp plan)) st 0 (some pid) =
+  have key : ∀ st : EmitState, blockHead ir (hotPlan (drvInp plan)) st 0 ((drvInp plan).block i).startPc (some pid) =
       (st.markTargetHere pid).withCb fun b =>
-        emitX64CalleePrologue ir.version (hotPlan (drvInp plan)).cfg st.targets.directDepthFault b := fun _ => rfl
+        emitX64CalleePrologue (FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes ((drvInp plan).block i).startPc.toNat)) ir.version
+          (hotPlan (drvInp plan)).cfg st.targets.directDepthFault b := fun _ => rfl
   have hlab : labelSt ir (drvInp plan) i =
       ((est ir (drvInp plan) i).markTargetHere pid).withCb fun b =>
-        emitX64CalleePrologue ir.version (hotPlan (drvInp plan)).cfg
+        emitX64CalleePrologue (FrameSaves.count (FrameSaves.codeAt (est ir (drvInp plan) i).targets.frameCodes ((drvInp plan).block i).startPc.toNat))
+          ir.version (hotPlan (drvInp plan)).cfg
           (est ir (drvInp plan) i).targets.directDepthFault b := by
     unfold labelSt
     rw [hclear, hp]
@@ -347,7 +351,7 @@ theorem compiled_directPro (h : DriverFits ir plan) (hs : StartsWf ir (drvInp pl
   have hT_est : (est ir (drvInp plan) i).targets = drvTargets ir (drvInp plan) :=
     (walk_blockIn ir (drvInp plan) 0 i _).targets.trans (hot_ok ir (drvInp plan) i).targets
   have hlab_cb : (labelSt ir (drvInp plan) i).cb =
-      emitX64CalleePrologue ir.version plan.cfg (ir.numSlots + 15).toUInt32 (est ir (drvInp plan) i).cb := by
+      emitX64CalleePrologue (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) ((drvInp plan).block i).startPc.toNat)) ir.version plan.cfg (ir.numSlots + 15).toUInt32 (est ir (drvInp plan) i).cb := by
     rw [hlab, X64LayoutProofs.withCb_cb, markTargetHere_cb, hT_est]
     rfl
   -- Walk from `hotStart` to `est i` and from `est i.markTargetHere pid` to `sFault` at `B := proBound`
@@ -430,10 +434,11 @@ theorem compiled_directPro (h : DriverFits ir plan) (hs : StartsWf ir (drvInp pl
       (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hpidRange.2 hGe.base) (by rw [← mark_size _ pid]; exact hPost.size))
       (by unfold fixedIds at hpidRange; omega) (dyn_not_tail hpidRange.1) hoff
   have E : Emits (est ir (drvInp plan) i).cb (labelSt ir (drvInp plan) i).cb
-      (proItems (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
+      (proItems (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) ((drvInp plan).block i).startPc.toNat))
+        (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
         (X64ColdStepper.x64CallFrameStep ir.version plan.cfg) (ir.numSlots + 15).toUInt32) := by
     rw [hlab_cb]
-    exact calleePrologue_emits _ ir.version plan.cfg (ir.numSlots + 15).toUInt32
+    exact calleePrologue_emits _ _ ir.version plan.cfg (ir.numSlots + 15).toUInt32
   have h15 : (ir.numSlots + 15).toUInt32.toNat < (compileX64CodeBuf ir plan).2.size ∧
       (compileX64CodeBuf ir plan).2[(ir.numSlots + 15).toUInt32.toNat]!.toNat ≤
         (compileX64CodeBuf ir plan).1.bytes.size :=
@@ -444,8 +449,7 @@ theorem compiled_directPro (h : DriverFits ir plan) (hs : StartsWf ir (drvInp pl
         unfold proItems thunkGuard pushItems proHead optIns at hx
         split at hx <;>
           simp only [List.cons_append, List.nil_append, List.mem_cons, List.mem_append, List.mem_map,
-            List.not_mem_nil, or_false, reduceCtorEq, and_false, exists_false, false_or, Item.rel.injEq,
-            List.map_cons, List.map_nil] at hx <;> exact hx.2
+            List.not_mem_nil, or_false, reduceCtorEq, and_false, exists_false, false_or, Item.rel.injEq] at hx <;> exact hx.2
       rw [this]; exact h15)
   have hLandPid : land ir plan pid = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
       (est ir (drvInp plan) i).cb.bytes.size := by

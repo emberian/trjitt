@@ -1116,17 +1116,27 @@ instance grew_emitSyscallFront {b₀ : CodeBuf} (cfg : AgaveConfig) (b : CodeBuf
   · exact h
   · exact h.trans (grew_pieces3 _ _ _ _ b)
 
-instance grew_emitX64ExitPopRet {b₀ : CodeBuf} (b : CodeBuf) [Grew b₀ b] :
-    Grew b₀ (emitX64ExitPopRet b) := by
-  unfold emitX64ExitPopRet; dsimp only; infer_instance
+theorem grew_foldl {b₀ : CodeBuf} (f : CodeBuf → X64Reg → CodeBuf) (hf : ∀ b r, Grew b (f b r)) :
+    ∀ (l : List X64Reg) (b : CodeBuf), Grew b₀ b → Grew b₀ (l.foldl f b)
+  | [], _, h => h
+  | r :: l, b, h => grew_foldl f hf l (f b r) (h.trans (hf b r))
 
-instance grew_emitX64CalleeFrame {b₀ : CodeBuf} (step : Int32) (b : CodeBuf)
-    [Grew b₀ b] : Grew b₀ (emitX64CalleeFrame step b) := by
-  unfold emitX64CalleeFrame; dsimp only; infer_instance
+instance grew_emitX64ExitPopRet {b₀ : CodeBuf} (n : Nat) (step : Int32) (b : CodeBuf) [Grew b₀ b] :
+    Grew b₀ (emitX64ExitPopRet n step b) := by
+  unfold emitX64ExitPopRet; dsimp only
+  haveI := grew_foldl (b₀ := b₀) emitPop64 (fun b r => inferInstance) (heldRegs n).reverse _
+    (inferInstance : Grew b₀ (emitAlu64ri32 (if backStep n step == 0 then b else emitAlu64ri32 b .sub rbp (backStep n step)) .add rsp (frameGap n)))
+  infer_instance
 
-instance grew_emitX64CalleePrologue {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig)
+instance grew_emitX64CalleeFrame {b₀ : CodeBuf} (n : Nat) (step : Int32) (b : CodeBuf)
+    [Grew b₀ b] : Grew b₀ (emitX64CalleeFrame n step b) := by
+  unfold emitX64CalleeFrame; dsimp only
+  haveI := grew_foldl (b₀ := b₀) emitPush64 (fun b r => inferInstance) (heldRegs n) b inferInstance
+  infer_instance
+
+instance grew_emitX64CalleePrologue {b₀ : CodeBuf} (n : Nat) (ver : Version) (cfg : AgaveConfig)
     (fault : UInt32) (b : CodeBuf) [Grew b₀ b] :
-    Grew b₀ (emitX64CalleePrologue ver cfg fault b) := by
+    Grew b₀ (emitX64CalleePrologue n ver cfg fault b) := by
   unfold emitX64CalleePrologue; dsimp only; infer_instance
 
 /-- A conditional exit with a refund skips the refund and the jump with a `rel8` branch

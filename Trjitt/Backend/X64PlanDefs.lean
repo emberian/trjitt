@@ -39,7 +39,8 @@ def drvPro : Array UInt32 × Nat :=
 def drvTargets : FixedTargets :=
   { mkFixedTargets ir.numSlots with
     frameBias := x64FrameBias ir inp.info.cfg
-    directProMap := (drvPro ir inp).1 }
+    directProMap := (drvPro ir inp).1
+    frameCodes := FrameSaves.frameSaves ir }
 
 /-- Inline callee prologue target id of block `i`, if block `i` is a direct-call target. -/
 def proIdAt (i : Nat) : Option UInt32 :=

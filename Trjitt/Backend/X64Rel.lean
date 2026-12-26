@@ -29,6 +29,7 @@ open Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.X64Encoder
 open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64IsaLemmas
+open Trjitt.Backend.X64Emit (heldRegs)
 open Trjitt.Backend.X64Adequacy (load64 load64_congr)
 open Trjitt.Backend.Arm64OpSim (cu_refund_step)
 open Trjitt.Backend.Arm64SliceSim (wrote charged)
@@ -74,10 +75,11 @@ theorem boundary_charged {s t : ZellicX86.State} {st : PackedIrState} {n next : 
 
 /-! ## Host state outside the boundary -/
 
-/-- Who pushed the frame of an internal call: the callee's prologue, the slot of a `callReg`, or the shared
-    stepper, which keeps the guest return pc in the caller's header at `[rsp+16]`. The frame is the same. -/
+/-- Who made the frame of an internal call: the callee's prologue, the shared stub of the `callReg`s, or the shared
+    stepper, which keeps the guest return pc in the caller's header at `[rsp+16]`. -/
 inductive CallKind where
-  | direct
+  /-- The frame holds `held` registers, and the callee returns to guest slot `back`. -/
+  | direct (held back : Nat)
   | indirect
   | mid
   deriving DecidableEq, Repr
@@ -86,16 +88,37 @@ inductive CallKind where
 def CallKind.bytes : CallKind → Nat
   | _ => 112
 
-/-- The registers the call pushed, in that order. Uniform `[r11..rbp]` so `EXIT` unwinds directly. -/
+/-- The registers the call pushed, in that order. -/
 def CallKind.saves : CallKind → List X64Reg
-  | _ => [r11, r12, r13, r14, rbp]
+  | .direct n _ => heldRegs n
+  | _ => heldRegs 5
+
+theorem heldRegs_length : ∀ n : Nat, (heldRegs n).length = min n 5
+  | 0 | 1 | 2 | 3 | 4 => rfl
+  | n + 5 => (Nat.min_eq_right (Nat.le_add_left 5 n)).symm
+
+/-- A frame that holds fewer registers holds the first ones, in the same places. -/
+theorem heldRegs_get : ∀ (n i : Nat), i < n → (heldRegs n)[i]? = (heldRegs 5)[i]?
+  | 0, _, h => absurd h (Nat.not_lt_zero _)
+  | 1, 0, _ => rfl
+  | 2, 0, _ | 2, 1, _ => rfl
+  | 3, 0, _ | 3, 1, _ | 3, 2, _ => rfl
+  | 4, 0, _ | 4, 1, _ | 4, 2, _ | 4, 3, _ => rfl
+  | _ + 5, _, _ => rfl
+  | 1, _ + 1, h | 2, _ + 2, h | 3, _ + 3, h | 4, _ + 4, h => by omega
+
+theorem rsp_not_held : ∀ n : Nat, Trjitt.Emit.X64Encoder.rsp ∉ heldRegs n
+  | 0 | 1 | 2 | 3 | 4 => by decide
+  | _ + 5 => show Trjitt.Emit.X64Encoder.rsp ∉ heldRegs 5 by decide
 
 /-- Offset from the callee's `rsp` of the word above the saved registers (`[rsp+104]` = return IP). -/
 def CallKind.top : CallKind → Nat
   | _ => 104
 
 theorem CallKind.saves_length (k : CallKind) : k.saves.length ≤ 5 := by
-  cases k <;> exact Nat.le_refl 5
+  cases k with
+  | direct n _ => exact Nat.le_trans (Nat.le_of_eq (heldRegs_length n)) (Nat.min_le_right _ _)
+  | _ => exact Nat.le_refl 5
 
 theorem CallKind.top_eq (k : CallKind) : (k.top = 104 ∨ k.top = 96) ∧ k.top ≤ k.bytes := by
   cases k <;> simp [CallKind.top, CallKind.bytes]
@@ -153,8 +176,9 @@ def savedVal (L : X64Site) (cf : CallFrame) (r : X64Reg) : BitVec 64 :=
   else x64HostFrameTop L.arena L.bias cf.savedR10
 
 /-- What a call of kind `k` left above the callee's `rsp = p` for the guest frame `cf`:
-    the return IP at `[p+104]`, the five saved registers at `[p+64..96]`, and for `.mid`, the
-    guest return pc in the caller's header at `[p+128]`. -/
+    the return IP at `[p+104]`, the registers the frame holds from `[p+96]` down, and for `.mid`, the
+    guest return pc in the caller's header at `[p+128]`. What it does not hold the callee leaves alone
+    (`FrameSaves.kept_of_runs`). -/
 structure X64Saved (L : X64Site) (m : ZellicX86.Memory) (k : CallKind) (p : Addr)
     (cf : CallFrame) : Prop where
   thunk : L.thunk k (load64 m (p.add 104))
@@ -162,6 +186,7 @@ structure X64Saved (L : X64Site) (m : ZellicX86.Memory) (k : CallKind) (p : Addr
   /-- A call out of the middle of a block goes on in the shared stepper, whatever the slot. -/
   site  : k ≠ .mid → L.ret cf.returnPc (k.resume m p)
   mid   : k = .mid → load64 m (p.add 128) = BitVec.ofNat 64 cf.returnPc
+  back  : ∀ n q, k = .direct n q → q = cf.returnPc
 
 /-- **The host call stack.** `FramesMapped L m frames p r10`: with `rsp = p` and current guest
     frame pointer `r10`, memory `m` holds the activation the prologue built at `L.entryRsp`
@@ -230,14 +255,17 @@ theorem X64Header.congr {m m' : ZellicX86.Memory} {p ctx : Addr} {r10 : UInt64} 
     (w _ (by omega) (by omega)).trans h.depth, (w _ (by omega) (by omega)).trans h.entry⟩
 
 /-- A call record that has all five registers at `[p+64..96]` and return IP at `[p+104]`. -/
-theorem X64Saved.of_all {L : X64Site} {m : ZellicX86.Memory} {k : CallKind} {p : Addr} {cf : CallFrame}
+theorem X64Saved.of_all {L : X64Site} {m : ZellicX86.Memory} {k : CallKind} {p : Addr} {cf : CallFrame} (hk : ∀ n q, k ≠ .direct n q)
     (thunk : L.thunk k (load64 m (p.add 104))) (top : load64 m (p.add 64) = x64HostFrameTop L.arena L.bias cf.savedR10)
     (r9 : load64 m (p.add 72) = cf.savedR9.toBitVec) (r8 : load64 m (p.add 80) = cf.savedR8.toBitVec)
     (r7 : load64 m (p.add 88) = cf.savedR7.toBitVec) (r6 : load64 m (p.add 96) = cf.savedR6.toBitVec)
     (site : k ≠ .mid → L.ret cf.returnPc (k.resume m p)) (mid : k = .mid → load64 m (p.add 128) = BitVec.ofNat 64 cf.returnPc) :
     X64Saved L m k p cf := by
-  refine ⟨thunk, fun i r h => ?_, site, mid⟩
-  have e1 : k.saves = [r11, r12, r13, r14, rbp] ∧ k.top = 104 := by cases k <;> exact ⟨rfl, rfl⟩
+  refine ⟨thunk, fun i r h => ?_, site, mid, fun n q e => absurd e (hk n q)⟩
+  have e1 : k.saves = [r11, r12, r13, r14, rbp] ∧ k.top = 104 := by
+    cases k with
+    | direct n q => exact absurd rfl (hk n q)
+    | _ => exact ⟨rfl, rfl⟩
   rw [e1.1] at h
   rw [e1.2]
   match i, h with
@@ -255,7 +283,7 @@ theorem X64Saved.of_words {L : X64Site} {m m' : ZellicX86.Memory} {k : CallKind}
   have h104 : load64 m' (p.add 104) = load64 m (p.add 104) := w 104 (by omega) (by omega)
   have hres : k.resume m' p = k.resume m p := h104
   refine ⟨by rw [h104]; exact h.thunk, fun i r hr => ?_, by rw [hres]; exact h.site,
-    fun hm => (w _ (by omega) (by omega)).trans (h.mid hm)⟩
+    fun hm => (w _ (by omega) (by omega)).trans (h.mid hm), h.back⟩
   have h1 := k.saves_length
   have h2 := (List.getElem?_eq_some_iff.mp hr).1
   have h3 := k.top_eq.1
@@ -313,7 +341,7 @@ theorem FramesMapped.rearena {L : X64Site} {A : NativeArena} {m : ZellicX86.Memo
   induction h with
   | entry h => exact .entry (hctx ▸ h)
   | push k _ h saved ih =>
-    refine .push k ih (hctx ▸ h) ⟨saved.thunk, fun i r hr => (saved.regs i r hr).trans ?_, saved.site, saved.mid⟩
+    refine .push k ih (hctx ▸ h) ⟨saved.thunk, fun i r hr => (saved.regs i r hr).trans ?_, saved.site, saved.mid, saved.back⟩
     simp only [savedVal, x64HostFrameTop, hst]
 
 /-- The region pointers and lengths of `TrjittNativeCtx` (`+0x68..+0xA0`) and its store views

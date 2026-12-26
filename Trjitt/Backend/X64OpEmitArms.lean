@@ -171,21 +171,33 @@ theorem callSyscall_emits {hash : UInt32} :
 /-- **The `exit` arm** of a program with internal calls. -/
 theorem exit_emits (hcalls : plan.hasInternalCalls = true) :
     Emits st.cb (emitX64Op ir plan st pc .exit bmax cuB w0 w1 slow redirect).cb
-      (exitNestedItems (refundOf bmax cuB)
-        (st.allocExitStub pc.toUInt32 (refundOf bmax cuB)).2) := by
+      (exitItems (FrameSaves.outer (FrameSaves.codeAt st.targets.frameCodes pc)) (FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes pc))
+        (x64CallFrameStep ir.version plan.cfg) (refundOf bmax cuB) (st.allocExitStub pc.toUInt32 (refundOf bmax cuB)).2) := by
   let R := refundOf bmax cuB
   let sx := st.allocExitStub pc.toUInt32 R
+  let n := FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes pc)
+  let step := x64CallFrameStep ir.version plan.cfg
   have e : emitX64Op ir plan st pc .exit bmax cuB w0 w1 slow redirect =
-      sx.1.withCb fun b =>
-        emitX64ExitPopRet (if R == 0
+      if FrameSaves.outer (FrameSaves.codeAt st.targets.frameCodes pc) then sx.1.withCb fun b =>
+        emitX64ExitPopRet n step (if R == 0
           then emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e sx.2
           else emitAlu64ri32 (emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth)
-            rax rax) .e sx.2) .add x64Cu (Int32.ofInt R)) := by
+            rax rax) .e sx.2) .add x64Cu (Int32.ofInt R))
+      else st.withCb fun b => emitX64ExitPopRet n step (if R == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt R)) := by
     show (if (!plan.hasInternalCalls) = true then _ else _) = _
     rw [hcalls]
     rfl
-  rw [e, withCb_cb, allocExitStub_cb]
-  exact exitNested_emits _ _ _
+  rw [e]
+  unfold exitItems
+  cases FrameSaves.outer (FrameSaves.codeAt st.targets.frameCodes pc) with
+  | true =>
+    simp only [↓reduceIte]
+    rw [withCb_cb, allocExitStub_cb]
+    exact exitNested_emits _ _ _ _ _
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [withCb_cb]
+    exact exitInner_emits _ _ _ _
 
 end Arms
 

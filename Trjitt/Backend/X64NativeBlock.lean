@@ -250,7 +250,8 @@ theorem slot_out (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
     have tk := (U1.walk.tasks.trans h5.tasks).trans (walk_midPhase 0 ir (drvInp plan) _).tasks
     rw [ee] at ext tk
     have hL : LiveIn arch a ir plan vmE (offAt ir plan (tick s st.vm.pc)) st 1 mt.1 := ⟨r2.rel, r2.at_, r2.inv.mem⟩
-    rcases exit_run (sys := sys) (b0 := false) (b1 := false) (bmax := 1) (cu := 0) hF X.starts X.cov.wf X.abi X.room X.img (Nat.le_refl 1) (by decide) hop G.leaf
+    rcases exit_run (sys := sys) (b0 := false) (b1 := false) (bmax := 1) (cu := 0) hF X.starts X.cfg_eq X.cov.wf X.abi X.room X.img (Nat.le_refl 1) (by decide) hop G.leaf
+      (FrameSaves.kept_of_runs X.cov.wf X.sysWf (runs_of_reach G.entry G.reach) hlt)
       h0 hlt hcold
       (w1.targets.trans P.targets) St.good.wf ext tk hL with ⟨g1, g2⟩ | ⟨g0, g1, g2⟩
     · exact halts_of_exec (m := (mt, m.2)) X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩) fun _ => G.side

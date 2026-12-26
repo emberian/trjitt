@@ -242,19 +242,20 @@ theorem walk_emitOrdinaryBlock {B : Nat} {s : EmitState} (ir : PackedIrProg) (pl
 /-- The state in front of a block's label: with vector state to clear on entry, the jump over
     the clear is in front of it; the prologue of a direct callee is in front of it too. -/
 def blockHead (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (incoming : UInt16) (proId? : Option UInt32) : EmitState :=
+    (incoming : UInt16) (startPc : UInt32) (proId? : Option UInt32) : EmitState :=
   let st := if incoming == 0 then st else
     st.allocTarget.1.withCb fun b => emitJmpRelaxFixup b st.allocTarget.2
   match proId? with
   | some pid =>
     (st.markTargetHere pid).withCb fun b =>
-      emitX64CalleePrologue ir.version plan.cfg st.targets.directDepthFault b
+      emitX64CalleePrologue (FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes startPc.toNat)) ir.version plan.cfg
+        st.targets.directDepthFault b
   | none => st
 
 /-- The state behind the block's label and its entry clear. -/
 def blockOpen (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (incoming : UInt16) (startPc : UInt32) (proId? : Option UInt32) : EmitState :=
-  let s := ((blockHead ir plan st incoming proId?).markTargetHere startPc).withCb fun b => b.markPc startPc.toNat
+  let s := ((blockHead ir plan st incoming startPc proId?).markTargetHere startPc).withCb fun b => b.markPc startPc.toNat
   if incoming == 0 then s
   else (clearWindows s incoming).markTargetHere st.allocTarget.2
 
@@ -282,9 +283,9 @@ theorem emitX64Block_split (ir : PackedIrProg) (plan : MachPlan) (st : EmitState
     simp only [hin, Bool.false_eq_true, ↓reduceIte] <;> rfl
 
 theorem walk_blockHead {B : Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
-    (inc : UInt16) (proId? : Option UInt32)
+    (inc : UInt16) (pc : UInt32) (proId? : Option UInt32)
     (hpro : ∀ pid, proId? = some pid → DynAt B st pid) :
-    Walk B st (blockHead ir plan st inc proId?) := by
+    Walk B st (blockHead ir plan st inc pc proId?) := by
   unfold blockHead
   dsimp only
   cases proId? with

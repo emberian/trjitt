@@ -105,7 +105,7 @@ def est (i : Nat) : EmitState := blockIn ir inp i (hot ir inp i).1
 /-- The state block `i`'s pc label is bound in. It is `est i` unless the block clears vector
     state on entry or a prologue is in front of it. -/
 def labelSt (i : Nat) : EmitState :=
-  blockHead ir (hotPlan inp) (est ir inp i) (clearAt ir inp i) (proIdAt ir inp i)
+  blockHead ir (hotPlan inp) (est ir inp i) (clearAt ir inp i) (inp.block i).startPc (proIdAt ir inp i)
 
 theorem labelSt_eq {i : Nat} (h : clearAt ir inp i = 0) (hp : proIdAt ir inp i = none) :
     labelSt ir inp i = est ir inp i := by
@@ -187,7 +187,7 @@ theorem walk_block (i : Nat) (h : HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
       (hot ir inp (i + 1)).1 := by
   have w1 : Walk (fixedIds ir inp) (hot ir inp i).1 (est ir inp i) := walk_blockIn ir inp _ i _
   have w2 : Walk (fixedIds ir inp) (est ir inp i) (labelSt ir inp i) :=
-    walk_blockHead ir (hotPlan inp) _ _ _ fun pid hp =>
+    walk_blockHead ir (hotPlan inp) _ _ _ _ fun pid hp =>
       proIdAt_dyn ir inp (Nat.le_trans h.proBase w1.size) hp
   have hT : (est ir inp i).targets = drvTargets ir inp := w1.targets.trans h.targets
   have hsz : (hot ir inp i).1.targetOffs.size ≤ (labelSt ir inp i).targetOffs.size :=
@@ -236,7 +236,7 @@ theorem hot_ok : ∀ i, HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
     have h := hot_ok i
     have w1 : Walk (fixedIds ir inp) (hot ir inp i).1 (est ir inp i) := walk_blockIn ir inp _ i _
     have w2 : Walk (fixedIds ir inp) (est ir inp i) (labelSt ir inp i) :=
-      walk_blockHead ir (hotPlan inp) _ _ _ fun pid hp =>
+      walk_blockHead ir (hotPlan inp) _ _ _ _ fun pid hp =>
         proIdAt_dyn ir inp (Nat.le_trans h.proBase w1.size) hp
     have w3 := walk_block ir inp i h
     have hle : (est ir inp i).targetOffs.size ≤ (hot ir inp (i + 1)).1.targetOffs.size := by
@@ -254,7 +254,7 @@ theorem hot_ok : ∀ i, HotOk ir inp (hot ir inp i).1 (hot ir inp i).2
       · cases hid
 
 theorem walk_labelSt (i : Nat) : Walk (fixedIds ir inp) (est ir inp i) (labelSt ir inp i) :=
-  walk_blockHead ir (hotPlan inp) _ _ _ fun pid hp =>
+  walk_blockHead ir (hotPlan inp) _ _ _ _ fun pid hp =>
     proIdAt_dyn ir inp (Nat.le_trans (hot_ok ir inp i).proBase (walk_blockIn ir inp 0 i _).size) hp
 
 /-- One block binds its own pc label and nothing else below `fixedIds`. -/

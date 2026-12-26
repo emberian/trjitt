@@ -296,12 +296,12 @@ instance big_emitX64MacroStraightLineToBuf {b₀ : CodeBuf} (b : CodeBuf) (kind 
     Big b₀ (emitX64MacroStraightLineToBuf b kind ct ca r0 r1 r2 r3 a0 a1 s0 s1) := h.then (inferInstance : Grew b (emitX64MacroStraightLineToBuf b kind ct ca r0 r1 r2 r3 a0 a1 s0 s1))
 instance big_emitColdTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc cu short wide : UInt32) (isCall : Bool) [h : Big b₀ b] :
     Big b₀ (emitColdTransfer b pc cu short wide isCall) := h.then (inferInstance : Grew b (emitColdTransfer b pc cu short wide isCall))
-instance big_emitX64ExitPopRet {b₀ : CodeBuf} (b : CodeBuf) [h : Big b₀ b] :
-    Big b₀ (emitX64ExitPopRet b) := h.then (inferInstance : Grew b (emitX64ExitPopRet b))
-instance big_emitX64CalleePrologue {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (fault : UInt32) (b : CodeBuf) [h : Big b₀ b] :
-    Big b₀ (emitX64CalleePrologue ver cfg fault b) := h.then (inferInstance : Grew b (emitX64CalleePrologue ver cfg fault b))
-instance big_emitX64CalleeFrame {b₀ : CodeBuf} (step : Int32) (b : CodeBuf) [h : Big b₀ b] :
-    Big b₀ (emitX64CalleeFrame step b) := h.then (inferInstance : Grew b (emitX64CalleeFrame step b))
+instance big_emitX64ExitPopRet {b₀ : CodeBuf} (n : Nat) (step : Int32) (b : CodeBuf) [h : Big b₀ b] :
+    Big b₀ (emitX64ExitPopRet n step b) := h.then (inferInstance : Grew b (emitX64ExitPopRet n step b))
+instance big_emitX64CalleePrologue {b₀ : CodeBuf} (n : Nat) (ver : Version) (cfg : AgaveConfig) (fault : UInt32) (b : CodeBuf) [h : Big b₀ b] :
+    Big b₀ (emitX64CalleePrologue n ver cfg fault b) := h.then (inferInstance : Grew b (emitX64CalleePrologue n ver cfg fault b))
+instance big_emitX64CalleeFrame {b₀ : CodeBuf} (n : Nat) (step : Int32) (b : CodeBuf) [h : Big b₀ b] :
+    Big b₀ (emitX64CalleeFrame n step b) := h.then (inferInstance : Grew b (emitX64CalleeFrame n step b))
 instance big_emitBranchWithOptionalRefund {b₀ : CodeBuf} (b : CodeBuf) (cc : Option X64Cond) (tid : UInt32) (refund : Nat) (target : UInt32) [h : Big b₀ b] :
     Big b₀ (emitBranchWithOptionalRefund b cc tid refund target) := h.then (inferInstance : Grew b (emitBranchWithOptionalRefund b cc tid refund target))
 instance big_emitSsePubkey {b₀ : CodeBuf} (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) [h : Big b₀ b] :

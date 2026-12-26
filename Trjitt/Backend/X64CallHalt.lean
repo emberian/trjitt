@@ -333,7 +333,7 @@ def depthFaultItems (epi : UInt32) : List Item :=
    .rel [0xE9#8] epi]
 
 /-- **`callImm` with the call depth used up**: the C caller sees `callDepthExceeded`. -/
-theorem callImm_depth_haltRel {off : UInt32 → Nat} {kS refund : Nat} {s0 : State}
+theorem callImm_depth_haltRel {off : UInt32 → Nat} {n kS refund : Nat} {s0 : State}
     {pc32 stub fault epi : UInt32} {step : Int32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hrefund : refund < 2 ^ 31)
@@ -341,7 +341,7 @@ theorem callImm_depth_haltRel {off : UInt32 → Nat} {kS refund : Nat} {s0 : Sta
     (h : Between prof a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hdepth : st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hsite : ItemsAt img off kS (callSiteItems pc32 refund stub))
-    (hpro : ItemsAt img off (off stub) (proItems
+    (hpro : ItemsAt img off (off stub) (proItems n
       (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) step fault))
     (hpad : ItemsAt img off (off fault) (depthFaultItems epi))
     (hstub : off stub < img.size) (hfault : off fault < img.size) (hepi : off epi < img.size)
@@ -457,13 +457,13 @@ theorem exitTail_haltRel {off : UInt32 → Nat} {vm : VmState} {kX refund p lo h
     rfl
 
 /-- **`exit` at depth 0 in a program with internal calls**: the C caller sees `ok`, and guest memory where it was. -/
-theorem exit_top_haltRel {off : UInt32 → Nat} {kX refund : Nat} {s0 : State}
+theorem exit_top_haltRel {off : UInt32 → Nat} {n kX refund : Nat} {step : Int32} {s0 : State}
     {pc32 exitTop epi : UInt32} {bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hrefund : refund < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
     (h : Between prof a img ver cfg vmE bias ret thunk kX st (refund + 1) s0)
     (hfr : st.vm.frames.size = 0)
-    (hcode : ItemsAt img off kX (exitNestedItems refund exitTop))
+    (hcode : ItemsAt img off kX (exitNestedItems n step refund exitTop))
     (hstub : ItemsAt img off (off exitTop) (exitTopItems pc32 refund epi))
     (htop : off exitTop < img.size) (hepi : off epi < img.size)
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
@@ -483,7 +483,7 @@ theorem exit_top_haltRel {off : UInt32 → Nat} {kX refund : Nat} {s0 : State}
     exact ⟨show p + 40 + 8 ≤ _ by omega, hdep⟩
   have h0 := CS.start (lo := 0) (c := false) z h.rip hF
   obtain ⟨c1, -⟩ := itemsAt_append.mp hcode
-  simp only [ItemsAt] at c1
+  simp only [exitTest, ItemsAt] at c1
   obtain ⟨c1, c2, c3, -⟩ := c1
   krun h0.load z rax rsp 40 (.stk (p + 40)) _ (by kmem)
     (ea_stk (d := 40) x.sp (by decide +kernel) (by omega)) c1 => s1 h1

@@ -1,3 +1,4 @@
+import Trjitt.Backend.FrameSaves
 import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.X64DirectPro
 import Trjitt.Backend.X64MemCall
@@ -106,6 +107,8 @@ structure FixedTargets where
   coldMidShared       : UInt32 := 0
   coldOocBase         : UInt32
   directProMap        : Array UInt32 := #[]
+  /-- What frames hold, slot by slot (`FrameSaves`). Empty: everything. -/
+  frameCodes          : ByteArray := .empty
   deriving Inhabited
 
 /-- Direct-call inline prologue target ID for guest PC `tgtPc`, or `0xFFFFFFFF` if none. -/
@@ -638,28 +641,55 @@ def emitX64SyscallTramp (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
 @[inline] def callFrameStep (ver : Version) (cfg : AgaveConfig) : Int32 :=
   x64CallFrameStep ver cfg
 
-/-- `exit` below the outermost frame: drop the callee's header, take back the caller's pinned frame pointer and
-    `r9..r6`, and return to the call site. The return address is the one the site's `CALL` pushed, so the
-    return predictor pairs them. -/
-def emitX64ExitPopRet (b : CodeBuf) : CodeBuf :=
-  let b := emitAlu64ri32 b .add rsp (calleeHeaderBytes + 16)
-  let b := emitPop64 b rbp
-  let b := emitPop64 b r14
-  let b := emitPop64 b r13
-  let b := emitPop64 b r12
-  let b := emitPop64 b r11
-  emitRet b
+/-- The registers of the caller that a frame holds when it holds `n`, as they are pushed: `r6..r9`, then the pinned
+    frame pointer. The first of them is always at `rsp + 96`, whatever `n` is. -/
+def heldRegs : Nat → List X64Reg
+  | 0 => []
+  | 1 => [r11]
+  | 2 => [r11, r12]
+  | 3 => [r11, r12, r13]
+  | 4 => [r11, r12, r13, r14]
+  | _ => [r11, r12, r13, r14, rbp]
 
-/-- The frame of a call, 112 bytes with the return address above it: the caller's `r6..r9` and pinned frame
-    pointer, then the callee's header, whose words come from the caller's header at `rsp + 112`. `rax` is the
-    caller's depth, `step` how far the guest's frame pointer moves. `rsp` is 16-byte aligned behind it. -/
-def emitX64CalleeFrame (step : Int32) (b : CodeBuf) : CodeBuf :=
-  let b := emitPush64 b r11
-  let b := emitPush64 b r12
-  let b := emitPush64 b r13
-  let b := emitPush64 b r14
-  let b := emitPush64 b rbp
-  let b := emitAlu64ri32 b .sub rsp (calleeHeaderBytes + 16)
+theorem heldRegs_at : heldRegs 0 = [] ∧ heldRegs 1 = [r11] ∧ heldRegs 2 = [r11, r12] ∧ heldRegs 3 = [r11, r12, r13] ∧
+    heldRegs 4 = [r11, r12, r13, r14] ∧ heldRegs 5 = [r11, r12, r13, r14, rbp] := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- From the last one of them down to the callee's `rsp`: the header of the callee and the room of the others. -/
+def frameGap : Nat → Int32
+  | 0 => 104
+  | 1 => 96
+  | 2 => 88
+  | 3 => 80
+  | 4 => 72
+  | _ => calleeHeaderBytes + 16
+
+/-- How far `exit` moves the pinned frame pointer back when the frame does not hold it. -/
+def backStep : Nat → Int32 → Int32
+  | 0, step | 1, step | 2, step | 3, step | 4, step => step
+  | _, _ => 0
+
+theorem backStep_at (step : Int32) : backStep 0 step = step ∧ backStep 1 step = step ∧ backStep 2 step = step ∧ backStep 3 step = step ∧
+    backStep 4 step = step ∧ backStep 5 step = 0 := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `exit` below the outermost frame: take off the frame of a call that moved the guest's frame pointer by `step`, give back
+    the `n` registers it holds, and return to the call site. The return address is the one the site's `CALL` pushed, so
+    the return predictor pairs them. -/
+def emitX64ExitPopRet (n : Nat) (step : Int32) (b : CodeBuf) : CodeBuf :=
+  let b := if backStep n step == 0 then b else emitAlu64ri32 b .sub rbp (backStep n step)
+  let b := emitAlu64ri32 b .add rsp (frameGap n)
+  emitRet ((heldRegs n).reverse.foldl emitPop64 b)
+
+theorem emitX64ExitPopRet_five (step : Int32) (b : CodeBuf) : emitX64ExitPopRet 5 step b =
+    emitRet (emitPop64 (emitPop64 (emitPop64 (emitPop64 (emitPop64 (emitAlu64ri32 b .add rsp (calleeHeaderBytes + 16)) rbp) r14) r13)
+      r12) r11) := rfl
+
+/-- The frame of a call, 112 bytes with the return address above it: `n` registers of the caller (`heldRegs`), then the
+    callee's header, whose words come from the caller's header at `rsp + 112`. `rax` is the caller's depth, `step` how far the
+    guest's frame pointer moves. `rsp` is 16-byte aligned behind it. A host reads off the native stack how deep a program
+    called, so every call takes the same number of bytes. -/
+def emitX64CalleeFrame (n : Nat) (step : Int32) (b : CodeBuf) : CodeBuf :=
+  let b := (heldRegs n).foldl emitPush64 b
+  let b := emitAlu64ri32 b .sub rsp (frameGap n)
   let b := emitMov64rm b rcx rsp (112 + frameOffCtx)
   let b := emitMov64mr b rsp frameOffCtx rcx
   let b := emitMov64rm b rcx rsp (112 + frameOffEntryRsp)
@@ -673,13 +703,13 @@ def emitX64CalleeFrame (step : Int32) (b : CodeBuf) : CodeBuf :=
 
 /-- The prologue of a direct callee, in front of the label of its first block, which it falls into. A direct
     call enters here with its pc in `ecx`, for the fault path. -/
-def emitX64CalleePrologue (ver : Version) (cfg : AgaveConfig) (depthFault : UInt32)
+def emitX64CalleePrologue (n : Nat) (ver : Version) (cfg : AgaveConfig) (depthFault : UInt32)
     (b : CodeBuf) : CodeBuf :=
   let maxD := cfg.maxCallDepth - 1
   let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
   let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
   let b := emitJccFixup b .ae depthFault
-  emitX64CalleeFrame (callFrameStep ver cfg) b
+  emitX64CalleeFrame n (callFrameStep ver cfg) b
 
 /-- Behind a comparison: go on if `ok`, else take the return address into the call site off the stack and end the
     program with `invalidCallTarget`. The branch jumps over the 14 bytes behind it. -/
@@ -705,7 +735,7 @@ def emitX64CallxStub (b : CodeBuf) (step maxD : Int32) (textVaddr numSlots : UIn
   let b := emitImm64Compact b rax numSlots
   let b := emitX64TargetCheck (emitAlu64rr b .cmp rdx rax) .b targets.epilogueCommon
   let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
-  let b := emitX64CalleeFrame step b
+  let b := emitX64CalleeFrame 5 step b
   let b := lookupCallPc b rdx targets.pcTable
   let b := emitTest32rr b rax rax
   let b := emitJccRel8 b .ns 8
@@ -720,8 +750,14 @@ def emitX64CallxStub (b : CodeBuf) (step maxD : Int32) (textVaddr numSlots : UIn
   emitJmpReg b rdx
 
 /-- The length of `emitX64CalleePrologue`: it holds no branch that relaxation shortens. -/
-def calleePrologueLen (ver : Version) (cfg : AgaveConfig) : Nat :=
-  (emitX64CalleePrologue ver cfg 0 (CodeBuf.emptyWithCapacity 0 0)).bytes.size
+def calleePrologueLen (n : Nat) (ver : Version) (cfg : AgaveConfig) : Nat :=
+  (emitX64CalleePrologue n ver cfg 0 (CodeBuf.emptyWithCapacity 0 0)).bytes.size
+
+/-- Precomputed prologue byte length for layout block `i` in `parallelBlocks`. -/
+def calleePrologueLenAt (ver : Version) (cfg : AgaveConfig) (frameCodes : ByteArray)
+    (headers : Array X64Stream.Header) : Nat → UInt32 :=
+  let lens := (Array.range 6).map fun k => (calleePrologueLen k ver cfg).toUInt32
+  fun i => lens[FrameSaves.count (FrameSaves.codeAt frameCodes headers[i]!.startPc.toNat)]!
 
 /-! ## 4. Per-Op Zen 5 Emission (Shared by Hot Slices, Cold Deopts & Mid-Block `callx` Pads) -/
 
@@ -1138,13 +1174,20 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let b := emitAlu32rr b .xor rax rax
         emitJmpFixup b targets.epilogueCommon
     else
-      let (st, exitTopTgt) := st.allocExitStub pcU32 trapRefund
-      st.withCb fun b =>
-        let b := emitMov64rm b rax rsp frameOffCallDepth
-        let b := emitTest64rr b rax rax
-        let b := emitJccFixup b .e exitTopTgt
-        let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
-        emitX64ExitPopRet b
+      let code := FrameSaves.codeAt targets.frameCodes pc
+      let step := callFrameStep ver cfg
+      if FrameSaves.outer code then
+        let (st, exitTopTgt) := st.allocExitStub pcU32 trapRefund
+        st.withCb fun b =>
+          let b := emitMov64rm b rax rsp frameOffCallDepth
+          let b := emitTest64rr b rax rax
+          let b := emitJccFixup b .e exitTopTgt
+          let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
+          emitX64ExitPopRet (FrameSaves.count code) step b
+      else
+        st.withCb fun b =>
+          let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
+          emitX64ExitPopRet (FrameSaves.count code) step b
   | .macroOp kind spanSlots cuTaken cuAlt r0 r1 r2 r3 arg0 arg1 =>
     if forceSlowWin && kind == .winLoadPair64 then
       match ir.getSlot (pc + 1) with
@@ -1593,8 +1636,9 @@ def emitX64Block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blkIdx 
     | some pid =>
       -- Read in front of the write: a function that holds `st` would make `markTargetHere` copy the whole target table.
       let depthFault := st.targets.directDepthFault
+      let held := FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes startPc)
       (st.markTargetHere pid).withCb fun b =>
-        emitX64CalleePrologue ir.version plan.cfg depthFault b
+        emitX64CalleePrologue held ir.version plan.cfg depthFault b
     | none => st
   let st := st.markTargetHere blk.startPc
   let st := st.withCb fun b => b.markPc startPc
@@ -1955,7 +1999,7 @@ private def relocateFixupsLoop (src : FixupSlab) (base fixed : UInt32) (ids : Ar
     relocateFixupsLoop src base fixed ids rem (i + 1) (CodeBuf.pushFixup out (pos + base) newId k)
 
 private def linkBlockOffsLoop (startPcOf : Nat → Nat) (proIdOf : Nat → Option UInt32)
-    (proLen : UInt32) (srcOffs : Array UInt32) (firstPC : Nat) (shift : UInt32) :
+    (proLen : Nat → UInt32) (srcOffs : Array UInt32) (firstPC : Nat) (shift : UInt32) :
     Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
   | 0, _, offsets, pcs => (offsets, pcs)
   | rem + 1, i, offsets, pcs =>
@@ -1963,14 +2007,14 @@ private def linkBlockOffsLoop (startPcOf : Nat → Nat) (proIdOf : Nat → Optio
     let off := srcOffs[pc - firstPC]! + shift
     let offsets1 := offsets.set! pc off
     let offsets' := match proIdOf i with
-      | some pid => offsets1.set! pid.toNat (off - proLen)
+      | some pid => offsets1.set! pid.toNat (off - proLen i)
       | none => offsets1
     let pcs' := if pc < pcs.size then pcs.set! pc off else pcs.push off
     linkBlockOffsLoop startPcOf proIdOf proLen srcOffs firstPC shift rem (i + 1) offsets' pcs'
 
 /-- Replay stub insertions by local allocation order. Hash table iteration
 order later controls the physical placement of the shared bodies. -/
-private def linkHot (startPcOf : Nat → Nat) (proIdOf : Nat → Option UInt32) (proLen : UInt32)
+private def linkHot (startPcOf : Nat → Nat) (proIdOf : Nat → Option UInt32) (proLen : Nat → UInt32)
     (fixed : Nat) (dst : EmitState) (base : Nat)
     (part : ParallelEmit.Span × EmitState) : EmitState := Id.run do
   let (r,src) := part
@@ -2030,7 +2074,7 @@ termination_by cs => cs.length
     and `X64Lazy.compactWithWorkers`, guaranteeing bit-exact output vs `workers = 1`. -/
 def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : Nat)
     (cut : Nat → Nat) (emit : EmitState → ParallelEmit.Span → EmitState)
-    (st : EmitState) (proIdOf : Nat → Option UInt32 := fun _ => none) (proLen : Nat := 0) : EmitState :=
+    (st : EmitState) (proIdOf : Nat → Option UInt32 := fun _ => none) (proLen : Nat → UInt32 := fun _ => 0) : EmitState :=
   let effWorkers := min workers 8
   if effWorkers ≤ 1 || numBlocks < 512 then emit st ⟨0, numBlocks⟩ else
   let width := max 256 ((numBlocks + effWorkers - 1) / effWorkers)
@@ -2046,7 +2090,7 @@ def parallelBlocks (numBlocks : Nat) (startPcOf : Nat → Nat) (workers fixed : 
       let base := curBuf.size
       let bs := c.2.cb.bytes
       let nextBuf := if bs.size > 1 then bs.copySlice 1 curBuf base (bs.size - 1) false else curBuf
-      (nextBuf, linkHot startPcOf proIdOf proLen.toUInt32 fixed curSt base c))
+      (nextBuf, linkHot startPcOf proIdOf proLen fixed curSt base c))
     (buf, ⟨tasks, ⟨ByteArray.empty, pcs, fs⟩⟩)
   ⟨s.toEmitTasks, ⟨out, s.cb.pcOffs, s.cb.fixupData⟩⟩
 
@@ -2086,7 +2130,7 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
   let proBase := numSlots + 20 + numColdOoc
   let (directProMap, numPros) := X64DirectPro.buildDirectProMap ir headers proBase
   let targets := { mkFixedTargets numSlots with
-    frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap }
+    frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap, frameCodes := FrameSaves.frameSaves ir }
   let initTargetsCount := proBase + numPros
   -- Map `blockId -> oocTargetId` via dense `Array UInt32` (`0xFFFFFFFF` if none).
   let blockOocMap := Id.run do
@@ -2156,7 +2200,8 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
   let cut := ParallelEmit.afterChain (fun i => edges[i]!.reuseNext) n
   let st := if workers ≤ 1 then emit st ⟨0, n⟩
             else parallelBlocks n (fun i => headers[i]!.startPc.toNat) workers initTargetsCount cut emit st
-              (fun i => X64DirectPro.proIdAt directProMap headers i) (calleePrologueLen ir.version plan.cfg)
+              (fun i => X64DirectPro.proIdAt directProMap headers i)
+              (calleePrologueLenAt ir.version plan.cfg targets.frameCodes headers)
   let hotEnd := st.cb.bytes.size.toUInt32
   -- 3. Deopt through the shared stepper for linear slices, native replay otherwise.
   let st := Id.run do

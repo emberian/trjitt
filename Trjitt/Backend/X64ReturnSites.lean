@@ -198,7 +198,30 @@ def midPop (ir : PackedIrProg) (plan : MachPlan) : Nat :=
 /-- **Where a call of kind `kd` returns to.** The callee's `exit` has taken the frame off. -/
 def ThunkAt (ir : PackedIrProg) (plan : MachPlan) (base : Addr) (kd : CallKind) (x : Addr) : Prop :=
   ∃ kT, x = base.add kT ∧ kT < (compileX64 ir plan).code.size ∧
-    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan)
+    ItemsAt (compileX64 ir plan).code (land ir plan) kT (popItems kd) ∧ (kd = .mid → CallxLive ir plan ∧ kT = midPop ir plan) ∧
+    ∀ n q, kd = .direct n q → n = FrameSaves.site ir (FrameSaves.codeAt (FrameSaves.frameSaves ir)) q
+
+/-- The frame of a direct call holds what its callee takes. -/
+theorem direct_site {ir : PackedIrProg} {pc : Nat} {t : UInt32} (hop : ir.getSlot pc = .callImm t) :
+    ∀ n q, CallKind.direct (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) t.toNat)) (pc + 1) = .direct n q →
+      n = FrameSaves.site ir (FrameSaves.codeAt (FrameSaves.frameSaves ir)) q := by
+  intro n q e
+  injection e with e1 e2
+  subst e1 e2
+  unfold FrameSaves.site
+  rw [Nat.add_sub_cancel, hop]
+
+/-- **What a run leaves in its frames is what the compiled `exit` counts on**, in compiled code and in the shared stepper. -/
+theorem leftAlone {ir : PackedIrProg} {plan : MachPlan} {base : Addr} {st : PackedIrState}
+    (E : FrameSaves.AtExit ir (FrameSaves.codeAt (FrameSaves.frameSaves ir)) st) (h0 : st.vm.frames.size > 0) :
+    LeftAlone (ThunkAt ir plan base) (callFrameBump ir.version ir.cfg) st.vm
+      (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) st.vm.pc)) :=
+  ⟨fun m _ ⟨_, _, _, _, _, hs⟩ => by rw [hs m _ rfl]; exact E.holds h0, E.kept h0⟩
+
+theorem leftAlone_mid {ir : PackedIrProg} {plan : MachPlan} {base : Addr} {st : PackedIrState}
+    (E : FrameSaves.AtExit ir (FrameSaves.codeAt (FrameSaves.frameSaves ir)) st) (hc : st.coldMidBlock = true) (h0 : st.vm.frames.size > 0) :
+    LeftAlone (ThunkAt ir plan base) (callFrameBump ir.version ir.cfg) st.vm 5 :=
+  ⟨fun m _ ⟨_, _, _, _, _, hs⟩ => by rw [hs m _ rfl, E.whole hc h0]; exact Nat.le_refl _, fun k h1 h2 => absurd h1 (by omega)⟩
 
 section Compiled
 
@@ -270,7 +293,7 @@ theorem cameBack_of {kR : Nat} {t : State} (h : Back a (RetAt ir plan a.codeBase
   · obtain ⟨e, R, r2⟩ := h
     exact .inl ⟨e, R, l1, ⟨by rw [g1]; exact r2, g2⟩, l3⟩
   · obtain ⟨kT', h1, h4⟩ := h4
-    obtain ⟨hcr, hk⟩ := h4.2.2 rfl
+    obtain ⟨hcr, hk⟩ := h4.2.2.1 rfl
     refine .inr ⟨hcr, ⟨l1, ⟨?_, g2⟩, l3⟩, h6⟩
     rw [g1, h5, ← addr_add_add, h1, hk, addr_add_add]
 
@@ -342,7 +365,7 @@ theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp
   rw [X64LayoutProofs.withCb_cb] at ext
   obtain ⟨hproI, hpidIn, hfall, hpidLt, hpidVal⟩ := compiled_directPro h hs hidx hpid (hpro0 idx hidx (by rw [hpid]; simp))
   rw [hcfg] at hproI hfall
-  rw [hsp] at hfall
+  rw [hsp] at hfall hproI
   generalize s.targets.directProFor t.toNat = pid at ext hret hproI hpidIn hfall hpidLt hpidVal
   have E := callSite_emits s.cb st.vm.pc.toUInt32 pid 0
   simp only [beq_self_eq_true, ↓reduceIte] at E
@@ -359,7 +382,7 @@ theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp
   exact callImm_live (sys := sys) (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt
     (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hcu hpc hcold hop
     (toUInt32_toNat_of_lt (by omega)).symm hok hL I hproI D1 hpidIn D2 hepi
-    ⟨eR, RR, hre⟩ ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx)⟩ (epilogueAt_compiled h)
+    ⟨eR, RR, hre⟩ ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx), direct_site hop⟩ (epilogueAt_compiled h)
 
 private theorem callAt_callee {ir : PackedIrProg} {start pc : Nat} {t : UInt32} {k : X64MemCall.Key}
     (hop : ir.getSlot pc = .callImm t) (hca : X64MemCall.callAt ir start pc = some k) :
@@ -518,7 +541,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
         rw [land_fixed h (by decide)]; exact (compiled_epilogue h).inside
       obtain ⟨hproI, hpidIn, hfall, hpidLt, hpidVal⟩ := compiled_directPro h hs hidx hpid (hpro0 idx hidx (by rw [hpid]; simp))
       rw [hcfg] at hproI hfall
-      rw [hsp] at hfall
+      rw [hsp] at hfall hproI
       have hload_id : (drvTargets ir (drvInp plan)).winExtLoad = (ir.numSlots + 10).toUInt32 := rfl
       have hstore_id : (drvTargets ir (drvInp plan)).winExtStore = (ir.numSlots + 11).toUInt32 := rfl
       have hbias_id : (drvTargets ir (drvInp plan)).frameBias = x64FrameBias ir plan.cfg := rfl
@@ -583,9 +606,9 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
         rw [← eOff]; exact hin
       have hret' : RetAt ir plan a.codeBase (st.vm.pc + 1)
           (a.codeBase.add (offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid))) := ⟨eR, RR, hre⟩
-      have hth' : ThunkAt ir plan a.codeBase .direct
+      have hth' : ThunkAt ir plan a.codeBase (.direct (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) t.toNat)) (st.vm.pc + 1))
           (a.codeBase.add (offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid))) :=
-        ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => by cases hx⟩
+        ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx), direct_site hop⟩
       have hLive := X64MemCall.memCall_live (arch := arch) (a := a) (ir := ir) (ver := ir.version) (cfg := ir.cfg)
         (vmE := vmE) (bias := x64FrameBias ir plan.cfg) (ret := RetAt ir plan a.codeBase) (thunk := ThunkAt ir plan a.codeBase)
         (img := (compileX64 ir plan).code) (off := land ir plan) (sys := sys) (st := st) (vm0 := vm0)
@@ -619,10 +642,11 @@ theorem fixed_target (h : DriverFits ir plan) {k : Nat} (hk : k ≤ 18) :
 
 /-- **`exit`**, at any depth: back to the C caller from the outermost frame, behind the call
     otherwise. A program without internal calls has no frames. -/
-theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir : TargetIrWf ir)
+theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hcfg : plan.cfg = ir.cfg) (hir : TargetIrWf ir)
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     {cu bmax : Nat} (hlt : cu + 1 ≤ bmax) (hb : bmax < 2 ^ 31) (hop : ir.getSlot st.vm.pc = .exit)
     (hleaf : plan.hasInternalCalls = false → st.vm.frames = #[])
+    (hexit : FrameSaves.AtExit ir (FrameSaves.codeAt (FrameSaves.frameSaves ir)) st)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s).cb (compileX64CodeBuf ir plan).1)
@@ -670,40 +694,44 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hir 
   | true =>
     have E := exit_emits (ir := ir) (plan := hotPlan (drvInp plan)) (st := s) (pc := st.vm.pc) (bmax := bmax)
       (cuB := cu) (w0 := b0) (w1 := b1) (slow := false) (redirect := none) hcalls
-    have eS : TasksLe (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).1
-        (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s) := by
+    have hsize : (if ir.cfg.enableStackFrameGaps then 2 * ir.cfg.stackFrameSize else ir.cfg.stackFrameSize) < 2 ^ 31 := by
+      rw [hir.noGaps]; exact hir.frameSize_lt
+    have eC : s.targets.frameCodes = FrameSaves.frameSaves ir := by rw [hT]; rfl
+    have eK : (hotPlan (drvInp plan)).cfg = ir.cfg := hcfg
+    rw [← hop, eC, eK] at E
+    have eS : FrameSaves.outer (FrameSaves.codeAt (FrameSaves.frameSaves ir) st.vm.pc) = true →
+        TasksLe (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).1
+          (slotOut ir (hotPlan (drvInp plan)) bmax b0 b1 st.vm.pc cu s) := fun hout => by
       have e1 : (hotPlan (drvInp plan)).hasInternalCalls = true := hcalls
       unfold slotOut
       rw [hop]
       unfold emitX64Op
       dsimp only
-      rw [e1]
+      rw [e1, eC, hout]
       simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       exact (inferInstance : Walk 0 _ (EmitState.withCb _ _)).tasks
-    rw [← hop] at E
-    obtain ⟨X1, X2⟩ := exitAt_of_alloc h s st.vm.pc.toUInt32 (refundOf bmax cu) (by omega)
-      ((eS.trans htk).trans (mid_tasks_shared ir (drvInp plan)))
-    have hid : (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).2.toNat < (compileX64CodeBuf ir plan).2.size ∧
+    have hX := fun hout => exitAt_of_alloc h s st.vm.pc.toUInt32 (refundOf bmax cu) (by omega)
+      (((eS hout).trans htk).trans (mid_tasks_shared ir (drvInp plan)))
+    have hid : FrameSaves.outer (FrameSaves.codeAt (FrameSaves.frameSaves ir) st.vm.pc) = true →
+        (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).2.toNat < (compileX64CodeBuf ir plan).2.size ∧
         (compileX64CodeBuf ir plan).2[(s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).2.toNat]!.toNat ≤
-          (compileX64CodeBuf ir plan).1.bytes.size := by
+          (compileX64CodeBuf ir plan).1.bytes.size := fun hout => by
       have key : ∃ e, e ∈ (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).1.exitStubs ∧
           e.targetId = (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).2 := by
         rcases s with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
         exact ⟨_, Array.mem_push_self, rfl⟩
       obtain ⟨e, h1, h2⟩ := key
       obtain ⟨_, _, L, _⟩ := compiled_exitStub h (Array.mem_toList_iff.mp
-        (((eS.trans htk).trans (mid_tasks_shared ir (drvInp plan))).exits.subset (Array.mem_toList_iff.mpr h1)))
+        ((((eS hout).trans htk).trans (mid_tasks_shared ir (drvInp plan))).exits.subset (Array.mem_toList_iff.mpr h1)))
       rw [← h2]; exact ⟨L.lt, L.valid.1⟩
-    generalize (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).2 = tid at E X1 X2 hid
+    generalize (s.allocExitStub st.vm.pc.toUInt32 (refundOf bmax cu)).2 = tid at E hX hid
     have I := E.link (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable hw ext
       (wf_compiled h) (fun opc t ht => by
-        have e' : t = tid := by
-          unfold exitNestedItems exitPopRetItems optIns at ht
-          split at ht <;>
-            simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
-              false_or, Item.rel.injEq] at ht <;> exact ht.2
-        rw [e']; exact hid)
-    rcases exit_live (sys := sys) hwf hroom himg (by omega) (retSites h hs a) hcu hpc hcold hop hpc32 hL I X1 X2
+        obtain ⟨hout, e'⟩ := exitItems_rel ht
+        rw [e']; exact hid hout)
+    rcases exit_live (sys := sys) hwf hroom himg (by omega) hsize (retSites h hs a)
+      (fun hout => Nat.pos_of_ne_zero fun h0 => by rw [hexit.last h0] at hout; cases hout) (leftAlone hexit)
+      hcu hpc hcold hop hpc32 hL I (fun hout => (hX hout).1) (fun hout => (hX hout).2)
       (epi_inside h) (epilogueAt_compiled h) with ⟨-, h1, h2⟩ | ⟨h0, h1, h2⟩
     · exact .inl ⟨h1, h2⟩
     · refine .inr ⟨h0, h1, h2.mono ?_⟩

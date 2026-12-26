@@ -297,8 +297,8 @@ theorem costs_addChunks {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (span : UInt32)
 
 attribute [local instance] costs_chunks costs_addChunks
 
-theorem costs_calleeFrame (b : CodeBuf) (step : Int32) : Costs b (emitX64CalleeFrame step b) 288 := by
-  unfold emitX64CalleeFrame; dsimp only; exact Costs.mono inferInstance (by decide)
+theorem costs_calleeFrame (b : CodeBuf) (step : Int32) : Costs b (emitX64CalleeFrame 5 step b) 288 := by
+  unfold emitX64CalleeFrame; simp only [heldRegs_at, List.foldl_cons, List.foldl_nil]; exact Costs.mono inferInstance (by decide)
 
 theorem costs_lookup (b : CodeBuf) (r : X64Reg) (t : UInt32) : Costs b (lookupCallPc b r t) 256 := by
   unfold lookupCallPc; dsimp only; exact Costs.mono inferInstance (by decide)
@@ -308,7 +308,7 @@ theorem costs_targetCheck (b : CodeBuf) (ok : X64Cond) (t : UInt32) : Costs b (e
 
 theorem costs_callxStub (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : FixedTargets) :
     Costs b (emitX64CallxStub b step maxD tv ns t) 1024 := by
-  haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) [Costs b₀ b n], Costs b₀ (emitX64CalleeFrame step b) (n + 288) := by
+  haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) [Costs b₀ b n], Costs b₀ (emitX64CalleeFrame 5 step b) (n + 288) := by
     intro b₀ n b h; exact h.step (costs_calleeFrame b step).le
   haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (r : X64Reg) (t : UInt32) [Costs b₀ b n], Costs b₀ (lookupCallPc b r t) (n + 256) := by
     intro b₀ n b r t h; exact h.step (costs_lookup b r t).le

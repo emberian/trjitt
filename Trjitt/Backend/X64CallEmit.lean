@@ -146,17 +146,27 @@ theorem callBack_emits (b : CodeBuf) (refund : Nat) :
   Emits.opt (Emits.refl b) _ (emitAlu64ri32_bytes _ _ _ _) rfl
 
 /-- The prologue of a direct callee, as items. -/
-theorem calleePrologue_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (fault : UInt32) :
-    Emits b (emitX64CalleePrologue ver cfg fault b)
-      (proItems (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault) := by
-  unfold emitX64CalleePrologue emitX64CalleeFrame callFrameStep
+theorem calleePrologue_emits (n : Nat) (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (fault : UInt32) :
+    Emits b (emitX64CalleePrologue n ver cfg fault b)
+      (proItems n (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault) := by
+  unfold emitX64CalleePrologue callFrameStep
   dsimp only
   generalize x64CallFrameStep ver cfg = step
   generalize Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int) = maxD
-  apply Emits.via
-  unfold proItems thunkGuard pushItems proHead
-  simp only [List.map_cons, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
-  rfl
+  match n with
+  | 0 | 1 | 2 | 3 | 4 =>
+    simp only [emitX64CalleeFrame, heldRegs_at, List.foldl_cons, List.foldl_nil]
+    apply Emits.via
+    unfold proItems thunkGuard pushItems proHead
+    simp only [heldRegs_at, List.map_cons, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
+    rfl
+  | n + 5 =>
+    show Emits b (emitX64CalleeFrame 5 step _) (proItems 5 maxD step fault)
+    simp only [emitX64CalleeFrame, heldRegs_at, List.foldl_cons, List.foldl_nil]
+    apply Emits.via
+    unfold proItems thunkGuard pushItems proHead
+    simp only [heldRegs_at, List.map_cons, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
+    rfl
 
 theorem depthPad_emits (b : CodeBuf) (epi : UInt32) :
     Emits b (emitJmpFixup (emitMov32ri (emitAlu64ri32 b .add rsp 8) rax
@@ -168,25 +178,37 @@ theorem depthPad_emits (b : CodeBuf) (epi : UInt32) :
 
 /-! ### `exit` -/
 
-theorem exitPopRet_emits (b : CodeBuf) :
-    Emits b (emitX64ExitPopRet b) exitPopRetItems := by
-  unfold emitX64ExitPopRet
-  dsimp only
-  apply Emits.via
-  unfold exitPopRetItems
-  eitems
+theorem exitPopRet_emits (n : Nat) (step : Int32) (b : CodeBuf) :
+    Emits b (emitX64ExitPopRet n step b) (exitPopRetItems n step) := by
+  match n with
+  | 0 | 1 | 2 | 3 | 4 =>
+    simp only [emitX64ExitPopRet, heldRegs_at, backStep_at, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.foldl_cons, List.foldl_nil]
+    apply Emits.via
+    unfold exitPopRetItems
+    simp only [heldRegs_at, backStep_at, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.map_cons, List.map_nil]
+    eitems
+  | n + 5 =>
+    show Emits b (emitX64ExitPopRet 5 step b) (exitPopRetItems 5 step)
+    simp only [emitX64ExitPopRet, heldRegs_at, backStep_at, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.foldl_cons, List.foldl_nil]
+    apply Emits.via
+    unfold exitPopRetItems
+    simp only [heldRegs_at, backStep_at, List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append, List.map_cons, List.map_nil]
+    eitems
 
-theorem exitNested_emits (b : CodeBuf) (exitTop : UInt32) (refund : Nat) :
-    Emits b (emitX64ExitPopRet (if refund == 0
+theorem exitInner_emits (n : Nat) (step : Int32) (b : CodeBuf) (refund : Nat) :
+    Emits b (emitX64ExitPopRet n step (if refund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt refund)))
+      (exitInnerItems n step refund) :=
+  (Emits.opt (Emits.refl b) _ (emitAlu64ri32_bytes _ _ _ _) rfl).trans (exitPopRet_emits n step _)
+
+theorem exitNested_emits (n : Nat) (step : Int32) (b : CodeBuf) (exitTop : UInt32) (refund : Nat) :
+    Emits b (emitX64ExitPopRet n step (if refund == 0
         then emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e exitTop
         else emitAlu64ri32 (emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax
           rax) .e exitTop) .add x64Cu (Int32.ofInt refund)))
-      (exitNestedItems refund exitTop) := by
-  unfold emitX64ExitPopRet
-  dsimp only
-  apply Emits.via
-  unfold exitNestedItems exitPopRetItems
-  eitems
+      (exitNestedItems n step refund exitTop) := by
+  have h : Emits b (emitJccFixup (emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax) .e exitTop) (exitTest exitTop) := by
+    apply Emits.via; unfold exitTest; eitems
+  exact h.trans (exitInner_emits n step _ refund)
 
 theorem ofUInt32_toUInt32 (n : Nat) :
     Int32.ofUInt32 n.toUInt32 = Int32.ofInt (n : Int) := by

@@ -1635,7 +1635,8 @@ theorem slot_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
           slotOut ir (hotPlan (drvInp plan)) ((drvInp plan).block i).blockMaxCu.toNat false false st.vm.pc cu s :=
         slotOut_memStart_eq (by rw [hop]; simp)
       rw [eMs] at hext htk
-      rcases exit_run (sys := sys) (b0 := false) (b1 := false) h X.starts X.cov.wf X.abi X.room X.img (by omega) hb hop G.leaf
+      rcases exit_run (sys := sys) (b0 := false) (b1 := false) h X.starts X.cfg_eq X.cov.wf X.abi X.room X.img (by omega) hb hop G.leaf
+        (FrameSaves.kept_of_runs X.cov.wf X.sysWf (runs_of_reach G.entry G.reach) hlt)
         hcu hlt C.cold hT hwb hext htk hL with ⟨g1, g2⟩ | ⟨g0, g1, g2⟩
       · exact halts_of_exec X g1 hL (g2.mono fun _ ht => ⟨ht.1, fun _ => ht.2⟩) fun _ => G.side
       · obtain ⟨k, mt, r1, r2⟩ := of_execReach arch g2 m.1.2
@@ -1672,7 +1673,7 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
     (hA : AtMid arch a ir plan vmE st m.1.1) : Moves arch a ir plan fast H vm0 st m := by
   have h := X.cov.fits
   obtain ⟨k, mt, r1, r2⟩ := mid_step_run h hcr X.cfg_eq X.cov.wf (X.cov.mid hcr) X.starts (X.stepper hcr) X.abi X.room X.img (fun _ => X.sysWf.keeps) X.mem
-    (G.back hcr) hc hA m.1.2
+    (G.back hcr) (FrameSaves.kept_of_runs X.cov.wf X.sysWf (runs_of_reach G.entry G.reach)) hc hA m.1.2
   rw [show ((m.1.1, m.1.2), HostSide.of st.vm) = m by rw [← G.side]] at r1
   have hne := mid_rsp X.abi hA
   -- where the host stands for a guest that went on, in the placement it went on in

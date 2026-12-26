@@ -512,14 +512,14 @@ theorem emitOp_exit_cb (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (p
 def oocPureWideEmit (ep : UInt32) : CodeBuf → CodeBuf := fun b =>
   let b := emitMov64rm b rax rsp frameOffCallDepth
   let b := emitJccFixup (emitTest64rr b rax rax) .e ep
-  emitX64ExitPopRet b
+  emitX64ExitPopRet 5 0 b
 
 /-- Its fixup-free head: `mov rax, [rsp + frameOffCallDepth]; test rax, rax`. -/
 def oocPureWideHead (b : CodeBuf) : CodeBuf :=
   emitTest64rr (emitMov64rm b rax rsp frameOffCallDepth) rax rax
 
 theorem oocPureWideEmit_eq (ep : UInt32) (b : CodeBuf) :
-    oocPureWideEmit ep b = emitX64ExitPopRet (emitJccFixup (oocPureWideHead b) .e ep) := rfl
+    oocPureWideEmit ep b = emitX64ExitPopRet 5 0 (emitJccFixup (oocPureWideHead b) .e ep) := rfl
 
 /-- What takes a call's frame off: the callee's header and the padding, the five saved registers, and the return. -/
 def exitPopRetBytes : List Byte :=
@@ -528,9 +528,8 @@ def exitPopRetBytes : List Byte :=
       (Trjitt.Emit.X64Encoder.pop64 r12 ++ (Trjitt.Emit.X64Encoder.pop64 r11 ++ ret)))))
 
 theorem emitX64ExitPopRet_bytes (b : CodeBuf) :
-    (emitX64ExitPopRet b).bytes = CodeBuf.pushBytes b.bytes (exitPopRetBytes.map byteToU8) := by
-  unfold emitX64ExitPopRet
-  dsimp only
+    (emitX64ExitPopRet 5 0 b).bytes = CodeBuf.pushBytes b.bytes (exitPopRetBytes.map byteToU8) := by
+  rw [emitX64ExitPopRet_five]
   rw [emitRet_bytes, emitPop64_bytes, emitPop64_bytes, emitPop64_bytes, emitPop64_bytes, emitPop64_bytes,
     emitAlu64ri32_bytes]
   simp only [exitPopRetBytes, CodeBuf.pushBytes_append, List.map_append]

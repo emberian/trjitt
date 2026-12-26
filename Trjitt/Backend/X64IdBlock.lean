@@ -69,13 +69,14 @@ theorem owes_open_pro (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (in
     st.allocTarget.1.withCb fun b => emitJmpRelaxFixup b st.allocTarget.2) = S
   have h0 : Owes 0 st S := by rw [← hS]; split <;> infer_instance
   generalize hT : ((S.markTargetHere pid).withCb fun b =>
-    emitX64CalleePrologue ir.version plan.cfg S.targets.directDepthFault b) = T
+    emitX64CalleePrologue (FrameSaves.count (FrameSaves.codeAt S.targets.frameCodes pc.toNat)) ir.version plan.cfg S.targets.directDepthFault b) = T
   have h1 : T.targetOffs.size = S.targetOffs.size ∧ S.cb.bytes.size + 5 ≤ T.cb.bytes.size ∧ pend T = pend S := by
     rw [← hT]
     refine ⟨by rw [withCb_tasks, mark_size], ?_, ?_⟩
     · rw [withCb_cb, markTargetHere_cb]
       exact (by unfold emitX64CalleePrologue; dsimp only; infer_instance :
-        Big S.cb (emitX64CalleePrologue ir.version plan.cfg S.targets.directDepthFault S.cb)).le
+        Big S.cb (emitX64CalleePrologue (FrameSaves.count (FrameSaves.codeAt S.targets.frameCodes pc.toNat)) ir.version plan.cfg
+          S.targets.directDepthFault S.cb)).le
     · unfold pend; rw [withCb_tasks, (mark_tasks _ _).2.1, (mark_tasks _ _).2.2.1]
   suffices h : ∀ E, Owes 0 T E → E.targetOffs.size + st.cb.bytes.size + pend st + 1 ≤
       st.targetOffs.size + E.cb.bytes.size + pend E from h _ (by split <;> infer_instance)

@@ -596,7 +596,7 @@ def callxSite (reg : Sbpf.Reg) (pc32 : UInt32) (refund : Nat) (stub : UInt32) : 
 /-- What all indirect calls of an image share: `emitX64CallxStub`. -/
 def callxStub (step maxD : Int32) (text nslots : UInt64) (depthFault table coldMid epi : UInt32) : List Item :=
   callxChecks maxD text nslots depthFault epi ++ (.ins (mov64rm rax rsp 48) ::
-    (calleeItems step ++ (lookupItems table ++ dispatchItems coldMid)))
+    (calleeItems 5 step ++ (lookupItems table ++ dispatchItems coldMid)))
 
 /-- From the site to the shared stub, with the return address on the stack. -/
 theorem callxSite_run {q : Nat} (z : RunIn prof a img (q + 112) s0) (h : CS a lo (q + 112) c s0 k g F s)
@@ -639,14 +639,14 @@ theorem callxSite_run {q : Nat} (z : RunIn prof a img (q + 112) s0) (h : CS a lo
 
 /-- The two ways of listing a callee's frame agree. -/
 theorem indirectFrame_sub {q kR : Nat} {ctx depth r10 entry step : BitVec 64} :
-    ∀ f ∈ indirectFrame a g q kR ctx depth r10 entry step, f ∈ directFrame a g q kR ctx depth r10 entry step := by
+    ∀ f ∈ indirectFrame a g q kR ctx depth r10 entry step, f ∈ directFrame 5 a g q kR ctx depth r10 entry step := by
   intro f hf
   have hs : ∀ (i : Nat) (r : X64Reg) (d : Nat), ([r11, r12, r13, r14, rbp] : List X64Reg)[i]? = some r → 104 - 8 * (i + 1) = d → i < 5 →
-      Fact.w64 (.stk (q + d)) (g.get r) ∈ directFrame a g q kR ctx depth r10 entry step := fun i r d hi hd h5 => by
-    have := savedFacts_mem g.get [r11, r12, r13, r14, rbp] (q + 104) i r hi
+      Fact.w64 (.stk (q + d)) (g.get r) ∈ directFrame 5 a g q kR ctx depth r10 entry step := fun i r d hi hd h5 => by
+    have := savedFacts_mem g.get (heldRegs 5) (q + 104) i r hi
     rw [show q + 104 - 8 * (i + 1) = q + d by omega] at this
     exact List.mem_append_right _ this
-  have hh : ∀ f ∈ directHead a q kR ctx depth r10 entry step, f ∈ directFrame a g q kR ctx depth r10 entry step :=
+  have hh : ∀ f ∈ directHead a q kR ctx depth r10 entry step, f ∈ directFrame 5 a g q kR ctx depth r10 entry step :=
     fun f h => List.mem_append_left _ h
   unfold directHead at hh
   simp only [indirectFrame, List.mem_cons, List.not_mem_nil, or_false] at hf

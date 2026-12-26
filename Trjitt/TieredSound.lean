@@ -1,6 +1,7 @@
 import Trjitt.TieredProtocol
 import Trjitt.ExportsProved
 import Trjitt.ExportsTransaction
+import Trjitt.Backend.X64LazyExports
 
 /-!
 # A program whose code is replaced while it is in use
@@ -13,12 +14,14 @@ what running such an image does, and `Reach` says that the image a thread runs i
   version runs mapped code, and that code, called on any state the program may start in, comes back with the interpreter's exit code,
   units, halt address and `r0`. The same holds of every call that has come back.
 * `tiered_schedule_sound_tx`: for transactions on x86-64 the caller also finds the interpreter's final memory.
+* `tiered_with_lazy_x64`: the same handle with its first, `Lazy` version in the model. Every version, that one too, is made from one verified text,
+  and is mapped while a call runs it. What a call of the `Lazy` version returns is not said.
 
 Which version a call gets, when compilations start, how long they take, whether they are dropped or fail, and what layout they are given
 does not show in any of this.
 
-A handle may start with a version of another kind: on x86-64 `tiered` starts with `Lazy` code. It is `none` here, and nothing is said about
-what it computes; the theorems speak of the calls that ran a compiled version. With no version at all (`TRJITT_HOST_FLAG_ASYNC`) the call
+A handle may start with a version of another kind: on x86-64 `tiered` starts with `Lazy` code. It is `none` in the first three, and nothing is said about
+what it computes, since no theorem speaks of a whole run of `Lazy` code; the theorems speak of the calls that ran a compiled version. With no version at all (`TRJITT_HOST_FLAG_ASYNC`) the call
 returns `TRJITT_HOST_NOT_READY`, and the caller interprets the program.
 -/
 
@@ -180,6 +183,43 @@ theorem tiered_schedule_sound_tx {I : Source} {T : ExportsProved.Text} (hT : I.T
     exact ⟨h1, h2, Export.returns_tx h3 hT hsize hsys hwf vm⟩
   · exact Export.returns_tx (h.served hl) hT hsize hsys hwf vm
 
+/-! ## The `Lazy` version -/
+
+open Trjitt.Backend.X64Lazy in
+/-- A version of a handle that starts with `Lazy` code: the program that the preparation returned with status 0, whose blocks are compiled when they are
+    first reached, or an exported image. -/
+def VersionWithLazy (I : Source) : PackedIrProg ⊕ ByteArray → Prop
+  | .inl ir => ∃ r, prepareLazyHost I.code I.startPc I.sbpfVer I.textVaddr I.maxCallDepth I.stackFrameSize 0 I.syscallKeys I.funcKeysAndPcs = r ∧
+      r.1[0]! = 0 ∧ r.2.1 = ir
+  | .inr bytes => Export I 2 bytes
+
+/-- **Every version of the handle is made from one verified text**, the `Lazy` one too. -/
+theorem VersionWithLazy.lazy_text {I : Source} {ir : PackedIrProg} (h : VersionWithLazy I (.inl ir)) {T : ExportsProved.Text} (hT : I.Text T) :
+    X64Lazy.LazyText T ir := by
+  obtain ⟨_, rfl, h0, rfl⟩ := h
+  obtain ⟨U, h1, h2, h3, h4, h5⟩ := X64Lazy.lazy_prepare_export I.depth_pos I.depth_lt I.frame_lt I.slots h0
+  obtain rfl := hT.unique ⟨h1, h2, h3, h4⟩
+  exact h5
+
+/-- **x86-64, with the `Lazy` version.** In every state that the threads reach, a call that is inside a version runs one that is mapped, and so does every
+    call that came back. If the version is an image of `Quick` or `Full`, the call returns what the interpreter computes. If it is the `Lazy` one, its blocks
+    are compiled from the same verified text. This does not say what a run of them returns. -/
+theorem tiered_with_lazy_x64 {I : Source} {T : ExportsProved.Text} (hT : I.Text T) {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
+    {s : State (PackedIrProg ⊕ ByteArray) VmState} (h : Reach (VersionWithLazy I) s) :
+    (∀ t vm g, s.who t = .running vm g → (s.gens g).unmaps = 0 ∧ (s.gens g).due = false ∧
+      (∀ bytes, (s.gens g).code = .inr bytes → 3 * bytes.size < 2 ^ 31 → ReturnsX64 T sys bytes vm) ∧
+      ∀ ir, (s.gens g).code = .inl ir → X64Lazy.LazyText T ir) ∧
+    (∀ vm bytes, (vm, some (.inr bytes)) ∈ s.log → 3 * bytes.size < 2 ^ 31 → ReturnsX64 T sys bytes vm) ∧
+    ∀ vm ir, (vm, some (.inl ir)) ∈ s.log → X64Lazy.LazyText T ir := by
+  refine ⟨fun t vm g ht => ?_, fun vm bytes hl hsize => ?_, fun vm ir hl => ?_⟩
+  · obtain ⟨h1, h2, h3⟩ := h.runs_mapped ht
+    refine ⟨h1, h2, fun bytes hc hsize => ?_, fun ir hc => ?_⟩ <;> rw [hc] at h3
+    · exact Export.returns_x64 h3 hT hsize hsys vm
+    · exact h3.lazy_text hT
+  · exact Export.returns_x64 (h.served hl) hT hsize hsys vm
+  · exact VersionWithLazy.lazy_text (h.served hl) hT
+
+#trjitt_verify_axioms tiered_with_lazy_x64
 #trjitt_verify_axioms tiered_schedule_sound_tx
 #trjitt_verify_axioms tiered_schedule_sound_x64
 #trjitt_verify_axioms tiered_schedule_sound_arm64

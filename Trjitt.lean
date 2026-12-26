@@ -748,3 +748,4 @@ import Trjitt.Ir.SkewElide
 import Trjitt.Ir.StackAliasFold
 import Trjitt.Decompile.SkewWaveState
 import Trjitt.Decompile.Multi3Packed
+import Trjitt.AssuranceCapstone

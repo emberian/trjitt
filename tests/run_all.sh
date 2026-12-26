@@ -170,7 +170,7 @@ done
 only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}
 # Lean tests, in Lean's interpreter.
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
-for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend LcnfBackendBench PairSelection PathWindow SimdBatch Arm64Meter TapeStampReads X64FundedUdiv128 X64Xmm; do only "$oleans" "$nooleans" l $t; done
+for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64FundedUdiv128 X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
@@ -179,7 +179,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
  Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
- mainnet_run_bench simd_batch kind_handover_bench "   # the last line: benchmarks, not tests
+ mainnet_run_bench simd_batch kind_handover_bench LoopLicmCensus "   # the last line: benchmarks, not tests
 missing=0
 for f in tests/*; do
   n=$(basename "$f"); n=${n%.*}

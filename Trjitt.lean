@@ -763,3 +763,8 @@ import Trjitt.Backend.X64LazyWholeRun
 import Trjitt.Avx512WholeRunSound
 import Trjitt.Backend.X64FundedUdiv128
 import Trjitt.Backend.Arm64MeterSim
+import Trjitt.Frontend.VerifiedFrontend
+import Trjitt.Frontend.StructuredImp
+import Trjitt.Ir.BaseOffsetFold
+import Trjitt.Ir.LoopLicm
+import Trjitt.Backend.LoopWindowHoist

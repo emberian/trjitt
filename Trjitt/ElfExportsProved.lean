@@ -153,7 +153,9 @@ theorem elf_export_x64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 2).1
       Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1) (X64Adequacy.readHaltPc s.abi m'.1.1)
         (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF ∧
       (code = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem m'.1.1 ∧ m'.2 = .of vmF) ∧
-      (code = .outOfCompute → SyscallsMetered sys → m'.2 = .of vmF ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w)) ∨
+      (code = .outOfCompute → SyscallsMetered sys → m'.2 = .of vmF ∨ ∃ v,
+        packedSemantics.runFuel ((i.checked hfit).ir .full) sys fuel vm = .halt .outOfCompute v ∧
+        X64HostOracle.HostSide.of v = .of vmF ∧ X64Safe.CallTrace host.machine ((i.checked hfit).ir .full) sys vm m m' v)) ∨
     (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   obtain ⟨i, hi⟩ := elf_export hok
   refine ⟨i, hi, ?_⟩

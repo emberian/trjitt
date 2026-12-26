@@ -190,7 +190,7 @@ structure Called (s : Site) (ir : PackedIrProg) (plan : MachPlan) (st : PackedIr
 
 theorem called_halts (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) {st : PackedIrState}
     {m : HostedState} (C : Called s ir plan st m) :
-    ∃ code vm k m', stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN host.machine k m m' ∧ ObservedMem s.abi sys code vm m' := by
+    ∃ code vm k m', stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN host.machine k m m' ∧ ObservedWith s.abi code vm m' False := by
   obtain ⟨k, t, run, hL⟩ := of_execReach s.arch (prologue_live (ret := RetAt ir plan s.abi.codeBase) (thunk := ThunkAt ir plan s.abi.codeBase)
     (fall := 0) W.fits W.canon.toMachPlanWf.cfg_eq C.call C.regs C.frames (.inl rfl)) m.1.2
   obtain ⟨code, vm, hs, side, hr⟩ := empty_run (sys := sys) (ms := t) (st := st) W.fits W.wf host.wf host.room host.fits W.empty C.pc
@@ -225,11 +225,23 @@ def emptySim (W : EmptyWf ir plan) {s : Site} (host : Host s (compileX64 ir plan
     obtain ⟨_, _, k, m', hh, hk, run, ho⟩ := called_halts W host h
     have hs : stepPackedIr ir sys st0 = .halt code vm' := path_refl hp ▸ hs
     rw [hs] at hh; cases hh
-    exact ⟨k, m', hk, run, ho⟩
+    exact ⟨k, m', hk, run, ho.map False.elim⟩
   unit_haltSpan := fun st0 m st d code vm' short h _ hp hs => by
     obtain ⟨_, _, _, _, hh, -⟩ := called_halts W host h
     have hs : stepPackedIr ir sys st0 = .haltSpan d code vm' short := path_refl hp ▸ hs
     rw [hs] at hh; cases hh
+
+/-- Entry at an empty slot cannot dispatch a syscall. -/
+theorem empty_calls (W : EmptyWf ir plan) {s : Site}
+    (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) :
+    MatchesHalt (emptySim W host) := by
+  refine ⟨fun {_ _} h => side_of_no_reply (a := s.abi) (sys := sys) h, ?_⟩
+  intro st m code vm h hs
+  obtain ⟨ec, w, k, t, hh, hk, run, ho⟩ := called_halts W host h
+  rcases hs with hs | ⟨_, _, hs⟩ <;> rw [hs] at hh <;> cases hh
+  exact ⟨k, t, hk, run, ho.map False.elim, fun e => .inl ((ho.2.2 e).resolve_right id)⟩
+
+#trjitt_verify_axioms empty_calls
 
 /-- **Every program entered at an empty slot is adequate.** -/
 def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : LaidPlanWf packedSemantics ir plan)
@@ -243,7 +255,7 @@ def emptyEntry_adequate (hir : TargetIrWf ir) (hcanon : LaidPlanWf packedSemanti
     loads := fun _ _ _ _ _ _ h => h.call.pre.env.loaded
     observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩
     final := fun _ _ _ _ _ _ h => h.2.1 rfl
-    calls := fun _ _ _ _ _ _ h => h.2.2 rfl }
+    calls := fun _ _ host _ => empty_calls W host }
 
 end
 

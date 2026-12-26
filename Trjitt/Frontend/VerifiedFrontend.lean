@@ -253,14 +253,15 @@ open X64AdequacyBundle (Site HostedState Host)
 open Arm64AdequacyBundle (Arm64Site ArmHostedState Arm64Host)
 
 /-- Native steps, the context fields, caller-visible memory and return data. -/
-def X64Ends {s : Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig}
+def X64Ends (ir : PackedIrProg) (start : VmState) {s : Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig}
     (host : Host s art ver cfg sys) (m : HostedState) (c : ExitCode) (v : VmState) : Prop :=
   (∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
     Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1)
       (X64Adequacy.readHaltPc s.abi m'.1.1) (X64Adequacy.readRetR0 s.abi m'.1.1) c v ∧
     (c = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi v.mem m'.1.1 ∧ m'.2 = .of v) ∧
     (c = .outOfCompute → SyscallsMetered sys →
-      m'.2 = .of v ∨ ∃ hash a b, sys hash a = .halt .outOfCompute b)) ∨
+      m'.2 = .of v ∨ ∃ n w, packedSemantics.runFuel ir sys n start = .halt .outOfCompute w ∧
+        HostSide.of w = .of v ∧ X64Safe.CallTrace host.machine ir sys start m m' w)) ∨
   (c = .outOfCompute ∧ ¬ v.cu ≤ 0)
 
 def Arm64Ends {s : Arm64Site} {art : CompiledArtifact} {ver : Version} {cfg : AgaveConfig}
@@ -279,14 +280,14 @@ theorem compile_to_x64_ends (o : Pipeline) (workers : Nat) (order : Array UInt32
     (host : Host s (image 2 o workers order ir) (o.pass.run ir).version (o.pass.run ir).cfg sys)
     {m : HostedState} (hx : F.Starts p x) (hm : X64AdequacyBundle.Entered host (F.initial x) m)
     (hy : F.Halts p sys fuel x code y) :
-    ∃ loc, X64Ends host m code (F.result y loc) := by
+    ∃ loc, X64Ends (o.pass.run ir) (F.initial x) host m code (F.result y loc) := by
   have wf := F.optimized o h
   have A := X64Safe.safeImage order wf (canonical workers wf) fit
   obtain ⟨n, loc, v, hv, obs, side⟩ := F.runs o h hsys ha hx hy
   have e := A.accepts s host hsys ((F.entry h hx).transport (o.pass.entryPc_eq ir)) hm
   refine ⟨loc, ?_⟩
-  rcases packedSegmentSim_whole_run (A.sim s host hsys) n _ m e hv with
-    ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
+  rcases A.run s host hsys e hv with
+    ⟨k, m', hk, hs, hh, calls⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
     refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs,
       fun eq hq => ?_, fun eq hq => ?_⟩
@@ -294,7 +295,8 @@ theorem compile_to_x64_ends (o : Pipeline) (workers : Nat) (order : Array UInt32
       obtain ⟨f1, f2⟩ := A.final s host hsys hh
       exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (side hq (.inl rfl))⟩
     · subst code
-      exact (A.calls s host hsys hh).imp_left fun a => a.trans (side hq (.inr rfl))
+      have same := side hq (.inr rfl)
+      exact (calls rfl).imp (fun a => a.trans same) (fun trace => ⟨n, v, hv, same, trace⟩)
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
 /-- LNSym ARMv8-A. A nonempty image passed the emitter's reach check. -/

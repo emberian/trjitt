@@ -590,6 +590,131 @@ theorem sim_meter_emit (a : X64Arch) (base : Addr) {es : EmitState} {cb : CodeBu
       obtain ⟨mt, hs, hr, ha, hf⟩ := sim_meter_sub a base hchgLo hchgHi hw wf ext hrel hat
       exact ⟨1, mt, hs, by rwa [← hpaidEq], ha, hf⟩
 
+/-! ## The signed meter of a funded syscall block -/
+
+/-- Run the emitted meter at zero simulation bias. For a block ending in a
+    syscall the funded path falls through with the exact signed balance in
+    `r15`. It is already the balance at the call for a path costing the
+    header's full charge whose remaining instructions preserve the meter. -/
+theorem _root_.Trjitt.Backend.X64MeterCheck.BlockMeterOk.host_exact
+    {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool}
+    {meters : Array Meter.At} {i r : Nat} (h : BlockMeterOk ir hs callee meters i)
+    (he : (Meter.scanOf ir hs[i]!).1 = .host r)
+    (a : X64Arch) (base : Addr) {es : EmitState} {cb : CodeBuf} {offs : Array UInt32}
+    {ptid : UInt32} {st : PackedIrState} {ms : X64Arch.MachineState} {m : Meter.At}
+    (hm : m = meters[i]!)
+    (funded : (hs[i]!.blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
+    (hchgLo : -(2 ^ 31 : Int) ≤ m.charge) (hchgHi : m.charge < 2 ^ 31)
+    (hmarkLo : -(2 ^ 31 : Int) ≤ (m.sure : Int) - m.paid) (hmarkHi : (m.sure : Int) - m.paid < 2 ^ 31)
+    (hphiLo : -(2 ^ 63 : Int) ≤ st.vm.cu.toInt + m.phi) (hphiHi : st.vm.cu.toInt + m.phi < 2 ^ 63)
+    (hw : CodeBufFixupsWf es.cb) (wf : X64RelaxFixupsWf cb)
+    (ext : X64Ext (Meter.emit es m).cb cb)
+    (hsize : cb.bytes.size < 2 ^ 31)
+    (hooc : es.targets.oocPureShared.toNat < offs.size)
+    (hvo : ValidX64TargetOff cb offs[es.targets.oocPureShared.toNat]!.toNat)
+    (hjo : x64RemapOff cb offs offs[es.targets.oocPureShared.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size)
+    (himg : (finalizeX64CodeBuf cb offs ptid).1.size < 2 ^ 31)
+    (hlook : m.test = true → ¬ m.paid ≤ (m.sure : Int) →
+      let es1 := if m.charge == 0 then es else es.withCb fun b => emitAlu64ri32 b .sub x64Cu (Int32.ofInt m.charge)
+      let es2 := if m.charge == 0 then es1.withCb fun b => emitTest64rr b x64Cu x64Cu else es1
+      let lookId := es2.allocTarget.2
+      let backId := es2.allocTarget.1.allocTarget.2
+      lookId.toNat < offs.size ∧ ValidX64TargetOff cb offs[lookId.toNat]!.toNat ∧
+      x64RemapOff cb offs offs[lookId.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size ∧
+      backId.toNat < offs.size ∧ ValidX64TargetOff cb offs[backId.toNat]!.toNat ∧
+      x64RemapOff cb offs offs[backId.toNat]!.toNat = x64RemapOff cb offs (Meter.emit es m).cb.bytes.size ∧
+      x64RemapOff cb offs offs[backId.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size ∧
+      ∃ bLook : CodeBuf, CodeBufFixupsWf bLook ∧ bLook.bytes.size = offs[lookId.toNat]!.toNat ∧
+        X64Ext (emitJmpRelaxFixup (emitJccRelaxFixup
+          (emitAlu64ri32 bLook .cmp x64Cu (Int32.ofInt ((m.sure : Int) - m.paid))) .l es.targets.oocPureShared) backId) cb)
+    (hrel : X64Boundary ms.1 st (-m.phi))
+    (hat : X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
+      (x64RemapOff cb offs es.cb.bytes.size) ms.1) :
+    ∃ k mt, StepN a.machine k ms mt ∧
+      X64At a.profile.feat base (finalizeX64CodeBuf cb offs ptid).1
+        (x64RemapOff cb offs (Meter.emit es m).cb.bytes.size) mt.1 ∧
+      X64Boundary mt.1 st hs[i]!.blockMaxCu.toNat ∧
+      (mt.1.cpu.gpr.get x64Cu).toInt = st.vm.cu.toInt - hs[i]!.blockMaxCu.toNat := by
+  have paid : m.paid = hs[i]!.blockMaxCu.toNat := by
+    have := h.host_residual_zero he
+    rw [hm, Meter.At.paid]
+    omega
+  have hi : st.vm.cu.toInt < 2 ^ 63 := st.vm.cu.toBitVec.toInt_lt
+  obtain ⟨k, mt, run, rel, here, _⟩ := sim_meter_emit a base (es := es) (ms := ms)
+    (st := st) (β := 0) (ptid := ptid) hchgLo hchgHi hmarkLo hmarkHi
+    (by omega) (by omega) (by omega) (by omega) hw wf ext hsize hooc hvo hjo himg hlook
+    (by rw [Int.add_zero]; exact hrel) hat
+  have pass : ¬ (m.test = true ∧ st.vm.cu.toInt - 0 < m.paid ∧ st.vm.cu.toInt - 0 < (m.sure : Int)) :=
+    fun bad => by have := bad.2.1; omega
+  rw [ite_eq_right pass] at here
+  rw [Int.add_zero, paid] at rel
+  exact ⟨k, mt, run, here, rel, boundary_toInt_exact rel rfl (by omega) (by omega)⟩
+
+namespace HostExample
+
+/-- A single syscall. The head subtracts one without a branch. -/
+def prog : PackedIrProg :=
+  { (default : PackedIrProg) with
+    entryPc := 0
+    numSlots := 1
+    slots := ⟨#[16, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]⟩ }
+def headers : Array X64Stream.Header := #[⟨0, 0, 1, 1⟩]
+def meter : Meter.At := { charge := 1, sure := 1 }
+def start : EmitState := { (default : EmitState) with cb := {} }
+def buf : CodeBuf := (Meter.emit start meter).cb
+def image : ByteArray := (finalizeX64CodeBuf buf #[0] 0).1
+def guest : PackedIrState := { vm := { (default : VmState) with regs := Array.replicate 11 0, pc := 0, cu := 2 } }
+def initial : X64Arch.MachineState :=
+  let s := X64Machine.loadImage image ByteArray.empty ByteArray.empty
+  ({ s with cpu := { s.cpu with gpr := { s.cpu.gpr with rdi := 0, r15 := 2 } } }, 0)
+
+theorem checked : BlockMeterOk prog headers (fun _ => false) #[meter] 0 := by
+  refine ⟨rfl, by decide, by decide, by decide, by decide, by decide, .inr (by decide),
+    fun _ => rfl, (fun e => nomatch e), ?_⟩
+  change (0 : Int) = 0 ∧ EdgeOk headers #[meter] meter 0 0 1
+  refine ⟨rfl, fun j hj hs => ?_, fun _ => rfl⟩
+  obtain rfl : j = 0 := Nat.lt_one_iff.mp hj
+  exact absurd hs (by decide)
+
+end HostExample
+
+open HostExample in
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 800000 in
+/-- The four bytes emitted for the one-slot syscall really execute. From two
+    guest units and a matching register file the machine reaches the syscall
+    boundary with one unit and the instruction pointer beyond the debit. -/
+theorem host_exact_one_slot :
+    prog.getSlot 0 = .callSyscall 7 ∧ BlockMeterOk prog headers (fun _ => false) #[meter] 0 ∧
+    X64Boundary initial.1 guest 0 ∧ guest.vm.cu = 2 ∧
+    X64At X64Target.arch.profile.feat X64Machine.x64CodeBase image 0 initial.1 ∧
+    ∃ k mt, 0 < k ∧ StepN X64Target.arch.machine k initial mt ∧
+      X64At X64Target.arch.profile.feat X64Machine.x64CodeBase image 4 mt.1 ∧
+      (mt.1.cpu.gpr.get x64Cu).toInt = 1 := by
+  have rel : X64Boundary initial.1 guest 0 := by
+    refine ⟨⟨rfl, Nat.le_refl _, ?_⟩, rfl⟩
+    decide +kernel
+  have load : X64At X64Target.arch.profile.feat X64Machine.x64CodeBase image 0 initial.1 := by
+    refine ⟨rfl, fun i hi => ?_⟩
+    rw [show image.size = 4 by decide +kernel] at hi
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl <;> decide +kernel
+  have wf : X64RelaxFixupsWf buf :=
+    ⟨by decide +kernel, fun i h => absurd h (Nat.not_lt_zero i), fun i h => absurd h (Nat.not_lt_zero _)⟩
+  obtain ⟨k, mt, run, here, _, exactCu⟩ :=
+    HostExample.checked.host_exact (r := 1) rfl X64Target.arch X64Machine.x64CodeBase
+      (es := start) (cb := buf) (offs := #[0]) (ptid := 0) (st := guest) (ms := initial)
+      (m := meter) rfl (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) CodeBufFixupsWf.empty wf (.refl _) (by decide +kernel) (by decide)
+      ⟨Nat.zero_le _, fun i h => absurd h (Nat.not_lt_zero i)⟩ (by decide +kernel) (by decide +kernel)
+      (fun h => nomatch h) rel load
+  refine ⟨rfl, HostExample.checked, rel, rfl, load, k, mt, ?_, run, here, exactCu⟩
+  cases run with
+  | zero => exact absurd exactCu (by decide +kernel)
+  | succ _ _ => omega
+
+#trjitt_verify_axioms BlockMeterOk.host_exact
+#trjitt_verify_axioms host_exact_one_slot
+
 #trjitt_verify_axioms int32_ofInt_sext64
 #trjitt_verify_axioms sim_meter_sub
 #trjitt_verify_axioms sim_meter_door

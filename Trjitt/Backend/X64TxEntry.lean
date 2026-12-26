@@ -591,13 +591,53 @@ theorem txPlacement_host_dispatch {D : Nat} {m : GuestMem} {cow : Nat → Bool}
   have run := gate_run z h hsp h1 h2 hg hF
   rwa [ite_eq_right hn] at run
 
-/-- The conditional handler obligation used by `X64TxRun` and `X64LiftedRun` is
-    inactive for the default placement. See `txPlacement_host_dispatch` for execution. -/
-theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {sys : SyscallHandler} {cfg : AgaveConfig} :
-    (txPlacement D m cow).answers = true → AnswersMem sys cfg := by
-  simp only [txPlacement_answers_eq_false, Bool.false_eq_true, false_implies]
+/-- A writable one-byte account beyond all four flat regions. -/
+theorem one_byte_txMem (ver : Version) :
+    ∃ m : GuestMem, TxMem ver m ∧ m.extRegions.size = 1 ∧ (m.extRegions[0]!).data.size = 1 := by
+  let m : GuestMem :=
+    ⟨⟨0, ⟨#[]⟩, false⟩, ⟨0x200000000, ⟨#[]⟩, true⟩, ⟨0x300000000, ⟨#[]⟩, true⟩,
+     ⟨0x400000000, ⟨#[]⟩, true⟩, #[⟨0x400001000, ⟨#[42]⟩, true⟩]⟩
+  refine ⟨m, ⟨fun _ => rfl, ?_, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩, rfl, rfl⟩
+  · change 0 + 0 ≤ 2 * 2 ^ 32
+    decide
+  · intro rid
+    cases rid <;> exact Nat.zero_le _
+  · change 1 ≤ 2048
+    decide
+  · intro i hi
+    change i < 1 at hi
+    obtain rfl : i = 0 := by omega
+    change 1 ≤ 2 ^ 32
+    decide
+  · intro i j hij hj
+    change j < 1 at hj
+    omega
+  · intro i hi
+    change i < 1 at hi
+    obtain rfl : i = 0 := by omega
+    change 0x400001000 + 1 ≤ 2 ^ 64
+    decide
+  · intro i hi rid
+    change i < 1 at hi
+    obtain rfl : i = 0 := by omega
+    right
+    cases rid <;> decide +kernel
 
-#trjitt_verify_axioms txPlacement_asks
+/-- On a real account both choices of the flag are well formed. The standard
+    placement selects the host even when the account is copy-on-write. -/
+theorem txPlacement_wf_false (ver : Version) :
+    ∃ m : GuestMem, TxMem ver m ∧ m.extRegions.size = 1 ∧ (m.extRegions[0]!).data.size = 1 ∧
+      let cfg := AgaveConfig.forVersion ver
+      let P := txPlacement cfg.maxCallDepth m (fun _ => true)
+      P.Wf cfg m ∧ P.answers = false ∧
+      ∃ Q : TxPlacement, Q = { P with answers := true } ∧ Q.Wf cfg m ∧ Q.answers = true := by
+  obtain ⟨m, hm, hc, hl⟩ := one_byte_txMem ver
+  let cfg := AgaveConfig.forVersion ver
+  have h := txPlacement_wf (cfg := cfg) (show 64 < 2 ^ 31 by decide)
+    hm (fun _ => true)
+  exact ⟨m, hm, hc, hl, h, txPlacement_answers_eq_false (D := cfg.maxCallDepth) (m := m) (cow := fun _ => true), _, rfl, h.answering true, rfl⟩
+
+#trjitt_verify_axioms txPlacement_wf_false
 #trjitt_verify_axioms txPlacement_answers_eq_false
 #trjitt_verify_axioms txPlacement_host_dispatch
 #trjitt_verify_axioms tx_mapped

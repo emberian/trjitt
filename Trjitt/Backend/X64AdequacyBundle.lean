@@ -121,11 +121,11 @@ def Linked (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (
 theorem linked_match (X : Setting arch a ir plan fast H)
     {st : PackedIrState} {m : HostedState} (h : Linked arch a ir plan fast H st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a sys code vm' m' := by
+    ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedWith a code vm' m' (CallFrom ir sys st vm') := by
   obtain ⟨h, hl⟩ := h
   have key : ∀ {vm0 : VmState}, Moves arch a ir plan fast (edges arch ir plan) H vm0 st m →
       (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ Linked arch a ir plan fast H st' m') ∨
-      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedMem a sys code vm' m' :=
+      ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧ ObservedWith a code vm' m' (CallFrom ir sys st vm') :=
     fun {vm0} hm => by
       rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, wu, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
       · refine .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 wu w6, ?_⟩
@@ -134,7 +134,7 @@ theorem linked_match (X : Setting arch a ir plan fast H)
         · exact here_loaded (X.moved L w4) w6
       · cases hd with
         | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho⟩
-        | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho⟩, hl⟩
+        | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho.map (fun e => e.tail h)⟩, hl⟩
   cases h with
   | start vm hst he hu hF hg C => subst hst; exact key (start_moves X (ways X) he hu hF hg C)
   | ends h => exact key (vm0 := st.vm) (.inr h)
@@ -168,12 +168,45 @@ def linkedSim (X : Setting arch a ir plan fast H) :
     have hs : stepPackedIr ir sys st0 = .halt code vm' := path_refl hp ▸ hs
     rcases linked_match X h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho.forget⟩
   unit_haltSpan := fun st0 m st d code vm' short h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .haltSpan d code vm' short := path_refl hp ▸ hs
     rcases linked_match X h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho.forget⟩
+
+/-- A terminal guest step and its matching host segment. If the return fields
+    differ on exhaustion, this very step made the exhausting call. -/
+structure MatchesHalt {M : HostMachine HostedState} {ir : PackedIrProg} {sys : SyscallHandler}
+    (sim : PackedSegmentSimSpec M packedSemantics ir sys) : Prop where
+  /-- Even without a prefix, agreement holds for every related return when
+      no handler reply can account for this final VM. -/
+  side : ∀ {vm t}, sim.haltRel .outOfCompute vm t →
+    (∀ (st : PackedIrState) hash (w : VmState), ¬ st.vm.cu ≤ 0 → vm = { w with pc := st.vm.pc } →
+      sys hash (syscallVm st) ≠ .halt .outOfCompute w) → t.2 = .of vm
+  /-- On a matched step we require the actual dispatch, including its hash. -/
+  step : ∀ {st m code vm}, sim.entryRel st m → X64ColdMacro.HaltsAt ir sys code vm st →
+    ∃ k t, 1 ≤ k ∧ StepN M k m t ∧ sim.haltRel code vm t ∧
+      (code = .outOfCompute → t.2 = .of vm ∨ ExhaustingCall ir sys st vm)
+
+theorem side_of_no_reply {vm : VmState} {t : HostedState} (h : ObservedMem a sys .outOfCompute vm t)
+    (none : ∀ (st : PackedIrState) hash (w : VmState), ¬ st.vm.cu ≤ 0 → vm = { w with pc := st.vm.pc } →
+      sys hash (syscallVm st) ≠ .halt .outOfCompute w) : t.2 = .of vm := by
+  rcases h.2.2 rfl with eq | ⟨_, st, pos, _, _, hash, w, _, ans, final⟩
+  · exact eq
+  · exact absurd ans (none st hash w pos final)
+
+theorem linked_calls (X : Setting arch a ir plan fast H) : MatchesHalt (linkedSim X) := by
+  refine ⟨fun {_ _} h => side_of_no_reply (a := a) (sys := sys) h, ?_⟩
+  intro st m code vm h hs
+  rcases linked_match X h with ⟨_, _, _, _, ht, _⟩ | ⟨ec, w, k, t, hh, hk, run, ho⟩
+  · rcases ht with ⟨ht, _⟩ | ⟨_, ht, _⟩ <;> rcases hs with hs | ⟨_, _, hs⟩ <;>
+      rw [ht] at hs <;> cases hs
+  · have eq : code = ec ∧ vm = w := by
+      rcases hh with hh | ⟨_, _, hh⟩ <;> rcases hs with hs | ⟨_, _, hs⟩ <;>
+        rw [hs] at hh <;> cases hh <;> exact ⟨rfl, rfl⟩
+    obtain ⟨rfl, rfl⟩ := eq
+    exact ⟨k, t, hk, run, ho.forget, fun e => (ho.2.2 e).imp_right fun c => c.now hs⟩
 
 end
 
@@ -204,9 +237,9 @@ structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
   /-- After `ok` the guest's final memory is in the caller's hands, and its return data on the host's side. -/
   final : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
     {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel .ok vm m → X64ProgramMem.HostReads s.abi vm.mem m.1.1 ∧ m.2 = .of vm
-  /-- A guest that ran out of units made the system calls the host's side has seen, and no other. A handler that itself halts with that code is excepted. -/
-  calls : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
-    {vm : VmState} {m : HostedState}, (sim s host hsys).haltRel .outOfCompute vm m → m.2 = .of vm ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w
+  /-- At a matched halt only the dispatched syscall may account for a discrepancy on exhaustion. -/
+  calls : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys),
+    MatchesHalt (sim s host hsys)
 
 /-- The stack of the start states covers the configured frames. -/
 theorem stackOk_canonical {ver : Version} {cfg : AgaveConfig} (hG : cfg.enableStackFrameGaps = false) (hD : 0 < cfg.maxCallDepth)
@@ -276,10 +309,11 @@ def adequateFor {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     loads := fun _ _ _ _ _ _ h => h.2
     observes := fun _ _ _ _ _ _ _ h => ⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩
     final := fun _ _ _ _ _ _ h => h.2.1 rfl
-    calls := fun _ _ _ _ _ _ h => h.2.2 rfl }
+    calls := fun s _ host hsys => linked_calls (set s host hsys) }
 
 #trjitt_verify_axioms siteWf_inhabited
 #trjitt_verify_axioms linked_match
+#trjitt_verify_axioms linked_calls
 #trjitt_verify_axioms host_entered
 #trjitt_verify_axioms stackOk_canonical
 #trjitt_verify_axioms adequateFor

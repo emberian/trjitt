@@ -395,9 +395,9 @@ theorem checked_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : N
 
 /-! ## 5. Exact pre-syscall and pre-exit meter, and bounded overrun measure -/
 
-/-- At every block ending in `.host` (syscall), the residual potential is 0 (`behind = 0`), so
-    `r15 = cu_entry - cost` is the exact remaining CU budget on entry to `syscallTramp`. -/
-theorem BlockMeterOk.host_exact {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool}
+/-- A syscall leaves zero residual potential in the plan. The corresponding
+    machine result is `BlockMeterOk.host_exact` in `X64MeterSim`. -/
+theorem BlockMeterOk.host_residual_zero {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool}
     {ms : Array At} {i r : Nat} (h : BlockMeterOk ir hs callee ms i)
     (he : (scanOf ir hs[i]!).1 = .host r) :
     ms[i]!.phi - ms[i]!.charge + hs[i]!.blockMaxCu.toNat = 0 := by
@@ -640,7 +640,7 @@ theorem scan_sure_doomed {ir : PackedIrProg} {sys : SyscallHandler} {endPc : Nat
 #trjitt_verify_axioms plain_ok
 #trjitt_verify_axioms check_ok
 #trjitt_verify_axioms checked_ok
-#trjitt_verify_axioms BlockMeterOk.host_exact
+#trjitt_verify_axioms BlockMeterOk.host_residual_zero
 #trjitt_verify_axioms BlockMeterOk.exit_exact
 #trjitt_verify_axioms BlockMeterOk.tested_fails_of_cu_low
 #trjitt_verify_axioms stackRank_local_lt

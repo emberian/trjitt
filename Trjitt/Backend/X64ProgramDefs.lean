@@ -233,22 +233,55 @@ theorem Certified.calm {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan :
   obtain ⟨HL, hI, hA⟩ := h
   exact ⟨HL, hc.2.2 HL hI, fun c hx => (hA c hx).same (by unfold xmmLo; rw [hc.2.1])⟩
 
-/-- What the C caller reads after a run: exit code, meter, halt pc, and after `ok` the result, the guest's memory, the mapped
-    accounts included, and on the host's own side the return data. A guest that ran out of units made the system calls the host's side has seen, and no other
-    (a handler that itself halts with that code is excepted). -/
-def ObservedMem (a : X64Abi) (sys : SyscallHandler) (code : ExitCode) (vm : VmState) (m : X64Arch.MachineState × HostSide) : Prop :=
-  Observed a code vm m.1.1 ∧ (code = .ok → HostReads a vm.mem m.1.1 ∧ m.2 = .of vm) ∧
-    (code = .outOfCompute → m.2 = .of vm ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w)
+/-- A syscall selected by the actual hot or cold dispatch, under the same
+    guards as `stepPackedIr`. Its input has paid for the slot, and its reply
+    gives the final state with the guest PC restored. -/
+def ExhaustingCall (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vm : VmState) : Prop :=
+  ¬ st.vm.cu ≤ 0 ∧ st.vm.pc < ir.numSlots ∧ stepPackedIr ir sys st = .halt .outOfCompute vm ∧
+  ∃ hash w,
+    (if st.coldMidBlock && !ir.isLeader st.vm.pc then
+      (ir.getSlot st.vm.pc == .empty) = false ∧
+      decodeAtWithMode ir.version ir.rawText st.vm.pc ir.version.staticSyscalls = .ok (.callSyscall hash)
+    else ir.getSlot st.vm.pc = .callSyscall hash) ∧
+    sys hash (syscallVm st) = .halt .outOfCompute w ∧ vm = { w with pc := st.vm.pc }
 
-theorem ObservedMem.failed {a : X64Abi} {sys : SyscallHandler} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide} (h : code ≠ .ok)
-    (g : code = .outOfCompute → m.2 = .of vm) (o : Observed a code vm m.1.1) : ObservedMem a sys code vm m :=
+/-- Only continuing guest steps may precede the exhausting call. -/
+def CallFrom (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vm : VmState) : Prop :=
+  ∃ n last, GPath ir sys n st last ∧ ExhaustingCall ir sys last vm
+
+/-- Caller-visible observations, with a specified reason for any missing
+    return-data agreement on exhaustion. -/
+def ObservedWith (a : X64Abi) (code : ExitCode) (vm : VmState) (m : X64Arch.MachineState × HostSide)
+    (exception : Prop) : Prop :=
+  Observed a code vm m.1.1 ∧ (code = .ok → HostReads a vm.mem m.1.1 ∧ m.2 = .of vm) ∧
+    (code = .outOfCompute → m.2 = .of vm ∨ exception)
+
+/-- The state-only observation forgets the prefix. The exhausting reply
+    must still give this very final VM. `Ends` keeps the prefix as well. -/
+def ObservedMem (a : X64Abi) (sys : SyscallHandler) (code : ExitCode) (vm : VmState) (m : X64Arch.MachineState × HostSide) : Prop :=
+  ObservedWith a code vm m (∃ ir st, ExhaustingCall ir sys st vm)
+
+theorem ObservedWith.failed {a : X64Abi} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
+    {P : Prop} (h : code ≠ .ok) (g : code = .outOfCompute → m.2 = .of vm) (o : Observed a code vm m.1.1) :
+    ObservedWith a code vm m P :=
   ⟨o, fun e => absurd e h, fun e => .inl (g e)⟩
 
-/-- The guest halts some steps from here, and the host reports that halt to the C caller. -/
+theorem ObservedWith.map {a : X64Abi} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
+    {P Q : Prop} (h : ObservedWith a code vm m P) (f : P → Q) : ObservedWith a code vm m Q :=
+  ⟨h.1, h.2.1, fun e => (h.2.2 e).imp_right f⟩
+
+theorem ObservedWith.forget {a : X64Abi} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
+    {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
+    (h : ObservedWith a code vm m (CallFrom ir sys st vm)) : ObservedMem a sys code vm m :=
+  h.map fun ⟨_, last, _, call⟩ => ⟨ir, last, call⟩
+
+/-- The guest halts some steps from here, and the host reports that halt to the C caller.
+    The exceptional syscall, if any, lies on the path from this guest state. -/
 def Ends (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) {sys : SyscallHandler}
     (H : HostCallContract ir.version arch.profile (oracleEnv a) sys) (st : PackedIrState)
     (m : X64Arch.MachineState × HostSide) : Prop :=
-  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧ ObservedMem a sys code vm t
+  ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧
+    ObservedWith a code vm t (CallFrom ir sys st vm)
 
 /-- At least one guest step, the first of which charges `c`. -/
 def Goes (ir : PackedIrProg) (sys : SyscallHandler) (c : Nat) (st st' : PackedIrState) : Prop :=

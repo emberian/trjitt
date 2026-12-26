@@ -411,6 +411,42 @@ theorem HandAt.laid (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.si
   exact ⟨hi', Nat.lt_of_lt_of_le h.lt hBd.le, not_nonpos (by omega), pred_toInt h.funds, h.walk.targets.trans P.targets, (P.good_at h.walk (ws.trans h.rest)).wf,
     P.ext_at (h.walk.trans ws) h.rest, hends⟩
 
+/-- Extend the meter reading to the actual handoff reached by the compiled
+    block (`stood_run`, `Hand` branch, zero bias). The header gives the planned
+    debit. The register at the syscall reflects the actual path cost, including
+    the syscall slot itself, and agrees with the handler's input. -/
+theorem Hand.host_exact (X : Setting arch a ir plan fast H) (hi : i < plan.blocks.size)
+    {r : Nat} (he : (scanOf ir (drvInp plan).headers[i]!).1 = .host r)
+    {vm0 vmE : VmState} {m : X64Arch.MachineState × HostSide}
+    (run : Hand arch a ir plan fast H i vm0 vmE 0 st m) :
+    ∃ n k last t s cu hash, PPath ir sys n st last ∧ StepN (arch.oracleMachine H) k m t ∧
+      HandAt ir plan i cu s last ∧ ir.getSlot last.vm.pc = .callSyscall hash ∧
+      X64At arch.profile.feat a.codeBase (compileX64 ir plan).code (offAt ir plan s) t.1.1 ∧
+      cu + 1 = (drvInp plan).headers[i]!.blockMaxCu.toNat ∧
+      (t.1.1.cpu.gpr.get x64Cu).toInt = st.vm.cu.toInt - (n + 1 : Nat) ∧
+      (t.1.1.cpu.gpr.get x64Cu).toInt = (syscallVm last).cu.toInt := by
+  obtain ⟨n, k, last, t, s, cu, p, steps, _, hand, live⟩ := run
+  have laid := hand.laid X hi
+  have host : ∃ hash, ir.getSlot last.vm.pc = .callSyscall hash := by
+    have endEq := laid.ends.symm.trans he
+    have term := hand.op
+    generalize ir.getSlot last.vm.pc = op at term endEq ⊢
+    rcases term with rfl | tr
+    · cases endEq
+    cases op <;> first | exact tr.elim | exact ⟨_, rfl⟩ | cases endEq
+  obtain ⟨hash, hop⟩ := host
+  have zero := (X.meter.block i laid.hi').host_residual_zero he
+  have paid := hand.paid
+  unfold meterAt Meter.At.paid at paid
+  have funds := hand.funds
+  have high := Int64.toInt_lt last.vm.cu
+  have reg : (t.1.1.cpu.gpr.get x64Cu).toInt = last.vm.cu.toInt - 1 :=
+    X64MeterSim.boundary_toInt_exact live.1 rfl (by omega) (by omega)
+  exact ⟨n, k, last, t, s, cu, hash, p, steps, hand, hop, live.2.1, by omega,
+    by have := p.exact.1; omega, reg.trans laid.pred.symm⟩
+
+#trjitt_verify_axioms Hand.host_exact
+
 theorem start_header {j : Nat} (hj : j < plan.blocks.size) : ((drvInp plan).headers[j]!).startPc.toNat = ((drvInp plan).block j).startPc.toNat := by
   rw [(header_eq hj).1]
 

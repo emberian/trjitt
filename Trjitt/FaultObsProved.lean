@@ -493,7 +493,9 @@ theorem registries_x64_ends {workers : UInt32} {o : OptPreset} {code : ByteArray
             (X64Adequacy.readHaltPc s.abi t.1.1) (X64Adequacy.readRetR0 s.abi t.1.1) ec vmF ∧
           (Fault.Asked ec → Fault.Report T o sys fuel vm (X64Adequacy.readHaltPc s.abi t.1.1) ec vmF (Fault.readX64 s.abi t.1.1)) ∧
           (ec = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem t.1.1 ∧ t.2 = .of vmF) ∧
-          (ec = .outOfCompute → SyscallsMetered sys → t.2 = .of vmF ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w)) ∨
+          (ec = .outOfCompute → SyscallsMetered sys → t.2 = .of vmF ∨ ∃ v,
+        packedSemantics.runFuel (T.ir o) sys fuel vm = .halt .outOfCompute v ∧
+        X64HostOracle.HostSide.of v = .of vmF ∧ X64Safe.CallTrace host.machine (T.ir o) sys vm m t v)) ∨
           (ec = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   obtain ⟨T, h1, h2, h3, h4, bytes, hn⟩ := registries_export hdepth hdepth' hframe hslots hOk
   have fit := (registries_export_x64_size hOk).2

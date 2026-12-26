@@ -800,7 +800,7 @@ theorem structuredImp_x64_machine_sound (o : VerifiedFrontend.Pipeline) (workers
     {m : X64AdequacyBundle.HostedState} (hx : 11 ≤ s.regs.size)
     (hm : X64AdequacyBundle.Entered host (s.vm 0) m) {fuel : Nat}
     (run : eval p (handler sys) fuel s = .stop c t) :
-    ∃ loc, X64Ends host m c (t.vm loc) :=
+    ∃ loc, X64Ends (o.pass.run ir) (s.vm 0) host m c (t.vm loc) :=
   frontend.compile_to_x64_ends (p := p) (x := s) (y := t) (fuel := fuel)
     o workers order h fit hsys ha host hx hm run
 

@@ -102,7 +102,7 @@ abbrev planFor (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.
 /-- **x86-64.** A host that meets the contract calls the image on any state the program may start in. After some number of steps it is back behind the call and
     reads what the interpreter computes. The other case is a step bound that ran out before the units did. `order` is any layout hint.
     After `ok` the program's final memory is in the caller's hands, accounts included, and the return data on the host's side. A run that ends for want of units
-    leaves on the host's side what the interpreter's own system calls left there, unless a handler itself ends runs that way. -/
+    leaves on the host's side what the interpreter's own system calls left there, unless the terminal syscall in this execution exhausted the budget. -/
 theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
     {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : X64AdequacyBundle.Host s (compileFor 2 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)
@@ -112,7 +112,9 @@ theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode 
       Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1) (X64Adequacy.readHaltPc s.abi m'.1.1)
         (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF ∧
       (code = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem m'.1.1 ∧ m'.2 = .of vmF) ∧
-      (code = .outOfCompute → SyscallsMetered sys → m'.2 = .of vmF ∨ ∃ hash v w, sys hash v = .halt .outOfCompute w)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
+      (code = .outOfCompute → SyscallsMetered sys → m'.2 = .of vmF ∨ ∃ v,
+        packedSemantics.runFuel (T.ir o) sys fuel vm = .halt .outOfCompute v ∧
+        X64HostOracle.HostSide.of v = .of vmF ∧ X64Safe.CallTrace host.machine (T.ir o) sys vm m m' v)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) := by
   have A : X64Safe.SafeImage (T.ir o) (compileFor 2 order (T.ir o) (planFor (T.ir o))) := by
     rw [compileFor_x64] at hcode ⊢
     exact X64Safe.safeImage order (T.wf o) (T.canon o) hcode
@@ -124,11 +126,12 @@ theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode 
   revert hm; revert host
   rw [← h1, ← h2]
   intro host hm
-  rcases packedSegmentSim_whole_run (A.sim s host hsys) fuel vm m (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
+  rcases A.run s host hsys (A.accepts s host hsys (T.entry_state o hvm) hm) hv with ⟨k, m', hk, hs, hh, calls⟩ | ⟨hc, hn⟩
   · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
     refine .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs, fun e hq => ?_, fun e hq => ?_⟩ <;> subst e
     rotate_left
-    · exact (A.calls s host hsys hh).imp_left fun h => h.trans (T.returns o hsys hq (.inr rfl) hvm hrun hv)
+    · have side := T.returns o hsys hq (.inr rfl) hvm hrun hv
+      exact (calls rfl).imp (fun h => h.trans side) (fun trace => ⟨v, hv, side, trace⟩)
     obtain ⟨f1, f2⟩ := A.final s host hsys hh
     exact ⟨by rw [← obs.2.2.2.1]; exact f1, f2.trans (T.returns o hsys hq (.inl rfl) hvm hrun hv)⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩

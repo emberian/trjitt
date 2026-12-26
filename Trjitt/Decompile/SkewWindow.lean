@@ -822,7 +822,7 @@ theorem x64_read {code : ExitCode} {v : VmState} {t : X64Arch.MachineState × Ho
 theorem x64_setting (he : (c.ir.getSlot c.ir.entryPc == .empty) = false) :
     Setting arch (x64Abi c V cow) c.ir (planOf c.ir) (!Version.v0.manualStackFrameBump) (x64Host c V arch cow) :=
   have hA := x64_call c V arch cow
-  ⟨(lifted_covered c.compiled.verified c.compiled.small he c.fits), memoryHost_serves _ _ _ _, defaultSyscallHandler_targetWf, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks (cow := cow), defaultSyscallHandler_targetWf.units⟩
+  ⟨(lifted_covered c.compiled.verified c.compiled.small he c.fits), memoryHost_serves _ _ _ _, defaultSyscallHandler_targetWf, hA.wf, hA.room, hA.pre.env.imgFits, (by simp [x64Abi, x64Place, txPlacement_answers_eq_false]), defaultSyscallHandler_targetWf.units⟩
 
 theorem x64_stack : StackOk c.ir.version c.ir.cfg (c.enter V) := by
   have h1 : c.ir.version = .v0 := (verifyProgramWithConfig_raw_operandOk c.compiled.verified).1
@@ -835,7 +835,7 @@ noncomputable def x64 : Native c.ir (c.enter V) :=
   if he : (c.ir.getSlot c.ir.entryPc == .empty) = true then
     let host : X64AdequacyBundle.Host ⟨arch, x64Abi c V cow⟩ (compileX64 c.ir (planOf c.ir)) c.ir.version c.ir.cfg defaultSyscallHandler :=
       have hA := x64_call c V arch cow
-      ⟨x64Host c V arch cow, memoryHost_serves _ _ _ _, hA.wf, hA.room, hA.pre.env.imgFits, txPlacement_asks (cow := cow)⟩
+      ⟨x64Host c V arch cow, memoryHost_serves _ _ _ _, hA.wf, hA.room, hA.pre.env.imgFits, (by simp [x64Abi, x64Place, txPlacement_answers_eq_false])⟩
     { St := X64Arch.MachineState × HostSide
       machine := arch.oracleMachine (x64Host c V arch cow)
       start := ((txEntry (x64Place c V cow) (compileX64 c.ir (planOf c.ir)).code (c.enter V), pos), .of (c.enter V))

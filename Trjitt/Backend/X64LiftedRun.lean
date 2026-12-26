@@ -123,7 +123,7 @@ theorem lifted_universal_tx_run_mem (verified : verifyProgramWithConfig ver text
     TxRunsMem arch (liftVerifiedProgramWithRaw prog text) (planOf (liftVerifiedProgramWithRaw prog text)) hsys cow vm code vmF pos := by
   have wf := verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion ver) _ verified hsz
   obtain ⟨f2, f3, -, -⟩ := lifted_stack verified
-  exact image_tx_run_mem_at wf #[] hcode arch hsys hwf fuel (txPlacement_wf wf.callDepth_lt S.mem cow) txPlacement_asks (room_of hcode)
+  exact image_tx_run_mem_at wf #[] hcode arch hsys hwf fuel (txPlacement_wf wf.callDepth_lt S.mem cow) (by simp [txPlacement_answers_eq_false]) (room_of hcode)
     (S.starts (by rw [show (liftVerifiedProgramWithRaw prog text).cfg = .forVersion ver from (verifyProgramWithConfig_raw_operandOk verified).2.1]; exact targetConfigWf_forVersion ver) (by rw [f2, f3]; decide)) pos hrun
 
 /-- **Every verified program without the optimizer is adequate.** -/

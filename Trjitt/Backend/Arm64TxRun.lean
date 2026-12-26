@@ -432,6 +432,23 @@ theorem txPlacement_host_dispatch {D : Nat} {m : GuestMem} {cow : Nat → Bool}
   apply mem_run_host_dispatch hver o R hM
   exact txPlacement_answers_eq_false (D := D) (m := m) (cow := cow)
 
+/-- On a real account both choices of the flag are well formed. The standard
+    placement selects the host even when the account is copy-on-write. -/
+theorem txPlacement_wf_false (ver : Version) :
+    ∃ m : GuestMem, TxMem ver m ∧ m.extRegions.size = 1 ∧ (m.extRegions[0]!).data.size = 1 ∧
+      let cfg := AgaveConfig.forVersion ver
+      let P := txPlacement cfg.maxCallDepth m (fun _ => true)
+      let img : ByteArray := ⟨#[0xc0, 0x03, 0x5f, 0xd6]⟩
+      0 < img.size ∧ P.Wf img cfg m ∧ P.answers = false ∧
+      ∃ Q : TxPlacement, Q = { P with answers := true } ∧ Q.Wf img cfg m ∧ Q.answers = true := by
+  obtain ⟨m, hm, hc, hl⟩ := X64EntryLive.one_byte_txMem ver
+  let cfg := AgaveConfig.forVersion ver
+  let img : ByteArray := ⟨#[0xc0, 0x03, 0x5f, 0xd6]⟩
+  have h := txPlacement_wf (cfg := cfg) (show 64 < 2 ^ 31 by decide)
+    (img := img) (show 4 < 2 ^ 31 by decide) hm (fun _ => true)
+  exact ⟨m, hm, hc, hl, Nat.succ_pos 3, h, txPlacement_answers_eq_false (D := cfg.maxCallDepth) (m := m) (cow := fun _ => true), _, rfl, h.answering true, rfl⟩
+
+#trjitt_verify_axioms txPlacement_wf_false
 #trjitt_verify_axioms txPlacement_answers_eq_false
 #trjitt_verify_axioms txPlacement_host_dispatch
 #trjitt_verify_axioms tx_mapped

@@ -111,8 +111,53 @@ theorem Ends.trans {st : PackedIrState} {m m1 : X64Arch.MachineState × HostSide
   obtain ⟨code, vm, hd, k', t, h2, h3, h4⟩ := h1
   exact ⟨code, vm, hd, _, t, by omega, h.trans h3, h4⟩
 
-theorem ObservedMem.unmoved {L : HostLayout} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
-    (h : ObservedMem (movedAbi a L) sys code vm m) : ObservedMem a sys code vm m :=
+theorem CallFrom.before {st st' : PackedIrState} {n : Nat} {vm : VmState}
+    (h : CallFrom ir sys st' vm) (p : GPath ir sys n st st') : CallFrom ir sys st vm :=
+  let ⟨_, last, q, e⟩ := h
+  ⟨_, last, p.trans q, e⟩
+
+theorem fated_path {code : ExitCode} {vm : VmState} {n : Nat} {st st' : PackedIrState} (p : GPath ir sys n st st') (h : Fated ir sys code vm st') : Fated ir sys code vm st := by
+  induction p with
+  | refl => exact h
+  | step t _ ih => exact .later t (ih h)
+
+/-- Prepending a guest path transports both the halt and its cause. -/
+theorem Ends.path {st st' : PackedIrState} {m : X64Arch.MachineState × HostSide} {n : Nat}
+    (p : GPath ir sys n st st') (h : Ends arch a ir H st' m) : Ends arch a ir H st m := by
+  obtain ⟨code, vm, hf, k, t, pos, run, obs⟩ := h
+  exact ⟨code, vm, fated_path p hf, k, t, pos, run, obs.map (fun e => e.before p)⟩
+
+theorem Ends.before {st st' : PackedIrState} {m : X64Arch.MachineState × HostSide} {c : Nat}
+    (p : Goes ir sys c st st') (h : Ends arch a ir H st' m) : Ends arch a ir H st m :=
+  let ⟨_, _, first, rest⟩ := p
+  Ends.path (.step first rest) h
+
+theorem CallFrom.tail {st st' : PackedIrState} {c : Nat} {vm : VmState}
+    (h : CallFrom ir sys st vm) (t : Took ir sys c st st') : CallFrom ir sys st' vm := by
+  obtain ⟨_, last, p, e⟩ := h
+  cases p with
+  | refl =>
+    have halt := e.2.2.1
+    rcases t with ⟨t, _⟩ | ⟨_, t, _⟩ <;> rw [t] at halt <;> cases halt
+  | step u p =>
+    rcases t with ⟨t, _⟩ | ⟨_, t, _⟩ <;> rcases u with ⟨u, _⟩ | ⟨_, u, _⟩ <;>
+      rw [t] at u
+    · cases u; exact ⟨_, _, p, e⟩
+    · cases u
+    · cases u
+    · rw [(PackedStepOutcome.contSpan.inj u).2.1]
+      exact ⟨_, _, p, e⟩
+
+theorem CallFrom.now {st : PackedIrState} {code : ExitCode} {vm : VmState}
+    (h : CallFrom ir sys st vm) (halt : HaltsAt ir sys code vm st) : ExhaustingCall ir sys st vm := by
+  obtain ⟨_, last, p, e⟩ := h
+  cases p with
+  | refl => exact e
+  | step t _ =>
+    rcases t with ⟨t, _⟩ | ⟨_, t, _⟩ <;> rcases halt with h | ⟨_, _, h⟩ <;> rw [t] at h <;> cases h
+
+theorem ObservedWith.unmoved {P : Prop} {L : HostLayout} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
+    (h : ObservedWith (movedAbi a L) code vm m P) : ObservedWith a code vm m P :=
   ⟨⟨h.1.clean, h.1.exit, h.1.abort, h.1.cu, h.1.haltPc, h.1.r0⟩, fun e => ⟨⟨(h.2.1 e).1.size, (h.2.1 e).1.bytes, (h.2.1 e).1.fit, (h.2.1 e).1.accounts⟩, (h.2.1 e).2⟩, h.2.2⟩
 
 theorem Ends.unmoved {L : HostLayout} {st : PackedIrState} {m : X64Arch.MachineState × HostSide}
@@ -130,9 +175,9 @@ theorem Moves.trans {vm0 : VmState} {st : PackedIrState} {m m1 : X64Arch.Machine
 theorem Moves.before {vm0 : VmState} {st st' : PackedIrState} {m m1 : X64Arch.MachineState × HostSide} {k c : Nat}
     (hg : Goes ir sys c st st') (h : StepN (arch.oracleMachine H) k m m1) (h1 : Moves arch a ir plan fast E H vm0 st' m1) :
     Moves arch a ir plan fast E H vm0 st m := by
-  rcases h1 with ⟨c', st'', k', m', a', vmE, h2, h3, h4⟩ | ⟨code, vm, hd, h1⟩
+  rcases h1 with ⟨c', st'', k', m', a', vmE, h2, h3, h4⟩ | hend
   · exact .inl ⟨c, st'', _, m', a', vmE, hg.trans h2, h.trans h3, h4⟩
-  · exact .inr (Ends.trans h ⟨code, vm, hg.fated hd, h1⟩)
+  · exact .inr (Ends.trans h (Ends.before hg hend))
 
 /-- The same with guest steps in front, or none. -/
 theorem Moves.path {vm0 : VmState} {st st' : PackedIrState} {m m1 : X64Arch.MachineState × HostSide} {k n : Nat} (p : GPath ir sys n st st')
@@ -217,11 +262,6 @@ theorem Spent.along {n : Nat} {st st' : PackedIrState} (p : PPath ir sys n st st
   | step P _ t _ ih =>
     obtain ⟨h1, h2, -⟩ := Took.exact P t
     exact .later t (Took.side P (not_nonpos (by omega)) t) (ih h)
-
-theorem fated_path {code : ExitCode} {vm : VmState} {n : Nat} {st st' : PackedIrState} (p : GPath ir sys n st st') (h : Fated ir sys code vm st') : Fated ir sys code vm st := by
-  induction p with
-  | refl => exact h
-  | step t _ ih => exact .later t (ih h)
 
 /-- A halt keeps the return data, unless a system call makes it. -/
 theorem HaltsAt.side {code : ExitCode} {vm : VmState} {st : PackedIrState} (P : Plain ir st) (hcu : 0 < st.vm.cu.toInt) (h : HaltsAt ir sys code vm st) :
@@ -316,7 +356,8 @@ theorem syscall_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir
   cases hans : sys hash (syscallVm st) with
   | halt ec vm' =>
     rw [hans] at g1 r2
-    exact .inr ⟨ec, _, .now (.now g1), k, mt, live_steps X.abi X.room hL r1 r2.2, r1, .of_haltRel r2.2, fun e => absurd e r2.1, fun e => .inr ⟨hash, _, _, e ▸ hans⟩⟩
+    exact .inr ⟨ec, _, .now (.now g1), k, mt, live_steps X.abi X.room hL r1 r2.2, r1, .of_haltRel r2.2, fun e => absurd e r2.1, fun e => .inr
+      ⟨0, st, .refl _, hcu, hlt, e ▸ g1, hash, vm', by simp [h.cold, hop], e ▸ hans, rfl⟩⟩
   | cont vm' =>
     rw [hans] at g1 r2
     obtain ⟨q1, HL', q2, q3⟩ := r2
@@ -335,8 +376,7 @@ theorem syscall_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir
       (by show certsAt ir plan vm'.pc = []; rw [hpc']; exact hcert) q3 with ⟨j, k1, mu, s1, -, S⟩ | ⟨h9, k1, mu, s1, hL9⟩
     · exact .inl ⟨1, _, _, (mu, mt.2), movedAbi a HL', vm', goes, r1.trans (X64Arch.stepN_oracle_of_machine arch H mt.2 s1), .inr ⟨HL', rfl⟩, q2, G', hu', .block j S⟩
     · have W9 := past_ends (a := movedAbi a HL') (H := H) X' (st := { vm := vm' }) (st1 := { vm := vm' }) (c := vm'.cu) (β := 0) (m := (mu, mt.2)) rfl (Int.sub_zero _) hu' q1 h9 hL9
-      exact .inr (Ends.unmoved (Ends.trans (r1.trans (X64Arch.stepN_oracle_of_machine arch H mt.2 s1)) (by
-        obtain ⟨code, vm, hf, he⟩ := W9; exact ⟨code, vm, goes.fated hf, he⟩)))
+      exact .inr (Ends.unmoved (Ends.trans (r1.trans (X64Arch.stepN_oracle_of_machine arch H mt.2 s1)) (Ends.before goes W9)))
 
 /-- **The guest with units in front of what its block ends with.** -/
 theorem hand_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H) {i cu : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState}
@@ -359,8 +399,8 @@ theorem hand_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir pl
   | stood c k j u st' m' path run G' side cost S way => exact .inl ⟨c, st', k, m', a, vmE, path, run, .inl rfl, X.abi, G', goes_units X path hu, .block j S⟩
   | past c k u st' m' path run G' side cost pc live =>
     have hu' := goes_units X path hu
-    obtain ⟨code, vm, hf', he⟩ := past_ends (H := H) X (st := st') (st1 := st') (c := st'.vm.cu) (β := 0) rfl (Int.sub_zero _) hu' G'.side pc live
-    exact .inr (Ends.trans run ⟨code, vm, path.fated hf', he⟩)
+    have hend := past_ends (H := H) X (st := st') (st1 := st') (c := st'.vm.cu) (β := 0) rfl (Int.sub_zero _) hu' G'.side pc live
+    exact .inr (Ends.trans run (Ends.before path hend))
   | spent c k st' m' path run side same short cost told =>
     obtain ⟨w, hw, hh⟩ := told
     have hz : st'.vm.cu = 0 := Int64.toInt_inj.mp (by rw [cost, e1, Int64.toInt_zero]; omega)
@@ -413,9 +453,9 @@ theorem stood_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir p
     | past n k st' m' pos path run side G' pc live =>
       have e := at' path
       rcases path.poorer_any rfl h0 with ⟨h1, p⟩ | ⟨h1, hsp⟩
-      · obtain ⟨code, vm, hf, he⟩ := past_ends (H := H) X (st := st') (c := st.vm.cu - Int64.ofInt (n : Int)) rfl (by rw [sub h1]; omega)
+      · have hend := past_ends (H := H) X (st := st') (c := st.vm.cu - Int64.ofInt (n : Int)) rfl (by rw [sub h1]; omega)
           (gpath_units X p.path ⟨h0, h2⟩) (by rw [G'.side]; rfl) pc live
-        exact .inr (Ends.trans run ⟨code, vm, fated_path p.path hf, he⟩)
+        exact .inr (Ends.trans run (Ends.path p.path hend))
       · have := path.exact.2 pos
         obtain ⟨_, _, k', t, -, -, r, hh⟩ := past_run (sys := sys) (H := H) X (by omega) pc live
         rw [ite_eq_right (by omega)] at hh
@@ -497,13 +537,14 @@ theorem mid_stack {vmE : VmState} {st : PackedIrState} {s : State} (h : AtMid ar
 
 /-- Out of units in the program's text only a system call can end a run that has units. -/
 theorem text_ooc {i : Insn} {st : PackedIrState} {vm : VmState} (h : stepOpView ir sys (IrOpView.ofInsn i) st true = .halt .outOfCompute vm) :
-    ∃ hash v w, sys hash v = .halt .outOfCompute w := by
+    ∃ hash w, i = .callSyscall hash ∧ sys hash (syscallVm st) = .halt .outOfCompute w ∧
+      vm = { w with pc := st.vm.pc } := by
   cases i with
   | callSyscall x =>
     simp only [IrOpView.ofInsn, stepOpView] at h
     split at h
     · cases h
-    · rename_i hx; injection h with e _; subst e; exact ⟨_, _, _, hx⟩
+    · rename_i hx; injection h with e ev; subst e; exact ⟨x, _, rfl, hx, ev.symm⟩
   | _ => simp only [IrOpView.ofInsn, stepOpView] at h; (repeat' split at h) <;> cases h
 
 /-- **One guest step in the program's text**, matched. -/
@@ -541,8 +582,8 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
       fun r => run.trans (X64Arch.stepN_oracle_of_machine arch H' mt.2 r)
     have past : ∀ {k1 : Nat} {mu : X64Arch.MachineState}, StepN arch.machine k1 mt.1 mu → st'.vm.pc = ir.numSlots →
         LiveIn arch b ir plan vmE' (finalAt ir plan (ir.numSlots + 9)) st' 0 mu.1 → Moves arch b ir plan fast E H' vm0 st m0 := fun {k1 mu} r h9 hL => by
-      obtain ⟨code, vm, hf, he⟩ := past_ends (H := H') X' (st := st') (st1 := st') (c := st'.vm.cu) (β := 0) (m := (mu, mt.2)) rfl (Int.sub_zero _) hu' G'.side h9 hL
-      exact .inr (Ends.trans (on r) ⟨code, vm, goes.fated hf, he⟩)
+      have hend := past_ends (H := H') X' (st := st') (st1 := st') (c := st'.vm.cu) (β := 0) (m := (mu, mt.2)) rfl (Int.sub_zero _) hu' G'.side h9 hL
+      exact .inr (Ends.trans (on r) (Ends.before goes hend))
     rcases hl with hl | hl | ⟨e, R, hld, h0, hl⟩
     · exact .inl (.inl ⟨1, st', k0, mt, b, vmE', goes, run, .inl rfl, X'.abi, G', hu', .mid hcr (by rw [hts.cold, hl.1.2]; rfl) hl⟩)
     · rcases hl with ⟨h1, h2, h3⟩ | ⟨h1, -, h3⟩ | ⟨h1, h2, h3⟩
@@ -561,13 +602,19 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
     replace hh := hh.resolve_right fun hx => hcu hx.1
     refine .inr ⟨code, vm, .now (.now hs), k, mt, one r1 hh, r1, .of_haltRel hh, hok, fun hc0 => .inr ?_⟩
     subst hc0
+    refine ⟨0, st, .refl _, hcu, hin.1, hs, ?_⟩
     unfold stepPackedIr at hs
     rw [ite_eq_right hcu, ite_eq_right (Nat.not_le.mpr hin.1), hc, hin.2] at hs
     simp only [Bool.not_false, Bool.and_self, ↓reduceIte] at hs
     split at hs
     · cases hs
-    · split at hs
-      · exact text_ooc hs
+    · rename_i ne
+      split at hs
+      · rename_i ins hdec
+        obtain ⟨hash, w, eq, ans, ev⟩ := text_ooc hs
+        refine ⟨hash, w, ?_, ans, ev⟩
+        simp only [hc, hin.2, Bool.not_false, Bool.and_self, ↓reduceIte]
+        exact ⟨Bool.eq_false_iff.mpr ne, eq ▸ hdec⟩
       · cases hs
   | contSpan => exact fun hx => hx.elim
   | haltSpan => exact fun hx => hx.elim
@@ -670,8 +717,8 @@ theorem moves_match (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir p
     rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, wu, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
     · exact .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 wu w6⟩
     · cases hd with
-      | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho⟩
-      | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho⟩⟩
+      | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho.forget⟩
+      | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho.map (fun e => e.tail h)⟩⟩
   cases h with
   | start vm hst he hu hF hg C => subst hst; exact key (start_moves X W he hu hF hg C)
   | ends h => exact key (vm0 := st.vm) (.inr h)

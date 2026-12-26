@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
+import Trjitt.Backend.SkewPatch
 import Trjitt.Backend.Arm64StoreCall
 import Trjitt.Backend.X64OpSimMem
 
@@ -2425,17 +2426,45 @@ theorem unopened_lazy_account_needsHost {L : HostLayout} {m : GuestMem} {c : Nat
   have h0 : (L.ext c).len.toNat = 0 := by rw [hlen0]; rfl
   ⟨hnowrap, hflat, c, hcand, by omega, hlazy⟩
 
-/-- Opening an unopened `ro_len = 0` entry `c` to its backing length `fullLen` and clearing
-    `TRJITT_EXT_REGION_LAZY_READ` satisfies `ArmLoadHit` for every load in `[vmAddr, vmAddr + fullLen)`. -/
-theorem openLazyEntry_loadHit {L L' : HostLayout} {m : GuestMem} {c fullLen : Nat}
-    {v : UInt64} {width : Nat}
-    (hcand' : Candidate L' v c)
-    (hvm : (L'.ext c).vmAddr = (L.ext c).vmAddr)
-    (hlen' : (L'.ext c).len.toNat = fullLen)
-    (hin : v.toNat - (L.ext c).vmAddr.toNat + width ≤ fullLen) :
-    ArmLoadHit L' m v width :=
-  .inr ⟨c, hcand', by rw [hvm, hlen']; exact hin⟩
+open Trjitt.Backend.X64HostOracle (Capacity SkewTableOk)
 
+/-- A guest-readable scalar load that misses all flat regions finds a shut row.
+    The checked capacity forces a host request. The reader's length update suffices
+    for the retry. Clearing bit 3 alone still misses, and clearing it after opening
+    preserves the hit. -/
+theorem openLazyEntry_loadHit {L : HostLayout} {m : GuestMem} {c : Nat} {C : Capacity}
+    {v : UInt64} {width : Nat} (T : SkewTableOk C L m) (ok : GuestLoadOk m v width)
+    (hnowrap : v.toNat + (width - 1) < 2 ^ 64)
+    (flat : ∀ rid, ¬ Within (getRegion m rid) v width)
+    (cand : Candidate L v c) (shut : (L.ext c).len = 0) :
+    let L' := L.openRow C c
+    let flags := openLazyFlags (L.ext c).flags
+    ArmLoadNeedsHost L m v width ∧ ¬ ArmLoadHit L m v width ∧
+      ¬ ArmLoadHit (L.setRowFlags c flags) m v width ∧
+      (L'.ext c).len = C (L.ext c).vmAddr ∧ SkewTableOk C L' m ∧
+      ArmLoadHit L' m v width ∧ ArmLoadHit (L'.setRowFlags c flags) m v width ∧
+      ((L'.setRowFlags c flags).ext c).flags &&& 8 = 0 := by
+  obtain ⟨miss, bit, len, hit⟩ := T.open_shut ok flat cand shut
+  refine ⟨unopened_lazy_account_needsHost ok.1 hnowrap flat cand shut bit, miss,
+    (fun h => miss ((HostLayout.setRowFlags_hit _).mp h)), len, T.openRow c, hit,
+    (HostLayout.setRowFlags_hit _).mpr hit, ?_⟩
+  simp only [HostLayout.setRowFlags, ↓reduceIte, openLazyFlags_clears_lazy]
+
+open Trjitt.Backend.X64HostOracle.LazyWitness in
+/-- A checked single-row table goes from zero readable bytes to one. -/
+theorem arm_open_one_byte :
+    let L := byteLayout
+    let L' := L.openRow (fun _ => 1) 0
+    (L.ext 0).len = 0 ∧ (L'.ext 0).len = 1 ∧ ArmLoadNeedsHost L byteMem 0x400001000 1 ∧
+      ¬ ArmLoadHit L byteMem 0x400001000 1 ∧
+      ¬ ArmLoadHit (L.setRowFlags 0 (openLazyFlags (L.ext 0).flags)) byteMem 0x400001000 1 ∧
+      ArmLoadHit L' byteMem 0x400001000 1 ∧ L' ≠ L := by
+  obtain ⟨T, ok, cand, shut, flat⟩ := byte_ready
+  obtain ⟨need, miss, flagOnly, len, _, hit, _⟩ :=
+    openLazyEntry_loadHit T ok (by decide) flat cand shut
+  exact ⟨shut, len, need, miss, flagOnly, hit, fun e => miss (e ▸ hit)⟩
+
+#trjitt_verify_axioms arm_open_one_byte
 #trjitt_verify_axioms ubfx_lazy
 #trjitt_verify_axioms loadEntry
 #trjitt_verify_axioms loadTable

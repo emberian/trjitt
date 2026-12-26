@@ -1018,7 +1018,8 @@ theorem call {f : LcnfFun} {prog : VerifiedProgram} {vm : VmState}
   let host : Host s art ir.version ir.cfg defaultSyscallHandler :=
     ⟨registerHost ir.version s.arch.profile (oracleEnv s.abi) defaultSyscallHandler_registerSyscalls,
       registerHost_serves _ _ _ defaultSyscallHandler_registerSyscalls, abi.wf, abi.room,
-      abi.pre.env.imgFits, txPlacement_asks (cow := fun _ => false)⟩
+      abi.pre.env.imgFits, (fun h => Bool.noConfusion
+        ((txPlacement_answers_eq_false (D := ir.cfg.maxCallDepth) (m := vm.mem) (cow := fun _ => false)).symm.trans h))⟩
   let ms0 : HostedState := ((txEntry P art.code vm, 0), .of vm)
   have entered : Entered host vm ms0 := ⟨abi, rfl, stack, hu⟩
   let image := X64Safe.safeImage #[] wf hp size

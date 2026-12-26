@@ -97,7 +97,7 @@ theorem checked_tx_run_mem {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : TxStarts ir vm) (pos : Nat) (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     TxRunsMem arch ir plan hsys cow vm code vmF pos :=
-  checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.wf.callDepth_lt S.mem cow) txPlacement_asks hsize S pos hrun
+  checked_tx_run_mem_at hC arch hsys hwf fuel (txPlacement_wf hC.wf.callDepth_lt S.mem cow) (by simp [txPlacement_answers_eq_false]) hsize S pos hrun
 
 /-- What an optimizer pass keeps of a run is all of it that the caller sees. -/
 theorem TxRunsMemAt.congr {arch : X64Arch} {P : TxPlacement} {ver : Version} {img : ByteArray} {sys : SyscallHandler} {hsys : MemorySyscalls sys}

@@ -695,7 +695,7 @@ def verOkFn : CFn where
 
 def roomOkFn : CFn where
   name := "trjitt_early_room_ok"
-  doc := "/* Tier 2: generalized `[lo, hi]` balance or accumulator room test (lamports or SPL Token u64 amount at offset 64). */"
+  doc := "/* Tier 2: generalized `[lo, hi]` room test of lamports or of any u64 in account.data (see trjitt_early_window_mask). */"
   params := [("lo", .u64), ("hi", .u64), ("cur", .u64)]
   retTy := .bool
   body :=
@@ -795,6 +795,39 @@ def chunkSelectFn : CFn where
       (.ret (.var 2))
       (.ret (.var 3))
 
+def windowMaskFn : CFn where
+  name := "trjitt_early_window_mask"
+  doc := "/* A word of account.data with a room of its own (mint supply at byte 36, token amount at byte 64, any fee counter) is left out when the\n * rest of the account is compared. The bytes of 64-bit word `i` that lie in `[off, off + 8)`; `off` need not be aligned. With several such\n * words the masks are or-ed. */"
+  params := [("off", .u64), ("i", .u64)]
+  retTy := .u64
+  body :=
+    .let_ "w" .u64 (.bin .shrU64 (.var 0) (.litU64 3))
+      (.let_ "s" .u64 (.bin .shlU64 (.bin .andU64 (.var 0) (.litU64 7)) (.litU64 3))
+        (.ite (.bin .eqU64 (.var 1) (.var 2))
+          (.ret (.bin .shlU64 (.litU64 18446744073709551615) (.var 3)))
+          (.ite (.bin .eqU64 (.var 3) (.litU64 0))
+            (.ret (.litU64 0))
+            (.ite (.bin .eqU64 (.var 1) (.bin .addU64 (.var 2) (.litU64 1)))
+              (.ret (.bin .shrU64 (.litU64 18446744073709551615) (.bin .subU64 (.litU64 64) (.var 3))))
+              (.ret (.litU64 0))))))
+
+/-- What differs between word `i` of tables 0 and 1 outside of table 2. -/
+def wordRestExpr : CExpr :=
+  let x := .bin .xorU64 (.loadWord (.var 0) (.var 4)) (.loadWord (.var 1) (.var 4))
+  .bin .xorU64 x (.bin .andU64 x (.loadWord (.var 2) (.var 4)))
+
+def differRestFn : CFn where
+  name := "trjitt_early_differ_rest"
+  doc := "/* The first word from i on, and below n, at which two copies of account.data differ outside of `mask`, or UINT64_MAX. The words left out are\n * then asked about one by one with trjitt_early_room_ok, and stored with trjitt_early_balance. */"
+  params := [("a", .table), ("b", .table), ("mask", .table), ("n", .u64), ("i", .u64)]
+  retTy := .u64
+  body :=
+    .ite (.bin .ltU64 (.var 4) (.var 3))
+      (.ite (.bin .eqU64 wordRestExpr (.litU64 0))
+        (.again [.var 0, .var 1, .var 2, .var 3, .bin .addU64 (.var 4) (.litU64 1)])
+        (.ret (.var 4)))
+      (.ret (.litU64 18446744073709551615))
+
 def accountTierFn : CFn where
   name := "trjitt_early_account_tier"
   doc := "/* Unified multi-tier per-account validation decision:\n *   1 = Tier 0 (O(1) version or overlay match),\n *   2 = Tier 1 (unread account.data write-lock severing + `[lam_lo, lam_hi]` balance room),\n *   3 = Tier 3 (`(read_chunks & dirty_chunks_since) == 0` 64-bit chunk mask + `[lam_lo, lam_hi]` balance room),\n *   0 = Stale (re-run required). */"
@@ -830,13 +863,14 @@ def guardMemoOkFn : CFn where
 
 def earlyHeader : CHeader where
   guard := "TRJITT_EARLY_H"
-  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * Multi-tier per-account validation (`trjitt_early_account_tier`, `accountTier_take_sound` in EarlyKernelSound.lean):\n *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);\n *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;\n *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):\n *     generalized `[least, most]` overflow/underflow-safe balance room & shift (`cur + (post - seen)`);\n *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit\n *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.\n *\n * Guards of an account that held once (`trjitt_early_guard_memo_ok`, `Run.hit_sound` in VersionGuardMemo.lean): they hold until one of the\n * chunks that they read is written, or owner, flags or length change.\n *\n * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in\n * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
+  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * Multi-tier per-account validation (`trjitt_early_account_tier`, `accountTier_take_sound` in EarlyKernelSound.lean):\n *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);\n *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;\n *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):\n *     generalized `[least, most]` overflow/underflow-safe room & shift (`cur + (post - seen)`) of lamports, or of any u64 in\n *     account.data at any byte offset when the rest of the account is the same (`trjitt_early_window_mask`,\n *     `trjitt_early_differ_rest`; `extractDeltaLens_sound` and `differRest_rest` in DeltaLensExtract.lean);\n *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit\n *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.\n *\n * Guards of an account that held once (`trjitt_early_guard_memo_ok`, `Run.hit_sound` in VersionGuardMemo.lean): they hold until one of the\n * chunks that they read is written, or owner, flags or length change.\n *\n * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in\n * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
   fns :=
     [ differFn, changedFn, differOvFn, changedOvFn,
       leastFn, mostFn, payerFn, balanceFn,
       verOkFn, roomOkFn, leastEndFn, mostEndFn,
       unreadDataOkFn, chunkIdxFn, chunkBitFn, chunkMarkFn,
-      chunksOkFn, chunkMergeOkFn, chunkSelectFn, accountTierFn,
+      chunksOkFn, chunkMergeOkFn, chunkSelectFn,
+      windowMaskFn, differRestFn, accountTierFn,
       guardMemoOkFn ]
 
 theorem earlyHeader_wf : earlyHeader.wf = true := rfl
@@ -1175,6 +1209,58 @@ theorem chunkSelectFn_sound (writtenChunks chunkMask postWord curWord : UInt64) 
     cases ((writtenChunks &&& chunkMask) != 0) <;> rfl
   · rfl
 
+theorem windowMaskFn_sound (off i : UInt64) :
+    windowMaskFn.eval [] [.u64 off, .u64 i] = some (.u64 (EarlyKernel.windowMask off i)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold windowMaskFn EarlyKernel.windowMask
+    dsimp only [CVal.ty, pushVar, lookupVar, evalStmt, evalExpr, evalBin, Option.map]
+    simp only [show (3 : UInt64) &&& 63 = 3 from rfl, beq_self_eq_true, ↓reduceIte]
+    cases (i == off >>> 3) <;> cases ((off &&& 7) <<< 3 == 0) <;> cases (i == off >>> 3 + 1) <;> rfl
+  · rfl
+
+theorem differRestFn_run (a b mask : ByteArray) (n : UInt64) :
+    ∀ (k : Nat) (i : UInt64) (fuel : Nat), n.toNat - i.toNat = k → k < fuel →
+      differRestFn.run [] fuel [.table a, .table b, .table mask, .u64 n, .u64 i] =
+        some (.u64 (EarlyKernel.differRest a b mask n i)) := by
+  intro k
+  induction k with
+  | zero =>
+    intro i fuel hk hf
+    obtain ⟨fuel, rfl⟩ : ∃ m, fuel = m + 1 := ⟨fuel - 1, by omega⟩
+    have hn : ¬ i < n := fun h => by have := UInt64.lt_iff_toNat_lt.mp h; omega
+    rw [EarlyKernel.differRest, dite_eq_right hn]
+    simp [CFn.run, differRestFn, typesMatch, CVal.ty, lookupVar, evalStmt, evalExpr, evalBin, hn, EarlyKernel.none_]
+  | succ k ih =>
+    intro i fuel hk hf
+    obtain ⟨fuel, rfl⟩ : ∃ m, fuel = m + 1 := ⟨fuel - 1, by omega⟩
+    have hi : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    have hs : (i + 1).toNat = i.toNat + 1 := by
+      have h1 := UInt64.lt_iff_toNat_lt.mp hi
+      have h2 := n.toNat_lt
+      rw [UInt64.toNat_add]
+      exact Nat.mod_eq_of_lt (by simp only [UInt64.reduceToNat]; omega)
+    have hcond : evalExpr [] [.table a, .table b, .table mask, .u64 n, .u64 i] (.bin .eqU64 wordRestExpr (.litU64 0)) =
+        some (.bool (EarlyKernel.wordRest (EarlyKernel.word a i) (EarlyKernel.word b i) (EarlyKernel.word mask i) == 0)) := rfl
+    have htm : typesMatch (differRestFn.params.map Prod.snd) [.table a, .table b, .table mask, .u64 n, .u64 i] = true := rfl
+    have hlt : evalExpr [] [.table a, .table b, .table mask, .u64 n, .u64 i] (.bin .ltU64 (.var 4) (.var 3)) = some (.bool true) := by
+      simp [evalExpr, lookupVar, evalBin, hi]
+    rw [EarlyKernel.differRest, dite_eq_left hi, CFn.run, htm]
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, differRestFn, evalStmt]
+    rw [hlt]; simp only [↓reduceIte]
+    rw [hcond]
+    cases (EarlyKernel.wordRest (EarlyKernel.word a i) (EarlyKernel.word b i) (EarlyKernel.word mask i) == 0) with
+    | true =>
+      simp only [↓reduceIte, evalExprs, evalExpr, lookupVar, evalBin, Option.map]
+      exact ih (i + 1) fuel (by omega) (by omega)
+    | false => simp only [Bool.false_eq_true, ↓reduceIte, evalExpr, lookupVar, Option.map, CVal.ty, beq_self_eq_true]
+
+theorem differRestFn_sound (a b mask : ByteArray) (n i : UInt64) :
+    differRestFn.eval [] [.table a, .table b, .table mask, .u64 n, .u64 i] =
+      some (.u64 (EarlyKernel.differRest a b mask n i)) :=
+  differRestFn_run a b mask n (n.toNat - i.toNat) i (UInt64.size + 1) rfl
+    (Nat.lt_of_le_of_lt (Nat.sub_le n.toNat i.toNat) (Nat.lt_succ_of_lt n.toNat_lt))
+
 theorem accountTierFn_sound
     (seenVer ver : UInt64) (ovEq hdrSame dataReadTouched : Bool)
     (lamLo lamHi curLam readChunks dirtyChunksSince : UInt64) :
@@ -1277,6 +1363,8 @@ def cli (args : List String) : IO UInt32 := do
 #trjitt_verify_axioms chunksOkFn_sound
 #trjitt_verify_axioms chunkMergeOkFn_sound
 #trjitt_verify_axioms chunkSelectFn_sound
+#trjitt_verify_axioms windowMaskFn_sound
+#trjitt_verify_axioms differRestFn_sound
 #trjitt_verify_axioms accountTierFn_sound
 #trjitt_verify_axioms guardMemoOkFn_sound
 

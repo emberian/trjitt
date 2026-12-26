@@ -136,6 +136,34 @@ def chunkMergeOk (writtenChunks fullWrittenChunks dirtyChunksSince : UInt64) : B
 def chunkSelect (writtenChunks chunkMask postWord curWord : UInt64) : UInt64 :=
   if (writtenChunks &&& chunkMask) != 0 then postWord else curWord
 
+/-! ### Words that only move, at any byte offset
+
+A balance inside the data of an account (the supply of a mint at byte 36, an amount at byte 64, a counter of fees anywhere) has a room as lamports have.
+The host compares the rest of the account and leaves the words out that have a room. -/
+
+/-- The bytes of word `i` of a table that lie in the eight bytes at byte offset `off`, which need not be aligned. -/
+@[export trjitt_early_window_mask]
+def windowMask (off i : UInt64) : UInt64 :=
+  let w := off >>> 3
+  let s := (off &&& 7) <<< 3
+  if i == w then none_ <<< (s &&& 63)
+  else if s == 0 then 0
+  else if i == w + 1 then none_ >>> ((64 - s) &&& 63)
+  else 0
+
+/-- What differs between two words outside of `mask`. -/
+def wordRest (a b mask : UInt64) : UInt64 := (a ^^^ b) ^^^ ((a ^^^ b) &&& mask)
+
+/-- The first index from `i` on, and below `n`, at which the tables differ outside of `mask`. -/
+def differRest (a b mask : @& ByteArray) (n i : UInt64) : UInt64 :=
+  if h : i < n then if wordRest (word a i) (word b i) (word mask i) == 0 then differRest a b mask n (i + 1) else i else none_
+termination_by n.toNat - i.toNat
+decreasing_by
+  have h1 := UInt64.lt_iff_toNat_lt.mp h
+  have h2 := n.toNat_lt
+  have : (i + 1).toNat = i.toNat + 1 := by rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by simp only [UInt64.reduceToNat]; omega)
+  omega
+
 /-- Unified multi-tier per-account validation decision:
     - `1`: Tier 0 (`O(1)` exact version or overlay match),
     - `2`: Tier 1 (unread `account.data` write-lock severing + `[lamLo, lamHi]` balance room),

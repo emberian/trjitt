@@ -60,8 +60,10 @@ Every handler keeps the promise if its calls count as reading everything (`coars
 
 - **Tier 0** (`trjitt_early_ver_ok`): `O(1)` committed version equality or uncommitted overlay witness (`seen_ver == UINT64_MAX - 1`).
 - **Tier 1** (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing when header metadata matches and `lamports` stays within `[lam_lo, lam_hi]`.
-- **Tier 2** (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`): generalized `[least, most]` overflow- and underflow-safe balance room and shift (`cur + (post - seen)`) for `lamports` and in-data `u64` accumulators.
+- **Tier 2** (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`): a room `[least, most]` and the shift `cur + (post - seen)`, without overflow or underflow, for `lamports` or for any `u64` in `account.data` at any byte offset (36 for the supply of a mint, 64 for the amount of a token account). For a word in the data the rest of the account has to be what the run saw: `trjitt_early_window_mask` leaves out the words with a room, `trjitt_early_differ_rest` compares the others.
 - **Tier 3** (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit `(read_chunks & dirty_chunks_since) == 0` read/dirty disjointness and selective whole-chunk commit.
+
+Which words have a room follows from what a path did. [`DeltaLensExtract.lean`](../Trjitt/Decompile/DeltaLensExtract.lean) takes the footprint of a certified tape and gives for every account the rooms, by byte offset, and the pieces that hold anything else that was read or stored. `extractDeltaLens_sound`: if every account passes with what there is now, the transaction comes now to what the host puts together. No host reads these summaries from a tape yet. The host in emberdancer notes the rooms of its native token instructions itself.
 
 It allocates nothing and calls nothing. [`EarlyKernel.lean`](../Trjitt/Decompile/EarlyKernel.lean) has the functions on machine words, and [`EarlyKernelSound.lean`](../Trjitt/Decompile/EarlyKernelSound.lean) proves what they decide: `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` say that a result which they let a host take is what running the transaction now gives.
 

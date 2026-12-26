@@ -9,6 +9,7 @@ Random runs, and what is to become of their results, by the definitions of `Earl
     lake env lean --run tests/EarlyKernel.lean cases.txt [runs] [seed]
 
 A line `R start n (kind value)* read same k (balance taken stored)*` is a run on a balance: kind 0 asks whether there is `value`, 1 adds it, 2 takes it. A line `N n name* now* answer` is two tables.
+A line `W n (was now)* k off* answer` is two copies of the data of an account and the words in it that have a room, at any byte offset: the first word that differs outside of these.
 A line `G stamped want ver now chunks dirty same answer` asks a stamp, by `guardMemoOk` of `EarlyKernel.lean`.
 -/
 
@@ -195,6 +196,21 @@ def stamps : G String := do
   let same := (← below 4) != 0
   return s!"G {schema} {want} {ver} {now} {chunks} {dirty} {same.toNat} {(Trjitt.Decompile.EarlyKernel.guardMemoOk schema want ver now chunks dirty same).toNat}"
 
+/-- Two copies of `n` words that differ in some bytes, most of them near the words left out. -/
+def rest : G String := do
+  let n := 1 + (← below 12)
+  let k ← below (min 4 (n + 1))
+  let offs ← (List.range k).mapM fun _ => below (8 * n - 7)
+  let was ← (List.range (8 * n)).mapM fun _ => return (← below 256).toUInt8
+  let d ← below 3
+  let ats ← (List.range d).mapM fun _ => do
+    if k == 0 || (← below 3) == 0 then below (8 * n) else return min (8 * n - 1) (offs[(← below k)]! + (← below 10) - 1)
+  let now := (List.range (8 * n)).map fun o => if ats.contains o then was[o]! ^^^ 0x40 else was[o]!
+  let bad := (List.range (8 * n)).filter fun o => was[o]! != now[o]! && !offs.any fun w => w ≤ o && o < w + 8
+  let answer := match bad with | o :: _ => o / 8 | [] => 2 ^ 64 - 1
+  let words := String.join ((List.range n).map fun i => s!" {packWord8 (was[·]!) (8 * i)} {packWord8 (now[·]!) (8 * i)}")
+  return s!"W {n}" ++ words ++ s!" {k}" ++ String.join (offs.map fun o => s!" {o}") ++ s!" {answer}"
+
 def main (args : List String) : IO Unit := do
   let n := (args[1]?.bind String.toNat?).getD 20000
   let seed := ((args[2]?.bind String.toNat?).getD 1).toUInt64
@@ -202,10 +218,11 @@ def main (args : List String) : IO Unit := do
     let mut s := seed
     for i in List.range n do
       let gen :=
-        if i % 7 == 3 then tables
-        else if i % 7 == 4 then tablesOv
-        else if i % 7 == 5 then multiTier
-        else if i % 7 == 6 then stamps
+        if i % 8 == 3 then tables
+        else if i % 8 == 4 then tablesOv
+        else if i % 8 == 5 then multiTier
+        else if i % 8 == 6 then stamps
+        else if i % 8 == 7 then rest
         else run
       let (l, s') := gen.run s
       s := s'

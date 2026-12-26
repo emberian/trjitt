@@ -833,7 +833,7 @@ private theorem chunkBit_getLsbD (off shift : UInt64) (i : Nat) (hi : i < 64) :
   unfold chunkBit
   exact h1
 
-private theorem and_chunkBit_ne_zero_iff (m off shift : UInt64) :
+theorem and_chunkBit_ne_zero_iff (m off shift : UInt64) :
     (m &&& chunkBit off shift) ≠ 0 ↔ m.toBitVec.getLsbD (chunkIdx off shift).toNat = true := by
   have hk := chunkIdx_lt_64 off shift
   constructor

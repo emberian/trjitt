@@ -643,10 +643,10 @@ structure AgaveConfig where
   enableStackFrameGaps : Bool   := false
   deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- Standard default `AgaveConfig` for a given sBPF version (`0x1_0000_0000` for v0..v2,
-    `0` for v3; 64 call depth; 4096-byte contiguous frames). -/
-def AgaveConfig.forVersion (ver : Version) : AgaveConfig :=
-  { textVaddr := if ver.lowerRodataVaddr then 0 else 0x100000000 }
+/-- Standard default `AgaveConfig`, the same for every sBPF version: the text at `0x1_0000_0000`
+    (in v3 the read-only data moved down to 0 and the text stayed, `MM_BYTECODE_START`),
+    64 call depth, 4096-byte contiguous frames. -/
+def AgaveConfig.forVersion (_ver : Version) : AgaveConfig := { textVaddr := 0x100000000 }
 
 /-- Fully verified sBPF program ready for Eager or On-the-Fly JIT compilation. -/
 structure VerifiedProgram where
@@ -724,8 +724,10 @@ def verifyMarkLeadersStepWithMode (numSlots : Nat) (insns : Array (Option Insn))
         let l1 := isLeader.set! tgt true
         .ok (if i + 1 < numSlots then l1.set! (i + 1) true else l1)
     | .callImm tgt =>
-      if permissiveV3Call && (tgt ≥ numSlots || insns[tgt]!.isNone) then
-        -- v3 unresolved / OOB / LDDW-mid `callImm` halts `UnsupportedInstruction` at runtime
+      if permissiveV3Call && decide (tgt ≥ numSlots) then
+        -- An unresolved v3 call, or one out of the text, halts with `UnsupportedInstruction` at the
+        -- call. One into the second slot of an `lddw` is refused, as before v3: solana-sbpf enters
+        -- the frame and halts one instruction later, or at the depth limit.
         .ok (if i + 1 < numSlots then isLeader.set! (i + 1) true else isLeader)
       else
         match checkTgt tgt with

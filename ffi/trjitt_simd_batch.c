@@ -574,7 +574,7 @@ static int simd_decode_program_slots(const uint8_t *code,
         pc += 1ULL;
     }
 
-    /* Second pass: reject jumps or non-v3 internal calls targeting LDDW slot 2 */
+    /* Second pass: reject jumps and internal calls targeting LDDW slot 2 */
     for (uint64_t idx = 0ULL; idx < num_slots; idx++) {
         const TrjittSimdInsn *ins = &out_insns[idx];
         if (ins->kind == SIMD_OP_JA ||
@@ -585,8 +585,9 @@ static int simd_decode_program_slots(const uint8_t *code,
                 free(is_leader);
                 return -6;
             }
-        } else if (ins->kind == SIMD_OP_CALL_IMM && !simd_ver_static_sys(ver)) {
-            if (ins->hash >= num_slots || out_insns[ins->hash].kind == SIMD_OP_LDDW_HI) {
+        } else if (ins->kind == SIMD_OP_CALL_IMM) {
+            /* a v3 call out of the text is accepted and ends at the call */
+            if (ins->hash >= num_slots ? !simd_ver_static_sys(ver) : out_insns[ins->hash].kind == SIMD_OP_LDDW_HI) {
                 free(is_leader);
                 return -6;
             }
@@ -667,7 +668,7 @@ TRJITT_SIMD_API int64_t trjitt_simd_compile_code(const uint8_t *code,
     prog->sbpf_ver  = sbpf_ver;
 
     prog->text_vaddr = (cfg != NULL) ? cfg->text_vaddr
-                                     : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+                                     : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     prog->rodata_vaddr = (sbpf_ver == 3U) ? 0ULL : 0x100000000ULL;
     prog->max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
     prog->stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)

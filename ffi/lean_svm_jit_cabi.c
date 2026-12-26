@@ -2944,7 +2944,7 @@ static int64_t cabi_finish_sem_prepare(lean_object *pair, TrjittHostProgram **ou
 static int64_t cabi_prepare_semantics(lean_object *code, uint64_t entry_pc, uint32_t sbpf_ver, const TrjittHostConfig *cfg,
                                       lean_object *syscalls, lean_object *functions, uint8_t resolved, TrjittHostProgram **out) {
     return cabi_finish_sem_prepare(trjitt_cabi_sem_prepare(
-        code, entry_pc, sbpf_ver, cfg != NULL ? cfg->text_vaddr : sbpf_ver == 3U ? 0ULL : 0x100000000ULL,
+        code, entry_pc, sbpf_ver, cfg != NULL ? cfg->text_vaddr : TRJITT_HOST_DEFAULT_TEXT_VADDR,
         cfg != NULL ? cfg->max_call_depth : 64U, cfg != NULL && cfg->stack_frame_size != 0U ? cfg->stack_frame_size : 4096U,
         cfg != NULL && cfg->enable_stack_frame_gaps != 0U ? 1U : 0U, syscalls, functions, resolved), out);
 }
@@ -3018,7 +3018,7 @@ static int64_t cabi_compile_host_async_impl(
     if (arch == TRJITT_ARCH_UNKNOWN) return -1;
 
     uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
-                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+                                        : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
                                     ? cfg->stack_frame_size : 4096U;
@@ -3215,7 +3215,7 @@ TRJITT_CABI_API int64_t trjitt_host_compile_with_registries(
     if (!cabi_ensure_lean_thread()) return -10;
 
     uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
-                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+                                        : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
                                     ? cfg->stack_frame_size : 4096U;
@@ -3316,7 +3316,7 @@ static int64_t cabi_specialize_impl(
     if (!cabi_ensure_lean_thread()) return -10;
 
     uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
-                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+                                        : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
                                     ? cfg->stack_frame_size : 4096U;
@@ -3626,7 +3626,7 @@ static int64_t cabi_slot_prog_prepare_impl(
     if (!cabi_ensure_lean_thread()) return -10;
 
     uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
-                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+                                        : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
                                     ? cfg->stack_frame_size : 4096U;
@@ -4628,7 +4628,7 @@ TRJITT_CABI_API int64_t trjitt_host_compile_simd8(
     }
     if (!cabi_ensure_lean_thread()) return -10;
     uint64_t text_vaddr = (cfg != NULL) ? cfg->text_vaddr
-                                        : ((sbpf_ver == 3U) ? 0ULL : 0x100000000ULL);
+                                        : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     uint32_t max_call_depth = (cfg != NULL) ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg != NULL && cfg->stack_frame_size != 0U)
                                     ? cfg->stack_frame_size : 4096U;

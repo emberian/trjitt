@@ -686,9 +686,9 @@ static int64_t kind_code(TrjittKind *k, const uint8_t *text, uint64_t n, uint32_
     if (!(k->reach = malloc(2U * sizeof(*k->reach)))) return -10;
     memcpy(k->reach, dirty, 16U);
     memcpy(k->lines, dirty + 16, sizeof(k->lines));
-    /* the memory layout of the program's version: read-only data at 0 from version 3 on */
-    const TrjittHostConfig code_cfg = { .text_vaddr = version == 3U ? 0ULL : 0x100000000ULL, .max_call_depth = 64U, .stack_frame_size = 32768U };
-    const TrjittHostConfig undo_cfg = { .text_vaddr = 0x100000000ULL, .max_call_depth = 64U };
+    /* `codeConfig` (`Trjitt/Decompile/KindSynth.lean`) */
+    const TrjittHostConfig code_cfg = { .text_vaddr = TRJITT_HOST_DEFAULT_TEXT_VADDR, .max_call_depth = 64U, .stack_frame_size = 32768U };
+    const TrjittHostConfig undo_cfg = { .text_vaddr = TRJITT_HOST_DEFAULT_TEXT_VADDR, .max_call_depth = 64U };
     return trjitt_host_compile_with_config(text, n, 0ULL, version, &code_cfg, &k->code) == 0 && trjitt_host_compile_with_config(undo, n_undo, 0ULL, 0U, &undo_cfg, &k->undo) == 0 ? 0 : -10;
 }
 
@@ -796,7 +796,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
     *out = NULL;
     if (why && n_why) why[0] = '\0';
     if (!cabi_ensure_lean_thread()) return -10;
-    uint64_t text_vaddr = cfg ? cfg->text_vaddr : (sbpf_ver == 3U ? 0ULL : 0x100000000ULL);
+    uint64_t text_vaddr = cfg ? cfg->text_vaddr : TRJITT_HOST_DEFAULT_TEXT_VADDR;
     uint32_t max_call_depth = cfg ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg && cfg->stack_frame_size != 0U) ? cfg->stack_frame_size : 4096U;
     uint8_t  enable_gaps = (cfg && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;

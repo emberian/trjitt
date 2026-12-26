@@ -782,12 +782,28 @@ static void test_store_past_the_store_window(uint32_t backend) {
     printf("  [PASS] store past the store window (backend %u)\n", backend);
 }
 
+/* Both compilers refuse a call into the second slot of an `lddw`, in every version, and have the text at the same default address. */
+static void test_same_verifier_and_defaults(void) {
+    static const uint8_t into[] = { 0x18, 3, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0,   0x85, 0x10, 0, 0, 0xfe, 0xff, 0xff, 0xff,   0x95, 0, 0, 0, 0, 0, 0, 0 };
+    static const uint8_t plain[] = { 0xb7, 0, 0, 0, 0, 0, 0, 0,   0x95, 0, 0, 0, 0, 0, 0, 0 };
+    for (uint32_t ver = 0U; ver <= 3U; ver++) {
+        TrjittSimdProgram *simd = NULL;
+        TrjittHostProgram *host = NULL;
+        assert(trjitt_simd_compile_code(into, sizeof(into), 0ULL, ver, NULL, NULL, 0ULL, &simd) < 0 && simd == NULL);
+        assert(trjitt_host_compile(into, sizeof(into), 0ULL, ver, &host) < 0);
+        assert(trjitt_simd_compile_code(plain, sizeof(plain), 0ULL, ver, NULL, NULL, 0ULL, &simd) == 0);
+        assert(trjitt_simd_program_text_vaddr(simd) == TRJITT_HOST_DEFAULT_TEXT_VADDR);
+        trjitt_simd_free(simd);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("trjitt_simd_batch conformance: avx512=%d avx2=%d best_backend=%u best_width=%u\n",
            trjitt_simd_has_avx512(), trjitt_simd_has_avx2(),
            trjitt_simd_best_backend(), trjitt_simd_best_width());
 
+    test_same_verifier_and_defaults();
     uint32_t backends[3] = { TRJITT_SIMD_BACKEND_PORTABLE, 0, 0 };
     int n_backends = 1;
     if (trjitt_simd_has_avx2())   backends[n_backends++] = TRJITT_SIMD_BACKEND_AVX2;

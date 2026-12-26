@@ -302,7 +302,7 @@ TRJITT_KIND_API int64_t trjitt_behind_build_with_registries(
     if (why && n_why) why[0] = '\0';
     if (!cabi_ensure_lean_thread()) return -10;
     return behind_decode(trjitt_cabi_keep_behind_code(
-        trjitt_mk_lean_byte_array(code, (size_t)code_len), trjitt_mk_lean_byte_array(rodata, (size_t)rodata_len), entry_pc, sbpf_ver, cfg ? cfg->text_vaddr : (sbpf_ver == 3U ? 0ULL : 0x100000000ULL), rodata_vaddr,
+        trjitt_mk_lean_byte_array(code, (size_t)code_len), trjitt_mk_lean_byte_array(rodata, (size_t)rodata_len), entry_pc, sbpf_ver, cfg ? cfg->text_vaddr : TRJITT_HOST_DEFAULT_TEXT_VADDR, rodata_vaddr,
         cfg ? cfg->max_call_depth : 64U, (cfg && cfg->stack_frame_size != 0U) ? cfg->stack_frame_size : 4096U, (cfg && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U,
         cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count), cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL), trjitt_mk_lean_byte_array((const uint8_t *)job, (size_t)n_job * 8U),
         head_pc, behind_pc), cfg, out, why, n_why);

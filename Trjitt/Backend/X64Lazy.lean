@@ -80,8 +80,8 @@ def scan (ver : Version) (text tags : ByteArray) (n : Nat) :
       let dest := (next : Int) + off
       let bs := if next < n then bs.set next else bs
       if dest < 0 || dest.toNat >= n || text.get! (8*dest.toNat) == 0 then
-        -- v3 unresolved calls trap at runtime, including LDDW middles.
-        if call && ver.staticSyscalls then scan ver text tags n fuel next bs else none
+        -- A v3 call out of the text traps at runtime. One into an LDDW is refused.
+        if call && ver.staticSyscalls && (dest < 0 || dest.toNat >= n) then scan ver text tags n fuel next bs else none
       else scan ver text tags n fuel next (bs.set dest.toNat)
     else if kind == Check.exit.ctorIdx.toUInt8 || kind == Check.call.ctorIdx.toUInt8 ||
         (kind == Check.callx.ctorIdx.toUInt8 &&

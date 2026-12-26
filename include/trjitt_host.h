@@ -94,11 +94,15 @@ typedef struct TrjittBlockOrder {
     uint64_t        count;
 } TrjittBlockOrder;
 
+/* Where Agave has the text, in every sBPF version (`AgaveConfig.forVersion`). */
+#define TRJITT_HOST_DEFAULT_TEXT_VADDR 0x100000000ULL
+
 /* Compilation / runtime configuration mirroring `Trjitt.Sbpf.AgaveConfig` (`0x20` = 32 bytes).
  * When passed as `cfg != NULL` to `trjitt_host_compile_with_config`, `text_vaddr`,
  * `max_call_depth` (including 0!), and `enable_stack_frame_gaps` are honored verbatim, while
  * `stack_frame_size == 0` selects the default 4096 bytes. Passing `cfg == NULL` selects
- * standard version defaults (`0x100000000` v0..v2 / `0` v3, depth 64, 4096 B frames, no gaps).
+ * the defaults: `text_vaddr` `TRJITT_HOST_DEFAULT_TEXT_VADDR`, depth 64, 4096 B frames, no gaps. For v3 the default `text_vaddr` was 0 until
+ * 2026-12-26. Agave has the v3 text at 0x100000000 (only the read-only data is at 0), so a v3 `callx` failed under the old default.
  * Setting `TRJITT_HOST_FLAG_EXEC_SEMANTICS` in `flags` skips native codegen and prepares the
  * verified program for direct execution via formal Lean `Trjitt.Sbpf.runFuel`.
  * Native compilation accepts QUICK, TIERED, LAZY, COMPACT (mutually exclusive), optionally
@@ -469,10 +473,13 @@ void trjitt_host_tier_stats(TrjittTierStats *out_stats);
  * `ctx->exit_code` on halt, or -10 when a region or the context lies outside the canonical
  * 47-bit user range the native code is proved for.
  *
- * -10 also ends a run of a LAZY or COMPACT program that needed more code when no memory for it
- * could be had. `ctx->exit_code` is then `UINT32_MAX`, no result is meaningful, and the guest's
- * buffers hold whatever it had written: restore them before running anything on them again. The
- * program itself is unharmed and can be run at once. */
+ * -10 also ends a run of a LAZY, COMPACT or TIERED program that needed more code when no memory for
+ * it could be had; FULL and QUICK have all their code before the first run. `ctx->exit_code` is then
+ * `UINT32_MAX`, no result is meaningful, the guest's buffers hold whatever it had written, and its
+ * system calls have been made. Only a host that can take all of that back may run the program again,
+ * here or in another engine. A validator has to stop. After every other negative status no guest
+ * instruction has run, and `ctx->exit_code` is not `UINT32_MAX` if it was not before. The program
+ * itself is unharmed and can be run at once. */
 int64_t trjitt_host_exec(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
 
 /* Explicitly execute `prog` (compiled with `TRJITT_HOST_FLAG_EXEC_SEMANTICS`) directly through

@@ -7,7 +7,7 @@
 
 use crate::{
     agave_4_5_config,
-    mem::{call, enc, loader, Host, Insn, MEMCPY, MEMSET},
+    mem::{call, enc, held, loader, Host, Insn, MEMCPY, MEMSET},
     v3_elf,
 };
 use solana_sbpf::{
@@ -249,7 +249,7 @@ pub fn compare(exe: &std::path::Path) {
     for (preset, track, finish) in runs {
         let (lines, bounded, cleared) = finish();
         for (got, want) in lines.iter().zip(&expected) {
-            assert_eq!(got, want, "touched memory, trjitt {preset}");
+            assert_eq!(held(got), held(want), "touched memory, trjitt {preset}");
         }
         assert_eq!(lines.len(), expected.len());
         let native = cfg!(all(target_arch = "x86_64", target_os = "linux"));

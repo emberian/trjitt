@@ -290,7 +290,7 @@ def verifyRawMarkLeadersStepExact (numSlots : Nat) (slots : ByteArray) (permissi
     | .ok () => .ok (markNext (bs.set tgt))
   | .callImm tgtU32 =>
     let tgt := tgtU32.toNat
-    if permissive && (tgt ≥ numSlots || rawSlotEmptyExact slots tgt) then
+    if permissive && decide (tgt ≥ numSlots) then
       .ok (markNext bs)
     else
       match rawCheckTgtExact numSlots slots i tgt with
@@ -316,7 +316,7 @@ def verifyRawMarkLeadersStepExact (numSlots : Nat) (slots : ByteArray) (permissi
     | 10 | 11 | 12 | 13 | 14 => branch (jumpTargetPc i (Int16.ofUInt16 (IrOpView.half2 lo)))
     | 15 =>
       let tgt := (IrOpView.word0 (readU64LE slots (base + 8))).toNat
-      if permissive && (tgt ≥ numSlots || rawSlotEmptyExact slots tgt) then .ok (markNext bs)
+      if permissive && decide (tgt ≥ numSlots) then .ok (markNext bs)
       else branch tgt
     | 16 | 17 | 18 => .ok (markNext bs)
     | _ => .ok bs
@@ -698,8 +698,8 @@ private theorem verifyMarkLeadersStep_equiv (numSlots : Nat) (hsmall : numSlots 
       have htgtLe : tgt ≤ numSlots := hm.2.2.2 i hiLt tgt hopt
       have htgtU32 : tgt.toUInt32.toNat = tgt := by
         simp [Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt (show tgt < 2 ^ 32 by omega)]
-      rw [htgtU32, pass1Match_rawSlotEmpty hm tgt, hchk tgt]
-      by_cases hp : (perm && (tgt ≥ numSlots || insns[tgt]!.isNone)) = true
+      rw [htgtU32, hchk tgt]
+      by_cases hp : (perm && decide (tgt ≥ numSlots)) = true
       · simp only [hp, ↓reduceIte]; exact hmarkNext hl
       · simp only [hp, Bool.false_eq_true, ↓reduceIte]
         cases hc : rawCheckTgtExact numSlots slots i tgt with

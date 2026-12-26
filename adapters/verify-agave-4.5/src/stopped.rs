@@ -117,6 +117,11 @@ pub fn worker(budget: u64, before: bool) {
     println!("STOPPED|{result:?}|used {cu}|left {}|calls {}|account {}", host.remaining, host.calls, account[0]);
 }
 
+/// The account's word is not compared when the units are gone (`mem::held`).
+fn held(line: &str) -> &str {
+    if line.contains("Err(ExceededMaxInstructions)") { line.split("|account").next().unwrap() } else { line }
+}
+
 pub fn compare(exe: &std::path::Path) {
     let Some(shim) = std::env::var_os("TRJITT_NO_MEMORY_LIB") else { return };
     let spawn = |backend: &str, preset: &str, budget: u64, when: &str| {
@@ -143,7 +148,7 @@ pub fn compare(exe: &std::path::Path) {
             let (got, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             if out.status.signal() == Some(SIGABRT) && got.is_empty() && err.contains("no memory for more code") {
                 stopped += 1;
-            } else if got != want.as_str() {
+            } else if held(&got) != held(want) {
                 wrong += 1;
                 println!("{preset}, {budget} units, {:?}:\n  want {want}  got  {got}{err}", out.status);
             }

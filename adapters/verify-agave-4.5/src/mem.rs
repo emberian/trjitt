@@ -457,6 +457,16 @@ pub fn bench() {
     println!("32-byte copy between accounts: {best:.1} ns, {calls} of {LOOPS} calls reach the builtin");
 }
 
+/// What has to be equal of a run by the library. Its code may run on for a little once the units are gone, without a call of the
+/// host, and the failed transaction's memory is nobody's to read: then the error, the units and the copies made.
+pub fn held(line: &str) -> String {
+    if !line.contains("Err(ExceededMaxInstructions)") {
+        return line.to_owned();
+    }
+    let kept = |w: &&str| !["r0=", "mem=", "heap=", "stack="].iter().any(|k| w.starts_with(k));
+    line.split(' ').filter(kept).collect::<Vec<_>>().join(" ")
+}
+
 pub fn compare(exe: &std::path::Path) {
     let spawn = |backend: &'static str, preset: &'static str, region_mem: &'static str| {
         let (region_mem, track) = if region_mem == "untracked" { ("1", "0") } else { (region_mem, "1") };
@@ -494,7 +504,11 @@ pub fn compare(exe: &std::path::Path) {
         assert_eq!(got.len(), reference.len());
         let mut answered = 0u32;
         for ([name, line, seen], [_, expected, all]) in got.iter().zip(&reference) {
-            assert_eq!(line, expected, "{label}: {name}");
+            if label.starts_with("trjitt") {
+                assert_eq!(held(line), held(expected), "{label}: {name}");
+            } else {
+                assert_eq!(line, expected, "{label}: {name}");
+            }
             let (seen, want) = calls(seen);
             let all = calls(all).0;
             // a recorded run is interpreted and calls the builtin

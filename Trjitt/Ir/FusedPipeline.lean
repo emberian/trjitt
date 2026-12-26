@@ -6716,18 +6716,18 @@ theorem witness_r10_stack_arg_and_3way_wins :
   decide
 
 /-- **Witness 5 (`v1`/`v2` Dynamic Stack Frame `[r10 + off]` Coalescing Across `.frameBump`):**
-    On `Version.v1` (`manualStackFrameBump = true`), `add64 r10, -32` lowers to `.frameBump (-32)`
+    On `Version.v1` (`manualStackFrameBump = true`), `add64 r10, -64` (the verifier wants a multiple of 64) lowers to `.frameBump (-64)`
     (closing any prior `r10` run), `[r10 + 0]` spill-forwards to `mov64 r0, r1`, and `[r10 + 0]`,
     `[r10 + 8]`, `[r10 + 16]` coalesce into `.fastWin*`! -/
 private def witnessV1DynStackWinProg : PackedIrProg :=
   { (mkFusedWitnessProg [
-      .alu64Imm .add 10 (-32),
+      .alu64Imm .add 10 (-64),
       .stx .b8 10 1 0,
       .stx .b8 10 2 8,
       .ldx .b8 0 10 0,
       .ldx .b8 4 10 16,
       .alu64Reg .add 0 4,
-      .alu64Imm .add 10 32,
+      .alu64Imm .add 10 64,
       .exit
     ] [0]) with version := .v1 }
 
@@ -6739,16 +6739,16 @@ private def witnessV1DynStackWinQuick : PackedIrProg :=
 
 set_option maxRecDepth 8192 in
 theorem witness_v1_dyn_stack_win :
-    witnessV1DynStackWinFwd.getSlot 0 = .frameBump (-32) ∧
+    witnessV1DynStackWinFwd.getSlot 0 = .frameBump (-64) ∧
     witnessV1DynStackWinFwd.getSlot 1 = .fastWinStoreReg 0 .b8 10 1 0 0 ∧
     witnessV1DynStackWinFwd.getSlot 2 = .fastWinStoreReg 0 .b8 10 2 8 8 ∧
     witnessV1DynStackWinFwd.getSlot 3 = .alu64Reg .mov 0 1 ∧
     witnessV1DynStackWinFwd.getSlot 4 = .fastWinLoad 0 .b8 4 10 16 16 ∧
-    witnessV1DynStackWinFwd.getSlot 6 = .frameBump 32 ∧
-    witnessV1DynStackWinQuick.getSlot 0 = .frameBump (-32) ∧
+    witnessV1DynStackWinFwd.getSlot 6 = .frameBump 64 ∧
+    witnessV1DynStackWinQuick.getSlot 0 = .frameBump (-64) ∧
     witnessV1DynStackWinQuick.getSlot 3 = .fastWinLoad 0 .b8 0 10 0 0 ∧
     witnessV1DynStackWinQuick.getSlot 4 = .fastWinLoad 0 .b8 4 10 16 16 ∧
-    witnessV1DynStackWinQuick.getSlot 6 = .frameBump 32 := by
+    witnessV1DynStackWinQuick.getSlot 6 = .frameBump 64 := by
   decide
 
 /-- **Witness 6 (`r1 = r10 - 96; [r1 + 8]` Lowers to `.fastFrameLoad` in BOTH `quick` & `full`):**

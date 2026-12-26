@@ -403,21 +403,21 @@ theorem dead_indirect_prunes :
     (demo 0x8d).callxTable.size = 6 := by
   decide +kernel
 
-/-- `lddw r0, 5; exit; call 1; exit`, where slot 1 is the second half of the `lddw`. A v3 verifier accepts the
-    call, which traps when it runs. It is no block start: the `lddw` goes on to `exit`. -/
-private def callIntoWide : MachPlan :=
+/-- `lddw r0, 5; exit; call 1; exit`, where slot 1 is the second half of the `lddw`. -/
+private def callIntoWide : Option VerifyError :=
   let text := ByteArray.mk #[
     0x18, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0x95, 0, 0, 0, 0, 0, 0, 0, 0x85, 0x10, 0, 0, 0xfd, 0xff, 0xff, 0xff,
     0x95, 0, 0, 0, 0, 0, 0, 0]
   match verifyAndLiftPacked .v3 {} text 0 with
-  | .error _ => default
-  | .ok p => buildMachPlan p (buildBlockBoundsCfg p)
+  | .error e => some e
+  | .ok _ => none
 
-theorem wide_not_cut : callIntoWide.blocks.map (fun b => (b.startPc, b.endPc)) = #[(0, 3)] := by
+/-- Such a text gets no plan, so the call cannot cut the `lddw` in half. The host runs it itself. -/
+theorem wide_refused : callIntoWide = some (.jumpIntoLddwMiddle 3 1) := by
   decide +kernel
 
-#trjitt_verify_axioms wide_not_cut
+#trjitt_verify_axioms wide_refused
 #trjitt_verify_axioms walk_spec
 #trjitt_verify_axioms closed
 #trjitt_verify_axioms safe_step

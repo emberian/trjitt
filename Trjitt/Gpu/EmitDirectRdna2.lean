@@ -194,6 +194,7 @@ def emitOneContract (workDir : System.FilePath) (name : String) (seedBase : UInt
   let mut periodCuTotal : Nat := 0
   let mut okCnt := 0
   let mut oocCnt := 0
+  let mut stops : Array Nat := #[]
   let mut avCnt := 0
   let mut abortCnt := 0
   let stackZero := pushZeroBytes 128 ByteArray.empty
@@ -223,9 +224,9 @@ def emitOneContract (workDir : System.FilePath) (name : String) (seedBase : UInt
       else if idx % 7 == 0 then 64 + ((idx % 8).toUInt64 * 8) -- OOB (> 56) -> AccessViolation = 3!
       else ((idx % 7).toUInt64 * 8) -- in-bounds 8-byte aligned [0..48]
 
-    -- Sweep CU budgets across [0 .. prog.numSlots + 4] so ~20% hit OutOfCompute at intermediate PCs!
+    -- Every sixth lane gets the next budget of 0 .. numSlots, so that lanes stop at each place they can.
     let cuInit : UInt64 :=
-      if idx % 6 == 0 then (idx % (prog.numSlots / 2 + 1)).toUInt64
+      if idx % 6 == 0 then (idx / 6 % (prog.numSlots + 1)).toUInt64
       else (prog.numSlots + 4).toUInt64
 
     let vm0 : VmState := {
@@ -248,7 +249,9 @@ def emitOneContract (workDir : System.FilePath) (name : String) (seedBase : UInt
     periodCuTotal := periodCuTotal + cuSpent
     match exitCode with
     | .ok => okCnt := okCnt + 1
-    | .outOfCompute => oocCnt := oocCnt + 1
+    | .outOfCompute =>
+      oocCnt := oocCnt + 1
+      unless stops.contains vmFinal.pc do stops := stops.push vmFinal.pc
     | .accessViolation => avCnt := avCnt + 1
     | .syscallAbort => abortCnt := abortCnt + 1
     | _ => pure ()
@@ -267,10 +270,12 @@ def emitOneContract (workDir : System.FilePath) (name : String) (seedBase : UInt
     rowRec := writeU32LE rowRec 168 exitCode.toUInt32
     casesBuf := casesBuf ++ rowRec
 
+  unless stops.size > 3 do
+    throw <| IO.userError s!"{name}: the lanes run out of units at {stops} only"
   IO.FS.writeBinFile casesPath casesBuf
   let usHundredths : Nat := (Float.toUInt64 (compileUs * 100.0)).toNat
   let usJsonNum : JsonNumber := { mantissa := Int.ofNat usHundredths, exponent := 2 }
-  IO.println s!"[Lean compileSbpfToRdna2] {name}: {prog.numSlots} sBPF slots -> {words.size} gfx1031 dwords in {usJsonNum} us | decode/encode + waitcnt OK | 512 cases (ok={okCnt}, ooc={oocCnt}, av={avCnt}, abort={abortCnt}, cu_sum={periodCuTotal})"
+  IO.println s!"[Lean compileSbpfToRdna2] {name}: {prog.numSlots} sBPF slots -> {words.size} gfx1031 dwords in {usJsonNum} us | decode/encode + waitcnt OK | 512 cases (ok={okCnt}, ooc={oocCnt} at {stops.size} places, av={avCnt}, abort={abortCnt}, cu_sum={periodCuTotal})"
 
   return Json.mkObj [
     ("name", Json.str name),

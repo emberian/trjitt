@@ -94,7 +94,8 @@ def stepW (ver : Version) (text : ByteArray) (n pc : Nat) (kind : UInt8) (w : Ra
     if ((pc + 1 : Nat) : Int) + relOff kind w < 0 ||
         (((pc + 1 : Nat) : Int) + relOff kind w).toNat >= n ||
         text.get! (8 * (((pc + 1 : Nat) : Int) + relOff kind w).toNat) == 0 then
-      if kind == 1 && ver.staticSyscalls then
+      if kind == 1 && ver.staticSyscalls && (((pc + 1 : Nat) : Int) + relOff kind w < 0 ||
+          (((pc + 1 : Nat) : Int) + relOff kind w).toNat >= n) then
         some (pc + 1, if pc + 1 < n then bs.set (pc + 1) else bs)
       else none
     else some (pc + 1, (if pc + 1 < n then bs.set (pc + 1) else bs).set
@@ -271,7 +272,7 @@ def markOf (ver : Version) (text : ByteArray) (n pc : Nat) (insn : Insn) (bs : B
     Option BitSet :=
   let bsN := if pc + 1 < n then bs.set (pc + 1) else bs
   let tgtMark (tgt : Nat) (permissive : Bool) : Option BitSet :=
-    if tgt ≥ n ∨ text.get! (8 * tgt) = 0 then (if permissive then some bsN else none)
+    if tgt ≥ n ∨ text.get! (8 * tgt) = 0 then (if permissive ∧ tgt ≥ n then some bsN else none)
     else some (bsN.set tgt)
   match insn with
   | .ja off | .jcc64Imm _ _ off _ | .jcc64Reg _ _ _ off
@@ -294,13 +295,14 @@ theorem markOf_targetOk {ver : Version} {text : ByteArray} {n pc : Nat} {insn : 
     {bs bs' : BitSet} (h : markOf ver text n pc insn bs = some bs') :
     TargetOk ver text n pc insn := by
   have key : ∀ (tgt : Nat) (perm : Bool) (x y : BitSet),
-      (if tgt ≥ n ∨ text.get! (8 * tgt) = 0 then (if perm = true then some x else none)
+      (if tgt ≥ n ∨ text.get! (8 * tgt) = 0 then (if perm = true ∧ tgt ≥ n then some x else none)
        else some y) = some bs' →
       (tgt < n ∧ text.get! (8 * tgt) ≠ 0) ∨ perm = true := by
     intro tgt perm x y h
     split at h
     · split at h
-      · exact Or.inr ‹_›
+      · rename_i hp
+        exact Or.inr hp.1
       · cases h
     · rename_i hc
       exact Or.inl ⟨by omega, fun hb => hc (Or.inr hb)⟩
@@ -573,21 +575,13 @@ theorem stepW_sound (ver : Version) (text : ByteArray) (n pc : Nat) (hn : n = te
         split at h
         · rename_i c8
           obtain ⟨rfl, rfl⟩ : pc + 1 = pc' ∧ _ = bs' := by simpa using h
-          by_cases hoob : (decide (tgt < 0) || decide (tgt ≥ (n : Int))) = true
-          · have hdec' : decodeAtWithMode ver text pc ver.staticSyscalls = .ok (.callImm n) := by
-              rw [hdec]; simp only [hoob, c8, ↓reduceIte]
-            slot_done [c1, hd9, hdgt, hdne, c8] from hdec', hread, (by simp)
-          · have hdec' : decodeAtWithMode ver text pc ver.staticSyscalls =
-                .ok (.callImm tgt.toNat) := by
-              rw [hdec]; simp only [hoob, Bool.false_eq_true, ↓reduceIte]
-            simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hoob
-            simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at c7
-            have hb0 : text.get! (8 * tgt.toNat) = 0 := by
-              rcases c7 with (h1 | h1) | h1
-              · omega
-              · omega
-              · exact h1
-            slot_done [c1, hd9, hdgt, hdne, c8, hb0] from hdec', hread, (by simp)
+          simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at c8
+          obtain ⟨c8, c9⟩ := c8
+          have hoob : (decide (tgt < 0) || decide (tgt ≥ (n : Int))) = true := by
+            simp only [Bool.or_eq_true, decide_eq_true_eq]; omega
+          have hdec' : decodeAtWithMode ver text pc ver.staticSyscalls = .ok (.callImm n) := by
+            rw [hdec]; simp only [hoob, c8, ↓reduceIte]
+          slot_done [c1, hd9, hdgt, hdne, c8] from hdec', hread, (by simp)
         · cases h
       · rename_i c7
         obtain ⟨rfl, rfl⟩ : pc + 1 = pc' ∧ _ = bs' := by simpa using h
@@ -862,12 +856,12 @@ theorem mark_sound (ver : Version) (text : ByteArray) (n pc : Nat) (insn : Insn)
       LeaderMatch n arr' bs' := by
   have hjump : ∀ tgt (perm : Bool),
       (if tgt ≥ n ∨ text.get! (8 * tgt) = 0 then
-        (if perm then some (if pc + 1 < n then bs.set (pc + 1) else bs) else none)
+        (if perm ∧ tgt ≥ n then some (if pc + 1 < n then bs.set (pc + 1) else bs) else none)
        else some ((if pc + 1 < n then bs.set (pc + 1) else bs).set tgt)) = some bs' →
       (tgt < n ∧ insns[tgt]!.isNone = false ∧
         LeaderMatch n (if pc + 1 < n then (arr.set! tgt true).set! (pc + 1) true
           else arr.set! tgt true) bs') ∨
-      (perm = true ∧ (tgt ≥ n ∨ insns[tgt]!.isNone = true) ∧
+      (perm = true ∧ tgt ≥ n ∧
         LeaderMatch n (if pc + 1 < n then arr.set! (pc + 1) true else arr) bs') := by
     intro tgt perm h
     split at h
@@ -875,12 +869,7 @@ theorem mark_sound (ver : Version) (text : ByteArray) (n pc : Nat) (insn : Insn)
       split at h
       · rename_i hp
         cases h
-        refine Or.inr ⟨hp, ?_, leaderMatch_next hm _⟩
-        rcases hc with hc | hc
-        · exact Or.inl hc
-        · by_cases hlt : tgt < n
-          · exact Or.inr (by rw [(hmid tgt hlt).mpr hc]; rfl)
-          · exact Or.inl (by omega)
+        exact Or.inr ⟨hp.1, hp.2, leaderMatch_next hm _⟩
       · cases h
     · rename_i hc
       cases h
@@ -916,8 +905,7 @@ theorem mark_sound (ver : Version) (text : ByteArray) (n pc : Nat) (insn : Insn)
   case callImm tgt =>
     rcases hjump tgt ver.staticSyscalls hmark with ⟨h1, h2, h3⟩ | ⟨h1, h2, h3⟩
     · exact ⟨_, by simp [Nat.not_le.mpr h1, h2], h3⟩
-    · refine ⟨_, ?_, h3⟩
-      rcases h2 with h2 | h2 <;> simp [h1, h2]
+    · exact ⟨_, by simp [h1, h2], h3⟩
   case callSyscall hash =>
     simp only [markOf, Option.some.injEq] at hmark
     exact ⟨_, rfl, hmark ▸ leaderMatch_next hm _⟩
@@ -1230,6 +1218,15 @@ theorem witness_accepted :
 
 set_option maxRecDepth 100000 in
 theorem rejected_refused : (scan? .v3 rejectedText 0).isNone = true := by decide +kernel
+
+/-- `lddw r1`, `call -2`, `exit`: the call goes to the second slot of the `lddw`. -/
+def callIntoConstant : ByteArray :=
+  ⟨#[0x18, 0x01, 0, 0, 5, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0,
+     0x85, 0x10, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+     0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+
+set_option maxRecDepth 100000 in
+theorem callIntoConstant_refused : (scan? .v3 callIntoConstant 0).isNone = true := by decide +kernel
 
 #trjitt_verify_axioms scan_succ
 #trjitt_verify_axioms readRawWord_scan

@@ -9,7 +9,9 @@
 //! 3. Memory syscalls answered inside the library against Agave's own algorithm (`mem.rs`).
 //! 4. What the VM says a program wrote, over buffers cleared no further than that (`touch.rs`).
 //! 5. A run that finds no memory for more code stops the host (`stopped.rs`).
+//! 6. Where a run ends, with which error and what it leaves, against Agave's interpreter (`edge.rs`).
 
+mod edge;
 mod mem;
 mod stopped;
 mod touch;
@@ -392,6 +394,10 @@ fn main() {
         touch::worker();
         return;
     }
+    if args.len() == 4 && args[1] == "--edge-worker" {
+        edge::worker(args[2].parse().expect("seed"), args[3].parse().expect("programs"));
+        return;
+    }
     if args.len() == 4 && args[1] == "--stopped-worker" {
         stopped::worker(args[2].parse().expect("units"), args[3] == "before");
         return;
@@ -446,6 +452,7 @@ fn main() {
         mem::compare(&exe);
         touch::compare(&exe);
         stopped::compare(&exe);
+        edge::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

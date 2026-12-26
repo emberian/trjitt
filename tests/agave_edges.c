@@ -11,14 +11,6 @@
 
 enum { FIXTURES = 67, PROGRAM_FAILED = 41, UNITS_EXCEEDED = 38, LOG_64 = 0x5c2a3178 };
 
-/* Where trjitt is known to differ: a v3 call into the second slot of an lddw. Agave enters the frame and fails one instruction later.
- * A fixture that agrees has to leave this list. */
-static const char *const OPEN[] = {"edge_call-into-constant_v3_3.fix", "edge_call-into-constant_v3_1000.fix"};
-static int is_open(const char *name) {
-    for (size_t i = 0; i < sizeof OPEN / sizeof OPEN[0]; i++) if (!strcmp(name, OPEN[i])) return 1;
-    return 0;
-}
-
 typedef struct { const uint8_t *p, *end; } Msg;
 typedef struct { uint32_t id; uint64_t num; Msg sub; } Field;
 
@@ -73,7 +65,7 @@ int main(int argc, char **argv) {
     DIR *d = opendir(dir);
     if (!d) { fprintf(stderr, "FAIL: no directory %s\n", dir); return 1; }
     static uint8_t stack[64 * 4096], heap[32768], input[64];
-    unsigned files = 0, runs = 0, refused = 0, open = 0, bad = 0, seen[3] = {0};
+    unsigned files = 0, runs = 0, refused = 0, bad = 0, seen[3] = {0};
     for (struct dirent *e; (e = readdir(d));) {
         const char *dot = strrchr(e->d_name, '.');
         if (!dot || strcmp(dot, ".fix")) continue;
@@ -120,9 +112,7 @@ int main(int argc, char **argv) {
             if (end == TRJITT_HOST_EXIT_SYSCALL_ABORT) got = UNITS_EXCEEDED;
             else if (end != TRJITT_HOST_EXIT_OK || c.regs[0] != 0U) { got = PROGRAM_FAILED; got_drained = got_left; got_left = 0U; }
             const int differs = end < 0 || got != result || got_left != left || got_drained != drained;
-            open += (unsigned)(differs && is_open(e->d_name));
-            if (!differs && is_open(e->d_name)) { bad++; fprintf(stderr, "%s, %s: agrees now, take it off the list\n", e->d_name, modes[k].name); }
-            if (differs && !is_open(e->d_name)) {
+            if (differs) {
                 bad++;
                 fprintf(stderr, "%s, %s: exit %" PRId64 ", so error %" PRIu64 "/%" PRIu64 ", left %" PRIu64 "/%" PRIu64 ", drained %" PRIu64 "/%" PRIu64 " (here/Agave)\n",
                         e->d_name, modes[k].name, end, got, result, got_left, left, got_drained, drained);
@@ -132,8 +122,8 @@ int main(int argc, char **argv) {
         free_program(&p); free(file);
     }
     closedir(d);
-    printf("agave edges: %u fixtures (%u succeed, %u stop in an unpaid call, %u fail otherwise), %u runs, %u texts without an image, %u known differences, %u wrong\n",
-           files, seen[0], seen[1], seen[2], runs, refused, open, bad);
+    printf("agave edges: %u fixtures (%u succeed, %u stop in an unpaid call, %u fail otherwise), %u runs, %u texts without an image, %u wrong\n",
+           files, seen[0], seen[1], seen[2], runs, refused, bad);
     if (files != FIXTURES) { fprintf(stderr, "FAIL: %u fixtures, not %u\n", files, (unsigned)FIXTURES); return 1; }
     return bad || !seen[0] || !seen[1] || !seen[2] || !refused;
 }

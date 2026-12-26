@@ -6827,4 +6827,52 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms witness_v1_dyn_stack_win
 #trjitt_verify_axioms witness_stack_alias_in_quick_and_full
 
+
+/-- Run a forward transducer before macro fusion. A macro can impose extra
+    shape constraints on any of its tail slots, even ones it never executes. -/
+@[inline] def HeaderRpoSpec.beforeMacros (s : HeaderRpoSpec) :
+    VerifiedPackedPass packedSemantics.runFuel :=
+  let pass := mkHeaderRpoPassWith s (walkFusedRpoBlockLoop s) rfl
+  { name := s.name
+    run := fun p => if hasAnyMacroTagLoop p.slots p.numSlots p.numSlots 0 then p else pass.run p
+    entryPc_eq := fun p => by split <;> first | rfl | exact pass.entryPc_eq p
+    wf := fun p h => by split <;> first | exact h | exact pass.wf p h
+    sound := fun p sys hs fuel vm he => by
+      split
+      · exact OutcomeObsEq.refl _
+      · exact pass.sound p sys hs fuel vm he }
+
+theorem HeaderRpoSpec.beforeMacros_hdr (s : HeaderRpoSpec) (p : PackedIrProg) :
+    ProgHeaderEq (s.beforeMacros.run p) p := by
+  unfold beforeMacros
+  dsimp only
+  split
+  · exact .refl _
+  · exact runHeaderRpoPass_hdr s _ rfl p
+
+theorem HeaderRpoSpec.beforeMacros_slots (s : HeaderRpoSpec) (p : PackedIrProg) :
+    s.beforeMacros.run p = p ∨
+      ∀ q < p.numSlots,
+        (∀ k sp ct ca a b c d x y, p.getSlot q ≠ .macroOp k sp ct ca a b c d x y) ∧
+        ((s.beforeMacros.run p).getSlot q = p.getSlot q ∨
+          ∃ t, (s.beforeMacros.run p).getSlot q = s.rewriteOp p t (p.getSlot q)) := by
+  unfold beforeMacros
+  dsimp only
+  split
+  · exact .inl rfl
+  rename_i hm
+  simp only [mkHeaderRpoPassWith, runHeaderRpoPass]
+  split
+  · refine .inr fun q hq => ⟨?_, ?_⟩
+    · intro k sp ct ca a b c d x y he
+      exact hasAnyMacroTagLoop_false p.slots p.numSlots p.numSlots 0 (Bool.eq_false_iff.mpr hm)
+        q (Nat.zero_le _) (by omega) hq
+        (getSlot_macroOp_tag_ge29 p q ⟨_, _, _, _, _, _, _, _, _, _, he⟩)
+    · exact ((runHeaderRpoAccWith s (walkFusedRpoBlockLoop s) rfl p _ _ _ _ _ _ _ _).inv.slotRewritten q hq).imp_right
+        fun h => ⟨_, h⟩
+  · exact .inl rfl
+
+#trjitt_verify_axioms HeaderRpoSpec.beforeMacros
+#trjitt_verify_axioms HeaderRpoSpec.beforeMacros_slots
+
 end Trjitt.Ir.FusedPipeline

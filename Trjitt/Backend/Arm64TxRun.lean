@@ -407,7 +407,7 @@ theorem txPlacement_wf {img : ByteArray} {cfg : AgaveConfig} {ver : Version} {m 
     exact absurd this (by decide)
   · unfold Aligned
     apply BitVec.eq_of_toNat_eq
-    simp only [BitVec.extractLsb, BitVec.extractLsb'_toNat, e5, Nat.shiftRight_zero, BitVec.toNat_ofNat]
+    simp only [BitVec.extractLsb'_toNat, e5, Nat.shiftRight_zero]
     show _ = 0
     omega
 
@@ -416,9 +416,24 @@ theorem TxPlacement.Wf.answering {P : TxPlacement} {img : ByteArray} {cfg : Agav
     TxPlacement.Wf { P with answers := b } img cfg m :=
   ⟨⟨h.canon, h.apart, h.codeNe, h.nonnull, h.align, h.deep, h.room, h.tramp⟩, h.table⟩
 
-/-- In `txPlacement` the image asks the host for every system call. -/
-theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {p : Prop} (h : (txPlacement D m cow).answers = true) : p := Bool.noConfusion (show false = true from h)
+/-- The default placement disables in-image answers to memory syscalls. -/
+theorem txPlacement_answers_eq_false {D : Nat} {m : GuestMem} {cow : Nat → Bool} :
+    (txPlacement D m cow).answers = false := rfl
 
+open Arm64MemRoutine Arm64Cold in
+/-- At the memory front of a mapped call in the default placement, the first
+    gate branches to the host helper. This stops before the host callback. -/
+theorem txPlacement_host_dispatch {D : Nat} {m : GuestMem} {cow : Nat → Bool}
+    {img : ByteArray} {ver : Version} {L : HostLayout} {mem : GuestMem}
+    {F : Nat} {base : Arm64MemRoutine.Site} {z : Sy} {t : ArmState}
+    (hver : base.ver = ver) (o : Arm64MemRoutine.At base 0 z t)
+    (R : Arm64MemRoutine.Ready ver ((txPlacement D m cow).env img) L mem F z t) (hM : t.mem = z.M) :
+    Arm64Cold.Go t (Arm64MemRoutine.Refused ver ((txPlacement D m cow).env img) L mem F base z) := by
+  apply mem_run_host_dispatch hver o R hM
+  exact txPlacement_answers_eq_false (D := D) (m := m) (cow := cow)
+
+#trjitt_verify_axioms txPlacement_answers_eq_false
+#trjitt_verify_axioms txPlacement_host_dispatch
 #trjitt_verify_axioms tx_mapped
 #trjitt_verify_axioms txState_call
 #trjitt_verify_axioms txPlacement_wf
@@ -442,10 +457,10 @@ structure TxBegins (ir : PackedIrProg) (vm : VmState) : Prop where
   entry : EntryState ir vm
   mem   : TxMem ir.version vm.mem
 
-/-- **The image runs as the guest does, and the accounts end as the guest left them**: called where the placement `P` has it, on the memory of a
-    transaction, it returns to the C caller with the exit code, meter, halt pc and result of the guest's run, and after `ok` the guest's final
-    memory is in the caller's hands (`HostReads`). Where the image may answer memory system calls itself (`P.answers`), the handler has to answer them as the
-    built-in one does. Or the step bound of `code`'s run ran out first. -/
+/-- On return the caller sees the guest's meter and halt PC (including on `outOfCompute`).
+    Status agrees except that `syscallAbort` requires only a nonzero status. Only `ok` guarantees r0
+    and final memory (`HostReads`). For `outOfCompute` with positive units the step bound may
+    have expired and no machine return is required. In-image answers require `BuiltinMem`. -/
 def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
   ∃ hw : EnvWf (P.env img), (∃ (k : Nat) (m' : ArmState × HostSide), 1 ≤ k ∧
@@ -455,7 +470,7 @@ def TxRunsMemAt (P : TxPlacement) (ver : Version) (img : ByteArray) {sys : Sysca
 /-- `TxRunsMemAt` for the image of a plan, in the placement that serves every transaction. -/
 def TxRunsMem (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (cow : Nat → Bool) (ra : BitVec 64)
     (vm : VmState) (code : ExitCode) (vmF : VmState) : Prop :=
-  TxRunsMemAt (txPlacement ir.cfg.maxCallDepth vm.mem cow) ir.version (compileArm64 ir plan).code hsys txPlacement_asks ra vm code vmF
+  TxRunsMemAt (txPlacement ir.cfg.maxCallDepth vm.mem cow) ir.version (compileArm64 ir plan).code hsys (by simp [txPlacement_answers_eq_false]) ra vm code vmF
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
@@ -503,7 +518,7 @@ theorem checked_tx_run_mem (hC : Covered ir plan)
     (hs : (compileArm64 ir plan).code.size < 2 ^ 31) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     (ra : BitVec 64) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxBegins ir vm) (hF : HasFrames ir → StackIn ir vm)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : TxRunsMem ir plan hsys cow ra vm code vmF :=
-  checked_tx_run_mem_at hC hsys hwf ra txPlacement_asks fuel (txPlacement_wf hC.wf.callDepth_lt hs S.mem cow) S hF hrun
+  checked_tx_run_mem_at hC hsys hwf ra (by simp [txPlacement_answers_eq_false]) fuel (txPlacement_wf hC.wf.callDepth_lt hs S.mem cow) S hF hrun
 
 /-- **A checked program with the built-in Solana syscalls**, with the final memory, for every configuration of them. -/
 theorem solana_tx_run_mem (hC : Covered ir plan)

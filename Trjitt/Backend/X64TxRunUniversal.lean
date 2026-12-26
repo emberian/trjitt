@@ -2,18 +2,18 @@ import Trjitt.Backend.X64LiftedRun
 import Trjitt.SolanaMemorySyscalls
 
 /-!
-# Every verified program on a transaction, against the reference interpreter
+# Transaction observations for x86-64 images
 
-What the reference sBPF interpreter computes, a C call of the x86-64 image computes: exit code, meter, halt pc, result and the final bytes
-of every region and account. The program is any the verifier accepts, of version 0 to 3, with any entry, for any configuration without
-gaps between stack frames. The image is the one for the program as it is (`solana_tx_run_mem_at`), through the Quick pipeline
-(`quick_solana_run_mem_at`) or through the full one (`full_solana_run_mem_at`), with its blocks in any order. The host may keep everything
-where it likes (`TxPlacement.Wf`). `solanaBuiltinSyscallHandler` is every built-in Solana syscall; `*_tx_run_mem_at` takes any handler
-that writes the guest's memory only (`MemorySyscalls`). The image may answer the memory system calls itself (`P.answers`, `ctx.halt_pc` on entry); then the
-handler has to answer them as the built-in one does for this configuration (`hmem`).
+The unoptimized, Quick and full pipelines are compared with the reference interpreter for verified
+programs under the stated configuration, text and image size bounds. The layout hint is arbitrary.
+The host supplies a well-formed placement and a memory-only handler satisfying the target contract.
+Enabling in-image memory answers also requires agreement with the built-in handler on those answers.
+The default placement disables them.
 
-The only thing asked of the image is its size: 2 GiB / 3, so that branches reach, and the room the host reserved.
-The names without `_at` are the same for `txPlacement`, which serves every transaction.
+On return the meter agrees. Status agrees except that `syscallAbort` requires only
+a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+and no machine return is required.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -26,7 +26,11 @@ open Trjitt.Backend.X64PlannerCover (planOf planIn image_tx_run_mem_at room_of)
 section
 variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
 
-/-- **A verified program through an optimizer pass** that keeps the target contract and the program's header. -/
+/-- A verified pass preserving the target contract and program header.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem pass_tx_run_mem_at (opt : VerifiedPackedPass packedSemantics.runFuel) (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (wf : TargetIrWf (opt.run (liftVerifiedProgramWithRaw prog text))) (hh : SameHeader (opt.run (liftVerifiedProgramWithRaw prog text)) (liftVerifiedProgramWithRaw prog text))
     (order : Array UInt32) (hcode : 3 * (compileX64 (opt.run (liftVerifiedProgramWithRaw prog text)) (planIn order (opt.run (liftVerifiedProgramWithRaw prog text)))).code.size < 2 ^ 31)
@@ -53,7 +57,11 @@ theorem pass_tx_run_mem_at (opt : VerifiedPackedPass packedSemantics.runFuel) (v
     rw [e1] at h
     exact h.congr q1.symm q2.symm q4.symm fun e => (q5 e).symm
 
-/-- **Every verified program, compiled as it is.** -/
+/-- Unoptimized image with the built-in Solana handler.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem solana_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (order : Array UInt32) (hcode : 3 * (compileX64 (liftVerifiedProgramWithRaw prog text) (planIn order (liftVerifiedProgramWithRaw prog text))).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
@@ -68,7 +76,11 @@ theorem solana_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
     (P := P) (by rw [e2]; exact hP) (fun h => ⟨c, (hmem h).trans e2.symm, fun _ _ _ _ h => h⟩) hsize S pos ((verifyProgramWithConfig_liftWithRaw_eq_sbpf ver text entry cfg prog verified (by omega) _ fuel vm).trans hrun)
   rw [e1] at h; exact h
 
-/-- **Every verified program through the Quick pipeline**, for any syscalls that write guest memory only. -/
+/-- Quick image with a memory-only handler.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem quick_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
@@ -82,7 +94,11 @@ theorem quick_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry c
   subst hir
   exact pass_tx_run_mem_at opt verified hsz h1 h2 order hcode arch hsys hwf fuel hP hmem hsize S pos hrun
 
-/-- **Every verified program through the full pipeline**, for any syscalls that write guest memory only. -/
+/-- Full image with a memory-only handler.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem full_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
@@ -96,7 +112,11 @@ theorem full_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cf
   subst hir
   exact pass_tx_run_mem_at opt verified hsz h1 h2 order hcode arch hsys hwf fuel hP hmem hsize S pos hrun
 
-/-- **A Solana program through the Quick pipeline**, with the built-in syscalls. -/
+/-- Quick image with the built-in Solana handler.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem quick_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
@@ -105,7 +125,11 @@ theorem quick_solana_run_mem_at (verified : verifyProgramWithConfig ver text ent
     TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code (solanaBuiltin_memorySyscalls c) vm code vmF pos :=
   quick_tx_run_mem_at verified hcfg hsz hir order hcode arch _ (solanaBuiltin_targetWf c) fuel hP (fun h => ⟨c, hmem h, fun _ _ _ _ h => h⟩) hsize S pos hrun
 
-/-- **A Solana program through the full pipeline**, with the built-in syscalls. -/
+/-- Full image with the built-in Solana handler.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem full_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
@@ -116,7 +140,11 @@ theorem full_solana_run_mem_at (verified : verifyProgramWithConfig ver text entr
 
 /-! ## In the placement that serves every transaction -/
 
-/-- A verified program compiled as it is. -/
+/-- Unoptimized Solana image in the default placement.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem solana_tx_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = liftVerifiedProgramWithRaw prog text) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
@@ -128,9 +156,13 @@ theorem solana_tx_run_mem (verified : verifyProgramWithConfig ver text entry cfg
   have e2 : (liftVerifiedProgramWithRaw prog text).cfg = cfg := h2
   unfold TxRunsMem
   rw [e1, e2]
-  exact solana_tx_run_mem_at verified hcfg hsz #[] hcode arch c fuel (txPlacement_wf hcfg.callDepth_lt S.mem cow) txPlacement_asks (room_of hcode) S pos hrun
+  exact solana_tx_run_mem_at verified hcfg hsz #[] hcode arch c fuel (txPlacement_wf hcfg.callDepth_lt S.mem cow) (by simp [txPlacement_answers_eq_false]) (room_of hcode) S pos hrun
 
-/-- Through the Quick pipeline. -/
+/-- Quick Solana image in the default placement.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem quick_solana_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
@@ -143,9 +175,13 @@ theorem quick_solana_run_mem (verified : verifyProgramWithConfig ver text entry 
   have e2 : ir.cfg = cfg := hh.2.1.trans h2
   unfold TxRunsMem
   rw [e1, e2]
-  exact quick_solana_run_mem_at verified hcfg hsz hir #[] hcode arch c fuel (txPlacement_wf hcfg.callDepth_lt S.mem cow) txPlacement_asks (room_of hcode) S pos hrun
+  exact quick_solana_run_mem_at verified hcfg hsz hir #[] hcode arch c fuel (txPlacement_wf hcfg.callDepth_lt S.mem cow) (by simp [txPlacement_answers_eq_false]) (room_of hcode) S pos hrun
 
-/-- Through the full pipeline. -/
+/-- Full Solana image in the default placement.
+    On return the meter agrees. Status agrees except that `syscallAbort` requires only
+    a nonzero status. The halt PC agrees except on `outOfCompute`. Only `ok` guarantees r0 and
+    final guest memory. For `outOfCompute` with positive units, the step bound may have expired
+    and no machine return is required. -/
 theorem full_solana_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
     (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
@@ -158,7 +194,7 @@ theorem full_solana_run_mem (verified : verifyProgramWithConfig ver text entry c
   have e2 : ir.cfg = cfg := hh.2.1.trans h2
   unfold TxRunsMem
   rw [e1, e2]
-  exact full_solana_run_mem_at verified hcfg hsz hir #[] hcode arch c fuel (txPlacement_wf hcfg.callDepth_lt S.mem cow) txPlacement_asks (room_of hcode) S pos hrun
+  exact full_solana_run_mem_at verified hcfg hsz hir #[] hcode arch c fuel (txPlacement_wf hcfg.callDepth_lt S.mem cow) (by simp [txPlacement_answers_eq_false]) (room_of hcode) S pos hrun
 
 end
 

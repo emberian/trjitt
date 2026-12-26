@@ -2,12 +2,16 @@ import Trjitt.Backend.Arm64TxRun
 import Trjitt.Backend.Arm64TargetCompile
 
 /-!
-# Every verified program on a transaction, against the reference interpreter (ARM64)
+# Transaction observations for nonempty ARM64 target images
 
-`target_tx_run_mem_at`: the image `compileArm64Target` writes, which is the one the C interface returns, does what the reference sBPF interpreter
-computes: exit code, meter, halt pc, result and the final bytes of every region and account. The program is any the verifier accepts, of version 0
-to 3, with any entry, for any configuration without gaps between stack frames, as it is or through either optimizer pipeline. No coverage check is
-among the premises: the compiler falls back by itself. The blocks may be in any order (`order` is any layout hint). The host may keep everything where it likes (`TxPlacement.Wf`).
+For verified programs with a nonempty `compileArm64Target` image, `target_tx_run_mem_at` compares the
+unoptimized, Quick or full pipeline with the reference interpreter. The layout hint is arbitrary.
+The host supplies a well-formed placement and a memory-only handler satisfying the target contract.
+
+On return the meter and halt PC agree, including on `outOfCompute`.
+Status agrees except that `syscallAbort` requires only a nonzero status. Only `ok` guarantees
+r0 and final guest memory. For `outOfCompute` with positive units, the step bound may have
+expired and no machine return is required.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramWitness
@@ -22,7 +26,11 @@ open Trjitt.Backend.X64PlannerCover (planOf)
 /-- The placement as the adequacy theorems name it. -/
 abbrev siteOf (P : TxPlacement) (ra : BitVec 64) : Arm64Site := ⟨P.code, P.ctx, P.frame, ra⟩
 
-/-- **An adequate image runs as its program does**, on every transaction and in every placement. -/
+/-- An adequate image in a well-formed placement.
+    On return the meter and halt PC agree, including on `outOfCompute`.
+    Status agrees except that `syscallAbort` requires only a nonzero status. Only `ok` guarantees
+    r0 and final guest memory. For `outOfCompute` with positive units, the step bound may have
+    expired and no machine return is required. -/
 theorem image_tx_run_mem_at {ir : PackedIrProg} {art : CompiledArtifact} (A : AdequateImage art ir.version ir.cfg ir)
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (ra : BitVec 64)
     {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf art.code ir.cfg vm.mem) (S : TxStarts ir vm)
@@ -44,7 +52,11 @@ theorem image_tx_run_mem_at {ir : PackedIrProg} {art : CompiledArtifact} (A : Ad
 section
 variable {ver : Version} {text : ByteArray} {entry : Nat} {cfg : AgaveConfig} {prog : VerifiedProgram}
 
-/-- **Every verified program, as it is or through either pipeline**, for any syscalls that write guest memory only. -/
+/-- A nonempty target image for a verified program with the selected pipeline.
+    On return the meter and halt PC agree, including on `outOfCompute`.
+    Status agrees except that `syscallAbort` requires only a nonzero status. Only `ok` guarantees
+    r0 and final guest memory. For `outOfCompute` with positive units, the step bound may have
+    expired and no machine return is required. -/
 theorem target_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {ir : PackedIrProg} (hir : ir = runPreset o (liftVerifiedProgramWithRaw prog text))
     {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys) (ra : BitVec 64) {P : TxPlacement} (hmem : P.answers = true → MemSyscalls.BuiltinMem sys)
@@ -88,7 +100,11 @@ theorem target_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry 
   rw [g1] at h
   exact h.congr q1 q2 q3 q4
 
-/-- **A Solana program**, with every built-in syscall. -/
+/-- A nonempty target image with the built-in Solana handler.
+    On return the meter and halt PC agree, including on `outOfCompute`.
+    Status agrees except that `syscallAbort` requires only a nonzero status. Only `ok` guarantees
+    r0 and final guest memory. For `outOfCompute` with positive units, the step bound may have
+    expired and no machine return is required. -/
 theorem target_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {ir : PackedIrProg} (hir : ir = runPreset o (liftVerifiedProgramWithRaw prog text)) (c : SyscallCfg) (ra : BitVec 64) {P : TxPlacement}
     (hmem : P.answers = true → MemSyscalls.BuiltinMem (solanaBuiltinSyscallHandler c))
@@ -98,13 +114,17 @@ theorem target_solana_run_mem_at (verified : verifyProgramWithConfig ver text en
     TxRunsMemAt P ver (compileArm64Target order ir (planOf ir)).code (solanaBuiltin_memorySyscalls c) hmem ra vm code vmF :=
   target_tx_run_mem_at verified hcfg hsz o order hir _ (solanaBuiltin_targetWf c) ra hmem hcode fuel hP S hrun
 
-/-- The same in the placement that serves every transaction. -/
+/-- A nonempty target image with the built-in handler in the default placement.
+    On return the meter and halt PC agree, including on `outOfCompute`.
+    Status agrees except that `syscallAbort` requires only a nonzero status. Only `ok` guarantees
+    r0 and final guest memory. For `outOfCompute` with positive units, the step bound may have
+    expired and no machine return is required. -/
 theorem target_solana_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {ir : PackedIrProg} (hir : ir = runPreset o (liftVerifiedProgramWithRaw prog text)) (c : SyscallCfg) (ra : BitVec 64) (cow : Nat → Bool)
     (hcode : (compileArm64Target order ir (planOf ir)).code.size ≠ 0) (fuel : Nat) {vm vmF : VmState} {code : ExitCode}
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
-    TxRunsMemAt (txPlacement cfg.maxCallDepth vm.mem cow) ver (compileArm64Target order ir (planOf ir)).code (solanaBuiltin_memorySyscalls c) txPlacement_asks ra vm code vmF :=
-  target_solana_run_mem_at verified hcfg hsz o order hir c ra txPlacement_asks hcode fuel (txPlacement_wf hcfg.callDepth_lt (Arm64TargetCompile.target_small _ _ _) S.mem cow) S hrun
+    TxRunsMemAt (txPlacement cfg.maxCallDepth vm.mem cow) ver (compileArm64Target order ir (planOf ir)).code (solanaBuiltin_memorySyscalls c) (by simp [txPlacement_answers_eq_false]) ra vm code vmF :=
+  target_solana_run_mem_at verified hcfg hsz o order hir c ra (by simp [txPlacement_answers_eq_false]) hcode fuel (txPlacement_wf hcfg.callDepth_lt (Arm64TargetCompile.target_small _ _ _) S.mem cow) S hrun
 
 end
 

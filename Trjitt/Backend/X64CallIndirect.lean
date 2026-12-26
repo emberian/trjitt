@@ -78,11 +78,11 @@ theorem hostRegOf_lt {r : Sbpf.Reg} (h : r.toNat < 10) : hostRegOf r = hostReg �
   unfold hostRegOf
   rw [dite_eq_left h]
 
-/-- The guest register an indirect call reads, as its host sees it. -/
+/-- The operand read by `loadGuest` is in a GPR for r0–r9 and at `[rsp + 32]` for r10. -/
 theorem Between.guestReg (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
     {r : Sbpf.Reg} (hr : r.toNat < 11) :
     if r.toNat < 10 then s.cpu.gpr.get (hostRegOf r) = (st.vm.getReg r).toBitVec
-    else st.vm.getReg r = st.vm.getReg 10 := by
+    else load64 s.proc.mm.mem ((s.cpu.gpr.get rsp).add 32) = (st.vm.getReg r).toBitVec := by
   by_cases h10 : r.toNat < 10
   · rw [ite_eq_left h10, hostRegOf_lt h10]
     exact x64SimRel_read h.rel.1.1 h10
@@ -92,6 +92,19 @@ theorem Between.guestReg (h : Between prof a img ver cfg vmE bias ret thunk k st
       show r.toNat = 10
       omega
     rw [this]
+    exact X64HostInv.header h.rel.2 |>.r10
+
+/-- Relate the operand to the particular word supplied to `callxSite_run`. -/
+theorem Between.callxOperand (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
+    {r : Sbpf.Reg} (hr : r.toNat < 11) {saved : UInt64}
+    (word : load64 s.proc.mm.mem ((s.cpu.gpr.get rsp).add 32) = saved.toBitVec) :
+    if r.toNat < 10 then s.cpu.gpr.get (hostRegOf r) = (st.vm.getReg r).toBitVec
+    else st.vm.getReg r = saved := by
+  have read := h.guestReg hr
+  split <;> rename_i hlt
+  · rwa [ite_eq_left hlt] at read
+  · rw [ite_eq_right hlt] at read
+    exact UInt64.eq_of_toBitVec_eq (read.symm.trans word)
 
 /-- What an indirect call's callee finds: the callee's first slot when the slot is a leader, or
     the shared cold entry with the pool offset and the slot in the callee's header. -/
@@ -371,7 +384,7 @@ theorem callx_called {ir : PackedIrProg} {kS tgt K : Nat} {refund : Int} {s0 : S
   obtain ⟨cframe, cland⟩ := itemsAt_append.mp crest
   have h0 := CS.start (lo := q - 8) (c := false) z h.rip hH
   refine ExecReach.trans (callxSite_run (v := st.vm.getReg reg) z h0 (by omega) hsp (by unfold callerHeader; kmem)
-    (h.guestReg hreg) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
+    (h.callxOperand hreg (X64HostInv.header h.rel.2).r10) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
   rw [sext_ofInt refund hrefund] at h1
   refine ExecReach.trans (callxChecks_run (q := q) (v := st.vm.getReg reg) (d := BitVec.ofNat 64 st.vm.frames.size) z h1 rfl rfl
     (by unfold callerHeader; kmem) hdf hepi (frame_inside cframe) cchk) fun s2 h2 => ?_
@@ -434,7 +447,7 @@ theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {
   obtain ⟨cframe, -⟩ := itemsAt_append.mp crest
   have h0 := CS.start (lo := q + 104) (c := false) z h.rip hH
   refine ExecReach.trans (callxSite_run (v := st.vm.getReg reg) z h0 (Nat.le_refl _) hsp2 (by unfold callerHeader; kmem)
-    (h.guestReg hreg) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
+    (h.callxOperand hreg (X64HostInv.header h.rel.2).r10) (by unfold callerHeader; kclear) hst hsite) fun s1 h1 => ?_
   rw [sext_ofInt refund hrefund] at h1
   refine ExecReach.trans (callxChecks_run (q := q) (v := st.vm.getReg reg) (d := BitVec.ofNat 64 st.vm.frames.size) z h1 rfl rfl
     (by unfold callerHeader; kmem) hdf hT.testedIn (frame_inside cframe) cchk) fun s2 h2 => ?_
@@ -469,6 +482,8 @@ theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {
 
 end
 
+#trjitt_verify_axioms Between.guestReg
+#trjitt_verify_axioms Between.callxOperand
 #trjitt_verify_axioms guest_callReg
 #trjitt_verify_axioms guest_callReg_depth
 #trjitt_verify_axioms guest_callReg_target

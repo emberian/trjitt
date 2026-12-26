@@ -2,24 +2,31 @@
 
 ## Memory system calls answered in the image
 
-`sol_memcpy_`, `sol_memmove_`, `sol_memset_` and `sol_memcmp_` no longer have to leave compiled code.
-[`Arm64MemRoutine.lean`](../Trjitt/Backend/Arm64MemRoutine.lean) stands in front of the syscall helper of every image that
-has syscalls: 430 words, once, without relocations. It answers a call when
+The [memory routine](../Trjitt/Backend/Arm64MemRoutine.lean) handles `sol_memcpy_`, `sol_memmove_`, `sol_memset_` and
+`sol_memcmp_` in front of the syscall helper. Its [length](../Trjitt/Backend/Arm64MemSym.lean) is 498 words plus
+the version-specific lazy-load helper.
 
-* the host allows it for this run: `ctx->halt_pc` is `2^64 - 2` (`TRJITT_HOST_ANSWER_MEM`);
-* the charge is the base charge of 10 units (1 to 2,749 bytes) and the meter covers it;
-* every slice lies inside one region with the access the call needs. The region tables at `x29` are looked at first, then
-  the table of further input regions, by the guess and the binary search the slow loads and stores use;
-* `sol_memcpy_` does not overlap, and the result of `sol_memcmp_` goes to the stack at a multiple of four.
+[**`Arm64MemRoutine.mem_run_served`**](../Trjitt/Backend/Arm64MemFront.lean) proves that the routine returns
+the built-in handler's answer without a callback under these conditions at a mapped, gap-free entry.
 
-`sol_memmove_` may overlap: it then copies from the end. Any other call goes on into the helper behind the routine with
-the registers it came with, so copy-on-write, faults, longer charges and all other syscalls are handled in one place.
+* The host sets `ctx->halt_pc` to `2^64 - 2` (`TRJITT_HOST_ANSWER_MEM`) and `x13` holds the zero-extended syscall hash.
+* The call handles 1 to 2,749 bytes and the meter covers the base charge of 10 units.
+* Each slice fits in one flat region. The corresponding read or write row at `x29` must cover the whole slice.
+  A writable guest region can have a shorter active write limit.
+* For `sol_memcpy_`, both unsigned address differences must be at least the length. `sol_memmove_` permits overlap
+  and copies backwards when the destination begins inside the source. The four-byte result of `sol_memcmp_`
+  must fit the writable stack row at a four-byte-aligned guest address.
 
-**What is proved.** `Arm64MemRoutine.mem_run`: from the routine's first word, with any hash and any registers, either the
-helper is reached with everything but `x14` to `x17` as it was, or the host had given its leave and the guest is in the state
-`solanaBuiltinSyscallHandler` continues with, its memory included. `Arm64SlowMem.syscallHelper` joins it with the call of the
-host. The promise behind the leave is a field of the ARM64 host contract (`HostCallContract.mem`): a host may set the word
-only if its handler answers these four hashes as the built-in one does. A host that does not set it notices nothing.
+The returned state satisfies `Answered`, including `Served` for the new memory, and cannot satisfy
+[`Refused`](../Trjitt/Backend/Arm64MemFrame.lean). An answer spends ten units. Refusal preserves the meter.
+
+**Other paths.** When a flat lookup misses, the routine can search the account table and ask the host to open
+a lazy read. The general `mem_run` theorem allows an authorized answer or refusal. On refusal the machine
+reaches the host helper with all general-purpose registers except `x14` through `x18` preserved, including
+the guest registers, hash, link register and stack pointer. The same guest memory may have a new mapped
+layout with unchanged flat pointers. The stack preservation guarantee above the entry stack pointer excludes
+the 160-byte region tables. `mem_run_host_dispatch` proves that a disabled answer flag selects the helper
+at the first gate. The host contract requires agreement with the built-in memory handler when answers are enabled.
 
 The routine also derives `x20` from `r10` again before it returns. Hot code would not need that. The cold stepper does: it
 moves `r10` without `x20` and relies on the syscall helper for it.

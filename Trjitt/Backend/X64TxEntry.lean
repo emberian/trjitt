@@ -566,9 +566,40 @@ theorem TxPlacement.Wf.answering {P : TxPlacement} {cfg : AgaveConfig} {m : Gues
     TxPlacement.Wf { P with answers := b } cfg m :=
   ⟨⟨h.canon, h.apart, h.codeAligned, h.codePages, h.codeReach, h.stackAligned, h.room, h.retCanon, h.tramp, h.nonnull, h.spareNe⟩, h.table⟩
 
-/-- In `txPlacement` the image asks the host for every system call. -/
-theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {p : Prop} (h : (txPlacement D m cow).answers = true) : p := Bool.noConfusion (show false = true from h)
+/-- The default placement disables in-image answers to memory syscalls. -/
+theorem txPlacement_answers_eq_false {D : Nat} {m : GuestMem} {cow : Nat → Bool} :
+    (txPlacement D m cow).answers = false := rfl
 
+open X64CallKit X64MemRoutine in
+/-- From the gate of a mapped call in the default placement, execution reaches the
+    trampoline at `F + 1665`. This stops before the host callback. -/
+theorem txPlacement_host_dispatch {D : Nat} {m : GuestMem} {cow : Nat → Bool}
+    {prof : Profile} {ver : Version} {L : HostLayout} {mem : GuestMem}
+    {img : ByteArray} {off : UInt32 → Nat} {q F : Nat} {s0 s : State}
+    {g : Gprs} {FF : List Fact} {w : BitVec 64}
+    (z : RunIn prof (txPlacement D m cow).toX64Abi img (q + 24) s0)
+    (h : CS (txPlacement D m cow).toX64Abi q (q + 24) true s0 F g FF s)
+    (hm : GuestMapped ver prof.feat (oracleEnv (txPlacement D m cow).toX64Abi) L mem s)
+    (hsp : g.get rsp = (txPlacement D m cow).stackBase.add (q + 16))
+    (h1 : Fact.w64 (.stk (q + 32)) (txPlacement D m cow).ctx ∈ FF)
+    (h2 : Fact.w64 (.ctx 0xC0) w ∈ FF)
+    (hg : ItemsAt img off F (gateItems 1643)) (hF : F + 1665 < img.size) :
+    ExecReach prof s (CS (txPlacement D m cow).toX64Abi q (q + 24) true s0 (F + 1665) (g.set rdx w) FF) := by
+  have hw : (oracleEnv (txPlacement D m cow).toX64Abi).field64 s.proc.mm.mem 0xC0 = w := (h.held _ h2).2
+  have hn : w ≠ memLeaveWord := fun e =>
+    Bool.noConfusion (txPlacement_answers_eq_false (D := D) (m := m) (cow := cow) |>.symm.trans (hm.leave (hw.trans e)))
+  have run := gate_run z h hsp h1 h2 hg hF
+  rwa [ite_eq_right hn] at run
+
+/-- The conditional handler obligation used by `X64TxRun` and `X64LiftedRun` is
+    inactive for the default placement. See `txPlacement_host_dispatch` for execution. -/
+theorem txPlacement_asks {D : Nat} {m : GuestMem} {cow : Nat → Bool} {sys : SyscallHandler} {cfg : AgaveConfig} :
+    (txPlacement D m cow).answers = true → AnswersMem sys cfg := by
+  simp only [txPlacement_answers_eq_false, Bool.false_eq_true, false_implies]
+
+#trjitt_verify_axioms txPlacement_asks
+#trjitt_verify_axioms txPlacement_answers_eq_false
+#trjitt_verify_axioms txPlacement_host_dispatch
 #trjitt_verify_axioms tx_mapped
 #trjitt_verify_axioms tx_room
 #trjitt_verify_axioms txEntry_call

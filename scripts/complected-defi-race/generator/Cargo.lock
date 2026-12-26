@@ -6036,7 +6036,10 @@ name = "storm-gen"
 version = "0.1.0"
 dependencies = [
  "agave-feature-set",
+ "agave-snapshots",
+ "agave-votor-messages",
  "bincode",
+ "blake3",
  "bs58",
  "hex",
  "serde_json",
@@ -6062,7 +6065,9 @@ dependencies = [
  "solana-svm-timings",
  "solana-system-interface",
  "solana-transaction",
+ "tar",
  "wincode",
+ "zstd",
 ]
 
 [[package]]

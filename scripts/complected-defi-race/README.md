@@ -26,6 +26,26 @@ It needs Linux, Rust 1.100, clang, Python 3.10 and the Solana platform tools (`c
 
 Deployed programs get upgraded. After that `fetch_programs.py` reports a file that is not the pinned one, and the file has to come from an archive. The SHA-256 decides.
 
+## Window v3
+
+Use the [proposed replay scripts](upstream/README.md) with a sibling one-hour checkout. Set `HOUR` to its absolute directory. The setup script uses existing runners there or builds any that are missing. The example below uses a fresh output path.
+
+```sh
+export HOUR=/path/to/rattlesnake/research/one-hour
+JOBS=12 upstream/setup.sh
+upstream/generate.sh upstream/windows/development 64
+upstream/replay.py upstream/windows/development agave-one-core agave fang
+# Also set EMBERDANCER_DIR, EMBERDANCER_TEST and TRJITT_LIB (the shared object itself).
+upstream/replay.py upstream/windows/development emberdancer
+python3 audit_window.py upstream/windows/development.fixture upstream/windows/development upstream/windows/development.legacy
+```
+
+`storm-gen make PROGRAMS FIXTURE --window-v3 WINDOW` writes a normal transaction fixture and an unsealed window. A conflict closes the current entry. No transaction moves. The tick after the entries supplies the next blockhash. The original mode without the option still uses hashes derived from the seed and slot index. This changes signed lifetimes, including reused durable nonces, and therefore also some changed-account digests. Both modes work with `storm-gen replay`.
+
+`generate.sh` records stock serial Agave's bank hashes and receipts, runs `storm-gen finalize WINDOW RECORD` and checks the seal, parent hash, signatures and replay data. It writes the PoH fixture beside the window as `WINDOW.fixture` and the original as `WINDOW.legacy`. Run `compare_window.py FIXTURE WINDOW --legacy LEGACY` to require exact signed wires for the PoH fixture, identical messages outside the lifetime and signature for the original, and agreement on all four judged receipt fields. The [rules](upstream/RULES.md) describe the fields the respective replay engines check.
+
+To assemble the proposed upstream directory, copy the contents of `upstream/` alongside `generator/`, `router/`, `state/`, `programs.sha256`, `fetch_programs.py`, `verify_receipts.py`, `compare_window.py` and `audit_window.py` under `research/complected-defi-race/`. Copy only source files. The setup script fetches and checks the binaries.
+
 ## Rules
 
 1. **Right first.** Every receipt (error with its instruction and code, fee, balance of the payer, compute units) and the digest of all changed accounts at the end of every slot have to equal the reference. One difference, and the run has no time.

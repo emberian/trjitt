@@ -4,6 +4,19 @@ The [block race](https://rattlesnake.codes/race) replays consecutive mainnet blo
 
 The code is in [scripts/complected-defi-race](../scripts/complected-defi-race/README.md). The fixture is made from a seed, runs the deployed programs, and has its results from stock Agave 4.5.1. Four ways of running it already agree completely: Agave replaying from the files, and trjitt's interpreter, quick and full code. On the 64 slot suite that is 76,190 of 76,190 receipts and the changed accounts of all 64 slots, for each of the four. A 16 slot suite from another seed was right in trjitt's interpreter and quick code.
 
+## Replay as a Window v3
+
+The [Window v3 scripts](../scripts/complected-defi-race/README.md#window-v3) package the same orders and trades for the one-hour replay engines. The transaction driver still supports the original fixture. The export builds a parent bank, puts the signed transactions into conflict-free entries without reordering them, and has serial Agave 4.5.1 record the bank hashes and receipts. The independent reader and parent hash check pass on both development sets.
+
+| blocks | transactions | durable nonces | failed | compute units |
+|---:|---:|---:|---:|---:|
+| 64 | 76,190 | 2,904 | 20,759 | 2,882,018,697 |
+| 512 | 613,810 | 22,940 | 168,689 | 23,057,846,768 |
+
+On both sets parallel Agave and Fang reproduced every bank hash and receipt. Fang's checker accepted all ten programs. Emberdancer reproduced the ordered bank hashes and reported no missed or different transactions. Its receipt judge checks errors, fees and units. The Rust judge also checks payer balances, logs, inner instructions, return data and resolved addresses. These checks establish agreement on the fields each judge sees.
+
+The original driver gives each block a synthetic hash derived from the seed and position. A window has to use the PoH tick instead. This changes signed lifetimes and the state of advanced nonce accounts. In the first 64 blocks, **1,231 original wires are unchanged and 74,959 differ only in lifetime and signature**. The original and PoH fixtures agree on every receipt byte. Each PoH fixture and its window agree on every signed wire. The [comparison](../scripts/complected-defi-race/compare_window.py) checks both relationships.
+
 ## What ordinary blocks do not show
 
 Measured on every 64th slot of a recorded mainnet hour (slots from 484,398,597 on, 256 slots, the kind of window the race uses) and on the 64 slot suite, with the same model of locks. Means over the slots:
@@ -67,7 +80,7 @@ They follow the block race; [the README](../scripts/complected-defi-race/README.
 
 The reference is Agave's own `Bank`, committed transaction by transaction. That it can be trusted rests on three checks: the generator writes the same bytes twice; the Agave adapter reads the files back in a fresh bank and gets the same results; and the judge, which shares no code with either, checks all 76,190 signatures and is itself tested by damaging a right run in every field.
 
-## First numbers
+## Earlier measurements of the transaction drivers
 
 64 slots, 2.88 billion units. One core of a Ryzen AI 9 HX PRO 370 (Zen 5) at a fixed 4.0 GHz, isolated from the scheduler, with other jobs on the remaining cores. Five rounds in rotating order, every run judged right.
 
@@ -84,7 +97,7 @@ The reference is Agave's own `Bank`, committed transaction by transaction. That 
 - **Its traffic is invented.** The kinds are taken from mainnet, their mix is a choice. The weights are constants at the top of `generator/src/traffic.rs`.
 - **Ten programs, not a thousand.** Loading and compiling hardly count here.
 - **Pools are fresh.** They have simple, regular liquidity. Prices and depths are plausible, not observed. There are no liquidations of loans and no order book program; the slab is a small stand-in.
-- **It is not a validator.** There are no entries, votes, bank hashes, signatures on the clock, or account database on disk.
+- **Replay has limits.** The original transaction drivers omit entries and bank hashes. The window includes both. Neither has voting traffic, network ingest or consensus.
 - **Two of the units are nearly free.** Kinds 3 and 4 are 29% of the transactions and 0.5% of the units. They measure what surrounds a program, not the program.
 - **The programs will be upgraded.** Meteora's was, in the two weeks in which this was made, and the fixture was made again with the new one. Then the pinned files have to be hosted somewhere, which is a question of licences for an upstream repository.
 
@@ -97,6 +110,5 @@ Making two implementations agree turned up two faults in trjitt, both fixed with
 
 ## Next, if there is interest
 
-1. Write the same traffic as a window in the [format of the one-hour race](https://github.com/BastianMIllan/rattlesnake/blob/main/research/one-hour/data/FORMAT.md), with entries, signatures and bank hashes. Then its replay program runs it unchanged and all contestants stand behind one clock.
-2. Agree on the mix, ideally by fitting it to a recorded crash.
-3. Freeze the engines, draw a seed, and race 512 slots. The generator has made that size once (615,104 transactions, before the upgrade of the DLMM program); it has not been replayed.
+1. Agree on the mix, ideally by fitting it to a recorded crash.
+2. Review the [proposed rules](../scripts/complected-defi-race/upstream/RULES.md), freeze the engines, draw fresh seeds and race the closed sets. Both sets above are open development data.

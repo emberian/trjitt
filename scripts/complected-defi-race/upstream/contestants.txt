@@ -1,0 +1,7 @@
+# Copyright 2026 The rattlesnake Authors
+# SPDX-License-Identifier: Apache-2.0
+# name            program              settings
+agave             agave                --engine=agave --threads=8 --checks=4 MALLOC_CONF=thp:always,dirty_decay_ms:-1,muzzy_decay_ms:-1
+fang              fang                 --engine=overlap --threads=8 MALLOC_CONF=thp:always,dirty_decay_ms:-1,muzzy_decay_ms:-1 RS_OPT=2200255 RS_SYS=95 RS_SETUP=236 RS_SHAPE=58755 RSX_FLAT=63 RSX_PRE=3 RS_G2=115 RSX_CROSS=5679 RS_KF=25 RSX_SIG8=1 RS_GUESS=1 RSX_SYSC=62 RS_CHECKED=2 RS_HUGETEXT=2 RS_LATER=2 RS_LATER_CPUS={later_cpus} RSX_FOOTER=3 RSX_VOTES=59 RSX_STREAM=524289 RSX_STREAM_CPUS={stream_cpus}
+agave-one-core    agave                --engine=serial MALLOC_CONF=thp:always,dirty_decay_ms:-1,muzzy_decay_ms:-1
+emberdancer       emberdancer.sh       --cpus={ember_cpus}

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! storm-gen make PROGRAMS FIXTURE [--slots N] [--seed S] [--units-per-slot U]
+//! storm-gen make PROGRAMS FIXTURE [--slots N] [--seed S] [--units-per-slot U] [--window-v3 DIR]
+//! storm-gen finalize DIR RECORD
 //! storm-gen replay PROGRAMS FIXTURE OUT [--rounds R]
 //!
 //! `make` writes a fixture (README.md, "Format") and, in FIXTURE/oracle, what stock Agave 4.5.1 makes of it.
 //! The reference is Agave's own `Bank`, one transaction after the other. `replay` is the Agave
 //! adapter: it reads the fixture without the oracle and writes a run for verify_receipts.py.
 
+mod parent;
+mod window;
 mod traffic;
 mod world;
 
@@ -212,8 +215,9 @@ impl Reference {
         self.txs.extend(wire);
     }
 
-    fn end(&mut self) {
-        self.bank.register_recent_blockhash_for_test(&self.hash_of(self.index), Some(5_000));
+    fn end(&mut self, block: Option<&window::Block>) {
+        let hash = block.map_or_else(|| self.hash_of(self.index), |b| Hash::new_from_array(b.tip));
+        self.bank.register_recent_blockhash_for_test(&hash, Some(5_000));
         let mut bytes = vec![];
         let mut changed = 0u32;
         for k in std::mem::take(&mut self.named) {
@@ -285,7 +289,11 @@ fn empty_bank(seed: u64, feature_ids: &[String]) -> (Arc<Bank>, Arc<RwLock<BankF
     (bank, forks)
 }
 
-fn make(programs_dir: &Path, out: &Path, n_slots: u64, seed: u64, units: u64) {
+fn make(programs_dir: &Path, out: &Path, n_slots: u64, seed: u64, units: u64, window: Option<&Path>) {
+    if let Some(dir) = window {
+        assert!((1..=(EPOCH + 1) * 432_000 - FIRST_SLOT).contains(&n_slots) && units > 0);
+        fs::create_dir(dir).expect("Window v3 output must be a new directory");
+    }
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let read = |p: &str| fs::read_to_string(here.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
     fs::create_dir_all(out.join("oracle")).unwrap();
@@ -317,11 +325,17 @@ fn make(programs_dir: &Path, out: &Path, n_slots: u64, seed: u64, units: u64) {
 
     let router = world.router;
     let mut r = Reference::new(bank, forks, seed, n_slots as u32);
+    let parent_tip = r.blockhash();
+    let mut blocks = Vec::new();
+    let mut named = BTreeSet::new();
     let mut traffic = traffic::Traffic::new(world);
     for _ in 0..n_slots {
         r.begin();
         traffic.slot(&mut r, units);
-        r.end();
+        if window.is_some() {
+            blocks.push(window::Block::build(&r, &mut named));
+        }
+        r.end(blocks.last());
     }
 
     let mut sums = BTreeMap::new();
@@ -335,11 +349,19 @@ fn make(programs_dir: &Path, out: &Path, n_slots: u64, seed: u64, units: u64) {
     let list: Vec<_> = programs(&manifest).into_iter().map(|(sha256, file, id)| {
         json!({"address": if id == "ROUTER" { router.to_string() } else { id }, "file": file, "sha256": sha256})
     }).collect();
-    let fixture = json!({
+    let mut fixture = json!({
         "format": 1, "seed": format!("{seed:#x}"), "slots": n_slots, "units_per_slot": units,
         "reference": "agave 4.5.1", "programs": list, "features": feature_ids, "sha256": sums,
     });
+    if window.is_some() {
+        fixture["blockhashes"] = json!("poh-v3");
+    }
     fs::write(out.join("fixture.json"), serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+
+    if let Some(dir) = window {
+        let parent = parent::build_parent_and_accounts(&traffic.world, &named, &here, dir, parent_tip);
+        window::generate_blocks(&parent, blocks, dir, &fixture);
+    }
 
     println!("{:14} {:>7} {:>7} {:>14}", "kind", "txs", "failed", "units");
     for (name, [n, failed, units]) in traffic::REGIMES.iter().zip(&r.regimes[1..]) {
@@ -390,7 +412,8 @@ fn replay(programs_dir: &Path, fixture: &Path, out: &Path, rounds: u64) {
                 r.execute(slots[p], wincode::deserialize(&slots[p + 3..p + 3 + len]).unwrap());
                 p += 3 + len;
             }
-            r.end();
+            let block = (f["blockhashes"] == "poh-v3").then(|| window::Block::build(&r, &mut BTreeSet::new()));
+            r.end(block.as_ref());
             if s == 0 {
                 first = (r.clock, r.units);
             }
@@ -419,10 +442,12 @@ fn main() {
     };
     let path = |i: usize| Path::new(&args[i]);
     match args.first().map(String::as_str) {
-        Some("make") if args.len() >= 3 => make(path(1), path(2), option("--slots", 64), option("--seed", SEED), option("--units-per-slot", 45_000_000)),
+        Some("make") if args.len() >= 3 => make(path(1), path(2), option("--slots", 64), option("--seed", SEED), option("--units-per-slot", 45_000_000),
+            args.iter().position(|a| a == "--window-v3").map(|i| path(i + 1))),
+        Some("finalize") if args.len() == 3 => window::finalize_window(path(1), path(2)),
         Some("replay") if args.len() >= 4 => replay(path(1), path(2), path(3), option("--rounds", 1)),
         _ => {
-            eprintln!("usage: storm-gen make PROGRAMS FIXTURE [--slots N] [--seed S] [--units-per-slot U]\n       storm-gen replay PROGRAMS FIXTURE OUT [--rounds R]");
+            eprintln!("usage: storm-gen make PROGRAMS FIXTURE [--slots N] [--seed S] [--units-per-slot U] [--window-v3 DIR]\n       storm-gen finalize DIR RECORD\n       storm-gen replay PROGRAMS FIXTURE OUT [--rounds R]");
             std::process::exit(2);
         }
     }

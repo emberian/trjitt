@@ -9,9 +9,11 @@
 //! 3. Strictly positive `runtime_stats().trjitt_invocations` counters (`0` silent fallbacks).
 //! 4. Memory syscalls answered by the library against Agave's own (`mem.rs`).
 //! 5. Zero-panic fallible degradation to stock Agave JIT when `TRJITT_LIB` is missing/invalid.
+//! 6. Without memory for more code a run stops the host, and is never made twice (`stopped.rs`).
 
 mod mem;
 mod refused;
+mod stopped;
 
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -346,6 +348,10 @@ fn main() {
         refused::worker();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("--stopped-worker") {
+        stopped::worker();
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--mem-worker" {
         mem::worker();
@@ -380,6 +386,7 @@ fn main() {
         }
         mem::compare(&exe);
         refused::compare(&exe);
+        stopped::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

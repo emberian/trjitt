@@ -1965,7 +1965,14 @@ impl TrjittJitProgram {
         };
         let ctx = &invocation.native;
         let TrampolineState { vm, pending, .. } = state;
-        // No negative status is an exit code: the program has not run.
+        // LAZY, COMPACT and TIERED make code while the program runs. Without memory for it they stop in the
+        // middle, with an exit code no program has. What was stored and called is not taken back, so
+        // no other engine can take over: the process ends, as Rust ends it without memory.
+        if ctx.exit_code == u32::MAX {
+            eprintln!("trjitt: no memory for more code in the middle of a run");
+            std::process::abort();
+        }
+        // No other negative status is an exit code: the program has not run.
         if rc < 0 {
             INTERP_FALLBACKS.add_one();
             let registers = vm.registers;

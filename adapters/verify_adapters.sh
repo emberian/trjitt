@@ -26,6 +26,12 @@ if [[ "$(uname)" == Linux && -n "${TRJITT_LIB:-}" ]]; then
     -Wl,--no-as-needed "-L$(dirname "$TRJITT_LIB")" "-l:$(basename "$TRJITT_LIB")" "-Wl,-rpath,$(dirname "$TRJITT_LIB")"
 fi
 
+# A machine without memory for more code, from the moment a harness says so (`stopped.rs`).
+if [[ "$(uname)" == Linux ]]; then
+  export TRJITT_NO_MEMORY_LIB="$PROFILES/no_memory.so"
+  "${CC:-cc}" -O2 -shared -fPIC "$HERE/verify-agave-4.5/no_memory.c" -o "$TRJITT_NO_MEMORY_LIB"
+fi
+
 # As it is, then with the first run of every program recorded, then laid out by those profiles:
 # every comparison of the harness has to hold each time.
 verify() {
@@ -39,6 +45,9 @@ verify() {
   TRJITT_PROFILE_DIR="$dir" \
     RUSTFLAGS="${RUSTFLAGS:--D warnings}" cargo run --locked --release --manifest-path "$1"
 }
+
+echo "=== The adapter crates are what stage_adapters.py makes ==="
+python3 "$HERE/stage_adapters.py" --check
 
 echo "=== [1/2] Verifying locked Agave/Jito 4.3.2 adapter (solana-sbpf = 0.23.0 + LiteSVM 0.18.3) ==="
 verify "$HERE/verify-agave-4.3/Cargo.toml"

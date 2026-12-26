@@ -51,7 +51,7 @@ pub fn v0_elf(text: &[[u8; 8]], entry: usize) -> Vec<u8> {
     elf
 }
 
-fn outcome(elf: &[u8]) -> String {
+pub fn outcome(elf: &[u8]) -> String {
     let id = Address::from([0x42u8; 32]);
     let payer = Keypair::new_from_array([0x11u8; 32]);
     let mut svm = LiteSVM::new();

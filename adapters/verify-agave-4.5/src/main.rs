@@ -8,8 +8,10 @@
 //!    dynamic page-rounded `Executable::mem_size()`, and zero-panic missing-library fallback.
 //! 3. Memory syscalls answered inside the library against Agave's own algorithm (`mem.rs`).
 //! 4. What the VM says a program wrote, over buffers cleared no further than that (`touch.rs`).
+//! 5. A run that finds no memory for more code stops the host (`stopped.rs`).
 
 mod mem;
+mod stopped;
 mod touch;
 
 use solana_sbpf::{
@@ -390,6 +392,10 @@ fn main() {
         touch::worker();
         return;
     }
+    if args.len() == 4 && args[1] == "--stopped-worker" {
+        stopped::worker(args[2].parse().expect("units"), args[3] == "before");
+        return;
+    }
     if args.len() == 2 && args[1] == "--mem-bench" {
         mem::bench();
         return;
@@ -439,6 +445,7 @@ fn main() {
         }
         mem::compare(&exe);
         touch::compare(&exe);
+        stopped::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

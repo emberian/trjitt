@@ -10,7 +10,10 @@ provider releases without requiring downstream source edits:
    - Compatible with Agave `v4.5.0` / `v4.5.1` and Jito-Solana `v4.5.0-jito` / `v4.5.1-jito`.
 
 Usage:
-    python3 adapters/stage_adapters.py [/path/to/solana-sbpf-git-checkout]
+    python3 adapters/stage_adapters.py [--check] [/path/to/solana-sbpf-git-checkout]
+
+`--check` writes nothing: it exits with 1 when the crates here are not what this script makes, so
+that a change made in only one of the two places is found (`verify_adapters.sh`).
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -51,6 +55,8 @@ def clean_base(version: str, sbpf_git: Path | None) -> bytes | Path:
             files = ["Cargo.toml", "src", *(name for name in tree_names if name.startswith("LICENSE"))]
             return subprocess.check_output(["git", "-C", str(sbpf_git), "archive", tag, *files])
 
+    if find_registry_sbpf(version) is None:
+        fetch_released(version)
     reg = find_registry_sbpf(version)
     if reg is not None and (reg / "Cargo.toml").is_file():
         return reg
@@ -145,6 +151,8 @@ fn round_up_to_os_page(bytes: usize) -> usize {
 }
 
 pub const UNKNOWN_PC: u64 = u64::MAX;
+/// `TRJITT_HOST_ANSWER_MEM`: in `halt_pc` at entry, the image may answer memory syscalls itself.
+const ANSWER_MEM: u64 = u64::MAX - 1;
 
 const EXIT_OK: u32 = 0;
 const EXIT_OOC: u32 = 1;
@@ -1534,6 +1542,8 @@ impl RegionMem {
         if proven == Self::SHORT {
             host.mem_max_len = MEM_BASE_LEN as u32;
         }
+        // Only the base charge is at stake: the image leaves calls that cost more to the callback.
+        host.native.halt_pc = ANSWER_MEM;
         if let Some(enable) = self.enable_leaf {
             unsafe { enable(&mut host.native) };
         }
@@ -2036,7 +2046,14 @@ impl TrjittJitProgram {
         };
         let ctx = &invocation.native;
         let TrampolineState { vm, pending, .. } = state;
-        // No negative status is an exit code: the program has not run.
+        // LAZY, COMPACT and TIERED make code while the program runs. Without memory for it they stop in the
+        // middle, with an exit code no program has. What was stored and called is not taken back, so
+        // no other engine can take over: the process ends, as Rust ends it without memory.
+        if ctx.exit_code == u32::MAX {
+            eprintln!("trjitt: no memory for more code in the middle of a run");
+            std::process::abort();
+        }
+        // No other negative status is an exit code: the program has not run.
         if rc < 0 {
             INTERP_FALLBACKS.add_one();
             let registers = vm.registers;
@@ -3073,25 +3090,52 @@ impl JitProgram {
     )
 
 
+def fetch_released(version: str) -> None:
+    """Into the registry of cargo. Our own harnesses patch the crate and never download it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "src").mkdir()
+        (Path(tmp) / "src/lib.rs").touch()
+        (Path(tmp) / "Cargo.toml").write_text(
+            f'[package]\nname = "fetch"\nversion = "0.0.0"\n[dependencies]\nsolana-sbpf = "={version}"\n[workspace]\n'
+        )
+        subprocess.run(["cargo", "fetch", "--manifest-path", f"{tmp}/Cargo.toml"], check=True)
+
+
+def files_of(crate: Path) -> dict[str, bytes]:
+    return {str(f.relative_to(crate)): f.read_bytes() for f in crate.rglob("*") if f.is_file()}
+
+
 def main() -> int:
-    if len(sys.argv) > 2 or any(arg.startswith("-") for arg in sys.argv[1:]):
+    args = sys.argv[1:]
+    check = args[:1] == ["--check"]
+    args = args[check:]
+    if len(args) > 1 or any(arg.startswith("-") for arg in args):
         raise SystemExit(__doc__)
-    sbpf_arg = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (REPO_ROOT.parent / "sbpf")
+    sbpf_arg = Path(args[0]).resolve() if args else (REPO_ROOT.parent / "sbpf")
     sbpf_git = sbpf_arg if sbpf_arg.exists() else None
 
     # Both releases must be at hand before either adapter is replaced.
-    base_023 = clean_base("0.23.0", sbpf_git)
-    base_027 = clean_base("0.27.0", sbpf_git)
+    releases = [("0.23.0", DEST_023, patch_023), ("0.27.0", DEST_027, patch_027)]
+    bases = [clean_base(version, sbpf_git) for version, _, _ in releases]
 
-    extract_clean_base(base_023, DEST_023)
-    patch_023(DEST_023)
-    print(f"Staged release-pinned solana-sbpf 0.23.0 adapter at {DEST_023}")
-
-    extract_clean_base(base_027, DEST_027)
-    patch_027(DEST_027)
-    print(f"Staged release-pinned solana-sbpf 0.27.0 adapter at {DEST_027}")
-
-    return 0
+    differ = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for (version, dest, patch), base in zip(releases, bases):
+            made = Path(tmp) / dest.name if check else dest
+            extract_clean_base(base, made)
+            patch(made)
+            if not check:
+                print(f"Staged release-pinned solana-sbpf {version} adapter at {dest}")
+                continue
+            here, want = files_of(dest), files_of(made)
+            if isinstance(base, Path):  # cargo publishes a Cargo.toml it has rewritten
+                here.pop("Cargo.toml"), want.pop("Cargo.toml")
+            for name in sorted(here.keys() | want.keys()):
+                if here.get(name) != want.get(name):
+                    differ += 1
+                    print(f"{dest.name}/{name} is not what stage_adapters.py makes", file=sys.stderr)
+            print(f"{dest.name}: {len(want)} files compared with what this script makes")
+    return 1 if differ else 0
 
 
 if __name__ == "__main__":

@@ -75,15 +75,26 @@ def all : IO Unit := do
     (pack #[.fastWinLoad 0 .b8 2 1 0 0,op,dec,br (-4),.exit]) (.guarded1 g) [0,1,2,3]
   unless check use && !check (.alu64Imm .add 1 1) && !check (.alu64Imm .div 2 7) &&
       !check (.callSyscall 123) do throw (IO.userError "window routing")
+  let route := fun (ir : PackedIrProg) =>
+    let bs := (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)).blocks.map X64Stream.localBlock
+    (bs, X64Emit.streamEdges ir (bs.map X64Stream.header) (fun i => bs[i]!))
   -- A read-only check at PC 0 reaches PC 2 through the conditional fallthrough.
-  -- The taken latch at PC 4 targets the public entry for PC 2.
+  -- The taken latch at PC 3 targets the public entry for PC 2.
   let warm := pack #[.fastWinLoad 0 .b8 2 1 0 0, .jcc64Imm .eq 3 3 0,
-    .fastWinLoad 0 .b8 4 1 0 0, dec, br (-3), .exit]
-  let bs := (buildMachPlan warm (FastFrontend.buildBlockBoundsCfg warm)).blocks.map X64Stream.localBlock
-  let edges := X64Emit.streamEdges warm (bs.map X64Stream.header) (fun i => bs[i]!)
+    .fastWinLoad 0 .b8 3 1 0 0, br (-2), .exit]
+  let (bs, edges) := route warm
   unless bs.size == 3 && bs[1]!.startPc == 2 && edges[0]!.reuseNext &&
-      !edges[1]!.reuseNext && LoopWindowHoist.keep? warm (WindowEdges.firstKind bs[1]!) [2,3,4] do
+      !edges[1]!.reuseNext && LoopWindowHoist.keep? warm (WindowEdges.firstKind bs[1]!) [2,3] do
     throw (IO.userError s!"warm window route {bs.size} {edges.map (·.reuseNext)}")
+  -- WindowEdges.cleanLoads admits loads only. With the counter update in the checked
+  -- slice of the loop block the fallthrough takes the public entry, and the loop path
+  -- still keeps the window.
+  let mixed := pack #[.fastWinLoad 0 .b8 2 1 0 0, .jcc64Imm .eq 3 3 0,
+    .fastWinLoad 0 .b8 4 1 0 0, dec, br (-3), .exit]
+  let (ms, medges) := route mixed
+  unless ms.size == 3 && ms[1]!.startPc == 2 && !medges[0]!.reuseNext &&
+      !medges[1]!.reuseNext && LoopWindowHoist.keep? mixed (WindowEdges.firstKind ms[1]!) [2,3,4] do
+    throw (IO.userError s!"mixed window route {ms.size} {medges.map (·.reuseNext)}")
   let store := pack #[.fastWinStoreReg 0 .b8 1 2 0 0, dec, br (-3), .exit]
   unless LoopWindowHoist.keep? store (.guarded1 {g with writable := true}) [0,1,2] do
     throw (IO.userError "checked store")

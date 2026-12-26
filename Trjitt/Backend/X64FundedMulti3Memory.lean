@@ -225,9 +225,11 @@ theorem commit_inv (hI : MemInv ver cfg p.feat env HL L top st s)
     let t := s.withMem (commitWords (translate (HL.flatPtr .stack) ws) s.proc.mm.mem)
     MemInv ver cfg p.feat env HL L top
       { st with vm := { st.vm with mem := applyWords st.vm.mem ws } } t ∧
-      CodeBuf.LoadedX64 p.feat t env.code.base img := by
+      CodeBuf.LoadedX64 p.feat t env.code.base img ∧
+      ∀ j, j < env.stack.len → t.proc.mm.mem.readByte (Addr.add env.stack.base j) =
+        s.proc.mm.mem.readByte (Addr.add env.stack.base j) := by
   induction ws generalizing s st with
-  | nil => exact ⟨hI,code⟩
+  | nil => exact ⟨hI,code,fun _ _ => rfl⟩
   | cons w xs ih =>
     obtain ⟨i,x⟩ := w
     have S := StoreSite.flat (o := i) (w := .b8) (rid := .stack) hI.mapped hI.env_ok
@@ -246,8 +248,11 @@ theorem commit_inv (hI : MemInv ver cfg p.feat env HL L top st s)
       intro v hv
       dsimp only [st']
       rw [put_size]; exact fit v (List.mem_cons_of_mem _ hv)
-    exact ih hn ((put_writable st.vm.mem i x).trans hwr) hf (loaded_of_wrote hI.mapped hI.env_ok
+    obtain ⟨hm,hc,hk⟩ := ih hn ((put_writable st.vm.mem i x).trans hwr) hf (loaded_of_wrote hI.mapped hI.env_ok
       S.owns hw hlen code)
+    exact ⟨hm,hc,fun j hj => (hk j hj).trans (hw.other hI.env_ok.noalias
+      (hI.mapped.owned_canon _ S.owns) hI.env_ok.stack_canon
+      (hI.mapped.owned_sep _ S.owns).2.1 j hj)⟩
 
 #trjitt_verify_axioms words_ok
 #trjitt_verify_axioms ready

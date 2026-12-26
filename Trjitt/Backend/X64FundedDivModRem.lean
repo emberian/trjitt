@@ -508,7 +508,7 @@ open Trjitt.Backend.X64RunKit Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64Isa
 open Trjitt.Decompile.Udiv128
 open_private Trjitt.Backend.X64FundedMulti3.Native.Here
   Trjitt.Backend.X64FundedMulti3.Native.Here.mk
-  Trjitt.Backend.X64FundedMulti3.Native.Here.branch
+  Trjitt.Backend.X64FundedMulti3.Native.Here.near
   Trjitt.Backend.X64FundedMulti3.Native.Here.kept
   Trjitt.Backend.X64FundedMulti3.Native.Here.dest from Trjitt.Backend.X64FundedMulti3Guards
 
@@ -568,7 +568,7 @@ private theorem guard_chain {pr : Profile} {x y : State} {cold : Addr} {hot : Li
   | nil => exact .refl (.inr ⟨rfl,h⟩)
   | cons c cs ih =>
     rw [guarded] at h
-    refine (branch h (c.test pr x.cpu.gpr)).trans ?_
+    refine (near h (c.test pr x.cpu.gpr)).trans ?_
     rintro z (⟨e,hz⟩ | ⟨e,hz⟩)
     · exact .refl (.inl ⟨by simp [e],hz⟩)
     · simpa only [List.any_cons, e, Bool.false_or] using ih hz

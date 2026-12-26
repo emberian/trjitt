@@ -162,6 +162,10 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
     s.withCb fun b =>
       X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
         (s.targets.directProFor k.callee.toNat)
+  | .multi3 f q d =>
+    s.withCb fun b =>
+      emitJmpFixup (emitX64List b (X64FundedMulti3.Native.stubBytes q
+        (Int32.ofInt s.targets.frameBias) d)) (s.targets.directProFor f.toNat)
   | .callx step maxD textVaddr numSlots => s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
 
 def sharedPhase (st : EmitState) : EmitState :=
@@ -556,6 +560,10 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
             s := s.withCb fun b =>
               X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
                 (s.targets.directProFor k.callee.toNat)
+          | .multi3 f q d =>
+            s := s.withCb fun b =>
+              emitJmpFixup (emitX64List b (X64FundedMulti3.Native.stubBytes q
+                (Int32.ofInt s.targets.frameBias) d)) (s.targets.directProFor f.toNat)
           | .callx step maxD textVaddr numSlots =>
             s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
         s := s.markTargetHere depthFault
@@ -690,6 +698,10 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
             s := s.withCb fun b =>
               X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
                 (s.targets.directProFor k.callee.toNat)
+          | .multi3 f q d =>
+            s := s.withCb fun b =>
+              emitJmpFixup (emitX64List b (X64FundedMulti3.Native.stubBytes q
+                (Int32.ofInt s.targets.frameBias) d)) (s.targets.directProFor f.toNat)
           | .callx step maxD textVaddr numSlots =>
             s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
         s := s.markTargetHere depthFault

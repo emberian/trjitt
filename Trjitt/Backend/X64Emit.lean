@@ -191,12 +191,16 @@ structure ExitStubTask where
   cuRefund : UInt32
   deriving Inhabited
 
+/-- Same guard and code certificate in either layout. -/
+def shareMulti3 : Bool := true
+
 /-- Each distinct guard gets one shared body. The call site supplies the effective address and the fault PC. -/
 inductive SharedStub where
   | singleton (write : Bool) (span : UInt32)
   | window (slot : UInt8) (write : Bool) (span : UInt32)
   | mem (key : X64MemCall.Key) (deepest : UInt8)
   | callx (step maxD : Int32) (textVaddr numSlots : UInt64)
+  | multi3 (callee : UInt32) (shape : X64FundedMulti3.Shape) (disp : Int32)
   deriving BEq, Hashable, Inhabited
 
 /-- Target bindings, shared stubs and cold work survive runs of ordinary ALU ops intact. -/
@@ -1152,11 +1156,16 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let (st, tid) := st.stubFor (.mem key deepest)
         st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) tid
       | none =>
-        -- Keep the original direct prologue and rel32 edge. Only a hot block
-        -- with no refund can skip over this MOV/CALL, after all guards pass.
-        st.withCb fun b =>
-          let bs := X64FundedMulti3.Native.siteBytes ir targets.multi3 targets.frameBias memStart pc tgtPc.toNat
-          emitCallFixup (emitMov32ri (emitX64List b bs) rcx pcU32) pro
+        match X64FundedMulti3.Native.site ir targets.multi3 targets.frameBias memStart pc tgtPc.toNat with
+        | some (q,d) =>
+          if shareMulti3 then
+            let (st, tid) := st.stubFor (.multi3 tgtPc q d)
+            st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) tid
+          else
+            st.withCb fun b =>
+              let bs := X64FundedMulti3.Native.guardedBytes q (Int32.ofInt targets.frameBias) d
+              emitCallFixup (emitMov32ri (emitX64List b bs) rcx pcU32) pro
+        | none => st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) pro
     else
       st.withCb fun b =>
         let b := emitMov32ri b rcx pcU32
@@ -2020,6 +2029,10 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invert
         s := s.withCb fun b =>
           X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
             (s.targets.directProFor k.callee.toNat)
+      | .multi3 f q d =>
+        s := s.withCb fun b =>
+          emitJmpFixup (emitX64List b (X64FundedMulti3.Native.stubBytes q
+            (Int32.ofInt s.targets.frameBias) d)) (s.targets.directProFor f.toNat)
       | .callx step maxD textVaddr numSlots =>
         s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
     s := s.markTargetHere depthFault

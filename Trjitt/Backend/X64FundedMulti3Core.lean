@@ -106,13 +106,13 @@ inductive Tail where
   | early  -- add outer products first
   | late   -- add them last
   | swap   -- store r5, leaving the high half of the low-word multiply in r0
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, Hashable
 
 inductive Shape where
   | regs (bottom : Bool)
   | ptr (bottom : Bool) (tail : Tail)
   | spill
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, Hashable
 
 def Shape.bound : Shape → Nat
   | .regs _ => 43
@@ -308,21 +308,36 @@ def bodyBytes (q : Shape) (bias disp : Int32) : List Byte :=
     mov64mr rbp (bias + Int32.ofInt (4096 + q.second.toInt)) rdi ++ align ++
     alu64ri32 .sub r15 (Int32.ofInt q.bound) ++ mov32rr rax rsi ++ mov32rr rbx r9 ++
     mov64rr rdx rsi ++ shift64imm .shr rdx 32 ++ mov64rr rcx r9 ++ shift64imm .shr rcx 32 ++
-    imul64rr rdx rbx ++ imul64rr rcx rax ++ alu64rr .add rdx rcx ++ imul64rr rbx rax ++
-    alu64rr .cmp rdx rcx ++ adc64ri8 r15 0 ++ mov64rr rax rsi ++ mul64 r9 ++ mov32ri rcx 0 ++
-    alu64rr .cmp rax rbx ++ adc64ri8 rcx 0 ++ alu64rr .add r15 rcx ++ imul64rr r9 r8 ++
-    imul64rr r10 rsi ++ alu64rr .add r10 r9 ++ mov64rr rbx rdx ++ alu64rr .add rdx r10 ++ finish
+    imul64rr rdx rbx ++ imul64rr rcx rax ++ imul64rr rbx rax ++
+    alu64rr .add rdx rcx ++ adc64ri8 r15 0 ++ mov64rr rax rsi ++ mul64 r9 ++
+    (match q with
+      | .ptr .. => alu64rr .cmp rax rbx ++ adc64ri8 r15 0
+      | _ => mov32ri rcx 0 ++ alu64rr .cmp rax rbx ++ adc64ri8 rcx 0 ++ alu64rr .add r15 rcx) ++
+    imul64rr r9 r8 ++ imul64rr r10 rsi ++ alu64rr .add r10 r9 ++
+    (match q with | .ptr _ .swap => mov64rr rbx rdx | _ => []) ++
+    alu64rr .add rdx r10 ++ finish
 
-/-- Guards have fixed local displacements. They change only RAX and flags.
-    All failures branch to the immediately following ordinary direct call. -/
-def guards (q : Shape) (disp : Int32) (hot : Nat) : List Byte :=
+/-- A forward branch over an already encoded suffix. -/
+def guardJcc (cc : X64Cond) (n : Nat) : List Byte :=
+  if n < 128 then jccRel8 cc (Int8.ofInt n) else jccRel32 cc (Int32.ofInt n)
+
+/-- A shared CALL puts its return word in front of the caller header. -/
+def guardsAt (pushed : Bool) (q : Shape) (disp : Int32) (hot : Nat) : List Byte :=
   let ptr := if q.byReg then [] else
-    mov64rm rax rsp frameOffGuestR10 ++ alu64ri32 .add rax disp ++ alu64rr .cmp rax rdi ++
-    jccRel32 .ne (Int32.ofInt hot)
-  let depth := mov64rm rax rsp frameOffCallDepth ++ alu64ri32 .cmp rax 63 ++
-    jccRel32 .ae (Int32.ofInt (ptr.length + hot))
+    mov64rm rax rsp (if pushed then 40 else frameOffGuestR10) ++
+    alu64ri32 .add rax disp ++ alu64rr .cmp rax rdi ++ guardJcc .ne hot
+  let depth := mov64rm rax rsp (if pushed then 48 else frameOffCallDepth) ++
+    alu64ri32 .cmp rax 63 ++ guardJcc .ae (ptr.length + hot)
   alu64ri32 .cmp r15 (Int32.ofInt q.bound) ++
-    jccRel32 .l (Int32.ofInt (depth.length + ptr.length + hot)) ++ depth ++ ptr
+    guardJcc .l (depth.length + ptr.length + hot) ++ depth ++ ptr
+
+abbrev guards := guardsAt false
+
+/-- The miss goes to the following rel32 tail jump with the caller PC still
+    in ECX. A hit returns without allocating a guest frame. -/
+def stubBytes (q : Shape) (bias disp : Int32) : List Byte :=
+  let hot := bodyBytes q bias disp ++ ret
+  guardsAt true q disp hot.length ++ hot
 
 /-- Hot bytes skip the ten-byte slow path (MOV ecx, pc and CALL rel32).
     No relaxable fixup lies inside this span. -/

@@ -255,6 +255,90 @@ theorem costs_callxStub (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : 
     intro b₀ n b ok t h; exact h.step (costs_targetCheck b ok t).le
   unfold emitX64CallxStub; dsimp only; split <;> exact Costs.mono inferInstance (by decide)
 
+private theorem encodeMemRM_len_le6 (reg : Nat) (base : X64Reg) (disp : Int32) :
+    (encodeMemRM reg base disp).length ≤ 6 := by
+  unfold encodeMemRM
+  have hle4 : (le32i disp).length = 4 := by simp [le32i, le32]
+  dsimp only
+  split
+  · split
+    · simp
+    · simp
+  · split
+    · split <;> simp
+    · split <;> simp [hle4]
+
+open X64FundedMulti3 X64FundedMulti3.Native
+
+private theorem guard_bound (q : Shape) (d : Int32) (n : Nat) :
+    (guardsAt true q d n).length ≤ 64 := by
+  have jcc (cc : X64Cond) (k : Nat) : (guardJcc cc k).length ≤ 6 := by
+    unfold guardJcc; split
+    · exact (by decide : 2 ≤ 6)
+    · exact Nat.le_refl 6
+  have ri (op : X64AluOp) (r : X64Reg) (v : Int32) : (alu64ri32 op r v).length ≤ 7 := by
+    unfold alu64ri32; split
+    · exact (by decide : 4 ≤ 7)
+    · exact Nat.le_refl 7
+  let ptr := if q.byReg then [] else
+    mov64rm rax rsp 40 ++ alu64ri32 .add rax d ++ alu64rr .cmp rax rdi ++ guardJcc .ne n
+  let dep := mov64rm rax rsp 48 ++ alu64ri32 .cmp rax 63 ++ guardJcc .ae (ptr.length+n)
+  have hp : ptr.length ≤ 21 := by
+    unfold ptr; split
+    · exact Nat.zero_le _
+    simp only [List.length_append]
+    exact Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (Nat.le_refl 5) (ri ..))
+      (Nat.le_refl 3)) (jcc ..)
+  have he : dep.length ≤ 15 := by
+    simp only [dep, List.length_append]
+    exact Nat.add_le_add (Nat.add_le_add (Nat.le_refl 5) (Nat.le_refl 4)) (jcc ..)
+  change (alu64ri32 .cmp r15 (Int32.ofInt q.bound) ++
+    guardJcc .l (dep.length+ptr.length+n) ++ dep ++ ptr).length ≤ 64
+  rw [List.length_append,List.length_append,List.length_append]
+  exact Nat.le_trans (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add (ri ..) (jcc ..)) he) hp) (by decide)
+
+/-- Leave dynamic displacements symbolic. Count register instruction lengths
+    before arithmetic, including the optional four moves to align inputs. -/
+private theorem body_bound (q : Shape) (bias d : Int32) :
+    (bodyBytes q bias d).length ≤ 192 := by
+  have mr (r : X64Reg) (v : Int32) : (mov64mr rbp v r).length ≤ 8 := by
+    simp only [mov64mr, List.length_append, List.length_cons, List.length_nil]
+    have := encodeMemRM_len_le6 r.val rbp v
+    omega
+  have e1 := mr (if q.byReg then rsi else r8) (bias + Int32.ofInt (4096 + q.first.toInt))
+  have e2 := mr rdi (bias + Int32.ofInt (4096 + q.second.toInt))
+  have e3 := mr rax (bias + d)
+  have e4 := mr rdx (bias + d + 8)
+  have e5 := mr rcx (bias + 4088)
+  have m (x y) : (mov64rr x y).length = 3 := rfl
+  have a (op x y) : (alu64rr op x y).length = 3 := rfl
+  have h (x y) : (imul64rr x y).length = 4 := rfl
+  have u (x) : (adc64ri8 x 0).length = 4 := rfl
+  have z (x) : (shift64imm .shr x 32).length = 4 := rfl
+  have v : (mul64 r9).length = 3 := rfl
+  have m0 : (mov32ri rcx 0).length = 5 := rfl
+  have m1 : (mov32rr rax rsi).length = 2 := rfl
+  have m2 : (mov32rr rbx r9).length = 3 := rfl
+  have b : (alu64ri32 .sub r15 (Int32.ofInt q.bound)).length = 4 := by cases q <;> rfl
+  have align : (if q.byReg then mov64rr r10 r9 ++ mov64rr r9 r8 ++ mov64rr r8 rsi ++ mov64rr rsi rdi
+      else []).length ≤ 12 := by split <;> exact Nat.le_of_ble_eq_true rfl
+  cases q
+  case' ptr _ t => cases t
+  all_goals
+    unfold bodyBytes
+    dsimp only
+    simp only [List.length_append, List.length_nil,m,a,h,u,z,v,m0,m1,m2,b]
+    omega
+
+private theorem stub_size (q : Shape) (bias d : Int32) :
+    (stubBytes q bias d).length ≤ 512 := by
+  unfold stubBytes
+  dsimp only
+  rw [List.length_append]
+  refine Nat.le_trans (Nat.add_le_add (guard_bound ..) ?_) (by decide : 64 + 193 ≤ 512)
+  rw [List.length_append]
+  exact Nat.add_le_add (body_bound ..) (Nat.le_refl 1)
+
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :
     Grown 1920 st (sharedNext ir inp key tid st) ∧ (sharedNext ir inp key tid st).coldRawPool = st.coldRawPool := by
@@ -279,6 +363,14 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
     exact (pooled hm (grown_codeP _ _
       ⟨X64MemCall.memCall_size_le s.cb k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
         (s.targets.directProFor k.callee.toNat)⟩)).imp (fun h => h.mono (by decide)) id
+  | multi3 f q d =>
+    let bs := X64FundedMulti3.Native.stubBytes q (Int32.ofInt s.targets.frameBias) d
+    have hb : Costs s.cb (emitX64List s.cb bs) 512 := by
+      constructor
+      rw [emitX64List_bytes,CodeBuf.pushBytes_size,List.length_map]
+      exact Nat.add_le_add_left (stub_size ..) _
+    have hj := @costs_jmpFixup s.cb 512 (emitX64List s.cb bs) (s.targets.directProFor f.toNat) hb
+    exact (pooled hm (grown_codeP _ _ hj)).imp (fun h => h.mono (by decide)) id
   | callx step maxD tv ns =>
     exact (pooled hm (grown_codeP _ _ (costs_callxStub s.cb step maxD tv ns s.targets))).imp (fun h => h.mono (by decide)) id
 

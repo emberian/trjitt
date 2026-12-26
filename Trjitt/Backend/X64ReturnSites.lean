@@ -9,7 +9,7 @@ import Trjitt.Backend.X64ColdMidCalls
 import Trjitt.Backend.X64FrontImage
 import Trjitt.Backend.X64ColdMidCompiled
 import Trjitt.Backend.X64MemCallSim
-import Trjitt.Backend.X64FundedMulti3Sim
+import Trjitt.Backend.X64FundedSharedStub
 import Trjitt.Backend.X64WinStubs
 
 /-!
@@ -335,6 +335,7 @@ private theorem prefix_layout (h : DriverFits ir plan) (bs : List Byte) (pc pid 
     Nat.add_zero] at eO
   exact eO.symm
 
+set_option maxHeartbeats 2200000 in
 /-- **A direct call at the end of its block**, with optional memory-wrapper specialization
     (`memStart = some start` in hot blocks, `none` in cold OOC copies). -/
 theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
@@ -396,6 +397,99 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
   | some start =>
     cases hca : X64MemCall.callAt ir start st.vm.pc with
     | none =>
+      by_cases use : ∃ q d, X64FundedMulti3.Native.site ir (X64FundedMulti3.Native.targets ir)
+          (x64FrameBias ir plan.cfg) (some start) st.vm.pc t.toNat = some (q,d) ∧ shareMulti3 = true
+      · obtain ⟨q,d,pick,share⟩ := use
+        let key := SharedStub.multi3 t q d
+        have pick' : X64FundedMulti3.Native.site ir (drvTargets ir (drvInp plan)).multi3
+            (drvTargets ir (drvInp plan)).frameBias (some start) st.vm.pc t.toNat = some (q,d) := pick
+        have eS : slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s (some start) =
+            (s.stubFor key).1.withCb fun b =>
+              emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32) (s.stubFor key).2 := by
+          unfold slotOut; rw [hop]; unfold emitX64Op
+          rw [hT]
+          simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
+            Option.bind_some, hca, pick', share]
+          <;> rfl
+        have hstubKnown : (s.stubFor key).1.sharedStubs[key]? =
+            some (s.stubFor key).2 := by
+          unfold EmitState.stubFor; split
+          · assumption
+          · exact Std.HashMap.getElem?_insert_self
+        have htkHot' : TasksLe (s.stubFor key).1 (sHot ir (drvInp plan)) := by
+          have h1 := htkHot start rfl
+          rw [eS] at h1
+          exact (Walk.tasks (B := 0) (s := (s.stubFor key).1)
+            (t := (s.stubFor key).1.withCb _)).trans h1
+        have hkHot : (sHot ir (drvInp plan)).sharedStubs[key]? =
+            some (s.stubFor key).2 :=
+          htkHot'.shared _ _ hstubKnown
+        have hkMid : (sMid ir (drvInp plan)).1.sharedStubs[key]? =
+            some (s.stubFor key).2 :=
+          (hot_end_tasks_mid ir plan).shared _ _ hkHot
+        let tid := (s.stubFor key).2
+        obtain ⟨u, U⟩ := compiled_sharedAt h hkMid
+        have hL_u := U.label
+        have ev : sharedNext ir (drvInp plan) key tid u = (u.markTargetHere tid).withCb fun b =>
+            emitJmpFixup (emitX64List b (X64FundedMulti3.Native.stubBytes q
+              (Int32.ofInt u.targets.frameBias) d)) (u.targets.directProFor t.toNat) := by
+          unfold sharedNext key; dsimp only; rw [markTargetHere_targets]
+        rw [ev, X64LayoutProofs.withCb_cb, markTargetHere_cb, U.targets] at hL_u
+        obtain ⟨D1, D2⟩ := compiled_depthPad h
+        obtain ⟨hproI, hpidIn, hfall, hpidLt, hpidVal⟩ := compiled_directPro h hs hidx hpid (hpro0 idx hidx (by rw [hpid]; simp))
+        rw [hcfg] at hproI hfall
+        rw [hsp] at hfall hproI
+        let pro := (drvTargets ir (drvInp plan)).directProFor t.toNat
+        have E := X64FundedSharedStub.emits u.cb
+          (X64FundedMulti3.Native.stubBytes q (Int32.ofInt (x64FrameBias ir plan.cfg)) d) pro
+        obtain ⟨hmemI,-⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+          (ptid := (mkFixedTargets ir.numSlots).pcTable) E hL_u.wf (wf_compiled h) hL_u.ext
+          (fun opc x hx => by
+            have he : x = pro := by
+              simp only [List.mem_cons, reduceCtorEq, List.not_mem_nil, or_false, false_or,
+                Item.rel.injEq] at hx
+              exact hx.2
+            rw [he]; exact ⟨hpidLt,hpidVal⟩)
+        have hstubAt : land ir plan tid = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 u.cb.bytes.size := by
+          unfold land landing; rw [hL_u.offset]
+        rw [← hstubAt] at hmemI
+        have hstubIn : land ir plan tid < (compileX64 ir plan).code.size := by
+          unfold land landing; exact hL_u.inside
+        -- Call-site emission
+        have hExtSite : X64Ext (emitCallFixup (emitMov32ri s.cb rcx st.vm.pc.toUInt32) tid) (compileX64CodeBuf ir plan).1 := by
+          rw [eS, X64LayoutProofs.withCb_cb, X64DriverWalk.stubFor_cb] at ext; exact ext
+        have hSiteE := callSite_emits s.cb st.vm.pc.toUInt32 tid 0
+        simp only [beq_self_eq_true, ↓reduceIte] at hSiteE
+        obtain ⟨hSiteI, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+          (ptid := (mkFixedTargets ir.numSlots).pcTable) hSiteE hw (wf_compiled h) hExtSite (fun opc x hx => by
+            have : x = tid := by
+              simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, List.mem_cons,
+                reduceCtorEq, List.not_mem_nil, or_false, false_or, Item.rel.injEq] at hx
+              exact hx.2
+            rw [this]; exact ⟨hL_u.lt, hL_u.valid.1⟩)
+        have eOff : offAt ir plan (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s (some start)) =
+            offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid) := by
+          rw [eS, offAt, X64LayoutProofs.withCb_cb, X64DriverWalk.stubFor_cb]; exact eO
+        obtain ⟨eR, RR, hre⟩ := hret
+        rw [eOff] at hre
+        have hkR : offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid) < (compileX64 ir plan).code.size := by
+          rw [← eOff]; exact hin
+        have hret' : RetAt ir plan a.codeBase (st.vm.pc + 1)
+            (a.codeBase.add (offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid))) := ⟨eR, RR, hre⟩
+        have hth' : ThunkAt ir plan a.codeBase (.direct (FrameSaves.count (FrameSaves.codeAt (FrameSaves.frameSaves ir) t.toNat)) (st.vm.pc + 1))
+            (a.codeBase.add (offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid))) :=
+          ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx), direct_site hop⟩
+        have hLive := X64FundedSharedStub.call_run (arch := arch) (a := a) (ir := ir) (sys := sys)
+          (vmE := vmE) (bias := x64FrameBias ir plan.cfg) (ret := RetAt ir plan a.codeBase)
+          (thunk := ThunkAt ir plan a.codeBase) (img := (compileX64 ir plan).code) (off := land ir plan)
+          (st := st) (vm0 := vm0) (kS := offAt ir plan s) (first := start) (s0 := ms.1)
+          (pc32 := st.vm.pc.toUInt32) (stub := tid) (pro := pro) (β := β)
+          hwf hroom himg h.image hir.operands (fun hb => (hcov hb).1) hFInv hstk.1 hFpos
+          hop hok pick hv hfund hcu hpc hcold (toUInt32_toNat_of_lt (by omega)).symm hL
+          hSiteI hstubIn hmemI hproI D1 hpidIn D2 hkR hret' hth' (testedEpi_compiled h)
+        unfold pro at hLive
+        rw [hfall,← eOff] at hLive
+        exact hLive
       let bs := X64FundedMulti3.Native.siteBytes ir (X64FundedMulti3.Native.targets ir)
         (x64FrameBias ir plan.cfg) (some start) st.vm.pc t.toNat
       let mid := s.withCb (fun b => emitX64List b bs)
@@ -407,7 +501,20 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
         rw [hT]
         simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
           Option.bind_some, hca]
-        unfold last pid; rw [hT]; rfl
+        unfold last pid mid bs X64FundedMulti3.Native.siteBytes
+        rw [hT]
+        have e₁ : (drvTargets ir (drvInp plan)).multi3 = X64FundedMulti3.Native.targets ir := rfl
+        have e₂ : (drvTargets ir (drvInp plan)).frameBias = x64FrameBias ir plan.cfg := rfl
+        rw [e₁, e₂]
+        cases pick : X64FundedMulti3.Native.site ir (X64FundedMulti3.Native.targets ir)
+            (x64FrameBias ir plan.cfg) (some start) st.vm.pc t.toNat with
+        | none => rfl
+        | some z =>
+          obtain ⟨q,d⟩ := z
+          have no : ¬ shareMulti3 = true := fun he => use ⟨q,d,pick,he⟩
+          dsimp only
+          rw [ite_eq_right no]
+          rfl
       have eCall : slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu mid = last := by
         unfold slotOut; rw [hop]; unfold emitX64Op
         rw [hT']

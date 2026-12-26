@@ -735,7 +735,7 @@ theorem body_exec {g : Gprs} {r : Regs} {bias d : Int32} {x : State}
 open Trjitt.Tactics Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps
 open Trjitt.Backend.X64RunKit Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64Adequacy
-open X64FundedMulti3.Native (Scratch)
+open X64FundedMulti3.Native (Scratch guardJcc)
 open_private Trjitt.Backend.X64FundedMulti3.Native.Here
   Trjitt.Backend.X64FundedMulti3.Native.Here.mk
   Trjitt.Backend.X64FundedMulti3.Native.Here.branch
@@ -748,12 +748,12 @@ open_private Trjitt.Backend.X64FundedMulti3.Native.Here
 def countReg (q : Shape) := if q.byReg then r8 else r9
 
 def guards (q : Shape) (d : Int32) (hot : Nat) : List Byte :=
-  let ptr := if q.byReg then [] else ptrBytes d hot
-  let dep := depBytes (ptr.length + hot)
+  let ptr := if q.byReg then [] else ptrBytes false d hot
+  let dep := depBytes false (ptr.length + hot)
   let budget := alu64ri32 .cmp r15 (Int32.ofInt q.bound) ++
-    (jccRel32 .l (Int32.ofInt (dep.length + (ptr.length + hot))) ++ (dep ++ ptr))
+    (guardJcc .l (dep.length + (ptr.length + hot)) ++ (dep ++ ptr))
   alu64ri32 .cmp (countReg q) 128 ++
-    (jccRel32 .ae (Int32.ofInt (budget.length + hot)) ++ budget)
+    (guardJcc .ae (budget.length + hot) ++ budget)
 
 def guardedBytes (q : Shape) (bias d : Int32) :=
   let hot := bodyBytes q bias d ++ jmpRel8 10
@@ -801,8 +801,8 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
     (hs : (guards q d hot.length ++ hot).length < 2^31) :
     ExecReach p s fun t => Scratch s t endIp ∨
       (Passed q s.cpu.gpr depth fp d ∧ Scratch s t (s.cpu.rip.add (guards q d hot.length).length)) := by
-  let ptr := if q.byReg then [] else ptrBytes d hot.length
-  let dep := depBytes (ptr.length + hot.length)
+  let ptr := if q.byReg then [] else ptrBytes false d hot.length
+  let dep := depBytes false (ptr.length + hot.length)
   let ip := s.cpu.rip.add (guards q d hot.length).length
   have hei : ip.add hot.length = endIp := by
     rw [List.length_append] at he
@@ -810,10 +810,10 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
   have h : Here p s s endIp s.cpu.gpr (guards q d hot.length ++ hot) :=
     mk ⟨rfl,rfl,rfl,ht,rfl,rfl,rfl,rfl⟩ code he hc hs
   let budget := alu64ri32 .cmp r15 (Int32.ofInt q.bound) ++
-    (jccRel32 .l (Int32.ofInt (dep.length + (ptr.length + hot.length))) ++ (dep ++ ptr))
+    (guardJcc .l (dep.length + (ptr.length + hot.length)) ++ (dep ++ ptr))
   change Here _ _ _ _ _ ((alu64ri32 .cmp (countReg q) 128 ++
-    (jccRel32 .ae (Int32.ofInt (budget.length + hot.length)) ++ budget)) ++ hot) at h
-  rw [List.append_assoc,List.append_assoc,← Int.natCast_add,← List.length_append] at h
+    (guardJcc .ae (budget.length + hot.length) ++ budget)) ++ hot) at h
+  rw [List.append_assoc,List.append_assoc,← List.length_append] at h
   refine (branch h (flag_cmp64ri p .ge (by decide) 128
      (x := UInt64.ofBitVec (s.cpu.gpr.get (countReg q))) rfl)).trans ?_
   rintro y (⟨_,hy⟩ | ⟨hb,hy⟩)
@@ -822,7 +822,7 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
     exact UInt64.lt_iff_toNat_lt.mp (UInt64.not_le.mp (of_decide_eq_false hb))
   unfold budget at hy
   rw [List.append_assoc,List.append_assoc,List.append_assoc,
-    ← Int.natCast_add,← Int.natCast_add,← List.length_append,← List.length_append] at hy
+    ← List.length_append,← List.length_append] at hy
   refine (branch hy (flag_cmp64ri p .slt (by decide) _ (x := UInt64.ofBitVec s.cpu.gpr.r15) rfl)).trans ?_
   rintro t (⟨_, ht'⟩ | ⟨hcu, ht'⟩)
   · exact .refl (.inl ⟨s.cpu.gpr.rax, ht'⟩)

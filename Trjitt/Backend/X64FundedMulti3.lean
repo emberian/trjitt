@@ -392,6 +392,33 @@ def cmpAdd (p : Profile) (x y dst : X64Reg) : Code p where
     rw [he] at e
     exact e
 
+/-- Produce the cross carry directly from ADD. The low product must be
+    formed first because IMUL overwrites CF. -/
+def crossAdd (p : Profile) : Code p where
+  bytes := alu64rr .add rdx rcx ++ adc64ri8 r15 0
+  count := 2
+  run g := (g.set rdx (g.rdx + g.rcx)).set r15
+    (g.r15 + flag (decide (g.rdx + g.rcx < g.rcx)))
+  exec s ht hb := by
+    refine ExecSteps.trans (n1 := 1) (n2 := 1)
+      (Trjitt.Backend.X64IsaLemmas.step_add64rr_cf p s rdx rcx ht hb.append_left) ?_
+    intro t h
+    have cf : t.cpu.rflags.cf = decide (s.cpu.gpr.rdx + s.cpu.gpr.rcx < s.cpu.gpr.rcx) := by
+      rw [h.flags]
+      change decide (2^64 ≤ s.cpu.gpr.rdx.toNat + s.cpu.gpr.rcx.toNat) = _
+      apply Bool.eq_iff_iff.mpr
+      simp only [decide_eq_true_eq, BitVec.lt_def, BitVec.toNat_add]
+      omega
+    refine (step_adc64ri8 p t r15 0 h.base.tf_false
+      (by rw [h.base.rip_eq]; exact h.base.bytesAt hb.append_right)).mono ?_
+    intro u hu
+    have e := h.base.trans hu
+    rw [h.base.rip_eq, addr_add_add, h.base.gprs_eq, cf,
+        show (0 : Int8).toBitVec.signExtend 64 = 0#64 from rfl, BitVec.add_zero] at e
+    have he (b : Bool) : (if b then 1#64 else 0#64) = flag b := by cases b <;> rfl
+    rw [he] at e
+    exact e
+
 private def alignArgs (p : Profile) (q : Shape) : Code p :=
   if q.byReg then
     regsCode [iMov64rr p r10 r9, iMov64rr p r9 r8, iMov64rr p r8 rsi, iMov64rr p rsi rdi]
@@ -407,20 +434,28 @@ private def crosses (p : Profile) (q : Shape) : Code p :=
     iMov64rr p rdx rsi, iShift64imm p .shr rdx 32,
     iMov64rr p rcx r9, iShift64imm p .shr rcx 32,
     iImul64rr p rdx rbx, iImul64rr p rcx rax,
-    iAlu64rr p .add (by decide) rdx rcx, iImul64rr p rbx rax]
+    iImul64rr p rbx rax]
     (by intro; exact ⟨trivial,trivial,trivial,trivial,trivial,trivial,
-      trivial,trivial,trivial,trivial,trivial,trivial⟩)
+      trivial,trivial,trivial,trivial,trivial⟩)
 
 private def wide (p : Profile) : Code p :=
-  regsCode [iMov64rr p rax rsi, iMul64 p r9, iMov32ri p rcx 0]
-    (by intro; exact ⟨trivial,trivial,trivial,trivial⟩)
+  regsCode [iMov64rr p rax rsi, iMul64 p r9]
+    (by intro; exact ⟨trivial,trivial,trivial⟩)
 
-private def combine (p : Profile) : Code p :=
-  regsCode [
-    iAlu64rr p .add (by decide) r15 rcx, iImul64rr p r9 r8,
-    iImul64rr p r10 rsi, iAlu64rr p .add (by decide) r10 r9,
-    iMov64rr p rbx rdx, iAlu64rr p .add (by decide) rdx r10]
-    (by intro; exact ⟨trivial,trivial,trivial,trivial,trivial,trivial,trivial⟩)
+/-- Pointer returns never expose the second carry as a separate word. -/
+private def lowPay (p : Profile) : Shape → Code p
+  | .ptr .. => cmpAdd p rax rbx r15
+  | _ => (regsCode [iMov32ri p rcx 0] (by intro; exact ⟨trivial,trivial⟩)).thenDo <|
+      (cmpAdd p rax rbx rcx).thenDo <|
+        regsCode [iAlu64rr p .add (by decide) r15 rcx] (by intro; exact ⟨trivial,trivial⟩)
+
+private def combine (p : Profile) (q : Shape) : Code p :=
+  (regsCode [iImul64rr p r9 r8, iImul64rr p r10 rsi, iAlu64rr p .add (by decide) r10 r9]
+    (by intro; exact ⟨trivial,trivial,trivial,trivial⟩)).thenDo <|
+  (match q with
+    | .ptr _ .swap => regsCode [iMov64rr p rbx rdx] (by intro; exact ⟨trivial,trivial⟩)
+    | _ => regsCode [] (by intro; trivial)).thenDo <|
+  regsCode [iAlu64rr p .add (by decide) rdx r10] (by intro; exact ⟨trivial,trivial⟩)
 
 private def restore (p : Profile) : Shape → Code p
   | .regs _ => regsCode [
@@ -438,8 +473,8 @@ private def restore (p : Profile) : Shape → Code p
 /-- RAX and RDX hold the full result for output stores. R15 starts after
     the call debit. All six caller-visible registers are materialized. -/
 def kernel (p : Profile) (q : Shape) : Code p :=
-  (alignArgs p q).thenDo <| (crosses p q).thenDo <| (cmpAdd p rdx rcx r15).thenDo <|
-  (wide p).thenDo <| (cmpAdd p rax rbx rcx).thenDo <| (combine p).thenDo (restore p q)
+  (alignArgs p q).thenDo <| (crosses p q).thenDo <| (crossAdd p).thenDo <|
+  (wide p).thenDo <| (lowPay p q).thenDo <| (combine p q).thenDo (restore p q)
 
 def pin (g : Gprs) (r : Regs) : Gprs :=
   { g with rbx := r.r0.toBitVec, rdi := r.r1.toBitVec, rsi := r.r2.toBitVec,
@@ -561,13 +596,14 @@ private def wideDone (q : Shape) (g : Gprs) (r : Regs) : Gprs :=
     rax := (product a b).setWidth 64
     rbx := loZ b.toBitVec * loZ a.toBitVec
     rdx := (product a b).extractLsb' 64 64
-    rcx := 0#64
+    rcx := (b.toBitVec >>> 32) * loZ a.toBitVec
     r15 := g.r15 - (Int32.ofInt q.bound).toBitVec.signExtend 64 + cFlag a b }
 
+set_option maxHeartbeats 1500000 in
 private theorem to_mid (p : Profile) (q : Shape) (g : Gprs) (r : Regs) :
     (kernel p q).run (pin g r) = (restore p q).run (mid q g r) := by
   have h0 : (alignArgs p q).run (pin g r) = normalized q g r := by cases q <;> rfl
-  have h1 : (wide p).run ((cmpAdd p rdx rcx r15).run ((crosses p q).run (normalized q g r))) =
+  have h1 : (wide p).run ((crossAdd p).run ((crosses p q).run (normalized q g r))) =
       wideDone q g r := by
     have hcross : (crosses p q).run (normalized q g r) =
         let a := (argA q r).toBitVec
@@ -577,22 +613,33 @@ private theorem to_mid (p : Profile) (q : Shape) (g : Gprs) (r : Regs) :
         { normalized q g r with
           rax := loZ a
           rbx := loZ b * loZ a
-          rdx := y + x
+          rdx := y
           rcx := x
           r15 := g.r15 - (Int32.ofInt q.bound).toBitVec.signExtend 64 } := by
       simp only [crosses, regsCode, RegInsn.run_cons, RegInsn.run_nil, iMov64rr, iMov32rr, iImul64rr,
-        iAlu64rr, iAlu64ri, iShift64imm, RegInsn.set1, Gprs.set, Gprs.get, rax, rbx, rcx, rdx,
+        iAlu64ri, iShift64imm, RegInsn.set1, Gprs.set, Gprs.get, rax, rbx, rcx, rdx,
         rsi, r9, r15, evalX64Shift, evalX64Alu]
       rfl
     rw [hcross]
     rfl
-  have h2 : (cmpAdd p rax rbx rcx).run (wideDone q g r) =
-      { wideDone q g r with rcx := dFlag (argA q r) (argB q r) } := by
-    change (wideDone q g r).set rcx (0#64 + dFlag (argA q r) (argB q r)) = _
-    rw [BitVec.zero_add]
-    rfl
-  simp only [kernel, Code.thenDo, h0, h1, h2]
-  rfl
+  simp only [kernel, Code.thenDo, h0, h1]
+  have h2 : ∀ z : Shape, (lowPay p z).run (wideDone q g r) =
+      let w := wideDone q g r
+      let v := dFlag (argA q r) (argB q r)
+      match z with
+      | .ptr .. => { w with r15 := w.r15 + v }
+      | _ => { w with r15 := w.r15 + v, rcx := v } := by
+    intro z
+    have eq (w : Gprs) (v : BitVec 64) :
+        ({ w with r15 := w.r15 + (0#64 + v), rcx := 0#64 + v } : Gprs) =
+        { w with r15 := w.r15 + v, rcx := v } := by rw [BitVec.zero_add]
+    cases z with
+    | ptr _ _ => rfl
+    | regs _ | spill => exact eq (wideDone q g r) (dFlag (argA q r) (argB q r))
+  rw [h2]
+  cases q with
+  | ptr b t => cases t <;> rfl
+  | regs _ | spill => rfl
 
 def result (q : Shape) (g : Gprs) (r : Regs) : Gprs :=
   let a := argA q r
@@ -886,8 +933,10 @@ set_option maxHeartbeats 2000000 in
 /-- The sequence checked by the processor model is the body the emitter appends. -/
 theorem bodyBytes_eq (p : Profile) (q : Shape) (bias disp : Int32) :
     bodyBytes q bias disp = (stores p q bias disp).bytes := by
-  cases q <;> dsimp only [bodyBytes, stores, Block.bytes, kernel, alignArgs, crosses, wide, combine,
-    restore, cmpAdd, Code.thenDo, regsCode, RegInsn.bytes, Shape.byReg, Bool.false_eq_true,
+  cases q
+  case' ptr b t => cases t
+  all_goals dsimp only [bodyBytes, stores, Block.bytes, kernel, alignArgs, crosses, wide, combine,
+    restore, cmpAdd, crossAdd, lowPay, Code.thenDo, regsCode, RegInsn.bytes, Shape.byReg, Bool.false_eq_true,
     ↓reduceIte, iMov64rr, iMov32rr, iMov32ri, iAlu64rr, iAlu64ri, iImul64rr, iShift64imm, iMul64,
     RegInsn.set1, RegInsn.set2]
   all_goals simp only [Bool.false_eq_true, ↓reduceIte, List.append_nil, List.nil_append, ← List.append_assoc]

@@ -2,10 +2,11 @@
 import Trjitt.Backend.X64FundedMulti3Core
 import Trjitt.Backend.X64OpSimLatch
 import Trjitt.Backend.X64ExitPaths
+import Trjitt.Backend.X64CallKit
 
 /-! # Local control flow at a funded multiply
 
-Track the unexecuted suffix up to the cold MOV/CALL. A taken conditional branch
+Track the unexecuted suffix up to the cold transfer. A taken conditional branch
 reaches that exact address. No guard writes memory or a pinned register.
 -/
 
@@ -35,7 +36,7 @@ private theorem Here.drop (h : Here p s t endIp g (xs ++ ys))
     by rw [step.rip_eq]; exact step.bytesAt h.code.append_right,
     by rw [step.rip_eq, addr_add_add]; exact he, h.canon, by omega⟩
 
-private theorem Here.branch {cc : X64Cond} {bad : Bool}
+private theorem Here.near {cc : X64Cond} {bad : Bool}
     (h : Here p s t endIp g (xs ++ (jccRel32 cc (Int32.ofInt ys.length) ++ ys)))
     (test : FlagInsn p xs g cc bad) :
     ExecReach p t fun v => (bad = true ∧ StateAt s v endIp g) ∨
@@ -62,6 +63,43 @@ private theorem Here.branch {cc : X64Cond} {bad : Bool}
   cases bad with
   | true => exact .inl ⟨rfl, hb.kept.trans hv⟩
   | false => exact .inr ⟨rfl, hb.drop hv⟩
+
+private theorem Here.short {cc : X64Cond} {bad : Bool}
+    (h : Here p s t endIp g (xs ++ (jccRel8 cc (Int8.ofInt ys.length) ++ ys)))
+    (h8 : ys.length < 128) (test : FlagInsn p xs g cc bad) :
+    ExecReach p t fun v => (bad = true ∧ StateAt s v endIp g) ∨
+      (bad = false ∧ Here p s v endIp g ys) := by
+  refine (ExecReach.of_steps (test t h.kept.tf_false h.kept.gprs_eq h.code.append_left)).trans ?_
+  intro a ha
+  have hb := h.drop ha.base
+  have he := hb.dest
+  rw [List.length_append] at he
+  have e : (a.cpu.rip.add 2) + (Int8.ofInt (ys.length : Int)).toBitVec.signExtend 64 = endIp := by
+    rw [Trjitt.Backend.X64CallKit.rel8_small _ h8]
+    change (a.cpu.rip.add 2).add ys.length = _
+    rw [addr_add_add]
+    exact he
+  have hc : Addr.canonical p.feat.la57 ((a.cpu.rip.add 2) +
+      (Int8.ofInt (ys.length : Int)).toBitVec.signExtend 64) = true := e.symm ▸ hb.canon
+  refine (ExecReach.of_steps (step_jccRel8 p a cc (Int8.ofInt ys.length)
+    ha.base.tf_false (fun _ => hc) hb.code.append_left)).mono ?_
+  intro v hv
+  dsimp only at hv
+  rw [rflags_cond_rf_false, ha.flags, ha.base.gprs_eq, h.kept.gprs_eq, e] at hv
+  rw [h.kept.gprs_eq] at hb
+  cases bad with
+  | true => exact .inl ⟨rfl, hb.kept.trans hv⟩
+  | false => exact .inr ⟨rfl, hb.drop hv⟩
+
+private theorem Here.branch {cc : X64Cond} {bad : Bool}
+    (h : Here p s t endIp g (xs ++ (guardJcc cc ys.length ++ ys)))
+    (test : FlagInsn p xs g cc bad) :
+    ExecReach p t fun v => (bad = true ∧ StateAt s v endIp g) ∨
+      (bad = false ∧ Here p s v endIp g ys) := by
+  unfold guardJcc at h
+  split at h
+  · exact h.short (by assumption) test
+  · exact h.near test
 
 private theorem Here.load {d : Int32} {sp : HostSpan} {o : Nat} {x : BitVec 64}
     (h : Here p s t endIp g (mov64rm rax rsp d ++ ys))
@@ -98,12 +136,12 @@ def Passed (q : Shape) (g : Gprs) (depth : Nat) (fp : UInt64) (d : Int32) : Prop
   (q.bound : Int) ≤ g.r15.toInt ∧ depth < 63 ∧
     (q.byReg = false → g.rdi = fp.toBitVec + d.toBitVec.signExtend 64)
 
-private def ptrBytes (d : Int32) (n : Nat) : List Byte :=
-  mov64rm rax rsp frameOffGuestR10 ++ alu64ri32 .add rax d ++ alu64rr .cmp rax rdi ++
-    jccRel32 .ne (Int32.ofInt n)
+private def ptrBytes (pushed : Bool) (d : Int32) (n : Nat) : List Byte :=
+  mov64rm rax rsp (if pushed then 40 else frameOffGuestR10) ++ alu64ri32 .add rax d ++ alu64rr .cmp rax rdi ++
+    guardJcc .ne n
 
-private def depBytes (n : Nat) : List Byte :=
-  mov64rm rax rsp frameOffCallDepth ++ alu64ri32 .cmp rax 63 ++ jccRel32 .ae (Int32.ofInt n)
+private def depBytes (pushed : Bool) (n : Nat) : List Byte :=
+  mov64rm rax rsp (if pushed then 48 else frameOffCallDepth) ++ alu64ri32 .cmp rax 63 ++ guardJcc .ae n
 
 private theorem Here.done {hot : List Byte} {x : BitVec 64} (h : Here p s t endIp (s.cpu.gpr.set rax x) hot)
     {ip : Addr} (he : ip.add hot.length = endIp) : Scratch s t ip := by
@@ -114,20 +152,22 @@ private theorem Here.done {hot : List Byte} {x : BitVec 64} (h : Here p s t endI
     simpa only [BitVec.add_sub_cancel] using hsub
   exact ⟨x, by rw [← e]; exact h.kept⟩
 
+variable {pushed : Bool}
+
 private theorem ptr_exec {hot : List Byte} {d : Int32} {x : BitVec 64}
     {sp : HostSpan} {o : Nat} {fp : UInt64} {ip : Addr}
-    (h : Here p s t endIp (s.cpu.gpr.set rax x) (ptrBytes d hot.length ++ hot))
+    (h : Here p s t endIp (s.cpu.gpr.set rax x) (ptrBytes pushed d hot.length ++ hot))
     (hac : s.cpu.rflags.ac = false) (hr : X86SpanPerm p.feat s sp .read)
-    (hin : o + 48 ≤ sp.len) (hea : s.cpu.gpr.get rsp = Addr.add sp.base o)
-    (hx : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 32) = fp.toBitVec)
+    (hin : o + (if pushed then 56 else 48) ≤ sp.len) (hea : s.cpu.gpr.get rsp = Addr.add sp.base o)
+    (hx : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) (if pushed then 40 else 32)) = fp.toBitVec)
     (he : ip.add hot.length = endIp) :
     ExecReach p t fun v => Scratch s v endIp ∨
       (s.cpu.gpr.rdi = fp.toBitVec + d.toBitVec.signExtend 64 ∧ Scratch s v ip) := by
   simp only [ptrBytes, List.append_assoc] at h
   rw [hea, addr_add_add] at hx
-  refine (h.load hac hr (by omega : o + 32 + 8 ≤ sp.len) ?_ hx).trans ?_
+  refine (h.load hac hr (by cases pushed <;> simp only [↓reduceIte, Bool.false_eq_true] at hin ⊢ <;> omega : o + (if pushed then 40 else 32) + 8 ≤ sp.len) ?_ hx).trans ?_
   · change s.cpu.gpr.get rsp + _ = _
-    rw [hea, ← addr_add_add]; rfl
+    rw [hea, ← addr_add_add]; cases pushed <;> rfl
   intro u hu
   refine hu.add.trans ?_
   intro w hw
@@ -145,29 +185,29 @@ private theorem ptr_exec {hot : List Byte} {d : Int32} {x : BitVec 64}
 theorem guards_exec {hot : List Byte} {q : Shape} {d : Int32} {sp : HostSpan} {o : Nat}
     {fp : UInt64} {depth : Nat}
     (ht : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
-    (hr : X86SpanPerm p.feat s sp .read) (hin : o + 48 ≤ sp.len)
+    (hr : X86SpanPerm p.feat s sp .read) (hin : o + (if pushed then 56 else 48) ≤ sp.len)
     (hea : s.cpu.gpr.get rsp = Addr.add sp.base o)
-    (hx : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 32) = fp.toBitVec)
-    (hd : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 40) = BitVec.ofNat 64 depth)
+    (hx : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) (if pushed then 40 else 32)) = fp.toBitVec)
+    (hd : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) (if pushed then 48 else 40)) = BitVec.ofNat 64 depth)
     (hdn : depth < 2^64)
-    (code : BytesAt p.feat s s.cpu.rip (guards q d hot.length ++ hot))
-    (he : s.cpu.rip.add (guards q d hot.length ++ hot).length = endIp)
+    (code : BytesAt p.feat s s.cpu.rip (guardsAt pushed q d hot.length ++ hot))
+    (he : s.cpu.rip.add (guardsAt pushed q d hot.length ++ hot).length = endIp)
     (hc : Addr.canonical p.feat.la57 endIp = true)
-    (hs : (guards q d hot.length ++ hot).length < 2^31) :
+    (hs : (guardsAt pushed q d hot.length ++ hot).length < 2^31) :
     ExecReach p s fun t => Scratch s t endIp ∨
-      (Passed q s.cpu.gpr depth fp d ∧ Scratch s t (s.cpu.rip.add (guards q d hot.length).length)) := by
-  let ptr := if q.byReg then [] else ptrBytes d hot.length
-  let dep := depBytes (ptr.length + hot.length)
-  let ip := s.cpu.rip.add (guards q d hot.length).length
+      (Passed q s.cpu.gpr depth fp d ∧ Scratch s t (s.cpu.rip.add (guardsAt pushed q d hot.length).length)) := by
+  let ptr := if q.byReg then [] else ptrBytes pushed d hot.length
+  let dep := depBytes pushed (ptr.length + hot.length)
+  let ip := s.cpu.rip.add (guardsAt pushed q d hot.length).length
   have hei : ip.add hot.length = endIp := by
     rw [List.length_append] at he
     exact (addr_add_add ..).trans he
-  have h : Here p s s endIp s.cpu.gpr (guards q d hot.length ++ hot) :=
+  have h : Here p s s endIp s.cpu.gpr (guardsAt pushed q d hot.length ++ hot) :=
     ⟨⟨rfl,rfl,rfl,ht,rfl,rfl,rfl,rfl⟩,code,he,hc,hs⟩
   change Here _ _ _ _ _ (alu64ri32 .cmp r15 (Int32.ofInt q.bound) ++
-    jccRel32 .l (Int32.ofInt (dep.length + ptr.length + hot.length)) ++ dep ++ ptr ++ hot) at h
+    guardJcc .l (dep.length + ptr.length + hot.length) ++ dep ++ ptr ++ hot) at h
   rw [List.append_assoc, List.append_assoc, List.append_assoc,
-    ← Int.natCast_add, ← Int.natCast_add, Nat.add_assoc, ← List.length_append, ← List.length_append] at h
+    Nat.add_assoc, ← List.length_append, ← List.length_append] at h
   refine (h.branch (flag_cmp64ri p .slt (by decide) _ (x := UInt64.ofBitVec s.cpu.gpr.r15) rfl)).trans ?_
   rintro t (⟨_, ht'⟩ | ⟨hcu, ht'⟩)
   · exact .refl (.inl ⟨s.cpu.gpr.rax, ht'⟩)
@@ -179,8 +219,8 @@ theorem guards_exec {hot : List Byte} {q : Shape} {d : Int32} {sp : HostSpan} {o
   rw [hea, addr_add_add] at hd
   unfold dep depBytes at ht'
   rw [List.append_assoc, List.append_assoc, ← List.length_append] at ht'
-  refine (ht'.load hac hr (by omega : o + 40 + 8 ≤ sp.len) ?_ hd).trans ?_
-  · rw [hea, ← addr_add_add]; rfl
+  refine (ht'.load hac hr (by cases pushed <;> simp only [↓reduceIte, Bool.false_eq_true] at hin ⊢ <;> omega : o + (if pushed then 48 else 40) + 8 ≤ sp.len) ?_ hd).trans ?_
+  · rw [hea, ← addr_add_add]; cases pushed <;> rfl
   intro u ha
   refine (ha.branch (flag_cmp64ri p .ge (by decide) 63 (x := UInt64.ofNat depth) rfl)).trans ?_
   rintro v (⟨_, hv⟩ | ⟨hlt, hv⟩)

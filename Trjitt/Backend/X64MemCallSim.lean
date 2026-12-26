@@ -335,7 +335,7 @@ private theorem tables_of_refW {s0 s : State} {p : Nat} (hwf : AbiWf a)
 /-- When the routine refuses and jumps to `off pro` while `dep + 1 ≥ maxCallDepth`, `proItems`
     branches to `depthFaultItems` and returns `.callDepthExceeded` with the caller `pc32`, or
     `.outOfCompute` when the meter is below 0. -/
-private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
+theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
     {pc32 pro fault tested ooc epi : UInt32} {step : Int32} {bE : CodeBuf} {β : Int}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
@@ -458,7 +458,7 @@ private theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
 set_option maxHeartbeats 600000 in
 /-- When the routine refuses and jumps to `off pro` while `dep + 1 < maxCallDepth`, `proItems`
     builds the callee frame and lands in `Live` at the callee's first slot. -/
-private theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 pro fault : UInt32} {β : Int}
+theorem refused_call_live {n kS kR q : Nat} {s0 sT sP : State} {t pc32 pro fault : UInt32} {β : Int}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31)

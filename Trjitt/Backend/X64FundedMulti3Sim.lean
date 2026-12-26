@@ -21,7 +21,7 @@ variable {p : Profile} {a : X64Abi} {img : ByteArray} {ir : PackedIrProg}
   {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {sys : SyscallHandler}
   {s t : State} {q : Shape} {d : Int32} {f : UInt32}
 
-private theorem scratch_live
+theorem scratch_live
     (h : Live p a img ir.version ir.cfg vmE bias ret thunk k st β s)
     (hs : Scratch s t (a.codeBase.add l)) :
     Live p a img ir.version ir.cfg vmE bias ret thunk l st β t := by
@@ -168,8 +168,22 @@ private theorem result_frame (q : Shape) (g : Gprs) (r : Regs) :
     (result q g r).get rsp = g.get rsp ∧ (result q g r).get rbp = g.get rbp := by
   simp only [result, pin, Gprs.get, rsp, rbp]; exact ⟨trivial,trivial⟩
 
-set_option maxHeartbeats 650000 in
-private theorem body_run
+/-- For a native CALL, the invariant is indexed at the caller's RSP, eight
+    bytes above the actual register. No instruction of the body uses RSP.
+    Inline emission takes the identity view. -/
+def frameView (sp : Addr) (s : State) : State :=
+  { s with cpu := { s.cpu with gpr := s.cpu.gpr.set rsp sp } }
+
+theorem boundary_view {sp : Addr} (h : X64Boundary (frameView sp s) st β) :
+    X64Boundary s st β := by
+  refine ⟨⟨h.1.1, h.1.2.1, fun i => ?_⟩, h.2⟩
+  have e := h.1.2.2 i
+  dsimp only [frameView] at e
+  have ne : ∀ j : Fin 10, rsp ≠ hostReg j := by decide
+  rwa [gprs_get_set_ne _ (ne i)] at e
+
+set_option maxHeartbeats 950000 in
+theorem body_run {sp : Addr}
     (hop : ir.getSlot st.vm.pc = .callImm f)
     (hok : (decide (f.toNat ≥ ir.numSlots) || ir.getSlot f.toNat == .empty) = false)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -183,13 +197,18 @@ private theorem body_run
     (cert : packedCert ir f.toNat q = true) (hel : eligible ir q bias d = true)
     (pass : Passed q s.cpu.gpr st.vm.frames.size (st.vm.getReg 10) d)
     (hc : CodeBuf.SliceAt img k ((bodyBytes q (Int32.ofInt bias) d).map byteToU8))
-    (h : Live p a img ir.version ir.cfg vmE bias ret thunk k st (β+1) s) :
-    ExecReach p s (Returned p a img ir vmE bias ret thunk sys st β
-      (k + (bodyBytes q (Int32.ofInt bias) d).length)) := by
+    (h : Live p a img ir.version ir.cfg vmE bias ret thunk k st (β+1) (frameView sp s)) :
+    ExecReach p s fun t =>
+      Returned p a img ir vmE bias ret thunk sys st β
+        (k + (bodyBytes q (Int32.ofInt bias) d).length) (frameView sp t) ∧
+      t.cpu.gpr.get rsp = s.cpu.gpr.get rsp ∧
+      ∀ j, j < a.stackSpan.len → t.proc.mm.mem.readByte (a.stackBase.add j) =
+        s.proc.mm.mem.readByte (a.stackBase.add j) := by
   simp only [eligible,Bool.and_eq_true,Bool.not_eq_true',beq_iff_eq,decide_eq_true_eq,
     Bool.or_eq_true] at hel
   obtain ⟨⟨⟨⟨⟨hb,hbum⟩,hgap⟩,hfs⟩,hmax⟩,hd⟩ := hel
-  obtain ⟨hB,hat,HL,hI⟩ := h
+  obtain ⟨hV,hat,HL,hI⟩ := h
+  have hB := boundary_view hV
   obtain ⟨hbump,o,hfp,ho,hs,hl⟩ := frame_window hbum hgap hfs hmax (hcov hbum)
     (hFInv hbum) hstk pass.2.1
   let r := inputs ir st f
@@ -224,23 +243,33 @@ private theorem body_run
   rw [bodyBytes_eq p] at hc ⊢
   have run := funded_exec p q (Int32.ofInt bias) d s s.cpu.gpr r hpin (by
     rw [hlog]
-    apply ready hI hw hfit hB.1.1 _ hat.1
-    · have he := hc.1; rw [List.length_map] at he; exact Nat.le_trans he himg
-    · rw [hat.1]; exact bytesAt_of_sliceAt_x64 hat.2 hc)
+    have hc' : BytesAt p.feat (frameView sp s) (frameView sp s).cpu.rip
+        (stores p q (Int32.ofInt bias) d).bytes := by
+      rw [hat.1]; exact bytesAt_of_sliceAt_x64 hat.2 hc
+    have rdy := ready (p := p) hI hw hfit hB.1.1 hc' hat.1 (by
+      have he := hc.1; rw [List.length_map] at he; exact Nat.le_trans he himg)
+    exact ⟨rdy.tf,rdy.ac,rdy.priv,rdy.code,rdy.writable,rdy.separate⟩)
   rw [hlog] at run
-  obtain ⟨hm,code⟩ := commit_inv (p := p) hI hw hfit himg hat.2
+  obtain ⟨hm,code,keep⟩ := commit_inv (p := p) hI hw hfit himg hat.2
   apply (ExecReach.of_steps run).mono
   intro u he
+  refine ⟨?_, by rw [he.gprs_eq]; exact (result_frame q _ r).1, ?_⟩
+  rotate_left
+  ·
+    intro j hj
+    rw [he.proc_eq]
+    exact keep j hj
   have hy := layout st.vm.mem ws
   refine ⟨n+1,resumeVm ir st f q out,by omega,path',rfl,rfl,rfl,hy.1,hy.2,
-    ⟨n+1,by omega,by omega,rfl⟩,resume_boundary out hB he.tf_false he.gprs_eq,
-    ⟨by rw [he.rip_eq,hat.1,addr_add_add],
-      loadedX64_of_same_mem_pkru code (by rw [he.proc_eq]) he.pkru_eq⟩,HL,?_⟩
-  exact hm.sameMem (by rw [he.proc_eq]) he.pkru_eq (by rw [he.gprs_eq]; exact (result_frame q _ r).1)
-    (by rw [he.gprs_eq]; exact (result_frame q _ r).2) (he.ac_eq.trans hm.inv.proc.ac) (he.df_eq.trans hm.df)
-    (by rw [he.thread_eq]; exact hm.inv.proc.shstk) rfl rfl (resume_fp out)
+    ⟨n+1,by omega,by omega,rfl⟩,resume_boundary out hV he.tf_false
+      (by dsimp only [frameView]; rw [he.gprs_eq]; rfl),
+    ⟨by change u.cpu.rip = _; rw [he.rip_eq,show s.cpu.rip = _ from hat.1,addr_add_add],
+      loadedX64_of_same_mem_pkru code (by dsimp only [frameView]; rw [he.proc_eq]; rfl) he.pkru_eq⟩,HL,?_⟩
+  exact hm.sameMem (by dsimp only [frameView]; rw [he.proc_eq]; rfl) he.pkru_eq (by rfl)
+    (by dsimp only [frameView]; rw [he.gprs_eq]; exact (result_frame q s.cpu.gpr r).2) (he.ac_eq.trans hm.inv.proc.ac) (he.df_eq.trans hm.df)
+    (by dsimp only [frameView]; rw [he.thread_eq]; exact hm.inv.proc.shstk) rfl rfl (resume_fp out)
 
-private theorem site_ok {first pc : Nat}
+theorem site_ok {first pc : Nat}
     (h : site ir (targets ir) bias (some first) pc f.toNat = some (q,d)) :
     packedCert ir f.toNat q = true ∧ eligible ir q bias d = true := by
   unfold site at h
@@ -298,9 +327,9 @@ theorem site_run {first : Nat}
     obtain ⟨HL,hI⟩ := h.2.2
     obtain ⟨o,ho,_,ho',_⟩ := hI.rsp
     have hdn : st.vm.frames.size < 2^64 := by have := hI.calls; omega
-    have guard := guards_exec (p := p) (q := q) (d := d) (hot := hot)
+    have guard := guards_exec (pushed := false) (p := p) (q := q) (d := d) (hot := hot)
       (endIp := a.codeBase.add l) h.1.1.1 hI.inv.proc.ac hI.env_ok.stack_read
-      (o := o) (by have := hI.topIn; omega) ho hI.inv.header.r10 hI.inv.header.depth hdn
+      (o := o) (by have := hI.topIn; change o + 48 ≤ _; omega) ho hI.inv.header.r10 hI.inv.header.depth hdn
       (by rw [h.2.1.1]; exact bytesAt_of_sliceAt_x64 h.2.1.2 hc)
       (by rw [h.2.1.1,addr_add_add]; exact congrArg a.codeBase.add he)
       (h.2.1.2 l (by omega)).1 (by change (gs ++ hot).length < _; omega)
@@ -325,9 +354,13 @@ theorem site_run {first : Nat}
         rw [List.length_append,List.length_append] at he
         rw [show (jmpRel8 10).length = 2 from rfl] at he
         omega
-      refine (body_run (sys := sys) hop hok hcu hpc hcold hfund hwf himg hcov hFInv hstk hFpos
+      refine (body_run (s := t) (sp := t.cpu.gpr.get rsp) (sys := sys) hop hok hcu hpc hcold hfund hwf himg hcov hFInv hstk hFpos
         cert hel pass hhot.append_left h').trans ?_
       intro u hu
+      obtain ⟨hu,esp,-⟩ := hu
+      rw [← esp] at hu
+      have idv : frameView (u.cpu.gpr.get rsp) u = u := rfl
+      rw [idv] at hu
       obtain ⟨n,vm,hn,hg,pc,fr,side,sz,wr,cu,hu⟩ := hu
       refine (jump_live (ir := ir) jump (by omega) hu).mono ?_
       intro v hv

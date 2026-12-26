@@ -433,20 +433,20 @@ def SlotEnd (H : HostCallContract ver a.profile env sys) (L : X64Site) (top : Na
   RunLost a H ir.cfg L top E cb offs tid ir β st ms g
 
 /-- The ALU half of a fused branch is a prefix of the slot. -/
-theorem fused_half_grew (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) (op : AluOp) (cond : JmpCond)
+theorem fused_half_grew {redirect : Option (UInt32 × Bool)} (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) (op : AluOp) (cond : JmpCond)
     (d src : Sbpf.Reg) (brOff : Int16) (aluImm cmpImm : Int32) (hd : fusedWritesDst op = true) :
     Grew (emitAluAt s ir.version pc.toUInt32 (paid - (cu + 1)) w0 w1 w32 isImm op d src aluImm).cb
       (emitX64Op ir plan s pc (.fusedCmpBranch w32 isImm op cond d src brOff aluImm cmpImm) paid cu w0 w1
-        false none).cb := by
+        false redirect).cb := by
   unfold emitX64Op
   simp only [hd, ↓reduceIte]
-  infer_instance
+  rcases redirect with _ | ⟨_, _⟩ <;> infer_instance
 
 /-- A dividing half allocates its fault ids. -/
-theorem fused_ids (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) {op : AluOp} (cond : JmpCond)
+theorem fused_ids {redirect : Option (UInt32 × Bool)} (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) {op : AluOp} (cond : JmpCond)
     (d src : Sbpf.Reg) (brOff : Int16) (aluImm cmpImm : Int32) (ht : ¬ NoTrap op) :
     s.targetOffs.size + divIds op ≤ (emitX64Op ir plan s pc (.fusedCmpBranch w32 isImm op cond d src brOff aluImm cmpImm)
-      paid cu w0 w1 false none).targetOffs.size := by
+      paid cu w0 w1 false redirect).targetOffs.size := by
   rcases s with ⟨⟨_, offs, _, _, _, _, _, _, _, _⟩, _⟩
   cases op <;> first
     | exact absurd trivial ht
@@ -455,13 +455,13 @@ theorem fused_ids (s : EmitState) (pc cu : Nat) (w32 isImm : Bool) {op : AluOp} 
        rw [Array.size_push, Array.size_push]; omega)
 
 /-- A fused branch halts only at a dividing half, whose stubs its emission allocated. -/
-theorem fused_traps {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg} {brOff : Int16}
+theorem fused_traps {redirect : Option (UInt32 × Bool)} {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg} {brOff : Int16}
     {aluImm cmpImm : Int32} {tk : EmitTasks} {b : CodeBuf} {E : EmitState} {r dT : Int} (hok : fusedOpOk w32 isImm op = true)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hop : ir.getSlot st.vm.pc = .fusedCmpBranch w32 isImm op cond d.val.toUInt8 src brOff aluImm cmpImm)
     (hfund : (2 : Int) ≤ st.vm.cu.toInt) (hr : r = paid - (cu + 1))
     (hE : TasksLe (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src brOff
-      aluImm cmpImm) paid cu w0 w1 false none) E)
+      aluImm cmpImm) paid cu w0 w1 false redirect) E)
     (h : FusedTraps op a env.code.base cb offs tid tk ir sys st ms dT) :
     TrapOf E (stubZero tk) st.vm.pc.toUInt32 r .divByZeroOrOverflow ∧
       TrapOf E (divOverflowId tk op) st.vm.pc.toUInt32 r .divByZeroOrOverflow := by
@@ -482,6 +482,155 @@ theorem fused_traps {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10
   unfold emitX64Op
   simp only [hd, ↓reduceIte]
   exact .of_eq rfl rfl rfl rfl
+
+/-- Both branch directions have the same ALU prefix and fault allocation. -/
+theorem fused_prefix_wf {redirect : Option (UInt32 × Bool)} {w32 isImm : Bool} {op : AluOp} {cond : JmpCond}
+    {dst src : Sbpf.Reg} {off : Int16} {aluImm cmpImm : Int32} {tk : EmitTasks} {b : CodeBuf}
+    (hw : CodeBufFixupsWf b) (hbuf : cb.bytes.size < 2 ^ 31)
+    (ext : X64Ext (emitX64Op ir plan ⟨tk, b⟩ pc
+      (.fusedCmpBranch w32 isImm op cond dst src off aluImm cmpImm) paid cu w0 w1 false redirect).cb cb)
+    (hd : fusedWritesDst op = true) :
+    CodeBufFixupsWf (emitAluAt ⟨tk, b⟩ ir.version pc.toUInt32 (paid - (cu + 1)) w0 w1
+      w32 isImm op dst src aluImm).cb := by
+  have hg := fused_half_grew (redirect := redirect) (ir := ir) (plan := plan) (paid := paid) (w0 := w0) (w1 := w1) ⟨tk, b⟩ pc cu
+    w32 isImm op cond dst src off aluImm cmpImm hd
+  have hle := Nat.le_trans hg.le ext.bytes.1
+  exact (((inferInstance : Walk 0 (⟨tk, b⟩ : EmitState) (emitAluAt ⟨tk, b⟩ ir.version pc.toUInt32
+    (paid - (cu + 1)) w0 w1 w32 isImm op dst src aluImm)).cb).ext (by omega) hw).2
+
+theorem fused_stubs {redirect : Option (UInt32 × Bool)} {w32 isImm : Bool} {op : AluOp} {cond : JmpCond}
+    {dst src : Sbpf.Reg} {off : Int16} {aluImm cmpImm : Int32} {tk : EmitTasks} {b : CodeBuf}
+    (I : ImageOk a H ir.cfg cb offs tid T B N) (G : Good B ⟨tk, b⟩)
+    (hsz : (emitX64Op ir plan ⟨tk, b⟩ pc
+      (.fusedCmpBranch w32 isImm op cond dst src off aluImm cmpImm) paid cu w0 w1 false redirect).targetOffs.size ≤ N)
+    (hnt : ¬ NoTrap op) : StubsOk cb offs tid (stubZero tk) (divOverflowId tk op) := by
+  have h2 := fused_ids (redirect := redirect) (ir := ir) (plan := plan) (paid := paid) (w0 := w0) (w1 := w1) ⟨tk, b⟩ pc cu
+    w32 isImm cond dst src off aluImm cmpImm hnt
+  have hsk' : tk.targets.skip = 0 := G.skip
+  have h2' : tk.targetOffs.size + divIds op ≤ N := Nat.le_trans h2 hsz
+  have ht : trapsOnDiv op = true := by cases op <;> first | rfl | exact absurd trivial hnt
+  obtain ⟨hp, j, hj, ej⟩ := divIndices tk ht
+  have hb' : B ≤ tk.targetOffs.size := G.base
+  have fr : ∀ i, B ≤ i → i < N → i.toUInt32.toNat = i := fun i _ hi =>
+    toUInt32_toNat_of_lt (Nat.lt_of_lt_of_le hi I.id32)
+  have e0 : (stubZero tk).toNat = tk.targetOffs.size := by
+    unfold stubZero; rw [hsk']; exact fr _ hb' (by omega)
+  have e1 : (divOverflowId tk op).toNat = tk.targetOffs.size + j := by
+    rw [ej, hsk']; exact fr _ (by omega) (by omega)
+  have b0 := I.bound tk.targetOffs.size hb' (by omega)
+  have b1 := I.bound (tk.targetOffs.size + j) (by omega) (by omega)
+  have hN := I.ids
+  exact ⟨by rw [e0]; omega, by rw [e0]; exact b0.1, by rw [e0]; exact b0.2, by rw [e1]; omega,
+    by rw [e1]; exact b1.1, by rw [e1]; exact b1.2, I.buf⟩
+
+#trjitt_verify_axioms fused_half_grew
+#trjitt_verify_axioms fused_ids
+#trjitt_verify_axioms fused_traps
+#trjitt_verify_axioms fused_prefix_wf
+#trjitt_verify_axioms fused_stubs
+
+/-- The selector requires a branch, so the ordinary straight-line cases cannot occur. -/
+theorem RunOp.no_cond {op : IrOpView} (h : RunOp fast F op) (pc : Nat) : condTarget pc op = none := by
+  cases h with
+  | alu h _ => cases h <;> rfl
+  | div h _ => cases h <;> rfl
+  | _ => rfl
+
+/-- An inverted conditional goes straight to a public label on both outcomes.
+    The host never enters the ordinary block tail. A fused division can still
+    halt at its own stub, with the first unit of the pair consumed. -/
+theorem inverted_step {xmm : X64Xmm.Plan} {β : Int} {dst endPc : Nat}
+    (I : ImageOk a H ir.cfg cb offs tid T B N) (P : Placed cb offs tid T B N S0 S1)
+    (h0 : Walk B S0 s)
+    (hout : S1 = emitInverted ir plan s pc endPc paid cu)
+    (hlabel : offs[(resolveJumpTarget T dst).toNat]!.toNat = S1.cb.bytes.size)
+    (hcond : condTarget pc (ir.getSlot pc) = some dst)
+    (hend : pc + opSlotAdvance (ir.getSlot pc) = endPc)
+    (hop : BlockOp fast F xmm pc (ir.getSlot pc)) (hlt : pc < ir.numSlots)
+    (hcuB : paid.natAbs + cu + opCuMax (ir.getSlot pc) < 2 ^ 30)
+    (C : Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+      (x64RemapOff cb offs s.cb.bytes.size) (paid - cu + β) (opCuMax (ir.getSlot pc)) pc st ms.1) :
+    (∃ (tgt : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat),
+      Took ir sys (opCuMax (ir.getSlot pc)) st st' ∧
+      StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+      (BranchTo pc tgt (ir.getSlot pc) ∨ tgt = endPc) ∧
+      Cursor ver ir.cfg a.profile.feat env L top fast F (finalizeX64CodeBuf cb offs tid).1
+        (X64Inverted.target T cb offs tgt) (paid - (cu + opCuMax (ir.getSlot pc)) + β) 0 tgt st' mt.1) ∨
+    RunHalt a H ir.cfg L top S1 cb offs tid ir β st ms g := by
+  have hw : Walk B s S1 := by rw [hout]; unfold emitInverted; infer_instance
+  have G := P.good_at h0 hw
+  have hT := h0.targets.trans P.targets
+  have ext := P.ext
+  have ids := P.ids
+  have jump := P.jump endPc
+  have tasks : TasksLe (emitInverted ir plan s pc endPc paid cu) S1 := by rw [← hout]; exact (Walk.refl B _).tasks
+  rw [hout] at ext ids hlabel
+  obtain ⟨HL, hM⟩ := C.inv.mem
+  have hpc := C.pc
+  subst hpc
+  subst hT
+  rcases s with ⟨tk, b⟩
+  generalize hopv : ir.getSlot st.vm.pc = op at hop hcond hend hcuB C ⊢
+  have hfund := C.fund
+  have hrel := C.rel
+  cases hop with
+  | run hr _ => rw [RunOp.no_cond hr] at hcond; contradiction
+  | ja => contradiction
+  | jcc hj =>
+    rename_i off
+    have hc : opCuMax op = 1 := by cases hj <;> rfl
+    have hsp : opSlotAdvance op = 1 := by cases hj <;> rfl
+    have ht : condTarget st.vm.pc op = some (jumpTargetPc st.vm.pc off) := by cases hj <;> rfl
+    rw [ht] at hcond
+    cases hcond
+    rw [hsp] at hend
+    subst endPc
+    rw [hc] at hfund C ⊢
+    have hn : paid - (cu : Int) + β = (paid - ((cu : Int) + 1) + β) + 1 := by omega
+    rw [hn] at hrel
+    have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded (m := 0) (by omega)
+    obtain ⟨cond, cmp, rho, tkn, hany, hrho⟩ := hj.any st.vm
+    have h := X64Inverted.jcc_inverted a env.code.base (sys := sys) hany hcu hlt C.cold hopv (srcOk_of hM hrho)
+      hrel G.wf I.wf P.buf ext hlabel jump.lt jump.valid jump.inside C.at_
+    have h := X64OpSim.SlotStep.toSpan (h.weaken fun _ _ _ _ q => q.quiet)
+    obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (c' := 0) (by omega) C h
+    refine .inl ⟨_, st', mt, k, r.1, r.2.1, ?_, r.2.2.1⟩
+    cases tkn
+    · exact .inr rfl
+    · exact .inl (hj.branchTo _)
+  | fused w32 isImm op cond d src off aluImm cmpImm hok hs =>
+    have hc : opCuMax (.fusedCmpBranch w32 isImm op cond d.val.toUInt8 src off aluImm cmpImm) = 2 := rfl
+    change some (jumpTargetPc (st.vm.pc + 1) off) = some dst at hcond
+    cases hcond
+    change st.vm.pc + 2 = endPc at hend
+    subst endPc
+    rw [hc] at hfund hcuB C ⊢
+    have hn : paid - (cu : Int) + β = (paid - ((cu : Int) + 2) + β) + 2 := by omega
+    rw [hn] at hrel
+    have hcu : ¬ st.vm.cu ≤ 0 := cu_pos_of_funded (m := 1) (by omega)
+    have raw := ext
+    unfold emitInverted at raw ids tasks
+    rw [hopv] at raw ids tasks
+    have h := X64Inverted.fused_inverted a env.code.base (sys := sys) (tk := tk) (plan := plan)
+      hok (fun hi => srcOk_of hM (hs hi)) hcu hlt C.cold hopv (by omega)
+      hrel G.wf I.wf P.buf (fused_prefix_wf G.wf P.buf raw)
+      ext hlabel (fused_stubs I G ids) jump.lt jump.valid jump.inside C.at_
+    rcases h with ⟨v, tkn, _, _, h⟩ | h
+    · obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (c' := 0) (by omega) C h
+      refine .inl ⟨_, st', mt, k, r.1, r.2.1, ?_, r.2.2.1⟩
+      cases tkn
+      · exact .inr rfl
+      · exact .inl rfl
+    · have hr := fused_traps (paid := paid) (cu := cu) (E := S1) (r := paid - (cu + 1))
+        hok hcu hlt C.cold hopv (by omega) rfl tasks h
+      have hrew : paid - ((cu : Int) + 2) + β + 1 = paid - ((cu : Int) + 1) + β := by omega
+      rw [hrew] at h
+      rcases h with h | h
+      · exact .inr (halt_of_trap hM hr.1 (by omega) (by decide) h hlt ⟨rfl, rfl, rfl⟩)
+      · exact .inr (halt_of_trap hM hr.2 (by omega) (by decide) h hlt ⟨rfl, rfl, rfl⟩)
+
+#trjitt_verify_axioms RunOp.no_cond
+#trjitt_verify_axioms inverted_step
 
 /-- **One slot of a block**, wherever it stands in the emission. -/
 theorem slot_step {xmm : X64Xmm.Plan} {β : Int} (X : BlockCtx ver ir L T paid)
@@ -587,33 +736,8 @@ theorem slot_step {xmm : X64Xmm.Plan} {β : Int} (X : BlockCtx ver ir L T paid)
     have h := fused_emitX64Op a env.code.base (sys := sys) (tk := tk) (plan := plan) (w0 := w0) (w1 := w1)
       (slow := false) hok (fun hi => srcOk_of hM (hs hi)) hcu hlt C.cold hopv (by omega)
       hrel G.wf I.wf P.buf
-      (fun hd => by
-        have hg := fused_half_grew (ir := ir) (plan := plan) (paid := paid) (w0 := w0) (w1 := w1) ⟨tk, b⟩ st.vm.pc cu
-          w32 isImm op cond d.val.toUInt8 src off aluImm cmpImm hd
-        have hle := Nat.le_trans hg.le ext.bytes.1
-        have hbuf := P.buf
-        exact (((inferInstance : Walk B (⟨tk, b⟩ : EmitState) (emitAluAt ⟨tk, b⟩ ir.version st.vm.pc.toUInt32
-          (paid - (cu + 1)) w0 w1 w32 isImm op d.val.toUInt8 src aluImm)).cb).ext (by omega) G.wf).2)
-      ext
-      (fun hnt => by
-        have h2 := fused_ids (ir := ir) (plan := plan) (paid := paid) (w0 := w0) (w1 := w1) ⟨tk, b⟩ st.vm.pc cu
-          w32 isImm cond d.val.toUInt8 src off aluImm cmpImm hnt
-        have hsk' : tk.targets.skip = 0 := hsk
-        have h2' : tk.targetOffs.size + divIds op ≤ N := Nat.le_trans h2 hsz
-        have ht : trapsOnDiv op = true := by cases op <;> first | rfl | exact absurd trivial hnt
-        obtain ⟨hp, j, hj, ej⟩ := divIndices tk ht
-        have hb' : B ≤ tk.targetOffs.size := hBs
-        have fr : ∀ i, B ≤ i → i < N → i.toUInt32.toNat = i := fun i _ hi =>
-          toUInt32_toNat_of_lt (Nat.lt_of_lt_of_le hi I.id32)
-        have e0 : (stubZero tk).toNat = tk.targetOffs.size := by
-          unfold stubZero; rw [hsk']; exact fr _ hb' (by omega)
-        have e1 : (divOverflowId tk op).toNat = tk.targetOffs.size + j := by
-          rw [ej, hsk']; exact fr _ (by omega) (by omega)
-        have b0 := I.bound tk.targetOffs.size hb' (by omega)
-        have b1 := I.bound (tk.targetOffs.size + j) (by omega) (by omega)
-        have hN := I.ids
-        exact ⟨by rw [e0]; omega, by rw [e0]; exact b0.1, by rw [e0]; exact b0.2, by rw [e1]; omega,
-          by rw [e1]; exact b1.1, by rw [e1]; exact b1.2, P.buf⟩)
+      (fused_prefix_wf (redirect := none) G.wf P.buf ext)
+      ext (fused_stubs (redirect := none) I G hsz)
       (ht _) hnext C.at_
     rcases h with ⟨v, tkn, _, _, h⟩ | h
     · cases tkn with
@@ -623,7 +747,7 @@ theorem slot_step {xmm : X64Xmm.Plan} {β : Int} (X : BlockCtx ver ir L T paid)
       | false =>
         obtain ⟨st', mt, k, r⟩ := cursor_of_span (H := H) (g := g) (c' := c - 2) (by omega) C h
         exact .inl ⟨2, st', mt, k, r.1, r.2.1, by rw [hopv]; trivial, r.2.2.1, fun _ => r.2.2.2⟩
-    · have hr := fused_traps (paid := paid) (cu := cu) (E := S1) (r := paid - (cu + 1)) hok hcu hlt C.cold hopv (by omega)
+    · have hr := fused_traps (redirect := none) (paid := paid) (cu := cu) (E := S1) (r := paid - (cu + 1)) hok hcu hlt C.cold hopv (by omega)
         rfl (by have e := h1.tasks; rwa [hopv] at e) h
       have hrew : paid - ((cu : Int) + 2) + β + 1 = paid - ((cu : Int) + 1) + β := by omega
       rw [hrew] at h

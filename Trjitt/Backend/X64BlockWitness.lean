@@ -25,6 +25,29 @@ open Trjitt.Backend.X64BlockRun Trjitt.Backend.MachPlanSliceProofs
 set_option maxHeartbeats 1000000
 set_option maxRecDepth 8192
 
+/-- The selector's walk ends at the unconditional jump of the trace. -/
+theorem run_last_ja {ir : PackedIrProg} {env : SliceEnv} {frag : Frag} {pc cu pcJ cuJ len : Nat} {off : Int16}
+    (hr : Run frag ir env pc cu pcJ cuJ len)
+    (hop : ir.getSlot pcJ = .ja off) (hl : pcJ < env.endPc) (he : env.endPc ≤ pcJ + 1) :
+    ∀ l f, env.endPc - pc < f → blockEndsUnconditional.go ir env.endPc pc l f = pcJ := by
+  induction hr with
+  | nil pc cu =>
+    intro l f hf
+    obtain ⟨n, rfl⟩ : ∃ n, f = n + 2 := ⟨f - 2, by omega⟩
+    rw [blockEndsUnconditional.go, ite_eq_right (Nat.not_le.mpr hl)]
+    dsimp only
+    rw [hop, show opSlotAdvance (.ja off) = 1 from rfl, blockEndsUnconditional.go]
+    exact ite_eq_left he
+  | @cons pc cu pcJ cuJ len hlt _ _ _ ih =>
+    intro l f hf
+    obtain ⟨n, rfl⟩ : ∃ n, f = n + 1 := ⟨f - 1, by omega⟩
+    rw [blockEndsUnconditional.go, ite_eq_right (Nat.not_le.mpr hlt)]
+    dsimp only
+    rw [opSlotAdvance_eq_slotSpan]
+    exact ih hop hl he _ _ (by have := slotSpan_pos (ir.getSlot pc); omega)
+
+#trjitt_verify_axioms run_last_ja
+
 /-- **A funded entry into a covered block of a planned program**, for a guest its meter does not send away: `coveredBlock_trace_compiled` at the
     driver's own state, kind, routes and target ids for block `i`. Control starts at the offset the final table binds to the block's pc, with the units
     the meter holds there, and ends at the one it binds to the jump's target. What remains are facts about the block (no vector state to clear, covered
@@ -103,7 +126,32 @@ theorem coveredBlock_compiled (a : X64Arch) (base : Addr) (L : X64Site)
       (nextPcAt ir (drvInp plan) i) (meterAt ir plan i)
       (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1)
       (drvXmm ir (drvInp plan))).cb (compileX64CodeBuf ir plan).1 := by
-    rw [← hpro]; exact LB.ext
+    have no : invertedPc ir plan i = none := by
+      cases sel : invertedPc ir plan i with
+      | none => rfl
+      | some q =>
+        have src := inverted_source sel
+        dsimp only at src
+        rw [Array.isEmpty_iff.mp hs] at src
+        have e : q = blockEndsUnconditional.go ir ((drvInp plan).block i).endPc.toNat
+            ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).startPc.toNat
+            (((drvInp plan).block i).endPc.toNat - ((drvInp plan).block i).startPc.toNat + 1) := src
+        rw [← eS] at hrun
+        rw [← eE] at hpcJ hend
+        have endJ := run_last_ja hrun hja hpcJ hend ((drvInp plan).block i).startPc.toNat _ (Nat.lt_succ_self _)
+        obtain ⟨_, -, -, -, -, -, -, ht⟩ := X64Inverted.invertAt_spec sel
+        rw [e.trans endJ, hja] at ht
+        contradiction
+    rw [← hpro]
+    have he := LB.ext
+    change X64Ext (emitX64Block ir (hotPlan (drvInp plan)) (est ir (drvInp plan) i) i ((drvInp plan).block i)
+      (nextPcAt ir (drvInp plan) i) (meterAt ir plan i)
+      (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2 (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1)
+      (drvXmm ir (drvInp plan)) (proIdAt ir (drvInp plan) i) true).cb _ at he
+    unfold invertedPc at no
+    unfold emitX64Block at he ⊢
+    rw [no] at he
+    exact he
   rw [← eS] at hrun hpc hat
   rw [← eE] at hpcJ hend
   refine coveredBlock_trace_compiled a base L ir (hotPlan (drvInp plan)) plan (est ir (drvInp plan) i) i

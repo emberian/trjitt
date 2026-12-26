@@ -262,17 +262,22 @@ def blockRest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) : EmitState :=
-  let st := emitOrdinaryBlock ir plan st blk m kind body route xmm
-  if next? == some blk.endPc.toNat || blockEndsUnconditional ir blk then st
-  else st.withCb fun b => emitLocalBranch b none (resolveJumpTarget st.targets blk.endPc.toNat)
-    (boundOffset st (resolveJumpTarget st.targets blk.endPc.toNat))
+  match invertAt ir blk next? kind route xmm with
+  | some pc =>
+    let st := emitOrdinaryBlock ir plan st (beforeCond blk pc) m kind body route xmm
+    emitInverted ir plan st pc blk.endPc.toNat m.paid (blk.blockMaxCu.toNat - opCuMax (ir.getSlot pc))
+  | none =>
+    let st := emitOrdinaryBlock ir plan st blk m kind body route xmm
+    if next? == some blk.endPc.toNat || blockEndsUnconditional ir blk then st
+    else st.withCb fun b => emitLocalBranch b none (resolveJumpTarget st.targets blk.endPc.toNat)
+      (boundOffset st (resolveJumpTarget st.targets blk.endPc.toNat))
 
 /-- `emitX64Block` is the label, the entry clear, and the rest. -/
 theorem emitX64Block_split (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
     (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    emitX64Block ir plan st i blk next? m kind body route xmm proId? =
+    emitX64Block ir plan st i blk next? m kind body route xmm proId? true =
       blockRest ir plan
         (blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?)
         blk next? m kind body route xmm := by
@@ -303,11 +308,15 @@ theorem walk_blockRest {B : Nat} {s : EmitState} (ir : PackedIrProg) (plan : Mac
     (xmm : X64Xmm.Plan) [h : Walk B s st]
     (hb : BodyAt B s body) :
     Walk B s (blockRest ir plan st blk next? m kind body route xmm) := by
-  haveI ord := walk_emitOrdinaryBlock ir plan st blk m kind body route xmm h hb
   unfold blockRest
-  dsimp only
-  haveI := ord
-  infer_instance
+  split
+  · rename_i pc _
+    haveI := walk_emitOrdinaryBlock ir plan st (beforeCond blk pc) m kind body route xmm h hb
+    unfold emitInverted
+    infer_instance
+  · haveI := walk_emitOrdinaryBlock ir plan st blk m kind body route xmm h hb
+    dsimp only
+    infer_instance
 
 #trjitt_verify_axioms walk_emitX64Op
 #trjitt_verify_axioms walk_emitX64SliceBody

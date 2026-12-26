@@ -105,20 +105,31 @@ theorem leaves_open {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : E
     dsimp only
     split <;> infer_instance
 
+theorem leaves_rest {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (hb : ∀ id, body = some id → id.toNat ∈ L) :
+    Leaves L st (blockRest ir plan st blk next? m kind body route xmm) := by
+  unfold blockRest
+  split
+  · rename_i pc _
+    haveI := leaves_ordinary (L := L) ir plan st (beforeCond blk pc) m kind body route xmm hb
+    unfold emitInverted
+    infer_instance
+  · haveI := leaves_ordinary (L := L) ir plan st blk m kind body route xmm hb
+    dsimp only
+    infer_instance
+
+#trjitt_verify_axioms leaves_rest
+
 theorem leaves_block {L : List Nat} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
     (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32)
     (hp : blk.startPc.toNat ∈ L) (hb : ∀ id, body = some id → id.toNat ∈ L)
     (hpro : ∀ pid, proId? = some pid → pid.toNat ∈ L) :
-    Leaves L st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
+    Leaves L st (emitX64Block ir plan st i blk next? m kind body route xmm proId? true) := by
   rw [emitX64Block_split]
   refine (leaves_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? hp hpro).trans ?_
-  generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := leaves_ordinary (L := L) ir plan t blk m kind body route xmm hb
-  unfold blockRest
-  dsimp only
-  haveI := ord
-  infer_instance
+  exact leaves_rest ir plan _ blk next? m kind body route xmm hb
 
 /-- **The blocks from `i` on rebind only guest pcs, inline prologue ids** and the private label block `i` takes from the block in front of it. -/
 theorem leaves_hot {ir : PackedIrProg} {inp : X64Stream.Input} (hs : StartsWf ir inp) {i : Nat} (hi : i ≤ inp.headers.size)

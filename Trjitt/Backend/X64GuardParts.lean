@@ -92,13 +92,15 @@ theorem flags_guardOut (s : EmitState) (sl : MachSlice) (g0 : WindowGuardPlan) (
 /-! ## Behind a point of the block -/
 
 /-- What every step of the emission satisfies, the rest of a block satisfies. -/
-theorem Chain.lift {R : EmitState → EmitState → Prop} (refl : ∀ s, R s s) (trans : ∀ {s t u}, R s t → R t u → R s u)
+theorem Chain.lift {inv : Bool} {R : EmitState → EmitState → Prop} (refl : ∀ s, R s s) (trans : ∀ {s t u}, R s t → R t u → R s u)
     (slot : ∀ s pc cu ms, R s (slotOut ir (hotPlan (drvInp plan)) (meterAt ir plan i).paid false false pc cu s ms))
+    (inverted : ∀ s pc cu, R s (invertedOut ir plan i pc cu s))
     (code : ∀ (s : EmitState) f, R s (s.withCb f)) (stub : ∀ (s : EmitState) k, R s (s.stubFor k).1)
     (guards : ∀ s sl g0 g1, R s (guardOut ir plan i s sl g0 g1))
-    {Q : Nat → IrOpView → Prop} {s e : EmitState} {pc cu pcE cuE : Nat} (h : Chain ir plan i fast Q s pc cu e pcE cuE) : R s e := by
+    {Q : Nat → IrOpView → Prop} {s e : EmitState} {pc cu pcE cuE : Nat} (h : Chain ir plan i fast Q s pc cu e pcE cuE inv) : R s e := by
   induction h with
   | nil => exact refl _
+  | inverted => exact inverted _ _ _
   | slot _ _ _ _ ih => exact trans (slot _ _ _ _) ih
   | item _ hi _ ih =>
     refine trans ?_ ih
@@ -112,6 +114,8 @@ theorem Chain.lift {R : EmitState → EmitState → Prop} (refl : ∀ s, R s s) 
     | guarded sl g0 g1 h => exact guards _ _ _ _
     | pubkey sl g0 g1 h => exact guards _ _ _ _
     | mirror => exact code _ _
+
+#trjitt_verify_axioms Chain.lift
 
 theorem tidy_next (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : Tidy (hot ir inp i).1 (hot ir inp (i + 1)).1 := by
   have h1 : Tidy (hot ir inp i).1 (blockIn ir inp i (hot ir inp i).1) := by
@@ -134,14 +138,15 @@ theorem steps_hot {R : EmitState → EmitState → Prop} (refl : ∀ s, R s s) (
   exact this
 
 /-- Behind its first slot the block binds no other block's label. -/
-theorem leaves_behind {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat}
-    (h : Chain ir plan i fast Q s pc cu e pcE cuE) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+theorem leaves_behind {inv : Bool} {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat}
+    (h : Chain ir plan i fast Q s pc cu e pcE cuE inv) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e)
     (hpc : ((drvInp plan).block i).startPc.toNat < pc) : Leaves [] s (hot ir (drvInp plan) (i + 1)).1 := by
   have key : Leaves [] s e := by
     clear ht
     induction h with
     | nil => exact .refl _ _
-    | @slot s e pc cu _ _ _ _ _ _ ih => exact (inferInstance : Leaves [] s (slotOut _ _ _ _ _ _ _ s _)).trans (ih (by omega))
+    | inverted => unfold invertedOut emitInverted; infer_instance
+    | @slot _ s e pc cu _ _ _ _ _ _ ih => exact (inferInstance : Leaves [] s (slotOut _ _ _ _ _ _ _ s _)).trans (ih (by omega))
     | item _ hi _ ih =>
       refine Leaves.trans ?_ (ih (by have := hi.span.1; omega))
       cases hi with
@@ -154,7 +159,7 @@ theorem leaves_behind {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu p
           rw [ite_eq_right (by rw [beq_iff_eq]; intro e; rw [e] at hpc; exact absurd hpc (Nat.lt_irrefl _))] at hb
           cases hb
       | mirror => unfold mirrorOut; infer_instance
-  exact key.trans (by rw [ht]; unfold blockTail; infer_instance)
+  exact key.trans (by rw [ht]; unfold blockFinish blockTail; infer_instance)
 
 /-- The state behind the slices, up to the next block. -/
 structure After (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (s : EmitState) : Prop where
@@ -163,17 +168,22 @@ structure After (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (s : EmitState) 
   flags  : Flags s (hot ir (drvInp plan) (i + 1)).1
   walk   : Walk (fixedIds ir (drvInp plan)) s (hot ir (drvInp plan) (i + 1)).1
 
-theorem after_of_rest {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat}
-    (h : Chain ir plan i fast Q s pc cu e pcE cuE) (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) : After ir plan i s where
-  leaves := (Chain.lift (R := Leaves (bodyIds ir plan i)) (.refl _) (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance) (fun _ _ => inferInstance)
+theorem after_of_rest {inv : Bool} {s e : EmitState} {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat}
+    (h : Chain ir plan i fast Q s pc cu e pcE cuE inv) (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e) : After ir plan i s where
+  leaves := (Chain.lift (R := Leaves (bodyIds ir plan i)) (.refl _) (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance)
+    (fun _ _ _ => by unfold invertedOut emitInverted; infer_instance) (fun _ _ => inferInstance)
     (fun _ _ => inferInstance) (fun s sl g0 g1 => leaves_guardOut s sl g0 g1 fun _ h => slBody_mem ir plan i h) h).trans (by
-      rw [ht]; unfold blockTail; infer_instance)
-  tidy := (Chain.lift (R := Tidy) .refl (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance) (fun _ _ => inferInstance)
-    (fun _ _ => inferInstance) tidy_guardOut h).trans (by rw [ht]; unfold blockTail; infer_instance)
-  flags := (Chain.lift (R := Flags) .refl (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance) (fun _ _ => inferInstance)
-    (fun _ _ => inferInstance) flags_guardOut h).trans (by rw [ht]; unfold blockTail; infer_instance)
-  walk := (h.walk w).trans (by rw [ht]; unfold blockTail; infer_instance)
+      rw [ht]; unfold blockFinish blockTail; infer_instance)
+  tidy := (Chain.lift (R := Tidy) .refl (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance)
+    (fun _ _ _ => by unfold invertedOut emitInverted; infer_instance) (fun _ _ => inferInstance)
+    (fun _ _ => inferInstance) tidy_guardOut h).trans (by rw [ht]; unfold blockFinish blockTail; infer_instance)
+  flags := (Chain.lift (R := Flags) .refl (fun h h' => h.trans h') (fun _ _ _ _ => inferInstance)
+    (fun _ _ _ => by unfold invertedOut emitInverted; infer_instance) (fun _ _ => inferInstance)
+    (fun _ _ => inferInstance) flags_guardOut h).trans (by rw [ht]; unfold blockFinish blockTail; infer_instance)
+  walk := (h.walk w).trans (by rw [ht]; unfold blockFinish blockTail; infer_instance)
+
+#trjitt_verify_axioms leaves_behind
 
 /-- The label block `i` hands to the next one, if any, was allocated first of all. -/
 theorem route_id (h : DriverFits ir plan) (hi : i < (drvInp plan).headers.size) {id : UInt32}

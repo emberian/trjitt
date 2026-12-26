@@ -438,7 +438,7 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) {i : Nat}
     (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
     (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 g1) (guardStop ir plan i g1 sl)
       (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) e)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e) (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat)
     (G : Guest ir plan fast sys vm0 vmE st m.2) (hpc : st.vm.pc = sl.startPc.toNat) (hcold : st.coldMidBlock = false)
     (hm : Roomy β (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat) st)
     (hfund : ((((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat : Nat) : Int) ≤ st.vm.cu.toInt) {HL : HostLayout}
@@ -551,8 +551,8 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) {i : Nat}
 theorem body_lands (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) {i : Nat} (hi : i < (drvInp plan).headers.size) {id : UInt32}
     (hb : (hot ir (drvInp plan) i).2 = some id) {sl : MachSlice} (hsl : sl.startPc = ((drvInp plan).block i).startPc)
     {Q : Nat → IrOpView → Prop} {pc cu pcE cuE : Nat} {e : EmitState}
-    {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (hr : Chain ir plan i fast Q (guardOut ir plan i (headSt ir plan i) sl g0 g1) pc cu e pcE cuE)
-    (hpc : ((drvInp plan).block i).startPc.toNat < pc) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) :
+    {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan} (hr : Chain ir plan i fast Q (guardOut ir plan i (headSt ir plan i) sl g0 g1) pc cu e pcE cuE (invertedPc ir plan i).isSome)
+    (hpc : ((drvInp plan).block i).startPc.toNat < pc) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e) :
     finalAt ir plan id.toNat = offAt ir plan (guardsPart ir plan i (headSt ir plan i) sl g0 g1) := by
   have hSb : slBody ir plan i sl = some id := by unfold slBody; rw [hsl, beq_self_eq_true, ite_eq_left rfl]; exact hb
   have wD : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (headSt ir plan i) := inferInstance
@@ -678,14 +678,39 @@ theorem held_run (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.bl
       rw [hgs'] at hW hlight
       -- the emission of the block
       have wD : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) (headSt ir plan i) := inferInstance
-      obtain ⟨-, ht⟩ : _ ∧ (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i _ := block_chain hn (fun _ => slotQ_emitted rfl rfl)
+      obtain ⟨-, ht⟩ : _ ∧ (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i _ := block_chain hn (fun _ => slotQ_emitted rfl rfl)
         (fun _ _ h => SlotOk.meta h.1) hne (by
           rw [hL, hP, hC]; exact .cons sl l (.guarded g0 g1 h hq) hlt hE hstr hr)
       have eS : emitSl ir plan i (headSt ir plan i) sl = guardOut ir plan i (headSt ir plan i) sl g0 g1 := by
         rw [emitSl_guarded h, est, go_done ir _ _ _ _ _ _ (Nat.le_refl _)]
-      rw [hL, List.foldl_cons, eS] at ht
-      have hrest := slices_chain hn (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hr
-        (guardOut ir plan i (headSt ir plan i) sl g0 g1)
+      rw [hL] at ht
+      have hrest : ∃ e, Rest ir plan fast i (guardOut ir plan i (headSt ir plan i) sl g0 g1)
+          sl.endPc.toNat (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) e ∧
+          (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e := by
+        cases l with
+        | nil =>
+          have no : invertedPc ir plan i = none := by
+            cases sel : invertedPc ir plan i with
+            | none => rfl
+            | some q =>
+              have src := inverted_source sel
+              dsimp only at src
+              rw [hL, show [sl].getLast? = some sl from rfl] at src
+              exact absurd (hk.symm.trans src.1) hkind
+          unfold slicedOut at ht
+          rw [no] at ht
+          dsimp only [List.foldl] at ht
+          rw [eS] at ht
+          refine ⟨_, ?_, ht⟩
+          unfold Rest
+          rw [no]
+          exact slices_chain hn (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hr _
+        | cons sl' l =>
+          rw [slicedOut_cons, eS] at ht
+          refine ⟨_, ?_, ht⟩
+          exact sliced_chain hn (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hr
+            (by rw [hL]; rfl) (by simp) _
+      obtain ⟨_, hrest, ht⟩ := hrest
       have LB := body_lands hF X.starts hi' hid hsl hrest (by rw [hP]; exact hlt) ht
       have hc0 : sl.cuConsumedBefore.toNat = 0 := hC.symm
       rw [LB, show (meterAt ir plan i).paid + β = (meterAt ir plan i).paid - sl.cuConsumedBefore.toNat + β by omega] at hin

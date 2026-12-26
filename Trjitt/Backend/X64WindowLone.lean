@@ -111,7 +111,7 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {E : Nat → VmState → I
     (hr : Rest ir plan fast i (slotOut ir (hotPlan (drvInp plan)) (meterAt ir plan i).paid false false
       sl.startPc.toNat sl.cuConsumedBefore.toNat (loneIn ir plan i s sl g)) (sl.startPc.toNat + 1)
       (sl.cuConsumedBefore.toNat + 1) e)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e)
     (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat) (G : Guest ir plan fast sys vm0 vmE st m.2)
     (hm : Roomy β (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat) st)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) ((meterAt ir plan i).paid - sl.cuConsumedBefore.toNat + β)
@@ -131,7 +131,7 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {E : Nat → VmState → I
   generalize hbm : ((drvInp plan).block i).blockMaxCu.toNat = cost at *
   generalize hpd : (meterAt ir plan i).paid = paid at *
   generalize hcu0 : sl.cuConsumedBefore.toNat = cu at *
-  have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [ht]; unfold blockTail; infer_instance
+  have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [ht]; unfold blockFinish blockTail; infer_instance
   have wL : Walk (fixedIds ir (drvInp plan)) s (loneIn ir plan i s sl g) := inferInstance
   have wO : Walk (fixedIds ir (drvInp plan)) (loneIn ir plan i s sl g) (slotOut ir (hotPlan (drvInp plan)) paid false false
       sl.startPc.toNat cu (loneIn ir plan i s sl g)) := inferInstance

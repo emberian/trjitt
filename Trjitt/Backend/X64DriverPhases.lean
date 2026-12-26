@@ -90,7 +90,7 @@ def routeAt (i : Nat) (s : EmitState) : Option (UInt32 × Meter.At) :=
 def hotNext (i : Nat) (r : EmitState × Option UInt32) : EmitState × Option UInt32 :=
   (emitX64Block ir (hotPlan inp) (blockIn ir inp i r.1) i (inp.block i) (nextPcAt ir inp i)
     (drvMeter ir inp)[i]! (kindAt ir inp i) r.2 (routeAt ir inp i r.1)
-    (drvXmm ir inp) (proIdAt ir inp i),
+    (drvXmm ir inp) (proIdAt ir inp i) true,
    (routeAt ir inp i r.1).map Prod.fst)
 
 /-- The state in front of block `i`, and the private label the previous block branches to. -/
@@ -450,7 +450,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
           let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
           let proId? := X64DirectPro.proIdAt (drvPro ir inp).1 headers i
           s := emitX64Block ir plan s i blk nextStart? (drvMeter ir inp)[i]! kind body route
-            (xmm := drvXmm ir inp) (proId? := proId?)
+            (xmm := drvXmm ir inp) (proId? := proId?) (invertNext := true)
           body := route.map Prod.fst
         return s) = sHot ir inp := by
     have key := forIn_range_states inp.headers.size
@@ -640,7 +640,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
           let kind := if edge.reuseNext then edge.kind else WindowEdges.firstKind blk
           let proId? := X64DirectPro.proIdAt (drvPro ir inp).1 headers i
           s := emitX64Block ir plan s i blk nextStart? (drvMeter ir inp)[i]! kind body route
-            (xmm := drvXmm ir inp) (proId? := proId?)
+            (xmm := drvXmm ir inp) (proId? := proId?) (invertNext := true)
           body := route.map Prod.fst
         return s)
       let stD := (Id.run do

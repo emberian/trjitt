@@ -34,7 +34,7 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {vmE : VmState} {d : Int} {c : Nat}
     {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan}
     (h : HeadOk ir plan i sl g0 g1) (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) {pcE cuE : Nat}
-    (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 g1) pcE cuE e) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+    (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 g1) pcE cuE e) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) d c
       sl.startPc.toNat st m.1.1) (hK : Certified arch a ir plan vmE st m.1.1) {Goal : Prop}
     (miss : ∀ {k : Nat} {mt : X64Arch.MachineState} {HL : HostLayout}, StepN (arch.oracleMachine H) k m (mt, m.2) →

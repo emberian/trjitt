@@ -213,7 +213,7 @@ theorem Moved.trans {a b c : X64Abi} (h1 : Moved a b) (h2 : Moved b c) : Moved a
 /-- What block `i` emits from state `s` in front of slot `pc`, with `cu` units used, to its end. -/
 abbrev Rest (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (s : EmitState) (pc cu : Nat) (e : EmitState) : Prop :=
   Chain ir plan i fast (SlotQ ir plan fast) s pc cu e
-    ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat
+    ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat (invertedPc ir plan i).isSome
 
 /-- **The certificates in front of the guest's slot hold**, under the layout of guest memory the invariant is about. -/
 def Certified (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) : Prop :=
@@ -402,7 +402,7 @@ def Rides (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
   ∀ (vm0 vmE : VmState) (st : PackedIrState) (m : X64Arch.MachineState × HostSide) (s s' e : EmitState) (pc cu pc' cu' : Nat) (β : Int),
     WinItem ir plan i fast s pc cu s' pc' cu' → pc' ≤ ((drvInp plan).block i).endPc.toNat →
     Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s → Rest ir plan fast i s' pc' cu' e →
-    (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e → Strides ir ((drvInp plan).block i).startPc.toNat pc →
+    (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e → Strides ir ((drvInp plan).block i).startPc.toNat pc →
     Guest ir plan fast sys vm0 vmE st m.2 → Roomy β (((drvInp plan).block i).blockMaxCu.toNat - cu) st →
     Cur arch a ir plan fast vmE (offAt ir plan s) ((meterAt ir plan i).paid - cu + β) (((drvInp plan).block i).blockMaxCu.toNat - cu) pc st m.1.1 →
     Certified arch a ir plan vmE st m.1.1 →
@@ -418,7 +418,7 @@ def Rides (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
 def Inside (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (vmE : VmState) (β : Int) (st : PackedIrState)
     (s : State) : Prop :=
   ∃ (es e : EmitState) (pc cu : Nat), Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) es ∧ Rest ir plan fast i es pc cu e ∧
-    pc ≤ ((drvInp plan).block i).endPc.toNat ∧ (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e ∧
+    pc ≤ ((drvInp plan).block i).endPc.toNat ∧ (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e ∧
     Strides ir ((drvInp plan).block i).startPc.toNat pc ∧
     Cur arch a ir plan fast vmE (offAt ir plan es) ((meterAt ir plan i).paid - cu + β) (((drvInp plan).block i).blockMaxCu.toNat - cu) pc st s ∧
     Certified arch a ir plan vmE st s ∧ X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat pc st.vm ∧
@@ -591,7 +591,7 @@ theorem Setting.cost_eq (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < 
 /-- What block `i` emits behind its head. -/
 theorem Setting.layout (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) :
     ∃ e : EmitState, Rest ir plan fast i (headSt ir plan i) ((drvInp plan).block i).startPc.toNat 0 e ∧
-      (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e ∧
+      (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e ∧
       ((drvInp plan).block i).startPc.toNat < ((drvInp plan).block i).endPc.toNat := by
   have B := X.cov.blocks i hi
   have hcv := X.cov.canon.toMachPlanWf.blocks_cov _ (Array.getElem_mem_toList hi)
@@ -606,6 +606,8 @@ theorem Setting.layout (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < p
   · obtain ⟨h1, h2⟩ := block_chain (by rw [← eE]; exact hcv.2.1)
       (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) hp hl
     exact ⟨_, h1, h2, by rw [← eS, ← eE]; exact hcv.1⟩
+
+#trjitt_verify_axioms Setting.layout
 
 /-- What follows the door of a block. -/
 theorem Setting.behind_door (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) :

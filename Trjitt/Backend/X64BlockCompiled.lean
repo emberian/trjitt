@@ -227,9 +227,111 @@ def blockTail (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (e : EmitState) : 
     (resolveJumpTarget e.targets ((drvInp plan).block i).endPc.toNat)
     (boundOffset e (resolveJumpTarget e.targets ((drvInp plan).block i).endPc.toNat))
 
+/-- The start used by the selector really is the beginning of the last
+    plain slice. The empty list stands for a single implicit plain slice. -/
+theorem inverted_source {i q : Nat} (h : invertedPc ir plan i = some q) :
+    let b := (drvInp plan).block i
+    let last := fun s => blockEndsUnconditional.go ir b.endPc.toNat s s (b.endPc.toNat - s + 1)
+    match b.slices.toList.getLast? with
+    | none => q = last b.startPc.toNat
+    | some sl => slKind ir plan i sl = .plain ∧ sl.endPc = b.endPc ∧ q = last sl.startPc.toNat := by
+  dsimp only
+  have back : ((drvInp plan).block i).slices.toList.getLast? = ((drvInp plan).block i).slices.back? := by
+    rw [List.getLast?_eq_getElem?, Array.getElem?_toList, Array.length_toList, Array.back?_eq_getElem?]
+  rw [back]
+  unfold invertedPc invertAt at h
+  dsimp only at h
+  split at h
+  · contradiction
+  split at h
+  · cases hb : ((drvInp plan).block i).slices.back? with
+    | none =>
+      rw [hb] at h
+      dsimp only at h
+      split at h
+      · exact (Option.some.inj h).symm
+      · contradiction
+    | some sl =>
+      rw [hb] at h
+      dsimp only at h
+      cases hk : slKind ir plan i sl <;> unfold slKind at hk <;> rw [hk] at h
+      · by_cases he : sl.endPc = ((drvInp plan).block i).endPc
+        · simp only [he, beq_self_eq_true, ↓reduceIte] at h
+          split at h
+          · exact ⟨hk, he, (Option.some.inj h).symm⟩
+          · contradiction
+        · simp [he] at h
+      · contradiction
+      · contradiction
+  · contradiction
+
+/-- Every PC visited by the selector up to the chosen terminal is a
+    stride boundary, including in the presence of two-slot instructions. -/
+theorem selected_stride {endPc q : Nat} (hlt : q < endPc) :
+    ∀ {s last fuel : Nat}, s ≤ endPc → endPc - s < fuel →
+      (∀ p, Strides ir s p → p < endPc → (ir.getSlot p).slotStride = (ir.getSlot p).slotSpan) →
+      blockEndsUnconditional.go ir endPc s last fuel = q → q = last ∨ Strides ir s q := by
+  intro s last fuel
+  induction fuel generalizing s last with
+  | zero => intros; omega
+  | succ f ih =>
+    intro hs hf hall hg
+    rw [blockEndsUnconditional.go] at hg
+    split at hg
+    · exact .inl hg.symm
+    · rename_i h
+      have hcur := hall s (.refl _) (by omega)
+      dsimp only at hg
+      rw [opSlotAdvance_eq_slotSpan, ← hcur] at hg
+      have hp := (ir.getSlot s).slotStride_pos
+      by_cases hge : endPc ≤ s + (ir.getSlot s).slotStride
+      · cases f with
+        | zero => omega
+        | succ f =>
+          rw [blockEndsUnconditional.go, ite_eq_left hge] at hg
+          rw [← hg]; exact .inr (.refl _)
+      · rcases ih (s := s + (ir.getSlot s).slotStride) (last := s) (by omega) (by omega) (fun p hp => hall p (.step hp)) hg with he | hr
+        · rw [he]; exact .inr (.refl _)
+        · exact .inr (.step hr)
+
+/-- The hot loop ends the inverted instruction exactly at the next block's
+    public label. `compiled_block` includes preservation by all later phases. -/
+theorem inverted_label {i pc : Nat} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
+    (hinv : invertedPc ir plan i = some pc) :
+    ∃ dst, condTarget pc (ir.getSlot pc) = some dst ∧ pc < ((drvInp plan).block i).endPc.toNat ∧
+      pc + opSlotAdvance (ir.getSlot pc) = ((drvInp plan).block i).endPc.toNat ∧
+      (compileX64CodeBuf ir plan).2[(resolveJumpTarget (drvTargets ir (drvInp plan)) dst).toNat]!.toNat =
+        (hot ir (drvInp plan) (i + 1)).1.cb.bytes.size := by
+  obtain ⟨dst, hn, -, -, hclear, hlt, hend, hcond⟩ := X64Inverted.invertAt_spec hinv
+  refine ⟨dst, hcond, hlt, hend, ?_⟩
+  unfold nextPcAt at hn
+  split at hn
+  · rename_i hc
+    obtain ⟨hi, hp⟩ := Bool.and_eq_true_iff.mp hc
+    have hk := of_decide_eq_true hi
+    have hk' : i + 1 < plan.blocks.size := by rwa [← ofPlan_headers_size]
+    have eq : ((drvInp plan).block (i + 1)).startPc.toNat = dst := by
+      rw [ofPlan_header _ _ hk'] at hn
+      rw [ofPlan_block _ _ hk']
+      exact Option.some.inj hn
+    subst dst
+    have L := compiled_block h hs hk
+    rw [jumpId_eq h rfl, jumpId, ite_eq_left (hs.lt _ hk), L.offset,
+      labelSt_eq _ _ hclear (Option.isNone_iff_eq_none.mp hp)]
+    unfold est blockIn
+    split
+    · rw [allocTarget_cb]
+    · rfl
+  · contradiction
+
+#trjitt_verify_axioms inverted_source
+#trjitt_verify_axioms selected_stride
+#trjitt_verify_axioms inverted_label
+
 /-- **The slots of a block are laid out one after the other** behind its head, and `blockTail` closes the
     block. `slices.isEmpty` holds for a block that is one plain slice. -/
 theorem block_slots {G : Frag} {i pcE cuE len : Nat}
+    (hnorm : invertedPc ir plan i = none)
     (hG : EmittedByOp G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan))))
     (hs : ((drvInp plan).block i).slices.isEmpty = true)
     (hr : Run G ir (blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan)))
@@ -243,7 +345,7 @@ theorem block_slots {G : Frag} {i pcE cuE len : Nat}
   refine ⟨_, slots_of_run (env := blockEnv (hotPlan (drvInp plan)) ((drvInp plan).block i) (meterAt ir plan i).paid (drvXmm ir (drvInp plan)))
     hG hr hend (((drvInp plan).block i).endPc.toNat - ((drvInp plan).block i).startPc.toNat + 1)
     (headSt ir plan i) (Nat.lt_succ_self _), ?_⟩
-  rw [hot_door, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs]
+  rw [hot_door hnorm, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs]
   rfl
 
 end Compiled

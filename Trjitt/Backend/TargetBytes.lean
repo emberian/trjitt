@@ -106,7 +106,7 @@ theorem stored_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : store
 
 /-- The image of the plan for `(ir, cfg)`. -/
 def x64Bytes (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : ByteArray :=
-  let (cb, offs) := (X64Emit.layout 1 ir (stored workers (X64Stream.build ir cfg))).1
+  let (cb, offs) := (X64Emit.layout 1 ir (stored workers (X64Stream.build ir cfg)) (invertNext := true)).1
   FastFinalize.finalizeX64BytesFast cb offs (X64Emit.mkFixedTargets ir.numSlots).pcTable
 
 theorem x64Bytes_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :

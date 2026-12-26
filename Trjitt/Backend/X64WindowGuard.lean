@@ -43,7 +43,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) {i : Nat}
     (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
     (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 g1) (guardStop ir plan i g1 sl)
       (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) e)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e)
     (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat) (G : Guest ir plan fast sys vm0 vmE st m.2)
     (hm : Roomy β (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat) st)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) ((meterAt ir plan i).paid - sl.cuConsumedBefore.toNat + β)
@@ -177,7 +177,7 @@ theorem ride_mirror (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
     (hp : Passes (drvXmm ir (drvInp plan)) pc (ir.getSlot pc) (certsAt ir plan pc) (certsAt ir plan (pc + 1)))
     (hE : pc + 1 ≤ ((drvInp plan).block i).endPc.toNat) (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
     (hr : Rest ir plan fast i (mirrorOut (drvXmm ir (drvInp plan)) pc (ir.getSlot pc) s) (pc + 1) (cu + 1) e)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e)
     (hd : Strides ir ((drvInp plan).block i).startPc.toNat pc) (G : Guest ir plan fast sys vm0 vmE st m.2)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) ((meterAt ir plan i).paid - cu + β) (((drvInp plan).block i).blockMaxCu.toNat - cu) pc st m.1.1)
     (hK : Certified arch a ir plan vmE st m.1.1) :

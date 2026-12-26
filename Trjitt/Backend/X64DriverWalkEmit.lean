@@ -381,19 +381,19 @@ instance grew_emitOrdinaryBlock {b₀ : CodeBuf} (ir : PackedIrProg) (plan : Mac
 instance grew_emitX64Block {b₀ : CodeBuf} (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
     (i : Nat) (blk : MachBlock) (next? : Option Nat) (m : Meter.At) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × Meter.At))
-    (xmm : X64Xmm.Plan) (proId? : Option UInt32) [Grew b₀ st.cb] :
-    Grew b₀ (emitX64Block ir plan st i blk next? m kind body route xmm proId?).cb := by
+    (xmm : X64Xmm.Plan) (proId? : Option UInt32) (inv : Bool) [Grew b₀ st.cb] :
+    Grew b₀ (emitX64Block ir plan st i blk next? m kind body route xmm proId? inv).cb := by
   unfold emitX64Block
   dsimp only
-  cases proId? <;> dsimp only <;> (
+  cases inv <;> cases h : invertAt ir blk next? kind route xmm <;> cases proId? <;> dsimp only <;> (
     by_cases hin : ((X64Xmm.hint xmm blk.startPc.toNat).incoming == 0) = true
-    · simp only [hin, ↓reduceIte]; infer_instance
-    · simp only [hin, Bool.false_eq_true, ↓reduceIte]; infer_instance)
+    · simp only [hin, ↓reduceIte] <;> (try unfold emitInverted) <;> infer_instance
+    · simp only [hin, Bool.false_eq_true, ↓reduceIte] <;> (try unfold emitInverted) <;> infer_instance)
 
 theorem grows_emitX64Block (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
-    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Grows fun st => emitX64Block ir plan st i blk next? m kind body route xmm proId? :=
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) (inv : Bool := true) :
+    Grows fun st => emitX64Block ir plan st i blk next? m kind body route xmm proId? inv :=
   fun _ => inferInstance
 
 #trjitt_verify_axioms Grows.comp

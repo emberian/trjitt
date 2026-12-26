@@ -113,7 +113,7 @@ theorem stood_run (X : Setting arch a ir plan fast H) (EL : EdgeLaws arch a ir p
     exact ⟨_, (t, m'.2), r.trans (X64Arch.stepN_oracle_of_machine arch H m'.2 r'), hs, .of hh⟩
   rcases hS with ⟨hL, hK⟩ | ⟨j, rfl, hE⟩
   · obtain ⟨e, h1, h2, h3⟩ := X.layout hi
-    have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [h2]; unfold blockTail; infer_instance
+    have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [h2]; unfold blockFinish blockTail; infer_instance
     obtain ⟨k, mt, r, hc, C⟩ := head_run (fast := fast) (F := ir.cfg.stackFrameSize) (β := β) X.cov.fits X.starts hi' (X.small hi) ((h1.walk inferInstance).trans wt)
       ⟨by omega, by omega⟩ ⟨hL.1, hL.2.1, hL.2.2, fun hq => G.framePos X hL hq⟩
     have r := X64Arch.stepN_oracle_of_machine arch H m.2 r

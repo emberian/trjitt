@@ -424,56 +424,79 @@ end Facts
 /-! ## The chain -/
 
 /-- **What a block emits behind its debit**: slots of `Q` and window items, from state `s` in front of slot `pc` with `cu` units
-    used, to state `e` in front of `pcE` with `cuE` used. `E` is the end of the block. -/
+    used, to state `e` in front of `pcE` with `cuE` used. The final index records whether a
+    redirected conditional has consumed the tail. Only an ordinary prefix can be extended. -/
 inductive Chain (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (fast : Bool) (Q : Nat → IrOpView → Prop) :
-    EmitState → Nat → Nat → EmitState → Nat → Nat → Prop
-  | nil (s : EmitState) (pc cu : Nat) : Chain ir plan i fast Q s pc cu s pc cu
-  | slot {s e : EmitState} {pc cu pcE cuE : Nat} (hE : pc < ((drvInp plan).block i).endPc.toNat) (hq : Q pc (ir.getSlot pc))
+    EmitState → Nat → Nat → EmitState → Nat → Nat → Bool → Prop
+  | nil (s : EmitState) (pc cu : Nat) : Chain ir plan i fast Q s pc cu s pc cu false
+  | inverted {s : EmitState} {pc cu : Nat} (sel : invertedPc ir plan i = some pc)
+      (hq : Q pc (ir.getSlot pc)) (hlt : pc < ir.numSlots) :
+      Chain ir plan i fast Q s pc cu (invertedOut ir plan i pc cu s)
+        ((drvInp plan).block i).endPc.toNat (cu + opCuMax (ir.getSlot pc)) true
+  | slot {inv : Bool} {s e : EmitState} {pc cu pcE cuE : Nat} (hE : pc < ((drvInp plan).block i).endPc.toNat) (hq : Q pc (ir.getSlot pc))
       (hlt : pc < ir.numSlots)
       (hr : Chain ir plan i fast Q (slotOut ir (hotPlan (drvInp plan)) (meterAt ir plan i).paid false false pc cu s
         (some ((drvInp plan).block i).startPc.toNat))
-        (pc + (ir.getSlot pc).slotSpan) (cu + opCuMax (ir.getSlot pc)) e pcE cuE) : Chain ir plan i fast Q s pc cu e pcE cuE
-  | item {s s' e : EmitState} {pc cu pc' cu' pcE cuE : Nat} (hE : pc' ≤ ((drvInp plan).block i).endPc.toNat)
-      (h : WinItem ir plan i fast s pc cu s' pc' cu') (hr : Chain ir plan i fast Q s' pc' cu' e pcE cuE) :
-      Chain ir plan i fast Q s pc cu e pcE cuE
+        (pc + (ir.getSlot pc).slotSpan) (cu + opCuMax (ir.getSlot pc)) e pcE cuE inv) : Chain ir plan i fast Q s pc cu e pcE cuE inv
+  | item {inv : Bool} {s s' e : EmitState} {pc cu pc' cu' pcE cuE : Nat} (hE : pc' ≤ ((drvInp plan).block i).endPc.toNat)
+      (h : WinItem ir plan i fast s pc cu s' pc' cu') (hr : Chain ir plan i fast Q s' pc' cu' e pcE cuE inv) :
+      Chain ir plan i fast Q s pc cu e pcE cuE inv
 
 section ChainFacts
 variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {fast : Bool} {Q : Nat → IrOpView → Prop}
-  {s e : EmitState} {pc cu pcE cuE : Nat}
+  {s e : EmitState} {pc cu pcE cuE : Nat} {inv : Bool}
 
-theorem Chain.append (h : Chain ir plan i fast Q s pc cu e pcE cuE) :
-    ∀ {e' : EmitState} {pcE' cuE' : Nat}, Chain ir plan i fast Q e pcE cuE e' pcE' cuE' →
-      Chain ir plan i fast Q s pc cu e' pcE' cuE' := by
+theorem Chain.append (h : Chain ir plan i fast Q s pc cu e pcE cuE false) :
+    ∀ {e' : EmitState} {pcE' cuE' : Nat}, Chain ir plan i fast Q e pcE cuE e' pcE' cuE' inv →
+      Chain ir plan i fast Q s pc cu e' pcE' cuE' inv := by
+  generalize he : false = dir at h
   induction h with
   | nil => exact fun h => h
-  | slot hE hq hlt _ ih => exact fun h => .slot hE hq hlt (ih h)
-  | item hE hi _ ih => exact fun h => .item hE hi (ih h)
+  | inverted => contradiction
+  | slot hE hq hlt _ ih => exact fun h => .slot hE hq hlt (ih he h)
+  | item hE hi _ ih => exact fun h => .item hE hi (ih he h)
 
-theorem Chain.walk (h : Chain ir plan i fast Q s pc cu e pcE cuE) (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) :
+theorem Chain.walk (h : Chain ir plan i fast Q s pc cu e pcE cuE inv) (w : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) :
     Walk (fixedIds ir (drvInp plan)) s e := by
   induction h with
   | nil => exact Walk.refl _ _
+  | inverted => infer_instance
   | slot _ _ _ _ ih => exact (inferInstance : Walk _ _ (slotOut _ _ _ _ _ _ _ _ _)).trans (ih inferInstance)
   | item _ hi _ ih => exact (hi.from w).trans (ih (w.trans (hi.from w)))
 
-theorem Chain.cu_le (h : Chain ir plan i fast Q s pc cu e pcE cuE) : cu ≤ cuE := by
+theorem Chain.cu_le (h : Chain ir plan i fast Q s pc cu e pcE cuE inv) : cu ≤ cuE := by
   induction h with
   | nil => exact Nat.le_refl _
+  | inverted => omega
   | slot _ _ _ _ ih => omega
   | item _ hi _ ih => have := hi.span.2.1; omega
 
 /-- At the end of the block the chain is over. -/
-theorem Chain.done (h : Chain ir plan i fast Q s pc cu e pcE cuE) (hpc : ((drvInp plan).block i).endPc.toNat ≤ pc) :
+theorem Chain.done (h : Chain ir plan i fast Q s pc cu e pcE cuE inv) (hpc : ((drvInp plan).block i).endPc.toNat ≤ pc) :
     s = e ∧ pc = pcE ∧ cu = cuE := by
   cases h with
   | nil => exact ⟨rfl, rfl, rfl⟩
+  | inverted sel => have := (X64Inverted.invertAt_spec sel).choose_spec.2.2.2.2.1; omega
   | slot hE => omega
   | item hE hi => have := hi.span.1; omega
+
+/-- A chain beginning after the last slot cannot end in another conditional. -/
+theorem Chain.ordinary (h : Chain ir plan i fast Q s pc cu e pcE cuE inv)
+    (hpc : ((drvInp plan).block i).endPc.toNat ≤ pc) : inv = false := by
+  cases h with
+  | nil => rfl
+  | inverted sel => have := (X64Inverted.invertAt_spec sel).choose_spec.2.2.2.2.1; omega
+  | slot hE => omega
+  | item hE hi => have := hi.span.1; omega
+
+#trjitt_verify_axioms Chain.append
+#trjitt_verify_axioms Chain.ordinary
+#trjitt_verify_axioms Chain.cu_le
 
 theorem Slots.chain {Q' : Nat → IrOpView → Prop} {len : Nat}
     (hQ : ∀ q op, Q' q op → q < ((drvInp plan).block i).endPc.toNat ∧ Q q op ∧ ∀ t, op ≠ .callImm t)
     (h : Slots ir (hotPlan (drvInp plan)) (meterAt ir plan i).paid false false Q' s pc cu e pcE cuE len) :
-    Chain ir plan i fast Q s pc cu e pcE cuE := by
+    Chain ir plan i fast Q s pc cu e pcE cuE false := by
   induction h with
   | nil => exact .nil _ _ _
   | @cons s _ pc cu _ _ _ hq hlt _ ih =>
@@ -535,7 +558,7 @@ theorem body_chain {e : Nat} (hn : e ≤ ir.numSlots) (hE : e ≤ ((drvInp plan)
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) :
     ∀ (fuel pc cu : Nat), e - pc < fuel → Strides ir pc e → (∀ q, Strides ir pc q → q < e → Simple ir plan fast Q q) →
     ∀ s : EmitState,
-    Chain ir plan i fast Q s pc cu (goE ir (loneEnv ir plan i e) pc cu fuel s.toEmitTasks s.cb) e (cu + blockCuSum ir pc e)
+    Chain ir plan i fast Q s pc cu (goE ir (loneEnv ir plan i e) pc cu fuel s.toEmitTasks s.cb) e (cu + blockCuSum ir pc e) false
   | 0, _, _, h, _, _ => by omega
   | fuel + 1, pc, cu, hf, hs, hq => fun s => by
     by_cases hlt : pc < e
@@ -718,7 +741,7 @@ theorem slice_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hlt : sl.startPc.toNat < sl.endPc.toNat) (hE : sl.endPc.toNat ≤ ((drvInp plan).block i).endPc.toNat)
     (hs : Strides ir sl.startPc.toNat sl.endPc.toNat) (s : EmitState) :
     Chain ir plan i fast Q s sl.startPc.toNat sl.cuConsumedBefore.toNat (emitSl ir plan i s sl) sl.endPc.toNat
-      (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) := by
+      (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) false := by
   cases h with
   | plain hk hq =>
     rw [emitSl_eq ir plan i, hk]
@@ -765,13 +788,13 @@ theorem slices_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu) {l : List MachSlice} {pc cu : Nat}
     (h : SlicesOk ir plan i fast Q l pc cu) : ∀ s : EmitState,
     Chain ir plan i fast Q s pc cu (l.foldl (emitSl ir plan i) s) ((drvInp plan).block i).endPc.toNat
-      ((drvInp plan).block i).blockMaxCu.toNat := by
+      ((drvInp plan).block i).blockMaxCu.toNat false := by
   induction h with
   | nil => exact fun s => .nil _ _ _
   | cons sl l h hlt hE hs _ ih => exact fun s => (slice_chain hn hG hmeta h hlt hE hs s).append (ih _)
 
 /-- **A block without slices is a chain of ordinary slots behind its head**, and `blockTail` closes the block. -/
-theorem plain_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+theorem plain_chain_ordinary (hnorm : invertedPc ir plan i = none) (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hs : ((drvInp plan).block i).slices.isEmpty = true)
@@ -779,23 +802,23 @@ theorem plain_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hC : blockCuSum ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat = ((drvInp plan).block i).blockMaxCu.toNat)
     (h : ∀ q, Strides ir ((drvInp plan).block i).startPc.toNat q → q < ((drvInp plan).block i).endPc.toNat → Simple ir plan fast Q q) :
     ∃ e, Chain ir plan i fast Q (headSt ir plan i) ((drvInp plan).block i).startPc.toNat 0 e
-        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat ∧
+        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat false ∧
       (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e := by
   have c := body_chain hn (Nat.le_refl _) (hG _) hmeta _ _ 0 (Nat.lt_succ_self _) hS h (headSt ir plan i)
   rw [Nat.zero_add, hC] at c
   refine ⟨_, c, ?_⟩
-  rw [hot_door, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs]
+  rw [hot_door hnorm, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ hs]
   rfl
 
 /-- **The slices of a block are a chain behind its head**, and `blockTail` closes the block. -/
-theorem block_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+theorem block_chain_ordinary (hnorm : invertedPc ir plan i = none) (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
     (hs : ((drvInp plan).block i).slices.isEmpty = false)
     (h : SlicesOk ir plan i fast Q ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) :
     Chain ir plan i fast Q (headSt ir plan i) ((drvInp plan).block i).startPc.toNat 0
         (((drvInp plan).block i).slices.toList.foldl (emitSl ir plan i) (headSt ir plan i))
-        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat ∧
+        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat false ∧
       (hot ir (drvInp plan) (i + 1)).1 =
         blockTail ir plan i (((drvInp plan).block i).slices.toList.foldl (emitSl ir plan i) (headSt ir plan i)) := by
   refine ⟨slices_chain hn hG hmeta h _, ?_⟩
@@ -807,9 +830,170 @@ theorem block_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     simp only [hs, ↓reduceIte, Bool.false_eq_true]
     rw [← Array.foldl_toList]
     rfl
-  rw [hot_door, hb]
+  rw [hot_door hnorm, hb]
   rfl
 
+/-- After a redirected branch the block is complete. Otherwise it still
+    has the ordinary tail. The chain index tells these two cases apart. -/
+def blockFinish (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (s : EmitState) : EmitState :=
+  if (invertedPc ir plan i).isSome then s else blockTail ir plan i s
+
+/-- The last plain interval includes a possibly empty prefix. The debit
+    already covers the terminal, even when the prefix is empty. -/
+theorem last_plain_chain {start cu q : Nat} (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
+    (sel : invertedPc ir plan i = some q)
+    (hs : Strides ir start ((drvInp plan).block i).endPc.toNat)
+    (hc : cu + blockCuSum ir start ((drvInp plan).block i).endPc.toNat = ((drvInp plan).block i).blockMaxCu.toNat)
+    (hall : ∀ p, Strides ir start p → p < ((drvInp plan).block i).endPc.toNat → Simple ir plan fast Q p)
+    (last : q = blockEndsUnconditional.go ir ((drvInp plan).block i).endPc.toNat start start
+      (((drvInp plan).block i).endPc.toNat - start + 1)) (s : EmitState) :
+    Chain ir plan i fast Q s start cu
+      (invertedOut ir plan i q (((drvInp plan).block i).blockMaxCu.toNat - opCuMax (ir.getSlot q))
+        (emitX64SliceBody ir (hotPlan (drvInp plan)) s start q (meterAt ir plan i).paid cu false false false
+          (drvXmm ir (drvInp plan)) (some ((drvInp plan).block i).startPc.toNat)))
+      ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat true := by
+  obtain ⟨t, -, -, -, -, hlt, hend, ht⟩ := X64Inverted.invertAt_spec sel
+  have stride : ∀ p, Strides ir start p → p < ((drvInp plan).block i).endPc.toNat →
+      (ir.getSlot p).slotStride = (ir.getSlot p).slotSpan := by
+    intro p hp hlt
+    rcases hall p hp hlt with h | ⟨h, -⟩
+    · exact (hmeta _ _ h).1
+    · rw [h.meta.1, h.meta.2.1]
+  have hq : Strides ir start q := by
+    rcases selected_stride hlt hs.le (Nat.lt_succ_self _) stride last.symm with he | hr
+    · rw [he]; exact .refl _
+    · exact hr
+  have hslot : Q q (ir.getSlot q) := by
+    rcases hall q hq hlt with h | ⟨h, -⟩
+    · exact h
+    · generalize ir.getSlot q = op at h ht
+      cases h <;> contradiction
+  rw [opSlotAdvance_eq_slotSpan, ← stride q hq hlt] at hend
+  rw [blockCuSum_split hs hq (Nat.le_of_lt hlt), blockCuSum_of_lt ir hlt, hend,
+    blockCuSum_of_ge ir (Nat.le_refl _), Nat.add_zero, ← Nat.add_assoc] at hc
+  have hpre := body_chain (Nat.le_trans (Nat.le_of_lt hlt) hn) (Nat.le_of_lt hlt) (hG q) hmeta
+    _ _ cu (Nat.lt_succ_self _) hq (fun p hp hl => hall p hp (Nat.lt_trans hl hlt)) s
+  have he : cu + blockCuSum ir start q + opCuMax (ir.getSlot q) = ((drvInp plan).block i).blockMaxCu.toNat := hc
+  rw [← he, Nat.add_sub_cancel]
+  exact hpre.append (.inverted sel hslot (Nat.lt_of_lt_of_le hlt hn))
+
+/-- The final slice of a nonempty list is shortened. Earlier slices use
+    their original block end for guard replay. -/
+def slicedOut (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (l : List MachSlice) (s : EmitState) : EmitState :=
+  match invertedPc ir plan i with
+  | none => l.foldl (emitSl ir plan i) s
+  | some q =>
+    invertedOut ir plan i q (((drvInp plan).block i).blockMaxCu.toNat - opCuMax (ir.getSlot q))
+      ((l.modify (l.length - 1) fun sl => { sl with endPc := q.toUInt32 }).foldl (emitSl ir plan i) s)
+
+theorem slicedOut_cons (sl sl' : MachSlice) (l : List MachSlice) (s : EmitState) :
+    slicedOut ir plan i (sl :: sl' :: l) s = slicedOut ir plan i (sl' :: l) (emitSl ir plan i s sl) := by
+  unfold slicedOut
+  cases invertedPc ir plan i <;> rfl
+
+theorem sliced_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
+    {l : List MachSlice} {pc cu : Nat} (h : SlicesOk ir plan i fast Q l pc cu)
+    (hlast : l.getLast? = ((drvInp plan).block i).slices.toList.getLast?) (hne : l ≠ []) (s : EmitState) :
+    Chain ir plan i fast Q s pc cu (slicedOut ir plan i l s) ((drvInp plan).block i).endPc.toNat
+      ((drvInp plan).block i).blockMaxCu.toNat (invertedPc ir plan i).isSome := by
+  induction h generalizing s with
+  | nil => contradiction
+  | cons sl l h hlt hE hs hr ih =>
+    cases l with
+    | cons sl' l =>
+      rw [slicedOut_cons]
+      exact (slice_chain hn hG hmeta h hlt hE hs s).append (ih hlast (by simp) _)
+    | nil =>
+      unfold slicedOut
+      cases sel : invertedPc ir plan i with
+      | none => exact slices_chain hn hG hmeta (.cons sl [] h hlt hE hs hr) s
+      | some q =>
+        have src := inverted_source sel
+        dsimp only at src
+        rw [← hlast, show [sl].getLast? = some sl from rfl] at src
+        obtain ⟨hk, he, last⟩ := src
+        have hc : sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat =
+            ((drvInp plan).block i).blockMaxCu.toNat := by
+          generalize sl.endPc.toNat = e at hr ⊢
+          generalize sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat e = c at hr ⊢
+          cases hr
+          rfl
+        rw [he] at hs hc
+        have hall : ∀ p, Strides ir sl.startPc.toNat p → p < ((drvInp plan).block i).endPc.toNat → Simple ir plan fast Q p := by
+          cases h with
+          | plain _ hp => rw [← he]; exact hp
+          | lone _ h => have := hk.symm.trans h.kind; contradiction
+          | pubkey _ _ h => have := hk.symm.trans h.kind; contradiction
+          | guarded _ g h => have := hk.symm.trans h.kind; cases g <;> contradiction
+        have lt := (X64Inverted.invertAt_spec sel).choose_spec.2.2.2.2.1
+        have eq : q.toUInt32.toNat = q := toUInt32_toNat_of_lt (Nat.lt_trans lt (UInt32.toNat_lt _))
+        change Chain _ _ _ _ _ _ _ _ (invertedOut _ _ _ _ _
+          (emitSl ir plan i s { sl with endPc := q.toUInt32 })) _ _ true
+        rw [emitSl_eq, show slKind ir plan i { sl with endPc := q.toUInt32 } = .plain from hk]
+        unfold emitX64Slice
+        dsimp only
+        rw [eq]
+        exact last_plain_chain hn hG hmeta sel hs hc hall last s
+
+theorem plain_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
+    (hs : ((drvInp plan).block i).slices.isEmpty = true)
+    (hS : Strides ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat)
+    (hC : blockCuSum ir ((drvInp plan).block i).startPc.toNat ((drvInp plan).block i).endPc.toNat = ((drvInp plan).block i).blockMaxCu.toNat)
+    (h : ∀ q, Strides ir ((drvInp plan).block i).startPc.toNat q → q < ((drvInp plan).block i).endPc.toNat → Simple ir plan fast Q q) :
+    ∃ e, Chain ir plan i fast Q (headSt ir plan i) ((drvInp plan).block i).startPc.toNat 0 e
+        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat (invertedPc ir plan i).isSome ∧
+      (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e := by
+  unfold blockFinish
+  cases sel : invertedPc ir plan i with
+  | none => exact plain_chain_ordinary sel hn hG hmeta hs hS hC h
+  | some q =>
+    have src := inverted_source sel
+    dsimp only at src
+    rw [Array.isEmpty_iff.mp hs] at src
+    have hh := last_plain_chain (cu := 0) hn hG hmeta sel hS (by rw [Nat.zero_add, hC]) h src (headSt ir plan i)
+    refine ⟨_, hh, ?_⟩
+    have lt := (X64Inverted.invertAt_spec sel).choose_spec.2.2.2.2.1
+    have eq : q.toUInt32.toNat = q := toUInt32_toNat_of_lt (Nat.lt_trans lt (UInt32.toNat_lt _))
+    rw [hot_inverted sel]
+    unfold hotBody beforeCond emitOrdinaryBlock
+    simp only [hs, ↓reduceIte, eq]
+    rfl
+
+theorem block_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
+    (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
+    (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)
+    (hs : ((drvInp plan).block i).slices.isEmpty = false)
+    (h : SlicesOk ir plan i fast Q ((drvInp plan).block i).slices.toList ((drvInp plan).block i).startPc.toNat 0) :
+    Chain ir plan i fast Q (headSt ir plan i) ((drvInp plan).block i).startPc.toNat 0
+        (slicedOut ir plan i ((drvInp plan).block i).slices.toList (headSt ir plan i))
+        ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat (invertedPc ir plan i).isSome ∧
+      (hot ir (drvInp plan) (i + 1)).1 =
+        blockFinish ir plan i (slicedOut ir plan i ((drvInp plan).block i).slices.toList (headSt ir plan i)) := by
+  refine ⟨sliced_chain hn hG hmeta h rfl (by simpa using hs) _, ?_⟩
+  unfold blockFinish slicedOut
+  cases sel : invertedPc ir plan i with
+  | none => exact (block_chain_ordinary sel hn hG hmeta hs h).2
+  | some q =>
+    rw [hot_inverted sel]
+    unfold hotBody beforeCond emitOrdinaryBlock
+    have hem : ∀ j f, (((drvInp plan).block i).slices.modify j f).isEmpty = false := by
+      intro j f
+      unfold Array.isEmpty
+      rw [Array.size_modify]
+      exact hs
+    simp only [hs, hem, Bool.false_eq_true, ↓reduceIte, Option.isSome_some, Array.length_toList]
+    rw [← Array.foldl_toList, Array.toList_modify]
+    rfl
+
+#trjitt_verify_axioms last_plain_chain
+#trjitt_verify_axioms slicedOut_cons
+#trjitt_verify_axioms sliced_chain
 end Layout
 
 #trjitt_verify_axioms WinItem.from
@@ -817,6 +1001,8 @@ end Layout
 #trjitt_verify_axioms Chain.walk
 #trjitt_verify_axioms Chain.done
 #trjitt_verify_axioms slice_chain
+#trjitt_verify_axioms plain_chain_ordinary
+#trjitt_verify_axioms block_chain_ordinary
 #trjitt_verify_axioms plain_chain
 #trjitt_verify_axioms block_chain
 

@@ -1882,7 +1882,7 @@ def streamEdges (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat →
       child := none
   return out
 
-def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := false) :
+def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := true) :
     (CodeBuf × Array UInt32) × UInt32 :=
   let ⟨plan, headers, callx, getBlock⟩ := input
   let n := headers.size

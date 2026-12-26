@@ -78,37 +78,42 @@ theorem owes_open_pro (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (in
   have b := hE.le
   omega
 
+theorem owes_rest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Owes 0 st (blockRest ir plan st blk next? m kind body route xmm) := by
+  unfold blockRest
+  split
+  · rename_i pc _
+    haveI := owes_ordinary ir plan st (beforeCond blk pc) m kind body route xmm
+    unfold emitInverted
+    infer_instance
+  · haveI := owes_ordinary ir plan st blk m kind body route xmm
+    dsimp only
+    infer_instance
+
+#trjitt_verify_axioms owes_rest
+
 theorem owes_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
     (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Owes 0 st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
+    Owes 0 st (emitX64Block ir plan st i blk next? m kind body route xmm proId? true) := by
   rw [emitX64Block_split]
   refine (owes_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).after ?_
-  generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := owes_ordinary ir plan t blk m kind body route xmm
-  unfold blockRest
-  dsimp only
-  haveI := ord
-  infer_instance
+  exact owes_rest ir plan _ blk next? m kind body route xmm
 
 theorem owes_block_pro (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
     (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (pid : UInt32) :
-    (emitX64Block ir plan st i blk next? m kind body route xmm (some pid)).targetOffs.size +
+    (emitX64Block ir plan st i blk next? m kind body route xmm (some pid) true).targetOffs.size +
       st.cb.bytes.size + pend st + 1 ≤
       st.targetOffs.size +
-      (emitX64Block ir plan st i blk next? m kind body route xmm (some pid)).cb.bytes.size +
-      pend (emitX64Block ir plan st i blk next? m kind body route xmm (some pid)) := by
+      (emitX64Block ir plan st i blk next? m kind body route xmm (some pid) true).cb.bytes.size +
+      pend (emitX64Block ir plan st i blk next? m kind body route xmm (some pid) true) := by
   rw [emitX64Block_split]
   have h1 := owes_open_pro ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc pid
   generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc (some pid) = t at h1 ⊢
-  have ord := owes_ordinary ir plan t blk m kind body route xmm
-  have h2 : Owes 0 t (blockRest ir plan t blk next? m kind body route xmm) := by
-    unfold blockRest
-    dsimp only
-    haveI := ord
-    infer_instance
-  have h2l := h2.le
+  have h2l := (owes_rest ir plan t blk next? m kind body route xmm).le
   omega
 
 /-- The hot loop: one id for each block at most, and every prologue pays for the id reserved for it. -/
@@ -135,7 +140,7 @@ theorem owes_hot_pro (ir : PackedIrProg) (inp : X64Stream.Input) : ∀ i,
         (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) none).le
       have e : (hot ir inp (i + 1)).1 = emitX64Block ir (hotPlan inp) (blockIn ir inp i (hot ir inp i).1) i
           (inp.block i) (nextPcAt ir inp i) (drvMeter ir inp)[i]! (kindAt ir inp i) (hot ir inp i).2
-          (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) none := by
+          (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) none true := by
         change (hotNext ir inp i (hot ir inp i)).1 = _; unfold hotNext; rw [hp]
       rw [e]; omega
     | some pid =>
@@ -145,7 +150,7 @@ theorem owes_hot_pro (ir : PackedIrProg) (inp : X64Stream.Input) : ∀ i,
         (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) pid
       have e : (hot ir inp (i + 1)).1 = emitX64Block ir (hotPlan inp) (blockIn ir inp i (hot ir inp i).1) i
           (inp.block i) (nextPcAt ir inp i) (drvMeter ir inp)[i]! (kindAt ir inp i) (hot ir inp i).2
-          (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) (some pid) := by
+          (routeAt ir inp i (hot ir inp i).1) (drvXmm ir inp) (some pid) true := by
         change (hotNext ir inp i (hot ir inp i)).1 = _; unfold hotNext; rw [hp]
       rw [e]; omega
 

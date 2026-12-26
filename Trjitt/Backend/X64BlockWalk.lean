@@ -592,8 +592,8 @@ theorem behind_out (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {i : 
 /-- **A block, from a slot of it to its way out.** The guest came to the slot by `p`, and the block has not ended before. -/
 theorem body_run (X : Setting arch a ir plan fast H) {i : Nat} (hride : Rides arch a ir plan fast E H i) (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
     (hβ : 0 ≤ β ∧ β < 2 ^ 62) {st0 : PackedIrState} {m0 : X64Arch.MachineState × HostSide} (h0 : st0.vm.cu.toInt < 2 ^ 62) {s e : EmitState} {pc cu pcE cuE : Nat}
-    (hs : Chain ir plan i fast (SlotQ ir plan fast) s pc cu e pcE cuE) (hpE : pcE = ((drvInp plan).block i).endPc.toNat)
-    (hcE : cuE = ((drvInp plan).block i).blockMaxCu.toNat) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e) :
+    (hs : Chain ir plan i fast (SlotQ ir plan fast) s pc cu e pcE cuE (invertedPc ir plan i).isSome) (hpE : pcE = ((drvInp plan).block i).endPc.toNat)
+    (hcE : cuE = ((drvInp plan).block i).blockMaxCu.toNat) (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e) :
     ∀ {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {n k : Nat}, PPath ir sys n st0 st → StepN (arch.oracleMachine H) k m0 m → m.2 = m0.2 →
       Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s → Strides ir ((drvInp plan).block i).startPc.toNat pc →
       Guest ir plan fast sys vm0 vmE st m.2 →
@@ -614,15 +614,59 @@ theorem body_run (X : Setting arch a ir plan fast H) {i : Nat} (hride : Rides ar
     show ((meterAt ir plan i).charge - (meterAt ir plan i).phi).natAbs ≤ 2 ^ 28
     omega
   have P := placed_block X.cov.fits X.starts hi'
-  have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [ht]; unfold blockTail; infer_instance
+  have wt : Walk (fixedIds ir (drvInp plan)) e (hot ir (drvInp plan) (i + 1)).1 := by rw [ht]; unfold blockFinish blockTail; infer_instance
+  generalize hdir : (invertedPc ir plan i).isSome = dir at hs
   induction hs with
   | nil s pc cu =>
     intro st m n k p r hside w0 hd G C hK hV hlast
     subst hpE; subst hcE
     obtain ⟨hn, q, q1, q2, q3, q4, q5⟩ := hlast rfl
     rw [Nat.sub_self] at C
+    unfold blockFinish at ht
+    rw [hdir, ite_eq_right (by decide)] at ht
     exact .inl (behind_out X hi hn p r G w0 ht q1 q2 q3 q4 q5 C hK)
-  | @item s s' e pc cu pc' cu' pcE cuE hE hit hr ih =>
+  | @inverted s pc cu sel hok hlt =>
+    intro st m n k p r hside w0 hd G C _ _ _
+    unfold blockFinish at ht
+    rw [ite_eq_left hdir] at ht
+    obtain ⟨dst, hcond, hqE, hend, hlabel⟩ := inverted_label X.cov.fits X.starts sel
+    have hh : BlockOp fast ir.cfg.stackFrameSize (drvXmm ir (drvInp plan)) pc (ir.getSlot pc) := by
+      have hs := hok.1
+      generalize ir.getSlot pc = op at hs hcond ⊢
+      cases hs with
+      | op h => exact h
+      | regs h => cases h; contradiction
+      | _ => contradiction
+    have hc := hh.cost_pos
+    rw [show ((drvInp plan).block i).blockMaxCu.toNat - cu = opCuMax (ir.getSlot pc) by omega] at C
+    have hf := C.fund
+    have hp := C.pc
+    have hloc := block_local hh
+    have Pl : Plain ir st := ⟨hp ▸ hlt, C.cold, hp ▸ hloc.2.1⟩
+    have hcu : ¬ st.vm.cu ≤ 0 := not_nonpos (by omega)
+    have hle := p.le
+    have S := inverted_step (paid := (meterAt ir plan i).paid) (g := m.2) (ms := m.1) (plan := hotPlan (drvInp plan))
+      X.image P w0 ht hlabel hcond hend hh hlt (by omega) C
+    rcases S with ⟨tgt, st', mt, k', t1, t2, way, C'⟩ | halt
+    · have path := p.trans (.step Pl (hp ▸ hloc) t1 (.refl _))
+      have G' := G.step hcu (hp ▸ hlt) C.cold (hp ▸ hloc) t1
+      unfold X64Inverted.target at C'
+      rw [jumpId_eq X.cov.fits rfl] at C'
+      rw [opSlotAdvance_eq_slotSpan] at hend
+      refine .inl (.goes tgt _ _ st' (mt, m.2) (by omega) path (r.trans t2) G' C'.pc C'.cold ?_ ?_)
+      · rcases way with br | rfl
+        · exact .of_branch hd hqE hend.symm br
+        · apply Exits.of_end hd hqE hend.symm
+          generalize ir.getSlot pc = op at hcond ⊢
+          cases op <;> first | contradiction | exact .inr ⟨_, rfl⟩
+      · rw [← hcE, Int.natCast_add]
+        exact ⟨C'.rel, C'.at_, C'.inv.mem⟩
+    · have live : LiveIn arch a ir plan vmE (offAt ir plan s) st ((meterAt ir plan i).paid - cu + β) m.1.1 :=
+        ⟨C.rel, C.at_, C.inv.mem⟩
+      exact .inl (Out.before p r hside (X.out_of_halt (hot_tasks_exit ir plan hi') Pl (hp ▸ hloc.2.2.2)
+        (by omega) ⟨by omega, by omega⟩ live halt))
+  | @item dir s s' e pc cu pc' cu' pcE cuE hE hit hr ih =>
+    subst dir
     intro st m n k p r hside w0 hd G C hK hV hlast
     obtain ⟨p1, p2, p3, -, p5⟩ := hit.span
     have hr' : Rest ir plan fast i s' pc' cu' e := by rw [hpE, hcE] at hr; exact hr
@@ -632,11 +676,12 @@ theorem body_run (X : Setting arch a ir plan fast H) {i : Nat} (hride : Rides ar
     rcases hride vm0 vmE st m s s' e pc cu pc' cu' β hit hE w0 hr' ht hd G ⟨by omega, by omega, by omega⟩ C hK with
       ⟨n', st', k', m', n1, t1, t2, G', C', hK', hV'⟩ | hout
     · have hg : m'.2 = m0.2 := by rw [G'.side, t1.side, ← G.side, hside]
-      refine ih hpE hcE ht wt (p.trans t1) (r.trans t2) hg (w0.trans (hit.from w0)) (hd.trans p3) G' C' hK' (hV' hV) fun hend => ⟨by omega, ?_⟩
+      refine ih hpE hcE ht wt rfl (p.trans t1) (r.trans t2) hg (w0.trans (hit.from w0)) (hd.trans p3) G' C' hK' (hV' hV) fun hend => ⟨by omega, ?_⟩
       obtain ⟨q, q1, q2, q3, q4, q5⟩ := item_end hit
       exact ⟨q, hd.trans q1, q2, by rw [← p5 q q1 q2]; exact q3, q4, endOf_quiet q4 q5⟩
     · exact .inl (Out.before p r hside hout)
-  | @slot s e pc cu pcE cuE hqE hok hlt hr ih =>
+  | @slot dir s e pc cu pcE cuE hqE hok hlt hr ih =>
+    subst dir
     intro st m n k p r hside w0 hd G C hK hV hlast
     have hr' : Rest ir plan fast i (slotOut ir (hotPlan (drvInp plan)) (meterAt ir plan i).paid false false pc cu s
         (some ((drvInp plan).block i).startPc.toNat)) (pc + (ir.getSlot pc).slotSpan) (cu + opCuMax (ir.getSlot pc)) e := by
@@ -708,7 +753,7 @@ theorem body_run (X : Setting arch a ir plan fast H) {i : Nat} (hride : Rides ar
           have := X64MemCall.valsHold_step (hpc ▸ hd) C.cold C.rel.1.2.1 (hpc ▸ hV) t1 (by rw [C'.pc, hpc, ← hmc.1])
           rwa [C'.pc] at this
         rw [← eMs] at C'
-        refine ih hpE hcE ht wt (path t1) (r.trans t2) hside (w0.trans ws) (by rw [← hmc.1]; exact hd.trans (.step (.refl _))) (G' t1) ?_ hK' hV'
+        refine ih hpE hcE ht wt rfl (path t1) (r.trans t2) hside (w0.trans ws) (by rw [← hmc.1]; exact hd.trans (.step (.refl _))) (G' t1) ?_ hK' hV'
           fun hend => ⟨pos t1, pc, hd, by have := slotSpan_pos (ir.getSlot pc); omega, rfl, t3, endOf_quiet t3 (hloc.quietly hne)⟩
         rw [show (((cu + opCuMax (ir.getSlot pc) : Nat)) : Int) = (cu : Int) + opCuMax (ir.getSlot pc) by omega, Nat.sub_add_eq]
         exact C'
@@ -746,6 +791,9 @@ theorem body_run (X : Setting arch a ir plan fast H) {i : Nat} (hride : Rides ar
           · cases hg : ir.getSlot pc <;> rw [hg] at hop <;> first | exact hop.elim | exact fun B => B.2.1 | exact fun B => B.2.2.1 | exact fun B => B.1
         show (meterAt ir plan i).charge - (meterAt ir plan i).phi = _
         omega
+      have hn := hr'.ordinary (by omega)
+      unfold blockFinish at ht
+      rw [hn, ite_eq_right (by decide)] at ht
       subst hpc
       refine .inr ⟨n, k, st, m, s, cu, p, r, G, ⟨hd, hqE, l2.symm, hop.imp_right (·.1), by omega, w0, h1, fun ht' => ?_, hV, C.cold, hcu1⟩, ?_⟩
       · refine ⟨hi', ?_, by rw [l1]; exact ht, falls_not_unconditional ?_⟩
@@ -782,6 +830,8 @@ theorem body_run (X : Setting arch a ir plan fast H) {i : Nat} (hride : Rides ar
     | syscall hash => exact hands (.inr (by rw [hop]; exact ⟨trivial, trivial⟩))
     | exit => exact hands (.inl hop)
     | callReg r => exact hands (.inr (by rw [hop]; exact ⟨trivial, trivial⟩))
+
+#trjitt_verify_axioms body_run
 
 end Sim
 

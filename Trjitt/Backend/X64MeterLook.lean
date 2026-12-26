@@ -253,30 +253,15 @@ theorem door_looksBack (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
   · exact walk_behind h hi
   · have T : Tidy (Meter.emit (doorSt ir (drvInp plan) i) (meterAt ir plan i)) (hot ir (drvInp plan) (i + 1)).1 := by
       rw [e]
-      have ord := tidy_ordinary ir (hotPlan (drvInp plan)) (Meter.emit (doorSt ir (drvInp plan) i) (meterAt ir plan i)) ((drvInp plan).block i)
-        { phi := -(meterAt ir plan i).paid } (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2
-        (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
-      unfold blockRest; dsimp only
-      haveI := ord
-      infer_instance
+      exact tidy_rest ..
     refine fun n hp => (T.pend (small_hot h hi).1 ?_ n hp).imp_right .inr
     have := (hot_ok ir (drvInp plan) (i + 1)).targets
     rw [← T.targets, this]; rfl
   · rw [e]
-    have ord := leaves_ordinary (L := ((hot ir (drvInp plan) i).2.map UInt32.toNat).toList) ir (hotPlan (drvInp plan))
-      (Meter.emit (doorSt ir (drvInp plan) i) (meterAt ir plan i)) ((drvInp plan).block i)
-      { phi := -(meterAt ir plan i).paid } (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2
-      (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan)) fun id he => by rw [he]; simp
-    unfold blockRest; dsimp only
-    haveI := ord
-    infer_instance
+    exact leaves_rest _ _ _ _ _ _ _ _ _ _ fun id he => by rw [he]; simp
   · rw [e]
-    have ord := flags_ordinary ir (hotPlan (drvInp plan)) (Meter.emit (doorSt ir (drvInp plan) i) (meterAt ir plan i)) ((drvInp plan).block i)
-      { phi := -(meterAt ir plan i).paid } (kindAt ir (drvInp plan) i) (hot ir (drvInp plan) i).2
-      (routeAt ir (drvInp plan) i (hot ir (drvInp plan) i).1) (drvXmm ir (drvInp plan))
-    unfold blockRest; dsimp only
-    haveI := ord
-    infer_instance
+    exact flags_rest ..
+
 
 end Compiled
 

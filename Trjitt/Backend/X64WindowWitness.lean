@@ -212,7 +212,14 @@ theorem block_eq {i : Nat} (hi : i < plan.blocks.size) (h : blockFacts i = true)
     blockTail ir plan i ((inp.block i).slices.toList.foldl (emitSl ir plan i) (debitOf i (hot ir inp i).1)) := by
   simp only [blockFacts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true'] at h
   obtain ⟨h1, h4⟩ := h
-  exact (block_chain h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h4
+  have hn : invertedPc ir plan i = none := by
+    rw [shape.2.1] at hi
+    match i with
+    | 0 => kernel_rfl
+    | 1 => kernel_rfl
+    | 2 => kernel_rfl
+    | i + 3 => omega
+  exact (block_chain_ordinary hn h1 (fun _ => slotQ_emitted rfl rfl) (fun _ _ h => SlotOk.meta h.1) h4
     (slices_ok hi h4)).2
 
 /-- A plain slice binds no label and goes nowhere of its own. -/
@@ -261,7 +268,8 @@ theorem hot_eq : ∃ w1 w2, sHot ir inp = X3 w1 w2 table := by
   refine ⟨w1, w2, ?_⟩
   have e : inp.headers.size = 3 := by rw [ofPlan_headers_size]; exact shape.2.1
   unfold sHot
-  rw [e, hot_door, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ list2]
+  have hn : invertedPc ir plan 2 = none := by kernel_rfl
+  rw [e, hot_door hn, emitOrdinaryBlock_empty ir _ _ _ _ _ _ _ _ list2]
   unfold X3
   rw [← h2]
   rfl

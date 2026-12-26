@@ -270,18 +270,29 @@ theorem flags_open (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (inc :
   dsimp only
   cases proId? <;> dsimp only <;> (split <;> infer_instance)
 
+theorem flags_rest (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (blk : MachBlock)
+    (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
+    (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) :
+    Flags st (blockRest ir plan st blk next? m kind body route xmm) := by
+  unfold blockRest
+  split
+  · rename_i pc _
+    haveI := flags_ordinary ir plan st (beforeCond blk pc) m kind body route xmm
+    unfold emitInverted
+    infer_instance
+  · haveI := flags_ordinary ir plan st blk m kind body route xmm
+    dsimp only
+    infer_instance
+
+#trjitt_verify_axioms flags_rest
+
 theorem flags_block (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat) (blk : MachBlock)
     (next? : Option Nat) (m : Meter.At) (kind : SliceKind) (body : Option UInt32)
     (route : Option (UInt32 × Meter.At)) (xmm : X64Xmm.Plan) (proId? : Option UInt32) :
-    Flags st (emitX64Block ir plan st i blk next? m kind body route xmm proId?) := by
+    Flags st (emitX64Block ir plan st i blk next? m kind body route xmm proId? true) := by
   rw [emitX64Block_split]
   refine (flags_open ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId?).trans ?_
-  generalize blockOpen ir plan st (X64Xmm.hint xmm blk.startPc.toNat).incoming blk.startPc proId? = t
-  have ord := flags_ordinary ir plan t blk m kind body route xmm
-  unfold blockRest
-  dsimp only
-  haveI := ord
-  infer_instance
+  exact flags_rest ir plan _ blk next? m kind body route xmm
 
 theorem flags_next (ir : PackedIrProg) (inp : X64Stream.Input) (i : Nat) : Flags (hot ir inp i).1 (hot ir inp (i + 1)).1 := by
   have h1 : Flags (hot ir inp i).1 (blockIn ir inp i (hot ir inp i).1) := by

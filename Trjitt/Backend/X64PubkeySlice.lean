@@ -342,7 +342,7 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {E : Nat → VmState →
     (h : PubkeyOk ir plan i fast sl g0 g1) (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s)
     (hr : Rest ir plan fast i (guardOut ir plan i s sl g0 (some g1)) sl.endPc.toNat
       (sl.cuConsumedBefore.toNat + blockCuSum ir sl.startPc.toNat sl.endPc.toNat) e)
-    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockTail ir plan i e)
+    (ht : (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e)
     (hd : Strides ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat) (G : Guest ir plan fast sys vm0 vmE st m.2)
     (hm : Roomy β (((drvInp plan).block i).blockMaxCu.toNat - sl.cuConsumedBefore.toNat) st)
     (C : Cur arch a ir plan fast vmE (offAt ir plan s) ((meterAt ir plan i).paid - sl.cuConsumedBefore.toNat + β)

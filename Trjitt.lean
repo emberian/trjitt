@@ -720,5 +720,6 @@ import Trjitt.Decompile.KindHandover
 import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.KindLoopSandwich
 import Trjitt.Ir.SkewMeter
+import Trjitt.Backend.X64SkewMeterPlan
 import Trjitt.Ir.SkewElide
 import Trjitt.Decompile.SkewWaveState

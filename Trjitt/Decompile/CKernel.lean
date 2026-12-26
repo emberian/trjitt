@@ -506,12 +506,267 @@ def transferCheckedFn : CFn where
       (.ret (costExpr true))
       (.ret (.litU64 0))
 
+def burnBaseParams : List (String × CType) :=
+  [ ("signer", .bool), ("acct_writable", .bool), ("mint_writable", .bool),
+    ("acct_len", .u64), ("mint_len", .u64), ("auth_len", .u64),
+    ("am0", .u64), ("am1", .u64), ("am2", .u64), ("am3", .u64),
+    ("ao0", .u64), ("ao1", .u64), ("ao2", .u64), ("ao3", .u64),
+    ("have", .u64), ("del0", .u64),
+    ("del_tag", .u8), ("state", .u8), ("native", .u8),
+    ("mk0", .u64), ("mk1", .u64), ("mk2", .u64), ("mk3", .u64),
+    ("supply", .u64), ("mint_init", .u8),
+    ("ak0", .u64), ("ak1", .u64), ("ak2", .u64), ("ak3", .u64),
+    ("tag", .u8), ("ix_len", .u64), ("amount", .u64) ]
+
+def burnCheckedExtraParams : List (String × CType) :=
+  [ ("mint_decimals", .u8), ("decimals", .u8) ]
+
+def burnableExpr : CExpr :=
+  andChain
+    [ .var 0, .var 1, .var 2,
+      .bin .eqU64 (.var 3) (.litU64 165),
+      .bin .eqU64 (.var 4) (.litU64 82),
+      .bin .neU64 (.var 5) (.litU64 355),
+      .bin .leU64 (.var 5) (.litU64 10485760),
+      .bin .eqU8 (.var 17) (.litU8 1),
+      .bin .neU8 (.var 18) (.litU8 1),
+      .bin .eqU8 (.var 24) (.litU8 1),
+      .bin .leU64 (.var 31) (.var 14),
+      .bin .leU64 (.var 31) (.var 23),
+      .bin .eqU64 (.var 6) (.var 19),
+      .bin .eqU64 (.var 7) (.var 20),
+      .bin .eqU64 (.var 8) (.var 21),
+      .bin .eqU64 (.var 9) (.var 22),
+      .bin .eqU64 (.var 10) (.var 25),
+      .bin .eqU64 (.var 11) (.var 26),
+      .bin .eqU64 (.var 12) (.var 27),
+      .bin .eqU64 (.var 13) (.var 28),
+      .bin .neU64 (.var 10) (.litU64 0),
+      .bin .neU64 (.var 10) (.litU64 6922372452995052288),
+      .bin .orB (.bin .neU8 (.var 16) (.litU8 1)) (.bin .neU64 (.var 15) (.var 25)) ]
+
+def burnCostExpr (checked : Bool) : CExpr :=
+  .bin .addU64
+    (.mux (.bin .eqU64 (.var 31) (.litU64 0))
+      (.litU64 (if checked then 160 else 149))
+      (.litU64 (if checked then 138 else 131)))
+    (.mux (.bin .eqU8 (.var 16) (.litU8 1)) (.litU64 2) (.litU64 0))
+
+def burnFn : CFn where
+  name := "trjitt_token_burn_cost"
+  params := burnBaseParams
+  retTy := .u64
+  body :=
+    .ite
+      (andChain
+        [ burnableExpr,
+          .bin .eqU8 (.var 29) (.litU8 8),
+          .bin .leU64 (.litU64 9) (.var 30),
+          .bin .leU64 (.var 30) (.litU64 10485760) ])
+      (.ret (burnCostExpr false))
+      (.ret (.litU64 0))
+
+def burnCheckedFn : CFn where
+  name := "trjitt_token_burn_checked_cost"
+  params := burnBaseParams ++ burnCheckedExtraParams
+  retTy := .u64
+  body :=
+    .ite
+      (andChain
+        [ burnableExpr,
+          .bin .eqU8 (.var 29) (.litU8 15),
+          .bin .leU64 (.litU64 10) (.var 30),
+          .bin .leU64 (.var 30) (.litU64 10485760),
+          .bin .eqU8 (.var 33) (.var 32) ])
+      (.ret (burnCostExpr true))
+      (.ret (.litU64 0))
+
+def mintToBaseParams : List (String × CType) :=
+  [ ("signer", .bool), ("mint_writable", .bool), ("dst_writable", .bool),
+    ("mint_len", .u64), ("dst_len", .u64), ("auth_len", .u64),
+    ("mk0", .u64), ("mk1", .u64), ("mk2", .u64), ("mk3", .u64),
+    ("ma_tag", .u8),
+    ("ma0", .u64), ("ma1", .u64), ("ma2", .u64), ("ma3", .u64),
+    ("supply", .u64), ("mint_init", .u8),
+    ("dm0", .u64), ("dm1", .u64), ("dm2", .u64), ("dm3", .u64),
+    ("dst_state", .u8), ("dst_native", .u8),
+    ("ak0", .u64), ("ak1", .u64), ("ak2", .u64), ("ak3", .u64),
+    ("tag", .u8), ("ix_len", .u64), ("amount", .u64) ]
+
+def mintToCheckedExtraParams : List (String × CType) :=
+  [ ("mint_decimals", .u8), ("decimals", .u8) ]
+
+def mintableExpr : CExpr :=
+  andChain
+    [ .var 0, .var 1, .var 2,
+      .bin .eqU64 (.var 3) (.litU64 82),
+      .bin .eqU64 (.var 4) (.litU64 165),
+      .bin .neU64 (.var 5) (.litU64 355),
+      .bin .leU64 (.var 5) (.litU64 10485760),
+      .bin .eqU8 (.var 16) (.litU8 1),
+      .bin .eqU8 (.var 10) (.litU8 1),
+      .bin .eqU8 (.var 21) (.litU8 1),
+      .bin .neU8 (.var 22) (.litU8 1),
+      .bin .leU64 (.var 15) (.bin .subU64 (.litU64 18446744073709551615) (.var 29)),
+      .bin .eqU64 (.var 17) (.var 6),
+      .bin .eqU64 (.var 18) (.var 7),
+      .bin .eqU64 (.var 19) (.var 8),
+      .bin .eqU64 (.var 20) (.var 9),
+      .bin .eqU64 (.var 11) (.var 23),
+      .bin .eqU64 (.var 12) (.var 24),
+      .bin .eqU64 (.var 13) (.var 25),
+      .bin .eqU64 (.var 14) (.var 26) ]
+
+def mintToCostExpr (checked : Bool) : CExpr :=
+  .mux (.bin .eqU64 (.var 29) (.litU64 0))
+    (.litU64 (if checked then 163 else 132))
+    (.litU64 (if checked then 153 else 120))
+
+def mintToFn : CFn where
+  name := "trjitt_token_mint_to_cost"
+  params := mintToBaseParams
+  retTy := .u64
+  body :=
+    .ite
+      (andChain
+        [ mintableExpr,
+          .bin .eqU8 (.var 27) (.litU8 7),
+          .bin .leU64 (.litU64 9) (.var 28),
+          .bin .leU64 (.var 28) (.litU64 10485760) ])
+      (.ret (mintToCostExpr false))
+      (.ret (.litU64 0))
+
+def mintToCheckedFn : CFn where
+  name := "trjitt_token_mint_to_checked_cost"
+  params := mintToBaseParams ++ mintToCheckedExtraParams
+  retTy := .u64
+  body :=
+    .ite
+      (andChain
+        [ mintableExpr,
+          .bin .eqU8 (.var 27) (.litU8 14),
+          .bin .leU64 (.litU64 10) (.var 28),
+          .bin .leU64 (.var 28) (.litU64 10485760),
+          .bin .eqU8 (.var 31) (.var 30) ])
+      (.ret (mintToCostExpr true))
+      (.ret (.litU64 0))
+
 def tokenHeader : CHeader where
   guard := "TRJITT_TOKEN_KERNEL_H"
-  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n * What the answers mean is `transfer_instr` and `checked_instr` in Trjitt/Decompile/VerifiedTokenFastPath.lean. */"
-  fns := [transferFn, transferCheckedFn]
+  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n * Transfer and TransferChecked are bytecode-certified in Trjitt/Decompile/VerifiedTokenFastPath.lean; Burn/BurnChecked/MintTo/MintToChecked are AST-proved equal to Trjitt/Decompile/TokenKernel.lean. */"
+  fns := [transferFn, transferCheckedFn, burnFn, burnCheckedFn, mintToFn, mintToCheckedFn]
 
 theorem tokenHeader_wf : tokenHeader.wf = true := rfl
+
+theorem burnFn_sound
+    (signer acctWritable mintWritable : Bool) (acctLen mintLen authLen : UInt64)
+    (am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 : UInt64) (delTag state native : UInt8)
+    (mk0 mk1 mk2 mk3 supply : UInt64) (mintInit : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64) :
+    burnFn.eval []
+      [ .bool signer, .bool acctWritable, .bool mintWritable,
+        .u64 acctLen, .u64 mintLen, .u64 authLen,
+        .u64 am0, .u64 am1, .u64 am2, .u64 am3,
+        .u64 ao0, .u64 ao1, .u64 ao2, .u64 ao3,
+        .u64 have_, .u64 del0, .u8 delTag, .u8 state, .u8 native,
+        .u64 mk0, .u64 mk1, .u64 mk2, .u64 mk3,
+        .u64 supply, .u8 mintInit,
+        .u64 ak0, .u64 ak1, .u64 ak2, .u64 ak3,
+        .u8 tag, .u64 ixLen, .u64 amount ] =
+    some (.u64 (TokenKernel.burn signer acctWritable mintWritable acctLen mintLen authLen
+      am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 delTag state native
+      mk0 mk1 mk2 mk3 supply mintInit ak0 ak1 ak2 ak3 tag ixLen amount)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold TokenKernel.burn TokenKernel.burnable TokenKernel.burnCost
+    dsimp only [burnFn, burnableExpr, burnCostExpr, andChain, List.foldl, lookupVar, evalStmt,
+      evalExpr, evalBin, Option.map]
+    cases (amount == 0) <;> cases (delTag == 1) <;>
+      (dsimp only [CVal.ty]; split <;> rfl)
+  · rfl
+
+theorem burnCheckedFn_sound
+    (signer acctWritable mintWritable : Bool) (acctLen mintLen authLen : UInt64)
+    (am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 : UInt64) (delTag state native : UInt8)
+    (mk0 mk1 mk2 mk3 supply : UInt64) (mintInit : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64)
+    (mintDecimals decimals : UInt8) :
+    burnCheckedFn.eval []
+      [ .bool signer, .bool acctWritable, .bool mintWritable,
+        .u64 acctLen, .u64 mintLen, .u64 authLen,
+        .u64 am0, .u64 am1, .u64 am2, .u64 am3,
+        .u64 ao0, .u64 ao1, .u64 ao2, .u64 ao3,
+        .u64 have_, .u64 del0, .u8 delTag, .u8 state, .u8 native,
+        .u64 mk0, .u64 mk1, .u64 mk2, .u64 mk3,
+        .u64 supply, .u8 mintInit,
+        .u64 ak0, .u64 ak1, .u64 ak2, .u64 ak3,
+        .u8 tag, .u64 ixLen, .u64 amount,
+        .u8 mintDecimals, .u8 decimals ] =
+    some (.u64 (TokenKernel.burnChecked signer acctWritable mintWritable acctLen mintLen authLen
+      am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 delTag state native
+      mk0 mk1 mk2 mk3 supply mintInit ak0 ak1 ak2 ak3 tag ixLen amount
+      mintDecimals decimals)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold TokenKernel.burnChecked TokenKernel.burnable TokenKernel.burnCost
+    dsimp only [burnCheckedFn, burnableExpr, burnCostExpr, andChain, List.foldl, lookupVar, evalStmt,
+      evalExpr, evalBin, Option.map]
+    cases (amount == 0) <;> cases (delTag == 1) <;>
+      (dsimp only [CVal.ty]; split <;> rfl)
+  · rfl
+
+theorem mintToFn_sound
+    (signer mintWritable dstWritable : Bool) (mintLen dstLen authLen : UInt64)
+    (mk0 mk1 mk2 mk3 : UInt64) (maTag : UInt8) (ma0 ma1 ma2 ma3 supply : UInt64) (mintInit : UInt8)
+    (dm0 dm1 dm2 dm3 : UInt64) (dstState dstNative : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64) :
+    mintToFn.eval []
+      [ .bool signer, .bool mintWritable, .bool dstWritable,
+        .u64 mintLen, .u64 dstLen, .u64 authLen,
+        .u64 mk0, .u64 mk1, .u64 mk2, .u64 mk3, .u8 maTag,
+        .u64 ma0, .u64 ma1, .u64 ma2, .u64 ma3,
+        .u64 supply, .u8 mintInit,
+        .u64 dm0, .u64 dm1, .u64 dm2, .u64 dm3, .u8 dstState, .u8 dstNative,
+        .u64 ak0, .u64 ak1, .u64 ak2, .u64 ak3,
+        .u8 tag, .u64 ixLen, .u64 amount ] =
+    some (.u64 (TokenKernel.mintTo signer mintWritable dstWritable mintLen dstLen authLen
+      mk0 mk1 mk2 mk3 maTag ma0 ma1 ma2 ma3 supply mintInit
+      dm0 dm1 dm2 dm3 dstState dstNative ak0 ak1 ak2 ak3 tag ixLen amount)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold TokenKernel.mintTo TokenKernel.mintable TokenKernel.mintToCost
+    dsimp only [mintToFn, mintableExpr, mintToCostExpr, andChain, List.foldl, lookupVar, evalStmt,
+      evalExpr, evalBin, Option.map]
+    cases (amount == 0) <;> (dsimp only [CVal.ty]; split <;> rfl)
+  · rfl
+
+theorem mintToCheckedFn_sound
+    (signer mintWritable dstWritable : Bool) (mintLen dstLen authLen : UInt64)
+    (mk0 mk1 mk2 mk3 : UInt64) (maTag : UInt8) (ma0 ma1 ma2 ma3 supply : UInt64) (mintInit : UInt8)
+    (dm0 dm1 dm2 dm3 : UInt64) (dstState dstNative : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64)
+    (mintDecimals decimals : UInt8) :
+    mintToCheckedFn.eval []
+      [ .bool signer, .bool mintWritable, .bool dstWritable,
+        .u64 mintLen, .u64 dstLen, .u64 authLen,
+        .u64 mk0, .u64 mk1, .u64 mk2, .u64 mk3, .u8 maTag,
+        .u64 ma0, .u64 ma1, .u64 ma2, .u64 ma3,
+        .u64 supply, .u8 mintInit,
+        .u64 dm0, .u64 dm1, .u64 dm2, .u64 dm3, .u8 dstState, .u8 dstNative,
+        .u64 ak0, .u64 ak1, .u64 ak2, .u64 ak3,
+        .u8 tag, .u64 ixLen, .u64 amount,
+        .u8 mintDecimals, .u8 decimals ] =
+    some (.u64 (TokenKernel.mintToChecked signer mintWritable dstWritable mintLen dstLen authLen
+      mk0 mk1 mk2 mk3 maTag ma0 ma1 ma2 ma3 supply mintInit
+      dm0 dm1 dm2 dm3 dstState dstNative ak0 ak1 ak2 ak3 tag ixLen amount
+      mintDecimals decimals)) := by
+  apply CFn.eval_of_inl
+  · rfl
+  · unfold TokenKernel.mintToChecked TokenKernel.mintable TokenKernel.mintToCost
+    dsimp only [mintToCheckedFn, mintableExpr, mintToCostExpr, andChain, List.foldl, lookupVar, evalStmt,
+      evalExpr, evalBin, Option.map]
+    cases (amount == 0) <;> (dsimp only [CVal.ty]; split <;> rfl)
+  · rfl
 
 theorem transferFn_sound
     (signer srcWritable dstWritable : Bool) (srcLen dstLen authLen : UInt64)
@@ -1343,6 +1598,10 @@ def cli (args : List String) : IO UInt32 := do
 #trjitt_verify_axioms tokenHeader_wf
 #trjitt_verify_axioms transferFn_sound
 #trjitt_verify_axioms transferCheckedFn_sound
+#trjitt_verify_axioms burnFn_sound
+#trjitt_verify_axioms burnCheckedFn_sound
+#trjitt_verify_axioms mintToFn_sound
+#trjitt_verify_axioms mintToCheckedFn_sound
 #trjitt_verify_axioms earlyHeader_wf
 #trjitt_verify_axioms differFn_sound
 #trjitt_verify_axioms changedFn_sound

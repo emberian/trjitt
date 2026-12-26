@@ -57,4 +57,89 @@ def transferChecked (signer srcWritable dstWritable : Bool) (srcLen dstLen authL
   then cost true (delTag == 1) (native == 1) amount
   else 0
 
+/-- Compute units of an SPL Token `Burn` or `BurnChecked` signed by the owner. -/
+@[inline] def burnCost (checked delegate : Bool) (amount : UInt64) : UInt64 :=
+  (if amount == 0 then (if checked then 160 else 149)
+   else (if checked then 138 else 131)) + (if delegate then 2 else 0)
+
+/-- Common guards for SPL Token `Burn` and `BurnChecked`: accounts token, mint, authority.
+    Rejects ownerless (word-0 zero or incinerator `0x6011348d72903300`) and native accounts so
+    the instruction stays on the canonical owner-signed branch of `spl_token.so`. -/
+@[inline] def burnable (signer acctWritable mintWritable : Bool) (acctLen mintLen authLen : UInt64)
+    (am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 : UInt64) (delTag state native : UInt8)
+    (mk0 mk1 mk2 mk3 supply : UInt64) (mintInit : UInt8)
+    (ak0 ak1 ak2 ak3 amount : UInt64) : Bool :=
+  signer && acctWritable && mintWritable && acctLen == 165 && mintLen == 82 &&
+  authLen != 355 && authLen ≤ 10485760 && state == 1 && native != 1 && mintInit == 1 &&
+  amount ≤ have_ && amount ≤ supply &&
+  am0 == mk0 && am1 == mk1 && am2 == mk2 && am3 == mk3 &&
+  ao0 == ak0 && ao1 == ak1 && ao2 == ak2 && ao3 == ak3 &&
+  ao0 != 0 && ao0 != 6922372452995052288 &&
+  (delTag != 1 || del0 != ak0)
+
+/-- `Burn`: accounts token, mint, authority. -/
+@[export trjitt_token_burn_cost]
+def burn (signer acctWritable mintWritable : Bool) (acctLen mintLen authLen : UInt64)
+    (am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 : UInt64) (delTag state native : UInt8)
+    (mk0 mk1 mk2 mk3 supply : UInt64) (mintInit : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64) : UInt64 :=
+  if burnable signer acctWritable mintWritable acctLen mintLen authLen am0 am1 am2 am3 ao0 ao1 ao2 ao3
+      have_ del0 delTag state native mk0 mk1 mk2 mk3 supply mintInit ak0 ak1 ak2 ak3 amount &&
+    tag == 8 && 9 ≤ ixLen && ixLen ≤ 10485760 then burnCost false (delTag == 1) amount
+  else 0
+
+/-- `BurnChecked`: accounts token, mint, authority. -/
+@[export trjitt_token_burn_checked_cost]
+def burnChecked (signer acctWritable mintWritable : Bool) (acctLen mintLen authLen : UInt64)
+    (am0 am1 am2 am3 ao0 ao1 ao2 ao3 have_ del0 : UInt64) (delTag state native : UInt8)
+    (mk0 mk1 mk2 mk3 supply : UInt64) (mintInit : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64)
+    (mintDecimals decimals : UInt8) : UInt64 :=
+  if burnable signer acctWritable mintWritable acctLen mintLen authLen am0 am1 am2 am3 ao0 ao1 ao2 ao3
+      have_ del0 delTag state native mk0 mk1 mk2 mk3 supply mintInit ak0 ak1 ak2 ak3 amount &&
+    tag == 15 && 10 ≤ ixLen && ixLen ≤ 10485760 && decimals == mintDecimals
+  then burnCost true (delTag == 1) amount
+  else 0
+
+/-- Compute units of an SPL Token `MintTo` or `MintToChecked` signed by the mint authority. -/
+@[inline] def mintToCost (checked : Bool) (amount : UInt64) : UInt64 :=
+  if amount == 0 then (if checked then 163 else 132)
+  else (if checked then 153 else 120)
+
+/-- Common guards for SPL Token `MintTo` and `MintToChecked`: accounts mint, dest, authority. -/
+@[inline] def mintable (signer mintWritable dstWritable : Bool) (mintLen dstLen authLen : UInt64)
+    (mk0 mk1 mk2 mk3 : UInt64) (maTag : UInt8) (ma0 ma1 ma2 ma3 supply : UInt64) (mintInit : UInt8)
+    (dm0 dm1 dm2 dm3 : UInt64) (dstState dstNative : UInt8)
+    (ak0 ak1 ak2 ak3 amount : UInt64) : Bool :=
+  signer && mintWritable && dstWritable && mintLen == 82 && dstLen == 165 &&
+  authLen != 355 && authLen ≤ 10485760 && mintInit == 1 && maTag == 1 &&
+  dstState == 1 && dstNative != 1 &&
+  supply ≤ 18446744073709551615 - amount &&
+  dm0 == mk0 && dm1 == mk1 && dm2 == mk2 && dm3 == mk3 &&
+  ma0 == ak0 && ma1 == ak1 && ma2 == ak2 && ma3 == ak3
+
+/-- `MintTo`: accounts mint, dest, authority. -/
+@[export trjitt_token_mint_to_cost]
+def mintTo (signer mintWritable dstWritable : Bool) (mintLen dstLen authLen : UInt64)
+    (mk0 mk1 mk2 mk3 : UInt64) (maTag : UInt8) (ma0 ma1 ma2 ma3 supply : UInt64) (mintInit : UInt8)
+    (dm0 dm1 dm2 dm3 : UInt64) (dstState dstNative : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64) : UInt64 :=
+  if mintable signer mintWritable dstWritable mintLen dstLen authLen mk0 mk1 mk2 mk3 maTag
+      ma0 ma1 ma2 ma3 supply mintInit dm0 dm1 dm2 dm3 dstState dstNative ak0 ak1 ak2 ak3 amount &&
+    tag == 7 && 9 ≤ ixLen && ixLen ≤ 10485760 then mintToCost false amount
+  else 0
+
+/-- `MintToChecked`: accounts mint, dest, authority. -/
+@[export trjitt_token_mint_to_checked_cost]
+def mintToChecked (signer mintWritable dstWritable : Bool) (mintLen dstLen authLen : UInt64)
+    (mk0 mk1 mk2 mk3 : UInt64) (maTag : UInt8) (ma0 ma1 ma2 ma3 supply : UInt64) (mintInit : UInt8)
+    (dm0 dm1 dm2 dm3 : UInt64) (dstState dstNative : UInt8)
+    (ak0 ak1 ak2 ak3 : UInt64) (tag : UInt8) (ixLen amount : UInt64)
+    (mintDecimals decimals : UInt8) : UInt64 :=
+  if mintable signer mintWritable dstWritable mintLen dstLen authLen mk0 mk1 mk2 mk3 maTag
+      ma0 ma1 ma2 ma3 supply mintInit dm0 dm1 dm2 dm3 dstState dstNative ak0 ak1 ak2 ak3 amount &&
+    tag == 14 && 10 ≤ ixLen && ixLen ≤ 10485760 && decimals == mintDecimals
+  then mintToCost true amount
+  else 0
+
 end Trjitt.Decompile.TokenKernel

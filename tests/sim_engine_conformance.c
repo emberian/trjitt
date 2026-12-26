@@ -430,6 +430,43 @@ static void test_rpc_observables_and_negative_controls(void) {
  * Test 3: Ordered Jito 5-Tx `simulateBundle` (`tx_1 .. tx_5` Chained Dependency
  *         & Mid-Bundle Failure Rollback)
  * ============================================================================ */
+/* A v0 message counts the writable addresses of all its lookup tables first, then the read-only
+ * ones of all, and not one table after the other. */
+static void test_two_lookup_tables(void) {
+    uint8_t sys_id[32] = {0}, payer[1][32], table[2][32], addrs[2][2][32];
+    memset(payer, 0x11, sizeof(payer));
+    TrjittSimSnapshot *snap = trjitt_sim_snapshot_new(1ULL, 1ULL);
+    assert(trjitt_sim_snapshot_add_account(snap, payer[0], sys_id, 1000000ULL, NULL, 0ULL, 0U, UINT64_MAX) == 0);
+    uint8_t zero[1] = { 0U }, one[1] = { 1U };
+    TrjittSimAltLookup lu[2];
+    memset(lu, 0, sizeof(lu));
+    for (int t = 0; t < 2; t++) {
+        memset(table[t], 0xA0 + t, 32U);
+        memset(addrs[t][0], 0xB0 + t, 32U);     /* looked up as writable */
+        memset(addrs[t][1], 0xC0 + t, 32U);     /* and as read-only */
+        assert(trjitt_sim_snapshot_add_alt(snap, table[t], (const uint8_t (*)[32])addrs[t], 2U) == 0);
+        memcpy(lu[t].account_key, table[t], 32U);
+        lu[t].writable_indexes = zero; lu[t].writable_count = 1U;
+        lu[t].readonly_indexes = one;  lu[t].readonly_count = 1U;
+    }
+    assert(trjitt_sim_snapshot_seal(snap) == 0);
+    TrjittSimTx tx, out;
+    memset(&tx, 0, sizeof(tx));
+    tx.num_required_signatures = 1U;
+    tx.static_accounts_len = 1U;
+    tx.static_accounts = (const uint8_t (*)[32])payer;
+    tx.address_table_lookups = lu;
+    tx.address_table_lookups_len = 2U;
+    uint8_t pos[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    assert(trjitt_sim_tx_resolve(snap, &tx, &out, pos, NULL) == 0);
+    assert(out.static_accounts_len == 5U && out.num_readonly_unsigned == 2U);
+    static const uint8_t want[5] = { 0x11, 0xB0, 0xB1, 0xC0, 0xC1 };
+    for (uint32_t a = 0U; a < 5U; a++) assert(out.static_accounts[pos[a]][0] == want[a]);
+    trjitt_sim_tx_resolve_free(&out);
+    trjitt_sim_snapshot_free(snap);
+    printf("  [PASS] accounts of two lookup tables: all writable ones, then all read-only ones\n");
+}
+
 static void test_jito_5tx_simulate_bundle(void) {
     size_t spl_len = 0U;
     uint8_t *spl_elf = load_file("corpus/mainnet/spl_token.so", &spl_len);
@@ -1375,6 +1412,7 @@ int main(void) {
     printf("=== trjitt_sim_engine conformance & negative-control suite ===\n");
     test_epoch_reset_and_10000_cow_isolation();
     test_rpc_observables_and_negative_controls();
+    test_two_lookup_tables();
     test_jito_5tx_simulate_bundle();
     test_stack_heap_hygiene();
     test_pda_memo();

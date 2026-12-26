@@ -1389,8 +1389,11 @@ static int simd_guest_store(const TrjittSimdProgram *prog,
                 simd_write_host_le(ctx->input_wptr + off, width, val);
                 return 1;
             }
-            *out_fault_kind = (uint8_t)TRJITT_FAULT_STORE_AV;
-            return 0;
+            /* Past the store window the region table decides, as in native code. */
+            if (!simd_has_ext_regions(ctx)) {
+                *out_fault_kind = (uint8_t)TRJITT_FAULT_STORE_AV;
+                return 0;
+            }
         }
     }
     /* 3. Heap (`0x300000000`) */

@@ -5802,14 +5802,15 @@ static int sim_parse_accounts(const TrjittSimSnapshot *snap, const TrjittSimTx *
         pt->sig[n] = (n < n_sigs) ? 1U : 0U;
         pt->wr[n]  = (n < n_wr_signed || (n >= n_sigs && n < wr_unsig_end)) ? 1U : 0U;
     }
-    for (uint32_t l = 0U; l < tx->address_table_lookups_len; l++) {
-        const TrjittSimAltLookup *lu = &tx->address_table_lookups[l];
-        const SimAltTable *alt = NULL;
-        for (uint32_t a = 0U; a < snap->alt_count && !alt; a++) {
-            if (memcmp(snap->alts[a].table_key, lu->account_key, 32U) == 0) alt = snap->alts[a].t;
-        }
-        if (!alt) SIM_REJECT(TRJITT_SIM_ERR_ADDRESS_LOOKUP_NOT_FOUND, 0U);
-        for (int writable = 1; writable >= 0; writable--) {
+    /* A message counts the writable addresses of all its tables first, then the read-only ones of all. */
+    for (int writable = 1; writable >= 0; writable--) {
+        for (uint32_t l = 0U; l < tx->address_table_lookups_len; l++) {
+            const TrjittSimAltLookup *lu = &tx->address_table_lookups[l];
+            const SimAltTable *alt = NULL;
+            for (uint32_t a = 0U; a < snap->alt_count && !alt; a++) {
+                if (memcmp(snap->alts[a].table_key, lu->account_key, 32U) == 0) alt = snap->alts[a].t;
+            }
+            if (!alt) SIM_REJECT(TRJITT_SIM_ERR_ADDRESS_LOOKUP_NOT_FOUND, 0U);
             const uint8_t *indexes = writable ? lu->writable_indexes : lu->readonly_indexes;
             const uint32_t count   = writable ? lu->writable_count   : lu->readonly_count;
             if (count > 0U && !indexes) SIM_REJECT(TRJITT_SIM_ERR_INVALID_PARAMS, 0U);

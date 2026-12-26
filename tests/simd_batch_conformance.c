@@ -744,6 +744,42 @@ static void test_mainnet_amm_elf_parity(const char *elf_path, uint32_t backend) 
     free(elf);
 }
 
+/* The input may be readable through one window and writable only up to `input_wlen`. A store behind
+ * that belongs to the region table, in the interpreter as in native code. */
+static void test_store_past_the_store_window(uint32_t backend) {
+    static const uint64_t code[3] = {
+        0x000000000028217bULL,      /* stxdw [r1 + 40], r2 */
+        0x00000000000000b7ULL,      /* mov64 r0, 0 */
+        0x0000000000000095ULL       /* exit */
+    };
+    TrjittSimdProgram *prog = NULL;
+    assert(trjitt_simd_compile_code((const uint8_t *)code, sizeof(code), 0ULL, 0U, NULL, NULL, 0ULL, &prog) == 0);
+    for (int writable = 1; writable >= 0; writable--) {
+        uint8_t input[64] = {0};
+        TrjittExtRegion reg[2] = {
+            { .vm_addr = 0x400000000ULL, .len = 32ULL, .host_ptr = input, .flags = TRJITT_EXT_REGION_WRITABLE },
+            { .vm_addr = 0x400000020ULL, .len = 32ULL, .host_ptr = input + 32, .flags = writable ? TRJITT_EXT_REGION_WRITABLE : 0U }
+        };
+        TrjittNativeCtx c, *lane = &c;
+        memset(&c, 0, sizeof(c));
+        c.regs[1] = 0x400000000ULL;
+        c.regs[2] = 0x1122334455667788ULL;
+        c.cu = 100;
+        c.input_ptr = c.input_wptr = input;
+        c.input_len = 64ULL;
+        c.input_wlen = 32ULL;
+        c.ext_regions_ptr = reg;
+        c.ext_regions_count = 2ULL;
+        assert(trjitt_simd_exec_batch(prog, &lane, 1U, backend, NULL) == 0);
+        uint64_t got;
+        memcpy(&got, input + 40, 8U);
+        assert(c.exit_code == (writable ? TRJITT_HOST_EXIT_OK : TRJITT_HOST_EXIT_ACCESS_VIOL));
+        assert(got == (writable ? 0x1122334455667788ULL : 0ULL));
+    }
+    trjitt_simd_free(prog);
+    printf("  [PASS] store past the store window (backend %u)\n", backend);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("trjitt_simd_batch conformance: avx512=%d avx2=%d best_backend=%u best_width=%u\n",
@@ -757,6 +793,7 @@ int main(void) {
 
     for (int b = 0; b < n_backends; b++) {
         uint32_t be = backends[b];
+        test_store_past_the_store_window(be);
         test_divergent_and_10mb_cow(be);
         test_mainnet_token_parity("corpus/mainnet/spl_token.so", 0, be);
         test_mainnet_token_parity("corpus/mainnet/spl_token_2022.so", 1, be);

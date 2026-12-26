@@ -177,25 +177,27 @@ abbrev calleeHeaderBytes : Int32 := 48
   | .b4 => emitMov32mr b base disp src
   | .b8 => emitMov64mr b base disp src
 
+/-- How often the frame accesses from slot `pc` on have each offset, how many there are, and how many reach without a bias. -/
+private def frameOffsets (slots : ByteArray) : Nat → Nat → Array Nat → Nat → Nat → Array Nat × Nat × Nat
+  | 0, _, hist, count, original => (hist, count, original)
+  | n + 1, pc, hist, count, original =>
+    let i := 16 * pc
+    let tag := slots.get! i
+    if tag >= 21 && tag <= 23 then
+      let off := (slots.get! (i+4)).toNat + (slots.get! (i+5)).toNat * 256
+      if off >= 61440 then
+        let d := off - 61440
+        frameOffsets slots n (pc + 1) (hist.modify d (· + 1)) (count + 1) (if d >= 3968 then original + 1 else original)
+      else frameOffsets slots n (pc + 1) hist count original
+    else frameOffsets slots n (pc + 1) hist count original
+
 /-- Pick the densest 256-byte interval of a fixed frame. The packed
     fast-frame tags 21..23 all carry the original offset in bytes 4..5.
     This scan only chooses a layout, so even unreachable slots are safe
     to count. Keep rbp unbiased unless the savings cover setup. -/
-private def bestFrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat := Id.run do
+@[irreducible] private def bestFrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat := Id.run do
   if !fixedFrame4K ir.version cfg || ir.slots.size != 16 * ir.numSlots then return 0
-  let mut hist := Array.replicate 4096 (0 : Nat)
-  let mut count := 0
-  let mut original := 0
-  for pc in [:ir.numSlots] do
-    let i := 16 * pc
-    let tag := ir.slots.get! i
-    if tag >= 21 && tag <= 23 then
-      let off := (ir.slots.get! (i+4)).toNat + (ir.slots.get! (i+5)).toNat * 256
-      if off >= 61440 then
-        let d := off - 61440
-        if d >= 3968 then original := original + 1
-        hist := hist.modify d (· + 1)
-        count := count + 1
+  let (hist, count, original) := frameOffsets ir.slots ir.numSlots 0 (Array.replicate 4096 (0 : Nat)) 0 0
   if count ≤ original + 2 then return 0
   let mut best := original + 2
   let mut bias := 0

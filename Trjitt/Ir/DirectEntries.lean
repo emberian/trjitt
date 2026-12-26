@@ -925,6 +925,50 @@ def splitSet (p : PackedIrProg) (base : BitSet) : BitSet :=
   let (bs, any) := splitLong p (Backend.Reach.directView { p with leaders := base }) p.numSlots 0 0 base false
   if any && (scan p p.numSlots 0 (BitSet.empty p.numSlots)).isSome && bs.test p.entryPc then bs else base
 
+/-- Whether the starts in `base` from slot `pc` on leave no block of `maxBlock` slots. -/
+def allShort (base : BitSet) : Nat → Nat → Nat → Bool
+  | 0, _, _ => true
+  | n+1, pc, len =>
+    if base.test pc then allShort base n (pc+1) 1
+    else if len ≥ maxBlock - 1 then false
+    else allShort base n (pc+1) (len+1)
+
+theorem splitLong_short (p q : PackedIrProg) (base : BitSet) (hq : ∀ i, base.test i = true → q.isLeader i = true) :
+    ∀ n pc len len' bs any, len' ≤ len → allShort base n pc len = true → splitLong p q n pc len' bs any = (bs, any)
+  | 0, _, _, _, _, _, _, _ => rfl
+  | n+1, pc, len, len', bs, any, hl, h => by
+    unfold allShort at h
+    unfold splitLong
+    by_cases hb : base.test pc = true
+    · rw [ite_eq_left hb] at h
+      rw [ite_eq_left (hq pc hb)]
+      exact splitLong_short p q base hq n _ _ _ _ _ (Nat.le_refl _) h
+    · rw [ite_eq_right hb] at h
+      split at h
+      · cases h
+      · rename_i hs
+        split
+        · exact splitLong_short p q base hq n _ _ _ _ _ (by omega) h
+        · have : (decide (len' ≥ maxBlock - 1)) = false := decide_eq_false (by omega)
+          rw [this, Bool.false_and, ite_eq_right Bool.false_ne_true]
+          exact splitLong_short p q base hq n _ _ _ _ _ (by omega) h
+
+/-- `splitSet`, which first asks whether the starts it is given leave a long block at all. -/
+def splitSetFast (p : PackedIrProg) (base : BitSet) : BitSet :=
+  if allShort base p.numSlots 0 0 then base else
+  let (bs, any) := splitLong p (Backend.Reach.directView { p with leaders := base }) p.numSlots 0 0 base false
+  if any && (scan p p.numSlots 0 (BitSet.empty p.numSlots)).isSome && bs.test p.entryPc then bs else base
+
+@[csimp] theorem splitSet_eq_fast : @splitSet = @splitSetFast := by
+  funext p base
+  unfold splitSetFast
+  split
+  · rename_i h
+    unfold splitSet
+    rw [splitLong_short p _ base (fun i hi => Backend.Reach.directView_keeps { p with leaders := base } i hi) _ _ _ _ _ _ (Nat.le_refl _) h]
+    rfl
+  · rfl
+
 theorem splitSet_lead (p : PackedIrProg) (base : BitSet) (h : base.test p.entryPc = true) : (splitSet p base).test p.entryPc = true := by
   unfold splitSet
   dsimp only

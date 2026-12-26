@@ -71,7 +71,7 @@ theorem closed_of_check {p : PackedIrProg} {M : Nat → UInt8} {text : Bool} (h 
   refine ⟨h1, fun pc hpc => (fits_spec (H pc hpc).1).1, fun pc hpc => (fits_spec (H pc hpc).1).2, fun ⟨q, r, hq, hr⟩ pc hpc hl he i hi => ?_⟩
   have ht : text = true := ht.resolve_right fun hn => hasCallx_spec hn q hq r hr
   have T := (H pc hpc).2 ht
-  unfold textFits at T
+  unfold textFits textOp at T
   rw [hl, he, hi] at T
   simp only [Bool.false_or, Bool.and_eq_true] at T
   obtain ⟨t1, t2⟩ := fits_spec T.1
@@ -105,8 +105,7 @@ theorem closed (p : PackedIrProg) : Closed p (codeAt (frameSaves p)) := by
   dsimp only
   split
   · rename_i h
-    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at h
-    exact closed_of_check h.1 h.2
+    exact closed_of_check h (by cases hasCallx p p.numSlots <;> simp)
   · exact closed_all p
 
 /-! ## 2. The call records of a run -/

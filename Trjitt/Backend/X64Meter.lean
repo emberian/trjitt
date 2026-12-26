@@ -1,4 +1,6 @@
 import Trjitt.Backend.MachPlan
+import Trjitt.Backend.Partition
+import Trjitt.Backend.Reach
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Ir.PackedSem
 
@@ -76,41 +78,140 @@ def scan (ir : PackedIrProg) (endPc : Nat) : Nat → Nat → Nat → Option Nat 
 def scanOf (ir : PackedIrProg) (h : X64Stream.Header) : End × Nat :=
   scan ir h.endPc.toNat (h.endPc.toNat - h.startPc.toNat + 1) h.startPc.toNat 0 none
 
-/-- Union-find in which every node knows its constant against its root, and every root the range of its nodes. -/
-structure Uf where
-  up : Array Nat
-  d  : Array Int
-  lo : Array Int
-  hi : Array Int
+/-! The same from the packed words: taking a slot apart allocates its operation. -/
 
-def Uf.find (u : Uf) (x : Nat) : Nat × Int := Id.run do
-  let mut x := x
-  let mut s : Int := 0
-  for _ in [0:64] do
-    let p := u.up[x]!
-    if p == x then break
-    s := s + u.d[x]!
-    x := p
-  return (x, s)
+@[inline] def loAt (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+  if 16 * pc + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots (16 * pc) else 0
 
-/-- Ask for `phi a - phi b = c`; false when they already differ otherwise, or the range grew past `room`. Ranks are kept by size of range slot. -/
-def Uf.join (u : Uf) (rank : Array Nat) (a b : Nat) (c : Int) (room : Option Int) : Uf × Array Nat × Bool :=
-  let (ra, sa) := u.find a
-  let (rb, sb) := u.find b
-  if ra == rb then (u, rank, sa - sb == c) else
-  -- phi ra - phi rb
-  let o := sb + c - sa
-  let lo := min u.lo[rb]! (u.lo[ra]! + o)
-  let hi := max u.hi[rb]! (u.hi[ra]! + o)
-  let wide : Bool := match room with | some r => decide (hi - lo > r) | none => false
-  if wide then (u, rank, false) else
-  let ⟨up, d, los, his⟩ := u
-  if rank[ra]! ≤ rank[rb]! then
-    let k := rank[rb]!
-    let bump := rank[ra]! == k
-    (⟨up.set! ra rb, d.set! ra o, los.set! rb lo, his.set! rb hi⟩, if bump then rank.set! rb (k + 1) else rank, true)
-  else
-    (⟨up.set! rb ra, d.set! rb (-o), los.set! ra (lo - o), his.set! ra (hi - o)⟩, rank, true)
+@[inline] def hiAt (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+  if 16 * pc + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots (16 * pc + 8) else 0
+
+/-- `endOf` the operation in the words `lo`, `hi`. -/
+@[inline] def endW (lo hi : UInt64) (pc endPc : Nat) : End :=
+  match IrOpView.byte0 lo with
+  | 10 => .jump (jumpTargetPc pc (Int16.ofUInt16 (IrOpView.half2 lo)))
+  | 11 | 12 | 13 | 14 => .cond (jumpTargetPc pc (Int16.ofUInt16 (IrOpView.half2 lo))) endPc
+  | 28 => .cond (jumpTargetPc (pc + 1) (Int16.ofUInt16 (IrOpView.half2 lo))) endPc
+  | 15 => .call (IrOpView.word0 hi).toNat endPc
+  | 16 => .host endPc
+  | 17 => .callx endPc
+  | 0 | 18 => .exit
+  | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => .jump endPc
+  | _ => endOf (IrOpView.decodeSlot lo hi) pc endPc
+
+/-- `minCuOf` of the operation whose first word is `lo`. -/
+@[inline] def minCuW (lo : UInt64) : Nat :=
+  match IrOpView.byte0 lo with
+  | 19 => if IrOpView.byte1 lo == 0 then 1 else (IrOpView.byte1 lo).toNat
+  | 28 => 2
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => 1
+  | _ => min (decodeMacroCuX64 (IrOpView.byte3 lo &&& 0x0F)) (decodeMacroCuX64 (IrOpView.byte3 lo >>> 4))
+
+/-- `slotSpan` of it. -/
+@[inline] def spanW (lo : UInt64) : Nat :=
+  match IrOpView.byte0 lo with
+  | 6 | 28 => 2
+  | 0 | 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => 1
+  | _ => if IrOpView.byte2 lo == 0 then 1 else (IrOpView.byte2 lo).toNat
+
+@[inline] def divides (a : AluOp) : Bool := a == .div || a == .mod || a == .sdiv || a == .smod
+
+@[inline] def kindFaults : MacroKind → Bool
+  | .winLoadPair64 | .winStorePair64 | .pubkeyEqBranch => true
+  | _ => false
+
+/-- `mayFault` of it. -/
+@[inline] def faultsW (lo : UInt64) : Bool :=
+  match IrOpView.byte0 lo with
+  | 0 | 7 | 8 | 9 | 25 | 26 | 27 => true
+  | 1 | 2 | 3 | 4 | 28 => divides (aluOpOfU8 (IrOpView.byte1 lo))
+  | 5 | 6 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 => false
+  | _ => kindFaults (MacroKind.ofU8 (IrOpView.byte1 lo))
+
+/-- How the block ends. -/
+def lastW (ir : PackedIrProg) (endPc : Nat) : Nat → Nat → End
+  | 0, _ => .jump endPc
+  | fuel + 1, pc =>
+    let lo := loAt ir pc
+    let next := pc + spanW lo
+    if next < endPc then lastW ir endPc fuel next else endW lo (hiAt ir pc) pc endPc
+
+/-- `scan` while no operation could fault yet. -/
+def scanW (ir : PackedIrProg) (endPc : Nat) : Nat → Nat → Nat → End × Nat
+  | 0, _, cu => (.jump endPc, cu)
+  | fuel + 1, pc, cu =>
+    let lo := loAt ir pc
+    if faultsW lo then (lastW ir endPc (fuel + 1) pc, cu + 1) else
+    let next := pc + spanW lo
+    let cu := cu + minCuW lo
+    if next < endPc then scanW ir endPc fuel next cu else (endW lo (hiAt ir pc) pc endPc, cu)
+
+theorem slot_words (ir : PackedIrProg) (pc : Nat) : ir.getSlot pc = IrOpView.decodeSlot (loAt ir pc) (hiAt ir pc) := by
+  rw [Reach.getSlot_eq_words]
+  unfold loAt hiAt
+  split <;> rfl
+
+theorem endW_eq (lo hi : UInt64) (pc endPc : Nat) : endW lo hi pc endPc = endOf (IrOpView.decodeSlot lo hi) pc endPc := by
+  unfold endW IrOpView.decodeSlot
+  generalize IrOpView.byte0 lo = tag
+  split <;> first | rfl | (split <;> first | rfl | contradiction)
+
+theorem minCuW_eq (lo hi : UInt64) : minCuW lo = minCuOf (IrOpView.decodeSlot lo hi) := by
+  unfold minCuW IrOpView.decodeSlot
+  generalize IrOpView.byte0 lo = tag
+  split <;> first | rfl | (split <;> first | rfl | contradiction)
+
+theorem spanW_eq (lo hi : UInt64) : spanW lo = (IrOpView.decodeSlot lo hi).slotSpan := by
+  unfold spanW IrOpView.decodeSlot
+  generalize IrOpView.byte0 lo = tag
+  generalize hs : (if IrOpView.byte2 lo == 0 then 1 else (IrOpView.byte2 lo).toNat) = s
+  split <;> first | rfl | (split <;> first | exact hs.symm | rfl | contradiction)
+
+theorem kindFaults_eq (k : MacroKind) (a b c d e f g : UInt8) (x y : UInt32) : kindFaults k = mayFault (.macroOp k a b c d e f g x y) := by
+  cases k <;> rfl
+
+theorem faultsW_eq (lo hi : UInt64) : faultsW lo = mayFault (IrOpView.decodeSlot lo hi) := by
+  unfold faultsW IrOpView.decodeSlot
+  generalize IrOpView.byte0 lo = tag
+  split <;> first | rfl | (split <;> first | exact kindFaults_eq .. | rfl | contradiction)
+
+theorem scan_faulted (ir : PackedIrProg) (endPc : Nat) : ∀ fuel pc cu v, scan ir endPc fuel pc cu (some v) = (lastW ir endPc fuel pc, v)
+  | 0, _, _, _ => rfl
+  | fuel + 1, pc, cu, v => by
+    have e := slot_words ir pc
+    unfold scan lastW
+    dsimp only
+    rw [endW_eq, spanW_eq _ (hiAt ir pc), ← e]
+    simp only [Option.isNone, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Option.getD]
+    split
+    · exact scan_faulted ir endPc fuel _ _ v
+    · rfl
+
+theorem scan_words (ir : PackedIrProg) (endPc : Nat) : ∀ fuel pc cu, scan ir endPc fuel pc cu none = scanW ir endPc fuel pc cu
+  | 0, _, _ => rfl
+  | fuel + 1, pc, cu => by
+    have e := slot_words ir pc
+    unfold scanW
+    dsimp only
+    rw [faultsW_eq _ (hiAt ir pc), ← e]
+    cases hf : mayFault (ir.getSlot pc)
+    · unfold scan
+      rw [endW_eq, spanW_eq _ (hiAt ir pc), minCuW_eq _ (hiAt ir pc), ← e]
+      simp only [hf, Bool.and_false, Bool.false_eq_true, ↓reduceIte, Option.getD]
+      split
+      · exact scan_words ir endPc fuel _ _
+      · rfl
+    · rw [← scan_faulted ir endPc (fuel + 1) pc cu (cu + 1), ite_eq_left rfl]
+      unfold scan
+      simp only [hf, Option.isNone, Bool.and_true, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+/-- `scanOf`, which takes only the last operation apart. -/
+def scanOfW (ir : PackedIrProg) (h : X64Stream.Header) : End × Nat :=
+  scanW ir h.endPc.toNat (h.endPc.toNat - h.startPc.toNat + 1) h.startPc.toNat 0
+
+@[csimp] theorem scanOf_eq_words : @scanOf = @scanOfW := by
+  funext ir h
+  exact scan_words ir _ _ _ _
 
 /-- How far apart the constants of a function may lie. -/
 def room : Int := 400
@@ -118,158 +219,299 @@ def room : Int := 400
 /-- No path of more units than this runs without a test. -/
 def bound : Nat := 1024
 
-/-- Weight first, then position. -/
-def heavier (a b : Nat × Nat) : Bool := a.1 > b.1 || (a.1 == b.1 && a.2 < b.2)
-
-def insertHeavy (x : Nat × Nat) : List (Nat × Nat) → List (Nat × Nat)
-  | [] => [x]
-  | y :: l => if heavier x y then x :: y :: l else y :: insertHeavy x l
-
-/-- The keys, the heaviest first. A short array is sorted by insertion, which the kernel can compute too. -/
-def heaviest (keys : Array (Nat × Nat)) : Array (Nat × Nat) :=
-  if keys.size ≤ 32 then (keys.toList.foldl (fun l x => insertHeavy x l) []).toArray else keys.qsort heavier
-
-def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) : Array At := Id.run do
-  let n := hs.size
-  let numSlots := ir.numSlots
-  let none32 : UInt32 := 0xFFFFFFFF
-  let mut idx := Array.replicate (numSlots + 1) none32
-  for i in [0:n] do idx := idx.set! hs[i]!.startPc.toNat i.toUInt32
-  let blockAt := fun (idx : Array UInt32) (pc : Nat) => let v := idx[pc]?.getD none32; if v == none32 then n else v.toNat
-  -- positions in slot order
-  let mut order := Array.emptyWithCapacity n
-  for pc in [0:numSlots] do
-    let i := idx[pc]!
-    if i != none32 then order := order.push i.toNat
-  let mut ends := Array.emptyWithCapacity n
-  let mut mins := Array.emptyWithCapacity n
-  for i in [0:n] do
-    let h := hs[i]!
-    let (e, m) := scanOf ir h
-    ends := ends.push e
-    mins := mins.push m
-  -- loops, by position; functions, by local edges
-  let mut header := Array.replicate n false
-  let mut depth := Array.replicate (n + 1) (0 : Int)
-  let mut pos := Array.replicate (n + 1) n
-  for k in [0:n] do pos := pos.set! order[k]! k
-  let mut fn : Uf := ⟨Array.range n, Array.replicate n 0, Array.replicate n 0, Array.replicate n 0⟩
-  let mut fr := Array.replicate n 0
-  let succs : End → List Nat := fun e => match e with
-    | .jump t => [t] | .cond t e => [t, e] | .call _ r | .host r | .callx r => [r] | .exit => []
-  for i in [0:n] do
-    for t in succs ends[i]! do
-      let j := blockAt idx t
-      if j < n then
-        if pos[j]! ≤ pos[i]! then
-          header := header.set! j true
-          depth := (depth.modify pos[j]! (· + 1)).modify (pos[i]! + 1) (· - 1)
-        let (f, r, _) := fn.join fr i j 0 none
-        fn := f; fr := r
-  let mut calls := Array.replicate n false
-  let mut size := Array.replicate n 0
-  for i in [0:n] do
-    let r := (fn.find i).1
-    size := size.modify r (· + hs[i]!.blockMaxCu.toNat)
-    match ends[i]! with
-    | .call .. | .callx _ => calls := calls.set! r true
-    | _ => pure ()
-  -- tests
-  let isCallee := fun (i : Nat) => callee hs[i]!.startPc.toNat
-  let mut test := Array.replicate n false
-  for i in [0:n] do
-    let r := (fn.find i).1
-    let cx := match ends[i]! with | .callx _ => true | _ => false
-    if header[i]! || cx || (isCallee i && (calls[r]! || size[r]! > bound)) then test := test.set! i true
-  let mut run := Array.replicate n 0
-  let mut est := Array.replicate n 0
-  let mut dep : Int := 0
-  let mut weight := Array.replicate n 0
-  for i in order do
-    let cost := hs[i]!.blockMaxCu.toNat
-    let e := ends[i]!
-    let own := match e with
-      | .call t _ =>
-        let j := blockAt idx t
-        if j < n && !test[j]! then size[(fn.find j).1]! else 0
-      | _ => 0
-    let mut before := if test[i]! then 0 else run[i]!
-    if !test[i]! && before + cost + own > bound then
-      test := test.set! i true
-      before := 0
-    let after := match e with | .host _ => 0 | _ => before + cost + own
-    -- how often, roughly
-    dep := dep + depth[pos[i]!]!
-    let f := if isCallee i || est[i]! == 0 then max est[i]! 65536 else est[i]!
-    weight := weight.set! i (if test[i]! then 0 else f <<< (3 * (min dep 4).toNat))
-    let part := match e with | .cond .. => max 1 (f / 2) | _ => f
-    for t in succs e do
-      let j := blockAt idx t
-      if j < n && pos[j]! > pos[i]! then
-        run := run.modify j (max after)
-        est := est.modify j (· + part)
-  -- agreements: node i is block i's label, n + i its end, 2n is 0
-  let z := 2 * n
-  let mut u : Uf := ⟨Array.range (z + 1), Array.replicate (z + 1) 0, Array.replicate (z + 1) 0, Array.replicate (z + 1) 0⟩
-  let mut rk := Array.replicate (z + 1) 0
-  let entry := blockAt idx ir.entryPc
-  for i in [0:n] do
-    let node := fun (t : Nat) => let j := blockAt idx t; if j < n then j else z
-    let pairs : List (Nat × Nat) := match ends[i]! with
-      | .jump t => [(n + i, node t)]
-      | .cond t e => [(n + i, node t), (n + i, node e)]
-      | .call _ r | .host r | .callx r => [(n + i, z), (node r, z)]
-      | .exit => [(n + i, z)]
-    let pairs := if isCallee i || i == entry then (i, z) :: pairs else pairs
-    for (a, b) in pairs do
-      let (u', rk', _) := u.join rk a b 0 none
-      u := u'; rk := rk'
-  -- the heaviest blocks go free first
-  let keys := (Array.range n).map fun i => (weight[i]!, i)
-  let sorted := heaviest keys
-  let mut free := Array.replicate n false
-  for (_, i) in sorted do
-    let (u', rk', ok) := u.join rk (n + i) i (Int.ofNat hs[i]!.blockMaxCu.toNat) (some room)
-    u := u'; rk := rk'
-    free := free.set! i ok
-  let (zr, zs) := u.find z
-  let phiOf := fun (u : Uf) (v : Nat) => let (r, s) := u.find v; if r == zr then s - zs else s
-  let mut out := Array.emptyWithCapacity n
-  for i in [0:n] do
-    let a := phiOf u i
-    let b := phiOf u (n + i)
-    -- a - charge + cost = b
-    let charge := if free[i]! then 0 else a + Int.ofNat hs[i]!.blockMaxCu.toNat - b
-    let f := (fn.find i).1
-    let anyCall := calls[f]!
-    out := out.push { phi := a, charge := charge, test := test[i]!, sure := mins[i]!, run := run[i]!, out := size[f]!, leaf := (anyCall == false) }
-  return out
-
-/-- No constant is further from 0 than this. -/
-def reach : Nat := 2 ^ 20
+/-- The index of the block that starts at each slot, `hs.size` where none does. -/
+def index (ir : PackedIrProg) (hs : Array X64Stream.Header) : Array Nat :=
+  Nat.fold hs.size (fun i _ idx => idx.set! hs[i]!.startPc.toNat i) (Array.replicate (ir.numSlots + 1) hs.size)
 
 /-- The block that starts at `pc`, or `n`. -/
 def blockAt (idx : Array Nat) (n pc : Nat) : Nat := idx[pc]?.getD n
 
+/-! ### A proposal
+
+Every loop is a function of its own whose arrays are arguments: a loop with several `let mut` allocates a tuple of them at each turn. -/
+
+namespace Plan
+
+/-- The blocks in the order of their slots, from slot `pc` on. -/
+def inOrder (idx : Array Nat) (n : Nat) : Nat → Nat → Array Nat → Array Nat
+  | 0, _, order => order
+  | k + 1, pc, order =>
+    let i := idx[pc]!
+    inOrder idx n k (pc + 1) (if i < n then order.push i else order)
+
+/-- What the loops below ask about a block, each in an array of numbers: reading a header or an end counts references. -/
+structure Facts where
+  cost  : Array Nat
+  /-- An entry of a function. -/
+  entry : Array Bool
+  /-- How it ends: 0 `jump`, 1 `cond`, 2 `call`, 3 `host`, 4 `callx`, 5 `exit`. -/
+  kind  : Array Nat
+  /-- Where control goes on inside the function, first and second; the number of blocks for none. -/
+  fst   : Array Nat
+  snd   : Array Nat
+  /-- The callee. -/
+  into  : Array Nat
+
+def facts (hs : Array X64Stream.Header) (callee : Nat → Bool) (idx : Array Nat) (n : Nat) (ends : Array (End × Nat)) :
+    Nat → Nat → Array Nat → Array Bool → Array Nat → Array Nat → Array Nat → Array Nat → Facts
+  | 0, _, cost, entry, kind, fst, snd, into => ⟨cost, entry, kind, fst, snd, into⟩
+  | k + 1, i, cost, entry, kind, fst, snd, into =>
+    let ⟨_, startPc, _, maxCu⟩ := hs[i]!
+    let cost := cost.push maxCu.toNat
+    let entry := entry.push (callee startPc.toNat)
+    match ends[i]!.1 with
+    | .jump t => facts hs callee idx n ends k (i + 1) cost entry (kind.push 0) (fst.push (blockAt idx n t)) (snd.push n) (into.push n)
+    | .cond t e => facts hs callee idx n ends k (i + 1) cost entry (kind.push 1) (fst.push (blockAt idx n t)) (snd.push (blockAt idx n e)) (into.push n)
+    | .call t r => facts hs callee idx n ends k (i + 1) cost entry (kind.push 2) (fst.push (blockAt idx n r)) (snd.push n) (into.push (blockAt idx n t))
+    | .host r => facts hs callee idx n ends k (i + 1) cost entry (kind.push 3) (fst.push (blockAt idx n r)) (snd.push n) (into.push n)
+    | .callx r => facts hs callee idx n ends k (i + 1) cost entry (kind.push 4) (fst.push (blockAt idx n r)) (snd.push n) (into.push n)
+    | .exit => facts hs callee idx n ends k (i + 1) cost entry (kind.push 5) (fst.push n) (snd.push n) (into.push n)
+
+@[inline] def addAt (a : Array Int) (i : Nat) (c : Int) : Array Int := a.set! i (a[i]! + c)
+
+/-- Loops, by position: which blocks a way leads back to, and at each position the change of how many loops are around it. Functions, by
+    local edges. -/
+def flow (n : Nat) (pos fst snd : Array Nat) : Nat → Nat → Array Bool → Array Int → Array Nat → Array Bool × Array Int × Array Nat
+  | 0, _, header, depth, up => (header, depth, up)
+  | k + 1, i, header, depth, up =>
+    let a := fst[i]!
+    let b := snd[i]!
+    let here := pos[i]!
+    let backA := decide (a < n) && decide (pos[a]! ≤ here)
+    let backB := decide (b < n) && decide (pos[b]! ≤ here)
+    let header := if backA then header.set! a true else header
+    let header := if backB then header.set! b true else header
+    let depth := if backA then addAt (addAt depth pos[a]! 1) (here + 1) (-1) else depth
+    let depth := if backB then addAt (addAt depth pos[b]! 1) (here + 1) (-1) else depth
+    let up := if a < n then Partition.link (2 * n) up i a else up
+    let up := if b < n then Partition.link (2 * n) up i b else up
+    flow n pos fst snd k (i + 1) header depth up
+
+/-- Which functions call, and what all blocks of each cost, at the function's root. -/
+def functions (cost kind fn : Array Nat) :
+    Nat → Nat → Array Bool → Array Nat → Array Bool × Array Nat
+  | 0, _, calls, size => (calls, size)
+  | k + 1, i, calls, size =>
+    let r := fn[i]!
+    let e := kind[i]!
+    functions cost kind fn k (i + 1) (if e == 2 || e == 4 then calls.set! r true else calls) (size.set! r (size[r]! + cost[i]!))
+
+/-- Which blocks look whatever is around them: heads of loops (`test` comes with those), blocks that end in a `callx`, and entries of functions
+    that call or cost more than `bound`. -/
+def looksFirst (entry : Array Bool) (kind fn size : Array Nat) (calls : Array Bool) :
+    Nat → Nat → Array Bool → Array Bool
+  | 0, _, test => test
+  | k + 1, i, test =>
+    looksFirst entry kind fn size calls k (i + 1)
+      (if kind[i]! == 4 || (entry[i]! && (calls[fn[i]!]! || decide (size[fn[i]!]! > bound))) then test.set! i true else test)
+
+/-- The blocks from position `k` on, in slot order: which ones look (`test`), the units since the last look (`run`), and roughly how often
+    each runs, 0 for those that look (`weight`). `est` is what the ways that lead on say about it, `dep` how many loops are around. -/
+def walk (n : Nat) (cost : Array Nat) (entry : Array Bool) (kind fst snd into order pos fn size : Array Nat) (depth : Array Int) : Nat → Nat → Int → Array Bool → Array Nat → Array Nat → Array Nat → Array Bool × Array Nat × Array Nat
+  | 0, _, _, test, run, _, weight => (test, run, weight)
+  | m + 1, k, dep, test, run, est, weight =>
+    let i := order[k]!
+    let cost_ := cost[i]!
+    let e := kind[i]!
+    let j := into[i]!
+    let own := if j < n && !test[j]! then size[fn[j]!]! else 0
+    let looks := test[i]! || decide (run[i]! + cost_ + own > bound)
+    let before := if looks then 0 else run[i]!
+    let test := if looks then test.set! i true else test
+    let after := if e == 3 then 0 else before + cost_ + own
+    let dep := dep + depth[pos[i]!]!
+    let f := if est[i]! < 65536 && (est[i]! == 0 || entry[i]!) then 65536 else est[i]!
+    let weight := if looks then weight else weight.set! i (f <<< (3 * (min dep 4).toNat))
+    let part := if e == 1 then max 1 (f / 2) else f
+    let a := fst[i]!
+    let b := snd[i]!
+    let onA := decide (a < n) && decide (pos[a]! > pos[i]!)
+    let onB := decide (b < n) && decide (pos[b]! > pos[i]!)
+    let run := if onA && run[a]! < after then run.set! a after else run
+    let run := if onB && run[b]! < after then run.set! b after else run
+    let est := if onA then est.set! a (est[a]! + part) else est
+    let est := if onB then est.set! b (est[b]! + part) else est
+    walk n cost entry kind fst snd into order pos fn size depth m (k + 1) dep test run est weight
+
+/-! The agreements are a partition of `m = 2 n + 1` nodes: `i` is the label of block `i`, `n + i` its end, and `2 n` stands for 0. `up[x]` is a
+node nearer to the root, or `m` and the rank at a root. -/
+
+def top (up : Array Nat) (m : Nat) : Nat → Nat → Nat
+  | 0, x => x
+  | fuel + 1, x =>
+    let p := up[x]!
+    if p < m then top up m fuel p else x
+
+/-- `x` and `y` have the same constant. -/
+def tie (m : Nat) (up : Array Nat) (x y : Nat) : Array Nat :=
+  let a := top up m 64 x
+  let b := top up m 64 y
+  if a == b then up else
+  let ra := up[a]!
+  let rb := up[b]!
+  if ra ≤ rb then
+    let up := if ra == rb then up.set! b (rb + 1) else up
+    up.set! a b
+  else up.set! b a
+
+/-- What the ways of the blocks from `i` on ask for: both ends of a way agree, and the constant is 0 at the entries, behind calls, and at exits. -/
+def ties (first n : Nat) (entry : Array Bool) (kind fst snd : Array Nat) :
+    Nat → Nat → Array Nat → Array Nat
+  | 0, _, up => up
+  | k + 1, i, up =>
+    let z := 2 * n
+    let m := z + 1
+    let a := fst[i]!
+    let b := snd[i]!
+    let a := if a < n then a else z
+    let b := if b < n then b else z
+    let e := kind[i]!
+    let up := if i == first || entry[i]! then tie m up i z else up
+    let up := if e < 2 then tie m up (n + i) a else tie m up (n + i) z
+    let up := if e == 0 || e == 5 then up else if e == 1 then tie m up (n + i) b else tie m up a z
+    ties first n entry kind fst snd k (i + 1) up
+
+/-- Lets every node from `x` on point to its root. -/
+def straighten (m : Nat) : Nat → Nat → Array Nat → Array Nat
+  | 0, _, up => up
+  | k + 1, x, up =>
+    let p := up[x]!
+    if p < m then
+      let r := top up m 64 p
+      straighten m k (x + 1) (if r == p then up else up.set! x r)
+    else straighten m k (x + 1) up
+
+/-- The constant of `x` less that of its root. `d` has it against the next node. -/
+def off (up : Array Nat) (d : Array Int) (m : Nat) : Nat → Nat → Int → Int
+  | 0, _, s => s
+  | fuel + 1, x, s =>
+    let p := up[x]!
+    if p < m then off up d m fuel p (s + d[x]!) else s
+
+/-- Lets the blocks of `sorted` from `k` on run free, each unless its two ends are already known to differ otherwise or the constants around it
+    would lie further apart than `room`. `lo` and `hi` are the range of a class against its root. -/
+def release (cost : Array Nat) (n m : Nat) (sorted : Array Nat) :
+    Nat → Nat → Array Nat → Array Int → Array Int → Array Int → Array Bool → Array Nat × Array Int × Array Bool
+  | 0, _, up, d, _, _, free => (up, d, free)
+  | t + 1, k, up, d, lo, hi, free =>
+    let i := sorted[k]!
+    let c := Int.ofNat cost[i]!
+    let a := top up m 64 (n + i)
+    let b := top up m 64 i
+    let sa := off up d m 64 (n + i) 0
+    let sb := off up d m 64 i 0
+    if a == b then release cost n m sorted t (k + 1) up d lo hi (if sa - sb == c then free.set! i true else free) else
+    let o := sb + c - sa
+    let l := min lo[b]! (lo[a]! + o)
+    let h := max hi[b]! (hi[a]! + o)
+    if h - l > room then release cost n m sorted t (k + 1) up d lo hi free else
+    let ra := up[a]!
+    let rb := up[b]!
+    let free := free.set! i true
+    if ra ≤ rb then
+      let up := if ra == rb then up.set! b (rb + 1) else up
+      release cost n m sorted t (k + 1) (up.set! a b) (d.set! a o) (lo.set! b l) (hi.set! b h) free
+    else release cost n m sorted t (k + 1) (up.set! b a) (d.set! b (-o)) (lo.set! a (l - o)) (hi.set! a (h - o)) free
+
+/-- The `n` numbers of `xs` from `i` on go to `out`, each to the place that `at_` has for its digit, and in the order they come. -/
+def scatter (weight xs : Array Nat) (shift : Nat) : Nat → Nat → Array Nat → Array Nat → Array Nat
+  | 0, _, _, out => out
+  | n + 1, i, at_, out =>
+    let x := xs[i]!
+    let b := (weight[x]! >>> shift) % 256
+    let k := at_[b]!
+    scatter weight xs shift n (i + 1) (at_.set! b (k + 1)) (out.set! k x)
+
+/-- How many of `xs` have each digit. -/
+def digits (weight xs : Array Nat) (shift : Nat) : Nat → Nat → Array Nat → Array Nat
+  | 0, _, count => count
+  | n + 1, i, count =>
+    let b := (weight[xs[i]!]! >>> shift) % 256
+    digits weight xs shift n (i + 1) (count.set! b (count[b]! + 1))
+
+/-- Where the numbers of each digit below `b` begin when those of the larger digits come first. -/
+def places : Nat → Nat → Array Nat → Array Nat
+  | 0, _, count => count
+  | b + 1, sum, count => places b (sum + count[b]!) (count.set! b sum)
+
+/-- Sorted by the digits of the weight from the last on, the largest first; those of one weight stay in order. `most` is what is left of the
+    largest weight. -/
+def radix (weight : Array Nat) : Nat → Nat → Nat → Array Nat → Array Nat
+  | 0, _, _, xs => xs
+  | fuel + 1, most, shift, xs =>
+    if most == 0 then xs else
+    let n := xs.size
+    radix weight fuel (most / 256) (shift + 8)
+      (scatter weight xs shift n 0 (places 256 0 (digits weight xs shift n 0 (Array.replicate 256 0))) (Array.replicate n 0))
+
+/-- The blocks, the heaviest first and those of one weight by position. Many weights are 0, and those blocks are in order already. -/
+def heaviest (weight : Array Nat) (n : Nat) : Array Nat :=
+  let some := Nat.fold n (fun i _ xs => if weight[i]! == 0 then xs else xs.push i) (Array.mkEmpty n)
+  let most := weight.foldl (fun a b => if a < b then b else a) 0
+  Nat.fold n (fun i _ xs => if weight[i]! == 0 then xs.push i else xs) (radix weight most.log2.succ most 0 some)
+
+/-- The plan of the blocks from `i` on. -/
+def collect (cost : Array Nat) (ends : Array (End × Nat)) (n m zr : Nat) (zs : Int) (up : Array Nat) (d : Array Int)
+    (free test calls : Array Bool) (run fn size : Array Nat) : Nat → Nat → Array At → Array At
+  | 0, _, out => out
+  | k + 1, i, out =>
+    let sa := off up d m 64 i 0
+    let a := if top up m 64 i == zr then sa - zs else sa
+    -- a - charge + cost = the constant of the end
+    let charge := if free[i]! then 0 else
+      let sb := off up d m 64 (n + i) 0
+      a + Int.ofNat cost[i]! - if top up m 64 (n + i) == zr then sb - zs else sb
+    let f := fn[i]!
+    collect cost ends n m zr zs up d free test calls run fn size k (i + 1)
+      (out.push { phi := a, charge := charge, test := test[i]!, sure := ends[i]!.2, run := run[i]!, out := size[f]!, leaf := !calls[f]! })
+
+end Plan
+
+/-- A plan, from how the blocks end. Nothing is proved about it, so nothing should ever unfold it. -/
+@[irreducible] def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ends : Array (End × Nat)) : Array At :=
+  open Plan in
+  let n := hs.size
+  let idx := index ir hs
+  let order := inOrder idx n ir.numSlots 0 (Array.mkEmpty n)
+  let pos := Nat.fold n (fun k _ pos => pos.set! order[k]! k) (Array.replicate (n + 1) n)
+  let ⟨cost, entry, kind, fst, snd, into⟩ := facts hs callee idx n ends n 0 (Array.mkEmpty n) (Array.mkEmpty n) (Array.mkEmpty n) (Array.mkEmpty n)
+    (Array.mkEmpty n) (Array.mkEmpty n)
+  let (header, depth, up) := flow n pos fst snd n 0 (Array.replicate n false) (Array.replicate (n + 1) 0) (Array.range n)
+  let fn := Partition.flatten n 0 up
+  let (calls, size) := functions cost kind fn n 0 (Array.replicate n false) (Array.replicate n 0)
+  let test := looksFirst entry kind fn size calls n 0 header
+  let (test, run, weight) := walk n cost entry kind fst snd into order pos fn size depth n 0 0 test (Array.replicate n 0) (Array.replicate n 0)
+    (Array.replicate n 0)
+  let z := 2 * n
+  let m := z + 1
+  let up := straighten m m 0 (ties (blockAt idx n ir.entryPc) n entry kind fst snd n 0 (Array.replicate m m))
+  let (up, d, free) := release cost n m (heaviest weight n) n 0 up (Array.replicate m 0) (Array.replicate m 0) (Array.replicate m 0)
+    (Array.replicate n false)
+  collect cost ends n m (top up m 64 z) (off up d m 64 z 0) up d free test calls run fn size n 0 (Array.mkEmpty n)
+
+/-- No constant is further from 0 than this. -/
+def reach : Nat := 2 ^ 20
+
 /-- The largest `run` at which a way may come to block `k`. -/
 def At.room (k : At) (after : Nat) : Bool := k.test || decide (after ≤ k.run)
 
-/-- Block `i` of a right plan: the constants agree on every way out of it, and `run` grows by the cost of each block without a test. -/
-def blockOk (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ms : Array At) (idx : Array Nat) (i : Nat) : Bool :=
+/-- A way inside the function from block `m` to the block at `t`, where the constant is `behind` and `after` units have run since the last look. -/
+@[inline] def stepOk (ms : Array At) (idx : Array Nat) (n : Nat) (m : At) (behind : Int) (t after : Nat) : Bool :=
+  let j := blockAt idx n t
+  if j < n then
+    let k := ms[j]!
+    k.phi == behind && k.out == m.out && k.leaf == m.leaf && k.room after
+  else behind == 0
+
+/-- Block `i`, which ends as `es` says, of a right plan: the constants agree on every way out of it, and `run` grows by the cost of each block without a test. -/
+def blockOk (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ms : Array At) (idx : Array Nat) (es : End × Nat) (i : Nat) : Bool :=
   let n := hs.size
   let h := hs[i]!
   let m := ms[i]!
   let cost := h.blockMaxCu.toNat
-  let es := scanOf ir h
   let behind : Int := m.phi - m.charge + cost
   let before := if m.test then 0 else m.run
-  -- a way inside the function
-  let step := fun (t after : Nat) =>
-    let j := blockAt idx n t
-    if j < n then
-      let k := ms[j]!
-      k.phi == behind && k.out == m.out && k.leaf == m.leaf && k.room after
-    else behind == 0
+  let step := stepOk ms idx n m behind
   blockAt idx n h.startPc.toNat == i && m.sure == es.2 && decide (0 < cost) && decide (before + cost ≤ bound) &&
   decide (m.phi.natAbs ≤ reach) && decide (m.charge.natAbs ≤ reach) &&
   decide (m.out ≤ 255 * ir.numSlots) &&
@@ -286,17 +528,18 @@ def blockOk (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → 
   | .host r => behind == 0 && step r 0
   | .exit => behind == 0 && (!m.leaf || decide (before + cost ≤ m.out))
 
-/-- Whether the plan is right. There is no way round without a test, and none of more than `bound` units. -/
-def check (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ms : Array At) : Bool :=
-  let idx := Nat.fold hs.size (fun i _ idx => idx.set! hs[i]!.startPc.toNat i) (Array.replicate (ir.numSlots + 1) hs.size)
-  ms.size == hs.size && Nat.all hs.size fun i _ => blockOk ir hs callee ms idx i
+/-- Whether the plan is right, when `ends` says how the blocks end. There is no way round without a test, and none of more than `bound` units. -/
+def check (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ends : Array (End × Nat)) (ms : Array At) : Bool :=
+  let idx := index ir hs
+  ms.size == hs.size && Nat.all hs.size fun i _ => blockOk ir hs callee ms idx ends[i]! i
 
 /-- Every block pays for itself and looks. -/
 def plain (ir : PackedIrProg) (hs : Array X64Stream.Header) : Array At :=
   hs.map fun h => { charge := h.blockMaxCu.toNat, test := true, sure := (scanOf ir h).2 }
 
 def checked (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) : Array At :=
-  let ms := make ir hs callee
-  if check ir hs callee ms then ms else plain ir hs
+  let ends := hs.map (scanOf ir)
+  let ms := make ir hs callee ends
+  if check ir hs callee ends ms then ms else plain ir hs
 
 end Trjitt.Backend.X64Emit.Meter

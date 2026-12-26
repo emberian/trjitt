@@ -89,10 +89,6 @@ theorem scanOf_sure_pos (ir : PackedIrProg) (h : X64Stream.Header) :
 
 /-! ## 2. Block-index map built by `Meter.check` -/
 
-/-- The index array `Meter.check` builds from `hs`. -/
-def buildIdx (ir : PackedIrProg) (hs : Array X64Stream.Header) : Array Nat :=
-  Nat.fold hs.size (fun i _ idx => idx.set! hs[i]!.startPc.toNat i) (Array.replicate (ir.numSlots + 1) hs.size)
-
 theorem fold_idx_size (ir : PackedIrProg) (hs : Array X64Stream.Header) :
     ∀ (k : Nat) (hk : k ≤ hs.size),
       (Nat.fold k (fun i _ idx => idx.set! hs[i]!.startPc.toNat i) (Array.replicate (ir.numSlots + 1) hs.size)).size =
@@ -157,9 +153,9 @@ theorem fold_idx_bound (ir : PackedIrProg) (hs : Array X64Stream.Header) :
       obtain ⟨h1, h2⟩ := ih hj
       exact ⟨by omega, h2⟩
 
-theorem buildIdx_lt_spec (ir : PackedIrProg) (hs : Array X64Stream.Header) {pc : Nat}
-    (h : blockAt (buildIdx ir hs) hs.size pc < hs.size) :
-    hs[blockAt (buildIdx ir hs) hs.size pc]!.startPc.toNat = pc :=
+theorem index_lt_spec (ir : PackedIrProg) (hs : Array X64Stream.Header) {pc : Nat}
+    (h : blockAt (index ir hs) hs.size pc < hs.size) :
+    hs[blockAt (index ir hs) hs.size pc]!.startPc.toNat = pc :=
   (fold_idx_bound ir hs hs.size (Nat.le_refl _) pc h).2
 
 /-! ## 3. The verified meter specification `MeterOk` -/
@@ -259,8 +255,8 @@ private theorem nat_all_true : ∀ (n : Nat) (f : (i : Nat) → i < n → Bool),
     · exact nat_all_true n (fun k hk => f k (Nat.lt_succ_of_lt hk)) h.1 i (by omega)
 
 private theorem blockOk_self {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool}
-    {ms : Array At} {idx : Array Nat} {i : Nat}
-    (hb : blockOk ir hs callee ms idx i = true) :
+    {ms : Array At} {idx : Array Nat} {es : End × Nat} {i : Nat}
+    (hb : blockOk ir hs callee ms idx es i = true) :
     blockAt idx hs.size hs[i]!.startPc.toNat = i := by
   unfold blockOk at hb
   dsimp only at hb
@@ -290,21 +286,22 @@ private theorem step_of_bool {hs : Array X64Stream.Header} {ms : Array At} {idx 
     · rw [if_neg hlt] at hs_ok
       exact beq_iff_eq.mp hs_ok
 
-theorem check_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ms : Array At)
-    (h : check ir hs callee ms = true) :
+theorem check_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ends : Array (End × Nat)) (ms : Array At)
+    (hends : ∀ i, i < hs.size → ends[i]! = scanOf ir hs[i]!) (h : check ir hs callee ends ms = true) :
     MeterOk ir hs callee ms := by
   unfold check at h
   dsimp only at h
   rw [Bool.and_eq_true, beq_iff_eq] at h
   obtain ⟨hsz, hall⟩ := h
   have hall' := nat_all_true hs.size _ hall
-  have hself : ∀ k, k < hs.size → blockAt (buildIdx ir hs) hs.size hs[k]!.startPc.toNat = k :=
+  have hself : ∀ k, k < hs.size → blockAt (index ir hs) hs.size hs[k]!.startPc.toNat = k :=
     fun k hk => blockOk_self (hall' k hk)
-  have hbnd : ∀ pc, blockAt (buildIdx ir hs) hs.size pc < hs.size →
-      hs[blockAt (buildIdx ir hs) hs.size pc]!.startPc.toNat = pc :=
-    fun pc hp => buildIdx_lt_spec ir hs hp
+  have hbnd : ∀ pc, blockAt (index ir hs) hs.size pc < hs.size →
+      hs[blockAt (index ir hs) hs.size pc]!.startPc.toNat = pc :=
+    fun pc hp => index_lt_spec ir hs hp
   refine ⟨hsz, fun i hi => ?_⟩
   have hb := hall' i hi
+  rw [hends i hi] at hb
   unfold blockOk at hb
   dsimp only at hb
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true'] at hb
@@ -348,8 +345,7 @@ theorem check_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat
     simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hend
     obtain ⟨⟨hlf, hbeh⟩, hst⟩ := hend
     refine ⟨hlf, hbeh, fun j hj hpc => ?_, fun hnone => ?_⟩
-    · have hidx : blockAt (buildIdx ir hs) hs.size t = j := by rw [← hpc]; exact hself j hj
-      unfold buildIdx at hidx
+    · have hidx : blockAt (index ir hs) hs.size t = j := by rw [← hpc]; exact hself j hj
       rw [hidx] at hst
       have heq : (if (j < hs.size ∧ ms[j]!.test = false) then ms[j]!.out else 0) =
           (if (!ms[j]!.test) = true then ms[j]!.out else 0) := by
@@ -357,15 +353,11 @@ theorem check_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat
       rw [heq] at hst
       have h' := step_of_bool hself hbnd hst
       rwa [hbeh] at h'
-    · by_cases hlt : blockAt (buildIdx ir hs) hs.size t < hs.size
+    · by_cases hlt : blockAt (index ir hs) hs.size t < hs.size
       · exact absurd (hbnd t hlt) (hnone _ hlt)
-      · unfold buildIdx at hlt
-        have heq : (if (blockAt (hs.size.fold (fun i _ idx => idx.set! hs[i]!.startPc.toNat i)
-              (Array.replicate (ir.numSlots + 1) hs.size)) hs.size t < hs.size ∧
-            ms[blockAt (hs.size.fold (fun i _ idx => idx.set! hs[i]!.startPc.toNat i)
-              (Array.replicate (ir.numSlots + 1) hs.size)) hs.size t]!.test = false) then
-            ms[blockAt (hs.size.fold (fun i _ idx => idx.set! hs[i]!.startPc.toNat i)
-              (Array.replicate (ir.numSlots + 1) hs.size)) hs.size t]!.out else 0) = 0 :=
+      · have heq : (if (blockAt (index ir hs) hs.size t < hs.size ∧
+            ms[blockAt (index ir hs) hs.size t]!.test = false) then
+            ms[blockAt (index ir hs) hs.size t]!.out else 0) = 0 :=
           if_neg fun h => hlt h.1
         rw [heq, Nat.add_zero] at hst
         have h' := step_of_bool hself hbnd hst
@@ -397,7 +389,8 @@ theorem checked_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : N
   dsimp only
   split
   · rename_i hc
-    exact check_ok ir hs callee _ hc
+    exact check_ok ir hs callee _ _ (fun i hi => by
+      rw [getElem!_pos _ i (by simp [hi]), Array.getElem_map, getElem!_pos _ i hi]) hc
   · exact plain_ok ir hs callee hpos
 
 /-! ## 5. Exact pre-syscall and pre-exit meter, and bounded overrun measure -/

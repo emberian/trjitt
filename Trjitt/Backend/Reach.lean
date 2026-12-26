@@ -130,7 +130,8 @@ def markDirectFast (p : PackedIrProg) : Nat → Nat → BitSet → BitSet
       else
         markDirectFast p n (pc + 1) bs
 
-private theorem getSlot_eq_decode_baRead (p : PackedIrProg) (pc : Nat) :
+/-- A slot is what its two words say. -/
+theorem getSlot_eq_words (p : PackedIrProg) (pc : Nat) :
     p.getSlot pc =
       if 16 * pc + 16 ≤ p.slots.size then
         IrOpView.decodeSlot (FastByteSlab.baReadU64LE p.slots (16 * pc))
@@ -146,7 +147,7 @@ private theorem getSlot_eq_decode_baRead (p : PackedIrProg) (pc : Nat) :
 theorem emptySlotFast_eq (p : PackedIrProg) (pc : Nat) :
     emptySlotFast p pc = (p.getSlot pc == .empty) := by
   unfold emptySlotFast
-  rw [getSlot_eq_decode_baRead]
+  rw [getSlot_eq_words]
   split
   · generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo
     generalize FastByteSlab.baReadU64LE p.slots (16 * pc + 8) = hi
@@ -173,7 +174,7 @@ private theorem starts_callImm_fold (p : PackedIrProg) (pc : Nat) (tgt : UInt32)
     unfold markDirect markDirectFast
     by_cases hge : pc ≥ p.numSlots
     · simp [hge]
-    · simp only [hge, ↓reduceIte, getSlot_eq_decode_baRead]
+    · simp only [hge, ↓reduceIte, getSlot_eq_words]
       by_cases hsz : 16 * pc + 16 ≤ p.slots.size
       · simp only [hsz, ↓reduceIte]
         generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo
@@ -371,7 +372,7 @@ private theorem walkStackLoop_eq_walk (p : PackedIrProg) :
         cases ht : seen.test pc <;> simp
       rw [hcond]
       by_cases hc : pc < p.numSlots ∧ seen.test pc = false
-      · simp only [hc.1, hc.2, and_self, decide_true, ↓reduceIte, getSlot_eq_decode_baRead]
+      · simp only [hc.1, hc.2, and_self, decide_true, ↓reduceIte, getSlot_eq_words]
         by_cases hsz : 16 * pc + 16 ≤ p.slots.size
         · simp only [hsz, ↓reduceIte]
           generalize FastByteSlab.baReadU64LE p.slots (16 * pc) = lo

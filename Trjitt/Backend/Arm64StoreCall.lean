@@ -26,6 +26,26 @@ def ServesFaults {ver : Version} {env : HostEnv} {sys : SyscallHandler} (H : Hos
 
 variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout} {m : GuestMem}
 
+/-- What a slow store or lazy-read load callback keeps: every register but `x13`, `x14`, `x15` and `x18`,
+    and the native stack from the stack pointer up, except the region tables at `T`. -/
+structure StoreKept (env : HostEnv) (T : Nat) (s t : ArmState) : Prop where
+  err     : r .ERR t = .None
+  program : t.program = s.program
+  gpr     : ∀ rn, rn ≠ xTmp1 → rn ≠ xTmp2 → rn ≠ xTmp3 → rn ≠ 18#5 → r (.GPR rn) t = r (.GPR rn) s
+  above   : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
+              x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < T ∨ T + 160 ≤ x.toNat) → t.mem x = s.mem x
+
+/-- The host side of the memory invariant for guest memory `m`. -/
+structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) : Prop where
+  mapped : GuestMapped ver env L m t
+  tables : RegionTables ver L m T t
+  ready  : HostReady env t
+
+theorem HostMem.congr {T : Nat} {s t : ArmState} (h : HostMem ver env L m T s) (hwf : EnvWf env)
+    (hmem : t.mem = s.mem) : HostMem ver env L m T t :=
+  ⟨h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
+    h.tables.congr (fun x _ _ => congrFun hmem x), h.ready.congr hwf (fun x _ => congrFun hmem x)⟩
+
 /-- What the caller finds: a host address for the store, or 0 and a store the guest refuses. -/
 inductive StoreAnswer (L : HostLayout) (m : GuestMem) (v : UInt64) (w : MemWidth) (t : ArmState) : Prop
   | hit (ne : r (.GPR xTmp1) t ≠ 0#64) (to : WritesTo L m v w (r (.GPR xTmp1) t))

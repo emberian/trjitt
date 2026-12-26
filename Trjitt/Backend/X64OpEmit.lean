@@ -3,7 +3,7 @@ import Trjitt.Backend.X64SysEmit
 /-!
 # The indirect call and the `emitX64Op` arms, as item lists
 
-`callReg_emits` covers `emitX64RsbCallPcTableSeq` with its backpatched short branches. The last
+`rsbPcTable_emits` covers `emitX64RsbCallPcTableSeq` with its backpatched short branches, `callxStub_emits` the shared stub. The last
 section states the four call and return arms of `emitX64Op` itself.
 -/
 
@@ -305,8 +305,46 @@ theorem rsbPcTable_emits (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (tabl
   rw [hPd, dispatchItems_split]
   simp only [List.append_assoc, List.cons_append, List.nil_append]
 
+theorem callxSite_emits (b : CodeBuf) (reg : Sbpf.Reg) (pc32 stub : UInt32) (refund : Nat) :
+    Emits b (emitCallFixup (if refund == 0 then emitMov32ri (emitLoadGuestReg b rdx reg) rcx pc32
+        else emitAlu64ri32 (emitMov32ri (emitLoadGuestReg b rdx reg) rcx pc32) .add x64Cu (Int32.ofInt refund)) stub)
+      (callxSite reg pc32 refund stub) := by
+  apply Emits.via
+  unfold callxSite
+  eitems
+
+theorem callxStub_emits (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : FixedTargets) :
+    Emits b (emitX64CallxStub b step maxD tv ns t)
+      (callxStub step maxD tv ns t.directDepthFault t.pcTable t.coldMidShared t.epilogueCommon) := by
+  have h1 : ∀ c : CodeBuf, Emits c (emitX64CalleeFrame step (emitMov64rm (emitX64TargetCheck (emitAlu64rr (emitImm64Compact
+        (emitShift64imm (emitX64TargetCheck (emitAlu64rr (emitImm64Compact (emitJccFixup (emitAlu64ri32 (emitMov64rm c rax rsp
+          (frameOffCallDepth + 8)) .cmp rax maxD) .ae t.directDepthFault) rax tv) .sub rdx rax) .ae t.epilogueCommon) .shr rdx 3)
+            rax ns) .cmp rdx rax) .b t.epilogueCommon) rax rsp (frameOffCallDepth + 8)))
+      (callxChecks maxD tv ns t.directDepthFault t.epilogueCommon ++ (.ins (mov64rm rax rsp 48) :: calleeItems step)) := by
+    intro c
+    unfold emitX64CalleeFrame emitX64TargetCheck
+    dsimp only
+    apply Emits.via
+    unfold callxChecks targetCheck thunkGuard calleeItems pushItems proHead
+    simp only [List.map_cons, List.map_nil, List.append_assoc, List.cons_append, List.nil_append, List.append_nil]
+    rfl
+  have h2 : ∀ c : CodeBuf, Emits c (emitJmpReg (emitLeaRipFixup (emitMov64mr (emitMov64mr (emitShift64imm (emitAlu32ri32 (emitJmpRel8
+        (emitAlu64rr (emitMovsxd (emitJccRel8 (emitTest32rr c rax rax) .ns 8) rdx rax) .add rdx rcx) 27) .and rax 0x3FFFFFFF) .shl rax 3)
+          rsp 16 rax) rsp 24 rdx) rdx t.coldMidShared) rdx) (dispatchItems t.coldMidShared) := by
+    intro c
+    apply Emits.via
+    unfold dispatchItems
+    eitems
+  have h := ((h1 b).trans (lookup_emits _ t.pcTable rdx)).trans (h2 _)
+  have cv : ∀ {xs ys : List Item} {b b' : CodeBuf}, Emits b b' xs → xs = ys → Emits b b' ys := fun h e => e ▸ h
+  refine cv h ?_
+  unfold callxStub
+  simp only [List.append_assoc, List.cons_append]
+
 #trjitt_verify_axioms Emits.patch8
 #trjitt_verify_axioms lookup_emits
 #trjitt_verify_axioms rsbPcTable_emits
+#trjitt_verify_axioms callxSite_emits
+#trjitt_verify_axioms callxStub_emits
 
 end Trjitt.Backend.X64OpSimCall

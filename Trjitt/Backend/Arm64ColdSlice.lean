@@ -136,7 +136,7 @@ theorem replay_chain (X : Setting ir plan H base fb) {isl resume : UInt32} {a0 e
         have hz : (emitRefundToBuf t.buf owed).bytes.size = 4 * (chainWord t + len (giveBackL owed)) := by
           have e : (codeOf (giveBackL owed) t.buf).bytes.size = t.buf.bytes.size + 4 * len (giveBackL owed) := emitL_size 0 _ (t.buf, #[])
           rw [refund_code, e, Ok.word]; omega
-        refine ((key_slot_cold X K Gu.cacheless B hs0 (Nat.lt_of_lt_of_le hlt hez) L1 hcu (g0.wf (hsm x0) Ok.wf) hz ext).mono fun u2 h2 => ?_).lift
+        refine (key_slot_cold X K Gu.cacheless B hs0 (Nat.lt_of_lt_of_le hlt hez) L1 hcu (g0.wf (hsm x0) Ok.wf) hz ext).mono fun u2 h2 => ?_
         rcases h2 with ⟨c, st1, took, hmem, h⟩ | h
         · exact .inr (.inl ⟨0, st, c, st1, .refl _, took, Gu.step hcu (by omega) L.cold hns (lay_of_eq hmem) took, h⟩)
         · exact .inr (.inr h)

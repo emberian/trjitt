@@ -44,7 +44,7 @@ theorem OGo.mono {Q Q' : ArmState → Prop} (h : OGo H g s Q) (h' : ∀ t, Q t �
 
 /-- The lookup helpers of an image. -/
 structure Helps (ver : Version) (base : BitVec 64) (img : ByteArray) (tl ts : Nat) : Prop where
-  load  : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base tl s (loadHelperWords ver)
+  load  : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base tl s (lazyLoadHelperWords ver)
   store : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt true base ts s (storeHelperWords ver)
 
 /-- What an access may change on the way. -/
@@ -60,69 +60,61 @@ theorem Ground.align16 (g : Ground env sp fb) : Aligned (sp - 16#64) 4 := by
   rw [show (sp - 16#64 : BitVec 64) = sp + BitVec.ofInt 64 (16 * (-1)) from by rw [BitVec.sub_eq_add_neg]; rfl]
   exact aligned4_add_mul16 sp (-1) g.align
 
-/-- **A load.** -/
-theorem load_step (g : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {st av : UInt32}
+/-- **A load.** A `TRJITT_EXT_REGION_LAZY_READ` region may open behind it. -/
+theorem load_step (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {st av : UInt32}
     (C : LAt base img T n k (ldL w av P.tl ++ [bTo st])) (h : On base img k ⟨G, noF, s.mem⟩ s) (L : Loop env sp fb dep pc md rf cu G) (h1 : G 1#5 = rd)
-    (H : Held ver env sp fb lr HL m R E s) {b : Nat} {o : Int16} (hb : b < 11) (h7 : G 7#5 = BitVec.ofNat 64 b) (h8 : G 8#5 = (sextInt64 o.toInt).toBitVec) :
-    Go s (fun t => match m.load w (R b + sextInt64 o.toInt) with
-      | some x => ∃ G', On base img (T st) ⟨G', noF, t.mem⟩ t ∧ G' 10#5 = x.toBitVec ∧ Same memRegs G G' ∧ Held ver env sp fb lr HL m R E t
-      | none => Cold ver env sp fb lr dep E base img HL m R pc md rf cu rd (T av) t) := by
+    (Hd : Held ver env sp fb lr HL m R E s) {b : Nat} {o : Int16} (hb : b < 11) (h7 : G 7#5 = BitVec.ofNat 64 b) (h8 : G 8#5 = (sextInt64 o.toInt).toBitVec) :
+    OGo H g s (fun t => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ match m.load w (R b + sextInt64 o.toInt) with
+      | some x => ∃ G', On base img (T st) ⟨G', noF, t.mem⟩ t ∧ G' 10#5 = x.toBitVec ∧ Same memRegs G G' ∧ Held ver env sp fb lr HL' m R E t
+      | none => Cold ver env sp fb lr dep E base img HL' m R pc md rf cu rd (T av) t) := by
   pieces [ldL] at C
   obtain ⟨c1, ⟨c2, c3, c4, -⟩, c5, -⟩ := C
-  obtain ⟨l1, l2, l3, l4⟩ := g.lines
-  have g1 := g.lo
-  have g2 := g.le
-  have g3 := g.hi
+  obtain ⟨l1, l2, l3, l4⟩ := g0.lines
+  have g1 := g0.lo
+  have g2 := g0.le
+  have g3 := g0.hi
   generalize hv : R b + sextInt64 o.toInt = v
   -- the address and the width
-  refine Go.trans (h.run _ c1 ⟨trivial, trivial, trivial, trivial, trivial, trivial⟩) fun u hu => ?_
+  refine OGo.trans (h.run _ c1 ⟨trivial, trivial, trivial, trivial, trivial, trivial⟩).lift fun u hu => ?_
   have e13 : hu.sy.G 13#5 = v.toBitVec := by
     show setWidth 64 (Memory.read_bytes 8 (G 0#5 + (G 7#5 <<< (3#6 : BitVec 6).toNat) + zeroExtend 64 0#12 <<< 3) s.mem) + G 8#5 = _
-    rw [add0, L.ctx, h7, reg_addr, H.regs b hb, h8, ← hv]; exact congrArg (· + _) (BitVec.setWidth_eq _)
+    rw [add0, L.ctx, h7, reg_addr, Hd.regs b hb, h8, ← hv]; exact congrArg (· + _) (BitVec.setWidth_eq _)
   have e14 : hu.sy.G 14#5 = BitVec.ofNat 64 w.bytes.toNat := width_word w
   have s1 : Same memRegs G hu.sy.G := by same
-  refine Go.trans (hu.bl c2) fun u1 hu1 => ?_
+  refine OGo.trans (hu.bl c2).lift fun u1 hu1 => ?_
   have s2 : Same memRegs G hu1.sy.G := s1.up (by decide) _
-  have H1 : Held ver env sp fb lr HL m R E u1 := H.congr g hu1.mem
+  have H1 : Held ver env sp fb lr HL m R E u1 := Hd.congr g0 hu1.mem
   have L1 : Loop env sp fb dep pc md rf cu hu1.sy.G := L.same s2 (by decide)
   have x0 : r (.GPR xCtx) u1 = env.ctx := (hu1.gpr _).trans L1.ctx
   have xs : r (.GPR 31#5) u1 = sp - 16#64 := (hu1.gpr _).trans L1.sp
   -- the helper
-  obtain ⟨kh, u2, r2, ret, ans⟩ := loadHelperAt ver base (T P.tl) u1 hu1.at'.2 hu1.err
-    (align_of hu1 (by show Aligned (hu1.sy.G 31#5) 4; rw [L1.sp]; exact g.align16))
-    (by rw [xs, l4]; omega) (Hp.load u1 hu1.at'.1) H1.host.mapped g.wf x0 v w ((hu1.gpr _).trans e13) ((hu1.gpr _).trans e14)
-  have x2 : ∀ rn, rn ≠ 13#5 → rn ≠ 14#5 → rn ≠ 15#5 → r (.GPR rn) u2 = hu1.sy.G rn := fun rn a b c => (ret.gpr rn a b c).trans (hu1.gpr rn)
+  obtain ⟨kh, u2, r2, out⟩ := lazyLoadHelperAt H base (T P.tl) fb.toNat u1 g hu1.at'.2 hu1.err
+    (align_of hu1 (by show Aligned (hu1.sy.G 31#5) 4; rw [L1.sp]; exact g0.align16))
+    (Hp.load u1 hu1.at'.1) g0.wf H1.host.mapped H1.host.ready H1.host.tables x0
+    (congrArg BitVec.toNat ((hu1.gpr _).trans L1.fb))
+    (by rw [xs, l4]; omega) (by rw [xs, l4]; omega) (by omega)
+    v (memWidth_bytes_pos w).1 (by cases w <;> decide) ((hu1.gpr _).trans e13) ((hu1.gpr _).trans e14)
+  have ret := out.ret
   have a2 : AtWord base img (k + 6) u2 := atWord_next hu1.at' ret.program (ret.pc.trans ((hu1.gpr _).trans rfl))
   have hu2 := On.start ret.err a2
   have s3 : Same memRegs G (here u2).G := fun rn hn => by
-    refine (x2 rn ?_ ?_ ?_).trans (s2 rn hn) <;> (rintro rfl; exact hn (by decide))
-  have H2 : Held ver env sp fb lr HL m R E u2 := H1.quiet g (by have := ret.mem; rwa [x0, xs] at this)
-  refine Go.trans ⟨kh, u2, r2, rfl⟩ fun u' e => ?_
-  subst e
-  have served := load_served H2.host.mapped w v
-  revert served ans
-  cases (if 2 ^ 64 ≤ v.toBitVec.toNat + (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat then none
-      else serve ((Arm64SlowMem.placed HL m).map entryOf) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) with
-  | none =>
-    intro ans served
-    simp only at served
-    rw [served]
-    exact (hu2.zero c3 ans).mono fun u3 hu3 => Cold.of_on g (hu3.weak (z' := ⟨(here u2).G, noF, u3.mem⟩) (fun _ => rfl) hu3.mem.symm (fun _ _ h => h))
-      (L.same s3 (by decide)) ((s3 _ (by decide)).trans h1) (H2.congr g hu3.mem)
-  | some e =>
-    intro ans served
-    obtain ⟨p, hp, _, hin, hl, hhost⟩ := served
+    refine ((ret.gpr rn ?_ ?_ ?_ ?_).trans (hu1.gpr rn)).trans (s2 rn hn) <;> (rintro rfl; exact hn (by decide))
+  obtain ⟨HL', e, H2, ans⟩ := H1.lazyLoaded g0 x0 xs out
+  refine OGo.trans ⟨kh, u2, r2, rfl⟩ fun u' eu => ?_
+  subst eu
+  rcases armLoadOut_memWidth H2.host.mapped w v ans with ⟨zero, hnone⟩ | ⟨hne, p, hp, hin, hl, hhost⟩
+  · refine (hu2.zero c3 zero).lift.mono fun u3 hu3 => ⟨HL', e, ?_⟩
+    rw [hnone]
+    exact Cold.of_on g0 (hu3.weak (z' := ⟨(here u2).G, noF, u3.mem⟩) (fun _ => rfl) hu3.mem.symm (fun _ _ h => h))
+      (L.same s3 (by decide)) ((s3 _ (by decide)).trans h1) (H2.congr g0 hu3.mem)
+  · refine OGo.trans (hu2.nonzero c3 hne).lift fun u3 hu3 => ?_
+    refine OGo.trans (hu3.run (T := T) (n := n) [ldr 10#5 13#5 w 0#12] ⟨c4, trivial⟩ ⟨trivial, trivial⟩).lift fun u4 hu4 => ?_
+    refine (hu4.b c5).lift.mono fun u5 hu5 => ⟨HL', e, ?_⟩
     rw [hl]
-    have a13 : r (.GPR xTmp1) u2 = p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) := ans.trans hhost
-    refine Go.trans (hu2.nonzero c3 (by
-      show r (.GPR xTmp1) u2 ≠ 0#64
-      rw [a13]; exact host_ne_zero H2.host.mapped hp (memWidth_bytes_pos w).1 hin)) fun u3 hu3 => ?_
-    refine Go.trans (hu3.run (T := T) (n := n) [ldr 10#5 13#5 w 0#12] ⟨c4, trivial⟩ ⟨trivial, trivial⟩) fun u4 hu4 => ?_
-    refine (hu4.b c5).mono fun u5 hu5 => ?_
     have m5 : u5.mem = u2.mem := hu5.mem
-    refine ⟨hu5.sy.G, hu5.weak (fun _ => rfl) hu5.mem.symm (fun _ _ h => (by cases h)), ?_, s3.trans (by same), H2.congr g m5⟩
+    refine ⟨hu5.sy.G, hu5.weak (fun _ => rfl) hu5.mem.symm (fun _ _ h => (by cases h)), ?_, s3.trans (by same), H2.congr g0 m5⟩
     show setWidth 64 (Memory.read_bytes w.bytes.toNat (r (.GPR 13#5) u2 + zeroExtend 64 0#12 <<< lg w) u2.mem) = _
-    rw [add0, show r (.GPR 13#5) u2 = _ from a13, ← Arm64Walk.read_state]
+    rw [add0, show r (.GPR 13#5) u2 = _ from hhost, ← Arm64Walk.read_state]
     refine lnsym_read_mem_bytes_eq_readRegionBytes u2 p.2 p.1 w _ (fun k hk => ?_)
     rw [BitVec.add_assoc, ← BitVec.ofNat_add]
     exact placed_synced H2.host.mapped p hp _ (by have := hin.2; omega)

@@ -899,6 +899,12 @@ instance grew_emitX64SubSpanChunks {b₀ : CodeBuf} (chunks : List Int32) (b : C
   | nil => exact h
   | cons c cs ih => unfold emitX64SubSpanChunks; exact ih _
 
+instance grew_emitX64AddSpanChunks {b₀ : CodeBuf} (chunks : List Int32) (b : CodeBuf)
+    [h : Grew b₀ b] : Grew b₀ (emitX64AddSpanChunks b chunks) := by
+  induction chunks generalizing b with
+  | nil => exact h
+  | cons c cs ih => unfold emitX64AddSpanChunks; exact ih _
+
 instance grew_emitX64IndexedWinGuard {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (t : Int32) (miss : UInt32) (ic sp : Bool) [Grew b₀ b] :
     Grew b₀ (emitX64IndexedWinGuard b g t miss ic sp) := by
   unfold emitX64IndexedWinGuard; grew_auto
@@ -1086,28 +1092,36 @@ theorem grew_pieces (l s : UInt32) (is : List X64CallKit.Item) : ∀ b : CodeBuf
     refine fun b => Grew.trans ?_ (ih _)
     cases i <;> (simp only [X64MemRoutine.emitPiece]; infer_instance)
 
-theorem front_first (b : CodeBuf) (l s : UInt32) :
-    Grew (emitX64List b (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16)) (X64MemRoutine.emitX64MemFront b l s) := by
+theorem grew_pieces3 (l s tl : UInt32) (is : List X64CallKit.Item) :
+    ∀ b : CodeBuf, Grew b (is.foldl (X64MemRoutine.emitPiece3 l s tl) b) := by
+  induction is with
+  | nil => exact fun b => Grew.refl b
+  | cons i is ih =>
+    refine fun b => Grew.trans ?_ (ih _)
+    cases i <;> (simp only [X64MemRoutine.emitPiece3]; infer_instance)
+
+theorem front_first (b : CodeBuf) (l s tl : UInt32) :
+    Grew (emitX64List b (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16)) (X64MemRoutine.emitX64MemFront b l s tl) := by
   have e : X64MemRoutine.frontCode = .ins (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16) :: X64MemRoutine.frontCode.tail := by
     unfold X64MemRoutine.frontCode X64MemRoutine.frontItems X64MemRoutine.gateItems
     simp only [List.cons_append, List.tail_cons]
   unfold X64MemRoutine.emitX64MemFront
   rw [e, List.foldl_cons]
-  exact grew_pieces _ _ _ _
+  exact grew_pieces3 _ _ _ _ _
 
 instance grew_emitSyscallFront {b₀ : CodeBuf} (cfg : AgaveConfig) (b : CodeBuf) (t : FixedTargets) [h : Grew b₀ b] :
     Grew b₀ (emitSyscallFront cfg b t) := by
   unfold emitSyscallFront
   split
   · exact h
-  · exact h.trans (grew_pieces _ _ _ b)
+  · exact h.trans (grew_pieces3 _ _ _ _ b)
 
 instance grew_emitX64ExitPopRet {b₀ : CodeBuf} (b : CodeBuf) [Grew b₀ b] :
     Grew b₀ (emitX64ExitPopRet b) := by
   unfold emitX64ExitPopRet; dsimp only; infer_instance
 
-instance grew_emitX64CalleeFrame {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    [Grew b₀ b] : Grew b₀ (emitX64CalleeFrame ver cfg b) := by
+instance grew_emitX64CalleeFrame {b₀ : CodeBuf} (step : Int32) (b : CodeBuf)
+    [Grew b₀ b] : Grew b₀ (emitX64CalleeFrame step b) := by
   unfold emitX64CalleeFrame; dsimp only; infer_instance
 
 instance grew_emitX64CalleePrologue {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig)
@@ -1132,6 +1146,14 @@ instance grew_emitSsePubkey {b₀ : CodeBuf} (b : CodeBuf) (wa wb : UInt8) (da d
 instance grew_lookupCallPc {b₀ : CodeBuf} (b : CodeBuf) (pc : X64Reg) (table : UInt32)
     [Grew b₀ b] : Grew b₀ (X64ColdStepper.lookupCallPc b pc table) := by
   unfold X64ColdStepper.lookupCallPc; dsimp only; infer_instance
+
+instance grew_emitX64TargetCheck {b₀ : CodeBuf} (b : CodeBuf) (ok : X64Cond) (epi : UInt32) [Grew b₀ b] :
+    Grew b₀ (emitX64TargetCheck b ok epi) := by
+  unfold emitX64TargetCheck; dsimp only; infer_instance
+
+instance grew_emitX64CallxStub {b₀ : CodeBuf} (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : FixedTargets)
+    [Grew b₀ b] : Grew b₀ (emitX64CallxStub b step maxD tv ns t) := by
+  unfold emitX64CallxStub; dsimp only; infer_instance
 
 set_option synthInstance.maxSize 8192 in
 set_option synthInstance.maxHeartbeats 400000 in

@@ -115,34 +115,45 @@ theorem Live.quiet {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} (h
   exact ⟨hb, ha, ⟨a, o, memInv_quiet hq I, by rw [hq.2.2.1]; exact F⟩, by rw [hq.1.mem_eq_of_pure]; exact h.caller, Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
 
 /-- The native stack from the saved return address on is out of reach of a slot's scratch space. -/
-theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) {x : BitVec 64}
-    (h1 : fb.toNat + 176 ≤ x.toNat) (h2 : x.toNat < fb.toNat + 192) : ¬ Below48 (r (.GPR 31#5) s) x ∧ ¬ Hint (r (.GPR xCtx) s) x := by
+theorem Live.above64 {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) {x : BitVec 64}
+    (h1 : fb.toNat + 176 ≤ x.toNat) (h2 : x.toNat < fb.toNat + 192) : ¬ Below64 (r (.GPR 31#5) s) x ∧ ¬ Hint (r (.GPR xCtx) s) x := by
   obtain ⟨_, _, I, _⟩ := h.inv
   have hr := I.stackRoom
   have hC := h.caller.apart
   have hx := h.ctx
   refine ⟨?_, ?_⟩
-  · unfold Below48; omega
+  · unfold Below64; omega
   · unfold Hint; rw [hx]; omega
 
-/-- Host code between two slots that writes only scratch and window registers, and memory only below `sp` and in the guess table. -/
-theorem Live.low {st : PackedIrState} {n i j : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n i s) (he : r .ERR t = .None)
+theorem Live.above {st : PackedIrState} {n i : Nat} {s : ArmState} (h : Live ir plan env base sp ra fb st n i s) {x : BitVec 64}
+    (h1 : fb.toNat + 176 ≤ x.toNat) (h2 : x.toNat < fb.toNat + 192) : ¬ Below48 (r (.GPR 31#5) s) x ∧ ¬ Hint (r (.GPR xCtx) s) x := by
+  obtain ⟨a, b⟩ := h.above64 h1 h2
+  exact ⟨fun h48 => a ⟨by unfold Below48 at h48; omega, h48.2⟩, b⟩
+
+/-- Host code between two slots that writes only scratch and window registers, and memory only below `sp` (`64` B) and in the guess table. -/
+theorem Live.low64 {st : PackedIrState} {n i j : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n i s) (he : r .ERR t = .None)
     (ha : AtWord base (image ir plan) j t)
     (hg : ∀ rn, rn ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
-    (hm : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) : Live ir plan env base sp ra fb st n j t := by
+    (hm : ∀ a, ¬ Below64 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) : Live ir plan env base sp ra fb st n j t := by
   obtain ⟨a, o, I, F⟩ := h.inv
   have key : ∀ i : Fin 11, sbpfGpr i.val ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) := by decide
   have key2 : ∀ rn ∈ ([0#5, 29#5, 30#5, 31#5, Arm64IsaLemmas.xCallDepth, Arm64IsaLemmas.xFrameTop] : List (BitVec 5)), rn ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) := by decide
   refine ⟨⟨he, (hg _ (by decide)).trans h.rel.2.1, fun i => (hg _ (key i)).trans (h.rel.2.2 i)⟩, ha,
-    ⟨a, o, memInv_low rfl rfl rfl (fun rn hr => hg rn (key2 rn hr)) hm I, F⟩, Caller.congr h.caller (fun x h1 h2 => hm x (h.above h1 h2).1 ?_), h.size, h.cold⟩
-  rw [← h.ctx]; exact (h.above h1 h2).2
+    ⟨a, o, memInv_low64 rfl rfl rfl (fun rn hr => hg rn (key2 rn hr)) hm I, F⟩, Caller.congr h.caller (fun x h1 h2 => hm x (h.above64 h1 h2).1 ?_), h.size, h.cold⟩
+  rw [← h.ctx]; exact (h.above64 h1 h2).2
+
+theorem Live.low {st : PackedIrState} {n i j : Nat} {s t : ArmState} (h : Live ir plan env base sp ra fb st n i s) (he : r .ERR t = .None)
+    (ha : AtWord base (image ir plan) j t)
+    (hg : ∀ rn, rn ∉ ([xTmp1, xTmp2, xTmp3, xWin0, xWin1] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
+    (hm : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) : Live ir plan env base sp ra fb st n j t :=
+  h.low64 he ha hg (fun a h64 hh => hm a (fun h48 => h64 ⟨by unfold Below48 at h48; omega, h48.2⟩) hh)
 
 /-- A slow load. -/
 theorem Live.loaded {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {dst : Reg} (hd : dst.toNat < 10) (h : Live ir plan env base sp ra fb st n i s)
     (hq : SlowLoaded (gprOf dst) st s st' t) (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t) (hz : st'.vm.regs.size = st.vm.regs.size)
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
   obtain ⟨a, o, I, F⟩ := h.inv
-  exact ⟨hb, ha, ⟨a, o, memInv_slowLoaded hd hq I, by rw [hq.2.2.1]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above h1 h2).1 (h.above h1 h2).2),
+  exact ⟨hb, ha, ⟨a, o, memInv_slowLoaded hd hq I, by rw [hq.2.2.1]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above64 h1 h2).1 (h.above64 h1 h2).2),
     Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
 
 /-- A slow store. -/

@@ -79,11 +79,11 @@ theorem memInv_quiet (hq : Quiet st s st' t) (h : MemInv ver arena env fixed cal
   rw [hm]
   exact hg.congr h.site.wf hmem
 
-/-- Host code that writes no register the invariant reads, and memory only in the 48 bytes below `sp` and in the remembered
+/-- Host code that writes no register the invariant reads, and memory only in the 64 bytes below `sp` and in the remembered
     ext-region index, preserves the invariant: those bytes lie below every saved caller frame, and the index is not a field it reads. -/
-theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10)
+theorem memInv_low64 (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10)
     (reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
-    (kept : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) (h : MemInv ver arena env fixed calls fb ret st s) :
+    (kept : ∀ a, ¬ Below64 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) (h : MemInv ver arena env fixed calls fb ret st s) :
     MemInv ver arena env fixed calls fb ret st' t := by
   obtain ⟨L, hp, hg, htab, htr⟩ := h.mapped
   have hsr := h.stackRoom
@@ -92,7 +92,7 @@ theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.fr
   have hcs := h.site.wf.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
-  have hg' := mapped_below48 hg h.site.wf ⟨by omega, by omega⟩ kept
+  have hg' := mapped_below64 hg h.site.wf ⟨by omega, by omega⟩ kept
   have hsp := h.sp_toNat
   have hroom := h.room
   have hfb := fb.isLt
@@ -103,13 +103,13 @@ theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.fr
       a.toNat + n ≤ env.stack.base.toNat + env.stack.len → read_mem_bytes n a t = read_mem_bytes n a s := by
     intro a n hn h1 h2
     refine read_congr hn (fun k hkn => kept _ ?_ ?_)
-    · unfold Below48; rw [add_toNat (by omega)]; omega
+    · unfold Below64; rw [add_toNat (by omega)]; omega
     · unfold Hint; rw [add_toNat (by omega)]; omega
   -- the context's fields behind the exit code
   have ctxm : ∀ d, 0x64 ≤ d → d < 0x118 → t.mem (env.ctx + BitVec.ofNat 64 d) = s.mem (env.ctx + BitVec.ofNat 64 d) := by
     intro d h1 h2
     refine kept _ ?_ ?_
-    · unfold Below48; rw [h.site.wf.ctx_add (by omega)]; omega
+    · unfold Below64; rw [h.site.wf.ctx_add (by omega)]; omega
     · unfold Hint; rw [h.site.wf.ctx_add (by omega)]; omega
   have hctx : ∀ d, 0x64 ≤ d → d + 8 ≤ 0x118 →
       read_mem_bytes 8 (arena.ctxBase + BitVec.ofNat 64 d) t =
@@ -145,10 +145,16 @@ theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.fr
       (reg 29#5 (by decide)).trans hfp, (reg 31#5 (by decide)).trans hsp', hchain.congr slot (fun _ => reg 30#5 (by decide)) fun _ => rfl⟩
   refine ⟨inv', h.site, by rw [hfr]; exact h.room, L, hp, ?_⟩
   rw [hm]
-  exact ⟨hg', htab.congr (fun x h1 _ => kept x (by unfold Below48; omega) (by unfold Hint; omega)),
+  exact ⟨hg', htab.congr (fun x h1 _ => kept x (by unfold Below64; omega) (by unfold Hint; omega)),
     htr.congr h.site.wf (fun x hx => by
       have := h.site.wf.ready_apart hx
-      exact kept x (by unfold Below48; omega) (by unfold Hint; omega))⟩
+      exact kept x (by unfold Below64; omega) (by unfold Hint; omega))⟩
+
+theorem memInv_low (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10)
+    (reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) s)
+    (kept : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint env.ctx a → t.mem a = s.mem a) (h : MemInv ver arena env fixed calls fb ret st s) :
+    MemInv ver arena env fixed calls fb ret st' t :=
+  memInv_low64 hm hfr h10 reg (fun a h64 hh => kept a (fun h48 => h64 ⟨by unfold Below48 at h48; omega, h48.2⟩) hh) h
 
 /-- **A slow load preserves the invariant.** -/
 theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
@@ -156,7 +162,7 @@ theorem memInv_slowLoaded {dst : Reg} (hd : dst.toNat < 10)
     MemInv ver arena env fixed calls fb ret st' t := by
   obtain ⟨hk, hm, hfr, h10⟩ := hq
   have hx0 : r (.GPR xCtx) s = env.ctx := h.inv.ctx.1.trans h.site.ctx
-  refine memInv_low hm hfr h10 (fun rn hrn => ?_) (hx0 ▸ hk.mem) h
+  refine memInv_low64 hm hfr h10 (fun rn hrn => ?_) (hx0 ▸ hk.mem) h
   have key : ∀ d : Fin 10, ∀ x ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)),
       x ≠ xTmp1 ∧ x ≠ xTmp2 ∧ x ≠ xTmp3 ∧ x ≠ sbpfGpr d.val := by decide
   obtain ⟨n1, n2, n3, n4⟩ := key ⟨dst.toNat, hd⟩ rn hrn

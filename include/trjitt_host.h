@@ -176,10 +176,12 @@ struct TrjittNativeCtx {
     /* Optional multi-region `direct_mapping` / COW table (NULL / 0 when unused): */
     const TrjittExtRegion *ext_regions_ptr;     /* 0x108 */
     uint64_t ext_regions_count;                 /* 0x110 */
-    /* Which entry of `ext_regions_ptr` to try first for an address: word
-     * `(vaddr >> TRJITT_REGION_GUESS_SHIFT) % TRJITT_REGION_GUESS_COUNT`. A guess is checked before
-     * use, so any content is safe, garbage included; a lookup that had to search writes the entry
-     * it found. `trjitt_host_guess_regions` fills it for a new table. */
+    /* Which entries of `ext_regions_ptr` to try first for an address: word
+     * `(vaddr >> TRJITT_REGION_GUESS_SHIFT) % TRJITT_REGION_GUESS_COUNT` packs two 16-bit indices
+     * (`row0 = word & 0xFFFF` primary MRU, `row1 = word >> 16` secondary MRU). A guess is checked
+     * before use, so any content is safe, garbage included; a lookup that had to search shifts the
+     * previous `row0` into `row1` and writes the entry it found. `trjitt_host_guess_regions` fills
+     * it for a new table. */
     uint32_t region_guess[TRJITT_REGION_GUESS_COUNT]; /* 0x118 */
 };
 
@@ -188,15 +190,27 @@ struct TrjittNativeCtx {
 #define TRJITT_REGION_GUESS_SEED 2ULL
 
 /* Call after `ext_regions_ptr` or `ext_regions_count` changed. An entry's first pages are enough:
- * the first access to a later one finds it. Where entries share a page the first is kept. */
+ * the first access to a later one finds it. Where entries share an 8 KiB page, the first is placed
+ * in `row0` (low 16 bits) and the next in `row1` (high 16 bits) so interleaved account header and
+ * data accesses both hit without binary search. Purely write-only: callers need not clear
+ * `region_guess` first. */
 static inline void trjitt_host_guess_regions(TrjittNativeCtx *ctx) {
     const TrjittExtRegion *r = ctx->ext_regions_ptr;
+    uint64_t seen[(TRJITT_REGION_GUESS_COUNT + 63U) / 64U] = {0};
     for (uint64_t i = ctx->ext_regions_count; i-- > 0ULL;) {
-        if (r[i].len == 0ULL) continue;
+        if (i >= 65536ULL) continue;
+        if (r[i].len == 0ULL && (r[i].flags & TRJITT_EXT_REGION_LAZY_READ) == 0U) continue;
         uint64_t at = r[i].vm_addr >> TRJITT_REGION_GUESS_SHIFT;
-        uint64_t end = (r[i].vm_addr + r[i].len - 1ULL) >> TRJITT_REGION_GUESS_SHIFT;
+        uint64_t end = (r[i].vm_addr + (r[i].len != 0ULL ? r[i].len - 1ULL : 0ULL)) >> TRJITT_REGION_GUESS_SHIFT;
         if (end - at >= TRJITT_REGION_GUESS_SEED) end = at + TRJITT_REGION_GUESS_SEED - 1ULL;
-        for (; at <= end; at++) ctx->region_guess[at % TRJITT_REGION_GUESS_COUNT] = (uint32_t)i;
+        for (uint64_t p = end;; p--) {
+            uint64_t slot = p % TRJITT_REGION_GUESS_COUNT;
+            uint64_t mask = 1ULL << (slot & 63ULL);
+            uint32_t hi   = (seen[slot >> 6] & mask) != 0ULL ? (ctx->region_guess[slot] & 0xFFFFU) : 0xFFFFU;
+            ctx->region_guess[slot] = (hi << 16) | (uint32_t)i;
+            seen[slot >> 6] |= mask;
+            if (p == at) break;
+        }
     }
 }
 

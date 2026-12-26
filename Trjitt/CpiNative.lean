@@ -185,6 +185,9 @@ theorem invokes_iff {ver : Version} {a : X64Abi} {L : HostLayout} {vm : VmState}
 theorem not_invokes {ver : Version} {a : X64Abi} {L : HostLayout} {m : GuestMem} {v : UInt64} {w : Nat} {cu : BitVec 64} {s : State}
     (he : FaultEntry ver arch.profile.feat (oracleEnv a) L m v w cu s) : ¬ Invokes K a s := fun h => absurd (he.kind.symm.trans h.1) (by decide)
 
+theorem not_invokes_load {ver : Version} {a : X64Abi} {L : HostLayout} {m : GuestMem} {v : UInt64} {w : Nat} {cu : BitVec 64} {s : State}
+    (he : LoadFaultEntry ver arch.profile.feat (oracleEnv a) L m v w cu s) : ¬ Invokes K a s := fun h => absurd (he.kind.symm.trans h.1) (by decide)
+
 theorem result_congr {ver : Version} {feat : Features} {env : HostEnv} {sys sys' : SyscallHandler} {L : HostLayout} {vm : VmState} {h : UInt32} {s t : State} {g' : HostSide}
     (e : sys h vm = sys' h vm) (r : SyscallResult ver feat env sys L vm h s t ∧ SideResult sys vm h g') :
     SyscallResult ver feat env sys' L vm h s t ∧ SideResult sys' vm h g' := by
@@ -203,7 +206,7 @@ theorem gives (W : K.Wf) {d : Nat} {c : γ} {a : X64Abi} {L : HostLayout} {vm : 
     (he : SyscallEntry (X c).text.ver arch.profile.feat (oracleEnv a) L vm h s) :
     ∃ t g', specCall (X c).text.ver arch.profile (oracleEnv a) (cpi (progs X) K d c) s (.of vm) t g' ∧ Gives arch X c a L vm h (cpi (progs X) K d c h vm) s t g' := by
   obtain ⟨t, g', h1, -⟩ := (memoryHost (X c).text.ver arch.profile (oracleEnv a) (cpi_memory (P := progs X) W d c)).returns (.inr ⟨L, vm, h, he, rfl⟩)
-  exact ⟨t, g', h1, h1.1, result_congr rfl (h1.2.2 L vm h he rfl)⟩
+  exact ⟨t, g', h1, h1.1, result_congr rfl (h1.2.2.2 L vm h he rfl)⟩
 
 /-- **The runtime that runs images meets the contract** that code compiled against `cpi` was proved with. -/
 theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts arch X K} (d : Nat) (ih : ∀ e, d = e + 1 → Right arch X K R e) (c : γ) (a : X64Abi) :
@@ -221,16 +224,19 @@ theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts arch X K} (d : Nat) (ih 
       · exact (h.2 hi).1
       · exact (R d c a).sysv (own h.1 hi)
     fault_sound := fun h he => (R d c a).fault_sound (own h.1 (not_invokes he)) he
+    load_sound := fun h he => (R d c a).load_sound (own h.1 (not_invokes_load he)) he
     fault_live := fun h he => (R d c a).fault_live (own h.1 (not_invokes he)) he
     sys_sound := fun {s t g' L vm hash} h he => by
       by_cases hi : Invokes K a s
-      · exact (h.2 hi).2.2 _ _ _ he rfl
+      · exact (h.2 hi).2.2.2 _ _ _ he rfl
       · refine result_congr (cpi_base ?_).symm ((R d c a).sys_sound (own h.1 hi) he)
         exact Bool.eq_false_iff.mpr fun e => hi ((invokes_iff he).mpr e)
     returns := fun {s g} h => ?_ }, id, fun _ _ _ _ h => h.1⟩
-  rcases h with ⟨L, m, v, w, cu, he⟩ | ⟨L, vm, hash, he, rfl⟩
-  · obtain ⟨t, g', h⟩ := (R d c a).returns (.inl ⟨L, m, v, w, cu, he⟩)
+  rcases h with (⟨L, m, v, w, cu, he⟩ | ⟨L, m, v, w, cu, he⟩) | ⟨L, vm, hash, he, rfl⟩
+  · obtain ⟨t, g', h⟩ := (R d c a).returns (.inl (.inl ⟨L, m, v, w, cu, he⟩))
     exact ⟨t, g', mine (not_invokes he) h, fun hi => absurd hi (not_invokes he)⟩
+  · obtain ⟨t, g', h⟩ := (R d c a).returns (.inl (.inr ⟨L, m, v, w, cu, he⟩))
+    exact ⟨t, g', mine (not_invokes_load he) h, fun hi => absurd hi (not_invokes_load he)⟩
   by_cases hi : Invokes K a s
   case neg =>
     obtain ⟨t, g', h⟩ := (R d c a).returns (.inr ⟨L, vm, hash, he, rfl⟩)
@@ -464,6 +470,9 @@ theorem invokes_iff {ver : Version} {env : HostEnv} {L : HostLayout} {vm : VmSta
 theorem not_invokes {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {v : UInt64} {w : Nat} {cu : BitVec 64} {s : ArmState}
     (he : FaultEntry ver env L m v w cu s) : ¬ Invokes K env s := fun h => absurd (he.kind.symm.trans h.1) (by decide)
 
+theorem not_invokes_load {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {v : UInt64} {w : Nat} {cu : BitVec 64} {s : ArmState}
+    (he : LoadFaultEntry ver env L m v w cu s) : ¬ Invokes K env s := fun h => absurd (he.kind.symm.trans h.1) (by decide)
+
 theorem result_congr {ver : Version} {env : HostEnv} {sys sys' : SyscallHandler} {L : HostLayout} {vm : VmState} {h : UInt32} {t : ArmState} {g' : HostSide}
     (e : sys h vm = sys' h vm) (r : SyscallResult ver env sys L vm h t ∧ SideResult sys vm h g') : SyscallResult ver env sys' L vm h t ∧ SideResult sys' vm h g' := by
   refine ⟨?_, fun vm' h' => r.2 vm' (e.trans h')⟩
@@ -499,6 +508,7 @@ theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts X K} (d : Nat) (ih : ∀
       · exact (giver (X := X) W d c hw hm).aapcs (h.2 hi)
       · exact (R d c env hw hb).aapcs (own h.1 hi)
     fault_sound := fun h he => (R d c env hw hb).fault_sound (own h.1 (not_invokes he)) he
+    load_sound := fun h he => (R d c env hw hb).load_sound (own h.1 (not_invokes_load he)) he
     fault_live := fun h he => (R d c env hw hb).fault_live (own h.1 (not_invokes he)) he
     sys_sound := fun {s t g' L vm hash} h he => by
       by_cases hi : Invokes K env s
@@ -506,9 +516,11 @@ theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts X K} (d : Nat) (ih : ∀
       · refine result_congr (cpi_base ?_).symm ((R d c env hw hb).sys_sound (own h.1 hi) he)
         exact Bool.eq_false_iff.mpr fun e => hi ((invokes_iff he).mpr e)
     returns := fun {s g} h => ?_ }, id, fun _ _ _ _ h => h.1⟩
-  rcases h with ⟨L, m, v, w, cu, he⟩ | ⟨L, vm, hash, he, rfl⟩
-  · obtain ⟨t, g', h⟩ := (R d c env hw hb).returns (.inl ⟨L, m, v, w, cu, he⟩)
+  rcases h with (⟨L, m, v, w, cu, he⟩ | ⟨L, m, v, w, cu, he⟩) | ⟨L, vm, hash, he, rfl⟩
+  · obtain ⟨t, g', h⟩ := (R d c env hw hb).returns (.inl (.inl ⟨L, m, v, w, cu, he⟩))
     exact ⟨t, g', mine (not_invokes he) h, fun hi => absurd hi (not_invokes he)⟩
+  · obtain ⟨t, g', h⟩ := (R d c env hw hb).returns (.inl (.inr ⟨L, m, v, w, cu, he⟩))
+    exact ⟨t, g', mine (not_invokes_load he) h, fun hi => absurd hi (not_invokes_load he)⟩
   by_cases hi : Invokes K env s
   case neg =>
     obtain ⟨t, g', h⟩ := (R d c env hw hb).returns (.inr ⟨L, vm, hash, he, rfl⟩)

@@ -6,24 +6,30 @@ import Trjitt.SvmSyscalls
 # The memory system calls in ARM64 code
 
 `emitMemFront` is the code in front of the syscall helper that answers `sol_memcpy_`, `sol_memmove_`,
-`sol_memset_` and `sol_memcmp_` itself, without the C callback and without spilling the guest's
-registers. It runs where the helper is called: the hash in `xTmp1`, the guest's registers in theirs.
+`sol_memset_` and `sol_memcmp_` itself, without the C callback for the syscall and without spilling the
+guest's registers on the fast path. It runs where the helper is called: the hash in `xTmp1`, the guest's
+registers in theirs.
 
 It answers a call when the host allows it (`ctx->halt_pc`, as on x86-64), no slice is empty, every
-slice lies inside one region with the access the call needs, the charge is the base charge of 10 units
+slice lies inside one region with the access the call needs (opening `TRJITT_EXT_REGION_LAZY_READ`
+input regions on demand through the embedded load helper), the charge is the base charge of 10 units
 and the meter covers it. Every other call falls into the helper behind it with the registers it came
 with, so errors, copy-on-write, longer charges and host calls stay in one place. A `sol_memmove_` may
 overlap: the copy then runs from the end.
 
 A slice is looked up in the region tables at `x29` first, then by the search over further input
-regions (`emitArm64ExtFast`).
+regions (`emitArm64ExtFast`), and for read slices that miss both, by the cold lazy-read fallback
+(`emitSlowMemHelperToBuf ... false`).
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
 
-open Trjitt.Sbpf Trjitt.Backend Trjitt.Tactics.FrameSpec
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder Trjitt.Backend.Arm64IsaLemmas Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper
 open Trjitt.SvmSyscalls
+
+/-- Gap-free configuration passed to the embedded `emitSlowMemHelperToBuf` load helper. -/
+def noGapCfg : AgaveConfig := { (default : AgaveConfig) with enableStackFrameGaps := false }
 
 /-! ## Code with labels -/
 
@@ -77,6 +83,13 @@ def lMiss : Nat := 1
 def lDone : Nat := 2
 def lRead : Nat := 3
 def lWrite : Nat := 4
+def lCopyInside : Nat := 60
+def lCmpOp2 : Nat := 61
+def lCmpGo : Nat := 62
+def lLazyCopy2 : Nat := 63
+def lLazyCmp1 : Nat := 64
+def lLazyCmp2 : Nat := 65
+def lLoadSlow : Nat := 66
 
 /-! ## Pieces -/
 
@@ -104,13 +117,24 @@ def apart : List Asm := [
 def save : Asm := .ins (encodeStp64Pre 30#5 xTmp1 31#5 (BitVec.ofInt 7 (-2)))
 def restore : Asm := .ins (encodeLdp64Post 30#5 xTmp1 31#5 2#7)
 
-/-- `xTmp1 :=` the host address of the `r3` bytes at `va`; to `lMiss` without one. -/
-def find (va : BitVec 5) (routine : Nat) : List Asm := [
-  .ins (encodeMovReg64 xTmp1 va), .bl routine, .bz xTmp1 lMiss]
+/-- `xTmp1 :=` the host address of the `r3` bytes at `va`; to `missLbl` without one. -/
+def findTo (va : BitVec 5) (routine missLbl : Nat) : List Asm := [
+  .ins (encodeMovReg64 xTmp1 va), .bl routine, .bz xTmp1 missLbl]
 
-/-- Both slices: the one at `r1` to `xWin0`, the one at `r2` to `xTmp1`, the length to `xTmp2`. -/
-def findBoth (routine : Nat) : List Asm :=
-  save :: find xR1 routine ++ .ins (encodeMovReg64 xWin0 xTmp1) :: find xR2 lRead ++ [.ins (encodeMovReg64 xTmp2 xR3)]
+/-- `xTmp1 :=` the host address of the `r3` bytes at `va`; to `lMiss` without one. -/
+def find (va : BitVec 5) (routine : Nat) : List Asm := findTo va routine lMiss
+
+/-- Both slices of a copy: destination `r1` to `xWin0`, source `r2` to `xTmp1` (falling back to
+    `lLazyCopy2` on miss), and length `r3` to `xTmp2`. -/
+def findCopy : List Asm :=
+  save :: find xR1 lWrite ++ .ins (encodeMovReg64 xWin0 xTmp1) :: findTo xR2 lRead lLazyCopy2 ++
+  [.lbl lCopyInside, .ins (encodeMovReg64 xTmp2 xR3)]
+
+/-- Both slices of a compare: `r1` to `xWin0` (via `lLazyCmp1`), `r2` to `xTmp1` (via `lLazyCmp2`),
+    and length `r3` to `xTmp2`. -/
+def findCmp : List Asm :=
+  save :: findTo xR1 lRead lLazyCmp1 ++ .lbl lCmpOp2 :: .ins (encodeMovReg64 xWin0 xTmp1) ::
+  findTo xR2 lRead lLazyCmp2 ++ [.lbl lCmpGo, .ins (encodeMovReg64 xTmp2 xR3)]
 
 /-- One round over `n` bytes: leave to `next` below `n`, else run `body` and count. -/
 def round (n : BitVec 12) (next : Nat) (body : List (BitVec 32)) : List Asm :=
@@ -140,7 +164,7 @@ def toEnds : List Asm := [.b lDone, .lbl 13, .ins (encodeAddReg64 xTmp1 xTmp1 xT
 
 /-- `sol_memmove_`, and `sol_memcpy_` behind its check. A destination that starts inside the source is filled from the end. -/
 def copy : List Asm :=
-  .lbl 10 :: findBoth lWrite ++ inside ++ long 14 20 (move16 ++ up2 16#12) ++ rounds 20 (move16 ++ up2 16#12) (fun w n => move w ++ up2 n) ++ toEnds ++
+  .lbl 10 :: findCopy ++ inside ++ long 14 20 (move16 ++ up2 16#12) ++ rounds 20 (move16 ++ up2 16#12) (fun w n => move w ++ up2 n) ++ toEnds ++
   rounds 30 (down2 16#12 ++ move16) (fun w n => down2 n ++ move w) ++ [.b lDone]
 
 /-- `sol_memcmp_`: the result has to go to the stack, where its host address is aligned exactly when its guest address is. -/
@@ -169,7 +193,7 @@ def sameBytes : List Asm := [
 def putResult : List Asm := [
   .lbl 43, .ins (encodeLdr64 xWin1 29#5 14#12), .ins (encodeAddReg64 xWin1 xWin1 xR4), .ins (encodeStr32 xTmp3 xWin1 0#12), .b lDone]
 
-def compare : List Asm := .lbl 11 :: resultFits ++ findBoth lRead ++ sameWords ++ sameBytes ++ putResult
+def compare : List Asm := .lbl 11 :: resultFits ++ findCmp ++ sameWords ++ sameBytes ++ putResult
 
 /-- `sol_memset_`: eight copies of the byte in `xTmp3`. -/
 def spread : List Asm := [
@@ -206,13 +230,55 @@ def lookup (l e : Nat) (off : BitVec 7) : List Asm := [
 /-- No region serves the slice. -/
 def none' : List Asm := [.ins (encodeMovz64 xTmp1 0#16 0#2), .ins (encodeRet 30#5)]
 
+/-! ## Cold `TRJITT_EXT_REGION_LAZY_READ` fallback blocks -/
+
+/-- Pop `(x30, hash)` into callee-preserved `(xWin0, xWin1)` so `sp` returns to routine-entry depth,
+    call the embedded slow load helper `lLoadSlow` with `(va, xR3)`, push `(x30, hash)` back, and
+    branch to `lMiss` on `0`. -/
+def lazyCall (va : BitVec 5) : List Asm := [
+  .ins (encodeLdp64Post xWin0 xWin1 31#5 2#7),
+  .ins (encodeMovReg64 xTmp1 va), .ins (encodeMovReg64 xTmp2 xR3), .bl lLoadSlow,
+  .ins (encodeStp64Pre xWin0 xWin1 31#5 (BitVec.ofInt 7 (-2))),
+  .bz xTmp1 lMiss]
+
+/-- Re-verify `(r4 % 2^32) + 4 ≤ wrTbl[stack].len` after a `lLoadSlow` table refresh. -/
+def stackRecheck : List Asm := [
+  .ins (encodeUbfx64 xTmp2 xR4 0 32), .ins (encodeAddImm64 xTmp2 xTmp2 4#12),
+  .ins (encodeLdr64 xTmp3 29#5 15#12), .ins (encodeCmpReg64 xTmp3 xTmp2), .bc Cond.cc lMiss]
+
+/-- Swap `xWin0` and `xTmp1` via `xTmp3`. -/
+def swapWin : List Asm := [
+  .ins (encodeMovReg64 xTmp3 xWin0), .ins (encodeMovReg64 xWin0 xTmp1), .ins (encodeMovReg64 xTmp1 xTmp3)]
+
+/-- Cold lazy-read fallback for `sol_memcpy_` / `sol_memmove_` source (`xR2`), re-resolving destination
+    (`xR1`) under the post-callback layout before rejoining `lCopyInside` (`38`). -/
+def lazyCopy2 : List Asm :=
+  .lbl lLazyCopy2 :: lazyCall xR2 ++ .ins (encodeMovReg64 xWin0 xTmp1) :: find xR1 lWrite ++
+  swapWin ++ [.b lCopyInside]
+
+/-- Cold lazy-read fallback for `sol_memcmp_` first operand (`xR1`), re-checking the stack result row
+    before continuing to `lCmpOp2` (`152`). -/
+def lazyCmp1 : List Asm :=
+  .lbl lLazyCmp1 :: lazyCall xR1 ++ stackRecheck ++ [.b lCmpOp2]
+
+/-- Cold lazy-read fallback for `sol_memcmp_` second operand (`xR2`), re-checking the stack result row
+    and re-resolving `xR1` under the post-callback layout before rejoining `lCmpGo` (`156`). -/
+def lazyCmp2 : List Asm :=
+  .lbl lLazyCmp2 :: lazyCall xR2 ++ stackRecheck ++ .ins (encodeMovReg64 xWin0 xTmp1) :: find xR1 lRead ++
+  swapWin ++ [.b lCmpGo]
+
+/-- Unconditional branch at `lOut` (`475`) jumping over the embedded `lLoadSlow` helper into the
+    syscall trampoline behind `emitMemFront`. -/
+def outWord (ver : Version) : BitVec 32 :=
+  encodeB (BitVec.ofInt 26 (Int.ofNat (1 + measureSlowMemHelperWords ver noGapCfg false)))
+
 /-! ## The whole -/
 
 /-- Up to `topWord`, up to the search for a readable slice, between the searches, and behind the one for a writable slice. -/
 def part0 : List Asm := enter ++ dispatch ++ apart ++ copy ++ compare ++ fill ++ leave
 def part1 : List Asm := back ++ refuse ++ lookup lRead 5 0#7
 def part2 : List Asm := none' ++ lookup lWrite 6 10#7
-def part3 : List Asm := none' ++ [.lbl lOut]
+def part3 : List Asm := none' ++ lazyCopy2 ++ lazyCmp1 ++ lazyCmp2 ++ [.lbl lOut, .gap 1, .lbl lLoadSlow]
 
 def memCode : List Asm := part0 ++ .gap 1 :: part1 ++ .gap (measureArm64ExtFastWords false) :: part2 ++ .gap (measureArm64ExtFastWords true) :: part3
 
@@ -224,10 +290,11 @@ def words2 : List (BitVec 32) := resolve (labelAt · 0 memCode) (lens part0 + 1 
 def words3 : List (BitVec 32) := resolve (labelAt · 0 memCode) (lens part0 + 1 + lens part1 + measureArm64ExtFastWords false + lens part2 + measureArm64ExtFastWords true) part3
 
 /-- The code in front of the syscall helper. -/
-def emitMemFront (b : CodeBuf) (fixed : Bool) : CodeBuf :=
+def emitMemFront (b : CodeBuf) (ver : Version) (fixed : Bool) : CodeBuf :=
   let b := (b.emitArm64Words words0).emitArm64Word (topWord fixed)
   let b := emitArm64ExtFast (b.emitArm64Words words1) false
   let b := emitArm64ExtFast (b.emitArm64Words words2) true
-  b.emitArm64Words words3
+  let b := (b.emitArm64Words words3).emitArm64Word (outWord ver)
+  emitSlowMemHelperToBuf b ver noGapCfg false
 
 end Trjitt.Backend.Arm64MemRoutine

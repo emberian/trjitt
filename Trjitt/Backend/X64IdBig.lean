@@ -262,6 +262,8 @@ instance big_emitAdd64rmSib {b₀ : CodeBuf} (b : CodeBuf) (dst base idx : X64Re
     Big b₀ (emitAdd64rmSib b dst base idx sc disp) := h.then (inferInstance : Grew b (emitAdd64rmSib b dst base idx sc disp))
 instance big_emitX64SubSpanChunks {b₀ : CodeBuf} (chunks : List Int32) (b : CodeBuf) (miss : UInt32) [h : Big b₀ b] :
     Big b₀ (emitX64SubSpanChunks b chunks miss) := h.then (inferInstance : Grew b (emitX64SubSpanChunks b chunks miss))
+instance big_emitX64AddSpanChunks {b₀ : CodeBuf} (chunks : List Int32) (b : CodeBuf) [h : Big b₀ b] :
+    Big b₀ (emitX64AddSpanChunks b chunks) := h.then (inferInstance : Grew b (emitX64AddSpanChunks b chunks))
 instance big_emitX64IndexedWinGuard {b₀ : CodeBuf} (b : CodeBuf) (g : WindowGuardPlan) (t : Int32) (miss : UInt32) (ic sp : Bool) [h : Big b₀ b] :
     Big b₀ (emitX64IndexedWinGuard b g t miss ic sp) := h.then (inferInstance : Grew b (emitX64IndexedWinGuard b g t miss ic sp))
 instance big_emitX64Alu64Imm {b₀ : CodeBuf} (ver : Version) (b : CodeBuf) (op : AluOp) (dst : Reg) (imm : Int32) (z o : UInt32) [h : Big b₀ b] :
@@ -298,8 +300,8 @@ instance big_emitX64ExitPopRet {b₀ : CodeBuf} (b : CodeBuf) [h : Big b₀ b] :
     Big b₀ (emitX64ExitPopRet b) := h.then (inferInstance : Grew b (emitX64ExitPopRet b))
 instance big_emitX64CalleePrologue {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (fault : UInt32) (b : CodeBuf) [h : Big b₀ b] :
     Big b₀ (emitX64CalleePrologue ver cfg fault b) := h.then (inferInstance : Grew b (emitX64CalleePrologue ver cfg fault b))
-instance big_emitX64CalleeFrame {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) [h : Big b₀ b] :
-    Big b₀ (emitX64CalleeFrame ver cfg b) := h.then (inferInstance : Grew b (emitX64CalleeFrame ver cfg b))
+instance big_emitX64CalleeFrame {b₀ : CodeBuf} (step : Int32) (b : CodeBuf) [h : Big b₀ b] :
+    Big b₀ (emitX64CalleeFrame step b) := h.then (inferInstance : Grew b (emitX64CalleeFrame step b))
 instance big_emitBranchWithOptionalRefund {b₀ : CodeBuf} (b : CodeBuf) (cc : Option X64Cond) (tid : UInt32) (refund : Nat) (target : UInt32) [h : Big b₀ b] :
     Big b₀ (emitBranchWithOptionalRefund b cc tid refund target) := h.then (inferInstance : Grew b (emitBranchWithOptionalRefund b cc tid refund target))
 instance big_emitSsePubkey {b₀ : CodeBuf} (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) [h : Big b₀ b] :

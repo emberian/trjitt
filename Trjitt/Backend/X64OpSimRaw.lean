@@ -263,7 +263,7 @@ theorem sim_load {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16} (hsr
     (T : Targets env cb offs tid tl av)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hT : LoadsAt a.profile ver ir.cfg env (finalizeX64CodeBuf cb offs tid).1
+    (hT : LoadsAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat))
     (ok : ∀ v, st.vm.mem.loadWithCfg ir.cfg w (st.vm.getReg src + sextInt64 off.toInt) = some v →
       stepPackedIr ir sys st = .cont (wrote st d.val.toUInt8 v (st.vm.pc + 1)))
@@ -297,7 +297,7 @@ theorem sim_ldx {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16}
     (T : Targets env cb offs tid tl av)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hT : LoadsAt a.profile ver ir.cfg env (finalizeX64CodeBuf cb offs tid).1
+    (hT : LoadsAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     OSlotStep a H (RawLoadEff ver ir.cfg a.profile.feat env HL L top w1 [rax, rcx, hostReg d])
         (finalizeX64CodeBuf cb offs tid).1 ir st ms g n (st.vm.pc + 1)

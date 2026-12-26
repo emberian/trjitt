@@ -223,7 +223,7 @@ def rtSteps : List (UInt32 × (EmitState → EmitState)) :=
       emitRet (emitX64InitRegionTables ir.version ir.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi)),
    (rtT.translateLoad, fun st => st.withCb fun b =>
       emitX64TranslateHelper ir.version ir.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
-        none),
+        (some rtT.refreshWinTables)),
    (rtT.translateStore, fun st => st.withCb fun b =>
       emitX64TranslateHelper ir.version ir.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
         (some rtT.refreshWinTables)),
@@ -299,7 +299,7 @@ def callThunkMain (ir : PackedIrProg) (indirect : Bool) (dest : UInt32) (invalid
     let b := emitAlu64rr b .cmp rdx rax
     let b := emitJccFixup b .ae invalid
     emitMov64rm b rax rsp (frameOffCallDepth + 8)
-  emitJmpFixup (emitX64CalleeFrame ir.version ir.cfg b) dest
+  emitJmpFixup (emitX64CalleeFrame (callFrameStep ir.version ir.cfg) b) dest
 
 def callThunkInvalid (b : CodeBuf) : CodeBuf :=
   let b := emitAlu64ri32 b .add rsp 8

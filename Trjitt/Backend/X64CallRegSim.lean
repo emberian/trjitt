@@ -160,6 +160,77 @@ theorem stub_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) {id hp hi idx : UI
   faultStub_haltRel (idx := idx) (aux := aux) hwf hR x hp1 hp2 hrip hrf T.sum hec hpc T.stub (compiled_faultShared_items h) T.desc
     (by rw [land_fixed h (by decide)]; exact (compiled_faultShared h).inside) T.table (epi_inside h) (epilogueAt_compiled h)
 
+private theorem sExit_sharedStubs (ir : PackedIrProg) (inp : X64Stream.Input) :
+    (sExit ir inp).sharedStubs = (sMid ir inp).1.sharedStubs := by
+  have he : (sExit ir inp).sharedStubs = (sShared ir inp).sharedStubs := by
+    unfold sExit exitPhase
+    rw [← Array.foldl_toList]
+    exact ((exit_step ir inp).fold_facts (sShared ir inp).exitStubs.toList (sShared ir inp)).2.2.2.2.2
+  have hs : (sShared ir inp).sharedStubs = (sStubs ir inp).sharedStubs := by
+    rw [shared_eq, withCb_tasks]
+    exact (mark_tasks (sStubs ir inp) (drvTargets ir inp).directDepthFault).2.2.2.1
+  have hm : (sStubs ir inp).sharedStubs = (sMid ir inp).1.sharedStubs := by
+    unfold sStubs
+    exact (shared_step.fold_facts (stubList (sMid ir inp).1) (sMid ir inp).1).2.2.2.2.2
+  exact (he.trans hs).trans hm
+
+/-- **The shared stub of the indirect calls in the compiled image**, under the id a site calls. -/
+theorem compiled_callx {s : EmitState} (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg)
+    (hnum : plan.numSlots.toNat = ir.numSlots) (hn : ir.numSlots < 2 ^ 31)
+    (htk : TasksLe (s.stubFor (callxKey ir (hotPlan (drvInp plan)))).1 (sExit ir (drvInp plan))) :
+    let tid := (s.stubFor (callxKey ir (hotPlan (drvInp plan)))).2
+    (tid.toNat < (compileX64CodeBuf ir plan).2.size ∧ (compileX64CodeBuf ir plan).2[tid.toNat]!.toNat ≤ (compileX64CodeBuf ir plan).1.bytes.size) ∧
+    land ir plan tid < (compileX64 ir plan).code.size ∧
+    ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan tid) (callxStub (x64CallFrameStep ir.version ir.cfg)
+      (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int)) ir.cfg.textVaddr ir.numSlots.toUInt64 (ir.numSlots + 15).toUInt32
+      (ir.numSlots + 7).toUInt32 (ir.numSlots + 19).toUInt32 (ir.numSlots + 0).toUInt32) := by
+  intro tid
+  have ek : callxKey ir (hotPlan (drvInp plan)) = .callx (x64CallFrameStep ir.version ir.cfg)
+      (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int)) ir.cfg.textVaddr ir.numSlots.toUInt64 := by
+    have ecfg : (hotPlan (drvInp plan)).cfg = ir.cfg := hcfg
+    have enum : (hotPlan (drvInp plan)).numSlots.toUInt64 = ir.numSlots.toUInt64 := by
+      apply UInt64.toNat_inj.mp
+      rw [show ir.numSlots.toUInt64.toNat = ir.numSlots by show ir.numSlots % 2 ^ 64 = _; omega]
+      exact (UInt32.toNat_toUInt64 _).trans hnum
+    unfold callxKey
+    rw [ecfg, enum]
+  have hknown : (s.stubFor (callxKey ir (hotPlan (drvInp plan)))).1.sharedStubs[callxKey ir (hotPlan (drvInp plan))]? = some tid := by
+    show (s.stubFor _).1.sharedStubs[_]? = some (s.stubFor _).2
+    unfold EmitState.stubFor; split
+    · assumption
+    · exact Std.HashMap.getElem?_insert_self
+  have hk := htk.shared _ _ hknown
+  rw [sExit_sharedStubs] at hk
+  obtain ⟨u, U⟩ := compiled_sharedAt h hk
+  have L := U.label
+  rw [ek] at L
+  have ev : sharedNext (.callx (x64CallFrameStep ir.version ir.cfg) (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int)) ir.cfg.textVaddr
+      ir.numSlots.toUInt64) tid u = (u.markTargetHere tid).withCb fun b => emitX64CallxStub b (x64CallFrameStep ir.version ir.cfg)
+        (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int)) ir.cfg.textVaddr ir.numSlots.toUInt64 u.targets := by
+    unfold sharedNext; dsimp only; rw [markTargetHere_targets]
+  rw [ev, X64LayoutProofs.withCb_cb, markTargetHere_cb, U.targets] at L
+  have E := callxStub_emits u.cb (x64CallFrameStep ir.version ir.cfg) (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int))
+    ir.cfg.textVaddr ir.numSlots.toUInt64 (drvTargets ir (drvInp plan))
+  obtain ⟨I, -⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable)
+    E L.wf (wf_compiled h) L.ext (fun opc x hx => by
+      have : x = (ir.numSlots + 15).toUInt32 ∨ x = (ir.numSlots + 0).toUInt32 ∨ x = (ir.numSlots + 7).toUInt32 ∨
+          x = (ir.numSlots + 19).toUInt32 := by
+        simp only [callxStub, callxChecks, targetCheck, thunkGuard, calleeItems, pushItems, proHead, lookupItems, dispatchItems, optIns,
+          List.mem_append, List.mem_cons, reduceCtorEq, List.not_mem_nil, List.map_cons, List.map_nil, or_false, false_or,
+          Item.rel.injEq] at hx
+        grind [drvTargets, mkFixedTargets]
+      rcases this with rfl | rfl | rfl | rfl
+      · exact fixed_target h (by decide)
+      · exact fixed_target h (by decide)
+      · exact fixed_target h (by decide)
+      · have L := (compiled_coldMid h hcr).1
+        rw [show (ir.numSlots + 19).toUInt32.toNat = ir.numSlots + 19 from toUInt32_toNat_of_lt (by omega)]
+        exact ⟨L.lt, L.valid.1⟩)
+  have at' : land ir plan tid = x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 u.cb.bytes.size := by
+    unfold land X64DriverTotal.landing; rw [L.offset]
+  rw [← at'] at I
+  exact ⟨⟨L.lt, L.valid.1⟩, by unfold land X64DriverTotal.landing; exact L.inside, I⟩
+
 /-- **An indirect call at the end of its block**, at every call depth and for every target. -/
 theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
     (hcr : plan.hasCallReg = true) (hcfg : plan.cfg = ir.cfg)
@@ -167,7 +238,7 @@ theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits 
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) {r : Sbpf.Reg} {cu bmax : Nat} (hlast : cu + 1 = bmax)
     (hop : ir.getSlot st.vm.pc = .callReg r)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
-    (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
+    (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) bmax false false st.vm.pc cu s).cb (compileX64CodeBuf ir plan).1)
     (htk : TasksLe (slotOut ir (hotPlan (drvInp plan)) bmax false false st.vm.pc cu s) (sExit ir (drvInp plan)))
     (hret : RetAt ir plan a.codeBase (st.vm.pc + 1)
@@ -183,70 +254,41 @@ theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits 
     simpa [IrOpView.operandOk, rregOk] using this
   have hrf : refundOf bmax cu = 0 := by unfold refundOf; omega
   have hpc32 : st.vm.pc = st.vm.pc.toUInt32.toNat := (toUInt32_toNat_of_lt (by omega)).symm
-  obtain ⟨depth, inv, E, hd, hi⟩ := callReg_emits (ir := ir) (plan := hotPlan (drvInp plan)) (st := s) (pc := st.vm.pc) (bmax := bmax) (cuB := cu)
+  have E := callReg_emits (ir := ir) (plan := hotPlan (drvInp plan)) (st := s) (pc := st.vm.pc) (bmax := bmax) (cuB := cu)
     (w0 := false) (w1 := false) (slow := false) (redirect := none) (r := r)
-  rw [hrf] at E hd hi
-  have t2 : TasksLe ((s.allocFaultStub st.vm.pc.toUInt32 0 .callDepthExceeded).1.allocFaultStub st.vm.pc.toUInt32 0 .invalidCallTarget).1
-      (sExit ir (drvInp plan)) := by
+  rw [hrf, ← hop] at E
+  obtain ⟨tidOk, hst, hstub⟩ := compiled_callx (s := s) h hcr hcfg hnum hn (by
     refine TasksLe.trans ?_ htk
     unfold slotOut
-    rw [hop]
-    unfold emitX64Op
-    dsimp only
-    rw [show bmax - min bmax (cu + 1) = 0 from hrf]
-    exact Walk.tasks 0
-  have t1 : TasksLe (s.allocFaultStub st.vm.pc.toUInt32 0 .callDepthExceeded).1 (sExit ir (drvInp plan)) :=
-    (show TasksLe _ _ from Walk.tasks 0).trans t2
-  have i1 := faultStub_id h t1
-  have i2 := faultStub_id h t2
-  obtain ⟨hi1, idx1, lo1, aux1, T1⟩ := trapAt_of_alloc h s st.vm.pc.toUInt32 0 .callDepthExceeded 0 0 (by decide) t1
-  obtain ⟨hi2, idx2, lo2, aux2, T2⟩ := trapAt_of_alloc h _ st.vm.pc.toUInt32 0 .invalidCallTarget 0 0 (by decide) t2
-  rw [← hd] at i1 T1
-  rw [← hi] at i2 T2
-  rw [← hop, hT] at E
-  have ecfg : (hotPlan (drvInp plan)).cfg = ir.cfg := hcfg
-  have enum : (hotPlan (drvInp plan)).numSlots.toUInt64 = ir.numSlots.toUInt64 := by
-    apply UInt64.toNat_inj.mp
-    rw [show ir.numSlots.toUInt64.toNat = ir.numSlots by show ir.numSlots % 2 ^ 64 = _; omega]
-    exact (UInt32.toNat_toUInt64 _).trans hnum
-  rw [ecfg, enum] at E
-  replace E : Emits s.cb (slotOut ir (hotPlan (drvInp plan)) bmax false false st.vm.pc cu s).cb
-      (callRegHead (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ir.version ir.cfg) r ir.cfg.textVaddr ir.numSlots.toUInt64 0
-        depth inv (ir.numSlots + 7).toUInt32 (ir.numSlots + 19).toUInt32 ++ popItems .indirect) := by
+    rw [hop, callReg_eq]
+    exact Walk.tasks 0)
+  generalize (s.stubFor (callxKey ir (hotPlan (drvInp plan)))).2 = tid at E tidOk hst hstub
+  replace E : Emits s.cb (slotOut ir (hotPlan (drvInp plan)) bmax false false st.vm.pc cu s).cb (callxSite r st.vm.pc.toUInt32 0 tid) := by
     simp only [callBackItems, reloadItems, optIns, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, List.append_nil] at E
     exact E
-  obtain ⟨I, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable)
+  obtain ⟨I1, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable)
     E hw (wf_compiled h) ext (fun opc x hx => by
-      have : x = depth ∨ x = inv ∨ x = (ir.numSlots + 7).toUInt32 ∨ x = (ir.numSlots + 19).toUInt32 := by
-        simp only [callRegHead, callRegChecks, indirectFrameItems, indirectHead, lookupItems, dispatchItems, popItems, popTail, optIns, beq_self_eq_true,
-          ↓reduceIte, List.mem_append, List.mem_cons, reduceCtorEq, List.not_mem_nil, List.map_cons, List.map_nil,
+      have : x = tid := by
+        simp only [callxSite, optIns, beq_self_eq_true, ↓reduceIte, List.mem_append, List.mem_cons, reduceCtorEq, List.not_mem_nil,
           or_false, false_or, Item.rel.injEq] at hx
-        grind
-      rcases this with rfl | rfl | rfl | rfl
-      · exact i1
-      · exact i2
-      · exact fixed_target h (by decide)
-      · have L := (compiled_coldMid h hcr).1
-        rw [show (ir.numSlots + 19).toUInt32.toNat = ir.numSlots + 19 from toUInt32_toNat_of_lt (by omega)]
-        exact ⟨L.lt, L.valid.1⟩)
-  obtain ⟨I1, I2⟩ := itemsAt_append.mp I
-  rw [offAt, eO, X64ColdSim.itemsLen_append, X64ColdSim.popLen, ← Nat.add_assoc] at hret
+        exact hx.2
+      rw [this]; exact tidOk)
+  rw [offAt, eO] at hret
+  obtain ⟨D1, D2⟩ := compiled_depthPad h
   have e19 : land ir plan (ir.numSlots + 19).toUInt32 = finalAt ir plan (ir.numSlots + 19) := land_fixed h (by decide)
   have hB := hL.between hwf
   by_cases hbad : st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth ∨ st.vm.getReg r < ir.cfg.textVaddr ∨
       ir.numSlots.toUInt64.toNat ≤ (st.vm.getReg r - ir.cfg.textVaddr).toNat / 8
   · left
-    have F := callReg_fault (refund := 0) hwf hroom himg hir.callDepth_lt hr hB I1 T1.inside T2.inside hbad
+    have F := callx_fault (refund := 0) hwf hroom himg hir.callDepth_lt (by decide) hr hpc32 hB I1 hstub D1 hst D2 (epi_inside h)
+      (epilogueAt_compiled h) hbad
     by_cases hx : st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth
-    · refine ⟨_, _, guest_callReg_depth hcu hpc hcold hop hx, F.trans fun t ⟨p, p1, p2, x, hrip, hwr⟩ => ?_⟩
-      rw [ite_eq_left hx] at hrip
-      exact stub_haltRel h hwf T1 (by decide) (by decide) hpc32 (hwr.perm hB.codeR) x (by omega) (by omega) hrip
-    · refine ⟨_, _, guest_callReg_target hcu hpc hcold hop hx ?_, F.trans fun t ⟨p, p1, p2, x, hrip, hwr⟩ => ?_⟩
-      · have en : ir.numSlots.toUInt64.toNat = ir.numSlots := by show ir.numSlots % 2 ^ 64 = _; omega
-        rw [en] at hbad
-        exact hbad.resolve_left hx
-      · rw [ite_eq_right hx] at hrip
-        exact stub_haltRel h hwf T2 (by decide) (by decide) hpc32 (hwr.perm hB.codeR) x (by omega) (by omega) hrip
+    · rw [ite_eq_left hx] at F
+      exact ⟨_, _, guest_callReg_depth hcu hpc hcold hop hx, F⟩
+    · rw [ite_eq_right hx] at F
+      have en : ir.numSlots.toUInt64.toNat = ir.numSlots := by show ir.numSlots % 2 ^ 64 = _; omega
+      rw [en] at hbad
+      exact ⟨_, _, guest_callReg_target hcu hpc hcold hop hx (hbad.resolve_left hx), F⟩
   · right
     simp only [not_or] at hbad
     obtain ⟨b1, b2, b3⟩ := hbad
@@ -256,13 +298,10 @@ theorem callReg_run {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits 
     refine ⟨_, hhi, guest_callReg hcu hpc hcold hop b1 b2 b3, ?_⟩
     obtain ⟨e, h1, h2, h3⟩ := landing (vmE := vmE) h hcr X himg hhi
     obtain ⟨eR, RR, hre⟩ := hret
-    have hre' : a.codeBase.add (offAt ir plan s + itemsLen (callRegHead (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int))
-        (x64CallFrameStep ir.version ir.cfg) r ir.cfg.textVaddr ir.numSlots.toUInt64 0 depth inv (ir.numSlots + 7).toUInt32
-        (ir.numSlots + 19).toUInt32)) = a.codeBase.add (offAt ir plan eR) := by
-      simpa only [popTail, List.flatten_nil, List.length_nil, Nat.add_zero] using hre
-    refine ExecReach.trans (callReg_live (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt (by rw [hir.noGaps]; exact hir.frameSize_lt) (by decide) hn hr hL b1 b2 rfl hhi I1
-      h1 h2 T1.inside T2.inside X.tabIn (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr).1.inside) ⟨eR, RR, hre⟩
-      ⟨offAt ir plan eR, hre', RR.inside h hs, trivial, fun hx => (by cases hx)⟩) fun t ht => h3 rfl ht
+    refine ExecReach.trans (callReg_live (refund := 0) hwf hroom himg rfl rfl hir.callDepth_lt (by rw [hir.noGaps]; exact hir.frameSize_lt)
+      (by decide) hn hr hL b1 b2 rfl hhi I1 hstub h1 h2 hst D2 (epi_inside h) X.tabIn
+      (by show land ir plan (ir.numSlots + 19).toUInt32 < _; rw [e19]; exact (compiled_coldMid h hcr).1.inside) ⟨eR, RR, hre⟩
+      ⟨offAt ir plan eR, hre, RR.inside h hs, trivial, fun hx => (by cases hx)⟩) fun t ht => h3 rfl ht
 
 /-! ## 4. One guest step in the program's text -/
 
@@ -605,7 +644,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     have hR := X64CompiledHelpers.compiled_refresh_emitted h
     rw [← land_fixed h (by decide), hcfg] at hR
     refine X64Arch.OReachSide.trans (X64ColdSim.sys_out hwf hroom himg (Nat.lt_of_le_of_lt (x64FrameBias_bound ir plan.cfg) (by decide)) (by have := hin.1; omega)
-      (hkeeps hsc) hir.noGaps hmem hcu hu D.in21 (compiled_frontAt h hsc (by rw [hcfg]; exact hir.noGaps) arch himg)
+      (hkeeps hsc) hir.noGaps hmem hcu hu D.in21 (compiled_frontAt h hsc hcfg hir.noGaps arch himg)
       (show land ir plan _ < _ by rw [land_fixed h (by decide)]; exact (compiled_refresh h).inside) (epi_inside h) hR (epilogueAt_compiled h)) fun v g hv => ?_
     have es : stepOpView ir sys (IrOpView.ofInsn (.callSyscall hash)) st true = (match sys hash (syscallVm st) with
         | .cont vm' => .cont (PackedIrState.clearWins vm' (!ir.isLeader vm'.pc))

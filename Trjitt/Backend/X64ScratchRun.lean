@@ -39,49 +39,57 @@ variable {a : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL :
 /-- **A checked load to its landing**: either the guest load yields `v` and `rax` points at its eight
     bytes, or the guest faults and the host stands at the fault stub with the address in
     `ctx.fault_vaddr`. -/
-theorem word_load {src : Sbpf.Reg} {disp : Int32} (hsrc : src.toNat < 11)
+theorem word_load {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
+    {g : HostSide} {src : Sbpf.Reg} {disp : Int32} (hsrc : src.toNat < 11)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st n)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (ext : X64Ext (emitCheckedLoadPtr b .b8 src disp tl av) cb) (T : Targets env cb offs tid tl av)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hT : LoadsAt a.profile ver cfg env (finalizeX64CodeBuf cb offs tid).1
+    (hT : LoadsAt a H cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
-    ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
+    (∃ (k : Nat) (mt : X64Arch.MachineState) (v : UInt64),
+      StepN a.machine k ms mt ∧
       MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64Boundary mt.1 st n ∧
       mt.1.cpu.vec = ms.1.cpu.vec ∧ Keep [rax, rcx] ms.1.cpu.gpr mt.1.cpu.gpr ∧
-      ((∃ v, st.vm.mem.loadWithCfg cfg .b8 (guestAddr st src disp) = some v ∧
-          X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
-            (x64RemapOff cb offs (emitCheckedLoadPtr b .b8 src disp tl av).bytes.size) mt.1 ∧
-          X86SpanPerm a.profile.feat mt.1 ⟨mt.1.cpu.gpr.get rax, 8⟩ .read ∧
-          rd64 mt.1.proc.mm.mem (mt.1.cpu.gpr.get rax) = v.toBitVec) ∨
-        (st.vm.mem.loadWithCfg cfg .b8 (guestAddr st src disp) = none ∧
-          X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
-            (x64RemapOff cb offs offs[av.toNat]!.toNat) mt.1 ∧
-          env.faultVaddr mt.1.proc.mm.mem = (guestAddr st src disp).toBitVec)) := by
+      st.vm.mem.loadWithCfg cfg .b8 (guestAddr st src disp) = some v ∧
+      X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
+        (x64RemapOff cb offs (emitCheckedLoadPtr b .b8 src disp tl av).bytes.size) mt.1 ∧
+      X86SpanPerm a.profile.feat mt.1 ⟨mt.1.cpu.gpr.get rax, 8⟩ .read ∧
+      rd64 mt.1.proc.mm.mem (mt.1.cpu.gpr.get rax) = v.toBitVec) ∨
+    (∃ (k : Nat) (mt : X64Arch.MachineState) (HL' : HostLayout),
+      StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+      HL'.flatPtr = HL.flatPtr ∧
+      MemInv ver cfg a.profile.feat env HL' L top st mt.1 ∧ X64Boundary mt.1 st n ∧
+      st.vm.mem.loadWithCfg cfg .b8 (guestAddr st src disp) = none ∧
+      X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
+        (x64RemapOff cb offs offs[av.toNat]!.toNat) mt.1 ∧
+      env.faultVaddr mt.1.proc.mm.mem = (guestAddr st src disp).toBitVec) := by
   rw [checkedLoadPtr_eq] at ext ⊢
   obtain ⟨P, he, -⟩ := placed_of hw wf ext T
-  obtain ⟨hi, hhi, hroom, hle, -⟩ := hI.rsp
-  obtain ⟨k1, m1, run1, res, B, LT, hvec⟩ := X64Adequacy.X64Arch.of_execReach a
-    (load_back hsrc hI hrel hhi hroom hle hat P hT) ms.2
+  obtain ⟨hi, hhi, hroom, hle, hal⟩ := hI.rsp
   cases hl : st.vm.mem.loadWithCfg cfg .b8 (guestAddr st src disp) with
   | some v =>
+    obtain ⟨k1, m1, run1, res, B, LT, hvec⟩ := X64Adequacy.X64Arch.of_execReach a
+      (load_back (H := H) hsrc hI hrel hhi hroom hle hat P hT hl) ms.2
     obtain ⟨hne, hperm, hval⟩ := LT.hit v hl
     obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hrax, hmem, hpk, hv2, hk2⟩ :=
       X64Adequacy.X64Arch.of_execReach a (site_hit hI hrel hhi hroom hle P.site B hne) m1.2
-    refine ⟨_, m2, run1.trans run2, hI2, hrel2, hv2.trans hvec, hk2, .inl ⟨v, rfl, ?_, ?_, ?_⟩⟩
+    refine .inl ⟨_, m2, v, run1.trans run2, hI2, hrel2, hv2.trans hvec, hk2, rfl, ?_, ?_, ?_⟩
     · rw [← he, List.length_nil, Nat.add_zero]; exact hat2
     · rw [hrax]
       exact spanPerm_frame hpk (fun _ _ _ _ => by rw [hmem]) hperm
     · rw [hrax, hmem, ← hval]
       exact (BitVec.setWidth_eq _).symm
   | none =>
-    have h0 := LT.fault hl
-    subst h0
-    obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hfv, hv2, hk2⟩ :=
+    obtain ⟨k1, ⟨m1, g'⟩, run1, ⟨HL', hflat, B⟩, hg⟩ :=
+      load_back_miss (H := H) hsrc hI hrel hhi hroom hle hal hat P hT hl g ms.2
+    subst hg
+    obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hfv, -, -⟩ :=
       X64Adequacy.X64Arch.of_execReach a (site_miss hI hrel hhi hroom hle P.len P.size P.fIn P.site B)
         m1.2
-    exact ⟨_, m2, run1.trans run2, hI2, hrel2, hv2.trans hvec, hk2, .inr ⟨rfl, hat2, hfv⟩⟩
+    exact .inr ⟨_, m2, HL', run1.trans (X64Arch.stepN_oracle_of_machine a H g' run2), hflat, hI2,
+      hrel2, rfl, hat2, hfv⟩
 
 /-- **A piece of code that writes only scratch and vector registers** keeps the block state. -/
 theorem piece_run {bs : List Byte} {k : Nat} {G : Gprs} {vec : VecRegs} {Q : Bool → Prop}

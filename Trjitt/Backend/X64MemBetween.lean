@@ -256,7 +256,7 @@ theorem callImm_live {kS refund : Nat} {s0 : State} {t pc32 stub fault epi : UIn
 /-- **`callReg` to a slot of the text**, in either landing: the callee's first slot when the target is a
     leader, the shared cold entry otherwise. -/
 theorem callReg_live {kS refund tgt K : Nat} {s0 : State}
-    {reg : Sbpf.Reg} {depth inv table coldMid : UInt32} {e : BitVec 32}
+    {reg : Sbpf.Reg} {pc32 stub depthFault table coldMid epi : UInt32} {e : BitVec 32}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hcfg : ir.cfg = cfg) (hver : ir.version = ver)
     (hmax : cfg.maxCallDepth < 2 ^ 31) (hfs : (if cfg.enableStackFrameGaps then 2 * cfg.stackFrameSize else cfg.stackFrameSize) < 2 ^ 31)
@@ -265,25 +265,22 @@ theorem callReg_live {kS refund tgt K : Nat} {s0 : State}
     (hdepth : ¬ st.vm.frames.size + 1 ≥ cfg.maxCallDepth)
     (hlo : ¬ st.vm.getReg reg < cfg.textVaddr)
     (htgt : tgt = (st.vm.getReg reg - cfg.textVaddr).toNat / 8) (hhi : tgt < ir.numSlots)
-    (hcode : ItemsAt img off kS (callRegHead (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int))
-      (x64CallFrameStep ver cfg) reg cfg.textVaddr ir.numSlots.toUInt64 refund depth inv table coldMid))
+    (hsite : ItemsAt img off kS (callxSite reg pc32 refund stub))
+    (hstub : ItemsAt img off (off stub) (callxStub (x64CallFrameStep ver cfg)
+      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) cfg.textVaddr ir.numSlots.toUInt64 depthFault table coldMid epi))
     (hentry : PcEntry img (off table) tgt e)
     (hleader : e.msb = true → K < img.size ∧ e.signExtend 64 + a.codeBase.add (off table) = a.codeBase.add K)
-    (hdt : off depth < img.size) (hit : off inv < img.size) (htt : off table < img.size)
-    (hct : off coldMid < img.size)
-    (hret : ret (st.vm.pc + 1) (a.codeBase.add (kS + itemsLen (callRegHead
-      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) reg
-      cfg.textVaddr ir.numSlots.toUInt64 refund depth inv table coldMid) + (popTail .indirect).flatten.length)))
-    (hth : thunk .indirect (a.codeBase.add (kS + itemsLen (callRegHead
-      (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) reg
-      cfg.textVaddr ir.numSlots.toUInt64 refund depth inv table coldMid)))) :
+    (hst : off stub < img.size) (hdf : off depthFault < img.size) (hepi : off epi < img.size)
+    (htt : off table < img.size) (hct : off coldMid < img.size)
+    (hret : ret (st.vm.pc + 1) (a.codeBase.add (kS + itemsLen (callxSite reg pc32 refund stub) + (popTail .indirect).flatten.length)))
+    (hth : thunk .indirect (a.codeBase.add (kS + itemsLen (callxSite reg pc32 refund stub)))) :
     ExecReach arch.profile s0 (fun s =>
       (e.msb = true ∧ Live arch.profile a img ver cfg vmE bias ret thunk K { vm := calledVm ir st tgt } 0 s) ∨
       (e.msb = false ∧ Live arch.profile a img ver cfg vmE bias ret thunk (off coldMid) { vm := calledVm ir st tgt } 0 s ∧
         load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 16) = ((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3 ∧
         load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 24) = BitVec.ofNat 64 tgt)) := by
-  refine (callReg_called (prof := arch.profile) hwf hroom (h.placed hwf) himg hcfg hver hmax hfs hrefund hslots hreg
-    (h.between hwf) hdepth hlo htgt hhi hcode hentry hleader hdt hit htt hct hret hth).mono ?_
+  refine (callx_called (prof := arch.profile) hwf hroom (h.placed hwf) himg hcfg hver hmax hfs hrefund hslots hreg
+    (h.between hwf) hdepth hlo htgt hhi hsite hstub hentry hleader hst hdf hepi htt hct hret hth).mono ?_
   rintro s ⟨⟨h1, h2⟩, p, -, hp, hw⟩
   cases he : e.msb with
   | true =>
@@ -340,7 +337,7 @@ theorem callSyscall_live {H : HostCallContract ver arch.profile (oracleEnv a) sy
     (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
     (h : Live arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (FR : FrontAt arch.profile ver (oracleEnv a) img off (off tramp) bias refresh epi l s)
+    {tl : UInt32} (FR : FrontAt arch H cfg img off (off tramp) bias refresh epi l s tl)
     (hkR : kS + itemsLen (sysSiteItems hash pc32 refund tramp) < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi

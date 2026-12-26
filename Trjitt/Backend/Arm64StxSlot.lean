@@ -27,26 +27,6 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout}
 
 /-! ## The call -/
 
-/-- What a slow store keeps: every register but `x13`, `x14`, `x15` and `x18`, and the native stack
-    from the stack pointer up, except the region tables at `T`. -/
-structure StoreKept (env : HostEnv) (T : Nat) (s t : ArmState) : Prop where
-  err     : r .ERR t = .None
-  program : t.program = s.program
-  gpr     : ∀ rn, rn ≠ xTmp1 → rn ≠ xTmp2 → rn ≠ xTmp3 → rn ≠ 18#5 → r (.GPR rn) t = r (.GPR rn) s
-  above   : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
-              x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < T ∨ T + 160 ≤ x.toNat) → t.mem x = s.mem x
-
-/-- The host side of the memory invariant for guest memory `m`. -/
-structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) : Prop where
-  mapped : GuestMapped ver env L m t
-  tables : RegionTables ver L m T t
-  ready  : HostReady env t
-
-theorem HostMem.congr {T : Nat} {s t : ArmState} (h : HostMem ver env L m T s) (hwf : EnvWf env)
-    (hmem : t.mem = s.mem) : HostMem ver env L m T t :=
-  ⟨h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
-    h.tables.congr (fun x _ _ => congrFun hmem x), h.ready.congr hwf (fun x _ => congrFun hmem x)⟩
-
 /-- **The slow store up to its `STR`.** Word `i` moves the width into `xTmp2`; the helper is at word `J`
     and the fault stub at word `F`. If the guest accepts the store the host is at word `i + 5` with the
     host address in `xTmp1`; if not it is at the stub with the guest address in `xTmp3`. -/

@@ -47,14 +47,24 @@ theorem aimed_len (l s : UInt32) : ∀ is : List X64CallKit.Item, X64CallKit.ite
     unfold X64CallKit.itemsLen at ih ⊢
     rw [List.map_cons, List.map_cons, List.map_cons, List.sum_cons, List.sum_cons, e, ih]
 
+theorem aimed3_len (l s tl : UInt32) :
+    ∀ is : List X64CallKit.Item, X64CallKit.itemsLen (is.map (X64MemRoutine.aimItem3 l s tl)) = X64CallKit.itemsLen is := by
+  intro is
+  induction is with
+  | nil => rfl
+  | cons i is ih =>
+    have e : (X64MemRoutine.aimItem3 l s tl i).len = i.len := by cases i <;> rfl
+    unfold X64CallKit.itemsLen at ih ⊢
+    rw [List.map_cons, List.map_cons, List.map_cons, List.sum_cons, List.sum_cons, e, ih]
+
 /-- The memory routine in front of it. -/
 theorem costs_syscallFront (cfg : AgaveConfig) (b : CodeBuf) (T : FixedTargets) : Costs b (emitSyscallFront cfg b T) 4096 := by
   unfold emitSyscallFront
   split
   · exact ⟨Nat.le_add_right _ _⟩
-  · have h := (X64MemRoutine.front_emits b T.winExtLoad T.winExtStore).size
-    have h1 : X64CallKit.itemsLen (X64MemRoutine.frontItems T.winExtLoad T.winExtStore) ≤ 4096 := by
-      rw [← X64MemRoutine.frontCode_aim, aimed_len]; decide +kernel
+  · have h := (X64MemRoutine.front_emits b T.winExtLoad T.winExtStore T.translateLoad).size
+    have h1 : X64CallKit.itemsLen (X64MemRoutine.frontItems T.winExtLoad T.winExtStore T.translateLoad) ≤ 4096 := by
+      rw [← X64MemRoutine.frontCode_aim, aimed3_len]; decide +kernel
     exact ⟨by omega⟩
 
 theorem grown_syscall (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Grown 6144 st (syscallPhase ir inp st) := by

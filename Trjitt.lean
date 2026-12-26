@@ -386,6 +386,7 @@ import Trjitt.Backend.Arm64GuestWrite
 import Trjitt.Backend.Arm64StoreHelper
 import Trjitt.Backend.Arm64StoreHelperWitness
 import Trjitt.Backend.Arm64StoreCall
+import Trjitt.Backend.Arm64LoadLazy
 import Trjitt.Backend.Arm64ServingHost
 import Trjitt.Backend.Arm64StxSlot
 import Trjitt.Backend.Arm64MemInv

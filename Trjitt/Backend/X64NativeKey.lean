@@ -338,11 +338,12 @@ theorem key_load (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs
   have ecb : v.1.cb = t.cb := by rw [hv]; exact X64DriverWalk.allocFaultStub_cb _ _ _ _ _ _
   rw [ecb] at ext
   obtain ⟨HL, hI⟩ := q.inv.mem
-  obtain ⟨n2, m2, t1, t2, t3, t4, -, t5⟩ := word_load (a := arch) (ms := m1) (tid := (mkFixedTargets ir.numSlots).pcTable) hr hI q.rel Gt.good.wf I.wf ext
+  have wres := word_load (a := arch) (H := H) (g := m.2) (ms := m1)
+    (tid := (mkFixedTargets ir.numSlots).pcTable) hr hI q.rel Gt.good.wf I.wf ext
     ⟨I.loadId.1, I.loadId.2.1, hid.lt, hid.le, I.len, I.size, I.loadId.2.2, hid.inside⟩ q.at_ I.loads
-  rw [ho] at t5
-  have run2 := run1.trans (X64Arch.stepN_oracle_of_machine arch H m.2 t1)
-  rcases t5 with ⟨x, hx, t5, t6, t7⟩ | ⟨hx, t5, -⟩
+  rw [ho] at wres
+  rcases wres with ⟨n2, m2, x, t1, t2, t3, t4, -, hx, t5, t6, t7⟩ |
+    ⟨n2, m2, HL', t1, -, t2, t3, hx, t5, -⟩
   · obtain ⟨e1, e2⟩ := pkWord_of hx
     refine .inr ⟨_, m2, r1.trans t1, t4.trans rv, h0, fun x hx' => ?_, ⟨t3, ?_, ⟨⟨HL, t2⟩, q.inv.frame⟩⟩, t6, ?_⟩
     · rcases Nat.lt_succ_iff_lt_or_eq.mp hx' with h | h
@@ -350,9 +351,10 @@ theorem key_load (X : Setting arch a ir plan fast H) (hj : j < plan.coldOocDescs
       · rw [h]; exact e1
     · unfold offAt; rw [X64LayoutProofs.withCb_cb, ecb]; exact t5
     · rw [t7]; exact congrArg UInt64.toBitVec e2.symm
-  · refine .inl (Moves.trans (m1 := (m2, m.2)) run2 (key_fault (vmE := vmE) (m := (m2, m.2)) X hj K hi h0 ok hx (u := t) ?_ ?_))
+  · have run2 := run1.trans t1
+    refine .inl (Moves.trans (m1 := (m2, m.2)) run2 (key_fault (vmE := vmE) (m := (m2, m.2)) X hj K hi h0 ok hx (u := t) ?_ ?_))
     · rw [← hv]; exact Uv.walk.tasks
-    · rw [← hv]; exact ⟨t3, t5, ⟨⟨HL, t2⟩, q.inv.frame⟩⟩
+    · rw [← hv]; exact ⟨t3, t5, ⟨⟨HL', t2⟩, q.inv.frame⟩⟩
 
 /-- In front of round `k`. -/
 structure KeyRound (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (vmE : VmState) (st : PackedIrState)

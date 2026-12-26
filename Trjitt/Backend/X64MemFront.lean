@@ -27,7 +27,7 @@ def memHashes : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_MEMCMP, SYS_SOL_MEMSET, 
 /-- Where the code of a hash starts. -/
 def startAt (hash : UInt32) : Nat :=
   if hash = SYS_SOL_MEMCPY then 48 else if hash = SYS_SOL_MEMCMP then 539 else if hash = SYS_SOL_MEMSET then 840
-  else if hash = SYS_SOL_MEMMOVE then 48 else 1225
+  else if hash = SYS_SOL_MEMMOVE then 48 else 1569
 
 theorem hash_test (hash v : UInt32) : (((hash.toBitVec.setWidth 64).setWidth 32) == (Int32.ofUInt32 v).toBitVec) = decide (hash = v) := by
   rw [show (hash.toBitVec.setWidth 64).setWidth 32 = hash.toBitVec by
@@ -72,7 +72,7 @@ theorem dispatch_run (P : Placed prof ver env img J res s0) (hc : env.code.canon
     (hax : s0.cpu.gpr.get rax = hash.toBitVec.setWidth 64) (h0 : At s0 (Addr.add env.code.base J) (Still s0) 0 s0.cpu.gpr s0) :
     ExecReach prof s0 (At s0 (Addr.add env.code.base J) (Still s0) (startAt hash) s0.cpu.gpr) := by
   have C : Code prof s0 (Addr.add env.code.base J) (Still s0) := still_code P
-  have can : ∀ {o}, o ≤ 1225 → Addr.canonical prof.feat.la57 ((Addr.add env.code.base J).add o) = true := fun h =>
+  have can : ∀ {o}, o ≤ 1569 → Addr.canonical prof.feat.la57 ((Addr.add env.code.base J).add o) = true := fun h =>
     place_canon P hc (by have := P.after; omega)
   unfold startAt
   refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMCPY .e 48 hax h0 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s1 h1 => ?_
@@ -87,7 +87,7 @@ theorem dispatch_run (P : Placed prof ver env img J res s0) (hc : env.code.canon
   by_cases c3 : hash = SYS_SOL_MEMSET
   · simp only [ccVal, c3, decide_true, ↓reduceIte] at h3 ⊢; exact ExecReach.refl h3
   simp only [ccVal, c3, decide_false, Bool.false_eq_true, ↓reduceIte] at h3 ⊢
-  refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMMOVE .ne 1225 hax h3 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s4 h4 => ?_
+  refine ExecReach.trans (ExecReach.of_steps (At.hash C SYS_SOL_MEMMOVE .ne 1569 hax h3 (by decide +kernel) rfl (by decide +kernel) (by decide +kernel) (can (by omega)) rfl)) fun s4 h4 => ?_
   by_cases c4 : hash = SYS_SOL_MEMMOVE
   · simp only [ccVal, c4, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h4 ⊢; exact ExecReach.refl h4
   · simp only [ccVal, c4, decide_false, Bool.not_false, ↓reduceIte] at h4 ⊢; exact ExecReach.refl h4
@@ -98,16 +98,27 @@ def Served (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (c
     EnvOk prof.feat env sC ∧ GuestMapped ver prof.feat env HL vm.mem sC ∧ Trjitt.Backend.X64OpSimMem.WinPtr HL vm.mem va n true D ∧
     Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s'
 
-theorem mem_run {c : SyscallCfg} {vm : VmState} {hash : UInt32} (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false)
-    (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL vm.mem s0 hp top)
+theorem mem_run {arch : X64Arch} {sys : SyscallHandler}
+    {H : HostCallContract ver arch.profile env sys} {tl : Nat}
+    {c : SyscallCfg} {vm : VmState} {hash : UInt32}
+    (hc : c.vm = cfg) (hg : cfg.enableStackFrameGaps = false)
+    (LP : LazyPlaced arch H cfg img J res tl s0)
+    (hE : ProbeEntry ver cfg arch.profile.feat env HL vm.mem s0 hp top)
+    (hR : LazyReady arch.profile env HL vm.mem hp s0)
     (hrip : s0.cpu.rip = Addr.add env.code.base J) (hax : s0.cpu.gpr.get rax = hash.toBitVec.setWidth 64)
     (h1 : s0.cpu.gpr.get rdi = (vm.getReg 1).toBitVec) (h2 : s0.cpu.gpr.get rsi = (vm.getReg 2).toBitVec)
     (h3 : s0.cpu.gpr.get r8 = (vm.getReg 3).toBitVec) (h4 : s0.cpu.gpr.get r9 = (vm.getReg 4).toBitVec)
     (h15 : s0.cpu.gpr.get r15 = vm.cu.toBitVec) (hcu : 0 ≤ vm.cu.toInt) :
-    ExecReach prof s0 (fun s' => Refused env J s0 hp s' ∨ Served prof ver env HL c hash vm s0 hp s') := by
+    X64Arch.OReach arch H s0 (fun s' => ∃ HL' s0',
+      Rebased arch.profile ver cfg env img HL vm.mem hp top s0 HL' s0' ∧
+      (Refused env J s0' hp s' ∨ Served arch.profile ver env HL' c hash vm s0' hp s')) := by
+  have P := LP.toPlaced
+  have R0 := Rebased.refl hE hR P.loaded
+  have lift := fun {t : State} {Q : State → Prop} (h : ExecReach arch.profile t Q) =>
+    X64OpSimSlow.oreach_of_exec (a := arch) (H := H) h
   have h0 : At s0 (Addr.add env.code.base J) (Still s0) 0 s0.cpu.gpr s0 :=
     ⟨_, _, _, _, ⟨by rw [addr_add_zero]; exact hrip, rfl, rfl, rfl, rfl, rfl, hE.tf, hE.ac, rfl, rfl, hE.shstk⟩, rfl⟩
-  refine ExecReach.trans (dispatch_run P hE.env_ok.code_canon hax h0) fun s1 a1 => ?_
+  refine X64Arch.OReach.trans (lift (dispatch_run P hE.env_ok.code_canon hax h0)) fun s1 a1 => ?_
   obtain ⟨mem, vec, cf, zf, is, hm⟩ := a1
   subst hm
   have h3' : s0.cpu.gpr.get r8 = BitVec.ofNat 64 (vm.getReg 3).toNat := h3.trans (ofNat_toNat _).symm
@@ -116,33 +127,44 @@ theorem mem_run {c : SyscallCfg} {vm : VmState} {hash : UInt32} (hc : c.vm = cfg
   by_cases c1 : hash = SYS_SOL_MEMCPY
   · subst c1
     simp only [↓reduceIte] at is
-    refine (copy_whole P hE h1 h2 h3' hn ⟨vec, cf, zf, is⟩).mono fun s' h => h.imp id fun h => ?_
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := copied_sys hc hg (.inl rfl) hcu h15 rfl h
+    refine (copy_whole LP hE hR h1 h2 h3' hn ⟨vec, cf, zf, is⟩).mono ?_
+    rintro s' ⟨HL', s0', hReb, h⟩
+    refine ⟨HL', s0', hReb, h.imp id fun h => ?_⟩
+    have h15' : s0'.cpu.gpr.get r15 = vm.cu.toBitVec := by rw [hReb.cpu]; exact h15
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := copied_sys hc hg (.inl rfl) hcu h15' rfl h
     exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
   simp only [c1, ↓reduceIte] at is
   by_cases c2 : hash = SYS_SOL_MEMCMP
   · subst c2
     simp only [↓reduceIte] at is
-    refine (cmp_whole P hE h1 h2 h4 h3' hn ⟨vec, cf, zf, is⟩).mono fun s' h => h.imp id fun h => ?_
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := differed_sys hc hg hcu h15 rfl h
+    refine (cmp_whole LP hE hR h1 h2 h4 h3' hn ⟨vec, cf, zf, is⟩).mono ?_
+    rintro s' ⟨HL', s0', hReb, h⟩
+    refine ⟨HL', s0', hReb, h.imp id fun h => ?_⟩
+    have h15' : s0'.cpu.gpr.get r15 = vm.cu.toBitVec := by rw [hReb.cpu]; exact h15
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := differed_sys hc hg hcu h15' rfl h
     exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
   simp only [c2, ↓reduceIte] at is
   by_cases c3 : hash = SYS_SOL_MEMSET
   · subst c3
     simp only [↓reduceIte] at is
-    refine (set_whole P hE h1 h2 h3' hn ⟨vec, cf, zf, is⟩).mono fun s' h => h.imp id fun h => ?_
+    refine (lift (set_whole P hE h1 h2 h3' hn ⟨vec, cf, zf, is⟩)).mono fun s' h =>
+      ⟨HL, s0, R0, h.imp id fun h => ?_⟩
     obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := set_sys hc hg hcu h15 rfl h
     exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
   simp only [c3, ↓reduceIte] at is
   by_cases c4 : hash = SYS_SOL_MEMMOVE
   · subst c4
     simp only [↓reduceIte] at is
-    refine (copy_whole P hE h1 h2 h3' hn ⟨vec, cf, zf, is⟩).mono fun s' h => h.imp id fun h => ?_
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := copied_sys hc hg (.inr rfl) hcu h15 rfl h
+    refine (copy_whole LP hE hR h1 h2 h3' hn ⟨vec, cf, zf, is⟩).mono ?_
+    rintro s' ⟨HL', s0', hReb, h⟩
+    refine ⟨HL', s0', hReb, h.imp id fun h => ?_⟩
+    have h15' : s0'.cpu.gpr.get r15 = vm.cu.toBitVec := by rw [hReb.cpu]; exact h15
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := copied_sys hc hg (.inr rfl) hcu h15' rfl h
     exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
   · simp only [c4, ↓reduceIte] at is
     rw [addr_add_add] at is
-    exact ExecReach.refl (.inl ⟨_, _, _, _, _, is, Keep.refl _ _, MemFrame.refl hE.env_ok.noalias⟩)
+    exact X64Arch.OReach.refl ⟨HL, s0, R0,
+      .inl ⟨_, _, _, _, _, is, Keep.refl _ _, MemFrame.refl hE.env_ok.noalias⟩⟩
 
 end
 

@@ -107,18 +107,18 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
     obtain ⟨hd, hr⟩ : d.toNat < 11 ∧ x.toNat < 11 := hi
     have hld : st.vm.mem.loadWithCfg prog.cfg wd (coldAddr (regOf st.vm) x.toNat o) = st.vm.mem.load wd (coldAddr (regOf st.vm) x.toNat o) := by
       unfold GuestMem.loadWithCfg; simp [hgap]
-    refine (ldx_word C g0 Hp (fields_ldx (by omega) (by omega) he) hd hr A).lift.mono fun s1 h1 => ?_
+    refine (ldx_word C g0 Hp (fields_ldx (by omega) (by omega) he) hd hr A).mono fun s1 ⟨HL', e, h1⟩ => ?_
     simp only [IrOpView.ofInsn, stepOpView]
     cases hv : st.vm.mem.load wd (coldAddr (regOf st.vm) x.toNat o) with
     | some v =>
       rw [hv] at h1 hld
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } x + sextInt64 o.toInt) = some v from hld]
-      have e : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
-      exact ⟨rfl, HL, rfl, e ▸ h1⟩
+      have er : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
+      exact ⟨rfl, HL', e, er ▸ h1⟩
     | none =>
       rw [hv] at h1 hld
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } x + sextInt64 o.toInt) = none from hld]
-      exact ⟨rfl, rfl, rfl, HL, 14, .inl ⟨rfl, rfl⟩, h1⟩
+      exact ⟨rfl, rfl, rfl, HL', 14, .inl ⟨rfl, rfl⟩, h1⟩
   | stx wd d x o =>
     obtain ⟨hd, hr⟩ : d.toNat < 11 ∧ x.toNat < 11 := hi
     have hf := fields_stx (by omega) (by omega) he

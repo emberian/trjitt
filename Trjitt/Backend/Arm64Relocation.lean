@@ -141,7 +141,8 @@ variable {base : BitVec 64} {b cb : CodeBuf} {offs : Array UInt32} {i n : Nat} {
 /-- **The `ldx` slot in the relocated image.** The helper and the stub are where their targets
     resolve to. `helper` admits what the driver lays out,
     `emitArm64ExtFast` and then the lookup helper. The two store slots are alike. -/
-theorem ldx_slot_linked (R : relocOk cb offs = true)
+theorem ldx_slot_linked {T : Nat} (R : relocOk cb offs = true)
+    (H : HostCallContract ir.version env sys) (g : HostSide)
     (hop : ir.getSlot st.vm.pc = .ldx w dst src off) (hd : dst.toNat < 10) (hs : src.toNat < 11)
     (hg : ir.cfg.enableStackFrameGaps = false)
     (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
@@ -149,25 +150,22 @@ theorem ldx_slot_linked (R : relocOk cb offs = true)
     (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.ldx w dst src off)) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
-    (helper : HelperAt false base (wordOf offs emv.helperLoadSlow) s (loadHelperWords ir.version))
-    (hm : GuestMapped ir.version env L st.vm.mem s) (hwf : EnvWf env)
-    (hx : r (.GPR xCtx) s = env.ctx) (hsp : CheckSPAlignment s)
-    (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
-      (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len) :
+    (helper : HelperAt false base (wordOf offs emv.helperLoadSlow) s (lazyLoadHelperWords ir.version))
+    (hm : HostMem ir.version env L st.vm.mem T s) (hwf : EnvWf env)
+    (hx : r (.GPR xCtx) s = env.ctx) (hT : (r (.GPR 29#5) s).toNat = T) (hsp : CheckSPAlignment s)
+    (hlo : env.stack.base.toNat + 176 ≤ (r (.GPR 31#5) s).toNat)
+    (hST : (r (.GPR 31#5) s).toNat ≤ T)
+    (hhi : T + 160 ≤ env.stack.base.toNat + env.stack.len) :
     let addr := st.vm.getReg src + sextInt64 off.toInt
     SlotStep (SlowLoaded (gprOf dst)) base (applyArm64Fixups cb offs) ir sys st s n (st.vm.pc + 1)
         (i + measureOpWords emv st.vm.pc (.ldx w dst src off)) ∨
-      (stepPackedIr ir sys st = .halt .accessViolation
-          (loadFaultVm ir.cfg { st.vm with cu := st.vm.cu - 1 } w addr) ∧
-        ∃ k t, StepN arm64HostMachine k s t ∧
-          r .PC t = wordAddr base (wordOf offs (emv.avLoadStubOf st.vm.pc)) ∧ Kept s t none ∧
-          r (.GPR xTmp3) t = addr.toBitVec) := by
+      LoadTrap H L T base ir st s g w addr (wordOf offs (emv.avLoadStubOf st.vm.pc)) := by
   have m1 : measureSlowLoadWords src off = measureAddImm64DeltaWords xTmp1 (gprOf src) (Int32.ofInt off.toInt) + 6 := rfl
   obtain ⟨c, t⟩ := access_sites (q := i + measureSlowLoadWords src off - 4) R
     ((CodeBufExtends.emitArm64Word _ (encodeLoadWidth w (gprOf dst) xTmp1 0#12)).trans ext)
     (by simp only [emitArm64Word_size, emitAddImm64DeltaToBuf_size, hsz]; omega)
   rw [show i + measureSlowLoadWords src off - 4 + 2 = i + measureSlowLoadWords src off - 2 by omega] at t
-  exact ldx_slot hop hd hs hg hsize hcu hpc hcold hrel hw hsz ext hat c t helper hm hwf hx hsp room
+  exact ldx_slot H g hop hd hs hg hsize hcu hpc hcold hrel hw hsz ext hat c t helper hm hwf hx hT hsp hlo hST hhi
 
 theorem storeHead_sites (R : relocOk cb offs = true) {stub : UInt32} (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (storeHeadBuf b emv w dst off stub) cb) :

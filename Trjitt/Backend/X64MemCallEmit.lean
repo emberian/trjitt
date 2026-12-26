@@ -172,6 +172,23 @@ private theorem quiet_cmpBody (n : Nat) (res : Int32) :
     · simp only [storeCmp, doneCmp, List.mem_cons, List.not_mem_nil, or_false] at hc
       rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
 
+private theorem quiet_findExtWay (va out : X64Reg) (store : Bool) (n disp : Int32)
+    (lHere lMissWay lBack : Nat) :
+    ∀ c ∈ findExtWay va out store n disp lHere lMissWay lBack, c.quiet = true := by
+  intro c hc
+  simp only [findExtWay] at hc
+  rcases List.mem_append.mp hc with hc | hc
+  · rcases List.mem_append.mp hc with hc | hc
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+      rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    · cases store
+      · simp only [Bool.false_eq_true, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hc
+        subst hc; rfl
+      · simp only [↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hc
+        rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with rfl | rfl <;> rfl
+
 private theorem quiet_find (va out : X64Reg) (s : Side) (store : Bool) (n : Int32) (l : Nat) :
     (∀ c ∈ (find va out s store n l).1, c.quiet = true) ∧
     (∀ c ∈ (find va out s store n l).2, c.quiet = true) := by
@@ -192,16 +209,8 @@ private theorem quiet_find (va out : X64Reg) (s : Side) (store : Bool) (n : Int3
     · intro c hc
       simp only [find] at hc
       rcases List.mem_append.mp hc with hc | hc
-      · rcases List.mem_append.mp hc with hc | hc
-        · simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
-          rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
-        · cases store
-          · simp only [Bool.false_eq_true, ↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hc
-            subst hc; rfl
-          · simp only [↓reduceIte, List.mem_cons, List.not_mem_nil, or_false] at hc
-            rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
-      · simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
-        rcases hc with rfl | rfl <;> rfl
+      · exact quiet_findExtWay va out store n ctxOffRegionGuess l (l + 20) (l + 1) c hc
+      · exact quiet_findExtWay va out store n ctxOffRegionGuessHi (l + 20) lOut (l + 1) c hc
 
 private theorem quiet_gate : ∀ c ∈ gate, c.quiet = true := by
   intro c hc; simp only [gate, List.mem_cons, List.not_mem_nil, or_false] at hc
@@ -526,11 +535,63 @@ private theorem setBody_len (n : Nat) (c : UInt8) : asmLen (setBody n c) ≤ 220
       omega
   exact Nat.le_trans (Nat.add_le_add h1 h2) (by decide)
 
-private theorem find_len (va out : X64Reg) (s : Side) (store : Bool) (n : Int32) (l : Nat) :
-    asmLen (find va out s store n l).1 + asmLen (find va out s store n l).2 ≤ 250 := by
-  have h1 := alu64ri32_len .add rax n
+private theorem movzx16rm_len (r base : X64Reg) (disp : Int32) :
+    (movzx16rm r base disp).length ≤ 9 := by
+  have h := encodeMemRM_len_le6 r.val base disp
+  have hrex := rexOpt_len (decide (r.val ≥ 8)) false (decide (base.val ≥ 8))
+  simp only [movzx16rm, List.length_append, List.length_cons, List.length_nil]
+  omega
+
+private theorem findExtWay_len (va out : X64Reg) (store : Bool) (n disp : Int32)
+    (lHere lMissWay lBack : Nat) :
+    asmLen (findExtWay va out store n disp lHere lMissWay lBack) ≤ 170 := by
   have h2 := alu64ri32_len .add out n
   have h3 := alu64ri32_len .sub out n
+  unfold findExtWay
+  rw [asmLen_append, asmLen_append]
+  have ha : asmLen [.lbl lHere, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
+      .ins (alu32ri32 .and out guessMask), .ins (add64rm out rsp 16),
+      .ins (movzx16rm rax out disp), .ins (mov64rm out rsp 16),
+      .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lMissWay,
+      .ins (shift64imm .shl rax 5), .ins (add64rm rax out ctxOffExtRegionsPtr),
+      .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lMissWay,
+      .ins (alu64ri32 .add out n), .ins (cmp64rm out rax 8), .jcc .a lMissWay] ≤ 115 := by
+    simp only [asmLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Asm.len]
+    have := memOp_len (r := out) (base := rsp) (disp := 16)
+    have := movzx16rm_len rax out disp
+    have := memOp_len (r := rax) (base := out) (disp := ctxOffExtRegionsCount)
+    have := memOp_len (r := rax) (base := out) (disp := ctxOffExtRegionsPtr)
+    have := memOp_len (r := out) (base := rax) (disp := 0)
+    have := memOp_len (r := out) (base := rax) (disp := 8)
+    have := alu32ri32_len .and out guessMask
+    have : (mov64rr out va).length = 3 := rfl
+    have : (shift64imm .shr out guessShift).length = 4 := rfl
+    have : (shift64imm .shl rax 5).length = 4 := rfl
+    omega
+  have hb : asmLen (if store then
+        [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3), .ins (alu32ri32 .cmp out 1),
+         .jcc .ne lMissWay, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
+      else [.ins (alu64ri32 .sub out n)]) ≤ 40 := by
+    cases store
+    · simp only [Bool.false_eq_true, ↓reduceIte, asmLen, List.map_cons, List.map_nil,
+        List.sum_cons, List.sum_nil, Asm.len]; omega
+    · simp only [↓reduceIte, asmLen, List.map_cons, List.map_nil,
+        List.sum_cons, List.sum_nil, Asm.len]
+      have := memOp_len (r := out) (base := rax) (disp := 24)
+      have := memOp_len (r := out) (base := rax) (disp := 0)
+      have := alu32ri32_len .and out 3
+      have := alu32ri32_len .cmp out 1
+      have : (mov64rr out va).length = 3 := rfl
+      omega
+  have hc : asmLen [.ins (add64rm out rax 16), .jmp lBack] ≤ 14 := by
+    simp only [asmLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Asm.len]
+    have := memOp_len (r := out) (base := rax) (disp := 16)
+    omega
+  omega
+
+private theorem find_len (va out : X64Reg) (s : Side) (store : Bool) (n : Int32) (l : Nat) :
+    asmLen (find va out s store n l).1 + asmLen (find va out s store n l).2 ≤ 420 := by
+  have h1 := alu64ri32_len .add rax n
   cases s with
   | frame =>
     simp only [find, asmLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Asm.len]
@@ -559,48 +620,10 @@ private theorem find_len (va out : X64Reg) (s : Side) (store : Bool) (n : Int32)
       have hs1 : (shift64imm .shr out 32).length = 4 := rfl
       have hs2 := shift32imm_len .shl out 4
       omega
-    have hsecond : asmLen (find va out .any store n l).2 ≤ 165 := by
-      unfold find
-      dsimp only
-      rw [asmLen_append, asmLen_append]
-      have ha : asmLen [.lbl l, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
-          .ins (alu32ri32 .and out guessMask), .ins (add64rm out rsp 16),
-          .ins (mov32rm rax out ctxOffRegionGuess), .ins (mov64rm out rsp 16),
-          .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lOut,
-          .ins (shift64imm .shl rax 5), .ins (add64rm rax out ctxOffExtRegionsPtr),
-          .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lOut,
-          .ins (alu64ri32 .add out n), .ins (cmp64rm out rax 8), .jcc .a lOut] ≤ 110 := by
-        simp only [asmLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Asm.len]
-        have := memOp_len (r := out) (base := rsp) (disp := 16)
-        have := memOp_len (r := rax) (base := out) (disp := ctxOffRegionGuess)
-        have := memOp_len (r := rax) (base := out) (disp := ctxOffExtRegionsCount)
-        have := memOp_len (r := rax) (base := out) (disp := ctxOffExtRegionsPtr)
-        have := memOp_len (r := out) (base := rax) (disp := 0)
-        have := memOp_len (r := out) (base := rax) (disp := 8)
-        have := alu32ri32_len .and out guessMask
-        have : (mov64rr out va).length = 3 := rfl
-        have : (shift64imm .shr out guessShift).length = 4 := rfl
-        have : (shift64imm .shl rax 5).length = 4 := rfl
-        omega
-      have hb : asmLen (if store then
-            [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3), .ins (alu32ri32 .cmp out 1),
-             .jcc .ne lOut, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
-          else [.ins (alu64ri32 .sub out n)]) ≤ 40 := by
-        cases store
-        · simp only [Bool.false_eq_true, ↓reduceIte, asmLen, List.map_cons, List.map_nil,
-            List.sum_cons, List.sum_nil, Asm.len]; omega
-        · simp only [↓reduceIte, asmLen, List.map_cons, List.map_nil,
-            List.sum_cons, List.sum_nil, Asm.len]
-          have := memOp_len (r := out) (base := rax) (disp := 24)
-          have := memOp_len (r := out) (base := rax) (disp := 0)
-          have := alu32ri32_len .and out 3
-          have := alu32ri32_len .cmp out 1
-          have : (mov64rr out va).length = 3 := rfl
-          omega
-      have hc : asmLen [.ins (add64rm out rax 16), .jmp (l + 1)] ≤ 14 := by
-        simp only [asmLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Asm.len]
-        have := memOp_len (r := out) (base := rax) (disp := 16)
-        omega
+    have hsecond : asmLen (find va out .any store n l).2 ≤ 340 := by
+      unfold find; dsimp only; rw [asmLen_append]
+      have hw0 := findExtWay_len va out store n ctxOffRegionGuess l (l + 20) (l + 1)
+      have hw1 := findExtWay_len va out store n ctxOffRegionGuessHi (l + 20) lOut (l + 1)
       omega
     omega
 
@@ -778,7 +801,7 @@ private theorem wholeCode_len (k : Kind) (deepest : UInt8) (res : Int32) :
     omega
 
 theorem code_len_le (k : Key) (deepest : UInt8) (bias : Nat) :
-    asmLen (code k deepest bias 0 1) ≤ 1200 := by
+    asmLen (code k deepest bias 0 1) ≤ 1450 := by
   have h_gate : asmLen gate ≤ 30 := by decide +kernel
   have h_depth : asmLen (depth deepest) = 12 := by simp [depth, asmLen, Asm.len, cmpRsp8]
   have h_budget : asmLen (budget k.kind.units) ≤ 13 := by
@@ -795,7 +818,7 @@ theorem code_len_le (k : Key) (deepest : UInt8) (bias : Nat) :
   unfold code
   dsimp only
   split
-  · exact wholeCode_len k.kind deepest _
+  · exact Nat.le_trans (wholeCode_len k.kind deepest _) (by decide)
   · cases hk : k.kind
     · simp only [asmLen_append, h_gate, h_depth]
       have hf1 := find_len rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80

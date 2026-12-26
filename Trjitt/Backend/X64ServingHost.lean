@@ -1039,14 +1039,16 @@ def servingHost (ver : Version) (prof : Profile) (env : HostEnv) :
   canServe := CanServe ver prof.feat env
   sysv := fun h => h.1.1
   fault_sound := fun h he => h.1.2.1 _ _ _ _ _ he
+  load_sound := fun h he => h.1.2.2.1 _ _ _ _ _ he
   fault_live := fun h _ _ hc => h.2 hc
-  sys_sound := fun h he => h.1.2.2 _ _ _ he rfl
+  sys_sound := fun h he => h.1.2.2.2 _ _ _ he rfl
   returns := by
     intro s g h
     by_cases hc : CanServe ver prof.feat env s
     · obtain ⟨L, m, vaddr, width, cu, he, hs, hok⟩ := hc
       obtain ⟨t, h1, h2, h3⟩ := serve_fault he hs hok
       refine ⟨t, g, ⟨h1, fun L' m' vaddr' width' cu' he' => ⟨h3 L' m' vaddr' width' cu' he', rfl⟩,
+        fun _ _ _ _ _ he' => absurd (he'.kind.symm.trans he.kind) (by decide),
         fun L' vm hash he' _ => ?_⟩, fun _ => h2⟩
       exact absurd (he'.kind.symm.trans he.kind) (by decide)
     · obtain ⟨t, g', ht⟩ := (refusingHost ver prof env).returns h

@@ -141,7 +141,7 @@ theorem hostFault (H : HostCallContract ver env sys) (base : BitVec 64) (i : Nat
     · exact cell 0x60 4 0#32 (by omega) (by decide) (by simp [savedCells])
     · exact cell 0x58 8 (r (.GPR xCu) s) (by omega) (by decide) (by simp [savedCells])
     · exact mapped_saveArea hm hwf hlo hhi (fun x hx => (congrFun qm x).trans (h1.mem x hx))
-  obtain ⟨t, g', hc⟩ := H.returns (g := g) (.inl ⟨L, m, v, width, _, entry⟩)
+  obtain ⟨t, g', hc⟩ := H.returns (g := g) (.inl (.inl ⟨L, m, v, width, _, entry⟩))
   obtain ⟨hres, hg⟩ := H.fault_sound hc entry
   subst hg
   have ab := H.aapcs hc

@@ -230,6 +230,22 @@ def cmpAlign : List Asm := [.ins (mov64rm rax rsp 40), .ins (test64ri32 rax 3), 
 
 def tblOf (store : Bool) : Int32 := if store then 136 else 56
 
+/-- Single 16-bit guess-way probe at `disp` (`0x118` for `row0`, `0x11A` for `row1`). -/
+def findExtWay (va out : X64Reg) (store : Bool) (n : Int32) (disp : Int32)
+    (lHere lMissWay lBack : Nat) : List Asm :=
+  [.lbl lHere, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
+   .ins (alu32ri32 .and out guessMask), .ins (add64rm out rsp 16),
+   .ins (movzx16rm rax out disp), .ins (mov64rm out rsp 16),
+   .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lMissWay,
+   .ins (shift64imm .shl rax 5), .ins (add64rm rax out ctxOffExtRegionsPtr),
+   .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lMissWay,
+   .ins (alu64ri32 .add out n), .ins (cmp64rm out rax 8), .jcc .a lMissWay] ++
+  (if store then
+     [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3), .ins (alu32ri32 .cmp out 1),
+      .jcc .ne lMissWay, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
+   else [.ins (alu64ri32 .sub out n)]) ++
+  [.ins (add64rm out rax 16), .jmp lBack]
+
 /-- Resolve `[va, va + n)` into host pointer `out`, else branch to `lOut`. Clobbers `rax` and `out`. -/
 def find (va out : X64Reg) (s : Side) (store : Bool) (n : Int32) (l : Nat) : List Asm × List Asm :=
   let tbl := tblOf store
@@ -249,19 +265,9 @@ def find (va out : X64Reg) (s : Side) (store : Bool) (n : Int32) (l : Nat) : Lis
       .ins (shift32imm .shl out 4), .ins (add64rm out rsp 56),
       .ins (mov32rr rax va), .ins (alu64ri32 .add rax n), .ins (cmp64rm rax out (tbl + 8)),
       .jcc .a lOut, .ins (mov64rm out out tbl), .ins (alu64rr .add out va), .lbl (l + 1)],
-     -- External account region (`va >>> 32 == 4`): inline guess-table probe (`ctxOffRegionGuess`).
-     [.lbl l, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
-      .ins (alu32ri32 .and out guessMask), .ins (add64rm out rsp 16),
-      .ins (mov32rm rax out ctxOffRegionGuess), .ins (mov64rm out rsp 16),
-      .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lOut,
-      .ins (shift64imm .shl rax 5), .ins (add64rm rax out ctxOffExtRegionsPtr),
-      .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lOut,
-      .ins (alu64ri32 .add out n), .ins (cmp64rm out rax 8), .jcc .a lOut] ++
-     (if store then
-        [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3), .ins (alu32ri32 .cmp out 1),
-         .jcc .ne lOut, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
-      else [.ins (alu64ri32 .sub out n)]) ++
-     [.ins (add64rm out rax 16), .jmp (l + 1)])
+     -- External account region (`va >>> 32 == 4`): 2-way packed 16-bit `(row0, row1)` guess probe.
+     findExtWay va out store n ctxOffRegionGuess l (l + 20) (l + 1) ++
+     findExtWay va out store n ctxOffRegionGuessHi (l + 20) lOut (l + 1))
 
 /-- Branch to `lOut` if `[r1, r1 + n)` and `[r2, r2 + n)` overlap. -/
 def overlap (n : Int32) : List Asm := [

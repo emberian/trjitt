@@ -1,11 +1,15 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.Arm64KeyCode
-import Trjitt.Backend.Arm64SlowLoad
+import Trjitt.Backend.Arm64LoadLazy
+import Trjitt.Backend.Arm64ColdMem
 
 /-!
 # One load of a comparison of two keys on a cold path
 
-`key_load`: the code of `keyLoadL` calls the lookup helper for word `k` of a key. It goes on with the word in its register, or it is `miss` words behind its branch. Both ways only scratch registers changed.
+`key_load`: the code of `keyLoadL` calls the lookup helper for word `k` of a key. On a hit it completes
+in pure ISA with the word in its register (`Spare`); on a miss it runs on `oracleMachine H` (consulting
+the host once if the candidate entry carries `TRJITT_EXT_REGION_LAZY_READ`) and lands `miss` words behind
+its branch (`MissSpare`).
 -/
 
 namespace Trjitt.Backend.Arm64Cold
@@ -16,13 +20,13 @@ open Trjitt.Emit.Arm64Encoder Trjitt.Emit.MemAndCallSim Trjitt.Emit.Arm64Stepper
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64ExtStepper
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64SlowMem Trjitt.Backend.BitVecBridges
 open Trjitt.Backend.Arm64MemCallProofs (AtWord)
-open Trjitt.Backend.X64HostOracle (HostLayout)
+open Trjitt.Backend.X64HostOracle (HostLayout HostSide)
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1 xTmp2 xTmp3 xCtx xCu xWin0 xWin1)
 
 set_option maxHeartbeats 400000
 set_option autoImplicit false
 
-variable {ver : Version} {env : HostEnv} {HL : HostLayout} {m : GuestMem} {base : BitVec 64} {img : ByteArray} {T : UInt32 → Nat} {n i : Nat} {s : ArmState}
+variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {HL : HostLayout} {m : GuestMem} {base : BitVec 64} {img : ByteArray} {T : UInt32 → Nat} {n i : Nat} {s : ArmState}
 
 /-- A branch over `d` words is one patched to go there. -/
 theorem cbz_fix {j d : Nat} {rt : BitVec 5} (h : WordIs base img j (encodeCbz64 rt (BitVec.ofNat 19 d))) (hd : d < 2 ^ 18) : FixIs base img j (encodeCbz64 rt 0#19) fixupCbz64 (j + d) := by
@@ -37,25 +41,52 @@ theorem bcond_fix {j k : Nat} {c : BitVec 4} {d : Int} (h : WordIs base img j (e
   · rw [patchArm64Word_Bcond_eq, hd]; exact h s hl
   all_goals rw [show bitsOf fixupBcond19 = 18 by decide]; omega
 
-/-- What a load leaves alone: every register but the scratch ones and those of `l`, and memory from the stack pointer on, but for the remembered region. -/
+/-- What a hit load leaves alone: every register but those of `l`, and memory outside `Below64 sp` and `Hint`. -/
 structure Spare (l : List (BitVec 5)) (s t : ArmState) : Prop where
   err : r .ERR t = .None
   gpr : ∀ rn, rn ∉ l → r (.GPR rn) t = r (.GPR rn) s
-  mem : ∀ a, ¬ Below48 (r (.GPR 31#5) s) a → ¬ Hint (r (.GPR xCtx) s) a → t.mem a = s.mem a
+  mem : ∀ a, ¬ Below64 (r (.GPR 31#5) s) a → ¬ Hint (r (.GPR xCtx) s) a → t.mem a = s.mem a
 
 theorem Spare.trans {l : List (BitVec 5)} {s t u : ArmState} (h : Spare l s t) (h' : Spare l t u) (h1 : 31#5 ∉ l) (h2 : xCtx ∉ l) : Spare l s u :=
   ⟨h'.err, fun rn hn => (h'.gpr rn hn).trans (h.gpr rn hn), fun a ha hh => (h'.mem a (by rw [h.gpr _ h1]; exact ha) (by rw [h.gpr _ h2]; exact hh)).trans (h.mem a ha hh)⟩
 
 theorem Spare.mono {l l' : List (BitVec 5)} {s t : ArmState} (h : Spare l s t) (hl : ∀ x ∈ l, x ∈ l') : Spare l' s t := ⟨h.err, fun rn hn => h.gpr rn fun hm => hn (hl rn hm), h.mem⟩
 
-theorem key_load {rd b : BitVec 5} {off v : UInt64} {load : UInt32} {miss k : Nat} (C : LAt base img T n i (keyLoadL rd b off load miss)) (hrd : rd ≠ 31#5)
+/-- What a faulting load leaves alone (an optional `FAULT_LOAD_AV` callback may clobber `x18` and refresh `[F, F + 160)`). -/
+structure MissSpare (env : HostEnv) (F : Nat) (l : List (BitVec 5)) (s t : ArmState) : Prop where
+  err   : r .ERR t = .None
+  gpr   : ∀ rn, rn ∉ l → r (.GPR rn) t = r (.GPR rn) s
+  above : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
+            x.toNat < env.stack.base.toNat + env.stack.len →
+            (x.toNat < F ∨ F + 160 ≤ x.toNat) → t.mem x = s.mem x
+
+theorem MissSpare.mono {F : Nat} {l l' : List (BitVec 5)} {s t : ArmState}
+    (h : MissSpare env F l s t) (hl : ∀ x ∈ l, x ∈ l') : MissSpare env F l' s t :=
+  ⟨h.err, fun rn hn => h.gpr rn fun hm => hn (hl rn hm), h.above⟩
+
+theorem Spare.transMiss {F : Nat} {l : List (BitVec 5)} {s t u : ArmState}
+    (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
+    (hlo : env.stack.base.toNat ≤ (r (.GPR 31#5) s).toNat)
+    (h : Spare l s t) (h' : MissSpare env F l t u) (h1 : 31#5 ∉ l) : MissSpare env F l s u := by
+  have hcs := hwf.ctx_stack
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs; dsimp only at hcs
+  refine ⟨h'.err, fun rn hn => (h'.gpr rn hn).trans (h.gpr rn hn), fun x ha hb hc => ?_⟩
+  refine (h'.above x (by rw [h.gpr _ h1]; exact ha) hb hc).trans (h.mem x (by unfold Below64; omega) ?_)
+  unfold Hint; rw [hx]; omega
+
+theorem key_load {F : Nat} (H : HostCallContract ver env sys) (g : HostSide)
+    {rd b : BitVec 5} {off v : UInt64} {load : UInt32} {miss k : Nat} (C : LAt base img T n i (keyLoadL rd b off load miss)) (hrd : rd ≠ 31#5)
     (hb : b ≠ 31#5 ∧ b ≠ 13#5 ∧ b ≠ 15#5) (hmiss : miss < 2 ^ 18) (at' : AtWord base img i s) (err : r .ERR s = .None) (align : CheckSPAlignment s)
-    (help : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base (T load) s (loadHelperWords ver)) (hm : GuestMapped ver env HL m s) (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
-    (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
+    (help : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HelperAt false base (T load) s (lazyLoadHelperWords ver))
+    (hm : HostMem ver env HL m F s) (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
+    (hF : (r (.GPR 29#5) s).toNat = F)
+    (hlo : env.stack.base.toNat + 176 ≤ (r (.GPR 31#5) s).toNat)
+    (hSF : (r (.GPR 31#5) s).toNat ≤ F)
+    (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hk : (evalUbfx64 (UInt64.ofBitVec (r (.GPR 17#5) s)) 3 3).toBitVec = BitVec.ofNat 64 k) (hv : r (.GPR b) s = v.toBitVec) :
     match m.load .b8 (v + off + UInt64.ofNat (8 * k)) with
     | some x => Go s fun t => AtWord base img (i + measureKeyLoadWords off) t ∧ Spare [13#5, 14#5, 15#5, rd] s t ∧ r (.GPR rd) t = x.toBitVec
-    | none => Go s fun t => AtWord base img (i + measureKeyLoadWords off - 2 + miss) t ∧ Spare [13#5, 14#5, 15#5] s t := by
+    | none => OGo H g s fun t => AtWord base img (i + measureKeyLoadWords off - 2 + miss) t ∧ MissSpare env F [13#5, 14#5, 15#5, 18#5] s t := by
   obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, -⟩ := C
   -- the address
   have go := Go.trans ((On.start err at').mov (by decide) c1) fun u hu =>
@@ -73,27 +104,31 @@ theorem key_load {rd b : BitVec 5} {off v : UInt64} {load : UInt32} {miss k : Na
     omega
   have mem : u.mem = s.mem := hu.mem
   have hl := hu.at'.1
-  have F := cbz_fix c9 hmiss
-  have run := slowLoad (s := u) (L := HL) (m := m) base _ (T load) _ .b8 rd hrd hu.at'.2 hu.err (CheckSPAlignment_of_r_sp_eq (keep _ (by decide) (by decide)) align)
-    (c5 u hl) (c6 u hl) (c7.word u hl) (c8 u hl) (F.word u hl) (c10 u hl) ⟨c7.lo, c7.hi⟩ ⟨F.lo, F.hi⟩ (help u hl)
-    (hm.frame (fun _ _ a _ _ => congrFun mem a) (fun _ _ => congrFun mem _)) hwf ((keep _ (by decide) (by decide)).trans hx) (by rw [keep _ (by decide) (by decide)]; exact room) _ e13
-  have back : ∀ {t : ArmState} {l : List (BitVec 5)} {o : Option (BitVec 5)}, Kept u t o → (∀ rn, rn ∉ l → rn ≠ 13#5 ∧ rn ≠ 14#5 ∧ rn ≠ 15#5 ∧ some rn ≠ o) → Spare l s t := fun {t l o} K h =>
-    ⟨K.err, fun rn hn => (K.gpr rn (h rn hn).1 (h rn hn).2.1 (h rn hn).2.2.1 (h rn hn).2.2.2).trans (keep rn (h rn hn).1 (h rn hn).2.2.1),
-      fun a ha hh => (K.mem a (by rw [keep _ (by decide) (by decide)]; exact ha) (by rw [keep _ (by decide) (by decide)]; exact hh)).trans (congrFun mem a)⟩
-  revert run
-  cases m.load .b8 (v + off + UInt64.ofNat (8 * k)) with
+  have Fix := cbz_fix c9 hmiss
+  have hmu : HostMem ver env HL m F u := hm.congr hwf mem
+  cases hld : m.load .b8 (v + off + UInt64.ofNat (8 * k)) with
   | some x =>
-    rintro ⟨k1, t, r1, p, K, e⟩
-    refine ⟨_, t, r0.trans r1, ⟨loadedArm64_of_program_eq hl K.program, p.trans ?_⟩, back K fun rn h => ?_, e⟩
-    · congr 1
-    · simp only [List.mem_cons, List.mem_nil_iff, or_false, _root_.not_or] at h
-      exact ⟨h.1, h.2.1, h.2.2.1, fun e => h.2.2.2 (by injection e)⟩
+    obtain ⟨k1, t, r1, p, K, e⟩ := slowLoadLazy_hit (s := u) (L := HL) (m := m) base _ (T load) _ .b8 rd hrd
+      hu.at'.2 hu.err (CheckSPAlignment_of_r_sp_eq (keep _ (by decide) (by decide)) align)
+      (c5 u hl) (c6 u hl) (c7.word u hl) (c8 u hl) (Fix.word u hl) (c10 u hl) ⟨c7.lo, c7.hi⟩ ⟨Fix.lo, Fix.hi⟩
+      (help u hl) hmu.mapped hwf ((keep _ (by decide) (by decide)).trans hx)
+      (by rw [keep _ (by decide) (by decide)]; exact ⟨by omega, by omega⟩) _ x e13 hld
+    refine ⟨_, t, r0.trans r1, ⟨loadedArm64_of_program_eq hl K.program, p.trans (by congr 1)⟩, ?_, e⟩
+    refine ⟨K.err, fun rn h => ?_, fun a ha hh => (K.mem a (by rw [keep _ (by decide) (by decide)]; exact ha)
+      (by rw [keep _ (by decide) (by decide)]; exact hh)).trans (congrFun mem a)⟩
+    simp only [List.mem_cons, List.mem_nil_iff, or_false, _root_.not_or] at h
+    exact (K.gpr rn h.1 h.2.1 h.2.2.1 (fun e => h.2.2.2 (by injection e))).trans (keep rn h.1 h.2.2.1)
   | none =>
-    rintro ⟨k1, t, r1, p, K, -⟩
-    refine ⟨_, t, r0.trans r1, ⟨loadedArm64_of_program_eq hl K.program, p.trans ?_⟩, back K fun rn h => ?_⟩
-    · congr 1
-    · simp only [List.mem_cons, List.mem_nil_iff, or_false, _root_.not_or] at h
-      exact ⟨h.1, h.2.1, h.2.2, by simp⟩
+    obtain ⟨k1, t, r1, p, K, -, -⟩ := slowLoadLazy_miss (s := u) (L := HL) (m := m) H base _ (T load) _ F .b8 g
+      hu.at'.2 hu.err (CheckSPAlignment_of_r_sp_eq (keep _ (by decide) (by decide)) align)
+      (c5 u hl) (c6 u hl) (c7.word u hl) (c8 u hl) (Fix.word u hl) ⟨c7.lo, c7.hi⟩ ⟨Fix.lo, Fix.hi⟩
+      (help u hl) hwf hmu ((keep _ (by decide) (by decide)).trans hx)
+      ((congrArg BitVec.toNat (keep _ (by decide) (by decide))).trans hF)
+      (by rw [keep _ (by decide) (by decide)]; exact hlo) (by rw [keep _ (by decide) (by decide)]; exact hSF) hhi _ e13 hld
+    refine ⟨_, t, (stepN_oracle H g r0).trans r1, ⟨loadedArm64_of_program_eq hl K.program, p.trans (by congr 1)⟩,
+      K.err, fun rn h => ?_, fun x ha hb hc => (K.above x (by rw [keep _ (by decide) (by decide)]; exact ha) hb hc).trans (congrFun mem x)⟩
+    simp only [List.mem_cons, List.mem_nil_iff, or_false, _root_.not_or] at h
+    exact (K.gpr rn h.1 h.2.1 h.2.2.1 h.2.2.2).trans (keep rn h.1 h.2.2.1)
 
 #trjitt_verify_axioms key_load
 

@@ -19,7 +19,7 @@ namespace Trjitt.Backend.Arm64HostOracle
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
-open Trjitt.Backend.X64HostOracle (ExtEntry HostLayout TableOk Owner Apart span guestDisjoint
+open Trjitt.Backend.X64HostOracle (ExtEntry HostLayout TableOk Candidate Owner Apart span guestDisjoint
   flatPtrOff flatLenOff flatWptrOff flatWlenOff flatBase GuestStoreOk HostSide SideResult)
 open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.Arm64ExtStepper Trjitt.Emit.Arm64Encoder
 
@@ -321,6 +321,43 @@ structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
               env.faultKind t = 0) ∧
             (env.exitCode t ≠ 0 → L'.opened = L.opened)
 
+/-- The native load path translates the `width` bytes at `vaddr` without asking the host: they lie in a
+    flat region (`rodata`, `stack`, `heap`, or `input`), or the entry the search finds for `vaddr`
+    holds them. -/
+def ArmLoadHit (L : HostLayout) (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
+  (∃ rid, (getRegion m rid).vaddr.toNat ≤ vaddr.toNat ∧
+    vaddr.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) ∨
+  ∃ k, Candidate L vaddr k ∧ vaddr.toNat - (L.ext k).vmAddr.toNat + width ≤ (L.ext k).len.toNat
+
+/-- State at the first instruction of a `FAULT_LOAD_AV` (`1`) callback for a `width`-byte guest load
+    at `vaddr` on an extended region carrying `TRJITT_EXT_REGION_LAZY_READ` (`0x8`). -/
+structure LoadFaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
+    (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : ArmState) : Prop where
+  abi       : CallAbi env s
+  kind      : env.faultKind s = 1
+  fvaddr    : env.faultVaddr s = vaddr.toBitVec
+  flen      : env.faultLen s = BitVec.ofNat 32 width
+  width_pos : 1 ≤ width
+  width_lt  : width < 2 ^ 32
+  exit0     : env.exitCode s = 0
+  cu        : env.cu s = cu
+  mapped    : GuestMapped ver env L m s
+
+/-- State after a `FAULT_LOAD_AV` (`1`) callback returned. On success (`ctx.exit_code = 0`), either
+    the retried load hits directly (`ArmLoadHit L' m vaddr width`), or the candidate entry for `vaddr`
+    no longer carries `TRJITT_EXT_REGION_LAZY_READ` (`flags &&& 8 = 0`) so the retried pass returns `0`
+    without re-entering the host; and `fault_vaddr`, `fault_len`, `fault_kind` are cleared to zero. -/
+structure LoadFaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
+    (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState) : Prop where
+  cu    : env.cu t = cu
+  regs  : RegsHeld env s t
+  remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
+            (env.exitCode t = 0 →
+              (ArmLoadHit L' m vaddr width ∨ ∀ c, Candidate L' vaddr c → (L'.ext c).flags &&& 8 = 0) ∧
+              env.faultVaddr t = 0 ∧ env.faultLen t = 0 ∧ env.faultKind t = 0) ∧
+            (env.exitCode t ≠ 0 →
+              L'.opened = L.opened ∧ L'.count = L.count ∧ L'.ext = L.ext)
+
 /-- `ctx.regs[0..10]` and `ctx.cu` hold the registers and meter of `vm`. -/
 def CtxHolds (env : HostEnv) (vm : VmState) (s : ArmState) : Prop :=
   (∀ i, i < 11 → env.field64 s (8 * i) = (vm.regs[i]!).toBitVec) ∧ env.cu s = vm.cu.toBitVec
@@ -369,6 +406,9 @@ structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler
   fault_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver env L m vaddr width cu s →
     FaultResult ver env L m vaddr width cu s t ∧ g' = g
+  load_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
+    LoadFaultEntry ver env L m vaddr width cu s →
+    LoadFaultResult ver env L m vaddr width cu s t ∧ g' = g
   fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver env L m vaddr width cu s → GuestStoreOk m vaddr width → canServe s →
     env.exitCode t = 0
@@ -376,7 +416,8 @@ structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler
     SyscallEntry ver env L vm hash s →
     SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g'
   returns : ∀ {s g},
-    ((∃ L m vaddr width cu, FaultEntry ver env L m vaddr width cu s) ∨
+    (((∃ L m vaddr width cu, FaultEntry ver env L m vaddr width cu s) ∨
+      (∃ L m vaddr width cu, LoadFaultEntry ver env L m vaddr width cu s)) ∨
      (∃ L vm hash, SyscallEntry ver env L vm hash s ∧ g = .of vm)) → ∃ t g', call s g t g'
 
 /-! ## 5. A host for the default handler -/
@@ -458,6 +499,12 @@ def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.an
       fun h0 => ?_, fun _ => rfl⟩, hg⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)
+  load_sound := fun ⟨_, ht, hg⟩ he => by
+    subst ht
+    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw _ (.inl (by omega)), _, rfl, refuse_mapped hw he.mapped,
+      fun h0 => ?_, fun _ => ⟨rfl, rfl, rfl⟩⟩, hg⟩
+    rw [refuse_exit hw] at h0
+    exact absurd h0 (by decide)
   fault_live := fun _ _ _ h => h.elim
   sys_sound := fun ⟨_, ht, _⟩ he => by
     subst ht
@@ -467,7 +514,7 @@ def refusingHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hmem : env.an
     · exact (refuse_field64 hw _ (by omega)).trans (he.holds.1 i hi)
     · exact (refuse_field64 hw _ (by decide)).trans he.holds.2
   returns := by
-    rintro s g (⟨_, _, _, _, _, he⟩ | ⟨_, _, _, he, _⟩) <;> exact ⟨_, _, he.abi, rfl, rfl⟩
+    rintro s g ((⟨_, _, _, _, _, he⟩ | ⟨_, _, _, _, _, he⟩) | ⟨_, _, _, he, _⟩) <;> exact ⟨_, _, he.abi, rfl, rfl⟩
 
 /-! ## 6. The machine -/
 

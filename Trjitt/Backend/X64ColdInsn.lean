@@ -82,7 +82,7 @@ structure Ready (arch : X64Arch) {ver : Version} {a : X64Abi} {sys : SyscallHand
   epiIn  : off epi < img.size
   biasLt : bias < 2 ^ 31
   epil   : ∃ bE, EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)
-  loads  : LoadsAt arch.profile ver cfg (oracleEnv a) img (off tl)
+  loads  : LoadsAt arch H cfg img (off tl)
   stores : StoresAt arch H cfg img (off ts)
 
 section
@@ -231,18 +231,20 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
     have hW' := hW
     rw [hf] at hW'
     rw [show (unpackColdWord (w, lit).1).opc = ldxTag wd ||| coldFlagReg by rw [show unpackColdWord (w, lit).1 = _ from hf]] at hdec
-    refine lift_exec (ExecReach.trans (load_step P hE hG hGc C htl hLd h hW' hd hr hdec) fun s1 h1 => ?_)
+    refine X64Arch.OReach.trans (load_step H P hE hG hGc C htl hLd h hW' hd hr hdec) fun s1 h1 => ?_
     simp only [IrOpView.ofInsn, stepOpView]
     cases hv : st.vm.mem.loadWithCfg prog.cfg wd (coldAddr (regOf st.vm) r.toNat o) with
     | some v =>
       rw [hv] at h1
+      obtain ⟨HL', hflat, h1⟩ := h1
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } r + sextInt64 o.toInt) = some v from hv]
       have e : regOf (st.vm.setReg d v) = upd (regOf st.vm) d.toNat v := regOf_upd hd hsz v
-      exact ExecReach.refl ⟨HL, rfl, e ▸ h1⟩
+      exact X64Arch.OReach.refl ⟨HL', hflat, e ▸ h1⟩
     | none =>
       rw [hv] at h1
+      obtain ⟨HL', -, h1⟩ := h1
       rw [show st.vm.mem.loadWithCfg prog.cfg wd (VmState.getReg { st.vm with cu := st.vm.cu - 1 } r + sextInt64 o.toInt) = none from hv]
-      exact av_haltRel P hE hG hGc HC (Or.inl rfl) i16 h1 rfl (hpay _ rfl) (fun i hi => regOf_num st.vm hi) hb hepi hem
+      exact lift_exec (av_haltRel P hE hG hGc HC (Or.inl rfl) i16 h1 rfl (hpay _ rfl) (fun i hi => regOf_num st.vm hi) hb hepi hem)
   | stx wd d r o =>
     obtain ⟨hd, hr⟩ : d.toNat < 11 ∧ r.toNat < 11 := hi
     have hf := fields_stx (by omega) (by omega) he

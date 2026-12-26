@@ -95,6 +95,11 @@ def proItems (maxD step : Int32) (fault : UInt32) : List Item :=
   thunkGuard maxD fault ++ (pushItems ++ (proHead ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
     (.ins (mov64mr rsp frameOffGuestR10 rcx) :: optIns (step == 0) (alu64ri32 .add rbp step)))))
 
+/-- The part of it behind the depth check: `emitX64CalleeFrame`. -/
+def calleeItems (step : Int32) : List Item :=
+  pushItems ++ (proHead ++ (optIns (step == 0) (alu64ri32 .add rcx step) ++
+    (.ins (mov64mr rsp frameOffGuestR10 rcx) :: optIns (step == 0) (alu64ri32 .add rbp step))))
+
 theorem optRefund_zero (refund : Nat) (h : (refund == 0) = true) :
     (Int32.ofInt (refund : Int)).toBitVec.signExtend 64 = 0#64 := by
   have h0 : refund = 0 := by simpa using h
@@ -136,6 +141,72 @@ macro "kclearP " h:term : tactic =>
   `(tactic| (repeat (first | refine clear_ss ?_ ?_ | exact $h _ (by omega))
              all_goals omega))
 
+/-- **The frame of a callee**, from behind its `call`, with the return address at `[q+104]` and the caller's depth in `rax`. -/
+theorem calleeFrame_run {prof : Profile} {a : X64Abi} {img : ByteArray} {lo k : Nat} {c : Bool} {s0 s : State}
+    {g : Gprs} {off : UInt32 → Nat} {q kR : Nat}
+    (z : RunIn prof a img (q + 112) s0) {step : Int32} {ctx depth r10v entry : BitVec 64} (hlo : lo ≤ q)
+    (h : CS a lo (q + 112) c s0 k g (.w64 (.stk (q + 104)) (a.codeBase.add kR) :: callerHeader (q + 112) ctx depth r10v entry) s)
+    (hrax : g.rax = depth) (hsp : g.rsp = a.stackBase.add (q + 104)) (hcode : ItemsAt img off k (calleeItems step)) :
+    ExecReach prof s (CS a lo (q + 112) c s0 (k + itemsLen (calleeItems step))
+      { g with
+        rax := depth + 1#64, rcx := r10v + step.toBitVec.signExtend 64
+        rbp := g.rbp + step.toBitVec.signExtend 64, rsp := a.stackBase.add q }
+      (directFrame a g q kR ctx depth r10v entry (step.toBitVec.signExtend 64))) := by
+  have hz := z.hi
+  obtain ⟨hpush, htail⟩ := itemsAt_append.mp hcode
+  obtain ⟨hhead, htail⟩ := itemsAt_append.mp htail
+  obtain ⟨hstep1, d17, hstep2⟩ := itemsAt_append.mp htail
+  simp only [proHead, ItemsAt] at hhead
+  obtain ⟨t9, t10, t11, t12, t13, t14, t15, t16, -⟩ := hhead
+  unfold callerHeader at h
+  unfold pushItems at hpush
+  kruns pushes_run z g.get [r11, r12, r13, r14, rbp] (q + 104) _ _ _ _ h (fun r hr => by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+      rcases hr with rfl | rfl | rfl | rfl | rfl <;> exact ⟨by decide, rfl⟩)
+    hsp (by simp only [List.length_cons, List.length_nil]; omega) (by omega) (fun x hx => by kclear) hpush => s8 h8
+  have hP : ∀ x, x + 8 ≤ q + 64 → Clear 8 (.stk x) (savedFacts g.get (q + 104) [r11, r12, r13, r14, rbp]) := fun x hx =>
+    savedFacts_clear _ _ _ (by simp only [List.length_cons, List.length_nil]; omega)
+  generalize hPe : savedFacts g.get (q + 104) [r11, r12, r13, r14, rbp] = P at h8 hP
+  replace h8 := h8.cast rfl rfl (F' := .w64 (.stk (q + 104)) (a.codeBase.add kR) :: .w64 (.stk (q + 120)) ctx ::
+      .w64 (.stk (q + 144)) r10v :: .w64 (.stk (q + 152)) depth :: .w64 (.stk (q + 160)) entry :: P) (by
+    intro f hf
+    simp only [List.mem_cons, List.mem_append] at hf ⊢
+    rcases hf with h | h | h | h | h | h
+    · exact .inr (.inl h)
+    · exact .inr (.inr (.inl h))
+    · exact .inr (.inr (.inr (.inl h)))
+    · exact .inr (.inr (.inr (.inr (.inl h))))
+    · exact .inr (.inr (.inr (.inr (.inr (.inl h)))))
+    · exact .inl h)
+  krun h8.subri z rsp (calleeHeaderBytes + 16) t9 => s11 h11
+  have e64 : (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 64 := by decide +kernel
+  have esp : a.stackBase.add (q + 104 - 8 * [r11, r12, r13, r14, rbp].length) - (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 =
+      a.stackBase.add q := by
+    rw [e64, addr_add_sub _ _ _ (by simp only [List.length_cons, List.length_nil]; omega)]
+    exact congrArg _ (by simp only [List.length_cons, List.length_nil]; omega)
+  rw [esp] at h11
+  krun h11.load z rcx rsp (112 + frameOffCtx) (.stk (q + 120)) ctx (by kmem) (eas 120) t10 => s12 h12
+  krun h12.store z rsp frameOffCtx rcx (.stk (q + 8)) (show q + 8 + 8 ≤ _ by omega) ⟨by omega, by omega⟩ (by kclearP hP) (eas 8) t11 => s13 h13
+  krun h13.load z rcx rsp (112 + frameOffEntryRsp) (.stk (q + 160)) entry (by kmem) (eas 160) t12 => s14 h14
+  krun h14.store z rsp frameOffEntryRsp rcx (.stk (q + 48)) (show q + 48 + 8 ≤ _ by omega) ⟨by omega, by omega⟩ (by kclearP hP) (eas 48) t13 => s15 h15
+  krun h15.addri z rax 1 t14 => s16 h16
+  krun h16.store z rsp frameOffCallDepth rax (.stk (q + 40)) (show q + 40 + 8 ≤ _ by omega) ⟨by omega, by omega⟩ (by kclearP hP) (eas 40) t15 => s17 h17
+  krun h17.load z rcx rsp (112 + frameOffGuestR10) (.stk (q + 144)) r10v (by kmem) (eas 144) t16 => s18 h18
+  replace h18 := h18.cast (k' := k + itemsLen pushItems + itemsLen proHead) (by unfold proHead pushItems; klen) rfl (fun _ hf => hf)
+  kruns h18.optAdd z _ rcx step (optStep_zero step) hstep1 => s19 h19
+  krun h19.store z rsp frameOffGuestR10 rcx (.stk (q + 32)) (show q + 32 + 8 ≤ _ by omega) ⟨by omega, by omega⟩ (by kclearP hP) (eas 32) d17 => s20 h20
+  kruns h20.optAdd z _ rbp step (optStep_zero step) hstep2 => s21 h21
+  have e1 : (1 : Int32).toBitVec.signExtend 64 = 1#64 := by decide +kernel
+  rw [e1, hrax] at h21
+  refine ExecReach.refl (h21.cast (by unfold calleeItems; klen) rfl fun f hf => ?_)
+  unfold directFrame directHead at hf
+  rw [hPe] at hf
+  rcases List.mem_append.mp hf with hf | hf
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+    rcases hf with rfl | rfl | rfl | rfl | rfl <;> kmem
+  · iterate 9 apply List.mem_cons_of_mem
+    exact hf
+
 /-- **A direct call runs through the callee's prologue** and stands behind it, at the callee's first block. -/
 theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat} {s0 : State}
     {off : UInt32 → Nat} {kS : Nat} {pc32 stub fault : UInt32} {refund : Nat}
@@ -158,85 +229,22 @@ theorem callDirect_run {prof : Profile} {a : X64Abi} {img : ByteArray} {q : Nat}
   obtain ⟨c1, hsite⟩ := hsite
   obtain ⟨c2, c3⟩ := itemsAt_append.mp hsite
   obtain ⟨c3, -⟩ := c3
-  obtain ⟨hguard, htail⟩ := itemsAt_append.mp hpro
-  obtain ⟨hpush, htail⟩ := itemsAt_append.mp htail
-  obtain ⟨hhead, htail⟩ := itemsAt_append.mp htail
-  obtain ⟨hstep1, d17, hstep2⟩ := itemsAt_append.mp htail
+  obtain ⟨hguard, hframe⟩ := itemsAt_append.mp hpro
   simp only [thunkGuard, ItemsAt] at hguard
   obtain ⟨t1, t2, t3, -⟩ := hguard
-  simp only [proHead, ItemsAt] at hhead
-  obtain ⟨t9, t10, t11, t12, t13, t14, t15, t16, -⟩ := hhead
   have hsp' : s0.cpu.gpr.rsp = a.stackBase.add (q + 112) := hsp
   krun h0.mov32ri z rcx pc32 c1 => s1 h1
   kruns h1.optAdd z _ x64Cu _ (optRefund_zero refund) c2 => s2 h2
-  krun h2.call z (off stub) (q + 104) hsp' (by omega) (by omega) (by kclear)
-    hstub c3 => s3 h3
-  krun h3.load z rax rsp 48 (.stk (q + 152)) depth (by kmem)
-    (eas 48) t1 => s4 h4
+  krun h2.call z (off stub) (q + 104) hsp' (by omega) (by omega) (by kclear) hstub c3 => s3 h3
+  krun h3.load z rax rsp 48 (.stk (q + 152)) depth (by kmem) (eas 48) t1 => s4 h4
   kruns ExecReach.of_steps (h4.cmpJae_f z rax maxD (off fault) hfault t2 t3 hd) => s5 h5
+  have k1 : kS + (mov32ri rcx pc32).length + itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) + 5 =
+      kS + itemsLen (callSiteItems pc32 refund stub) := by unfold callSiteItems; klen
+  rw [k1] at h5
   replace h5 := h5.cast (k' := off stub + itemsLen (thunkGuard maxD fault)) (by unfold thunkGuard; klen) rfl (fun _ hf => hf)
-  unfold pushItems at hpush
-  kruns pushes_run z s0.cpu.gpr.get [r11, r12, r13, r14, rbp] (q + 104) _ _ _ _ h5 (fun r hr => by
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
-      rcases hr with rfl | rfl | rfl | rfl | rfl <;> exact ⟨by decide, rfl⟩)
-    rfl (by simp only [List.length_cons, List.length_nil]; omega) (by omega) (fun x hx => by kclear) hpush => s8 h8
-  have hP : ∀ x, x + 8 ≤ q + 64 → Clear 8 (.stk x) (savedFacts s0.cpu.gpr.get (q + 104) [r11, r12, r13, r14, rbp]) := fun x hx =>
-    savedFacts_clear _ _ _ (by simp only [List.length_cons, List.length_nil]; omega)
-  generalize hPe : savedFacts s0.cpu.gpr.get (q + 104) [r11, r12, r13, r14, rbp] = P at h8 hP
-  replace h8 := h8.cast rfl rfl (F' := .w64 (.stk (q + 104)) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 refund stub))) ::
-      .w64 (.stk (q + 120)) ctx :: .w64 (.stk (q + 144)) r10v :: .w64 (.stk (q + 152)) depth :: .w64 (.stk (q + 160)) entry :: P) (by
-    have k1 : kS + itemsLen (callSiteItems pc32 refund stub) = kS + (mov32ri rcx pc32).length +
-        itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) + 5 := by
-      unfold callSiteItems; klen
-    rw [k1]
-    intro f hf
-    simp only [List.mem_cons, List.mem_append] at hf ⊢
-    rcases hf with h | h | h | h | h | h
-    · exact .inr (.inl h)
-    · exact .inr (.inr (.inl h))
-    · exact .inr (.inr (.inr (.inl h)))
-    · exact .inr (.inr (.inr (.inr (.inl h))))
-    · exact .inr (.inr (.inr (.inr (.inr (.inl h)))))
-    · exact .inl h)
-  krun h8.subri z rsp (calleeHeaderBytes + 16) t9 => s11 h11
-  have e64 : (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 64 := by decide +kernel
-  have esp : a.stackBase.add (q + 104 - 8 * [r11, r12, r13, r14, rbp].length) - (calleeHeaderBytes + 16 : Int32).toBitVec.signExtend 64 =
-      a.stackBase.add q := by
-    rw [e64, addr_add_sub _ _ _ (by simp only [List.length_cons, List.length_nil]; omega)]
-    exact congrArg _ (by simp only [List.length_cons, List.length_nil]; omega)
-  rw [esp] at h11
-  krun h11.load z rcx rsp (112 + frameOffCtx) (.stk (q + 120)) ctx (by kmem)
-    (eas 120) t10 => s12 h12
-  krun h12.store z rsp frameOffCtx rcx (.stk (q + 8)) (show q + 8 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 8) t11 => s13 h13
-  krun h13.load z rcx rsp (112 + frameOffEntryRsp) (.stk (q + 160)) entry (by kmem)
-    (eas 160) t12 => s14 h14
-  krun h14.store z rsp frameOffEntryRsp rcx (.stk (q + 48)) (show q + 48 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 48) t13 => s15 h15
-  krun h15.addri z rax 1 t14 => s16 h16
-  krun h16.store z rsp frameOffCallDepth rax (.stk (q + 40)) (show q + 40 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 40) t15 => s17 h17
-  krun h17.load z rcx rsp (112 + frameOffGuestR10) (.stk (q + 144)) r10v (by kmem)
-    (eas 144) t16 => s18 h18
-  replace h18 := h18.cast (k' := off stub + itemsLen (thunkGuard maxD fault) + itemsLen pushItems + itemsLen proHead)
-    (by unfold proHead pushItems; klen) rfl (fun _ hf => hf)
-  kruns h18.optAdd z _ rcx step (optStep_zero step) hstep1 => s19 h19
-  krun h19.store z rsp frameOffGuestR10 rcx (.stk (q + 32)) (show q + 32 + 8 ≤ _ by have := z.hi; omega)
-    ⟨by omega, by omega⟩ (by kclearP hP) (eas 32) d17 => s20 h20
-  kruns h20.optAdd z _ rbp step (optStep_zero step) hstep2 => s21 h21
-  refine ExecReach.refl (h21.cast ?_ ?_ ?_)
-  · unfold proItems; klen
-  · unfold calleeGprs
-    have e1 : (1 : Int32).toBitVec.signExtend 64 = 1#64 := by decide +kernel
-    rw [e1]
-  · intro f hf
-    unfold directFrame directHead at hf
-    rw [hPe] at hf
-    rcases List.mem_append.mp hf with hf | hf
-    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl | rfl <;> kmem
-    · iterate 9 apply List.mem_cons_of_mem
-      exact hf
+  refine (calleeFrame_run z (Nat.le_refl _) h5 rfl rfl hframe).mono fun s h => h.cast ?_ rfl (fun _ hf => hf)
+  show _ = off stub + itemsLen (thunkGuard maxD fault ++ calleeItems step)
+  rw [itemsLen_append, Nat.add_assoc]
 
 /-! ## The state between two slots, with everything a call or a return needs -/
 
@@ -621,6 +629,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {kS tgt refund
 
 end Between
 
+#trjitt_verify_axioms calleeFrame_run
 #trjitt_verify_axioms callDirect_run
 #trjitt_verify_axioms Between.sp
 #trjitt_verify_axioms hostParts_of_wrote

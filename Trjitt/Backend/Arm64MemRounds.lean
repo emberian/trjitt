@@ -63,7 +63,7 @@ theorem stage_run {n : BitVec 12} (hc : ∀ {r G M} (v : BitVec 64), Inv r G M �
   have cc : (exec [cmpI xTmp2 n] z).F Cond.cc = some (decide (r < n.toNat)) := by
     refine (cc_of _ _).trans ?_
     rw [hr, nat64 hr', imm_toNat]
-  refine Go.trans (At.bc o1 (j := k + l.length + 3 + last.length) s1.tail cc ⟨by show k + 1 < 430; omega, hk⟩) fun u2 o2 => ?_
+  refine Go.trans (At.bc o1 (j := k + l.length + 3 + last.length) s1.tail cc ⟨by simp; omega, by omega⟩) fun u2 o2 => ?_
   by_cases h : r < n.toNat
   · simp only [h, decide_true, ↓reduceIte] at o2 ⊢
     exact Go.refl ⟨exec [cmpI xTmp2 n] z, I0, hr, o2⟩

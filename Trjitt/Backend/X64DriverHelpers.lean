@@ -209,12 +209,15 @@ theorem compiled_refresh : LabelAt ir plan (ir.numSlots + 18) (sOocPure ir (drvI
 /-- The load translation helper (`numSlots + 1`). -/
 theorem compiled_translateLoad : LabelAt ir plan (ir.numSlots + 1) (sRefresh ir (drvInp plan)).cb
     (emitX64TranslateHelper ir.version plan.cfg false
-      (emitX64ExtFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16)) none) := by
+      (emitX64ExtFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16))
+      (some (drvTargets ir (drvInp plan)).refreshWinTables)) := by
   have T := t_load ir (drvInp plan) hf hk h.small
   have e : sLoad ir (drvInp plan) = ((sRefresh ir (drvInp plan)).markTargetHere
       (drvTargets ir (drvInp plan)).translateLoad).withCb fun b =>
         emitX64TranslateHelper ir.version plan.cfg false
-          (emitX64ExtFast false b (frameOffCtx + 16)) none := by unfold sLoad loadPhase; rfl
+          (emitX64ExtFast false b (frameOffCtx + 16))
+          (some (drvTargets ir (drvInp plan)).refreshWinTables) := by
+    unfold sLoad loadPhase; rfl
   refine label_code h (k := 1) e rfl (by decide) (by decide) (st_refresh h) T
     (r_load ir _ hf hk).tab.cb ?_
   refine inside_first h (st_refresh h).tab.wf (push64_fixups _ r11) (push64_lt _ r11) ?_
@@ -270,8 +273,10 @@ theorem compiled_syscallTramp (hsys : plan.hasSyscalls = true) :
     · unfold emitSyscallFront
       rw [ite_eq_right hg]
       have g : Grew (emitX64List (sStore ir (drvInp plan)).cb (Trjitt.Emit.X64Encoder.mov64rm rdx rsp 16))
-          (X64MemRoutine.emitX64MemFront (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)).winExtLoad (drvTargets ir (drvInp plan)).winExtStore) :=
-        front_first _ _ _
+          (X64MemRoutine.emitX64MemFront (sStore ir (drvInp plan)).cb
+            (drvTargets ir (drvInp plan)).winExtLoad (drvTargets ir (drvInp plan)).winExtStore
+            (drvTargets ir (drvInp plan)).translateLoad) :=
+        front_first _ _ _ _
       infer_instance
 
 /-- The unpacking code in front of a wide cold entry. -/

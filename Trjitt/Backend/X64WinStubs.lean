@@ -144,7 +144,7 @@ theorem compiled_probe (h : DriverFits ir plan) (prof : Profile) {env : HostEnv}
   rw [markTargetHere_targets, U.targets] at ecb
   rw [ecb] at L gv
   have g1 : Grew u.cb (probeHead u.cb (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss) := by
-    unfold probeHead hitPart lookStub foundPart rowPart tagPart; infer_instance
+    unfold probeHead hitPart probeLookStub foundPart probeCmpTblPart probeLoShlPart tagPart; infer_instance
   have g2 : Grew (probeHead u.cb (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss)
       (probeStub u.cb (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss
         (resolverId (drvTargets ir (drvInp plan)) g.writable) g.writable) := by unfold probeStub probeTry missPart; infer_instance

@@ -70,8 +70,10 @@ theorem insAt_blank (L : Nat → Nat) (k o : Nat) (cs : List Asm) :
   | cons c cs ih =>
     cases c <;> simp only [List.map_cons, Asm.blank, resolve, insAt, ih]
 
-theorem code_blank (l s l' s' : UInt32) : (memCode l s).map Asm.blank = (memCode l' s').map Asm.blank := by
-  simp only [memCode, viaExt, List.map_append, List.map_cons, Asm.blank]
+theorem code_blank (l s tl l' s' tl' : UInt32) :
+    (memCode l s tl).map Asm.blank = (memCode l' s' tl').map Asm.blank := by
+  simp only [memCode, viaExt, viaExtLoad, lazyCopy2, lazyCmp1, lazyCmp2, lazyHead,
+    List.map_append, List.map_cons, Asm.blank]
 
 theorem items_blank (cs : List Asm) (o : Nat) : insAt (resolve (labelAt · 0 cs) 0 cs) o =
     insAt (resolve (labelAt · 0 (cs.map Asm.blank)) 0 (cs.map Asm.blank)) o := by
@@ -79,15 +81,16 @@ theorem items_blank (cs : List Asm) (o : Nat) : insAt (resolve (labelAt · 0 cs)
   congr 2
   funext x; exact (labelAt_blank _ _ _).symm
 
-theorem memItems_blank (l s : UInt32) (o : Nat) : insAt (memItems l s) o = insAt (memItems 0 0) o := by
+theorem memItems_blank (l s tl : UInt32) (o : Nat) :
+    insAt (memItems l s tl) o = insAt (memItems 0 0 0) o := by
   unfold memItems
-  rw [items_blank (memCode l s), items_blank (memCode 0 0), code_blank l s 0 0]
+  rw [items_blank (memCode l s tl), items_blank (memCode 0 0 0), code_blank l s tl 0 0 0]
 
 /-- `bs` is the instruction at offset `o` of the routine. -/
-def Ins (o : Nat) (bs : List Byte) : Prop := insAt (memItems 0 0) o = some bs
+def Ins (o : Nat) (bs : List Byte) : Prop := insAt (memItems 0 0 0) o = some bs
 
 /-- An instruction starts at offset `o` of the routine. -/
-def Tgt (o : Nat) : Prop := 0 < ((insAt (memItems 0 0) o).getD []).length
+def Tgt (o : Nat) : Prop := 0 < ((insAt (memItems 0 0 0) o).getD []).length
 
 instance (o : Nat) (bs : List Byte) : Decidable (Ins o bs) := inferInstanceAs (Decidable (_ = _))
 instance (o : Nat) : Decidable (Tgt o) := inferInstanceAs (Decidable (_ < _))
@@ -124,7 +127,7 @@ theorem At.reg (h : At s0 e M k g s) {k' : Nat} {g' : Gprs}
 theorem canon_of_code (C : Code prof s0 e M) (h : At s0 e M k g s) {o : Nat} (ht : Tgt o) :
     Addr.canonical prof.feat.la57 (e.add o) = true := by
   unfold Tgt at ht
-  cases hi : insAt (memItems 0 0) o with
+  cases hi : insAt (memItems 0 0 0) o with
   | none => rw [hi] at ht; exact absurd ht (by simp)
   | some bs =>
   rw [hi] at ht

@@ -753,7 +753,7 @@ theorem syscall_run (h : DriverFits ir plan) (hcfg : plan.cfg = ir.cfg) (hir : T
   have key := callSyscall_live (sys := sys) (H := H) (refund := 0) hwf hroom himg (by decide)
     (Nat.lt_of_le_of_lt (x64FrameBias_bound ir plan.cfg) (by decide)) hcu hpc hcold hop
     (toUInt32_toNat_of_lt (by omega)).symm hkeeps hir.noGaps hmem hL I
-    (compiled_frontAt h hsc (by rw [hcfg]; exact hir.noGaps) arch himg) (by rw [← eO]; exact hin)
+    (compiled_frontAt h hsc hcfg hir.noGaps arch himg) (by rw [← eO]; exact hin)
     (show land ir plan _ < _ by rw [land_fixed h (by decide)]; exact (compiled_refresh h).inside) (epi_inside h) hR (epilogueAt_compiled h)
   refine ⟨key.1, key.2.mono fun t g hd => ?_⟩
   revert hd

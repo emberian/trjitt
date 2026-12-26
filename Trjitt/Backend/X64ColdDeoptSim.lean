@@ -47,7 +47,7 @@ structure ColdImage (arch : X64Arch) {ver : Version} {a : X64Abi} {sys : Syscall
   biasLt : bias < 2 ^ 31
   dictLt : dict < 2 ^ 31
   epil   : ∃ bE, EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)
-  loads  : LoadsAt arch.profile ver cfg (oracleEnv a) img (off tl)
+  loads  : LoadsAt arch H cfg img (off tl)
   stores : StoresAt arch H cfg img (off ts)
 
 /-- The argument words of a transfer, in front of the jump or call. -/

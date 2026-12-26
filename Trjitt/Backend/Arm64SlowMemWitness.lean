@@ -17,21 +17,19 @@ def helperHas (ver : Version) (isStore : Bool) (i : Nat) (ws : List (BitVec 32))
   (img.extract (4 * i) (4 * (i + ws.length))).toList == CodeBuf.wordsToLEBytes ws
 
 set_option maxRecDepth 20000 in
-/-- Words 2 to 36 of the load helper: the first four pieces of `lookupWords`. -/
+/-- Words 4 to 38 of the load helper: the wrap guard and first three flat probes. -/
 theorem lookup_emitted_flat :
-    (helperHas .v3 false 2 (guardWords 58) &&
-     helperHas .v3 false 7 (probeWords 2#16 15#7 53) &&
-     helperHas .v3 false 17 (probeWords 4#16 19#7 43) &&
-     helperHas .v3 false 27 (probeWords 3#16 17#7 33)) = true := by decide +kernel
+    (helperHas .v3 false 4 (guardWords 67) &&
+     helperHas .v3 false 9 (probeWords 2#16 15#7 63) &&
+     helperHas .v3 false 19 (probeWords 4#16 19#7 53) &&
+     helperHas .v3 false 29 (probeWords 3#16 17#7 43)) = true := by decide +kernel
 
 #trjitt_verify_axioms lookup_emitted_flat
 
 set_option maxRecDepth 20000 in
-/-- Words 37 to 63 of the load helper: the last three pieces of `lookupWords`. -/
+/-- Words 39 to 48 of the load helper: the rodata probe. -/
 theorem lookup_emitted_table :
-    (helperHas .v3 false 37 (rodataWords .v3 13#7 23) &&
-     helperHas .v3 false 47 tableWords &&
-     helperHas .v3 false 50 loopWords) = true := by decide +kernel
+    helperHas .v3 false 39 (rodataWords .v3 13#7 33) = true := by decide +kernel
 
 #trjitt_verify_axioms lookup_emitted_table
 

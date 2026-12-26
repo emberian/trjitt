@@ -1168,7 +1168,8 @@ static const TrjittExtRegion *simd_find_ext_region(const TrjittNativeCtx *ctx,
         if (off <= r->len && (uint64_t)width <= r->len - off) {
             return r;
         }
-        if ((r->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) != 0U &&
+        if ((r->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE |
+                         TRJITT_EXT_REGION_LAZY_READ)) != 0U &&
             off < r->len + 10240ULL) {
             *out_grow_or_cow = 1;
         }
@@ -1261,30 +1262,54 @@ static int simd_guest_load(const TrjittSimdProgram *prog,
             return 1;
         }
     }
-    /* 5. External direct-mapped / CoW subregions */
-    int grow_or_cow = 0;
-    const TrjittExtRegion *er = simd_find_ext_region(ctx, vaddr, width, &grow_or_cow);
-    if (er != NULL && er->host_ptr != NULL) {
-        *out_val = simd_read_host_le(er->host_ptr + (vaddr - er->vm_addr), width);
-        return 1;
-    }
-    /* Stitch unaligned multi-byte loads that straddle adjacent `64 B` Sparse-CoW subregions */
-    if (width > 1U && simd_has_ext_regions(ctx)) {
-        const TrjittExtRegion *er0 = simd_find_ext_region(ctx, vaddr, 1U, &grow_or_cow);
-        if (er0 != NULL && er0->host_ptr != NULL) {
-            uint64_t acc = 0ULL;
-            for (uint8_t b = 0U; b < width; b++) {
-                int gc_b = 0;
-                const TrjittExtRegion *erb = simd_find_ext_region(ctx, vaddr + (uint64_t)b, 1U, &gc_b);
-                if (erb == NULL || erb->host_ptr == NULL) {
-                    *out_fault_kind = (uint8_t)TRJITT_FAULT_LOAD_AV;
-                    return 0;
-                }
-                acc |= (uint64_t)erb->host_ptr[(vaddr + (uint64_t)b) - erb->vm_addr] << (8U * b);
-            }
-            *out_val = acc;
+    /* 5. External direct-mapped / CoW / lazy-read subregions */
+    for (int att = 0; att < 2; att++) {
+        int grow_or_cow = 0;
+        const TrjittExtRegion *er = simd_find_ext_region(ctx, vaddr, width, &grow_or_cow);
+        if (er != NULL && er->host_ptr != NULL) {
+            *out_val = simd_read_host_le(er->host_ptr + (vaddr - er->vm_addr), width);
             return 1;
         }
+        /* Stitch unaligned multi-byte loads that straddle adjacent `64 B` Sparse-CoW subregions */
+        if (width > 1U && simd_has_ext_regions(ctx)) {
+            const TrjittExtRegion *er0 = simd_find_ext_region(ctx, vaddr, 1U, &grow_or_cow);
+            if (er0 != NULL && er0->host_ptr != NULL) {
+                uint64_t acc = 0ULL;
+                int all_ok = 1;
+                for (uint8_t b = 0U; b < width; b++) {
+                    int gc_b = 0;
+                    const TrjittExtRegion *erb = simd_find_ext_region(ctx, vaddr + (uint64_t)b, 1U, &gc_b);
+                    if (erb == NULL || erb->host_ptr == NULL) {
+                        all_ok = 0;
+                        break;
+                    }
+                    acc |= (uint64_t)erb->host_ptr[(vaddr + (uint64_t)b) - erb->vm_addr] << (8U * b);
+                }
+                if (all_ok) {
+                    *out_val = acc;
+                    return 1;
+                }
+            }
+        }
+        if (att == 0 && simd_has_ext_regions(ctx) && ctx->syscall_trampoline != NULL) {
+            const TrjittExtRegion *tbl = ctx->ext_regions_ptr;
+            uint64_t n = ctx->ext_regions_count, lo = 0ULL, hi = n;
+            while (lo < hi) {
+                uint64_t mid = lo + ((hi - lo) >> 1);
+                if (tbl[mid].vm_addr <= vaddr) lo = mid + 1ULL;
+                else hi = mid;
+            }
+            if (lo > 0ULL && (tbl[lo - 1ULL].flags & TRJITT_EXT_REGION_LAZY_READ) != 0U) {
+                TrjittNativeCtx *mctx = (TrjittNativeCtx *)(uintptr_t)ctx;
+                mctx->fault_vaddr = vaddr;
+                mctx->fault_len   = width;
+                mctx->fault_kind  = TRJITT_FAULT_LOAD_AV;
+                mctx->exit_code   = 0U;
+                (void)mctx->syscall_trampoline(mctx);
+                if (mctx->exit_code == 0U) continue;
+            }
+        }
+        break;
     }
     *out_fault_kind = (uint8_t)TRJITT_FAULT_LOAD_AV;
     return 0;

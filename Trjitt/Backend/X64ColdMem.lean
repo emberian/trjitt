@@ -198,26 +198,31 @@ theorem _root_.Trjitt.Backend.X64CallKit.CS.loadGuest {lo hi : Nat} {c : Bool} {
   exact ⟨_, _, _, h'⟩
 
 /-- **A guest load.** -/
-theorem load_step (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
+theorem load_step {arch : X64Arch} {sys : SyscallHandler}
+    (H : HostCallContract ver arch.profile (oracleEnv a) sys)
+    (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G) (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G)
     (C : CoreAt img off n pool tl ts epi mid dict bias k0 kD) (htl : off tl < img.size)
-    (hT : LoadsAt prof ver cfg (oracleEnv a) img (off tl)) {rd rd' : BitVec 64}
-    (h : Cold ver cfg prof a img p G E HL m R pc md rf cu rd k s) {d b : UInt8} {o : Int16} {w : MemWidth} {q : Nat}
+    (hT : LoadsAt arch H cfg img (off tl)) {rd rd' : BitVec 64}
+    (h : Cold ver cfg arch.profile a img p G E HL m R pc md rf cu rd k s) {d b : UInt8} {o : Int16} {w : MemWidth} {q : Nat}
     (hW : WordAt img q ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩) (hd : d.toNat < 11) (hb : b.toNat < 11)
     (hdec : AtDecode a p s off n (coldF HL G R) pc md rf cu rd' q (ldxTag w ||| coldFlagReg) s1) :
-    ExecReach prof s1 (fun s' => match m.loadWithCfg cfg w (coldAddr R b.toNat o) with
-      | some v => Cold ver cfg prof a img p G E HL m (upd R d.toNat v) (pc + 1) md (payRf md rf) (payCu md cu) rd'
-          (off (lid n 28)) s'
-      | none => Cold ver cfg prof a img p G E HL m R pc md (payRf md rf) (payCu md cu) rd' (off (lid n 14)) s') := by
+    X64Arch.OReach arch H s1 (fun s' => match m.loadWithCfg cfg w (coldAddr R b.toNat o) with
+      | some v => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' m (upd R d.toNat v) (pc + 1)
+          md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) s'
+      | none => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver cfg arch.profile a img p G E HL' m R pc md (payRf md rf)
+          (payCu md cu) rd' (off (lid n 14)) s') := by
+  have lift : ∀ {s0 : State} {Q : State → Prop}, ExecReach arch.profile s0 Q →
+      X64Arch.OReach arch H s0 Q := X64OpSimSlow.oreach_of_exec
   obtain ⟨g0, hc, L, hrdx, h10⟩ := hdec
   have z := P.runIn h.env
   have hroom := P.room
   have ht : (ldxTag w ||| coldFlagReg) &&& coldOpcMask = ldxTag w ∧ 48 < (ldxTag w).toNat ∧
       ((ldxTag w ||| coldFlagReg) &&& coldFlagReg) ≠ 0 := by cases w <;> decide
-  refine ExecReach.trans (mem_body z h.codeR C hW hc L (coldF_regs HL G R) hrdx h10 hd (fun _ => hb)
+  refine X64Arch.OReach.trans (lift (mem_body z h.codeR C hW hc L (coldF_regs HL G R) hrdx h10 hd (fun _ => hb)
     (Or.inl (by show 48 < ((ldxTag w ||| coldFlagReg) &&& coldOpcMask).toNat; rw [ht.1]; exact ht.2.1))
     (x := (ldxItems w (lid n 14) tl, lid n 7)) (by
       show memFind _ _ _ _ _ _ _ ((ldxTag w ||| coldFlagReg) &&& coldOpcMask) = _
-      rw [ht.1]; cases w <;> rfl)) ?_
+      rw [ht.1]; cases w <;> rfl))) ?_
   rintro s2 ⟨⟨kb, h2, hbody⟩, L2⟩
   obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10⟩ := hbody
   have h13 : (decoded g0 R ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩).r13 = (R b.toNat).toBitVec := by
@@ -228,67 +233,67 @@ theorem load_step (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p
   generalize hg2 : decoded g0 R ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩ = g2 at h2 L2 h13
   have h11 : g2.r11 = BitVec.ofNat 64 d.toNat := by rw [← hg2]; rfl
   have hbp : g2.rbp = o.toBitVec.signExtend 64 := by rw [← hg2]; rfl
-  krun h2.mov64rr z rax r13 c1 => s3 h3
-  krun h3.addrr z rax rbp c2 => s4 h4
-  rw [h13, hbp, ← hva] at h4
-  krun h4.mov64rr z rdx rax c3 => s5 h5
-  krun h5.mov32ri z rcx _ c4 => s6 h6
-  krun h6.mov32ri z r14 _ c5 => s7 h7
-  have hw : w.bytes.toUInt32.toBitVec.setWidth 64 = BitVec.ofNat 64 w.bytes.toNat := by cases w <;> decide
-  rw [hw] at h7
-  krun h7.call z (off tl) (p - 16) (L2.rsp.trans (by rw [show p - 16 + 8 = p - 8 by omega])) (Nat.zero_le _) (by omega)
-    (coldF_low (by omega) hG) htl c6 => s8 h8
   have e4 : ∀ x : Nat, x + [0xE8#8].length + 4 = x + 5 := fun x => rfl
   rw [e4] at c7 c8 c9 c10
   generalize hkr : kb + (mov64rr rax r13).length + (alu64rr .add rax rbp).length + (mov64rr rdx rax).length +
     (Trjitt.Emit.X64Encoder.mov32ri rcx w.bytes.toUInt32).length + (Trjitt.Emit.X64Encoder.mov32ri r14 w.bytes.toUInt32).length + 5 = kr
-    at h8 c7 c8 c9 c10
+    at c7 c8 c9 c10
   have hkin : kr < img.size := by
     have := c7.1; rw [List.length_map] at this
     have h3 : (test64rr rax rax).length = 3 := rfl
     omega
-  have A := h.atCall (w := w) (va := coldAddr R b.toNat o) P hE hGc h8 (fun _ hf _ => hf) hkin rfl rfl rfl
-  -- the load helper writes no window table: read its contract with the tables out of the way
-  refine ExecReach.trans (hT HL m s8 (p - 16) (oracleEnv a).stack.len w _ A.entry (by
-    have := P.top; show p - 16 + 8 ≤ a.stackDepth + 8; omega) h8.rip A.raxV A.loaded A.mem.mapped) ?_
-  rintro s9 ⟨res, hr', -, hchk, LT⟩
-  have hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s8 res s9 := X64OpSimSlow.returned_anyTop hr'
-  have hbytes : ∀ x, TableBytes (oracleEnv a) (topOff a) x → s9.proc.mm.mem.readByte x = s8.proc.mm.mem.readByte x := by
-    intro x hx
-    have x1 : a.stackBase.toNat + (a.stackDepth - 264) + 56 ≤ x.toNat := hx.1
-    have x2 : x.toNat < a.stackBase.toNat + (a.stackDepth - 264) + 216 := hx.2
-    have := P.top
-    refine hr'.frames x (by show a.stackBase.toNat + (p - 16) ≤ _; omega)
-      (by show _ < a.stackBase.toNat + (a.stackDepth + 8); omega) fun ht => ?_
-    have t1 : a.stackBase.toNat + (a.stackDepth + 8) + 56 ≤ x.toNat := ht.1
-    omega
-  have hm9 : ColdMem ver cfg prof a HL m s9 := ⟨LT.mapped, A.mem.serv.frame hr.pkru hchk (fun _ => rfl) rfl,
-    TablesHold.of_bytes A.entry.env A.ready.room A.mem.mapped LT.mapped rfl rfl hbytes A.mem.tables, hr.tramp A.mem.tramp⟩
-  obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL) P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
-    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) (pc' := pc) (md' := md) (rf' := payRf md rf) (cu' := payCu md cu)
-    (rd' := rd') ⟨L2.rbx, rfl, L2.rsi, L2.r8, L2.r9, L2.r15, L2.rdi⟩ A.retA hr rfl hm9
+  have hcall : ExecReach arch.profile s2 (fun s8 => ∃ g8,
+      CS a 0 (p + 40) true s (off tl) g8
+        (.w64 (.stk (p - 16)) (a.codeBase.add kr) :: coldF HL G R) s8 ∧
+      g8.rax = (coldAddr R b.toNat o).toBitVec ∧
+      g8.rcx = BitVec.ofNat 64 w.bytes.toNat ∧
+      g8.r11 = BitVec.ofNat 64 d.toNat ∧
+      LoopRegs a (p - 16) g8 pc md (payRf md rf) (payCu md cu) rd') := by
+    krun h2.mov64rr z rax r13 c1 => s3 h3
+    krun h3.addrr z rax rbp c2 => s4 h4
+    rw [h13, hbp, ← hva] at h4
+    krun h4.mov64rr z rdx rax c3 => s5 h5
+    krun h5.mov32ri z rcx _ c4 => s6 h6
+    krun h6.mov32ri z r14 _ c5 => s7 h7
+    have hw : w.bytes.toUInt32.toBitVec.setWidth 64 = BitVec.ofNat 64 w.bytes.toNat := by cases w <;> decide
+    rw [hw] at h7
+    krun h7.call z (off tl) (p - 16) (L2.rsp.trans (by rw [show p - 16 + 8 = p - 8 by omega]))
+      (Nat.zero_le _) (by omega) (coldF_low (by omega) hG) htl c6 => s8 h8
+    rw [hkr] at h8
+    exact ExecReach.refl ⟨_, h8, rfl, rfl, h11, L2.rbx, rfl, L2.rsi, L2.r8, L2.r9, L2.r15, L2.rdi⟩
+  refine X64Arch.OReach.trans (lift hcall) ?_
+  rintro s8 ⟨g8, h8, hrax8, hrcx8, h118, L8⟩
+  have A := h.atCall (w := w) (va := coldAddr R b.toNat o) P hE hGc h8 (fun _ hf _ => hf) hkin L8.rsp hrax8 hrcx8
+  refine X64Arch.OReach.trans (hT.run HL m s8 (p - 16) (topOff a) w.bytes.toNat _ (by omega)
+    A.entry A.ready h8.rip A.raxV A.loaded A.mem.mapped A.mem.serv) ?_
+  rintro s9 ⟨HL', res, hr, -, hflat, hserv', hm', htab', hout⟩
+  have LT := loadTranslated_of_out hm' hT.gaps hout
+  have hm9 : ColdMem ver cfg arch.profile a HL' m s9 :=
+    ⟨hm', hserv', htab' A.mem.tables, hr.tramp A.mem.tramp⟩
+  obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL') P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
+    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hflat hm9
   have z9 := P.runIn h9.env
   have h14 := C.inside 14 (by decide) (by decide)
   have h7' := C.inside 7 (by decide) (by decide)
   cases hv : m.loadWithCfg cfg w (coldAddr R b.toNat o) with
   | none =>
     have h0 := LT.fault hv
-    refine ExecReach.of_steps (((h9.run P).testJe_t z9 rax _ h14 c7 c8 (hrax.trans h0)).mono fun s10 h10' => ?_)
-    exact h9.of_cs P hG h10' h9.regs (coldF_regs HL G R) fun _ hf _ => hf
+    refine lift (ExecReach.of_steps (((h9.run P).testJe_t z9 rax _ h14 c7 c8 (hrax.trans h0)).mono fun s10 h10' => ?_))
+    exact ⟨HL', hflat, h9.of_cs P hG h10' h9.regs (coldF_regs HL' G R) fun _ hf _ => hf⟩
   | some v =>
     obtain ⟨hne, hperm, hval⟩ := LT.hit v hv
-    have z0 : RunIn prof a img 0 s9 := ⟨P.wf, h9.env, Nat.zero_le _⟩
-    refine ExecReach.trans (ExecReach.of_steps ((CS.start (lo := 0) (c := false) z0 h9.rip h9.held).testJe_f z0 rax _ h14 c7 c8
-      (by rw [hrax]; exact hne))) fun s10 hq => ?_
+    have z0 : RunIn arch.profile a img 0 s9 := ⟨P.wf, h9.env, Nat.zero_le _⟩
+    refine lift (ExecReach.trans (ExecReach.of_steps ((CS.start (lo := 0) (c := false) z0 h9.rip h9.held).testJe_f z0 rax _ h14 c7 c8
+      (by rw [hrax]; exact hne))) fun s10 hq => ?_)
     obtain ⟨h10', hsame⟩ := hq.widen (lo := 0) (hi := p + 40) (c := true)
     have hrd : readBytes s10.proc.mm.mem res w.bytes.toNat = readBytes s9.proc.mm.mem res w.bytes.toNat :=
       X64HostOracle.readBytes_congr fun i _ => hsame _
     refine ExecReach.step (h10'.loadGuest z9 w (res := res) (h10'.wrote.perm hperm) hrax c9) fun s11 h11' => ?_
     rw [hrd, hval] at h11'
     refine ExecReach.trans (ExecReach.of_steps (h11'.goto z9 h7' c10)) fun s12 h12 => ?_
-    have h11'' : s9.cpu.gpr.r11 = BitVec.ofNat 64 d.toNat := (hk Trjitt.Emit.X64Encoder.r11 (by decide)).trans h11
+    have h11'' : s9.cpu.gpr.r11 = BitVec.ofNat 64 d.toNat := (hk Trjitt.Emit.X64Encoder.r11 (by decide)).trans h118
     refine (finish_run z9 rfl C.next hd h12 ⟨h9.regs.rbx, h9.regs.rsp, h9.regs.rsi, h9.regs.r8, h9.regs.r9, h9.regs.r15,
-      h9.regs.rdi⟩ h11'' rfl (coldF_regs HL G R)).mono fun s13 h13' => h9.of_next P hG h13'
+      h9.regs.rdi⟩ h11'' rfl (coldF_regs HL' G R)).mono fun s13 h13' => ⟨HL', hflat, h9.of_next P hG h13'⟩
 
 #trjitt_verify_axioms Cold.back
 #trjitt_verify_axioms load_step

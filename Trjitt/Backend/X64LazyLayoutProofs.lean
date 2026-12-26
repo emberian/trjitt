@@ -660,7 +660,8 @@ def rtMemHelpers : EmitState :=
   let st := ((rtExits ir owner callback table).markTargetHere rtT.refreshWinTables).withCb fun b =>
     emitRet (emitX64InitRegionTables ir.version ir.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi)
   let st := (st.markTargetHere rtT.translateLoad).withCb fun b =>
-    emitX64TranslateHelper ir.version ir.cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none
+    emitX64TranslateHelper ir.version ir.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
+      (some rtT.refreshWinTables)
   let st := (st.markTargetHere rtT.translateStore).withCb fun b =>
     emitX64TranslateHelper ir.version ir.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
       (some rtT.refreshWinTables)

@@ -42,16 +42,23 @@ TRJITT_REGION_INLINE uint8_t *trjitt_region_at(TrjittNativeCtx *c, uint32_t *hin
     uint64_t at = *hint;
     if (at >= count || va < table[at].vm_addr || va - table[at].vm_addr >= table[at].len) {
         uint32_t *guess = &c->region_guess[(va >> TRJITT_REGION_GUESS_SHIFT) % TRJITT_REGION_GUESS_COUNT];
-        at = *guess;
-        if (at >= count || va - table[at].vm_addr >= table[at].len) {
-            /* Last entry that starts at or below `va`. */
-            at = 0;
-            for (uint64_t size = count; size > 1;) {
-                uint64_t half = size / 2;
-                at = table[at + half].vm_addr <= va ? at + half : at;
-                size -= half;
+        uint32_t gw = *guess;
+        at = gw & 0xFFFFU;
+        if (at >= count || va < table[at].vm_addr || va - table[at].vm_addr >= table[at].len) {
+            uint64_t at1 = gw >> 16;
+            if (at1 < count && va >= table[at1].vm_addr && va - table[at1].vm_addr < table[at1].len) {
+                at = at1;
+                *guess = (gw << 16) | (gw >> 16);
+            } else {
+                /* Last entry that starts at or below `va`. */
+                at = 0;
+                for (uint64_t size = count; size > 1;) {
+                    uint64_t half = size / 2;
+                    at = table[at + half].vm_addr <= va ? at + half : at;
+                    size -= half;
+                }
+                if (at < 65536ULL) *guess = (gw << 16) | (uint32_t)at;
             }
-            *guess = (uint32_t)at;
         }
         *hint = (uint32_t)at;
     }

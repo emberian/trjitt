@@ -181,12 +181,35 @@ theorem lookCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int3
   adj := hi _ _ c.adj
   hpop := hi _ _ c.hpop
 
+theorem addChunkCode_imp {P Q : Nat → List Byte → Prop} {D : Nat} (hi : ∀ k bs, P k bs → Q k bs) :
+    ∀ (cs : List Int32) (C : Nat), X64StoreFault.AddChunkCode P D cs C →
+      X64StoreFault.AddChunkCode Q D cs C
+  | [], _, h => h
+  | _ :: cs, _, ⟨h1, h2⟩ => ⟨hi _ _ h1, addChunkCode_imp hi cs _ h2⟩
+
+theorem probeLookCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {span : UInt32}
+    {A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
+    (c : X64StoreFault.ProbeLookCode P w o d span A B D F M) :
+    X64StoreFault.ProbeLookCode Q w o d span A B D F M where
+  push := hi _ _ c.push
+  mov := hi _ _ c.mov
+  shr := hi _ _ c.shr
+  cmpT := hi _ _ c.cmpT
+  ja1 := c.ja1.imp hi
+  lo32 := hi _ _ c.lo32
+  shl := hi _ _ c.shl
+  chunk := addChunkCode_imp hi _ _ c.chunk
+  ent := hi _ _ c.ent
+  cmpL := hi _ _ c.cmpL
+  ja2 := c.ja2.imp hi
+  adj := hi _ _ c.adj
+  hpop := hi _ _ c.hpop
+
 theorem probeCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {wr : Bool} {span : UInt32}
     {T A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
     (c : X64StoreFault.ProbeCode P w o d wr span T A B D F M) :
     X64StoreFault.ProbeCode Q w o d wr span T A B D F M where
-  look := lookCode_imp hi c.look
-  htest := hi _ _ c.htest
+  look := probeLookCode_imp hi c.look
   hret := hi _ _ c.hret
   tries := c.tries.imp fun k bs h => hi _ _ h
   miss := missCode_imp hi c.miss
@@ -382,7 +405,7 @@ theorem ProbeBound.tidLe {prof : Profile} (hP : ProbeBound prof ver env cb bs of
     offs[tid.toNat]!.toNat ≤ cb.bytes.size := by
   have h2 : X64DriverWalk.Grew bs (probeStub bs (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable)
       g.span miss res g.writable) := by
-    unfold probeStub probeTry missPart probeHead hitPart lookStub foundPart rowPart tagPart; infer_instance
+    unfold probeStub probeTry missPart probeHead hitPart probeLookStub foundPart probeCmpTblPart probeLoShlPart tagPart; infer_instance
   have h3 := h2.le
   have h4 := hP.ext.bytes.1
   rw [hP.tidAt]

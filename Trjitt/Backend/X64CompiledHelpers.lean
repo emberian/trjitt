@@ -108,6 +108,92 @@ theorem storeAt_of_items {img : ByteArray} {land : UInt32 → Nat} {off : Nat} {
       have := h4.2 j (by rw [l2]; omega)
       rw [show o + (571 + j) = o + 566 + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
 
+/-- The `translateLoad` label: the fast path, then the helper up to its refresh call, the call, and
+    the rest of the helper. -/
+def loadItems (lower : Bool) (refTgt : UInt32) : List Item :=
+  let cOff := loadExtOff lower + 480
+  [.ins (asBytes (extFastBytes false)), .ins (asBytes ((loadHelperBytes lower).take cOff)),
+    .rel [0xE8#8] refTgt, .ins (asBytes ((loadHelperBytes lower).drop (cOff + 5)))]
+
+theorem loadHelperBytes_split (lower : Bool) :
+    loadHelperBytes lower =
+      (loadHelperBytes lower).take (loadExtOff lower + 480) ++
+        ([0xE8, 0, 0, 0, 0] ++ (loadHelperBytes lower).drop (loadExtOff lower + 485)) := by
+  cases lower <;> decide +kernel
+
+theorem loadTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
+    (hgap : cfg.enableStackFrameGaps = false) :
+    X64OpSimCall.Emits b
+      (emitX64TranslateHelper ver cfg false (emitX64ExtFast false b (frameOffCtx + 16)) (some refTgt))
+      (loadItems ver.lowerRodataVaddr refTgt) := by
+  have he : emitX64ExtFast false b (frameOffCtx + 16) = _ := extFast_eq false b
+  have h1 : (emitX64ExtFast false b (frameOffCtx + 16)).bytes =
+      CodeBuf.pushBytes b.bytes (extFastBytes false) := by rw [he]
+  have h2 : (emitX64ExtFast false b (frameOffCtx + 16)).fixups = b.fixups := by
+    rw [he]; generalize CodeBuf.pushBytes b.bytes (extFastBytes false) = x; rfl
+  constructor
+  · rw [loadHelper_bytes ver cfg _ refTgt hgap, h1, ← CodeBuf.pushBytes_append]
+    refine congrArg _ ?_
+    show extFastBytes false ++ loadHelperBytes ver.lowerRodataVaddr = _
+    simp only [rawItems, loadItems, List.flatMap_cons, List.flatMap_nil, rawItem, asBytes_map,
+      List.append_nil]
+    conv => lhs; rw [loadHelperBytes_split ver.lowerRodataVaddr]
+    rfl
+  · rw [loadHelper_fixups ver cfg _ refTgt hgap, h2, h1, CodeBuf.pushBytes_size, Array.toList_push]
+    have l : ((loadHelperBytes ver.lowerRodataVaddr).take
+        (loadExtOff ver.lowerRodataVaddr + 480)).length =
+        loadExtOff ver.lowerRodataVaddr + 480 := by
+      cases ver.lowerRodataVaddr <;> decide +kernel
+    simp only [loadItems, relocs, asBytes_length, l, List.length_cons, List.length_nil,
+      loadHelperCallSlot]
+    rw [show b.bytes.size + (extFastBytes false).length +
+        (loadExtOff ver.lowerRodataVaddr + 480) + (0 + 1) =
+      b.bytes.size + (extFastBytes false).length +
+        (loadExtOff ver.lowerRodataVaddr + 481) by omega]
+
+/-- The items in an image place the fast path and the load helper, the refresh call resolved. -/
+theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat} {off : Nat}
+    {refTgt : UInt32} (h : ItemsAt img land off (loadItems lower refTgt)) :
+    LoadTargetAt lower img off
+      (rel32Disp (off + (extFastBytes false).length + (loadExtOff lower + 485)) (land refTgt)) := by
+  have l1 : ((loadHelperBytes lower).take (loadExtOff lower + 480)).length =
+      loadExtOff lower + 480 := by cases lower <;> decide +kernel
+  have l2 : ((loadHelperBytes lower).drop (loadExtOff lower + 485)).length = 57 := by
+    cases lower <;> decide +kernel
+  simp only [loadItems, ItemsAt, asBytes_map, asBytes_length, l1, List.length_cons,
+    List.length_nil, and_true] at h
+  obtain ⟨h1, h2, h3, h4⟩ := h
+  refine ⟨h1, ?_⟩
+  generalize off + (extFastBytes false).length = o at h2 h3 h4 ⊢
+  have e3 : (([0xE8#8] ++ le32i
+      (rel32Disp (o + (loadExtOff lower + 480) + (0 + 1) + 4) (land refTgt))) : List Byte).map
+      byteToU8 =
+      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + (loadExtOff lower + 485)) (land refTgt)) := by
+    rw [List.map_append, le32i_map_byteToU8_eq]
+    rw [show o + (loadExtOff lower + 480) + (0 + 1) + 4 = o + (loadExtOff lower + 485) by omega]
+    rfl
+  rw [e3] at h3
+  obtain ⟨c1, c2⟩ := X64StoreFault.sliceAt_append h3
+  have hl := loadHelperBytes_length lower
+  have b4 := h4.1
+  rw [l2] at b4
+  refine ⟨by rw [hl]; omega, fun k hk hs => ?_, c2⟩
+  rw [hl] at hk
+  unfold loadHelperCallSlot at hs
+  rcases Nat.lt_or_ge k (loadExtOff lower + 480) with h | h
+  · rw [h2.2 k (by rw [l1]; exact h), List.getElem_take]
+  · rcases Nat.eq_or_lt_of_le h with rfl | h
+    · have := c1.2 0 (by decide)
+      rw [Nat.add_zero] at this
+      rw [this]
+      cases lower
+      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes false)[loadExtOff false + 480]'(by decide +kernel))
+      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes true)[loadExtOff true + 480]'(by decide +kernel))
+    · obtain ⟨j, rfl⟩ : ∃ j, k = loadExtOff lower + 485 + j := ⟨k - (loadExtOff lower + 485), by omega⟩
+      have := h4.2 j (by rw [l2]; omega)
+      rw [show o + (loadExtOff lower + 485 + j) =
+        o + (loadExtOff lower + 480) + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
+
 /-! ## Both labels, for every entry state -/
 
 /-- A call that returns after the fast path fell through returns to the caller of the label. -/
@@ -172,14 +258,57 @@ theorem callbackReady_of_fall {feat : Features} {env : HostEnv} {hi top off' wid
     unfold FastW StackBelow
     omega
 
-/-- **The `translateLoad` label** wherever its code lies. -/
-theorem loadsAt_of_placed {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {img : ByteArray}
-    {T : Nat} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
-    (hat : LoadTargetAt ver.lowerRodataVaddr img T) : LoadsAt prof ver cfg env img T := by
-  intro HL m s hi top w addr hE _ hrip hrax hload hm
-  refine (load_target_translate prof ver cfg env HL m s img T hi w addr hcfg hload hlen hat hE hrip hrax hm).mono ?_
-  rintro s' ⟨res, h1, h2, h3, h4⟩
-  exact ⟨res, h1 top, h2, h3, h4⟩
+/-- **The `translateLoad` label** wherever its code and the refresh helper lie. -/
+theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver a.profile env sys} {cfg : AgaveConfig} {img : ByteArray} {T R : Nat}
+    {bRef : CodeBuf} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
+    (hsz : img.size < 2 ^ 31)
+    (hat : LoadTargetAt ver.lowerRodataVaddr img T
+      (rel32Disp (T + (extFastBytes false).length + (loadExtOff ver.lowerRodataVaddr + 485)) R))
+    (hR : R < img.size)
+    (hem : EmittedAt bRef (emitRet (emitX64InitRegionTables ver cfg bRef rdi frameOffRoWinTbl
+      frameOffWrWinTbl rsi)) img R) : LoadsAt a H cfg img T := by
+  refine ⟨hcfg, ?_, ?_⟩
+  · intro HL m s hi top w addr v hl hE _ hrip hrax hload hm
+    refine (load_target_translate_hit a.profile ver cfg env HL m s img T hi _ w addr hl hcfg hload
+      hlen hat hE hrip hrax hm).mono ?_
+    rintro s' ⟨res, h1, h2, h3, h4⟩
+    exact ⟨res, h1 top, h2, h3, h4⟩
+  · intro HL m s hi top width addr h232 hE hC hrip hrax hload hm hserv
+    refine X64Arch.OReach.trans (oreach_of_exec (load_prefix a.profile ver env HL m s img T hi
+      width addr hload hlen hat.1 hE hrip hrax hm)) ?_
+    rintro s1 (⟨res, h1, hvec, hchk, hm', hout⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
+    · have hret := h1 top
+      refine X64Arch.OReach.refl ⟨HL, res, hret, fun x => xmmLo_of_vec hvec x, rfl,
+        hserv.frame hret.pkru hchk (fun _ => rfl) rfl, hm', fun htab =>
+          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, hout⟩
+      have h1' := (h1 env.stack.len).frames x
+      have := hC.below
+      have := hC.room
+      unfold TableBytes at hx h1'
+      exact h1' (by omega) (by omega) (by omega)
+    · have hb := hat.2.bound
+      rw [loadHelperBytes_length] at hb
+      have hserv1 : HL.Servable a.profile.feat env m s1 :=
+        hserv.frame hpk hchk (fun _ => rfl) rfl
+      have htab1 : TablesHold ver cfg env top s.proc.mm.mem →
+          TablesHold ver cfg env top s1.proc.mm.mem := fun htab =>
+        TablesHold.of_bytes hE.env hC.room hm hm1 rfl rfl (fun x hx => hf.frame.read x (by
+          have := hC.below
+          have := hC.room
+          have hc := hE.env.ctx_stack
+          unfold HostSpan.disjoint HostEnv.ctxSpan at hc
+          dsimp only at hc
+          unfold TableBytes at hx
+          unfold FastW StackBelow
+          omega)) htab
+      refine X64Arch.OReach.mono (load_helper_host a H cfg HL m s1 img bRef _ R hi top width _ addr
+        hload1 hlen hat.2 hem (X64SlowExec.relDisp_add _ (by omega) (by omega)) h232 hE1
+        (callbackReady_of_fall hf hE hC) hf.rip (by rw [hf.gpr]; exact hrax) hm1 hserv1) ?_
+      rintro s' ⟨HL', res, r1, rxmm, rflat, rserv, rm, rtab, rout⟩
+      exact ⟨HL', res, returned_of_fall hf hE r1,
+        fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rflat, rserv, rm,
+        fun htab => rtab (htab1 htab), rout⟩
 
 /-- **The `translateStore` label** wherever its code and the refresh helper lie. -/
 theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -224,12 +353,6 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
 
 /-! ## In a compiled program -/
 
-theorem loadTarget_fixups (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    (hgap : cfg.enableStackFrameGaps = false) : (emitLoadTarget ver cfg b).fixups = b.fixups := by
-  rw [emitLoadTarget_eq ver cfg b hgap]
-  generalize CodeBuf.pushBytes b.bytes _ = x
-  rfl
-
 /-- The window-table refresh records no fixup. -/
 theorem refresh_fixups (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (c t : X64Reg) (ro wr : Int32) :
     (emitRet (emitX64InitRegionTables ver cfg b c ro wr t)).fixups = b.fixups := by
@@ -267,23 +390,6 @@ section Compiled
 
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv}
 
-/-- **Every compiled program translates its loads.** -/
-theorem compiled_loadsAt (h : DriverFits ir plan) (prof : Profile) (hgap : plan.cfg.enableStackFrameGaps = false)
-    (hlen : (compileX64 ir plan).code.size ≤ env.code.len) :
-    LoadsAt prof ir.version plan.cfg env (compileX64 ir plan).code (finalAt ir plan (ir.numSlots + 1)) := by
-  have L := compiled_translateLoad h
-  refine loadsAt_of_placed hgap hlen (LoadTargetAt.of_emittedAt (cfg := plan.cfg) (b := (sRefresh ir (drvInp plan)).cb)
-    hgap ?_)
-  have hsz : (sRefresh ir (drvInp plan)).cb.bytes.size ≤
-      (emitLoadTarget ir.version plan.cfg (sRefresh ir (drvInp plan)).cb).bytes.size := by
-    rw [emitLoadTarget_eq _ _ _ hgap, CodeBuf.pushBytes_size]; omega
-  have E := (emittedAt_final (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable L.wf
-    (b' := emitLoadTarget ir.version plan.cfg (sRefresh ir (drvInp plan)).cb)
-    (loadTarget_fixups _ _ _ hgap) hsz L.ext (wf_compiled h)).1
-  unfold finalAt
-  rw [L.offset]
-  exact E
-
 /-- The window-table refresh of a compiled program. -/
 theorem compiled_refresh_emitted (h : DriverFits ir plan) :
     EmittedAt (sOocPure ir (drvInp plan)).cb
@@ -296,6 +402,27 @@ theorem compiled_refresh_emitted (h : DriverFits ir plan) :
   rw [L.offset]
   exact (emittedAt_final (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable L.wf (refresh_fixups _ _ _ _ _ _ _)
     (by rw [hb, CodeBuf.pushBytes_size]; omega) L.ext (wf_compiled h)).1
+
+/-- **Every compiled program translates its loads**, the lazy-read callback and the relocated call of
+    the window-table refresh included. -/
+theorem compiled_loadsAt (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHandler}
+    {H : HostCallContract ir.version a.profile env sys}
+    (hgap : plan.cfg.enableStackFrameGaps = false)
+    (hlen : (compileX64 ir plan).code.size ≤ env.code.len)
+    (hsz : (compileX64 ir plan).code.size < 2 ^ 31) :
+    LoadsAt a H plan.cfg (compileX64 ir plan).code (finalAt ir plan (ir.numSlots + 1)) := by
+  have hitems := X64OpSimCall.Emits.at_label h (compiled_translateLoad h)
+    (loadTarget_emits _ _ _ _ hgap) fun opc t hm => by
+      simp only [loadItems, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq, false_or,
+        Item.rel.injEq] at hm
+      rw [hm.2]
+      exact (X64OpSimCall.fixedId_lt h (by decide)).2
+  have hat := loadAt_of_items hitems
+  have e : land ir plan (drvTargets ir (drvInp plan)).refreshWinTables =
+      finalAt ir plan (ir.numSlots + 18) :=
+    land_fixed h (k := 18) (by decide)
+  rw [e] at hat
+  exact loadsAt_of_placed hgap hlen hsz hat (compiled_refresh h).inside (compiled_refresh_emitted h)
 
 /-- **Every compiled program translates its stores**, the copy-on-write callback and the relocated call of the
     window-table refresh included, on every host that serves store faults. -/
@@ -337,7 +464,7 @@ theorem compiled_imageOk (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHa
     fun hk L => by
       rw [fixed_toNat ir (drvInp plan) (fixedIds_lt h) hk]
       exact ⟨L.lt, L.valid.1, L.inside⟩
-  have hl := compiled_loadsAt (env := env) h a.profile (hcfg ▸ hgap) hlen
+  have hl := compiled_loadsAt (H := H) h (hcfg ▸ hgap) hlen hsz
   have hs := compiled_storesAt h hS (hcfg ▸ hgap) hlen hsz
   rw [hcfg, ← land_fixed h (by decide)] at hl hs
   exact

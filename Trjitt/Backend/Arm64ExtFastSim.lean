@@ -36,11 +36,11 @@ def fastExtra (writable : Bool) : Nat := if writable then 4 else 0
 
 /-- Leave for the helper without a table; save two registers; leave below the first entry. -/
 def fastHead (x : Nat) : List (BitVec 32) :=
-  [encodeLdr64 xTmp3 xCtx 34#12, encodeCbz64 xTmp3 (BitVec.ofNat 19 (52 + x)),
-   encodeLdr64 xTmp3 xCtx 33#12, encodeCbz64 xTmp3 (BitVec.ofNat 19 (50 + x)),
+  [encodeLdr64 xTmp3 xCtx 34#12, encodeCbz64 xTmp3 (BitVec.ofNat 19 (56 + x)),
+   encodeLdr64 xTmp3 xCtx 33#12, encodeCbz64 xTmp3 (BitVec.ofNat 19 (54 + x)),
    encodeStp64Pre xCallDepth xFrameTop 31#5 (BitVec.ofInt 7 (-4)),
    encodeLdr64 xCallDepth xTmp3 0#12, encodeCmpReg64 xTmp1 xCallDepth,
-   encodeBcond Cond.cc (BitVec.ofNat 19 (45 + x)), encodeStp64Signed xWin0 xWin1 31#5 2#7]
+   encodeBcond Cond.cc (BitVec.ofNat 19 (49 + x)), encodeStp64Signed xWin0 xWin1 31#5 2#7]
 
 /-- Load an entry's bounds and compare them with the access. -/
 def checkWords (rn : BitVec 5) (d1 d2 : Nat) : List (BitVec 32) :=
@@ -48,15 +48,15 @@ def checkWords (rn : BitVec 5) (d1 d2 : Nat) : List (BitVec 32) :=
    encodeBcond Cond.cc (BitVec.ofNat 19 d1), encodeSubsReg64 xWin1 xWin1 xWin0,
    encodeBcond Cond.cc (BitVec.ofNat 19 d2), encodeCmpReg64 xWin1 xTmp2]
 
-/-- The guessed entry. -/
+/-- The secondary guessed entry (`row1 = word >> 16` at `+0x11A`). -/
 def hintWords (writable : Bool) : List (BitVec 32) :=
   [encodeUbfx64 xCallDepth xTmp1 13 9, encodeAddReg64 xCallDepth xCtx xCallDepth 0#2 2#6,
-   encodeLdr32 xCallDepth xCallDepth 70#12, encodeLdr64 xFrameTop xCtx 34#12, encodeCmpReg64 xCallDepth xFrameTop,
+   encodeLdrh xCallDepth xCallDepth 141#12, encodeLdr64 xFrameTop xCtx 34#12, encodeCmpReg64 xCallDepth xFrameTop,
    encodeBcond Cond.cs (BitVec.ofNat 19 (9 + fastExtra writable)), encodeAddReg64 xCallDepth xTmp3 xCallDepth 0#2 5#6] ++
   (checkWords xCallDepth (5 + fastExtra writable) (3 + fastExtra writable) ++ (if writable then
     [encodeBcond Cond.cc 5#19, encodeLdr32 xWin1 xCallDepth 6#12, encodeUbfx64 xWin1 xWin1 0 2,
-     Arm64Emit.encodeCmpImm64 xWin1 1#12, encodeBcond Cond.eq 28#19]
-    else [encodeBcond Cond.cs 24#19]))
+     Arm64Emit.encodeCmpImm64 xWin1 1#12, encodeBcond Cond.eq 32#19]
+    else [encodeBcond Cond.cs 28#19]))
 
 /-- One round of the binary search. -/
 def searchLoop : List (BitVec 32) :=
@@ -65,12 +65,14 @@ def searchLoop : List (BitVec 32) :=
    encodeAddReg64 xWin0 xTmp3 xWin1 0#2 5#6, encodeLdr64 xWin0 xWin0 0#12, encodeCmpReg64 xTmp1 xWin0,
    encodeCsel64 xCallDepth xWin1 xCallDepth Cond.cs, encodeB (BitVec.ofInt 26 (-9))]
 
-/-- The entry the search ends at; a hit is remembered. -/
+/-- The entry the search ends at; a hit `< 65536` shifts `old_row0` into `row1` and writes `(old_row0 << 16) | found`. -/
 def foundWords (x : Nat) : List (BitVec 32) :=
-  encodeAddReg64 xFrameTop xTmp3 xCallDepth 0#2 5#6 :: (checkWords xFrameTop (14 + x) (12 + x) ++
-    [encodeBcond Cond.cc (BitVec.ofNat 19 (10 + x)), encodeUbfx64 xWin1 xTmp1 13 9,
-     encodeAddReg64 xWin1 xCtx xWin1 0#2 2#6, encodeStr32 xCallDepth xWin1 70#12,
-     encodeMovReg64 xCallDepth xFrameTop])
+  encodeAddReg64 xFrameTop xTmp3 xCallDepth 0#2 5#6 :: (checkWords xFrameTop (18 + x) (16 + x) ++
+    [encodeBcond Cond.cc (BitVec.ofNat 19 (14 + x)),
+     encodeLsrImm64 xTmp3 xCallDepth 16#6, encodeCbnz64 xTmp3 6#19,
+     encodeUbfx64 xWin1 xTmp1 13 9, encodeAddReg64 xWin1 xCtx xWin1 0#2 2#6,
+     encodeLdr32 xTmp3 xWin1 70#12, encodeAddReg64 xTmp3 xCallDepth xTmp3 0#2 16#6,
+     encodeStr32 xTmp3 xWin1 70#12, encodeMovReg64 xCallDepth xFrameTop])
 
 /-- A store wants a writable entry with no pending copy. -/
 def flagWords : List (BitVec 32) :=
@@ -461,9 +463,9 @@ theorem LookCall.parts (C : LookCall ver env L m writable base j s) :
     HasWords base (j + fastExtra writable + 23) s [encodeMovz64 xCallDepth 0#16 0#2] ∧
     HasWords base (j + fastExtra writable + 24) s searchLoop ∧
     HasWords base (j + fastExtra writable + 34) s (foundWords (fastExtra writable)) ∧
-    HasWords base (j + fastExtra writable + 46) s (if writable then flagWords else []) ∧
-    HasWords base (j + fastExtra writable + 46 + fastExtra writable) s hitWords ∧
-    HasWords base (j + fastExtra writable + 51 + fastExtra writable) s outWords := by
+    HasWords base (j + fastExtra writable + 50) s (if writable then flagWords else []) ∧
+    HasWords base (j + fastExtra writable + 50 + fastExtra writable) s hitWords ∧
+    HasWords base (j + fastExtra writable + 55 + fastExtra writable) s outWords := by
   obtain ⟨w0, hw⟩ := C.words.append
   obtain ⟨w1, hw⟩ := hw.append
   obtain ⟨w2, hw⟩ := hw.append
@@ -480,17 +482,17 @@ theorem LookCall.keep (C : LookCall ver env L m writable base j s) (h : Quieted 
 
 /-- From the pop of `x19` and `x20`. -/
 theorem lowOut (C : LookCall ver env L m writable base j s) (h : Low s (r (.GPR xTmp1) s) u)
-    (hpc : r .PC u = wordAddr base (j + fastExtra writable + 52 + fastExtra writable)) : LookedOn writable base j s u := by
+    (hpc : r .PC u = wordAddr base (j + fastExtra writable + 56 + fastExtra writable)) : LookedOn writable base j s u := by
   obtain ⟨-, -, -, -, -, -, -, w⟩ := C.parts
   obtain ⟨t, st, p, hp⟩ := h.pop hpc C.align
-    (by have := w 1 (by decide); rwa [show j + fastExtra writable + 51 + fastExtra writable + 1 = j + fastExtra writable + 52 + fastExtra writable by omega] at this)
+    (by have := w 1 (by decide); rwa [show j + fastExtra writable + 55 + fastExtra writable + 1 = j + fastExtra writable + 56 + fastExtra writable by omega] at this)
   refine ⟨1, t, .succ st (.zero _), p.trans ?_, hp⟩
   congr 1
   cases writable <;> rfl
 
 /-- From the first pop. -/
 theorem midsOut (C : LookCall ver env L m writable base j s) (h : Mids s u) (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s)
-    (hpc : r .PC u = wordAddr base (j + fastExtra writable + 51 + fastExtra writable)) : LookedOn writable base j s u := by
+    (hpc : r .PC u = wordAddr base (j + fastExtra writable + 55 + fastExtra writable)) : LookedOn writable base j s u := by
   obtain ⟨-, -, -, -, -, -, -, w⟩ := C.parts
   obtain ⟨t, st, p, hl⟩ := h.window hpc C.align (w 0 (by decide))
   rw [h1] at hl
@@ -529,7 +531,7 @@ theorem flagTest (base : BitVec 64) (i : Nat) (u : ArmState) (hpc : r .PC u = wo
 
 /-- **An entry that serves the access**: its address in `x19`, the offset in `x16`. -/
 theorem atTake (C : LookCall ver env L m writable base j s) (h : Mids s u)
-    (hpc : r .PC u = wordAddr base (j + fastExtra writable + 46 + fastExtra writable))
+    (hpc : r .PC u = wordAddr base (j + fastExtra writable + 50 + fastExtra writable))
     {i : Nat} (hi : i < L.count)
     (hx : r (.GPR xCallDepth) u = L.extPtr + BitVec.ofNat 64 (32 * i))
     (ho : r (.GPR xWin0) u = r (.GPR xTmp1) s - (L.ext i).vmAddr)
@@ -537,13 +539,13 @@ theorem atTake (C : LookCall ver env L m writable base j s) (h : Mids s u)
     (hf : writable = true → (L.ext i).flags &&& 3 = 1) : FastHit L m writable s u := by
   obtain ⟨-, -, -, -, -, -, wh, -⟩ := C.parts
   obtain ⟨he, -⟩ := entry_of_mapped (C.keep h.mem) hi
-  have wh : HasWords base (j + fastExtra writable + 46 + fastExtra writable) u hitWords := fun k hk => fetch_prog h.program (wh k hk)
-  obtain ⟨t1, c1, g1, _, e1⟩ := (Cur.start hpc h.err).step (j := j + fastExtra writable + 46 + fastExtra writable + 1)
-    (stepSpec_ldr64 _ (wordAddr base (j + fastExtra writable + 46 + fastExtra writable)) xWin1 xCallDepth 2#12 (by decide) (by decide))
+  have wh : HasWords base (j + fastExtra writable + 50 + fastExtra writable) u hitWords := fun k hk => fetch_prog h.program (wh k hk)
+  obtain ⟨t1, c1, g1, _, e1⟩ := (Cur.start hpc h.err).step (j := j + fastExtra writable + 50 + fastExtra writable + 1)
+    (stepSpec_ldr64 _ (wordAddr base (j + fastExtra writable + 50 + fastExtra writable)) xWin1 xCallDepth 2#12 (by decide) (by decide))
     ⟨hpc, wh 0 (by decide)⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   rw [hx, show (BitVec.zeroExtend 64 2#12 <<< 3 : BitVec 64) = 16#64 by decide, he.host] at e1
-  obtain ⟨t2, c2, g2, _, e2⟩ := c1.step (j := j + fastExtra writable + 46 + fastExtra writable + 2)
-    (stepSpec_addReg64 _ (wordAddr base (j + fastExtra writable + 46 + fastExtra writable + 1)) xTmp1 xWin1 xWin0 (by decide) (by decide) (by decide))
+  obtain ⟨t2, c2, g2, _, e2⟩ := c1.step (j := j + fastExtra writable + 50 + fastExtra writable + 2)
+    (stepSpec_addReg64 _ (wordAddr base (j + fastExtra writable + 50 + fastExtra writable + 1)) xTmp1 xWin1 xWin0 (by decide) (by decide) (by decide))
     ⟨c1.pc, c1.fetch (wh 1 (by decide))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   rw [e1, c1.frame.gpr xWin0 (by decide), ho] at e2
   have h2 := h.run c2 (by decide)
@@ -551,7 +553,7 @@ theorem atTake (C : LookCall ver env L m writable base j s) (h : Mids s u)
   obtain ⟨t3, r3, p3, l3⟩ := h2.window c2.pc C.align (fetch_prog h.program.symm (wh 2 (by decide)))
   rw [e2] at l3
   obtain ⟨t4, r4, p4, l4⟩ := l3.pop p3 C.align (fetch_prog h.program.symm (wh 3 (by decide)))
-  obtain ⟨f5, p5⟩ := (stepSpec_ret defaultZoneMap (wordAddr base (j + fastExtra writable + 46 + fastExtra writable + 2 + 1 + 1)) 30#5).sound t4 l4.err
+  obtain ⟨f5, p5⟩ := (stepSpec_ret defaultZoneMap (wordAddr base (j + fastExtra writable + 50 + fastExtra writable + 2 + 1 + 1)) 30#5).sound t4 l4.err
     ⟨p4, fetch_prog (l4.program.trans h.program.symm) (wh 4 (by decide))⟩
   have r5 := stepN_arm64HostMachine_of_runSteps 1 t4
   generalize runSteps stepi_arm64_ext 1 t4 = t5 at f5 p5 r5
@@ -561,7 +563,7 @@ theorem atTake (C : LookCall ver env L m writable base j s) (h : Mids s u)
     fun a h1 h2 => (congrFun f5.mem_eq_of_pure a).trans (l4.mem a h1 h2)⟩
 
 /-- **An entry that holds the access**: its address in `x19`, the offset in `x16`. -/
-theorem atHit (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + fastExtra writable + 46))
+theorem atHit (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc : r .PC u = wordAddr base (j + fastExtra writable + 50))
     (h1 : r (.GPR xTmp1) u = r (.GPR xTmp1) s) {i : Nat} (hi : i < L.count)
     (hx : r (.GPR xCallDepth) u = L.extPtr + BitVec.ofNat 64 (32 * i))
     (ho : r (.GPR xWin0) u = r (.GPR xTmp1) s - (L.ext i).vmAddr)
@@ -570,22 +572,22 @@ theorem atHit (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc :
   obtain ⟨-, -, -, -, -, wf, -, -⟩ := C.parts
   obtain ⟨he, hfl⟩ := entry_of_mapped (C.keep h.mem) hi
   -- the permission check of a store
-  have flags : (∃ t, Cur base (regBit 17 ||| flagsBit) u (j + fastExtra writable + 51 + fastExtra writable) t) ∨
+  have flags : (∃ t, Cur base (regBit 17 ||| flagsBit) u (j + fastExtra writable + 55 + fastExtra writable) t) ∨
       ((writable = true → (L.ext i).flags &&& 3 = 1) ∧
-        ∃ t, Cur base (regBit 17 ||| flagsBit) u (j + fastExtra writable + 46 + fastExtra writable) t) := by
+        ∃ t, Cur base (regBit 17 ||| flagsBit) u (j + fastExtra writable + 50 + fastExtra writable) t) := by
     cases writable
     · exact .inr ⟨fun h => absurd h (by decide), u, (Cur.start hpc h.err).widen (by decide)⟩
     simp only [↓reduceIte] at wf
-    have wf : HasWords base (j + fastExtra true + 46) u flagWords := fun k hk => fetch_prog h.program (wf k hk)
-    obtain ⟨t3, c3, -, z3⟩ := flagTest base (j + fastExtra true + 46) u hpc h.err (wf 0 (by decide)) (wf 1 (by decide)) (wf 2 (by decide))
+    have wf : HasWords base (j + fastExtra true + 50) u flagWords := fun k hk => fetch_prog h.program (wf k hk)
+    obtain ⟨t3, c3, -, z3⟩ := flagTest base (j + fastExtra true + 50) u hpc h.err (wf 0 (by decide)) (wf 1 (by decide)) (wf 2 (by decide))
       (fl := (L.ext i).flags) (by rw [hx]; exact hfl)
-    have j3 := stepSpec_bcond defaultZoneMap (wordAddr base (j + fastExtra true + 49)) Cond.ne 6#19
+    have j3 := stepSpec_bcond defaultZoneMap (wordAddr base (j + fastExtra true + 53)) Cond.ne 6#19
     by_cases hf : (L.ext i).flags &&& 3 = 1
-    · obtain ⟨t4, c4, _⟩ := c3.step (j := j + fastExtra true + 50) j3 ⟨c3.pc, c3.fetch (wf 3 (by decide))⟩ (fun u hu => by
+    · obtain ⟨t4, c4, _⟩ := c3.step (j := j + fastExtra true + 54) j3 ⟨c3.pc, c3.fetch (wf 3 (by decide))⟩ (fun u hu => by
         rw [hu, z3, decide_eq_true hf]; exact wordAddr_succ _ _)
       exact .inr ⟨fun _ => hf, t4, c4.widen (by decide)⟩
-    · obtain ⟨t4, c4, _⟩ := c3.step (j := j + fastExtra true + 55) j3 ⟨c3.pc, c3.fetch (wf 3 (by decide))⟩ (fun u hu => by
-        rw [hu, z3, decide_eq_false hf]; exact branch19 base (j + fastExtra true + 49) 6 (by decide))
+    · obtain ⟨t4, c4, _⟩ := c3.step (j := j + fastExtra true + 59) j3 ⟨c3.pc, c3.fetch (wf 3 (by decide))⟩ (fun u hu => by
+        rw [hu, z3, decide_eq_false hf]; exact branch19 base (j + fastExtra true + 53) 6 (by decide))
       exact .inl ⟨t4, c4.widen (by decide)⟩
   rcases flags with ⟨t, c⟩ | ⟨hf, t, c⟩
   · obtain ⟨k, hk⟩ := c.run
@@ -635,7 +637,7 @@ theorem atSearch (C : LookCall ver env L m writable base j s) (h : Mids s u) (hp
   have k3 : r (.GPR xCallDepth) t3 = BitVec.ofNat 64 k := (g3.gpr _ (by decide)).trans x2
   obtain ⟨he, _⟩ := entry_of_mapped (C.keep m3.mem) hk
   have wr3 := to m3 wr
-  have wc : HasWords base (j + fastExtra writable + 35) t3 (checkWords xFrameTop (14 + fastExtra writable) (12 + fastExtra writable)) := by
+  have wc : HasWords base (j + fastExtra writable + 35) t3 (checkWords xFrameTop (18 + fastExtra writable) (16 + fastExtra writable)) := by
     intro i hi
     have hi' : i < 6 := hi
     have := wr3 (i + 1) (by simp [foundWords, checkWords]; omega)
@@ -648,7 +650,7 @@ theorem atSearch (C : LookCall ver env L m writable base j s) (h : Mids s u) (hp
   obtain ⟨k2, r2⟩ := c2.run
   obtain ⟨k3', r3⟩ := c3.run
   have run3 := (r1.trans r2).trans r3
-  rcases rangeCheck base (j + fastExtra writable + 35) (14 + fastExtra writable) (12 + fastExtra writable) xFrameTop (by decide) (by omega) (by omega)
+  rcases rangeCheck base (j + fastExtra writable + 35) (18 + fastExtra writable) (16 + fastExtra writable) xFrameTop (by decide) (by omega) (by omega)
       t3 c3.pc c3.frame.err wc (by rw [e3]; exact he.pair) with ⟨t4, c4⟩ | ⟨t4, c4, o4, q4⟩
   · obtain ⟨k4, r4⟩ := c4.run
     exact .inl (.after (run3.trans r4) (midsOut C (m3.run c4 (by decide)) ((c4.frame.gpr _ (by decide)).trans a3)
@@ -658,68 +660,109 @@ theorem atSearch (C : LookCall ver env L m writable base j s) (h : Mids s u) (hp
   have cc4 : ConditionHolds Cond.cc t4 = !decide (InRegion (L.ext k).vmAddr (L.ext k).len (r (.GPR xTmp1) s) (r (.GPR xTmp2) s)) := by
     rw [IndexedWinGuard.condHolds_cc_eq_not_cs, q4]
   have m4 := m3.run c4 (by decide)
-  have j4 := stepSpec_bcond defaultZoneMap (wordAddr base (j + fastExtra writable + 41)) Cond.cc (BitVec.ofNat 19 (10 + fastExtra writable))
-  have f4 : fetch_inst (wordAddr base (j + fastExtra writable + 41)) t4 = some (encodeBcond Cond.cc (BitVec.ofNat 19 (10 + fastExtra writable))) :=
+  have j4 := stepSpec_bcond defaultZoneMap (wordAddr base (j + fastExtra writable + 41)) Cond.cc (BitVec.ofNat 19 (14 + fastExtra writable))
+  have f4 : fetch_inst (wordAddr base (j + fastExtra writable + 41)) t4 = some (encodeBcond Cond.cc (BitVec.ofNat 19 (14 + fastExtra writable))) :=
     to m4 wr 7 (by simp [foundWords, checkWords])
   by_cases hin : InRegion (L.ext k).vmAddr (L.ext k).len (r (.GPR xTmp1) s) (r (.GPR xTmp2) s)
   case neg =>
-    obtain ⟨t5, c5, _⟩ := c4.step (j := j + fastExtra writable + 51 + fastExtra writable) j4 ⟨c4.pc, f4⟩ (fun u hu => by
+    obtain ⟨t5, c5, _⟩ := c4.step (j := j + fastExtra writable + 55 + fastExtra writable) j4 ⟨c4.pc, f4⟩ (fun u hu => by
       rw [hu, cc4, decide_eq_false hin]
-      exact (branch19 base (j + fastExtra writable + 41) (10 + fastExtra writable) (by omega)).trans (by congr 1; omega))
+      exact (branch19 base (j + fastExtra writable + 41) (14 + fastExtra writable) (by omega)).trans (by congr 1; omega))
     obtain ⟨k5, r5⟩ := c5.run
     exact .inl (.after (run3.trans r5) (midsOut C (m3.run c5 (by decide)) ((c5.frame.gpr _ (by decide)).trans a3) c5.pc))
   obtain ⟨t5, c5, g5, _⟩ := c4.step (j := j + fastExtra writable + 42) j4 ⟨c4.pc, f4⟩ (fun u hu => by
     rw [hu, cc4, decide_eq_true hin]; exact wordAddr_succ _ _)
-  -- remember the index
-  obtain ⟨p, hp, hpage⟩ := guess_page (r (.GPR xTmp1) s)
-  obtain ⟨u1, d1, i1, _, v1⟩ := c5.step (j := j + fastExtra writable + 43)
-    (stepSpec_ubfx64 _ (wordAddr base (j + fastExtra writable + 42)) xWin1 xTmp1 13 9 (by decide) (by decide) (by decide) (by decide) (by decide))
+  -- shift `old_row0` into `row1` and write `(old_row0 << 16) | k` when `k < 65536`
+  have lsr16 : Arm64StepSpec stepi_arm64_ext defaultZoneMap 1 (regBit xTmp3.toNat) 0
+      (fun s => r .PC s = wordAddr base (j + fastExtra writable + 42) ∧ fetch_inst (wordAddr base (j + fastExtra writable + 42)) s =
+        some (encodeLsrImm64 xTmp3 xCallDepth 16#6))
+      (fun s s' => r .PC s' = wordAddr base (j + fastExtra writable + 42) + 4#64 ∧ r (.GPR xTmp3) s' = r (.GPR xCallDepth) s >>> 16) :=
+    Arm64StepSpec.of_single fun s he ⟨hp, hf⟩ => Arm64OpSimAlu.word_lsrImm64 16#6 (by decide) (by decide) _ s he hp hf
+  obtain ⟨u0, d0, i0, _, v0⟩ := c5.step (j := j + fastExtra writable + 43) lsr16
     ⟨c5.pc, to (m3.run c5 (by decide)) wr 8 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
-  obtain ⟨u2, d2, i2, _, v2⟩ := d1.step (j := j + fastExtra writable + 44)
-    (stepSpec_addReg64Lsl _ (wordAddr base (j + fastExtra writable + 43)) xWin1 xCtx xWin1 2#6 (by decide) (by decide) (by decide))
-    ⟨d1.pc, to (m3.run d1 (by decide)) wr 9 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
-  have m5 := m3.run d2 (by decide)
-  have x3 : r (.GPR xCtx) t3 = env.ctx :=
-    (m3.gpr _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).trans C.ctx
-  rw [d1.frame.gpr xCtx (by decide), x3, v1, c5.frame.gpr xTmp1 (by decide), a3, hpage] at v2
-  obtain ⟨t6, w6⟩ := str32 (rt := xCallDepth) (rn := xWin1) 70#12 (by decide) (by decide) d2.pc d2.frame.err
-    (to m5 wr 10 (by simp [foundWords, checkWords]))
-  have hcc := C.wf.ctx_canon
-  have hcs := C.wf.ctx_stack
-  unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hcc
-  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
-  dsimp only at hcc hcs
-  have hroom := C.room
-  have ha : (r (.GPR xWin1) u2 + (BitVec.zeroExtend 64 70#12 <<< 2)).toNat = env.ctx.toNat + (4 * p + 0x118) := by
-    rw [v2, show (BitVec.zeroExtend 64 70#12 <<< 2 : BitVec 64) = BitVec.ofNat 64 0x118 by decide, BitVec.add_assoc,
-      ← BitVec.ofNat_add]
-    exact C.wf.ctx_add (by omega)
-  have mm6 : ∀ a : BitVec 64, ¬ Hint env.ctx a → t6.mem a = u2.mem a := fun a h => by
-    unfold Hint at h
-    rw [w6.mem]
-    exact mem_write_other _ a _ u2 (by omega) (by omega)
-  have n32 : (r (.GPR 31#5) s - 32#64).toNat = (r (.GPR 31#5) s).toNat - 32 := by
-    rw [BitVec.toNat_sub]; simp only [BitVec.toNat_ofNat]; omega
-  have n16 : (r (.GPR 31#5) s - 16#64).toNat = (r (.GPR 31#5) s).toNat - 16 := by
-    rw [BitVec.toNat_sub]; simp only [BitVec.toNat_ofNat]; omega
-  have m6 : Mids s t6 := by
-    refine ⟨w6.err, w6.program.trans m5.program, (w6.gpr _).trans m5.sp,
-      fun rn a1 a2 a3 a4 a5 a6 a7 => (w6.gpr rn).trans (m5.gpr rn a1 a2 a3 a4 a5 a6 a7), ?_, ?_,
-      fun a h1 h2 => (mm6 a (C.ctx ▸ h2)).trans (m5.mem a h1 h2)⟩
-    · refine (read_congr (by decide) (fun i hi => mm6 _ ?_)).trans m5.low
-      unfold Hint; rw [add_toNat (by omega), n32]; omega
-    · refine (read_congr (by decide) (fun i hi => mm6 _ ?_)).trans m5.high
-      unfold Hint; rw [add_toNat (by omega), n16]; omega
-  obtain ⟨t7, c7, g7, _, e7⟩ := (Cur.start w6.pc w6.err).step (j := j + fastExtra writable + 46)
-    (stepSpec_movReg64 _ (wordAddr base (j + fastExtra writable + 45)) xCallDepth xFrameTop (by decide) (by decide))
-    ⟨w6.pc, to m6 wr 11 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
-  obtain ⟨k5, r5⟩ := d2.run
+  have j43 := stepSpec_cbnz64 defaultZoneMap (wordAddr base (j + fastExtra writable + 43)) xTmp3 6#19 (by decide)
+  have afterWrite : ∃ k6 t6, StepN arm64HostMachine k6 t3 t6 ∧ Mids s t6 ∧
+      r .PC t6 = wordAddr base (j + fastExtra writable + 49) ∧
+      r (.GPR xTmp1) t6 = r (.GPR xTmp1) s ∧
+      r (.GPR xFrameTop) t6 = L.extPtr + BitVec.ofNat 64 (32 * k) ∧
+      r (.GPR xWin0) t6 = r (.GPR xTmp1) s - (L.ext k).vmAddr := by
+    by_cases hk16 : r (.GPR xTmp3) u0 = 0#64
+    · obtain ⟨u0', d0', i0', _⟩ := d0.step (j := j + fastExtra writable + 44) j43
+        ⟨d0.pc, to (m3.run d0 (by decide)) wr 9 (by simp [foundWords, checkWords])⟩
+        (fun u hu => by rw [hu, ite_eq_right (fun h => h hk16)]; exact wordAddr_succ _ _)
+      obtain ⟨p, hp, hpage⟩ := guess_page (r (.GPR xTmp1) s)
+      obtain ⟨u1, d1, i1, _, v1⟩ := d0'.step (j := j + fastExtra writable + 45)
+        (stepSpec_ubfx64 _ (wordAddr base (j + fastExtra writable + 44)) xWin1 xTmp1 13 9 (by decide) (by decide) (by decide) (by decide) (by decide))
+        ⟨d0'.pc, to (m3.run d0' (by decide)) wr 10 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
+      obtain ⟨u2, d2, i2, _, v2⟩ := d1.step (j := j + fastExtra writable + 46)
+        (stepSpec_addReg64Lsl _ (wordAddr base (j + fastExtra writable + 45)) xWin1 xCtx xWin1 2#6 (by decide) (by decide) (by decide))
+        ⟨d1.pc, to (m3.run d1 (by decide)) wr 11 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
+      have x3 : r (.GPR xCtx) t3 = env.ctx :=
+        (m3.gpr _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).trans C.ctx
+      rw [d1.frame.gpr xCtx (by decide), x3, v1, d0'.frame.gpr xTmp1 (by decide), a3, hpage] at v2
+      obtain ⟨u3, d3, i3, _, _⟩ := d2.step (j := j + fastExtra writable + 47)
+        (stepSpec_ldr32 _ (wordAddr base (j + fastExtra writable + 46)) xTmp3 xWin1 70#12 (by decide) (by decide))
+        ⟨d2.pc, to (m3.run d2 (by decide)) wr 12 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
+      obtain ⟨u4, d4, i4, _, _⟩ := d3.step (j := j + fastExtra writable + 48)
+        (stepSpec_addReg64Lsl _ (wordAddr base (j + fastExtra writable + 47)) xTmp3 xCallDepth xTmp3 16#6 (by decide) (by decide) (by decide))
+        ⟨d3.pc, to (m3.run d3 (by decide)) wr 13 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
+      have m5 := m3.run d4 (by decide)
+      obtain ⟨t6, w6⟩ := str32 (rt := xTmp3) (rn := xWin1) 70#12 (by decide) (by decide) d4.pc d4.frame.err
+        (to m5 wr 14 (by simp [foundWords, checkWords]))
+      have hcc := C.wf.ctx_canon
+      have hcs := C.wf.ctx_stack
+      unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hcc
+      unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
+      dsimp only at hcc hcs
+      have hroom := C.room
+      have w1_u4 : r (.GPR xWin1) u4 = env.ctx + BitVec.ofNat 64 (4 * p) := by
+        rw [i4.gpr _ (by decide), i3.gpr _ (by decide), v2]
+      have ha : (r (.GPR xWin1) u4 + (BitVec.zeroExtend 64 70#12 <<< 2)).toNat = env.ctx.toNat + (4 * p + 0x118) := by
+        rw [w1_u4, show (BitVec.zeroExtend 64 70#12 <<< 2 : BitVec 64) = BitVec.ofNat 64 0x118 by decide, BitVec.add_assoc,
+          ← BitVec.ofNat_add]
+        exact C.wf.ctx_add (by omega)
+      have mm6 : ∀ a : BitVec 64, ¬ Hint env.ctx a → t6.mem a = u4.mem a := fun a h => by
+        unfold Hint at h
+        rw [w6.mem]
+        exact mem_write_other _ a _ u4 (by omega) (by omega)
+      have n32 : (r (.GPR 31#5) s - 32#64).toNat = (r (.GPR 31#5) s).toNat - 32 := by
+        rw [BitVec.toNat_sub]; simp only [BitVec.toNat_ofNat]; omega
+      have n16 : (r (.GPR 31#5) s - 16#64).toNat = (r (.GPR 31#5) s).toNat - 16 := by
+        rw [BitVec.toNat_sub]; simp only [BitVec.toNat_ofNat]; omega
+      have m6 : Mids s t6 := by
+        refine ⟨w6.err, w6.program.trans m5.program, (w6.gpr _).trans m5.sp,
+          fun rn a1 a2 a3 a4 a5 a6 a7 => (w6.gpr rn).trans (m5.gpr rn a1 a2 a3 a4 a5 a6 a7), ?_, ?_,
+          fun a h1 h2 => (mm6 a (C.ctx ▸ h2)).trans (m5.mem a h1 h2)⟩
+        · refine (read_congr (by decide) (fun i hi => mm6 _ ?_)).trans m5.low
+          unfold Hint; rw [add_toNat (by omega), n32]; omega
+        · refine (read_congr (by decide) (fun i hi => mm6 _ ?_)).trans m5.high
+          unfold Hint; rw [add_toNat (by omega), n16]; omega
+      obtain ⟨kd4, rd4⟩ := d4.run
+      exact ⟨_, t6, rd4.trans (.succ w6.step (.zero _)), m6, w6.pc,
+        by rw [w6.gpr, d4.frame.gpr _ (by decide), a3],
+        by rw [w6.gpr, d4.frame.gpr _ (by decide), e3],
+        by rw [w6.gpr, i4.gpr _ (by decide), i3.gpr _ (by decide), i2.gpr _ (by decide),
+               i1.gpr _ (by decide), i0'.gpr _ (by decide), i0.gpr _ (by decide), g5.gpr _ (by decide), o4]⟩
+    · obtain ⟨t6, d6, i6, _⟩ := d0.step (j := j + fastExtra writable + 49) j43
+        ⟨d0.pc, to (m3.run d0 (by decide)) wr 9 (by simp [foundWords, checkWords])⟩
+        (fun u hu => by
+          rw [hu, ite_eq_left hk16]
+          exact branch19 base (j + fastExtra writable + 43) 6 (by decide))
+      obtain ⟨kd6, rd6⟩ := d6.run
+      exact ⟨kd6, t6, rd6, m3.run d6 (by decide), d6.pc,
+        (d6.frame.gpr _ (by decide)).trans a3,
+        (d6.frame.gpr _ (by decide)).trans e3,
+        by rw [i6.gpr _ (by decide), i0.gpr _ (by decide), g5.gpr _ (by decide), o4]⟩
+  obtain ⟨k6, t6, r6, m6, pc6, a6, ft6, o6⟩ := afterWrite
+  obtain ⟨t7, c7, g7, _, e7⟩ := (Cur.start pc6 m6.err).step (j := j + fastExtra writable + 50)
+    (stepSpec_movReg64 _ (wordAddr base (j + fastExtra writable + 49)) xCallDepth xFrameTop (by decide) (by decide))
+    ⟨pc6, to m6 wr 15 (by simp [foundWords, checkWords])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   obtain ⟨k7, r7⟩ := c7.run
-  have run7 := (run3.trans r5).trans (.succ w6.step r7)
+  have run7 := (run3.trans r6).trans r7
   rcases atHit C (m6.run c7 (by decide)) c7.pc
-      (by rw [g7.gpr _ (by decide), w6.gpr, d2.frame.gpr _ (by decide), a3]) hk
-      (by rw [e7, w6.gpr, d2.frame.gpr _ (by decide), e3])
-      (by rw [g7.gpr _ (by decide), w6.gpr, i2.gpr _ (by decide), i1.gpr _ (by decide), g5.gpr _ (by decide), o4]) hin with g | g
+      ((g7.gpr _ (by decide)).trans a6) hk
+      (e7.trans ft6)
+      ((g7.gpr _ (by decide)).trans o6) hin with g | g
   · exact .inl (.after run7 g)
   · exact .inr (.after run7 g)
 
@@ -747,9 +790,11 @@ theorem atHint (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc 
     (stepSpec_addReg64Lsl _ (wordAddr base (j + 10)) xCallDepth xCtx xCallDepth 2#6 (by decide) (by decide) (by decide))
     ⟨d1.pc, d1.fetch (wh 1 (hl (by decide)))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   obtain ⟨t1, c1, g1, _, e1⟩ := d2.step (j := j + 12)
-    (stepSpec_ldr32 _ (wordAddr base (j + 11)) xCallDepth xCallDepth 70#12 (by decide) (by decide))
+    (stepSpec_loadWidth _ (wordAddr base (j + 11)) .b2 xCallDepth xCallDepth 141#12 (by decide) (by decide))
     ⟨d2.pc, d2.fetch (wh 2 (hl (by decide)))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
-  generalize hidx : read_mem_bytes 4 (r (.GPR xCallDepth) v2 + (BitVec.zeroExtend 64 70#12 <<< 2)) v2 = idx at e1
+  have e1 : r (.GPR xCallDepth) t1 =
+      BitVec.setWidth 64 (read_mem_bytes 2 (r (.GPR xCallDepth) v2 + (BitVec.zeroExtend 64 141#12 <<< 1)) v2) := e1
+  generalize hidx : read_mem_bytes 2 (r (.GPR xCallDepth) v2 + (BitVec.zeroExtend 64 141#12 <<< 1)) v2 = idx at e1
   obtain ⟨t2, c2, g2, _, e2⟩ := c1.step (j := j + 13)
     (stepSpec_ldr64 _ (wordAddr base (j + 12)) xFrameTop xCtx 34#12 (by decide) (by decide))
     ⟨c1.pc, c1.fetch (wh 3 (hl (by decide)))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
@@ -814,10 +859,10 @@ theorem atHint (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc 
   have f6 : r (.GPR xFrameTop) t6 = BitVec.ofNat 64 L.count := (c6.frame.gpr _ (by decide)).trans f5
   cases writable
   case false =>
-    have j6 := stepSpec_bcond defaultZoneMap (wordAddr base (j + 22)) Cond.cs 24#19
+    have j6 := stepSpec_bcond defaultZoneMap (wordAddr base (j + 22)) Cond.cs 28#19
     by_cases hin : InRegion (L.ext idx.toNat).vmAddr (L.ext idx.toNat).len (r (.GPR xTmp1) s) (r (.GPR xTmp2) s)
-    · obtain ⟨t7, c7, g7, _⟩ := c56.step (j := j + fastExtra false + 46) j6 ⟨c56.pc, c56.fetch (wh 13 (by decide))⟩ (fun u hu => by
-        rw [hu, q6, decide_eq_true hin, ite_eq_left rfl]; exact branch19 base (j + 22) 24 (by decide))
+    · obtain ⟨t7, c7, g7, _⟩ := c56.step (j := j + fastExtra false + 50) j6 ⟨c56.pc, c56.fetch (wh 13 (by decide))⟩ (fun u hu => by
+        rw [hu, q6, decide_eq_true hin, ite_eq_left rfl]; exact branch19 base (j + 22) 28 (by decide))
       obtain ⟨k7, r7⟩ := c7.run
       exact (atHit C (h.run c7 (by decide)) c7.pc ((c7.frame.gpr _ (by decide)).trans h1) hi
         ((g7.gpr _ (by decide)).trans x6) ((g7.gpr _ (by decide)).trans o6) hin).imp (.after r7) (.after r7)
@@ -840,10 +885,10 @@ theorem atHint (C : LookCall ver env L m writable base j s) (h : Mids s u) (hpc 
     obtain ⟨t8, c8, z8, _⟩ := flagTest base (j + 23) t7 c7.pc c7.frame.err (c7.fetch (wh 14 (by decide))) (c7.fetch (wh 15 (by decide)))
       (c7.fetch (wh 16 (by decide))) (fl := (L.ext idx.toNat).flags) (by rw [x7]; exact (entry_of_mapped (C.keep m7.mem) hi).2)
     have c78 := (c7.widen (m' := regBit 16 ||| regBit 17 ||| regBit 19 ||| regBit 20 ||| flagsBit) (by decide)).then (c8.widen (by decide))
-    have j8 := stepSpec_bcond defaultZoneMap (wordAddr base (j + 26)) Cond.eq 28#19
+    have j8 := stepSpec_bcond defaultZoneMap (wordAddr base (j + 26)) Cond.eq 32#19
     by_cases hf : (L.ext idx.toNat).flags &&& 3 = 1
-    · obtain ⟨t9, c9, g9, _⟩ := c78.step (j := j + fastExtra true + 46 + fastExtra true) j8 ⟨c78.pc, c78.fetch (wh 17 (by decide))⟩ (fun u hu => by
-        rw [hu, z8, decide_eq_true hf, ite_eq_left rfl]; exact branch19 base (j + 26) 28 (by decide))
+    · obtain ⟨t9, c9, g9, _⟩ := c78.step (j := j + fastExtra true + 50 + fastExtra true) j8 ⟨c78.pc, c78.fetch (wh 17 (by decide))⟩ (fun u hu => by
+        rw [hu, z8, decide_eq_true hf, ite_eq_left rfl]; exact branch19 base (j + 26) 32 (by decide))
       obtain ⟨k9, r9⟩ := c9.run
       exact .inr (.after r9 (atTake C (h.run c9 (by decide)) c9.pc hi ((g9.gpr _ (by decide)).trans ((c8.frame.gpr _ (by decide)).trans x7))
         ((g9.gpr _ (by decide)).trans ((c8.frame.gpr _ (by decide)).trans ((g7.gpr _ (by decide)).trans o6))) hin fun _ => hf))
@@ -869,7 +914,7 @@ theorem lookPath (C : LookCall ver env L m writable base j s) (hpc : r .PC s = w
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
   -- both ways out before anything is pushed
-  have out0 : ∀ {t : ArmState}, Cur base (regBit 15) s (j + fastExtra writable + 53 + fastExtra writable) t → LookedOn writable base j s s := by
+  have out0 : ∀ {t : ArmState}, Cur base (regBit 15) s (j + fastExtra writable + 57 + fastExtra writable) t → LookedOn writable base j s s := by
     intro t c
     obtain ⟨k, hk⟩ := c.run
     refine ⟨k, t, hk, c.pc.trans (by congr 1; cases writable <;> rfl), c.frame.err, c.frame.prog, c.frame.gpr _ (by decide),
@@ -880,12 +925,12 @@ theorem lookPath (C : LookCall ver env L m writable base j s) (hpc : r .PC s = w
     ⟨hpc, w0 0 (by simp [fastHead])⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   rw [C.ctx, show (BitVec.zeroExtend 64 34#12 <<< 3 : BitVec 64) = BitVec.ofNat 64 0x110 by decide] at e1
   have e1 : r (.GPR xTmp3) t1 = BitVec.ofNat 64 L.count := e1.trans C.mapped.ext_count
-  have j1 := stepSpec_cbz64 defaultZoneMap (wordAddr base (j + 1)) xTmp3 (BitVec.ofNat 19 (52 + 2 * fastExtra writable)) (by decide)
+  have j1 := stepSpec_cbz64 defaultZoneMap (wordAddr base (j + 1)) xTmp3 (BitVec.ofNat 19 (56 + 2 * fastExtra writable)) (by decide)
   by_cases h0 : BitVec.ofNat 64 L.count = 0#64
-  · obtain ⟨t2, c2, _⟩ := c1.step (j := j + fastExtra writable + 53 + fastExtra writable) j1 ⟨c1.pc, c1.fetch (w0 1 (by simp [fastHead]))⟩
+  · obtain ⟨t2, c2, _⟩ := c1.step (j := j + fastExtra writable + 57 + fastExtra writable) j1 ⟨c1.pc, c1.fetch (w0 1 (by simp [fastHead]))⟩
       (fun u hu => by
         rw [hu, e1, ite_eq_left h0]
-        exact (branch19 base (j + 1) (52 + 2 * fastExtra writable) (by omega)).trans (by congr 1; omega))
+        exact (branch19 base (j + 1) (56 + 2 * fastExtra writable) (by omega)).trans (by congr 1; omega))
     exact .inl (out0 (c2.widen (by decide)))
   have hn : L.count ≠ 0 := fun h => h0 (by rw [h])
   obtain ⟨t2, c2, g2, _⟩ := c1.step (j := j + 2) j1 ⟨c1.pc, c1.fetch (w0 1 (by simp [fastHead]))⟩ (fun u hu => by
@@ -897,7 +942,7 @@ theorem lookPath (C : LookCall ver env L m writable base j s) (hpc : r .PC s = w
     read_congr (s := s) (by decide) (fun _ _ => congrFun c2.frame.mem_eq_of_pure _)] at e3
   have e3 : r (.GPR xTmp3) t3 = L.extPtr := e3.trans C.mapped.ext_ptr
   obtain ⟨t4, c4, g4, _⟩ := c3.step (j := j + 4)
-    (stepSpec_cbz64 _ (wordAddr base (j + 3)) xTmp3 (BitVec.ofNat 19 (50 + 2 * fastExtra writable)) (by decide))
+    (stepSpec_cbz64 _ (wordAddr base (j + 3)) xTmp3 (BitVec.ofNat 19 (54 + 2 * fastExtra writable)) (by decide))
     ⟨c3.pc, c3.fetch (w0 3 (by simp [fastHead]))⟩ (fun u hu => by
       rw [hu, e3, ite_eq_right (show L.extPtr ≠ 0#64 from C.mapped.ext_ptr_ne hn)]; exact wordAddr_succ _ _)
   have m4 : t4.mem = s.mem := c4.frame.mem_eq_of_pure
@@ -938,12 +983,12 @@ theorem lookPath (C : LookCall ver env L m writable base j s) (hpc : r .PC s = w
       (read_congr (by decide) (fun i _ => congrFun hm _)).trans l5.low, fun a h1 h2 => (congrFun hm a).trans (l5.mem a h1 h2)⟩
     have key : ∀ f : Fin 32, BitVec.ofFin f ≠ 31#5 → BitVec.ofFin f ≠ xCallDepth → (((regBit 19 ||| flagsBit) &&& regBit f.val) == 0) = true := by decide
     exact key rn.toFin a1 a4
-  have j7 := stepSpec_bcond defaultZoneMap (wordAddr base (j + 7)) Cond.cc (BitVec.ofNat 19 (45 + 2 * fastExtra writable))
+  have j7 := stepSpec_bcond defaultZoneMap (wordAddr base (j + 7)) Cond.cc (BitVec.ofNat 19 (49 + 2 * fastExtra writable))
   cases hc : ConditionHolds Cond.cc t7
   case true =>
-    obtain ⟨t8, c8, _⟩ := c7.step (j := j + fastExtra writable + 52 + fastExtra writable) j7 ⟨c7.pc, c7.fetch (w5 7 (by simp [fastHead]))⟩ (fun u hu => by
+    obtain ⟨t8, c8, _⟩ := c7.step (j := j + fastExtra writable + 56 + fastExtra writable) j7 ⟨c7.pc, c7.fetch (w5 7 (by simp [fastHead]))⟩ (fun u hu => by
       rw [hu, hc, ite_eq_left rfl]
-      exact (branch19 base (j + 7) (45 + 2 * fastExtra writable) (by omega)).trans (by congr 1; omega))
+      exact (branch19 base (j + 7) (49 + 2 * fastExtra writable) (by omega)).trans (by congr 1; omega))
     obtain ⟨k8, r8⟩ := c8.run
     exact .inl (.after (run5.trans r8) (lowOut C (low c8 (by decide)) c8.pc))
   obtain ⟨t8, c8, g8, _⟩ := c7.step (j := j + 8) j7 ⟨c7.pc, c7.fetch (w5 7 (by simp [fastHead]))⟩ (fun u hu => by
@@ -985,7 +1030,7 @@ end
 def tryHead (x : Nat) : List (BitVec 32) :=
   [encodeLdr64 xTmp3 xCtx 34#12, encodeCbz64 xTmp3 (BitVec.ofNat 19 (21 + x)), encodeStp64Pre xCallDepth 30#5 31#5 (BitVec.ofInt 7 (-2)),
    encodeLdp64Signed xTmp3 30#5 xCtx 33#7, encodeUbfx64 xCallDepth xTmp1 13 9, encodeAddReg64 xCallDepth xCtx xCallDepth 0#2 2#6,
-   encodeLdr32 xCallDepth xCallDepth 70#12, encodeCmpReg64 xCallDepth 30#5, encodeBcond Cond.cs (BitVec.ofNat 19 (13 + x)),
+   encodeLdrh xCallDepth xCallDepth 140#12, encodeCmpReg64 xCallDepth 30#5, encodeBcond Cond.cs (BitVec.ofNat 19 (13 + x)),
    encodeAddReg64 xTmp3 xTmp3 xCallDepth 0#2 5#6, encodeLdp64Signed xCallDepth 30#5 xTmp3 0#7, encodeSubsReg64 xCallDepth xTmp1 xCallDepth,
    encodeBcond Cond.cc (BitVec.ofNat 19 (9 + x)), encodeSubsReg64 30#5 30#5 xCallDepth, encodeBcond Cond.cc (BitVec.ofNat 19 (7 + x)),
    encodeCmpReg64 30#5 xTmp2, encodeBcond Cond.cc (BitVec.ofNat 19 (5 + x))]
@@ -1166,9 +1211,11 @@ theorem tryPath (C : FastCall ver env L m writable base j s) (hpc : r .PC s = wo
     (stepSpec_addReg64Lsl _ (wordAddr base (j + 5)) xCallDepth xCtx xCallDepth 2#6 (by decide) (by decide) (by decide))
     ⟨c5.pc, c5.fetch (w3 5 (by simp [tryHead]))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
   obtain ⟨t7, c7, g7, _, e7⟩ := c6.step (j := j + 7)
-    (stepSpec_ldr32 _ (wordAddr base (j + 6)) xCallDepth xCallDepth 70#12 (by decide) (by decide))
+    (stepSpec_loadWidth _ (wordAddr base (j + 6)) .b2 xCallDepth xCallDepth 140#12 (by decide) (by decide))
     ⟨c6.pc, c6.fetch (w3 6 (by simp [tryHead]))⟩ (fun u hu => hu.1.trans (wordAddr_succ _ _))
-  generalize read_mem_bytes 4 (r (.GPR xCallDepth) t6 + (BitVec.zeroExtend 64 70#12 <<< 2)) t6 = idx at e7
+  have e7 : r (.GPR xCallDepth) t7 =
+      BitVec.setWidth 64 (read_mem_bytes 2 (r (.GPR xCallDepth) t6 + (BitVec.zeroExtend 64 140#12 <<< 1)) t6) := e7
+  generalize read_mem_bytes 2 (r (.GPR xCallDepth) t6 + (BitVec.zeroExtend 64 140#12 <<< 1)) t6 = idx at e7
   have a7 : r (.GPR xTmp3) t7 = L.extPtr := by rw [g7.gpr _ (by decide), g6.gpr _ (by decide), g5.gpr _ (by decide), a4]
   have b7 : r (.GPR 30#5) t7 = BitVec.ofNat 64 L.count := by rw [g7.gpr _ (by decide), g6.gpr _ (by decide), g5.gpr _ (by decide), b4]
   obtain ⟨t8, c8, g8, _, q8⟩ := c7.step (j := j + 8)
@@ -1359,6 +1406,51 @@ theorem fastPath (C : FastCall ver env L m writable base j s) (hpc : r .PC s = w
 
 end
 
+/-- Mechanized 2-way LRU word packing: when `found < 65536` (`found >>> 16 = 0`),
+    `ADD X15, X19, X15, LSL #16` + `STR W15` writes `(old_row0 << 16) | found` into `region_guess[p]`. -/
+theorem pack_guess_lru (found : BitVec 64) (old : BitVec 32) (h : found >>> 16 = 0#64) :
+    BitVec.setWidth 32 (found + (BitVec.setWidth 64 old <<< 16)) =
+      ((old &&& 0xFFFF#32) <<< 16) ||| BitVec.setWidth 32 found := by
+  have hf : found.toNat < 65536 := by
+    have h0 := congrArg BitVec.toNat h
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at h0
+    have : found.toNat / 2 ^ 16 = 0 := h0
+    omega
+  let w : BitVec 32 := ((old &&& 0xFFFF#32) <<< 16) ||| BitVec.setWidth 32 found
+  have hlo : BitVec.extractLsb' 0 16 w = BitVec.setWidth 16 found := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [w, BitVec.getLsbD_extractLsb', Nat.zero_add, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+      BitVec.getLsbD_setWidth, decide_eq_true hi, decide_eq_true (show i < 32 by omega),
+      decide_eq_false (show ¬(32 ≤ i) by omega), Bool.not_false, Bool.not_true,
+      Bool.false_and, Bool.and_false, Bool.false_or, Bool.true_and]
+  have hhi : BitVec.extractLsb' 16 16 w = BitVec.setWidth 16 old := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    have hf0 : found.getLsbD (16 + i) = false := by
+      have hb := congrArg (fun v => v.getLsbD i) h
+      simpa [BitVec.getLsbD_ushiftRight, show i < 64 by omega] using hb
+    have h16 : (0xFFFF#32 : BitVec 32).getLsbD i = true := by
+      have : ∀ k : Fin 16, (0xFFFF#32 : BitVec 32).getLsbD k.val = true := by decide
+      exact this ⟨i, hi⟩
+    simp only [w, BitVec.getLsbD_extractLsb', BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+      BitVec.getLsbD_and, BitVec.getLsbD_setWidth, decide_eq_true hi,
+      decide_eq_true (show 16 + i < 32 by omega), decide_eq_false (show ¬(32 ≤ 16 + i) by omega),
+      decide_eq_false (show ¬(16 + i < 16) by omega), show 16 + i - 16 = i by omega,
+      hf0, h16, Bool.not_false, Bool.true_and, Bool.and_true, Bool.or_false]
+  have hw0 : w.toNat % 65536 = found.toNat := by
+    have := congrArg BitVec.toNat hlo
+    rw [BitVec.extractLsb'_toNat, Nat.shiftRight_zero, BitVec.toNat_setWidth] at this
+    omega
+  have hw1 : w.toNat / 65536 = old.toNat % 65536 := by
+    have := congrArg BitVec.toNat hhi
+    rw [BitVec.extractLsb'_toNat, Nat.shiftRight_eq_div_pow, BitVec.toNat_setWidth] at this
+    have := w.isLt
+    omega
+  apply BitVec.eq_of_toNat_eq
+  show (found + (BitVec.setWidth 64 old <<< 16)).toNat % 2 ^ 32 = w.toNat
+  simp only [BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth, Nat.shiftLeft_eq]
+  omega
+
+#trjitt_verify_axioms pack_guess_lru
 #trjitt_verify_axioms lookWords_emitted
 #trjitt_verify_axioms rangeCheck
 #trjitt_verify_axioms search

@@ -84,17 +84,20 @@ def ReplayEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostE
 
 /-- The guest halts at slot `pc + i` of the macro at `addr`, and the host stands at the fault stub at
     image offset `F` with `refund` units of the block debit outstanding. -/
-def PkTrap (a : X64Arch) (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout)
-    (L : X64Site) (top : Nat) (img : ByteArray) (ir : PackedIrProg) (sys : SyscallHandler)
-    (st : PackedIrState) (ms : X64Arch.MachineState) (i : Nat) (addr : UInt64) (refund F : Nat) :
-    Prop :=
+def PkTrap (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (HL : HostLayout)
+    (L : X64Site) (top : Nat) (img : ByteArray) (ir : PackedIrProg)
+    (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (i : Nat) (addr : UInt64)
+    (refund F : Nat) : Prop :=
   let vm' := loadFaultVm cfg
     { st.vm with cu := st.vm.cu - Int64.ofInt (i + 1 : Nat), pc := st.vm.pc + i } .b8 addr
   ((stepPackedIr ir sys st = .halt .accessViolation vm' ∧ i = 0) ∨
     ∃ short, stepPackedIr ir sys st = .haltSpan i .accessViolation vm' short) ∧
-  ∃ (mt : X64Arch.MachineState) (k : Nat), StepN a.machine k ms mt ∧
+  ∃ (mt : X64Arch.MachineState) (k : Nat) (HL' : HostLayout),
+    StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+    HL'.flatPtr = HL.flatPtr ∧
     FaultStubEntry a.profile.feat env.code.base img F refund vm' mt.1 ∧
-    MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧
+    MemInv ver cfg a.profile.feat env HL' L top st mt.1 ∧
     env.faultVaddr mt.1.proc.mm.mem = addr.toBitVec
 
 section Slot
@@ -136,7 +139,8 @@ theorem side_words {wf : WinFact} {ws : UInt8} {off : Int} {δ : Nat} {x : Nat �
   rw [Nat.add_assoc]
   exact (Option.some.inj this).symm
 
-theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32}
+theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSide}
+    {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 : UInt32}
     {offA offB : Int16} {dA dB : UInt16} {wfA wfB : WinFact} {av : Nat → UInt32}
     {diff cont tgt target : UInt32} {bmax cuB : Nat}
     (hsp : (span == 0) = false)
@@ -176,7 +180,7 @@ theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 :
     (hdin : x64RemapOff cb offs offs[diff.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hT : LoadsAt a.profile ver ir.cfg env (finalizeX64CodeBuf cb offs tid).1
+    (hT : LoadsAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     (∃ tkn : Bool, SpanStep a (ReplayEff ver ir.cfg a.profile.feat env HL L top) env.code.base
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
@@ -190,7 +194,7 @@ theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 :
           (bmax - min bmax (cuB + max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA)) +
             (max (Ir.decodeMacroCu cuT) (Ir.decodeMacroCu cuA) - Ir.decodeMacroCu cuT))
           cont tgt target).bytes.size)) ∨
-    ∃ j, j < 8 ∧ PkTrap a ver ir.cfg env HL L top (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    ∃ j, j < 8 ∧ PkTrap a H ir.cfg HL L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (pkIdx j) (pkAddr (st.vm.getReg wfA.baseReg + sextInt64 (offA.toInt - 8))
         (st.vm.getReg wfB.baseReg + sextInt64 offB.toInt) j) (pkRefund bmax cuB j)
       (x64RemapOff cb offs offs[(av j).toNat]!.toNat) := by
@@ -227,13 +231,14 @@ theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 :
   have yj := x2.trans ye
   have y0 := x1.trans yj
   -- the eight loads
-  have H := rounds_run (av := av) (tl := tl) (X := st.vm.getReg wfA.baseReg + sextInt64 (offA.toInt - 8))
+  have hRnds := rounds_run (H := H) (g := g) (av := av) (tl := tl)
+    (X := st.vm.getReg wfA.baseReg + sextInt64 (offA.toInt - 8))
     (Y := st.vm.getReg wfB.baseReg + sextInt64 offB.toInt) hbA hbB
     (fun k hk => addr_offA st _ offA _ hk) (fun k hk => addr_offB st _ offB _ hk) T hI hrel hw wf hat hT
     4 (Nat.le_refl _) (by rw [hr4]; exact y0)
-  rw [hr4] at H
-  rcases H with ⟨ok, m, m1, run1, hI1, hrel1, hat1, hk1, hx1, -, hzf⟩ | ⟨j, hj, old, hbad, k, mt, run, hI2,
-    hrel2, hat2, hfv⟩
+  rw [hr4] at hRnds
+  rcases hRnds with ⟨ok, m, m1, run1, hI1, hrel1, hat1, hk1, hx1, -, hzf⟩ |
+    ⟨j, hj, old, hbad, k, mt, HL', run, hflat, hI2, hrel2, hat2, hfv⟩
   rotate_left
   · -- a fault
     right
@@ -250,7 +255,7 @@ theorem sim_slowPubkey {span cuT cuA wsA wsB r2 r3 wa wb ta tb : UInt8} {a0 a1 :
         exact .inr (side_none hEB hV hg (δ := (a0 >>> 16).toNat) oB sB hk hbad)
     have guest := guest_pubkey_fault (sys := sys) hj hcu hpc hcold hop hinA hinB hg hwin _ old hbad
     have hi := pkIdx_lt hj
-    refine ⟨j, hj, ?_, mt, k, run, ⟨hat2, x64SimRel_of_regs hrel2.1 rfl, ?_⟩, hI2, hfv⟩
+    refine ⟨j, hj, ?_, mt, k, HL', run, hflat, ⟨hat2, x64SimRel_of_regs hrel2.1 rfl, ?_⟩, hI2, hfv⟩
     · unfold stepMacroFaultAt at guest
       rw [ite_eq_right (show ¬ st.vm.cu.toInt < ((pkIdx j + 1 : Nat) : Int) by omega)] at guest
       cases h0 : (pkIdx j == 0)

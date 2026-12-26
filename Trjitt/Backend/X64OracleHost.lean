@@ -221,21 +221,24 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
   canServe := CanServe ver prof.feat env
   sysv := fun h => h.1.1
   fault_sound := fun h he => h.1.2.1 _ _ _ _ _ he
+  load_sound := fun h he => h.1.2.2.1 _ _ _ _ _ he
   fault_live := fun h _ _ hc => h.2 hc
-  sys_sound := fun h he => h.1.2.2 _ _ _ he rfl
+  sys_sound := fun h he => h.1.2.2.2 _ _ _ he rfl
   returns := by
     intro s g h
     by_cases hserve : CanServe ver prof.feat env s
     · obtain ⟨L, m, vaddr, width, cu, he, hs, hok⟩ := hserve
       obtain ⟨t, h1, h2, h3⟩ := serve_fault he hs hok
       refine ⟨t, g, ⟨h1, fun L' m' vaddr' width' cu' he' => ⟨h3 L' m' vaddr' width' cu' he', rfl⟩,
+        fun _ _ _ _ _ he' => absurd (he'.kind.symm.trans he.kind) (by decide),
         fun L' vm hash he' _ => ?_⟩, fun _ => h2⟩
       exact absurd (he'.kind.symm.trans he.kind) (by decide)
-    rcases h with ⟨L0, m0, va0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
+    rcases h with (⟨L0, m0, va0, w0, cu0, he0⟩ | ⟨L0, m0, va0, w0, cu0, he0⟩) | ⟨L0, vm0, hash0, he0, hg⟩
     · -- a store fault: refuse it
       have henv := he0.env_ok
       have hexit := refuseState_exitCode henv
-      refine ⟨refuseState env s, g, ⟨refuseState_sysv henv he0.abi, ?_, ?_⟩, fun h => absurd h hserve⟩
+      refine ⟨refuseState env s, g, ⟨refuseState_sysv henv he0.abi, ?_,
+        fun _ _ _ _ _ he => ⟨refuseState_loadResult he, rfl⟩, ?_⟩, fun h => absurd h hserve⟩
       · intro L m vaddr width cu he
         refine ⟨⟨(refuseState_field64 henv 0x58 (by decide)).trans he.cu,
           fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl,
@@ -245,9 +248,19 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
         exact absurd h0 (by decide)
       · intro L vm hash he _
         exact absurd (he0.kind.symm.trans he.kind) (by decide)
+    · -- a load fault: refuse it
+      have henv := he0.env_ok
+      refine ⟨refuseState env s, g, ⟨refuseState_sysv henv he0.abi,
+        fun _ _ _ _ _ he => absurd (he0.kind.symm.trans he.kind) (by decide),
+        fun _ _ _ _ _ he => ⟨refuseState_loadResult he, rfl⟩,
+        fun _ _ _ he _ => absurd (he0.kind.symm.trans he.kind) (by decide)⟩,
+        fun h => absurd h hserve⟩
     · have henv := he0.env_ok
       have nofault : ∀ {L m vaddr width cu} {P : Prop},
           FaultEntry ver prof.feat env L m vaddr width cu s → P := fun he =>
+        absurd (he0.kind.symm.trans he.kind) (by decide)
+      have noload : ∀ {L m vaddr width cu} {P : Prop},
+          LoadFaultEntry ver prof.feat env L m vaddr width cu s → P := fun he =>
         absurd (he0.kind.symm.trans he.kind) (by decide)
       -- every guest this entry state may stand for gets the same answer
       have same : ∀ {L vm hash}, SyscallEntry ver prof.feat env L vm hash s →
@@ -258,7 +271,8 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
       cases ho : sys hash0 vm0 with
       | cont vm' =>
         refine ⟨answerState env vm' 0 s, g, ⟨answerState_sysv henv he0.abi,
-          fun _ _ _ _ _ he => nofault he, fun L vm hash he hg' => ?_⟩, fun h => absurd h hserve⟩
+          fun _ _ _ _ _ he => nofault he, fun _ _ _ _ _ he => noload he,
+          fun L vm hash he hg' => ?_⟩, fun h => absurd h hserve⟩
         have hs := same he
         have hq := hsys.quiet hash vm
         rw [ho] at hs
@@ -283,7 +297,8 @@ def registerHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : Syscall
             rw [hq.2.1, hq.2.2]
       | halt c vm' =>
         refine ⟨answerState env vm' c.toUInt32.toBitVec s, g, ⟨answerState_sysv henv he0.abi,
-          fun _ _ _ _ _ he => nofault he, fun L vm hash he _ => ?_⟩, fun h => absurd h hserve⟩
+          fun _ _ _ _ _ he => nofault he, fun _ _ _ _ _ he => noload he,
+          fun L vm hash he _ => ?_⟩, fun h => absurd h hserve⟩
         have hs := same he
         have hq := hsys.quiet hash vm
         rw [ho] at hs

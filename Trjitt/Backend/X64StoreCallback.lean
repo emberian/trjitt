@@ -1754,7 +1754,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       (P := fun t => SysVReturn a.profile.feat env s1 t ∧
         FaultResult ver a.profile.feat env L m addr w.bytes.toNat (s.cpu.gpr.get r15) s1 t ∧
         (GuestStoreOk m addr w.bytes.toNat → env.exitCode t.proc.mm.mem = 0)) hAt (fun g => ?_)) ?_
-    · obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl ⟨L, m, addr, w.bytes.toNat, _, hF⟩)
+    · obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl (Or.inl ⟨L, m, addr, w.bytes.toNat, _, hF⟩))
       obtain ⟨hr, hg⟩ := H.fault_sound ht hF
       subst hg
       exact ⟨t, ht, H.sysv ht, hr, fun hok => H.fault_live ht hF hok (hS hF hserv1 hok)⟩

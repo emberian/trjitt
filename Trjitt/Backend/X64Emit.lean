@@ -186,6 +186,7 @@ inductive SharedStub where
   | singleton (write : Bool) (span : UInt32)
   | window (slot : UInt8) (write : Bool) (span : UInt32)
   | mem (key : X64MemCall.Key) (deepest : UInt8)
+  | callx (step maxD : Int32) (textVaddr numSlots : UInt64)
   deriving BEq, Hashable, Inhabited
 
 /-- Target bindings, shared stubs and cold work survive runs of ordinary ALU ops intact. -/
@@ -519,7 +520,7 @@ def answersMem (cfg : AgaveConfig) (hasSyscalls : Bool) : Bool := hasSyscalls &&
 /-- In front of the trampoline: the memory system calls that need no host. -/
 def emitSyscallFront (cfg : AgaveConfig) (b : CodeBuf) (targets : FixedTargets) : CodeBuf :=
   if cfg.enableStackFrameGaps then b
-  else X64MemRoutine.emitX64MemFront b targets.winExtLoad targets.winExtStore
+  else X64MemRoutine.emitX64MemFront b targets.winExtLoad targets.winExtStore targets.translateLoad
 
 /-- Emit shared register-aware SysV C `syscall_trampoline` stub (`tgtSyscallTramp`):
     - Entry (via `CALL rel32`): `eax = syscall_hash`, `ecx = call_pc`.
@@ -651,9 +652,8 @@ def emitX64ExitPopRet (b : CodeBuf) : CodeBuf :=
 
 /-- The frame of a call, 112 bytes with the return address above it: the caller's `r6..r9` and pinned frame
     pointer, then the callee's header, whose words come from the caller's header at `rsp + 112`. `rax` is the
-    caller's depth. `rsp` is 16-byte aligned behind it. -/
-def emitX64CalleeFrame (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) : CodeBuf :=
-  let step := callFrameStep ver cfg
+    caller's depth, `step` how far the guest's frame pointer moves. `rsp` is 16-byte aligned behind it. -/
+def emitX64CalleeFrame (step : Int32) (b : CodeBuf) : CodeBuf :=
   let b := emitPush64 b r11
   let b := emitPush64 b r12
   let b := emitPush64 b r13
@@ -679,7 +679,45 @@ def emitX64CalleePrologue (ver : Version) (cfg : AgaveConfig) (depthFault : UInt
   let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
   let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
   let b := emitJccFixup b .ae depthFault
-  emitX64CalleeFrame ver cfg b
+  emitX64CalleeFrame (callFrameStep ver cfg) b
+
+/-- Behind a comparison: go on if `ok`, else take the return address into the call site off the stack and end the
+    program with `invalidCallTarget`. The branch jumps over the 14 bytes behind it. -/
+def emitX64TargetCheck (b : CodeBuf) (ok : X64Cond) (epilogue : UInt32) : CodeBuf :=
+  let b := emitJccRel8 b ok 14
+  let b := emitAlu64ri32 b .add rsp 8
+  let b := emitMov32ri b rax ExitCode.invalidCallTarget.toUInt32
+  emitJmpFixup b epilogue
+
+/-- What all `callx` sites of an image share. A site calls it with the target address in `rdx` and its own pc in
+    `ecx`, for the fault path, so the return address of the frame is the one its `CALL` pushed and the callee's
+    `RET` is predicted. The checks come in the order of the interpreter: call depth, start of the text, end of the
+    text; the low three bits of the address are dropped. The cell of the pc table is a leader's displacement from
+    the table (negative), or a word offset into the cold pool, which `coldMidShared` gets with the slot. -/
+def emitX64CallxStub (b : CodeBuf) (step maxD : Int32) (textVaddr numSlots : UInt64)
+    (targets : FixedTargets) : CodeBuf :=
+  let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+  let b := emitAlu64ri32 b .cmp rax maxD
+  let b := emitJccFixup b .ae targets.directDepthFault
+  let b := emitImm64Compact b rax textVaddr
+  let b := emitX64TargetCheck (emitAlu64rr b .sub rdx rax) .ae targets.epilogueCommon
+  let b := emitShift64imm b .shr rdx 3
+  let b := emitImm64Compact b rax numSlots
+  let b := emitX64TargetCheck (emitAlu64rr b .cmp rdx rax) .b targets.epilogueCommon
+  let b := emitMov64rm b rax rsp (frameOffCallDepth + 8)
+  let b := emitX64CalleeFrame step b
+  let b := lookupCallPc b rdx targets.pcTable
+  let b := emitTest32rr b rax rax
+  let b := emitJccRel8 b .ns 8
+  let b := emitMovsxd b rdx rax
+  let b := emitAlu64rr b .add rdx rcx
+  let b := emitJmpRel8 b 27
+  let b := emitAlu32ri32 b .and rax 0x3FFFFFFF
+  let b := emitShift64imm b .shl rax 3
+  let b := emitMov64mr b rsp 16 rax
+  let b := emitMov64mr b rsp 24 rdx
+  let b := emitLeaRipFixup b rdx targets.coldMidShared
+  emitJmpReg b rdx
 
 /-- The length of `emitX64CalleePrologue`: it holds no branch that relaxation shortens. -/
 def calleePrologueLen (ver : Version) (cfg : AgaveConfig) : Nat :=
@@ -1074,28 +1112,13 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let b := emitCallFixup b pro
         emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
   | .callReg reg =>
-    -- Agave / `PackedSem` exact consensus order:
-    -- (a) `callDepthExceeded` (`depth + 1 >= maxCallDepth`) BEFORE `vaddr` bounds!
-    -- (b) Truncate unaligned `vaddr >= cfg.textVaddr` via `(vaddr - textVaddr) >>> 3` (no `test 7`!).
-    -- (c) For every `tgt < plan.numSlots` (including `.empty` LDDW 2nd slots), push the uniform
-    --     RSB frame and dispatch via `.pc_table[tgt]` (negative = hot leader, positive = `coldMidShared`).
-    let (st, depthTgt) := st.allocFaultStub pcU32 trapRefund .callDepthExceeded
-    let (st, invTgt) := st.allocFaultStub pcU32 trapRefund .invalidCallTarget
-    let maxD := if cfg.maxCallDepth > 0 then cfg.maxCallDepth - 1 else 0
+    let maxD : Int32 := Int32.ofInt (if cfg.maxCallDepth > 0 then cfg.maxCallDepth - 1 else 0)
+    let (st, stub) := st.stubFor (.callx (callFrameStep ver cfg) maxD cfg.textVaddr plan.numSlots.toUInt64)
     st.withCb fun b =>
-      let b := emitMov64rm b rax rsp frameOffCallDepth
-      let b := emitAlu64ri32 b .cmp rax (Int32.ofInt maxD)
-      let b := emitJccFixup b .ae depthTgt
       let b := emitLoadGuestReg b rdx reg
-      let b := emitImm64Compact b rcx cfg.textVaddr
-      let b := emitAlu64rr b .sub rdx rcx
-      let b := emitJccFixup b .b invTgt
-      let b := emitShift64imm b .shr rdx 3
-      let b := emitImm64Compact b rcx plan.numSlots.toUInt64
-      let b := emitAlu64rr b .cmp rdx rcx
-      let b := emitJccFixup b .ae invTgt
+      let b := emitMov32ri b rcx pcU32
       let b := if trapRefund == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt trapRefund)
-      let b := emitX64RsbCallPcTableSeq ver cfg b targets.pcTable targets.coldMidShared
+      let b := emitCallFixup b stub
       let b := if trapRefund == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt trapRefund)
       reloadWins b true true
   | .callSyscall hash =>
@@ -1316,15 +1339,15 @@ def emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UInt32) : E
     let b := emitShift64imm b .shr other 32
     let b := emitAlu32ri32 b .cmp other 4
     let b := emitJccRelaxFixup b .a miss
+    let b := emitMov32rr b rax w
     let b := emitShift32imm b .shl other 4
+    let b := emitX64AddSpanChunks b (x64SpanSubChunks span)
     let b := emitAdd64rm b other rsp (frameOffEntryRsp + 16)
-    let b := emitMov64rm b rax other (tbl + 8)
-    let b := emitX64SubSpanChunks b (x64SpanSubChunks span) miss
-    let b := emitAlu32rr b .cmp w rax
+    let b := emitCmp64rm b rax other (tbl + 8)
     let b := emitJccRelaxFixup b .a miss
     let b := emitAdd64rm b w other tbl
     let b := emitPop64 b other
-    emitRet (emitTest64rr b w w)
+    emitRet b
   (st.markTargetHere miss).withCb fun b =>
     let b := emitGuessTry b write span w other
     let b := emitMov64rr b rax w
@@ -2196,6 +2219,8 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
         s := s.withCb fun b =>
           X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
             (s.targets.directProFor k.callee.toNat)
+      | .callx step maxD textVaddr numSlots =>
+        s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
     s := s.markTargetHere depthFault
     return s.withCb fun b =>
       let b := emitAlu64ri32 b .add rsp 8
@@ -2249,7 +2274,8 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) :
     emitRet b
   let st := st.markTargetHere targets.translateLoad
   let st := st.withCb fun b =>
-    emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none
+    emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
+      (some targets.refreshWinTables)
   let st := st.markTargetHere targets.translateStore
   let st := st.withCb fun b =>
     emitX64TranslateHelper ir.version plan.cfg true (emitX64ExtFast true b (frameOffCtx + 16))

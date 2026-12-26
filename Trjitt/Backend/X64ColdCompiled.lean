@@ -419,7 +419,7 @@ theorem compiled_coldImage (hc : HasCore ir plan) {arch : X64Arch} {a : X64Abi} 
   obtain ⟨c1, c2⟩ := core_placed h hc
   have hsz : (compileX64 ir plan).code.size < 2 ^ 31 :=
     Nat.lt_of_le_of_lt (finalize_size_le (wf_compiled h) _ _) h.bytes
-  have hl := X64CompiledHelpers.compiled_loadsAt (env := oracleEnv a) h arch.profile hgap himg
+  have hl := X64CompiledHelpers.compiled_loadsAt (H := H) h hgap himg hsz
   have hs := X64CompiledHelpers.compiled_storesAt h hS hgap himg hsz
   have e : ∀ {k : Nat}, k < 20 → land ir plan (ir.numSlots + k).toUInt32 = finalAt ir plan (ir.numSlots + k) := fun hk' => land_fixed h hk'
   exact {

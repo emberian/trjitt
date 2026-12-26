@@ -3,7 +3,8 @@ import Trjitt.Backend.X64CallDirect
 /-!
 # The pieces of an indirect call
 
-Checks, callee frame, pc-table lookup and dispatch of `emitX64Op`'s `callReg` arm.
+The checks of the shared stub (`emitX64CallxStub`), the pc-table lookup and the dispatch. `indirectFrameItems` is the frame of a
+call out of the middle of a block, which pushes its own return address.
 -/
 
 namespace Trjitt.Backend.X64OpSimCall
@@ -456,114 +457,210 @@ theorem indirectFrame_run {q : Nat} (z : RunIn prof a img (q + 112) s0) {step : 
 def loadGuest (reg : Sbpf.Reg) : List Byte :=
   if reg.toNat < 10 then mov64rr rdx (hostRegOf reg) else mov64rm rdx rsp 32
 
-/-- Depth, lower bound and upper bound of an indirect call. -/
-def callRegChecks (maxD : Int32) (reg : Sbpf.Reg) (text nslots : UInt64) (depth inv : UInt32) :
-    List Item :=
-  [.ins (mov64rm rax rsp 40), .ins (alu64ri32 .cmp rax maxD), .rel [0x0F#8, 0x83#8] depth,
-   .ins (loadGuest reg), .ins (immInsn rcx text), .ins (alu64rr .sub rdx rcx),
-   .rel [0x0F#8, 0x82#8] inv, .ins (shift64imm .shr rdx 3), .ins (immInsn rcx nslots),
-   .ins (alu64rr .cmp rdx rcx), .rel [0x0F#8, 0x83#8] inv]
+/-- A check of the target: past `ok` the run goes on, else the return address into the call site comes off
+    and the program ends. The pad is 14 bytes long. -/
+def targetCheck (bs : List Byte) (ok : X64Cond) (epi : UInt32) : List Item :=
+  [.ins bs, .ins (jccRel8 ok (Int8.ofInt ((14 : Nat) : Int))), .ins (alu64ri32 .add rsp 8),
+   .ins (mov32ri rax ExitCode.invalidCallTarget.toUInt32), .rel [0xE9#8] epi]
 
-/-- The first three pieces: the depth check. -/
-theorem callRegDepth_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {p : Nat}
-    {maxD : Int32} {reg : Sbpf.Reg} {text nslots : UInt64} {depth inv : UInt32} {d : BitVec 64}
-    (hcode : ItemsAt img off k (callRegChecks maxD reg text nslots depth inv))
-    (hsp : g.rsp = a.stackBase.add p) (hd : Fact.w64 (.stk (p + 40)) d ∈ F)
-    (hdt : off depth < img.size) :
-    ExecReach prof s (CS a lo hi c s0
-      (if (maxD.toBitVec.signExtend 64).toNat ≤ d.toNat then off depth
-        else k + (mov64rm rax rsp 40).length + (alu64ri32 .cmp rax maxD).length + 6)
-      { g with rax := d } F) := by
-  simp only [callRegChecks, ItemsAt] at hcode
-  obtain ⟨c1, c2, c3, -⟩ := hcode
-  krun h.load z rax rsp 40 (.stk (p + 40)) d hd
-    (ea_stk (d := 40) hsp (by decide +kernel) (by omega)) c1 => s1 h1
-  by_cases hx : (maxD.toBitVec.signExtend 64).toNat ≤ d.toNat
-  · rw [ite_eq_left hx]
-    exact ExecReach.of_steps (h1.cmpJae_t z rax maxD (off depth) hdt c2 c3 hx)
-  · rw [ite_eq_right hx]
-    exact ExecReach.of_steps (h1.cmpJae_f z rax maxD (off depth) hdt c2 c3 (Nat.not_le.mp hx))
+theorem targetCheck_run (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {g' : Gprs}
+    (bs : List Byte) (ok : X64Cond) {epi : UInt32} (x y : Bool) (hcc : ccTracked ok = true)
+    (hst : CodeBuf.SliceAt img k (bs.map byteToU8) → ∀ mem vec cf zf,
+      Is s0.cpu.pkru s0.cpu.rflags.df s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩ →
+      ExecSteps prof 1 s (fun s' => Is s0.cpu.pkru s0.cpu.rflags.df s'
+        ⟨a.codeBase.add (k + bs.length), g', mem, vec, x, y⟩))
+    (hcode : ItemsAt img off k (targetCheck bs ok epi)) (hend : k + itemsLen (targetCheck bs ok epi) < img.size)
+    (hepi : off epi < img.size) :
+    ExecReach prof s (if ccVal ok x y = true then CS a lo hi c s0 (k + itemsLen (targetCheck bs ok epi)) g' F
+      else CS a lo hi c s0 (off epi) { g' with
+        rax := ExitCode.invalidCallTarget.toUInt32.toBitVec.setWidth 64
+        rsp := g'.rsp + (8 : Int32).toBitVec.signExtend 64 } F) := by
+  have hl : k + itemsLen (targetCheck bs ok epi) = k + bs.length + 2 + 14 := by
+    have h1 : (jccRel8 ok (Int8.ofInt ((14 : Nat) : Int))).length = 2 := rfl
+    have h2 : (alu64ri32 .add rsp 8).length = 4 := by decide
+    have h3 : (mov32ri rax ExitCode.invalidCallTarget.toUInt32).length = 5 := rfl
+    simp only [targetCheck, itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, h1, h2, h3,
+      List.length_cons, List.length_nil]
+    omega
+  simp only [targetCheck, ItemsAt] at hcode
+  obtain ⟨c1, c2, c3, c4, c5, -⟩ := hcode
+  have hsub := h.aluJcc8 z bs ok 14 x y hcc (by decide) (by rw [← hl]; exact hend) (hst c1) c2
+  refine ExecReach.trans (ExecReach.of_steps hsub) fun s1 h1 => ?_
+  by_cases hv : ccVal ok x y = true
+  · rw [ite_eq_left hv] at h1 ⊢
+    exact ExecReach.refl (h1.cast hl.symm rfl (fun _ hf => hf))
+  · rw [ite_eq_right hv] at h1 ⊢
+    krun h1.addri z rsp 8 c3 => s2 h2
+    krun h2.mov32ri z rax _ c4 => s3 h3
+    krun h3.jmp z (off epi) hepi c5 => s4 h4
+    exact ExecReach.refl h4
 
-/-- The bounds checks, after the depth check passed. -/
-theorem callRegBounds_run {maxD : Int32} (z : RunIn prof a img hi s0) (h : CS a lo hi c s0
-      (k + (mov64rm rax rsp 40).length + (alu64ri32 .cmp rax maxD).length + 6) g F s) {p : Nat}
-    {reg : Sbpf.Reg} {text nslots v : UInt64} {depth inv : UInt32} {r10v : UInt64}
-    (hcode : ItemsAt img off k (callRegChecks maxD reg text nslots depth inv))
-    (hsp : g.rsp = a.stackBase.add p) (h10 : Fact.w64 (.stk (p + 32)) r10v.toBitVec ∈ F)
+/-- Call depth, lower bound and upper bound of an indirect call. The target is in `rdx`. -/
+def callxChecks (maxD : Int32) (text nslots : UInt64) (depthFault epi : UInt32) : List Item :=
+  thunkGuard maxD depthFault ++ (.ins (immInsn rax text) :: (targetCheck (alu64rr .sub rdx rax) .ae epi ++
+    (.ins (shift64imm .shr rdx 3) :: .ins (immInsn rax nslots) :: targetCheck (alu64rr .cmp rdx rax) .b epi)))
+
+/-- **The checks**, behind the `call` of the site: to the pad for the depth, to the epilogue with the exit code
+    `invalidCallTarget`, or on with the target's slot in `rdx`. -/
+theorem callxChecks_run {q : Nat} (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s)
+    {maxD : Int32} {text nslots v : UInt64} {depthFault epi : UInt32} {d : BitVec 64}
+    (hsp : g.rsp = a.stackBase.add (q + 104)) (hrdx : g.rdx = v.toBitVec) (hd : Fact.w64 (.stk (q + 112 + 40)) d ∈ F)
+    (hdf : off depthFault < img.size) (hepi : off epi < img.size)
+    (hend : k + itemsLen (callxChecks maxD text nslots depthFault epi) < img.size)
+    (hcode : ItemsAt img off k (callxChecks maxD text nslots depthFault epi)) :
+    ExecReach prof s (if (maxD.toBitVec.signExtend 64).toNat ≤ d.toNat then CS a lo hi c s0 (off depthFault) { g with rax := d } F
+      else if v < text ∨ nslots.toNat ≤ (v - text).toNat / 8 then fun s' => ∃ y, CS a lo hi c s0 (off epi)
+        { g with
+          rax := ExitCode.invalidCallTarget.toUInt32.toBitVec.setWidth 64, rdx := y
+          rsp := a.stackBase.add (q + 112) } F s'
+      else CS a lo hi c s0 (k + itemsLen (callxChecks maxD text nslots depthFault epi))
+        { g with rax := nslots.toBitVec, rdx := BitVec.ofNat 64 ((v - text).toNat / 8) } F) := by
+  have hl : k + itemsLen (callxChecks maxD text nslots depthFault epi) =
+      k + itemsLen (thunkGuard maxD depthFault) + (immInsn rax text).length + itemsLen (targetCheck (alu64rr .sub rdx rax) .ae epi) +
+        (shift64imm .shr rdx 3).length + (immInsn rax nslots).length + itemsLen (targetCheck (alu64rr .cmp rdx rax) .b epi) := by
+    unfold callxChecks
+    simp only [itemsLen_append, itemsLen_cons, Item.len]; omega
+  rw [hl] at hend
+  obtain ⟨cg, cb⟩ := itemsAt_append.mp hcode
+  simp only [thunkGuard, ItemsAt] at cg
+  obtain ⟨g1, g2, g3, -⟩ := cg
+  obtain ⟨b1, cb⟩ := cb
+  obtain ⟨b2, cb⟩ := itemsAt_append.mp cb
+  obtain ⟨b3, b4, b5⟩ := cb
+  have esp : a.stackBase.add (q + 104) + (8 : Int32).toBitVec.signExtend 64 = a.stackBase.add (q + 112) := by
+    rw [show (8 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 8 by decide +kernel]; exact addr_add_add _ _ _
+  krun h.load z rax rsp 48 (.stk (q + 112 + 40)) d hd (ea_stk (d := 48) hsp (by decide +kernel) (by omega)) g1 => s1 h1
+  by_cases hdep : (maxD.toBitVec.signExtend 64).toNat ≤ d.toNat
+  · rw [ite_eq_left hdep]
+    exact ExecReach.of_steps (h1.cmpJae_t z rax maxD (off depthFault) hdf g2 g3 hdep)
+  rw [ite_eq_right hdep]
+  kruns ExecReach.of_steps (h1.cmpJae_f z rax maxD (off depthFault) hdf g2 g3 (Nat.not_le.mp hdep)) => s2 h2
+  replace h2 := h2.cast (k' := k + itemsLen (thunkGuard maxD depthFault)) (by unfold thunkGuard; klen) rfl (fun _ hf => hf)
+  krun h2.imm64 z rax text b1 => s3 h3
+  rw [hrdx, hsp] at h3
+  refine ExecReach.trans (targetCheck_run z h3 (g' := { g with
+      rax := text.toBitVec, rdx := v.toBitVec - text.toBitVec, rsp := a.stackBase.add (q + 104) }) (alu64rr .sub rdx rax) .ae
+    (decide (v.toBitVec.toNat < text.toBitVec.toNat)) (v.toBitVec == text.toBitVec) rfl
+    (fun hc _ _ _ _ is => K.sub64rr is rdx rax _ (h3.code z hc) rfl) b2 (by omega) hepi) fun s4 h4 => ?_
+  by_cases hlt : v < text
+  · rw [ite_eq_right (by
+      show ¬ (!decide (v.toBitVec.toNat < text.toBitVec.toNat)) = true
+      rw [decide_eq_true (show v.toBitVec.toNat < text.toBitVec.toNat from hlt)]; decide)] at h4
+    rw [ite_eq_left (Or.inl hlt)]
+    dsimp only at h4
+    rw [esp] at h4
+    exact ExecReach.refl ⟨_, h4⟩
+  rw [ite_eq_left (by
+    show (!decide (v.toBitVec.toNat < text.toBitVec.toNat)) = true
+    rw [decide_eq_false (show ¬ v.toBitVec.toNat < text.toBitVec.toNat from hlt)]; rfl)] at h4
+  krun h4.shift64 z .shr rdx 3 b3 => s5 h5
+  have e3 : evalX64Shift .shr (v.toBitVec - text.toBitVec) ((3 : UInt8).toNat % 64) = BitVec.ofNat 64 ((v - text).toNat / 8) := by
+    show (v.toBitVec - text.toBitVec) >>> 3 = _
+    apply BitVec.eq_of_toNat_eq
+    have e : (v - text).toNat = (v.toBitVec - text.toBitVec).toNat := rfl
+    have := (v.toBitVec - text.toBitVec).isLt
+    rw [e, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  rw [e3] at h5
+  krun h5.imm64 z rax nslots b4 => s6 h6
+  have ht : (BitVec.ofNat 64 ((v - text).toNat / 8)).toNat = (v - text).toNat / 8 := by
+    have : (v - text).toNat < 2 ^ 64 := (v - text).toBitVec.isLt
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
+  have hn : nslots.toNat = nslots.toBitVec.toNat := rfl
+  refine ExecReach.trans (targetCheck_run z h6 (g' := { g with
+      rax := nslots.toBitVec, rdx := BitVec.ofNat 64 ((v - text).toNat / 8), rsp := a.stackBase.add (q + 104) })
+    (alu64rr .cmp rdx rax) .b
+    (decide ((BitVec.ofNat 64 ((v - text).toNat / 8)).toNat < nslots.toBitVec.toNat)) (BitVec.ofNat 64 ((v - text).toNat / 8) == nslots.toBitVec) rfl
+    (fun hc _ _ _ _ is => K.cmp64rr is rdx rax _ (h6.code z hc) rfl) b5 (by exact hend) hepi) fun s7 h7 => ?_
+  by_cases hge : nslots.toNat ≤ (v - text).toNat / 8
+  · rw [ite_eq_right (by
+      show ¬ decide ((BitVec.ofNat 64 ((v - text).toNat / 8)).toNat < nslots.toBitVec.toNat) = true
+      rw [ht, ← hn, decide_eq_false (Nat.not_lt.mpr hge)]; decide)] at h7
+    rw [ite_eq_left (Or.inr hge)]
+    dsimp only at h7
+    rw [esp] at h7
+    exact ExecReach.refl ⟨_, h7⟩
+  · rw [ite_eq_left (by
+      show decide ((BitVec.ofNat 64 ((v - text).toNat / 8)).toNat < nslots.toBitVec.toNat) = true
+      rw [ht, ← hn]; exact decide_eq_true (Nat.not_le.mp hge))] at h7
+    rw [ite_eq_right (fun hh => hh.elim hlt hge)]
+    refine ExecReach.refl (h7.cast hl.symm ?_ (fun _ hf => hf))
+    rw [← hsp]
+
+/-! ## The site and the stub of an indirect call -/
+
+/-- The site of an indirect call: target address, slot for the fault path, refund, `call`. -/
+def callxSite (reg : Sbpf.Reg) (pc32 : UInt32) (refund : Nat) (stub : UInt32) : List Item :=
+  [.ins (loadGuest reg), .ins (mov32ri rcx pc32)] ++
+    (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund)) ++ [.rel [0xE8#8] stub])
+
+/-- What all indirect calls of an image share: `emitX64CallxStub`. -/
+def callxStub (step maxD : Int32) (text nslots : UInt64) (depthFault table coldMid epi : UInt32) : List Item :=
+  callxChecks maxD text nslots depthFault epi ++ (.ins (mov64rm rax rsp 48) ::
+    (calleeItems step ++ (lookupItems table ++ dispatchItems coldMid)))
+
+/-- From the site to the shared stub, with the return address on the stack. -/
+theorem callxSite_run {q : Nat} (z : RunIn prof a img (q + 112) s0) (h : CS a lo (q + 112) c s0 k g F s)
+    {reg : Sbpf.Reg} {pc32 stub : UInt32} {refund : Nat} {v r10v : UInt64} (hlo : lo ≤ q + 104)
+    (hsp : g.rsp = a.stackBase.add (q + 112)) (h10 : Fact.w64 (.stk (q + 112 + 32)) r10v.toBitVec ∈ F)
     (hv : if reg.toNat < 10 then g.get (hostRegOf reg) = v.toBitVec else v = r10v)
-    (hinv : off inv < img.size) :
-    ExecReach prof s (fun s' =>
-      (if v < text ∨ nslots.toNat ≤ (v - text).toNat / 8 then
-        ∃ x y, CS a lo hi c s0 (off inv) { g with rcx := x, rdx := y } F s'
-      else CS a lo hi c s0 (k + itemsLen (callRegChecks maxD reg text nslots depth inv))
-        { g with rcx := nslots.toBitVec, rdx := BitVec.ofNat 64 ((v - text).toNat / 8) } F s')) := by
-  have hk : k + itemsLen (callRegChecks maxD reg text nslots depth inv) =
-      k + (mov64rm rax rsp 40).length + (alu64ri32 .cmp rax maxD).length + 6 +
-        (loadGuest reg).length + (immInsn rcx text).length + (alu64rr .sub rdx rcx).length + 6 +
-        (shift64imm .shr rdx 3).length + (immInsn rcx nslots).length +
-        (alu64rr .cmp rdx rcx).length + 6 := by unfold callRegChecks; klen
-  simp only [callRegChecks, ItemsAt] at hcode
-  obtain ⟨-, -, -, c4, c5, c6, c7, c8, c9, c10, c11, -⟩ := hcode
-  have hload : ExecReach prof s (CS a lo hi c s0
-      (k + (mov64rm rax rsp 40).length + (alu64ri32 .cmp rax maxD).length + 6 +
-        (loadGuest reg).length) { g with rdx := v.toBitVec } F) := by
-    unfold loadGuest at c4 ⊢
+    (hcl : Clear 8 (.stk (q + 104)) F) (hstub : off stub < img.size)
+    (hcode : ItemsAt img off k (callxSite reg pc32 refund stub)) :
+    ExecReach prof s (CS a lo (q + 112) c s0 (off stub)
+      { g with
+        rdx := v.toBitVec, rcx := pc32.toBitVec.setWidth 64
+        r15 := g.r15 + (Int32.ofInt refund).toBitVec.signExtend 64, rsp := a.stackBase.add (q + 104) }
+      (.w64 (.stk (q + 104)) (a.codeBase.add (k + itemsLen (callxSite reg pc32 refund stub))) :: F)) := by
+  obtain ⟨chead, ctail⟩ := itemsAt_append.mp hcode
+  obtain ⟨copt, ccall, -⟩ := itemsAt_append.mp ctail
+  simp only [ItemsAt] at chead
+  obtain ⟨c1, c2, -⟩ := chead
+  have hload : ExecReach prof s (CS a lo (q + 112) c s0 (k + (loadGuest reg).length) { g with rdx := v.toBitVec } F) := by
+    unfold loadGuest at c1 ⊢
     by_cases hr : reg.toNat < 10
-    · rw [ite_eq_left hr] at c4 ⊢ hv
-      krun h.mov64rr z rdx (hostRegOf reg) c4 => s1 h1
+    · rw [ite_eq_left hr] at c1 ⊢ hv
+      krun h.mov64rr z rdx (hostRegOf reg) c1 => s1 h1
       rw [hv] at h1
       exact ExecReach.refl h1
-    · rw [ite_eq_right hr] at c4 ⊢ hv
+    · rw [ite_eq_right hr] at c1 ⊢ hv
       subst hv
-      exact ExecReach.of_steps (h.load z rdx rsp 32 (.stk (p + 32)) _ h10
-        (ea_stk (d := 32) hsp (by decide +kernel) (by omega)) c4)
+      exact ExecReach.of_steps (h.load z rdx rsp 32 (.stk (q + 112 + 32)) _ h10
+        (ea_stk (d := 32) hsp (by decide +kernel) (by omega)) c1)
   refine ExecReach.trans hload fun s1 h1 => ?_
-  krun h1.imm64 z rcx text c5 => s2 h2
-  have hsub := h2.aluJcc z (g' := { g with rcx := text.toBitVec, rdx := v.toBitVec - text.toBitVec })
-    (alu64rr .sub rdx rcx) .b (off inv) _ _ rfl hinv
-    (fun _ _ _ _ is => K.sub64rr is rdx rcx _ (h2.code z c6) rfl) c7
-  have hvt : (v < text) ↔ v.toBitVec.toNat < text.toBitVec.toNat := Iff.rfl
-  refine ExecReach.trans (ExecReach.of_steps hsub) fun s3 h3 => ?_
-  by_cases hlt : v < text
-  · have hx : ccVal .b (decide (v.toBitVec.toNat < text.toBitVec.toNat))
-        (v.toBitVec == text.toBitVec) = true := decide_eq_true hlt
-    refine ExecReach.refl ?_
-    rw [ite_eq_left (Or.inl hlt)]
-    exact ⟨_, _, h3.cast (ite_eq_left hx) rfl (fun _ hf => hf)⟩
-  · have hx : ¬ ccVal .b (decide (v.toBitVec.toNat < text.toBitVec.toNat))
-        (v.toBitVec == text.toBitVec) = true := by
-      show ¬ decide (v.toBitVec.toNat < text.toBitVec.toNat) = true
-      rw [decide_eq_true_iff]; exact hlt
-    replace h3 := h3.cast (ite_eq_right hx) rfl (fun _ hf => hf)
-    krun h3.shift64 z .shr rdx 3 c8 => s4 h4
-    have e3 : evalX64Shift .shr (v.toBitVec - text.toBitVec) ((3 : UInt8).toNat % 64) =
-        BitVec.ofNat 64 ((v - text).toNat / 8) := by
-      show (v.toBitVec - text.toBitVec) >>> 3 = _
-      apply BitVec.eq_of_toNat_eq
-      have e : (v - text).toNat = (v.toBitVec - text.toBitVec).toNat := rfl
-      have := (v.toBitVec - text.toBitVec).isLt
-      rw [e, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat,
-        Nat.mod_eq_of_lt (by omega)]
-    rw [e3] at h4
-    krun h4.imm64 z rcx nslots c9 => s5 h5
-    have hcmp := h5.aluJcc z (g' := { g with
-        rcx := nslots.toBitVec, rdx := BitVec.ofNat 64 ((v - text).toNat / 8) })
-      (alu64rr .cmp rdx rcx) .ae (off inv) _ _ rfl hinv
-      (fun _ _ _ _ is => K.cmp64rr is rdx rcx _ (h5.code z c10) rfl) c11
-    refine ExecReach.trans (ExecReach.of_steps hcmp) fun s6 h6 => ExecReach.refl ?_
-    have ht : (BitVec.ofNat 64 ((v - text).toNat / 8)).toNat = (v - text).toNat / 8 := by
-      have : (v - text).toNat < 2 ^ 64 := (v - text).toBitVec.isLt
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-    have hn : nslots.toNat = nslots.toBitVec.toNat := rfl
-    by_cases hge : nslots.toNat ≤ (v - text).toNat / 8
-    · rw [ite_eq_left (Or.inr hge)]
-      refine ⟨_, _, h6.cast (ite_eq_left ?_) rfl (fun _ hf => hf)⟩
-      show (!decide ((BitVec.ofNat 64 ((v - text).toNat / 8)).toNat < nslots.toBitVec.toNat)) = true
-      rw [ht, ← hn, decide_eq_false (Nat.not_lt.mpr hge)]; rfl
-    · rw [ite_eq_right (fun h => h.elim hlt hge)]
-      refine h6.cast ((ite_eq_right ?_).trans hk.symm) rfl (fun _ hf => hf)
-      show ¬ (!decide ((BitVec.ofNat 64 ((v - text).toNat / 8)).toNat < nslots.toBitVec.toNat)) = true
-      rw [ht, ← hn, decide_eq_true (Nat.not_le.mp hge)]; decide
+  krun h1.mov32ri z rcx pc32 c2 => s2 h2
+  replace h2 := h2.cast (k' := k + itemsLen [Item.ins (loadGuest reg), .ins (mov32ri rcx pc32)]) (by klen) rfl (fun _ hf => hf)
+  kruns h2.optAdd z _ x64Cu _ (optRefund_zero refund) copt => s3 h3
+  krun h3.call z (off stub) (q + 104) hsp hlo (by omega) hcl hstub ccall => s4 h4
+  refine ExecReach.refl (h4.cast rfl rfl ?_)
+  have hk : k + itemsLen [Item.ins (loadGuest reg), .ins (mov32ri rcx pc32)] +
+      itemsLen (optIns (refund == 0) (alu64ri32 .add x64Cu (Int32.ofInt refund))) + 5 =
+      k + itemsLen (callxSite reg pc32 refund stub) := by unfold callxSite; klen
+  rw [hk]
+  exact fun _ hf => hf
+
+/-- The two ways of listing a callee's frame agree. -/
+theorem indirectFrame_sub {q kR : Nat} {ctx depth r10 entry step : BitVec 64} :
+    ∀ f ∈ indirectFrame a g q kR ctx depth r10 entry step, f ∈ directFrame a g q kR ctx depth r10 entry step := by
+  intro f hf
+  have hs : ∀ (i : Nat) (r : X64Reg) (d : Nat), ([r11, r12, r13, r14, rbp] : List X64Reg)[i]? = some r → 104 - 8 * (i + 1) = d → i < 5 →
+      Fact.w64 (.stk (q + d)) (g.get r) ∈ directFrame a g q kR ctx depth r10 entry step := fun i r d hi hd h5 => by
+    have := savedFacts_mem g.get [r11, r12, r13, r14, rbp] (q + 104) i r hi
+    rw [show q + 104 - 8 * (i + 1) = q + d by omega] at this
+    exact List.mem_append_right _ this
+  have hh : ∀ f ∈ directHead a q kR ctx depth r10 entry step, f ∈ directFrame a g q kR ctx depth r10 entry step :=
+    fun f h => List.mem_append_left _ h
+  unfold directHead at hh
+  simp only [indirectFrame, List.mem_cons, List.not_mem_nil, or_false] at hf
+  rcases hf with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact hh _ (by kmem)
+  · exact hh _ (by kmem)
+  · exact hh _ (by kmem)
+  · exact hh _ (by kmem)
+  · exact hs 4 rbp 64 rfl rfl (by decide)
+  · exact hs 3 r14 72 rfl rfl (by decide)
+  · exact hs 2 r13 80 rfl rfl (by decide)
+  · exact hs 1 r12 88 rfl rfl (by decide)
+  · exact hs 0 r11 96 rfl rfl (by decide)
+  · exact hh _ (by kmem)
 
 end
 
@@ -571,7 +668,8 @@ end
 #trjitt_verify_axioms dispatchHot_run
 #trjitt_verify_axioms dispatchCold_run
 #trjitt_verify_axioms indirectFrame_run
-#trjitt_verify_axioms callRegDepth_run
-#trjitt_verify_axioms callRegBounds_run
+#trjitt_verify_axioms targetCheck_run
+#trjitt_verify_axioms callxChecks_run
+#trjitt_verify_axioms callxSite_run
 
 end Trjitt.Backend.X64OpSimCall

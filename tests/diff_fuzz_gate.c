@@ -74,7 +74,8 @@ enum {
     MUT_BAD_CALLX_REFUND = 1,
     MUT_CLOBBER_CALLEE   = 2,
     MUT_WRONG_SYS_OOC    = 3,
-    MUT_STALE_COW        = 4
+    MUT_STALE_COW        = 4,
+    MUT_STALE_LAZY_READ  = 5
 };
 
 static uint64_t mix64(uint64_t x) {
@@ -111,6 +112,7 @@ typedef struct {
     uint32_t stack_len;
     int      flat_input_cow;
     int      heap_cow;
+    int      lazy_read;
     int      use_answer_mem;
     int      has_callx;
     uint8_t  ro_init[RO_BYTES];
@@ -278,12 +280,12 @@ static void init_world(ExecWorld *w, const FuzzProg *p, int64_t cu, int mutation
         c->input_len  = 0ULL;
         c->input_wptr = NULL;
         c->input_wlen = 0ULL;
-        /* Acct 0: pending COW at `0x400000000` (`256 B`) */
+        /* Acct 0: pending COW (and optional LAZY_READ with len=0) at `0x400000000` (`256 B`) */
         w->ext[n_ext] = (TrjittExtRegion){
             .vm_addr      = MM_INPUT_START,
-            .len          = ACCT_BYTES,
+            .len          = p->lazy_read ? 0ULL : ACCT_BYTES,
             .host_ptr     = w->in_shared,
-            .flags        = TRJITT_EXT_REGION_COW,
+            .flags        = TRJITT_EXT_REGION_COW | (p->lazy_read ? TRJITT_EXT_REGION_LAZY_READ : 0U),
             .region_index = n_ext
         };
         n_ext++;
@@ -297,12 +299,12 @@ static void init_world(ExecWorld *w, const FuzzProg *p, int64_t cu, int mutation
             .region_index = n_ext
         };
         n_ext++;
-        /* Acct 2: read-only at `0x400002000` (`256 B`) */
+        /* Acct 2: read-only (optional LAZY_READ with len=0) at `0x400002000` (`256 B`) */
         w->ext[n_ext] = (TrjittExtRegion){
             .vm_addr      = MM_INPUT_START + UINT64_C(0x2000),
-            .len          = ACCT_BYTES,
+            .len          = p->lazy_read ? 0ULL : ACCT_BYTES,
             .host_ptr     = w->in_shared + 2U * ACCT_BYTES,
-            .flags        = 0U,
+            .flags        = p->lazy_read ? TRJITT_EXT_REGION_LAZY_READ : 0U,
             .region_index = n_ext
         };
         n_ext++;
@@ -361,11 +363,37 @@ static int upgrade_cow_entry(ExecWorld *w, TrjittNativeCtx *c, uint32_t idx) {
         trjitt_host_guess_regions(c);
         return 1;
     }
-    if (r->vm_addr == MM_INPUT_START && r->len == ACCT_BYTES) {
+    if (r->vm_addr == MM_INPUT_START &&
+        (r->len == ACCT_BYTES || (r->len == 0ULL && (r->flags & TRJITT_EXT_REGION_LAZY_READ) != 0U))) {
         memcpy(w->in_priv, w->in_shared, ACCT_BYTES);
         w->acct0_upgraded = 1;
         r->host_ptr       = w->in_priv;
+        r->len            = ACCT_BYTES;
         r->flags          = TRJITT_EXT_REGION_WRITABLE;
+        trjitt_host_guess_regions(c);
+        return 1;
+    }
+    return 0;
+}
+
+static int open_lazy_read_entry(ExecWorld *w, TrjittNativeCtx *c, uint32_t idx) {
+    TrjittExtRegion *r = &w->ext[idx];
+    if ((r->flags & TRJITT_EXT_REGION_LAZY_READ) == 0U) return 0;
+    w->cow_faults++;
+    if (w->mutation == MUT_STALE_LAZY_READ) {
+        /* Synthetic fault 5: open lazy-read region pointing at zeroed scratch instead of backing bytes! */
+        memset(w->blackhole + 2U * ACCT_BYTES, 0, ACCT_BYTES);
+        r->host_ptr = w->blackhole + 2U * ACCT_BYTES;
+        r->len      = ACCT_BYTES;
+        r->flags   &= ~TRJITT_EXT_REGION_LAZY_READ;
+        trjitt_host_guess_regions(c);
+        return 1;
+    }
+    if ((r->vm_addr == MM_INPUT_START || r->vm_addr == MM_INPUT_START + UINT64_C(0x2000)) &&
+        r->len == 0ULL) {
+        r->len    = ACCT_BYTES;
+        r->flags &= ~TRJITT_EXT_REGION_LAZY_READ;
+        trjitt_host_guess_regions(c);
         return 1;
     }
     return 0;
@@ -405,8 +433,16 @@ static uint8_t *translate_slice(ExecWorld *w, TrjittNativeCtx *c, uint64_t vaddr
     }
     for (uint32_t i = 0U; i < w->ext_count; i++) {
         TrjittExtRegion *r = &w->ext[i];
-        if (vaddr >= r->vm_addr && vaddr - r->vm_addr <= r->len &&
-            len <= r->len - (vaddr - r->vm_addr)) {
+        if (vaddr < r->vm_addr) break;
+        if (i + 1U < w->ext_count && vaddr >= w->ext[i + 1U].vm_addr) continue;
+        if (allow_cow_upgrade && !is_store && (r->flags & TRJITT_EXT_REGION_LAZY_READ) != 0U) {
+            (void)open_lazy_read_entry(w, c, i);
+        } else if (allow_cow_upgrade && is_store && (r->flags & TRJITT_EXT_REGION_COW) != 0U &&
+                   (r->flags & TRJITT_EXT_REGION_LAZY_READ) != 0U &&
+                   vaddr - r->vm_addr <= ACCT_BYTES && len <= ACCT_BYTES - (vaddr - r->vm_addr)) {
+            if (upgrade_cow_entry(w, c, i)) return r->host_ptr + (vaddr - r->vm_addr);
+        }
+        if (vaddr - r->vm_addr <= r->len && len <= r->len - (vaddr - r->vm_addr)) {
             if (!is_store) return r->host_ptr + (vaddr - r->vm_addr);
             if ((r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) ==
                 TRJITT_EXT_REGION_WRITABLE) {
@@ -445,7 +481,13 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
     }
 
     if (c->fault_kind == TRJITT_FAULT_LOAD_AV) {
-        return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+        uint8_t *p = translate_slice(w, c, c->fault_vaddr, c->fault_len, 0, 1);
+        if (p == NULL) return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+        c->fault_kind  = 0U;
+        c->fault_vaddr = 0ULL;
+        c->fault_len   = 0U;
+        c->exit_code   = 0U;
+        return 0;
     }
     if (c->fault_kind == TRJITT_FAULT_STORE_AV) {
         uint8_t *p = translate_slice(w, c, c->fault_vaddr, c->fault_len, 1, 1);
@@ -476,8 +518,8 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
         if (id == SYS_SOL_MEMCMP) {
             const uint8_t *px = NULL, *py = NULL;
             if (n > 0ULL) {
-                px = translate_slice(w, c, a, n, 0, 0);
-                py = translate_slice(w, c, b, n, 0, 0);
+                px = translate_slice(w, c, a, n, 0, 1);
+                py = translate_slice(w, c, b, n, 0, 1);
                 if (px == NULL || py == NULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
             }
             if ((o & 3ULL) != 0ULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
@@ -500,7 +542,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
             }
             const uint8_t *src = NULL;
             if (id != SYS_SOL_MEMSET) {
-                src = translate_slice(w, c, b, n, 0, 0);
+                src = translate_slice(w, c, b, n, 0, 1);
                 if (src == NULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
             }
             uint8_t *dst = translate_slice(w, c, a, n, 1, 1);
@@ -509,7 +551,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
                 memset(dst, (int)(b & 0xFFULL), (size_t)n);
             } else {
                 /* Re-translate `src` after potential CoW upgrade of `dst` on shared backing memory. */
-                src = translate_slice(w, c, b, n, 0, 0);
+                src = translate_slice(w, c, b, n, 0, 1);
                 memmove(dst, src, (size_t)n);
             }
         }
@@ -723,12 +765,22 @@ static ExecSummary run_ref_interp(const FuzzProg *p, ExecWorld *w) {
             uint64_t addr = c->regs[src] + (uint64_t)(int64_t)off;
             uint8_t *ptr = translate_slice(w, c, addr, width, 0, 0);
             if (ptr == NULL) {
-                c->exit_code   = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 c->fault_kind  = TRJITT_FAULT_LOAD_AV;
                 c->fault_vaddr = addr;
                 c->fault_len   = width;
-                c->halt_pc     = pc;
-                break;
+                c->exit_code   = 0U;
+                int64_t cb_rc  = host_syscall_cb(c);
+                if (cb_rc == 0 && c->exit_code == 0U) {
+                    ptr = translate_slice(w, c, addr, width, 0, 0);
+                }
+                if (ptr == NULL) {
+                    c->exit_code   = TRJITT_HOST_EXIT_ACCESS_VIOL;
+                    c->fault_kind  = TRJITT_FAULT_LOAD_AV;
+                    c->fault_vaddr = addr;
+                    c->fault_len   = width;
+                    c->halt_pc     = pc;
+                    break;
+                }
             }
             uint64_t val = 0ULL;
             if (width == 1U) val = ptr[0];
@@ -1310,6 +1362,11 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
     p->stack_len      = (ver == 1U || ver == 2U) ? (16U * FRAME_SIZE) : ((p->max_depth + 1U) * FRAME_SIZE);
     p->flat_input_cow = (int)(prng_u32(&rng, 3U) == 0U);
     p->heap_cow       = (int)(prng_u32(&rng, 2U) == 0U);
+#if defined(__x86_64__) || defined(__aarch64__)
+    p->lazy_read      = (!p->flat_input_cow) ? (int)(prng_u32(&rng, 2U) == 0U) : 0;
+#else
+    p->lazy_read      = 0;
+#endif
     p->use_answer_mem = (!p->heap_cow && !p->flat_input_cow) ? (int)(prng_u32(&rng, 2U) == 0U) : 0;
 
     for (size_t i = 0; i < RO_BYTES; i++) p->ro_init[i] = (uint8_t)prng_next(&rng);
@@ -1633,6 +1690,11 @@ static int run_one_mutation_probe(int mutation, const char *name) {
     p.stack_len      = 9U * FRAME_SIZE;
     p.flat_input_cow = 0;
     p.heap_cow       = 1;
+#if defined(__x86_64__) || defined(__aarch64__)
+    p.lazy_read      = 1;
+#else
+    p.lazy_read      = 0;
+#endif
     p.use_answer_mem = 0;
     for (size_t i = 0; i < RO_BYTES; i++) p.ro_init[i] = (uint8_t)(i + 1U);
     for (size_t i = 0; i < HEAP_BYTES; i++) p.heap_init[i] = (uint8_t)(0x40U + (i & 63U));
@@ -1643,20 +1705,24 @@ static int run_one_mutation_probe(int mutation, const char *name) {
 
     /* Function 0 (pc=0):
      *   store to CoW acct 0 (`0x400000000`),
+     *   load from lazy-read RO acct 2 (`0x400002000`) into `r8`,
      *   call `sol_memcpy_` (`cost = 10`),
      *   callx r5 -> Function 1 (v3 dst-encoded `0x8d, dst=5`),
-     *   fold callee-saved `r7` into `r0`, exit. */
+     *   fold callee-saved `r7` and `r8` into `r0`, exit. */
     emit_lddw(&p, 1U, MM_INPUT_START);
     emit_raw(&p, 0x7bU, 1U, 7U, 0, 0);              /* CoW store `[0x400000000] = r7` */
+    emit_lddw(&p, 8U, MM_INPUT_START + UINT64_C(0x2000));
+    emit_raw(&p, 0x79U, 8U, 8U, 0, 0);              /* Lazy-read load `r8 = [0x400002000]` */
     emit_lddw(&p, 1U, MM_HEAP_START);
     emit_lddw(&p, 2U, MM_INPUT_START);
     emit_raw(&p, 0xb7U, 3U, 0U, 0, 16);
     emit_raw(&p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCPY);
-    emit_lddw(&p, 5U, p.text_vaddr + 16ULL * 8ULL); /* Function 1 at slot 16 */
+    emit_lddw(&p, 5U, p.text_vaddr + 20ULL * 8ULL); /* Function 1 at slot 20 */
     emit_callx(&p, 5U);                             /* v3 dst-encoded callx r5 */
     emit_raw(&p, 0x0fU, 0U, 7U, 0, 0);              /* r0 += r7 (callee-saved) */
+    emit_raw(&p, 0x0fU, 0U, 8U, 0, 0);              /* r0 += r8 (lazy-read value) */
     emit_raw(&p, 0x95U, 0U, 0U, 0, 0);
-    while (p.n_slots < 16U) emit_raw(&p, 0x07U, 0U, 0U, 0, 1);
+    while (p.n_slots < 20U) emit_raw(&p, 0x07U, 0U, 0U, 0, 1);
     /* Function 1 (slot 16): invokes SYS_TRANSCRIPT_MIX, folds callee-saved `r7`, and returns r0. */
     emit_raw(&p, 0xb7U, 1U, 0U, 0, 3);
     emit_raw(&p, 0x85U, 0U, 0U, 0, (int32_t)SYS_TRANSCRIPT_MIX);
@@ -1709,19 +1775,23 @@ static int run_self_test_mutations(void) {
     static const struct {
         int         kind;
         const char *name;
-    } cases[4] = {
+    } cases[] = {
         { MUT_BAD_CALLX_REFUND, "bad-callx-meter-refund"    },
         { MUT_CLOBBER_CALLEE,   "callee-saved-r7-clobber"   },
         { MUT_WRONG_SYS_OOC,    "wrong-syscall-ooc-vs-abort"},
-        { MUT_STALE_COW,        "stale-cow-region-view"     }
+        { MUT_STALE_COW,        "stale-cow-region-view"     },
+#if defined(__x86_64__) || defined(__aarch64__)
+        { MUT_STALE_LAZY_READ,  "stale-lazy-read-view"      },
+#endif
     };
+    const int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
     int killed = 0;
-    for (size_t i = 0; i < 4U; i++) {
+    for (int i = 0; i < n_cases; i++) {
         killed += run_one_mutation_probe(cases[i].kind, cases[i].name);
     }
     double dt = monotonic_sec() - t0;
-    printf("[self-test] killed %d/4 synthetic faults in %.3f s\n", killed, dt);
-    if (killed != 4) return 1;
+    printf("[self-test] killed %d/%d synthetic faults in %.3f s\n", killed, n_cases, dt);
+    if (killed != n_cases) return 1;
     if (dt >= 1.0 && getenv("TRJITT_TEST_TIMING") != NULL) {
         fprintf(stderr, "SELF-TEST TIMING FAILED: %.3f s >= 1.0 s\n", dt);
         return 1;
@@ -1737,6 +1807,314 @@ typedef struct {
     const char *name;
     uint32_t    flag;
 } ModeSpec;
+
+/* ============================================================================
+ * Dedicated Multi-Region Same-4K-Page Header+Data Ping-Pong & Bad-Guess Gate
+ * ============================================================================
+ *
+ * Exercises 4 contiguous account regions inside a single 4 KiB guest page
+ * (`0x400000000 .. 0x400000200`, all mapping to `region_guess[0]`):
+ *   - `ext[0]`: `[0x400000000, +96)`  account 0 header (CoW -> upgraded to writable)
+ *   - `ext[1]`: `[0x400000060, +160)` account 0 data   (directly writable)
+ *   - `ext[2]`: `[0x400000100, +96)`  account 1 header (read-only)
+ *   - `ext[3]`: `[0x400000160, +160)` account 1 data   (directly writable)
+ */
+
+typedef struct {
+    TrjittHostCtx   hctx;
+    TrjittExtRegion ext[4];
+    _Alignas(16) uint8_t stack[MAX_STACK_BYTES];
+    _Alignas(16) uint8_t r0_shared[96];
+    _Alignas(16) uint8_t r0_priv[96];
+    _Alignas(16) uint8_t r1_data[160];
+    _Alignas(16) uint8_t r2_hdr[96];
+    _Alignas(16) uint8_t r3_data[160];
+    int             r0_upgraded;
+    uint32_t        cow_faults;
+} SamePageWorld;
+
+static uint8_t *same_page_lookup(TrjittNativeCtx *c, uint64_t va, uint64_t n, int store) {
+    if ((va >> 32) == 2ULL) {
+        uint64_t off = va & 0xFFFFFFFFULL;
+        if (n <= c->stack_len && off <= c->stack_len - n) return c->stack_wptr + off;
+        return NULL;
+    }
+    for (uint64_t i = 0; i < c->ext_regions_count; i++) {
+        const TrjittExtRegion *r = &c->ext_regions_ptr[i];
+        if (va >= r->vm_addr && n <= r->len && va - r->vm_addr <= r->len - n) {
+            if (store && (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) !=
+                             TRJITT_EXT_REGION_WRITABLE) return NULL;
+            return r->host_ptr + (va - r->vm_addr);
+        }
+    }
+    return NULL;
+}
+
+static int64_t same_page_host_cb(TrjittNativeCtx *c) {
+    SamePageWorld *w = (SamePageWorld *)c->user_data;
+    if (c->fault_kind == TRJITT_FAULT_STORE_AV) {
+        if (c->fault_vaddr >= MM_INPUT_START && c->fault_vaddr + c->fault_len <= MM_INPUT_START + 96ULL &&
+            (w->ext[0].flags & TRJITT_EXT_REGION_COW) != 0U) {
+            memcpy(w->r0_priv, w->r0_shared, 96U);
+            w->r0_upgraded     = 1;
+            w->cow_faults     += 1U;
+            w->ext[0].host_ptr = w->r0_priv;
+            w->ext[0].flags    = TRJITT_EXT_REGION_WRITABLE;
+            c->fault_kind      = TRJITT_FAULT_NONE;
+            c->fault_vaddr     = 0ULL;
+            c->fault_len       = 0U;
+            c->exit_code       = TRJITT_HOST_EXIT_OK;
+            return 0;
+        }
+        return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+    }
+    if (c->fault_kind == TRJITT_FAULT_LOAD_AV) {
+        return stop_with(c, TRJITT_HOST_EXIT_ACCESS_VIOL);
+    }
+    uint32_t imm = c->syscall_id;
+    c->exit_code = TRJITT_HOST_EXIT_OK;
+    if (imm == SYS_SOL_MEMCPY || imm == SYS_SOL_MEMCMP) {
+        uint64_t n = c->regs[3];
+        uint64_t cost = 10ULL > (n / 250ULL) ? 10ULL : (n / 250ULL);
+        if (c->cu < 0 || (uint64_t)c->cu < cost) {
+            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        }
+        c->cu -= (int64_t)cost;
+        uint8_t *p1 = same_page_lookup(c, c->regs[1], n, imm == SYS_SOL_MEMCPY);
+        uint8_t *p2 = same_page_lookup(c, c->regs[2], n, 0);
+        if (!p1 || !p2) {
+            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        }
+        if (imm == SYS_SOL_MEMCPY) {
+            if ((c->regs[1] < c->regs[2] + n) && (c->regs[2] < c->regs[1] + n)) {
+                return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            }
+            memcpy(p1, p2, (size_t)n);
+            c->regs[0] = c->regs[1];
+        } else {
+            if ((c->regs[4] & 3ULL) != 0ULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            uint8_t *pr = same_page_lookup(c, c->regs[4], 4ULL, 1);
+            if (!pr) {
+                return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            }
+            int32_t d = 0;
+            for (uint64_t i = 0; i < n; i++) {
+                if (p1[i] != p2[i]) { d = (int32_t)p1[i] - (int32_t)p2[i]; break; }
+            }
+            memcpy(pr, &d, 4U);
+            c->regs[0] = 0ULL;
+        }
+        return 0;
+    }
+    return stop_with(c, TRJITT_HOST_EXIT_INVALID_CALL);
+}
+
+static void init_same_page_world(SamePageWorld *w, int guess_mode) {
+    memset(w, 0, sizeof(*w));
+    for (size_t i = 0; i < 96U; i++) {
+        w->r0_shared[i] = (uint8_t)(0xA0U + (i * 3U));
+        w->r2_hdr[i]    = (uint8_t)(0x50U + (i * 5U));
+    }
+    for (size_t i = 0; i < 160U; i++) {
+        w->r1_data[i] = (uint8_t)(0x11U + (i * 7U));
+        w->r3_data[i] = (uint8_t)(0xC3U ^ (uint8_t)i);
+    }
+    w->ext[0] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 0ULL, .len = 96ULL,
+        .host_ptr = w->r0_shared, .flags = TRJITT_EXT_REGION_COW, .region_index = 0U
+    };
+    w->ext[1] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 96ULL, .len = 160ULL,
+        .host_ptr = w->r1_data, .flags = TRJITT_EXT_REGION_WRITABLE, .region_index = 1U
+    };
+    w->ext[2] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 256ULL, .len = 96ULL,
+        .host_ptr = w->r2_hdr, .flags = 0U, .region_index = 2U
+    };
+    w->ext[3] = (TrjittExtRegion){
+        .vm_addr = MM_INPUT_START + 352ULL, .len = 160ULL,
+        .host_ptr = w->r3_data, .flags = TRJITT_EXT_REGION_WRITABLE, .region_index = 3U
+    };
+
+    TrjittNativeCtx *c = &w->hctx.native;
+    c->regs[1]            = MM_INPUT_START;
+    c->regs[10]           = MM_STACK_START + FRAME_SIZE;
+    c->cu                 = 500;
+    c->halt_pc            = TRJITT_HOST_ANSWER_MEM;
+    c->syscall_trampoline = same_page_host_cb;
+    c->user_data          = w;
+    c->stack_ptr          = w->stack;
+    c->stack_wptr         = w->stack;
+    c->stack_len          = MAX_STACK_BYTES;
+    c->stack_wlen         = MAX_STACK_BYTES;
+    c->ext_regions_ptr    = w->ext;
+    c->ext_regions_count  = 4ULL;
+    w->hctx.host_data     = w;
+
+    trjitt_host_guess_regions(c);
+    if (guess_mode == 0) {
+        if (c->region_guess[0] != ((1U << 16) | 0U)) {
+            fprintf(stderr, "same-page-gate: expected pre-seeded region_guess[0]=0x00010000, got 0x%08x\n",
+                    c->region_guess[0]);
+            abort();
+        }
+    } else {
+        uint32_t planted = 0xFFFFFFFFU;
+        switch (guess_mode) {
+        case 1: planted = 0xFFFFFFFFU; break;
+        case 2: planted = (0U << 16) | 1U; break;
+        case 3: planted = (2U << 16) | 3U; break;
+        case 4: planted = (0xDEADU << 16) | 2U; break;
+        case 5: planted = 0x00000000U; break;
+        default: break;
+        }
+        for (size_t s = 0; s < TRJITT_REGION_GUESS_COUNT; s++) {
+            c->region_guess[s] = planted;
+        }
+    }
+}
+
+static int run_same_page_mru_and_bad_guess_gate(void) {
+    FuzzProg fp;
+    memset(&fp, 0, sizeof(fp));
+    fp.sbpf_ver   = 3U;
+    fp.max_depth  = 64U;
+    fp.text_vaddr = MM_RODATA_LEGACY;
+
+    emit_raw(&fp, 0xbf, 6, 1, 0, 0);               /* mov64 r6, r1 */
+    emit_raw(&fp, 0x79, 0, 6, 0, 0);               /* ldx64 r0, [r6 + 0]   (ext[0]) */
+    emit_raw(&fp, 0x79, 2, 6, 96, 0);              /* ldx64 r2, [r6 + 96]  (ext[1]) */
+    emit_raw(&fp, 0xaf, 0, 2, 0, 0);               /* xor64 r0, r2 */
+    emit_raw(&fp, 0x79, 3, 6, 8, 0);               /* ldx64 r3, [r6 + 8]   (ext[0]) */
+    emit_raw(&fp, 0x79, 4, 6, 104, 0);             /* ldx64 r4, [r6 + 104] (ext[1]) */
+    emit_raw(&fp, 0xaf, 3, 4, 0, 0);               /* xor64 r3, r4 */
+    emit_raw(&fp, 0x0f, 0, 3, 0, 0);               /* add64 r0, r3 */
+    emit_raw(&fp, 0x7b, 6, 0, 112, 0);             /* stx64 [r6 + 112], r0 (ext[1]) */
+    emit_raw(&fp, 0x7b, 6, 0, 16, 0);              /* stx64 [r6 + 16],  r0 (ext[0] CoW!) */
+    emit_raw(&fp, 0x79, 2, 6, 16, 0);              /* ldx64 r2, [r6 + 16]  (ext[0]) */
+    emit_raw(&fp, 0x79, 3, 6, 256, 0);             /* ldx64 r3, [r6 + 256] (ext[2]) */
+    emit_raw(&fp, 0x79, 4, 6, 352, 0);             /* ldx64 r4, [r6 + 352] (ext[3]) */
+    emit_raw(&fp, 0x7b, 6, 3, 360, 0);             /* stx64 [r6 + 360], r3 (ext[3]) */
+    emit_raw(&fp, 0xbf, 7, 0, 0, 0);               /* mov64 r7, r0 */
+    emit_raw(&fp, 0xaf, 7, 2, 0, 0);               /* xor64 r7, r2 */
+    emit_raw(&fp, 0xaf, 7, 3, 0, 0);               /* xor64 r7, r3 */
+    emit_raw(&fp, 0xaf, 7, 4, 0, 0);               /* xor64 r7, r4 */
+    /* sol_memcpy_(r6 + 352, r6 + 96, 32) */
+    emit_raw(&fp, 0xbf, 1, 6, 0, 0);
+    emit_raw(&fp, 0x07, 1, 0, 0, 352);
+    emit_raw(&fp, 0xbf, 2, 6, 0, 0);
+    emit_raw(&fp, 0x07, 2, 0, 0, 96);
+    emit_raw(&fp, 0xb7, 3, 0, 0, 32);
+    emit_raw(&fp, 0x85, 0, 0, 0, (int32_t)SYS_SOL_MEMCPY);
+    /* sol_memcmp_(r6 + 352, r6 + 96, 32, r10 - 8) */
+    emit_raw(&fp, 0xbf, 1, 6, 0, 0);
+    emit_raw(&fp, 0x07, 1, 0, 0, 352);
+    emit_raw(&fp, 0xbf, 2, 6, 0, 0);
+    emit_raw(&fp, 0x07, 2, 0, 0, 96);
+    emit_raw(&fp, 0xb7, 3, 0, 0, 32);
+    emit_raw(&fp, 0xbf, 4, 10, 0, 0);
+    emit_raw(&fp, 0x07, 4, 0, 0, -8);
+    emit_raw(&fp, 0x85, 0, 0, 0, (int32_t)SYS_SOL_MEMCMP);
+    emit_raw(&fp, 0x61, 2, 10, -8, 0);             /* ldx32 r2, [r10 - 8] */
+    emit_raw(&fp, 0x79, 3, 6, 368, 0);             /* ldx64 r3, [r6 + 368] (copied from +112!) */
+    emit_raw(&fp, 0xbf, 0, 7, 0, 0);
+    emit_raw(&fp, 0x0f, 0, 2, 0, 0);
+    emit_raw(&fp, 0x0f, 0, 3, 0, 0);
+    emit_raw(&fp, 0x95, 0, 0, 0, 0);               /* exit */
+
+    static const ModeSpec modes[] = {
+        { "ExecSem", TRJITT_HOST_FLAG_EXEC_SEMANTICS },
+        { "Quick",   TRJITT_HOST_FLAG_QUICK          },
+        { "Full",    0U                              },
+#if defined(__x86_64__)
+        { "Lazy",    TRJITT_HOST_FLAG_LAZY           },
+#endif
+    };
+    const size_t n_modes = sizeof(modes) / sizeof(modes[0]);
+    TrjittHostProgram *progs[4] = {NULL, NULL, NULL, NULL};
+
+    for (size_t m = 0; m < n_modes; m++) {
+        TrjittHostConfig cfg = {
+            .text_vaddr = fp.text_vaddr, .max_call_depth = 64U,
+            .stack_frame_size = FRAME_SIZE, .flags = modes[m].flag
+        };
+        if (trjitt_host_compile_with_config(fp.code, (uint64_t)fp.n_slots * 8ULL, 0ULL, 3U, &cfg, &progs[m]) != 0) {
+            fprintf(stderr, "same-page-gate: compile failed for mode %s\n", modes[m].name);
+            return 1;
+        }
+    }
+
+    SamePageWorld *ref_w = (SamePageWorld *)calloc(1, sizeof(*ref_w));
+    SamePageWorld *got_w = (SamePageWorld *)calloc(1, sizeof(*got_w));
+    if (!ref_w || !got_w) abort();
+
+    init_same_page_world(ref_w, 0);
+    ref_w->hctx.native.halt_pc = 0ULL;
+    if (trjitt_host_exec(progs[0], &ref_w->hctx.native) != 0 ||
+        ref_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
+        ref_w->r0_upgraded != 1) {
+        fprintf(stderr, "same-page-gate: ExecSem baseline failed (exit=%u)\n", ref_w->hctx.native.exit_code);
+        return 1;
+    }
+
+    for (int gm = 0; gm < 6; gm++) {
+        for (size_t m = 1; m < n_modes; m++) {
+            init_same_page_world(got_w, gm);
+            if (trjitt_host_exec(progs[m], &got_w->hctx.native) != 0) {
+                fprintf(stderr, "same-page-gate: exec error mode=%s guess_mode=%d\n", modes[m].name, gm);
+                return 1;
+            }
+            if (got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
+                got_w->hctx.native.cu != ref_w->hctx.native.cu ||
+                got_w->hctx.native.regs[0] != ref_w->hctx.native.regs[0] ||
+                got_w->r0_upgraded != 1 ||
+                memcmp(got_w->r0_priv, ref_w->r0_priv, 96U) != 0 ||
+                memcmp(got_w->r1_data, ref_w->r1_data, 160U) != 0 ||
+                memcmp(got_w->r3_data, ref_w->r3_data, 160U) != 0) {
+                fprintf(stderr,
+                        "same-page-gate: MISMATCH mode=%s guess_mode=%d exit=%u/%u cu=%" PRId64 "/%" PRId64
+                        " r0=0x%" PRIx64 "/0x%" PRIx64 "\n",
+                        modes[m].name, gm,
+                        got_w->hctx.native.exit_code, ref_w->hctx.native.exit_code,
+                        got_w->hctx.native.cu, ref_w->hctx.native.cu,
+                        got_w->hctx.native.regs[0], ref_w->hctx.native.regs[0]);
+                return 1;
+            }
+        }
+    }
+
+    for (size_t m = 0; m < n_modes; m++) trjitt_host_free(progs[m]);
+
+    /* Seam-straddling load (`0x40000005C..0x400000064` across ext[0] and ext[1]) MUST fault! */
+    FuzzProg seam;
+    memset(&seam, 0, sizeof(seam));
+    emit_raw(&seam, 0x79, 0, 1, 92, 0);
+    emit_raw(&seam, 0x95, 0, 0, 0, 0);
+    for (size_t m = 0; m < n_modes; m++) {
+        TrjittHostConfig cfg = {
+            .text_vaddr = MM_RODATA_LEGACY, .max_call_depth = 64U,
+            .stack_frame_size = FRAME_SIZE, .flags = modes[m].flag
+        };
+        TrjittHostProgram *sp = NULL;
+        if (trjitt_host_compile_with_config(seam.code, (uint64_t)seam.n_slots * 8ULL, 0ULL, 3U, &cfg, &sp) != 0) {
+            fprintf(stderr, "same-page-gate: seam compile failed for %s\n", modes[m].name);
+            return 1;
+        }
+        init_same_page_world(got_w, 0);
+        (void)trjitt_host_exec(sp, &got_w->hctx.native);
+        trjitt_host_free(sp);
+        if (got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_ACCESS_VIOL) {
+            fprintf(stderr, "same-page-gate: seam load did NOT fault in %s (exit=%u)\n",
+                    modes[m].name, got_w->hctx.native.exit_code);
+            return 1;
+        }
+    }
+
+    free(ref_w);
+    free(got_w);
+    printf("[same-page-mru-gate] 4-region same-4K-page ping-pong + 6 bad-guess regimes + seam AV PASSED\n");
+    return 0;
+}
 
 typedef struct {
     uint32_t          total_progs;
@@ -1848,7 +2226,7 @@ static void *fuzz_worker(void *arg) {
         }
 
         if (!compile_bad) {
-            int use_rm_wrap = ((idx & 7U) == 0U) && !p->heap_cow && !p->flat_input_cow;
+            int use_rm_wrap = ((idx & 7U) == 0U) && !p->heap_cow && !p->flat_input_cow && !p->lazy_read;
             for (size_t bi = 0U; bi < n_budgets; bi++) {
                 int64_t cu = budgets[bi];
                 init_world(rw, p, cu, MUT_NONE);
@@ -1939,7 +2317,11 @@ int main(int argc, char **argv) {
     }
 
     if (self_mut) {
+        if (run_same_page_mru_and_bad_guess_gate() != 0) return 1;
         return run_self_test_mutations();
+    }
+    if (only_idx < 0 && run_same_page_mru_and_bad_guess_gate() != 0) {
+        return 1;
     }
 
     if (threads == 0U) {

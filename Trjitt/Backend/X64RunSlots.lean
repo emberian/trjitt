@@ -129,7 +129,7 @@ structure ImageOk (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHa
              x64RemapOff cb offs offs[T.translateLoad.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size
   storeId : T.translateStore.toNat < offs.size ∧ offs[T.translateStore.toNat]!.toNat ≤ cb.bytes.size ∧
              x64RemapOff cb offs offs[T.translateStore.toNat]!.toNat < (finalizeX64CodeBuf cb offs tid).1.size
-  loads  : LoadsAt a.profile ver cfg env (finalizeX64CodeBuf cb offs tid).1
+  loads  : LoadsAt a H cfg (finalizeX64CodeBuf cb offs tid).1
              (x64RemapOff cb offs offs[T.translateLoad.toNat]!.toNat)
   stores : StoresAt a H cfg (finalizeX64CodeBuf cb offs tid).1
              (x64RemapOff cb offs offs[T.translateStore.toNat]!.toNat)

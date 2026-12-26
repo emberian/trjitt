@@ -73,21 +73,22 @@ theorem endian_word (C : CoreAt base img T n P) (g0 : Ground env sp fb) {d : UIn
 theorem ldx_word (C : CoreAt base img T n P) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {d b : UInt8} {o : Int16} {q : Nat} {f : Fields}
     (hf : f = ⟨ldxTag w ||| coldFlagReg, d, b, o, 0⟩) (hd : d.toNat < 11) (hb : b.toNat < 11)
     (A : AtOp ver env sp fb lr dep E base img HL m R pc md rf cu rd q f (T (lid n 5) + 1) G t) :
-    Go t (fun t' => match m.load w (coldAddr R b.toNat o) with
-      | some v => Cold ver env sp fb lr dep E base img HL m (upd R d.toNat v) (pc + 1) md rf cu rd (T (lid n 27)) t'
-      | none => Cold ver env sp fb lr dep E base img HL m R pc md rf cu rd (T (lid n 14)) t') := by
+    OGo H g t (fun t' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ match m.load w (coldAddr R b.toNat o) with
+      | some v => Cold ver env sp fb lr dep E base img HL' m (upd R d.toNat v) (pc + 1) md rf cu rd (T (lid n 27)) t'
+      | none => Cold ver env sp fb lr dep E base img HL' m R pc md rf cu rd (T (lid n 14)) t') := by
   obtain ⟨on, L, h1, Hd, ⟨G0, D⟩, h5, -⟩ := A
   subst hf
   have h14 : G 14#5 = byteR (ldxTag w) := by rw [D.tag]; show byteR ((ldxTag w ||| coldFlagReg) &&& coldOpcMask) = _; cases w <;> decide
   have body : Go t (fun t' => ∃ kb, On base img kb ⟨G, noF, t.mem⟩ t' ∧ LAt base img T n kb (ldL w (lid n 14) P.tl ++ [bTo (lid n 7)])) := by
     cases w <;> exact to_mem C on h14 rfl rfl rfl
-  refine Go.trans body fun u ⟨kb, hu, Cb⟩ => ?_
-  refine Go.trans (load_step g0 Hp Cb (hu.weak (z' := ⟨G, noF, u.mem⟩) (fun _ => rfl) hu.mem.symm (fun _ _ h => h)) L h1 (Hd.congr g0 hu.mem) hb D.src D.off) fun u2 h2 => ?_
+  refine OGo.trans body.lift fun u ⟨kb, hu, Cb⟩ => ?_
+  refine OGo.trans (load_step g0 Hp Cb (hu.weak (z' := ⟨G, noF, u.mem⟩) (fun _ => rfl) hu.mem.symm (fun _ _ h => h)) L h1 (Hd.congr g0 hu.mem) hb D.src D.off) fun u2 h2 => ?_
+  obtain ⟨HL', e, h2⟩ := h2
   unfold coldAddr
   revert h2
   cases m.load w (R b.toNat + sextInt64 o.toInt) with
-  | some v => rintro ⟨G2, hu2, e10, hs, H2⟩; exact store_end C.next g0 hu2 (L.same hs (by decide)) H2 hd ((hs _ (by decide)).trans D.dst) e10 ((hs _ (by decide)).trans h1)
-  | none => exact fun h => .refl h
+  | some v => rintro ⟨G2, hu2, e10, hs, H2⟩; exact (store_end C.next g0 hu2 (L.same hs (by decide)) H2 hd ((hs _ (by decide)).trans D.dst) e10 ((hs _ (by decide)).trans h1)).lift.mono fun t' h => ⟨HL', e, h⟩
+  | none => exact fun h => (Go.refl (Q := fun t' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' m R pc md rf cu rd (T (lid n 14)) t') ⟨HL', e, h⟩).lift
 
 /-- **A store word.** -/
 theorem st_word (hs : ServesFaults H) (C : CoreAt base img T n P) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {b : UInt8} {o : Int16} {q : Nat} {f : Fields}

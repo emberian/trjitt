@@ -38,6 +38,7 @@ def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (img : ByteArray) (T W : Nat)
     (vk : Prop) (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) : Prop :=
   ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top : Nat) (va : UInt64),
+    232 ≤ hi →
     Entry a.profile.feat env s hi W → CallbackReady a.profile.feat env hi top s →
     s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = va.toBitVec →
     CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
@@ -46,33 +47,44 @@ def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
     Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
       HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
       GuestMapped ver a.profile.feat env HL' m s' ∧ TablesHold ver cfg env top s'.proc.mm.mem ∧
-      (vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧ Q HL' m va res s')
+      (res ≠ 0 → vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧ Q HL' m va res s')
 
 section Helper
 
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {H : HostCallContract ver a.profile env sys} {cfg : AgaveConfig} {img : ByteArray} {T : Nat}
 
-theorem helper_load (h : LoadsAt a.profile ver cfg env img T) (w : MemWidth) :
+theorem helper_load (h : LoadsAt a H cfg img T) (w : MemWidth) :
     HelperAt a H cfg img T w.bytes.toNat True
       (fun HL' m va res s' => LoadTranslated ver a.profile.feat cfg env HL' m w va res s') := by
-  intro HL m s hi top va hE hC hrip hax hload hm hsv htab
+  intro HL m s hi top va h232 hE hC hrip hax hload hm hsv htab
   have hbel := hC.below
   have htop := hC.room
-  refine oreach_of_exec ((h HL m s hi env.stack.len w va hE (by have := hE.top; omega) hrip hax hload hm).mono ?_)
-  rintro s' ⟨res, R, hvec, hchk, LT⟩
-  refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped, ?_, fun _ => ⟨hvec, rfl⟩, LT⟩
-  exact TablesHold.of_bytes hE.env htop hm LT.mapped rfl rfl (fun x hx => by
-    unfold TableBytes at hx
-    exact R.frames x (by omega) (by omega) (by unfold TableBytes; omega)) htab
+  cases hl : m.loadWithCfg cfg w va with
+  | some v =>
+    refine oreach_of_exec ((h.hit HL m s hi env.stack.len w va v hl hE (by have := hE.top; omega)
+      hrip hax hload hm).mono ?_)
+    rintro s' ⟨res, R, hvec, hchk, LT⟩
+    refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped,
+      ?_, fun _ _ => ⟨hvec, rfl⟩, LT⟩
+    exact TablesHold.of_bytes hE.env htop hm LT.mapped rfl rfl (fun x hx => by
+      unfold TableBytes at hx
+      exact R.frames x (by omega) (by omega) (by unfold TableBytes; omega)) htab
+  | none =>
+    refine X64Arch.OReach.mono (h.run HL m s hi top w.bytes.toNat va h232 hE hC hrip hax hload hm
+      hsv) ?_
+    rintro s' ⟨HL', res, R, -, hflat, hsv', hm', htab', hout⟩
+    have LT := loadTranslated_of_out hm' h.gaps hout
+    have h0 := LT.fault hl
+    exact ⟨HL', res, R, hflat, hsv', hm', htab' htab, fun hne => absurd h0 hne, LT⟩
 
 theorem helper_store (h : StoresAt a H cfg img T) (w : MemWidth) (v : UInt64) :
     HelperAt a H cfg img T w.bytes.toNat False
       (fun HL' m va res s' => Translated ver a.profile.feat cfg env HL' m w va v res s') := by
-  intro HL m s hi top va hE hC hrip hax hload hm hsv htab
+  intro HL m s hi top va _ hE hC hrip hax hload hm hsv htab
   refine X64Arch.OReach.mono (h HL m s hi top w va v hE hC hrip hax hload hm hsv htab) ?_
   rintro s' ⟨HL', res, R, ST, ht⟩
-  exact ⟨HL', res, R, ST.flat, ST.serv hsv, ST.trans.mapped, ht, False.elim, ST.trans⟩
+  exact ⟨HL', res, R, ST.flat, ST.serv hsv, ST.trans.mapped, ht, fun _ => False.elim, ST.trans⟩
 
 end Helper
 
@@ -157,7 +169,7 @@ inductive LoneEnd (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : H
       (mem : t.proc.mm.mem = u.proc.mm.mem) (pkru : t.cpu.pkru = u.cpu.pkru)
   /-- On the fault path, behind `add rsp, 8`: the address in `rdx`, the packed argument in `rcx`, and the
       block refund returned to the meter. -/
-  | fault (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img vk s t)
+  | fault (HL' : HostLayout) (u : State) (h : After ver cfg feat env HL HL' m hp top img False s t)
       (rip : t.cpu.rip = Addr.add env.code.base (N + (alu64ri32 .add rsp 8).length))
       (keep : Keep [rax, rcx, rsp, x64Cu] s.cpu.gpr t.cpu.gpr)
       (packed : t.cpu.gpr.get rcx = s.cpu.gpr.get rcx)
@@ -330,7 +342,7 @@ theorem ask_run {q : Nat} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Mem
 theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem : ZellicX86.Memory}
     {cf zf : Bool} {s1 : State}
     (hE : ProbeEntry ver cfg a.profile.feat env HL m s (q + 8) top)
-    (hal : (env.stack.base.toNat + q) % 16 = 0)
+    (hq232 : 232 ≤ q) (hal : (env.stack.base.toNat + q) % 16 = 0)
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
@@ -390,7 +402,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
         unfold FastW StackBelow
         omega }
   have hl8 := loaded_of_frame henv (by omega) hlen h8.is.pkru hf8 hload
-  refine X64Arch.OReach.trans (hH HL m s8 q top va hE8 hC8 h8.is.rip (by rw [h8.is.gpr]; exact gax) hl8
+  refine X64Arch.OReach.trans (hH HL m s8 q top va hq232 hE8 hC8 h8.is.rip (by rw [h8.is.gpr]; exact gax) hl8
     (mapped_of_frame hE.mapped henv (by omega) h8.is.pkru hf8)
     (hsv.frame h8.is.pkru hf8.check (fun _ => rfl) rfl)
     (tables_of_fastFrame henv (by omega) htop hE.mapped h8.is.pkru hf8 hE.tables)) ?_
@@ -451,7 +463,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
     have hg : ∀ r, r ≠ rsp → r ≠ rcx → t.cpu.gpr.get r = u.cpu.gpr.get r := fun r n1 n2 => by
       rw [ht.gpr, gprs_get_set_ne _ (Ne.symm n1), gprs_get_set_ne _ (Ne.symm n2)]
     refine .fault HL' u (after_of_returned hE htr hload hlen h8.is.pkru hf8 R hflat hsvu hmu htab ht.tf ht.ac
-      (ht.df.trans R.df) ht.shstk hsp ht.pkru ht.mem ht.vec hvu h8.is.vec) ht.rip (fun r hr => ?_) ?_ ?_ hq
+      (ht.df.trans R.df) ht.shstk hsp ht.pkru ht.mem ht.vec False.elim h8.is.vec) ht.rip (fun r hr => ?_) ?_ ?_ hq
     · simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hr
       obtain ⟨n1, n2, n3, n4⟩ := hr
       rw [hg r n3 n2, hall r n1 n3]
@@ -503,7 +515,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
         gprs_get_set_ne _ (show rcx ≠ x64Cu by decide), hall _ (by decide) (by decide), gcu]
       exact BitVec.add_sub_cancel _ _
     refine .done HL' u (after_of_returned hE htr hload hlen h8.is.pkru hf8 R hflat hsvu hmu htab ht.tf ht.ac
-      (ht.df.trans R.df) ht.shstk (by rw [ht.gpr]; dsimp only; rw [gprs_get_set_self]) ht.pkru ht.mem ht.vec hvu h8.is.vec)
+      (ht.df.trans R.df) ht.shstk (by rw [ht.gpr]; dsimp only; rw [gprs_get_set_self]) ht.pkru ht.mem ht.vec (hvu hz) h8.is.vec)
       (ht.rip.trans hretW) (fun r hr => ?_) (by rw [hdx]; exact hz) (by rw [hdx]; exact hq) ht.mem ht.pkru
     simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hr
     obtain ⟨n1, n2, n3, n4⟩ := hr
@@ -516,7 +528,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
 theorem lone_run {wr : Bool} {va : UInt64}
     (hd : d = if wr then frameOffWrWinTbl else frameOffRoWinTbl)
     (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top)
-    (hal : (env.stack.base.toNat + (hp - 8)) % 16 = 0)
+    (hhp : 240 ≤ hp) (hal : (env.stack.base.toNat + (hp - 8)) % 16 = 0)
     (hsv : HL.Servable a.profile.feat env m s) (htr : TrampOk a.profile.feat env s.proc.mm.mem)
     (hs0 : 0 < span.toNat) (hlen : img.size ≤ env.code.len) (hsz : img.size < 2 ^ 31)
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
@@ -559,7 +571,7 @@ theorem lone_run {wr : Bool} {va : UInt64}
       simp only [List.mem_cons, List.not_mem_nil, or_false, not_or] at hr ⊢
       exact ⟨hr.1, hr.2.2.1, hr.2.2.2⟩
     · rw [addr_add_add] at h2
-      exact miss_run hE hal hsv htr hs0 hlen hsz hload C hT hH hw h2
+      exact miss_run hE (by omega) hal hsv htr hs0 hlen hsz hload C hT hH hw h2
   refine oreach_of_exec (ExecReach.of_steps ((Run.ret hX h (code C.ret) (show hp + 8 ≤ env.stack.len by omega)
     (fastW_above henv (Nat.le_refl _) (by omega)) hE.ret).mono ?_))
   rintro t ⟨ht, hf⟩

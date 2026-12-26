@@ -31,19 +31,21 @@ theorem Calm.refl (ctx sp : BitVec 64) (M : Memory) : Calm ctx sp M M := fun _ _
 theorem Calm.trans {ctx sp : BitVec 64} {M M' M'' : Memory} (h : Calm ctx sp M M') (h' : Calm ctx sp M' M'') : Calm ctx sp M M'' :=
   fun a h1 h2 => (h' a h1 h2).trans (h a h1 h2)
 
-/-- What a lookup needs: the guest in host memory, the tables at `x29`, and room below `sp`. -/
+/-- What a lookup needs: the guest in host memory, the tables at `x29`, a ready trampoline, and room below `sp`. -/
 structure Ready (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat) (z : Sy) (t : ArmState) : Prop where
-  mapped : GuestMapped ver env L m t
-  tables : RegionTables ver L m F t
-  wf     : EnvWf env
-  ctx    : z.G 0#5 = env.ctx
-  fp     : z.G 29#5 = BitVec.ofNat 64 F
-  align  : Aligned (z.G 31#5) 4
-  room   : env.stack.base.toNat + 32 ≤ (z.G 31#5).toNat ∧ (z.G 31#5).toNat ≤ F ∧ F + 160 ≤ env.stack.base.toNat + env.stack.len
+  mapped    : GuestMapped ver env L m t
+  tables    : RegionTables ver L m F t
+  hostReady : HostReady env t
+  wf        : EnvWf env
+  ctx       : z.G 0#5 = env.ctx
+  fp        : z.G 29#5 = BitVec.ofNat 64 F
+  align     : Aligned (z.G 31#5) 4
+  room      : env.stack.base.toNat + 32 ≤ (z.G 31#5).toNat ∧ (z.G 31#5).toNat ≤ F ∧ F + 160 ≤ env.stack.base.toNat + env.stack.len
 
 theorem Ready.keep {F : Nat} (h : Ready ver env L m F z t) {z' : Sy} {t' : ArmState} (hm : t'.mem = t.mem) (h0 : z'.G 0#5 = z.G 0#5) (h29 : z'.G 29#5 = z.G 29#5) (h31 : z'.G 31#5 = z.G 31#5) :
     Ready ver env L m F z' t' :=
-  ⟨h.mapped.frame (fun _ _ _ _ _ => congrFun hm _) (fun _ _ => congrFun hm _), h.tables.congr (fun _ _ _ => congrFun hm _), h.wf, h0.trans h.ctx, h29.trans h.fp,
+  ⟨h.mapped.frame (fun _ _ _ _ _ => congrFun hm _) (fun _ _ => congrFun hm _), h.tables.congr (fun _ _ _ => congrFun hm _),
+    h.hostReady.congr h.wf (fun _ _ => congrFun hm _), h.wf, h0.trans h.ctx, h29.trans h.fp,
     by rw [h31]; exact h.align, by rw [h31]; exact h.room⟩
 
 theorem Ready.calm {F : Nat} (h : Ready ver env L m F z t) {z' : Sy} {t' : ArmState} (hm : Calm env.ctx (z.G 31#5) t.mem t'.mem) (h0 : z'.G 0#5 = z.G 0#5) (h29 : z'.G 29#5 = z.G 29#5)
@@ -54,15 +56,17 @@ theorem Ready.calm {F : Nat} (h : Ready ver env L m F z t) {z' : Sy} {t' : ArmSt
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   unfold HostSpan.canonicalLa48 la48UserLimit at hsc
   dsimp only at hcs
-  exact ⟨mapped_quieted h.mapped h.wf ⟨hr.1, by omega⟩ hm, h.tables.congr (fun x h1 h2 => hm x (by unfold Below; omega) (by unfold Hint; omega)), h.wf, h0.trans h.ctx, h29.trans h.fp,
+  exact ⟨mapped_quieted h.mapped h.wf ⟨hr.1, by omega⟩ hm, h.tables.congr (fun x h1 h2 => hm x (by unfold Below; omega) (by unfold Hint; omega)),
+    h.hostReady.congr h.wf (fun x hx => hm x (by have := h.wf.ready_apart hx; unfold Below; omega) (by have := h.wf.ready_apart hx; unfold Hint; omega)),
+    h.wf, h0.trans h.ctx, h29.trans h.fp,
     by rw [h31]; exact h.align, by rw [h31]; exact hr⟩
 
 /-- The scratch registers a lookup writes. -/
 abbrev lclob : List (BitVec 5) := [13#5, 14#5, 15#5, 17#5]
 
 /-- The first word of the routine for slices to write, or to read; and the one behind its search. -/
-def lk (wr : Bool) : Nat := if wr then 329 else 240
-def lkEnd (wr : Bool) : Nat := if wr then 428 else 327
+def lk (wr : Bool) : Nat := if wr then 333 else 240
+def lkEnd (wr : Bool) : Nat := if wr then 436 else 331
 def tbl (wr : Bool) : BitVec 7 := if wr then 10#7 else 0#7
 
 /-- What it leaves in `xTmp1`. -/
@@ -72,7 +76,7 @@ def Found (L : HostLayout) (m : GuestMem) (va n : Nat) (wr : Bool) (x : BitVec 6
 theorem At.back {k : Nat} (o : At base k z t) (h : Sub k [encodeRet 30#5]) {j : Nat} (hj : z.G 30#5 = base.at j) : Go t (At base j z) :=
   o.jump (f := fun _ => base.J + j) (P := fun s => (r .PC s = base.at k ∧ fetch_inst (base.at k) s = some (encodeRet 30#5)) ∧ r (.GPR 30#5) s = base.at j)
     (stepSpec_ret defaultZoneMap (base.at k) 30#5 |>.conseq (fun _ h => h.1) (fun s t _ h _ e => e.trans h.2)) rfl
-    ⟨⟨o.at'.2, fetch_mem o.at'.1 (h.one _)⟩, (o.gpr _).trans hj⟩ rfl
+    ⟨⟨o.at'.2, fetch_mem o.at'.1 (h.one _ _)⟩, (o.gpr _).trans hj⟩ rfl
 
 /-! ## The search -/
 
@@ -86,7 +90,7 @@ theorem search_run {F n j : Nat} (wr : Bool) (o : At base (lk wr + 11) z t) (R :
   have g : ∀ rn, rn ≠ 14#5 → r (.GPR rn) s = z.G rn := fun rn h => (o1.gpr rn).trans (up_ne _ _ h)
   have g14 : r (.GPR 14#5) s = z.G 4#5 := (o1.gpr _).trans (up_self z.G 14#5 (z.G 4#5))
   have R1 : Ready ver env L m F (exec [movR 14#5 4#5] z) s := R.keep hm rfl rfl rfl
-  have hw : HasWords base.B (base.J + (lk wr + 12)) s (fastWords wr) := fun i hi => by rw [Nat.add_assoc]; exact fetch_mem o1.at'.1 ((show Sub (lk wr + 12) (fastWords wr) by cases wr <;> decide +kernel).at _ hi)
+  have hw : HasWords base.B (base.J + (lk wr + 12)) s (fastWords wr) := fun i hi => by rw [Nat.add_assoc]; exact fetch_mem o1.at'.1 ((show Sub (lk wr + 12) (fastWords wr) by cases wr <;> decide +kernel).at _ _ hi)
   have C : FastCall ver env L m wr base.B (base.J + (lk wr + 12)) s := ⟨hw, align_of o1 R1.align, R1.mapped, R1.wf, (g _ (by decide)).trans R.ctx,
     by rw [g _ (by decide)]; have := R.room; omega⟩
   have x13 : r (.GPR xTmp1) s = va.toBitVec := (g _ (by decide)).trans hv
@@ -186,7 +190,23 @@ theorem look_run {F n j : Nat} (wr : Bool) (o : At base (lk wr) z t) (R : Ready 
   rw [up_self, q13, hv, show va.toBitVec = BitVec.ofNat 64 va.toNat by apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hva]; rfl]
   exact entry_win (arenaFor_ptr default L) hva (by omega) h0 (fun h => q15.trans (T1 h)) (lim := z3.G 14#5) (Nat.le_trans (Nat.le_of_eq (congrArg BitVec.toNat q14)) T2) (by omega)
 
+theorem winPtr_of_armLoadOut {va : UInt64} {n : Nat} {x : BitVec 64}
+    (h : ArmLoadOut L m va n x) (hne : x ≠ 0#64) :
+    WinPtr L m va.toNat n false x := by
+  rcases h with ⟨rid, ⟨h1, h2⟩, rfl⟩ | ⟨i, hi, h1, h2, rfl⟩ | ⟨rfl, -⟩
+  · exact .flat rid h1 h2 (fun hw => by cases hw) rfl
+  · refine .ext i hi h1 h2 (fun hw => by cases hw) ?_
+    show _ + (_ - _) = (L.ext i).hostPtr + BitVec.ofNat 64 (va.toNat - (L.ext i).vmAddr.toNat)
+    congr 1
+    apply BitVec.eq_of_toNat_eq
+    have := va.toBitVec.isLt
+    have e : va.toBitVec.toNat = va.toNat := rfl
+    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, e]
+    omega
+  · exact absurd rfl hne
+
 #trjitt_verify_axioms search_run
 #trjitt_verify_axioms look_run
+#trjitt_verify_axioms winPtr_of_armLoadOut
 
 end Trjitt.Backend.Arm64MemRoutine

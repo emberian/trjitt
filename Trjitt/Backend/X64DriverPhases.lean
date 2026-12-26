@@ -158,6 +158,7 @@ def sharedNext (key : SharedStub) (tid : UInt32) (s : EmitState) : EmitState :=
     s.withCb fun b =>
       X64MemCall.emit b k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
         (s.targets.directProFor k.callee.toNat)
+  | .callx step maxD textVaddr numSlots => s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
 
 def sharedPhase (st : EmitState) : EmitState :=
   let s := (stubList st).foldl (fun s kt => sharedNext kt.1 kt.2 s) st
@@ -224,7 +225,7 @@ def refreshPhase (st : EmitState) : EmitState :=
 def loadPhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).translateLoad).withCb fun b =>
     emitX64TranslateHelper ir.version inp.info.cfg false
-      (emitX64ExtFast false b (frameOffCtx + 16)) none
+      (emitX64ExtFast false b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables)
 
 def storePhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).translateStore).withCb fun b =>

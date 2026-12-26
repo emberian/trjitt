@@ -12,8 +12,8 @@ window tables and a bound on the call depth. `between_of_entry` puts a run there
 
 * `exit_slot`: total over every call depth.
 * `callImm_slot`: a direct call, or the exhausted call depth.
-* `callReg_called`, `callReg_fault`: an indirect call to a leader or to the shared cold entry, and
-  its two faults.
+* `callx_called`, `callx_fault`: an indirect call to a leader or to the shared cold entry, and its
+  two faults.
 * `callSyscall_slot`: the whole cycle over the oracle machine, one contract step inside.
 * `faultStub_haltRel`, `trapStep_haltRel`: any trap, from its stub to the C caller.
 
@@ -194,7 +194,7 @@ theorem callSyscall_slot {H : HostCallContract ver arch.profile (oracleEnv a) sy
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
-    (FR : FrontAt arch.profile ver (oracleEnv a) img off (off tramp) bias refresh epi l s)
+    {tl : UInt32} (FR : FrontAt arch H cfg img off (off tramp) bias refresh epi l s tl)
     (hkR : kS + itemsLen (sysSiteItems hash pc32 refund tramp) < img.size)
     (hrf : off refresh < img.size) (hepi : off epi < img.size)
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi

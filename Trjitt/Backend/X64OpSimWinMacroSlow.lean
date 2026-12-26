@@ -208,7 +208,7 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
     (T1 : Targets env cb offs tid tl av1) (T2 : Targets env cb offs tid tl av2)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hT : LoadsAt a.profile ver ir.cfg env (finalizeX64CodeBuf cb offs tid).1
+    (hT : LoadsAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     OSpanStep a H (SlowEff ver ir.cfg a.profile.feat env L top [rax, rcx, hostReg d1, hostReg d2])
         (finalizeX64CodeBuf cb offs tid).1 ir st ms g 2 n (st.vm.pc + 2)

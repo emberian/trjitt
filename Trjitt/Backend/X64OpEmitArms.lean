@@ -113,61 +113,34 @@ theorem callImm_invalid_emits {t : UInt32}
   apply Emits.via
   eitems
 
+/-- The key of the stub all indirect calls of an image share. -/
+def callxKey (ir : PackedIrProg) (plan : MachPlan) : SharedStub :=
+  .callx (x64CallFrameStep ir.version plan.cfg) (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int)) plan.cfg.textVaddr
+    plan.numSlots.toUInt64
+
+theorem callReg_eq {r : Sbpf.Reg} : emitX64Op ir plan st pc (.callReg r) bmax cuB w0 w1 slow redirect =
+    (st.stubFor (callxKey ir plan)).1.withCb fun b =>
+      let b := emitLoadGuestReg b rdx r
+      let b := emitMov32ri b rcx pc.toUInt32
+      let b := if refundOf bmax cuB == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt (refundOf bmax cuB))
+      let b := emitCallFixup b (st.stubFor (callxKey ir plan)).2
+      let b := if refundOf bmax cuB == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt (refundOf bmax cuB))
+      reloadWindows b true true w0 w1 := by
+  have hmax : ((plan.cfg.maxCallDepth - 1 : Nat) : Int) = if plan.cfg.maxCallDepth > 0 then (plan.cfg.maxCallDepth : Int) - 1 else 0 := by
+    split <;> omega
+  unfold callxKey
+  rw [hmax]
+  rfl
+
 /-- **The `callReg` arm.** -/
 theorem callReg_emits {r : Sbpf.Reg} :
-    ∃ depth inv : UInt32,
-      Emits st.cb (emitX64Op ir plan st pc (.callReg r) bmax cuB w0 w1 slow redirect).cb
-        (callRegHead (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int))
-          (x64CallFrameStep ir.version plan.cfg) r plan.cfg.textVaddr plan.numSlots.toUInt64
-          (refundOf bmax cuB) depth inv st.targets.pcTable st.targets.coldMidShared ++
-          (popItems .indirect ++ (callBackItems (refundOf bmax cuB) ++ reloadItems w0 w1))) ∧
-      depth = (st.allocFaultStub pc.toUInt32 (refundOf bmax cuB) .callDepthExceeded).2 ∧
-      inv = ((st.allocFaultStub pc.toUInt32 (refundOf bmax cuB) .callDepthExceeded).1.allocFaultStub
-        pc.toUInt32 (refundOf bmax cuB) .invalidCallTarget).2 := by
-  let R := refundOf bmax cuB
-  let s1 := st.allocFaultStub pc.toUInt32 R .callDepthExceeded
-  let s2 := s1.1.allocFaultStub pc.toUInt32 R .invalidCallTarget
-  have hmax : (if plan.cfg.maxCallDepth > 0 then plan.cfg.maxCallDepth - 1 else 0) =
-      plan.cfg.maxCallDepth - 1 := by split <;> omega
-  let chk : Nat → CodeBuf → CodeBuf := fun d b =>
-    let b := emitMov64rm b rax rsp frameOffCallDepth
-    let b := emitAlu64ri32 b .cmp rax (Int32.ofInt (d : Int))
-    let b := emitJccFixup b .ae s1.2
-    let b := emitLoadGuestReg b rdx r
-    let b := emitImm64Compact b rcx plan.cfg.textVaddr
-    let b := emitAlu64rr b .sub rdx rcx
-    let b := emitJccFixup b .b s2.2
-    let b := emitShift64imm b .shr rdx 3
-    let b := emitImm64Compact b rcx plan.numSlots.toUInt64
-    let b := emitAlu64rr b .cmp rdx rcx
-    let b := emitJccFixup b .ae s2.2
-    if R == 0 then b else emitAlu64ri32 b .add x64Cu (Int32.ofInt R)
-  refine ⟨s1.2, s2.2, ?_, rfl, rfl⟩
-  have e : emitX64Op ir plan st pc (.callReg r) bmax cuB w0 w1 slow redirect =
-      s2.1.withCb fun b =>
-        let b := emitX64RsbCallPcTableSeq ir.version plan.cfg
-          (chk (if plan.cfg.maxCallDepth > 0 then plan.cfg.maxCallDepth - 1 else 0) b)
-          st.targets.pcTable st.targets.coldMidShared
-        let b := if R == 0 then b else emitAlu64ri32 b .sub x64Cu (Int32.ofInt R)
-        reloadWindows b true true w0 w1 := rfl
-  rw [e, withCb_cb, allocFaultStub_cb, allocFaultStub_cb, hmax]
-  dsimp only
-  have h1 : Emits st.cb (chk (plan.cfg.maxCallDepth - 1) st.cb)
-      (callRegChecks (Int32.ofInt ((plan.cfg.maxCallDepth - 1 : Nat) : Int)) r plan.cfg.textVaddr
-        plan.numSlots.toUInt64 s1.2 s2.2 ++
-        optIns (R == 0) (alu64ri32 .add x64Cu (Int32.ofInt R))) := by
-    show Emits st.cb (if _ then _ else _) _
-    apply Emits.via
-    unfold callRegChecks
-    eitems
-  have h2 := ((h1.trans (rsbPcTable_emits _ ir.version plan.cfg st.targets.pcTable
-    st.targets.coldMidShared)).trans (callBack_emits _ R)).trans (reload_emits _ w0 w1)
-  have cv : ∀ {xs ys : List Item} {b b' : CodeBuf}, Emits b b' xs → xs = ys → Emits b b' ys :=
-    fun h e => e ▸ h
-  refine cv h2 ?_
-  unfold callRegHead
-  simp only [List.append_assoc]
-  rfl
+    Emits st.cb (emitX64Op ir plan st pc (.callReg r) bmax cuB w0 w1 slow redirect).cb
+      (callxSite r pc.toUInt32 (refundOf bmax cuB) (st.stubFor (callxKey ir plan)).2 ++
+        (callBackItems (refundOf bmax cuB) ++ reloadItems w0 w1)) := by
+  rw [callReg_eq, withCb_cb, stubFor_cb]
+  have h := ((callxSite_emits st.cb r pc.toUInt32 (st.stubFor (callxKey ir plan)).2 (refundOf bmax cuB)).trans
+    (callBack_emits _ (refundOf bmax cuB))).trans (reload_emits _ w0 w1)
+  simpa only [List.append_assoc] using h
 
 /-- **The `callSyscall` arm.** -/
 theorem callSyscall_emits {hash : UInt32} :

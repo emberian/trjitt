@@ -587,6 +587,14 @@ theorem regsKept_of_stack {feat : Features} {env : HostEnv} {s : State} (henv : 
     dsimp only at hd
     omega)
 
+/-- The native load path translates the `width` bytes at `vaddr` without asking the host: they lie in a
+    flat region (`rodata`, `stack`, `heap`, or `input`), or the entry the search finds for `vaddr`
+    holds them. -/
+def HostLayout.LoadHit (L : HostLayout) (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
+  (∃ rid, (getRegion m rid).vaddr.toNat ≤ vaddr.toNat ∧
+    vaddr.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) ∨
+  ∃ k, Candidate L vaddr k ∧ vaddr.toNat - (L.ext k).vmAddr.toNat + width ≤ (L.ext k).len.toNat
+
 /-- State at the first instruction of a `FAULT_STORE_AV` callback for a `width`-byte guest store
     at `vaddr`, with `cu` the compute meter the emitted code wrote to `ctx.cu`. -/
 structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
@@ -621,6 +629,42 @@ structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
               L'.StoreHit vaddr width ∧ env.faultVaddr t.proc.mm.mem = 0 ∧
               env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0) ∧
             (env.exitCode t.proc.mm.mem ≠ 0 → L'.opened = L.opened)
+
+/-- State at the first instruction of a `FAULT_LOAD_AV` (`1`) callback for a `width`-byte guest load
+    at `vaddr` on an extended region carrying `TRJITT_EXT_REGION_LAZY_READ` (`0x8`), with `cu` the
+    compute meter the emitted code wrote to `ctx.cu`. -/
+structure LoadFaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
+    (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : State) : Prop where
+  abi       : CallAbi env s
+  env_ok    : EnvOk feat env s
+  kind      : env.faultKind s.proc.mm.mem = 1
+  fvaddr    : env.faultVaddr s.proc.mm.mem = vaddr.toBitVec
+  flen      : env.faultLen s.proc.mm.mem = BitVec.ofNat 32 width
+  width_pos : 1 ≤ width
+  width_lt  : width < 2 ^ 32
+  exit0     : env.exitCode s.proc.mm.mem = 0
+  cu        : env.cu s.proc.mm.mem = cu
+  mapped    : GuestMapped ver feat env L m s
+
+/-- State `t` after a `FAULT_LOAD_AV` (`1`) callback entered in state `s` returned.
+
+    `ctx.regs` and `ctx.cu` are unchanged and the same guest memory is still mapped, with the flat
+    regions where they were. If the callback reports success (`ctx.exit_code = 0`), either the retried
+    load hits directly (`L'.LoadHit m vaddr width`), or the candidate entry for `vaddr` no longer
+    carries `TRJITT_EXT_REGION_LAZY_READ` (`flags &&& 8 = 0`) so the retried pass returns `0` without
+    re-entering the host; and `fault_vaddr`, `fault_len`, `fault_kind` are cleared to zero. -/
+structure LoadFaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
+    (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State) : Prop where
+  cu    : env.cu t.proc.mm.mem = cu
+  regs  : RegsKept env s.proc.mm.mem t.proc.mm.mem
+  remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L' m t ∧
+            (L.Servable feat env m s → L'.Servable feat env m t) ∧
+            (env.exitCode t.proc.mm.mem = 0 →
+              (L'.LoadHit m vaddr width ∨ ∀ c, Candidate L' vaddr c → (L'.ext c).flags &&& 8 = 0) ∧
+              env.faultVaddr t.proc.mm.mem = 0 ∧
+              env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0) ∧
+            (env.exitCode t.proc.mm.mem ≠ 0 →
+              L'.opened = L.opened ∧ L'.count = L.count ∧ L'.ext = L.ext)
 
 /-- `ctx.regs[0..10]` and `ctx.cu` hold the registers and meter of `vm`. -/
 def CtxHolds (env : HostEnv) (vm : VmState) (mem : ZellicX86.Memory) : Prop :=
@@ -701,6 +745,9 @@ structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
   fault_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver prof.feat env L m vaddr width cu s →
     FaultResult ver prof.feat env L m vaddr width cu s t ∧ g' = g
+  load_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
+    LoadFaultEntry ver prof.feat env L m vaddr width cu s →
+    LoadFaultResult ver prof.feat env L m vaddr width cu s t ∧ g' = g
   /-- A store the guest semantics accepts is not refused. -/
   fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver prof.feat env L m vaddr width cu s →
@@ -711,7 +758,8 @@ structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
     SyscallResult ver prof.feat env sys L vm hash s t ∧ SideResult sys vm hash g'
   /-- The callee returns. -/
   returns : ∀ {s g},
-    ((∃ L m vaddr width cu, FaultEntry ver prof.feat env L m vaddr width cu s) ∨
+    (((∃ L m vaddr width cu, FaultEntry ver prof.feat env L m vaddr width cu s) ∨
+      (∃ L m vaddr width cu, LoadFaultEntry ver prof.feat env L m vaddr width cu s)) ∨
      (∃ L vm hash, SyscallEntry ver prof.feat env L vm hash s ∧ g = .of vm)) →
     ∃ t g', call s g t g'
 
@@ -851,12 +899,28 @@ theorem refuseState_mapped {ver : Version} {feat : Features} {env : HostEnv} {L 
     have h := (mappedBytes_not_scratch hm henv ha).1
     exact refuseState_readByte henv a (by omega))
 
+theorem refuseState_loadResult {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout}
+    {m : GuestMem} {vaddr : UInt64} {width : Nat} {cu : BitVec 64} {s : State}
+    (he : LoadFaultEntry ver feat env L m vaddr width cu s) :
+    LoadFaultResult ver feat env L m vaddr width cu s (refuseState env s) := by
+  have henv := he.env_ok
+  have hexit := refuseState_exitCode henv
+  refine ⟨(refuseState_field64 henv 0x58 (by decide)).trans he.cu,
+    fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl,
+    refuseState_mapped henv he.mapped,
+    fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl,
+    fun h0 => ?_, fun _ => ⟨rfl, rfl, rfl⟩⟩
+  rw [hexit] at h0
+  exact absurd h0 (by decide)
+
 /-- The largest call relation of a host that serves no fault. -/
 def specCall (ver : Version) (prof : Profile) (env : HostEnv) (sys : SyscallHandler)
     (s : State) (g : HostSide) (t : State) (g' : HostSide) : Prop :=
   SysVReturn prof.feat env s t ∧
   (∀ L m vaddr width cu, FaultEntry ver prof.feat env L m vaddr width cu s →
     FaultResult ver prof.feat env L m vaddr width cu s t ∧ g' = g) ∧
+  (∀ L m vaddr width cu, LoadFaultEntry ver prof.feat env L m vaddr width cu s →
+    LoadFaultResult ver prof.feat env L m vaddr width cu s t ∧ g' = g) ∧
   (∀ L vm hash, SyscallEntry ver prof.feat env L vm hash s → g = .of vm →
     SyscallResult ver prof.feat env sys L vm hash s t ∧ SideResult sys vm hash g')
 
@@ -868,17 +932,20 @@ def refusingHost (ver : Version) (prof : Profile) (env : HostEnv) :
   canServe := fun _ => False
   sysv := fun h => h.1
   fault_sound := fun h he => h.2.1 _ _ _ _ _ he
+  load_sound := fun h he => h.2.2.1 _ _ _ _ _ he
   fault_live := fun _ _ _ hf => hf.elim
-  sys_sound := fun h he => h.2.2 _ _ _ he rfl
+  sys_sound := fun h he => h.2.2.2 _ _ _ he rfl
   returns := by
     intro s g h
     have hpre : EnvOk prof.feat env s ∧ CallAbi env s := by
-      rcases h with ⟨_, _, _, _, _, he⟩ | ⟨_, _, _, he, _⟩
+      rcases h with (⟨_, _, _, _, _, he⟩ | ⟨_, _, _, _, _, he⟩) | ⟨_, _, _, he, _⟩
+      · exact ⟨he.env_ok, he.abi⟩
       · exact ⟨he.env_ok, he.abi⟩
       · exact ⟨he.env_ok, he.abi⟩
     obtain ⟨henv, habi⟩ := hpre
     have hexit := refuseState_exitCode henv
-    refine ⟨refuseState env s, g, refuseState_sysv henv habi, ?_, ?_⟩
+    refine ⟨refuseState env s, g, refuseState_sysv henv habi, ?_,
+      fun _ _ _ _ _ he => ⟨refuseState_loadResult he, rfl⟩, ?_⟩
     · intro L m vaddr width cu he
       refine ⟨⟨?_, fun i hi => refuseState_field64 henv (8 * i) (by omega), L, rfl, refuseState_mapped henv he.mapped,
         fun h => h.frame rfl (refuseState_check henv) (fun _ => rfl) rfl, ?_, ?_⟩, rfl⟩

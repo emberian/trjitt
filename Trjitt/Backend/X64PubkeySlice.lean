@@ -251,14 +251,15 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
     show d.blockMaxCu.toNat - min d.blockMaxCu.toNat (d.cuConsumedBefore.toNat + 16) + 16 = _; omega
   have none_ : ∀ {ws : UInt8} {wf : WinFact}, WinExpectHolds st ws (.exact wf) := fun lw hw => by rw [G.cacheless.getWin hn] at hw; cases hw
   have J := P.target wx (wy.trans wyE) (st.vm.pc + (16 : UInt8).toNat)
-  have R := sim_slowPubkey (a := arch) (env := oracleEnv a) (L := a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
+  have R := sim_slowPubkey (a := arch) (H := H) (g := m.2) (env := oracleEnv a)
+    (L := a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
     (ThunkAt ir plan a.codeBase)) (top := entryTop a) (sys := sys) (ms := m.1) (tid := (mkFixedTargets ir.numSlots).pcTable)
     (wfA := ⟨g0.baseReg, g0.minOff, g0.span, g0.writable⟩) (wfB := ⟨g1.baseReg, g1.minOff, g1.span, g1.writable⟩) (by decide) hop' hA' hB'
     X.cov.wf.noGaps G.valid none_ none_ eA eB sA sB bA bB hI hcu0 hlt hcold (by show ((16 : Nat) : Int) ≤ _; omega) (by decide) (by rw [en]; omega)
     (by show _ + 16 ≤ _; omega) (by rw [en]; exact hR) Gx.wf I.wf I.buf (by rw [← ecbS]; exact P.ext_at (wx.trans wy) wyE) av
     (P.target wx (wy.trans wyE) _) ⟨J.lt, J.valid, fun start hs => absurd rfl ((shortBackEdge_range _ _).mp hs).1, J.inImg⟩ lbl.lt
     (by rw [← hdcb]; exact lbl.offset) (by rw [eimg]; exact lbl.inside) (by rw [eimg, ecb, ← lab]; exact hAt) (by rw [hTx]; exact I.loads)
-  rcases R with ⟨tkn, st', mt, k, q1, q2, q3, -, q5, q6, q7, q8, q9⟩ | ⟨j, hj, hst, mt, k, q1, q2, q3, -⟩
+  rcases R with ⟨tkn, st', mt, k, q1, q2, q3, -, q5, q6, q7, q8, q9⟩ | ⟨j, hj, hst, mt, k, HL', q1, -, q2, q3, -⟩
   · have T : Took ir sys 16 st st' := by cases tkn <;> exact q1
     have G' : Guest ir plan fast sys vm0 vmE st' m.2 := G.step hcu0 hlt hcold (by rw [hop']; exact pubkey_local) T
     have run := X64Arch.stepN_oracle_of_machine arch H m.2 q6
@@ -301,14 +302,14 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan
       omega
     have hb1 := boundary_of_stub (st := st1) q2 rfl v3
     have hp := q3.inv.proc
-    have hI1 : MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
+    have hI1 : MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL' (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
         (ThunkAt ir plan a.codeBase)) (entryTop a) st1 mt.1 := q3.sameMem rfl rfl rfl rfl hp.ac q3.df hp.shstk rfl rfl rfl
     obtain ⟨mu, k', r1, r2⟩ := X64MemBetween.trap_haltRel (ir := ir) (plan := plan) (st := st1) (ms := mt) (id := pkAv x.allocTarget.1 st.vm.pc d.blockMaxCu.toNat d.cuConsumedBefore.toNat j)
       (pc := st.vm.pc + pkIdx j)
       (vm' := loadFaultVm ir.cfg { st.vm with cu := st.vm.cu - Int64.ofInt (pkIdx j + 1 : Nat), pc := st.vm.pc + pkIdx j } .b8
         (pkAddr (st.vm.getReg g0.baseReg + sextInt64 (oA.toInt - 8)) (st.vm.getReg g1.baseReg + sextInt64 oB.toInt) j)) h X.abi X.room X.img (tS (j + 1) hj) ⟨_, 8, faultKindLoadAv, rfl, (Walk.refl 0 _).tasks⟩ (by unfold pkRefund; omega) (by decide)
       (by omega) rfl rfl v3 hb1 (by have := q2.host; rw [eimg] at this; exact this) hI1
-    have run := (X64Arch.stepN_oracle_of_machine arch H m.2 q1).trans (X64Arch.stepN_oracle_of_machine arch H m.2 r1)
+    have run := q1.trans (X64Arch.stepN_oracle_of_machine arch H m.2 r1)
     refine .inr (.inr (ends_of_run X (.now ?_) (.refl _ _) (by decide) hL0 run r2))
     rcases hst with ⟨hst, -⟩ | ⟨short, hst⟩
     · exact .now hst

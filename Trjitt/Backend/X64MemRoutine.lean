@@ -154,6 +154,45 @@ def viaExt (va out : X64Reg) (tid : UInt32) (ext back : Nat) : List Asm := [
   .lbl ext, .ins (mov64rr rax va), .ins (mov64rr rcx r8), .call tid,
   .ins (test64rr rax rax), .jcc .e lMiss, .ins (mov64rr out rax), frame, .jmp back]
 
+/-- `out :=` the host address of a read slice `[va, va + r8)` by the resolver, falling back to
+    `lazy` (which calls `translateLoad` so `TRJITT_EXT_REGION_LAZY_READ` entries are upgraded). -/
+def viaExtLoad (va out : X64Reg) (tid : UInt32) (ext lazy back : Nat) : List Asm := [
+  .lbl ext, .ins (mov64rr rax va), .ins (mov64rr rcx r8), .call tid,
+  .ins (test64rr rax rax), .jcc .e lazy, .ins (mov64rr out rax), frame, .jmp back]
+
+/-- Upgrade an unopened `TRJITT_EXT_REGION_LAZY_READ` read slice via `translateLoad` (`tl`):
+    pop the pushed syscall hash into `xmm0` (`translateLoad` preserves all 16 `xmm` low qwords and
+    expects `rsp` at the routine's entry depth), call `tl` with `rax = va` and `rcx = r8`, push the
+    hash back, branch to `lMiss` on `0`, else store `out := rax` and reload `rcx := entry_rsp`. -/
+def lazyHead (va out : X64Reg) (tl : UInt32) (lazy : Nat) : List Asm := [
+  .lbl lazy, .ins (pop64 rax), .ins (movqXmmFromGprBytes 0 rax),
+  .ins (mov64rr rax va), .ins (mov64rr rcx r8), .call tl,
+  .ins (movqGprFromXmmBytes rcx 0), .ins (push64 rcx),
+  .ins (test64rr rax rax), .jcc .e lMiss, .ins (mov64rr out rax), frame]
+
+/-- Re-verify `c.toNat % 2^32 + 4 ≤ wrTbl[stack].len` after a `translateLoad` table refresh. -/
+def stackRecheck : List Asm := [
+  .ins (mov32rr rax r9), .ins (alu64ri32 .add rax 4),
+  .ins (cmp64rm rax rcx 176), .jcc .a lMiss]
+
+/-- Cold lazy-read fallback for `sol_memcpy_` / `sol_memmove_` source (`rsi -> rbx`), re-resolving
+    destination (`rdi -> rdx`) under the post-callback layout before rejoining `copyMove` (`23`). -/
+def lazyCopy2 (tl extStore : UInt32) : List Asm :=
+  lazyHead rsi rbx tl 62 ++
+  look rdi rdx 136 70 71 ++ [.jmp 23] ++ viaExt rdi rdx extStore 70 23
+
+/-- Cold lazy-read fallback for `sol_memcmp_` first operand (`rdi -> rdx`), re-verifying the stack
+    result row before continuing to the second operand (`25`). -/
+def lazyCmp1 (tl : UInt32) : List Asm :=
+  lazyHead rdi rdx tl 64 ++ stackRecheck ++ [.jmp 25]
+
+/-- Cold lazy-read fallback for `sol_memcmp_` second operand (`rsi -> rbx`), re-verifying the stack
+    result row and re-resolving the first operand (`rdi -> rdx`) under the post-callback layout
+    before rejoining `cmpDiff` (`27`). -/
+def lazyCmp2 (tl extLoad : UInt32) : List Asm :=
+  lazyHead rsi rbx tl 66 ++ stackRecheck ++
+  look rdi rdx 56 72 73 ++ [.jmp 27] ++ viaExt rdi rdx extLoad 72 27
+
 def copy16 (d : Int32) : List Asm := [.ins (movupsRm 0 rbx d), .ins (movupsMr rdx d 0)]
 def copy8 (d : Int32) : List Asm := [.ins (mov64rm rax rbx d), .ins (mov64mr rdx d rax)]
 def set8 (d : Int32) : List Asm := [.ins (mov64mr rdx d rax)]
@@ -245,20 +284,23 @@ def leave : List Asm := [
   .lbl lDone, .ins (alu64ri32 .add rsp 8), .ins (alu64ri32 .sub r15 memUnits),
   .ins (alu32rr .xor rbx rbx), .ins ret]
 
-/-- Put everything back and fall into the trampoline. -/
+/-- Put everything back and jump past the cold lazy-read blocks into the trampoline. -/
 def refuse : List Asm := [
   .lbl lMiss, .ins (movqGprFromXmmBytes rcx 1), .ins (movqGprFromXmmBytes rbx 2), .ins (pop64 rax),
-  .lbl 9]
+  .jmp 9]
 
-def memCode (extLoad extStore : UInt32) : List Asm :=
+def memCode (extLoad extStore translateLoad : UInt32) : List Asm :=
   dispatch ++ copyFind ++ copyMove ++ cmpFind ++ cmpDiff ++ cmpStore ++ setFind ++ setFill ++ leave ++
-  viaExt rdi rdx extStore 20 21 ++ viaExt rsi rbx extLoad 22 23 ++
-  viaExt rdi rdx extLoad 24 25 ++ viaExt rsi rbx extLoad 26 27 ++
-  viaExt rdi rdx extStore 28 29 ++ refuse
+  viaExt rdi rdx extStore 20 21 ++ viaExtLoad rsi rbx extLoad 22 62 23 ++
+  viaExtLoad rdi rdx extLoad 24 64 25 ++ viaExtLoad rsi rbx extLoad 26 66 27 ++
+  viaExt rdi rdx extStore 28 29 ++ refuse ++
+  lazyCopy2 translateLoad extStore ++ lazyCmp1 translateLoad ++ lazyCmp2 translateLoad extLoad ++
+  [.lbl 9]
 
 /-- The code in front of the trampoline. -/
-def memItems (extLoad extStore : UInt32) : List Item :=
-  resolve (labelAt · 0 (memCode extLoad extStore)) 0 (memCode extLoad extStore)
+def memItems (extLoad extStore translateLoad : UInt32) : List Item :=
+  resolve (labelAt · 0 (memCode extLoad extStore translateLoad)) 0
+    (memCode extLoad extStore translateLoad)
 
 /-! ## The host's leave -/
 
@@ -272,13 +314,13 @@ def gateItems (len : Nat) : List Item := [
   .ins (mov64rm rdx rsp 16), .ins (mov64rm rdx rdx memLeave), .ins (alu64ri32 .cmp rdx (-2)),
   .ins (jccRel32 .ne (Int32.ofInt len))]
 
-def frontItems (extLoad extStore : UInt32) : List Item :=
-  gateItems 1225 ++ memItems extLoad extStore
+def frontItems (extLoad extStore translateLoad : UInt32) : List Item :=
+  gateItems 1569 ++ memItems extLoad extStore translateLoad
 
 /-! ## Emission -/
 
-/-- The routine with its two callees named 0 and 1, resolved once. -/
-def frontCode : List Item := frontItems 0 1
+/-- The routine with its three callees named 0, 1 and 2, resolved once. -/
+def frontCode : List Item := frontItems 0 1 2
 
 def aim (extLoad extStore t : UInt32) : UInt32 := if t == 0 then extLoad else extStore
 
@@ -286,8 +328,16 @@ def emitPiece (extLoad extStore : UInt32) (b : CodeBuf) : Item → CodeBuf
   | .ins bs => emitX64List b bs
   | .rel opc t => (emitX64List b opc).emitRel32Fixup (aim extLoad extStore t) fixupKindRel32
 
-/-- Append `frontItems extLoad extStore`. -/
-def emitX64MemFront (b : CodeBuf) (extLoad extStore : UInt32) : CodeBuf :=
-  frontCode.foldl (emitPiece extLoad extStore) b
+def aim3 (extLoad extStore translateLoad t : UInt32) : UInt32 :=
+  if t == 0 then extLoad else if t == 1 then extStore else translateLoad
+
+def emitPiece3 (extLoad extStore translateLoad : UInt32) (b : CodeBuf) : Item → CodeBuf
+  | .ins bs => emitX64List b bs
+  | .rel opc t =>
+      (emitX64List b opc).emitRel32Fixup (aim3 extLoad extStore translateLoad t) fixupKindRel32
+
+/-- Append `frontItems extLoad extStore translateLoad`. -/
+def emitX64MemFront (b : CodeBuf) (extLoad extStore translateLoad : UInt32) : CodeBuf :=
+  frontCode.foldl (emitPiece3 extLoad extStore translateLoad) b
 
 end Trjitt.Backend.X64MemRoutine

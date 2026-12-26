@@ -104,7 +104,7 @@ theorem ooc_chain (X : Setting ir plan H base fb) {isl last : UInt32} {a0 e : Na
         refine OGo.trans (door g1 ext).lift fun u h => ?_
         rcases h with ⟨hcu, L1⟩ | h
         · subst hpc
-          refine ((key_slot_cold X K Gu.cacheless B hs0 hlt L1 hcu w0 a0 ext).mono fun u2 h2 => ?_).lift
+          refine (key_slot_cold X K Gu.cacheless B hs0 hlt L1 hcu w0 a0 ext).mono fun u2 h2 => ?_
           rcases h2 with ⟨c, st1, took, hmem, h⟩ | h
           · have hns : ∀ h, ir.getSlot st.vm.pc ≠ .callSyscall h := fun h e => by rw [e] at hky; cases hky
             exact .inr (.inl ⟨0, st, c, st1, .refl _, took, Gu.step hcu hn L.cold hns (lay_of_eq hmem) took, h⟩)

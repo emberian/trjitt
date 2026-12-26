@@ -467,16 +467,22 @@ def memoryHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : SyscallHa
   canServe := CanServe ver prof.feat env
   sysv := fun h => h.1.1
   fault_sound := fun h he => h.1.2.1 _ _ _ _ _ he
+  load_sound := fun h he => h.1.2.2.1 _ _ _ _ _ he
   fault_live := fun h _ _ hc => h.2 hc
-  sys_sound := fun h he => h.1.2.2 _ _ _ he rfl
+  sys_sound := fun h he => h.1.2.2.2 _ _ _ he rfl
   returns := by
     intro s g h
     have apart : ∀ {L m vaddr width cu L' vm hash} {P : Prop}, FaultEntry ver prof.feat env L m vaddr width cu s →
         SyscallEntry ver prof.feat env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
-    rcases h with ⟨L0, m0, va0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
-    · -- a store fault goes to the serving host
-      obtain ⟨t, g', h1, h2⟩ := (servingHost ver prof env).returns (s := s) (g := g) (.inl ⟨L0, m0, va0, w0, cu0, he0⟩)
-      exact ⟨t, g', ⟨h1.1, h1.2.1, fun _ _ _ he _ => apart he0 he⟩, h2⟩
+    have apartL : ∀ {L m vaddr width cu L' vm hash} {P : Prop}, LoadFaultEntry ver prof.feat env L m vaddr width cu s →
+        SyscallEntry ver prof.feat env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
+    rcases h with hf0 | ⟨L0, vm0, hash0, he0, hg⟩
+    · -- a store or load fault goes to the serving host
+      obtain ⟨t, g', h1, h2⟩ := (servingHost ver prof env).returns (s := s) (g := g) (.inl hf0)
+      refine ⟨t, g', ⟨h1.1, h1.2.1, h1.2.2.1, fun _ _ _ he _ => ?_⟩, h2⟩
+      rcases hf0 with ⟨_, _, _, _, _, he0⟩ | ⟨_, _, _, _, _, he0⟩
+      · exact apart he0 he
+      · exact apartL he0 he
     · have nofault : ¬ CanServe ver prof.feat env s := fun ⟨_, _, _, _, _, he, _⟩ => apart he he0
       -- every guest this state may stand for gets the same answer
       have same : ∀ {L vm hash}, SyscallEntry ver prof.feat env L vm hash s → g = .of vm →
@@ -492,7 +498,8 @@ def memoryHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : SyscallHa
       | cont vm' =>
         rw [ho] at w0
         obtain ⟨t, L1, h1, h2, h3, h4, h5, h6, h7⟩ := answer_exists he0 (vm' := vm') w0 0
-        refine ⟨t, .of vm', ⟨h1, fun _ _ _ _ _ he => apart he he0, fun L vm hash he hg' => ?_⟩, fun h => absurd h nofault⟩
+        refine ⟨t, .of vm', ⟨h1, fun _ _ _ _ _ he => apart he he0, fun _ _ _ _ _ he => apartL he he0,
+          fun L vm hash he hg' => ?_⟩, fun h => absurd h nofault⟩
         obtain ⟨hs, -, hp⟩ := same he hg'
         rw [ho] at hs
         cases hv : sys hash vm with
@@ -515,7 +522,8 @@ def memoryHost (ver : Version) (prof : Profile) (env : HostEnv) {sys : SyscallHa
         rw [ho] at w0
         obtain ⟨hne, w0⟩ := w0
         obtain ⟨t, L1, h1, h2, h3, h4, h5, h6, -⟩ := answer_exists he0 (vm' := vm') w0 c.toUInt32.toBitVec
-        refine ⟨t, g, ⟨h1, fun _ _ _ _ _ he => apart he he0, fun L vm hash he hg' => ?_⟩, fun h => absurd h nofault⟩
+        refine ⟨t, g, ⟨h1, fun _ _ _ _ _ he => apart he he0, fun _ _ _ _ _ he => apartL he he0,
+          fun L vm hash he hg' => ?_⟩, fun h => absurd h nofault⟩
         obtain ⟨hs, -, -⟩ := same he hg'
         rw [ho] at hs
         cases hv : sys hash vm with

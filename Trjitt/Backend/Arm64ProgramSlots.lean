@@ -905,12 +905,12 @@ theorem At.operand (X : Setting ir plan H base fb) (A : At ir plan env base sp r
 /-- A load through the helper keeps every window whose base it does not write. -/
 theorem _root_.Trjitt.Backend.Arm64SlowMem.Held.loaded {gs : List WindowGuardPlan} {st' : PackedIrState} {t' : ArmState} {dst : Reg} (hd : dst.toNat < 10) (h : Held ir.version env gs st s) (hwf : EnvWf env)
     (hq : SlowLoaded (gprOf dst) st s st' t') (hx : r (.GPR xCtx) s = env.ctx)
-    (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
+    (room : env.stack.base.toNat + 64 ≤ (r (.GPR 31#5) s).toNat ∧ (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
     (hb : ∀ g ∈ gs, st'.vm.getReg g.baseReg = st.vm.getReg g.baseReg) : Held ir.version env gs st' t' := by
   intro g hg
   obtain ⟨L, h1, h2⟩ := h g hg
   obtain ⟨hk, hm, -, -⟩ := hq
-  refine ⟨L, by rw [hm]; exact mapped_below48 h1 hwf room (hx ▸ hk.mem), h2.keep ?_ (hb g hg) (by rw [hm]; exact extMemLayoutEq_refl _)⟩
+  refine ⟨L, by rw [hm]; exact mapped_below64 h1 hwf room (hx ▸ hk.mem), h2.keep ?_ (hb g hg) (by rw [hm]; exact extMemLayoutEq_refl _)⟩
   obtain ⟨-, n1, n2, n4⟩ := winRegOf_facts g.winSlot
   exact hk.gpr _ n1 n2 (by rcases winRegOf_cases g.winSlot with e | e <;> rw [e] <;> decide) fun e => n4 ⟨dst.toNat, by omega⟩ (Option.some.inj e).symm
 
@@ -934,9 +934,9 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
   have help := X.cov.fits.loadHelper (base := base) (by rw [(vers X).2]; exact X.cov.wf.noGaps) A.live.at'.1
   rw [(vers X).1] at help
   have h := ldx_slot_linked (sys := sys) (n := n) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1) X.cov.reloc
-    (by rw [A.pc]; exact hop) hok.1 hok.2 X.cov.wf.noGaps A.live.size (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at' help
-    hM.mapped X.wf A.live.ctx I.spAligned ⟨by omega, by omega⟩
-  rcases h with ⟨st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ | ⟨hs, k, t', hk, hpc, kept, -⟩
+    H g (by rw [A.pc]; exact hop) hok.1 hok.2 X.cov.wf.noGaps A.live.size (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at' help
+    hM X.wf A.live.ctx (congrArg BitVec.toNat A.live.fp) I.spAligned (by omega) hst.2 htop
+  rcases h with ⟨st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ | ⟨hs, k, t', hk, hpc, kept, -, L', -, hM'⟩
   · have hf1 := A.fund
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i si u)) t' := by rw [H'.next, hop, ← A.pc]; exact h8
@@ -947,7 +947,7 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
   · have hl := A.live
     rw [hc.1] at hl
     have hf : slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot u.pc) = [(.avLoad, .accessViolation, faultKindLoadAv, w.bytes.toUInt32)] := by rw [hop]; rfl
-    exact A.halted X hs (stepN_oracle H g hk) (A.stub1 X hf hc.2.2) (hl.loadStop rfl rfl hpc kept) A.pc (by decide)
+    exact A.halted X hs hk (A.stub1 X hf hc.2.2) (hl.storeStop X.room rfl rfl hpc kept hM'.ready) A.pc (by decide)
 
 /-- **A store through the lookup helper**, whose callback may privatize an account. -/
 theorem At.stored (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (g : HostSide) (hop : memSlot (ir.getSlot u.pc) = true) (hst : loadSlot (ir.getSlot u.pc) = false) {arena : NativeArena} {o : Nat → Bool}

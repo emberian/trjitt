@@ -16,9 +16,9 @@ open Trjitt.Backend Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps
 open Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimCall
 open Trjitt.Tactics.FrameSpec (CodeBuf)
 
-variable {l s : UInt32}
+variable {l s tl : UInt32}
 
-/-- A piece with its callee named. -/
+/-- A piece with its callee named (two-target form used by `X64MemCall`). -/
 def aimItem (l s : UInt32) : Item → Item
   | .ins bs => .ins bs
   | .rel opc t => .rel opc (aim l s t)
@@ -38,6 +38,27 @@ theorem resolve_aim (L : Nat → Nat) (k : Nat) (cs : List Asm) :
   | nil => rfl
   | cons c cs ih => cases c <;> simp only [List.map_cons, aimAsm, resolve, aimItem, ih]
 
+/-- A piece with its callee named (three-target form for `frontItems`). -/
+def aimItem3 (l s tl : UInt32) : Item → Item
+  | .ins bs => .ins bs
+  | .rel opc t => .rel opc (aim3 l s tl t)
+
+def aimAsm3 (l s tl : UInt32) : Asm → Asm
+  | .call t => .call (aim3 l s tl t)
+  | c => c
+
+theorem labelAt_aim3 (x k : Nat) (cs : List Asm) :
+    labelAt x k (cs.map (aimAsm3 l s tl)) = labelAt x k cs := by
+  induction cs generalizing k with
+  | nil => rfl
+  | cons c cs ih => cases c <;> simp only [List.map_cons, aimAsm3, labelAt, ih, Asm.len]
+
+theorem resolve_aim3 (L : Nat → Nat) (k : Nat) (cs : List Asm) :
+    resolve L k (cs.map (aimAsm3 l s tl)) = (resolve L k cs).map (aimItem3 l s tl) := by
+  induction cs generalizing k with
+  | nil => rfl
+  | cons c cs ih => cases c <;> simp only [List.map_cons, aimAsm3, resolve, aimItem3, ih]
+
 /-- A piece that calls nobody. -/
 def Asm.quiet : Asm → Bool
   | .call _ => false
@@ -51,9 +72,31 @@ theorem map_aim_quiet (cs : List Asm) (h : cs.all Asm.quiet = true) : cs.map (ai
     rw [List.map_cons, ih h.2]
     cases c <;> first | rfl | exact Bool.noConfusion h.1
 
+theorem map_aim3_quiet (cs : List Asm) (h : cs.all Asm.quiet = true) :
+    cs.map (aimAsm3 l s tl) = cs := by
+  induction cs with
+  | nil => rfl
+  | cons c cs ih =>
+    rw [List.all_cons, Bool.and_eq_true] at h
+    rw [List.map_cons, ih h.2]
+    cases c <;> first | rfl | exact Bool.noConfusion h.1
+
 theorem viaExt_aim (va out : X64Reg) (x : UInt32) (e b : Nat) :
     (viaExt va out x e b).map (aimAsm l s) = viaExt va out (aim l s x) e b := by
   simp only [viaExt, frame, List.map_cons, List.map_nil, aimAsm]
+
+theorem viaExt_aim3 (va out : X64Reg) (x : UInt32) (e b : Nat) :
+    (viaExt va out x e b).map (aimAsm3 l s tl) = viaExt va out (aim3 l s tl x) e b := by
+  simp only [viaExt, frame, List.map_cons, List.map_nil, aimAsm3]
+
+theorem viaExtLoad_aim3 (va out : X64Reg) (x : UInt32) (e lz b : Nat) :
+    (viaExtLoad va out x e lz b).map (aimAsm3 l s tl) =
+      viaExtLoad va out (aim3 l s tl x) e lz b := by
+  simp only [viaExtLoad, frame, List.map_cons, List.map_nil, aimAsm3]
+
+theorem lazyHead_aim3 (va out : X64Reg) (x : UInt32) (lz : Nat) :
+    (lazyHead va out x lz).map (aimAsm3 l s tl) = lazyHead va out (aim3 l s tl x) lz := by
+  simp only [lazyHead, frame, List.map_cons, List.map_nil, aimAsm3]
 
 section Quiet
 set_option maxRecDepth 8192
@@ -69,21 +112,42 @@ theorem setFill_quiet : setFill.map (aimAsm l s) = setFill := map_aim_quiet _ (b
 theorem leave_quiet : leave.map (aimAsm l s) = leave := map_aim_quiet _ (by decide +kernel)
 theorem refuse_quiet : refuse.map (aimAsm l s) = refuse := map_aim_quiet _ (by decide +kernel)
 
-theorem memCode_aim (l s : UInt32) : (memCode 0 1).map (aimAsm l s) = memCode l s := by
-  have h0 : aim l s 0 = l := by unfold aim; rw [ite_eq_left (by decide)]
-  have h1 : aim l s 1 = s := by unfold aim; rw [ite_eq_right (by decide)]
-  unfold memCode
-  simp only [List.map_append, viaExt_aim, h0, h1, dispatch_quiet, copyFind_quiet, copyMove_quiet, cmpFind_quiet, cmpDiff_quiet, cmpStore_quiet, setFind_quiet, setFill_quiet, leave_quiet, refuse_quiet]
+theorem dispatch_quiet3 : dispatch.map (aimAsm3 l s tl) = dispatch := map_aim3_quiet _ (by decide +kernel)
+theorem copyFind_quiet3 : copyFind.map (aimAsm3 l s tl) = copyFind := map_aim3_quiet _ (by decide +kernel)
+theorem copyMove_quiet3 : copyMove.map (aimAsm3 l s tl) = copyMove := map_aim3_quiet _ (by decide +kernel)
+theorem cmpFind_quiet3 : cmpFind.map (aimAsm3 l s tl) = cmpFind := map_aim3_quiet _ (by decide +kernel)
+theorem cmpDiff_quiet3 : cmpDiff.map (aimAsm3 l s tl) = cmpDiff := map_aim3_quiet _ (by decide +kernel)
+theorem cmpStore_quiet3 : cmpStore.map (aimAsm3 l s tl) = cmpStore := map_aim3_quiet _ (by decide +kernel)
+theorem setFind_quiet3 : setFind.map (aimAsm3 l s tl) = setFind := map_aim3_quiet _ (by decide +kernel)
+theorem setFill_quiet3 : setFill.map (aimAsm3 l s tl) = setFill := map_aim3_quiet _ (by decide +kernel)
+theorem leave_quiet3 : leave.map (aimAsm3 l s tl) = leave := map_aim3_quiet _ (by decide +kernel)
+theorem refuse_quiet3 : refuse.map (aimAsm3 l s tl) = refuse := map_aim3_quiet _ (by decide +kernel)
+theorem stackRecheck_quiet3 : stackRecheck.map (aimAsm3 l s tl) = stackRecheck :=
+  map_aim3_quiet _ (by decide +kernel)
+theorem look_quiet3 (va out : X64Reg) (tbl : Int32) (ext back : Nat) :
+    (look va out tbl ext back).map (aimAsm3 l s tl) = look va out tbl ext back := by
+  simp only [look, List.map_cons, List.map_nil, aimAsm3]
+
+theorem memCode_aim (l s tl : UInt32) : (memCode 0 1 2).map (aimAsm3 l s tl) = memCode l s tl := by
+  have h0 : aim3 l s tl 0 = l := rfl
+  have h1 : aim3 l s tl 1 = s := rfl
+  have h2 : aim3 l s tl 2 = tl := rfl
+  unfold memCode lazyCopy2 lazyCmp1 lazyCmp2
+  simp only [List.map_append, List.map_cons, List.map_nil, aimAsm3,
+    viaExt_aim3, viaExtLoad_aim3, lazyHead_aim3, look_quiet3, stackRecheck_quiet3,
+    h0, h1, h2, dispatch_quiet3, copyFind_quiet3, copyMove_quiet3, cmpFind_quiet3,
+    cmpDiff_quiet3, cmpStore_quiet3, setFind_quiet3, setFill_quiet3, leave_quiet3, refuse_quiet3]
 
 end Quiet
 
-theorem memItems_aim (l s : UInt32) : (memItems 0 1).map (aimItem l s) = memItems l s := by
-  have e : (labelAt · 0 (memCode l s)) = (labelAt · 0 (memCode 0 1)) := funext fun x => by
-    rw [← memCode_aim l s, labelAt_aim]
+theorem memItems_aim (l s tl : UInt32) :
+    (memItems 0 1 2).map (aimItem3 l s tl) = memItems l s tl := by
+  have e : (labelAt · 0 (memCode l s tl)) = (labelAt · 0 (memCode 0 1 2)) := funext fun x => by
+    rw [← memCode_aim l s tl, labelAt_aim3]
   unfold memItems
-  rw [e, ← resolve_aim, memCode_aim]
+  rw [e, ← resolve_aim3, memCode_aim]
 
-theorem frontCode_aim (l s : UInt32) : frontCode.map (aimItem l s) = frontItems l s := by
+theorem frontCode_aim (l s tl : UInt32) : frontCode.map (aimItem3 l s tl) = frontItems l s tl := by
   unfold frontCode frontItems
   rw [List.map_append, memItems_aim]
   congr 1
@@ -98,24 +162,40 @@ theorem pieces_emit (l s : UInt32) (is : List Item) : ∀ b : CodeBuf, Emits b (
   | nil => exact fun b => Emits.refl b
   | cons i is ih => exact fun b => (piece_emits l s b i).trans (ih _)
 
-/-- **The production emitter appends the gate and the routine.** -/
-theorem front_emits (b : CodeBuf) (l s : UInt32) : Emits b (emitX64MemFront b l s) (frontItems l s) := by
-  rw [← frontCode_aim]
-  exact pieces_emit l s _ b
+theorem piece3_emits (l s tl : UInt32) (b : CodeBuf) (i : Item) :
+    Emits b (emitPiece3 l s tl b i) [aimItem3 l s tl i] := by
+  cases i with
+  | ins bs => exact (Emits.refl b).ins (emitX64List_bytes b bs) (by rfl)
+  | rel opc t => exact (Emits.refl b).rel (tid := aim3 l s tl t) (emitX64List_bytes b opc) (by rfl)
 
-/-- The routine calls its two callees only. -/
-theorem front_callees (l s : UInt32) (opc : List Byte) (t : UInt32) (h : Item.rel opc t ∈ frontItems l s) : t = l ∨ t = s := by
+theorem pieces3_emit (l s tl : UInt32) (is : List Item) :
+    ∀ b : CodeBuf, Emits b (is.foldl (emitPiece3 l s tl) b) (is.map (aimItem3 l s tl)) := by
+  induction is with
+  | nil => exact fun b => Emits.refl b
+  | cons i is ih => exact fun b => (piece3_emits l s tl b i).trans (ih _)
+
+/-- **The production emitter appends the gate and the routine.** -/
+theorem front_emits (b : CodeBuf) (l s tl : UInt32) :
+    Emits b (emitX64MemFront b l s tl) (frontItems l s tl) := by
+  rw [← frontCode_aim]
+  exact pieces3_emit l s tl _ b
+
+/-- The routine calls its three callees only. -/
+theorem front_callees (l s tl : UInt32) (opc : List Byte) (t : UInt32)
+    (h : Item.rel opc t ∈ frontItems l s tl) : t = l ∨ t = s ∨ t = tl := by
   rw [← frontCode_aim] at h
   obtain ⟨i, -, hi⟩ := List.mem_map.mp h
   cases i with
   | ins bs => exact nomatch hi
   | rel p x =>
-    simp only [aimItem, Item.rel.injEq] at hi
+    simp only [aimItem3, Item.rel.injEq] at hi
     rw [← hi.2]
-    unfold aim
+    unfold aim3
     split
     · exact .inl rfl
-    · exact .inr rfl
+    · split
+      · exact .inr (.inl rfl)
+      · exact .inr (.inr rfl)
 
 #trjitt_verify_axioms front_emits
 

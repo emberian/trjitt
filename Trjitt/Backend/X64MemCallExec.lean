@@ -237,15 +237,24 @@ private theorem hasLbl_find_fst (x : Nat) (va out : X64Reg) (sd : Side) (st : Bo
   | region i => rfl
   | any => simp [find, hasLbl, beq_eq_false_iff_ne.mpr (Ne.symm hl1)]
 
+private theorem hasLbl_findExtWay (x : Nat) (va out : X64Reg) (st : Bool) (n disp : Int32)
+    (lHere lMissWay lBack : Nat) (hl : x ≠ lHere) :
+    hasLbl x (findExtWay va out st n disp lHere lMissWay lBack) = false := by
+  unfold findExtWay
+  simp only [hasLbl_append, hasLbl, beq_eq_false_iff_ne.mpr (Ne.symm hl), Bool.false_or, Bool.or_false]
+  cases st <;> rfl
+
 private theorem hasLbl_find_snd (x : Nat) (va out : X64Reg) (sd : Side) (st : Bool) (n : Int32) (l : Nat)
-    (hl : x ≠ l) : hasLbl x (find va out sd st n l).2 = false := by
+    (hl : x ≠ l) (hl20 : x ≠ l + 20) : hasLbl x (find va out sd st n l).2 = false := by
   cases sd with
   | frame => rfl
   | region i => rfl
   | any =>
     unfold find; dsimp only
-    simp only [hasLbl_append, hasLbl, beq_eq_false_iff_ne.mpr (Ne.symm hl), Bool.false_or, Bool.or_false]
-    cases st <;> rfl
+    rw [hasLbl_append,
+        hasLbl_findExtWay x va out st n ctxOffRegionGuess l (l + 20) (l + 1) hl,
+        hasLbl_findExtWay x va out st n ctxOffRegionGuessHi (l + 20) lOut (l + 1) hl20]
+    rfl
 
 private theorem hasLbl_gate (x : Nat) : hasLbl x gate = false := rfl
 private theorem hasLbl_depth (x : Nat) (d : UInt8) : hasLbl x (depth d) = false := rfl
@@ -295,23 +304,23 @@ private theorem hasLbl_lOut_code (k : Key) (d : UInt8) (bias : Nat) (load store 
   · cases k.kind with
     | copy | move =>
       have hd1 := hasLbl_find_fst lOut rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80 (by decide)
-      have hd2 := hasLbl_find_snd lOut rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80 (by decide)
+      have hd2 := hasLbl_find_snd lOut rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80 (by decide) (by decide)
       have hs1 := hasLbl_find_fst lOut rsi rcx k.src false (Int32.ofNat k.len.toNat) 82 (by decide)
-      have hs2 := hasLbl_find_snd lOut rsi rcx k.src false (Int32.ofNat k.len.toNat) 82 (by decide)
+      have hs2 := hasLbl_find_snd lOut rsi rcx k.src false (Int32.ofNat k.len.toNat) 82 (by decide) (by decide)
       have ho : hasLbl lOut (if k.apart then [] else overlap (Int32.ofNat k.len.toNat)) = false := by
         split <;> rfl
       simp only [hasLbl_append, hasLbl_gate, hasLbl_depth, hasLbl_budget, ho, hd1, hd2, hs1, hs2,
         hasLbl_moveBody lOut _ (by decide), hasLbl_doneDst, Bool.false_or]
     | set =>
       have hd1 := hasLbl_find_fst lOut rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80 (by decide)
-      have hd2 := hasLbl_find_snd lOut rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80 (by decide)
+      have hd2 := hasLbl_find_snd lOut rdi rdx k.dst true (Int32.ofNat k.len.toNat) 80 (by decide) (by decide)
       simp only [hasLbl_append, hasLbl_gate, hasLbl_depth, hasLbl_budget, hd1, hd2,
         hasLbl_setBody lOut _ _ (by decide), hasLbl_doneDst, Bool.false_or]
     | cmp =>
       have hd1 := hasLbl_find_fst lOut rdi rdx k.dst false (Int32.ofNat k.len.toNat) 80 (by decide)
-      have hd2 := hasLbl_find_snd lOut rdi rdx k.dst false (Int32.ofNat k.len.toNat) 80 (by decide)
+      have hd2 := hasLbl_find_snd lOut rdi rdx k.dst false (Int32.ofNat k.len.toNat) 80 (by decide) (by decide)
       have hs1 := hasLbl_find_fst lOut rsi rcx k.src false (Int32.ofNat k.len.toNat) 82 (by decide)
-      have hs2 := hasLbl_find_snd lOut rsi rcx k.src false (Int32.ofNat k.len.toNat) 82 (by decide)
+      have hs2 := hasLbl_find_snd lOut rsi rcx k.src false (Int32.ofNat k.len.toNat) 82 (by decide) (by decide)
       have hc1 := hasLbl_cmpBody_fst lOut k.len.toNat (Int32.ofNat (4092 + bias))
       have hc2 := hasLbl_cmpBody_snd lOut k.len.toNat (Int32.ofNat (4092 + bias)) (by decide) (by decide)
       simp only [hasLbl_append, hasLbl_gate, hasLbl_depth, hasLbl_budget, hasLbl_cmpAlign,
@@ -1675,7 +1684,7 @@ private theorem constCopy_exec {s3 : State}
   have hno_pfx : ∀ x, hasLbl x pfx = false := fun x => by simp [pfx, hasLbl_append, hasLbl_gate, hasLbl_depth, hasLbl_budget]
   have hno_ov : ∀ x, hasLbl x ov = false := fun x => by dsimp only [ov]; split <;> rfl
   have hno_d1 : ∀ x, x ≠ 81 → hasLbl x d.1 = false := fun x hx => hasLbl_find_fst x rdi rdx k.dst true i32 80 hx
-  have hno_d2 : ∀ x, x ≠ 80 → hasLbl x d.2 = false := fun x hx => hasLbl_find_snd x rdi rdx k.dst true i32 80 hx
+  have hno_d2 : ∀ x, x ≠ 80 → x ≠ 100 → hasLbl x d.2 = false := fun x h1 h2 => hasLbl_find_snd x rdi rdx k.dst true i32 80 h1 h2
   have hno_s1 : ∀ x, x ≠ 83 → hasLbl x s_f.1 = false := fun x hx => hasLbl_find_fst x rsi rcx k.src false i32 82 hx
   have hL81 : k.dst = .any → L 81 = kS1 := fun hd => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ ov) ++ d.1 ++ (s_f.1 ++ moveBody n ++ doneDst 14 ++ d.2 ++ s_f.2 ++ [.lbl lOut]) := by
@@ -1684,10 +1693,20 @@ private theorem constCopy_exec {s3 : State}
     simp [d, hd, find, labelAt, asmLen_append, asmLen, Asm.len, kS1, kD1, kOv]; omega
   have hL80 : k.dst = .any → L 80 = kD2 := fun hd => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ ov ++ d.1 ++ s_f.1 ++ moveBody n ++ doneDst 14) ++ .lbl 80 :: (d.2.tail ++ s_f.2 ++ [.lbl lOut]) := by
-      rw [hcs_c]; simp [d, hd, find, List.append_assoc]
+      rw [hcs_c]; simp [d, hd, find, findExtWay, List.append_assoc]
     dsimp only [L]; rw [heq, labelAt_at 80 _ _ (by simp only [hasLbl_append, hno_pfx, hno_ov,
       hno_d1 80 (by decide), hno_s1 80 (by decide), hasLbl_moveBody 80 n (by decide), hasLbl_doneDst, Bool.or_self])]
     simp only [asmLen_append, kD2, kDn, kMB, kS1, kD1, kOv]
+  have hL100 : k.dst = .any → L 100 = kD2 + asmLen (findExtWay rdi rdx true i32 ctxOffRegionGuess 80 100 81) := fun hd => by
+    let w0 := findExtWay rdi rdx true i32 ctxOffRegionGuess 80 100 81
+    let w1 := findExtWay rdi rdx true i32 ctxOffRegionGuessHi 100 lOut 81
+    have hd2_eq : d.2 = w0 ++ .lbl 100 :: w1.tail := by simp [d, hd, find, w0, w1, findExtWay]
+    have heq : cs ++ [.lbl lOut] = (pfx ++ ov ++ d.1 ++ s_f.1 ++ moveBody n ++ doneDst 14 ++ w0) ++ .lbl 100 :: (w1.tail ++ s_f.2 ++ [.lbl lOut]) := by
+      rw [hcs_c, hd2_eq]; simp [List.append_assoc]
+    dsimp only [L]; rw [heq, labelAt_at 100 _ _ (by simp only [w0, hasLbl_append, hno_pfx, hno_ov,
+      hno_d1 100 (by decide), hno_s1 100 (by decide), hasLbl_moveBody 100 n (by decide), hasLbl_doneDst,
+      hasLbl_findExtWay 100 rdi rdx true i32 ctxOffRegionGuess 80 100 81 (by decide), Bool.or_self])]
+    simp only [asmLen_append, w0, kD2, kDn, kMB, kS1, kD1, kOv]
   have hL83 : k.src = .any → L 83 = kMB := fun hs => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ ov ++ d.1) ++ s_f.1 ++ (moveBody n ++ doneDst 14 ++ d.2 ++ s_f.2 ++ [.lbl lOut]) := by
       rw [hcs_c]; simp [List.append_assoc]
@@ -1696,11 +1715,22 @@ private theorem constCopy_exec {s3 : State}
     simp [s_f, hs, find, labelAt, asmLen_append, asmLen, Asm.len, kMB, kS1, kD1, kOv]; omega
   have hL82 : k.src = .any → L 82 = kS2 := fun hs => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ ov ++ d.1 ++ s_f.1 ++ moveBody n ++ doneDst 14 ++ d.2) ++ .lbl 82 :: (s_f.2.tail ++ [.lbl lOut]) := by
-      rw [hcs_c]; simp [s_f, hs, find, List.append_assoc]
+      rw [hcs_c]; simp [s_f, hs, find, findExtWay, List.append_assoc]
     dsimp only [L]; rw [heq, labelAt_at 82 _ _ (by simp only [hasLbl_append, hno_pfx, hno_ov,
-      hno_d1 82 (by decide), hno_d2 82 (by decide), hno_s1 82 (by decide),
+      hno_d1 82 (by decide), hno_d2 82 (by decide) (by decide), hno_s1 82 (by decide),
       hasLbl_moveBody 82 n (by decide), hasLbl_doneDst, Bool.or_self])]
     simp only [asmLen_append, kS2, kD2, kDn, kMB, kS1, kD1, kOv]
+  have hL102 : k.src = .any → L 102 = kS2 + asmLen (findExtWay rsi rcx false i32 ctxOffRegionGuess 82 102 83) := fun hs => by
+    let w0 := findExtWay rsi rcx false i32 ctxOffRegionGuess 82 102 83
+    let w1 := findExtWay rsi rcx false i32 ctxOffRegionGuessHi 102 lOut 83
+    have hs2_eq : s_f.2 = w0 ++ .lbl 102 :: w1.tail := by simp [s_f, hs, find, w0, w1, findExtWay]
+    have heq : cs ++ [.lbl lOut] = (pfx ++ ov ++ d.1 ++ s_f.1 ++ moveBody n ++ doneDst 14 ++ d.2 ++ w0) ++ .lbl 102 :: (w1.tail ++ [.lbl lOut]) := by
+      rw [hcs_c, hs2_eq]; simp [List.append_assoc]
+    dsimp only [L]; rw [heq, labelAt_at 102 _ _ (by simp only [w0, hasLbl_append, hno_pfx, hno_ov,
+      hno_d1 102 (by decide), hno_d2 102 (by decide) (by decide), hno_s1 102 (by decide),
+      hasLbl_moveBody 102 n (by decide), hasLbl_doneDst,
+      hasLbl_findExtWay 102 rsi rcx false i32 ctxOffRegionGuess 82 102 83 (by decide), Bool.or_self])]
+    simp only [asmLen_append, w0, kS2, kD2, kDn, kMB, kS1, kD1, kOv]
   have hL60 : 256 < n → L 60 = kMB + (mov32ri rax (UInt32.ofNat (n / 64))).length := fun h256 => by
     have hmb_eq : moveBody n = [.ins (mov32ri rax (UInt32.ofNat (n / 64)))] ++ .lbl 60 :: (movePieces 1 (pieces 16 64) ++
         [.ins (alu64ri32 .add rcx 64), .ins (alu64ri32 .add rdx 64), .ins (alu32ri32 .sub rax 1), .jcc .ne 60] ++
@@ -1727,8 +1757,9 @@ private theorem constCopy_exec {s3 : State}
     hhp64 E.probe.topIn E.hctx E.hent (by omega) hn_bounds.2 hvd_dst
     hD1' (fun _ => hD2') (by dsimp only [kD1, kOv, d, i32, n] at hlen_c ⊢; omega)
     (fun _ => by dsimp only [kD2, kDn, kMB, kS1, kD1, kOv, d, i32, n] at hlen_c ⊢; omega)
-    hL80 hL81 (by rw [hLout]; exact hOutLt)
+    hL80 hL100 hL81 (by rw [hLout]; exact hOutLt)
     hcanOut (fun _ => hcanAt (by dsimp only [kD2, kDn, kMB, kS1, kD1, kOv]; omega))
+    (fun hd => hcanAt (by rw [hL100 hd]; have : asmLen d.2 = asmLen (findExtWay rdi rdx true i32 ctxOffRegionGuess 80 100 81) + asmLen (findExtWay rdi rdx true i32 ctxOffRegionGuessHi 100 lOut 81) := (by simp [d, hd, find, asmLen_append]); dsimp only [kD2, kDn, kMB, kS1, kD1, kOv] at hlen_c ⊢; omega))
     (fun _ => hcanAt (by dsimp only [kD1, kOv, d, i32, n] at hlen_c ⊢; omega))
     h4 (by rw [kg4 rdi (by decide)]) (by rw [kg4 rsp (by decide), E.probe.rsp]))
     fun s5 ⟨g5, k5, h5⟩ => ?_
@@ -1742,8 +1773,9 @@ private theorem constCopy_exec {s3 : State}
     hhp64 E.probe.topIn E.hctx E.hent (by omega) hn_bounds.2 (hvd_src (by rcases hkind with hk | hk <;> (rw [hk]; decide)))
     hS1' (fun _ => hS2') (by dsimp only [kS1, kD1, kOv, s_f, i32, n] at hlen_c ⊢; omega)
     (fun _ => by dsimp only [kS2, kD2, kDn, kMB, kS1, kD1, kOv, s_f, i32, n] at hlen_c ⊢; omega)
-    hL82 hL83 (by rw [hLout]; exact hOutLt)
+    hL82 hL102 hL83 (by rw [hLout]; exact hOutLt)
     hcanOut (fun _ => hcanAt (by dsimp only [kS2, kD2, kDn, kMB, kS1, kD1, kOv]; omega))
+    (fun hs => hcanAt (by rw [hL102 hs]; have : asmLen s_f.2 = asmLen (findExtWay rsi rcx false i32 ctxOffRegionGuess 82 102 83) + asmLen (findExtWay rsi rcx false i32 ctxOffRegionGuessHi 102 lOut 83) := (by simp [s_f, hs, find, asmLen_append]); dsimp only [kS2, kD2, kDn, kMB, kS1, kD1, kOv] at hlen_c ⊢; omega))
     (fun _ => hcanAt (by dsimp only [kS1, kD1, kOv, s_f, i32, n] at hlen_c ⊢; omega))
     (h5.cast rfl rfl)
     (by rw [kg5 rsi (by decide)]) (by rw [kg5 rsp (by decide), E.probe.rsp]))
@@ -1846,10 +1878,20 @@ private theorem constSet_exec {s3 : State}
     simp [d, hd, find, labelAt, asmLen, Asm.len, kSB, kD1]; omega
   have hL80 : k.dst = .any → L 80 = kD2 := fun hd => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ d.1 ++ setBody n k.fill ++ doneDst 15) ++ .lbl 80 :: (d.2.tail ++ [.lbl lOut]) := by
-      rw [hcs_c]; simp [d, hd, find, List.append_assoc]
+      rw [hcs_c]; simp [d, hd, find, findExtWay, List.append_assoc]
     dsimp only [L]; rw [heq, labelAt_at 80 _ _ (by simp only [hasLbl_append, hno_pfx,
       hno_d1 80 (by decide), hasLbl_setBody 80 n k.fill (by decide), hasLbl_doneDst, Bool.or_self])]
     simp only [asmLen_append, kD2, kDn, kSB, kD1]
+  have hL100 : k.dst = .any → L 100 = kD2 + asmLen (findExtWay rdi rdx true i32 ctxOffRegionGuess 80 100 81) := fun hd => by
+    let w0 := findExtWay rdi rdx true i32 ctxOffRegionGuess 80 100 81
+    let w1 := findExtWay rdi rdx true i32 ctxOffRegionGuessHi 100 lOut 81
+    have hd2_eq : d.2 = w0 ++ .lbl 100 :: w1.tail := by simp [d, hd, find, w0, w1, findExtWay]
+    have heq : cs ++ [.lbl lOut] = (pfx ++ d.1 ++ setBody n k.fill ++ doneDst 15 ++ w0) ++ .lbl 100 :: (w1.tail ++ [.lbl lOut]) := by
+      rw [hcs_c, hd2_eq]; simp [List.append_assoc]
+    dsimp only [L]; rw [heq, labelAt_at 100 _ _ (by simp only [w0, hasLbl_append, hno_pfx,
+      hno_d1 100 (by decide), hasLbl_setBody 100 n k.fill (by decide), hasLbl_doneDst,
+      hasLbl_findExtWay 100 rdi rdx true i32 ctxOffRegionGuess 80 100 81 (by decide), Bool.or_self])]
+    simp only [asmLen_append, w0, kD2, kDn, kSB, kD1]
   have hL60 : 256 < n → L 60 = kSB +
       asmLen (if k.fill == 0 then [.ins (xorps 0 0)]
               else [.ins (mov64ri rax (0x0101010101010101 * k.fill.toUInt64)),
@@ -1882,8 +1924,9 @@ private theorem constSet_exec {s3 : State}
     hhp64 E.probe.topIn E.hctx E.hent (by omega) hn_bounds.2 hvd_dst
     hD1' (fun _ => hD2') (by dsimp only [kD1, d, i32, n] at hlen_c ⊢; omega)
     (fun _ => by dsimp only [kD2, kDn, kSB, kD1, d, i32, n] at hlen_c ⊢; omega)
-    hL80 hL81 (by rw [hLout]; exact hOutLt)
+    hL80 hL100 hL81 (by rw [hLout]; exact hOutLt)
     hcanOut (fun _ => hcanAt (by dsimp only [kD2, kDn, kSB, kD1]; omega))
+    (fun hd => hcanAt (by rw [hL100 hd]; have : asmLen d.2 = asmLen (findExtWay rdi rdx true i32 ctxOffRegionGuess 80 100 81) + asmLen (findExtWay rdi rdx true i32 ctxOffRegionGuessHi 100 lOut 81) := (by simp [d, hd, find, asmLen_append]); dsimp only [kD2, kDn, kSB, kD1] at hlen_c ⊢; omega))
     (fun _ => hcanAt (by dsimp only [kD1, d, i32, n] at hlen_c ⊢; omega))
     h3 (by rw [gprs_get_set_ne _ (by decide)]) (by rw [gprs_get_set_ne _ (by decide), E.probe.rsp]))
     fun s4 ⟨g4, k4, h4⟩ => ?_
@@ -2009,7 +2052,7 @@ private theorem constCmp_exec {s3 : State}
   simp only [halign, ↓reduceIte] at hA
   have hno_pfx : ∀ x, hasLbl x pfx = false := fun x => by simp [pfx, hasLbl_append, hasLbl_gate, hasLbl_depth, hasLbl_budget]
   have hno_d1 : ∀ x, x ≠ 81 → hasLbl x d.1 = false := fun x hx => hasLbl_find_fst x rdi rdx k.dst false i32 80 hx
-  have hno_d2 : ∀ x, x ≠ 80 → hasLbl x d.2 = false := fun x hx => hasLbl_find_snd x rdi rdx k.dst false i32 80 hx
+  have hno_d2 : ∀ x, x ≠ 80 → x ≠ 100 → hasLbl x d.2 = false := fun x h1 h2 => hasLbl_find_snd x rdi rdx k.dst false i32 80 h1 h2
   have hno_s1 : ∀ x, x ≠ 83 → hasLbl x s_f.1 = false := fun x hx => hasLbl_find_fst x rsi rcx k.src false i32 82 hx
   have hno_cb1 : ∀ x, hasLbl x cb.1 = false := fun x => hasLbl_cmpBody_fst x n res
   have hno_cb2 : ∀ x, x ≠ 70 → x ≠ 71 → hasLbl x cb.2 = false := fun x h70 h71 => hasLbl_cmpBody_snd x n res h70 h71
@@ -2020,10 +2063,20 @@ private theorem constCmp_exec {s3 : State}
     simp [d, hd, find, labelAt, asmLen_append, asmLen, Asm.len, kS1, kD1, kA]; omega
   have hL80 : k.dst = .any → L 80 = kD2 := fun hd => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ cmpAlign ++ d.1 ++ s_f.1 ++ cb.1 ++ cb.2) ++ .lbl 80 :: (d.2.tail ++ s_f.2 ++ [.lbl lOut]) := by
-      rw [hcs_c]; simp [d, hd, find, List.append_assoc]
+      rw [hcs_c]; simp [d, hd, find, findExtWay, List.append_assoc]
     dsimp only [L]; rw [heq, labelAt_at 80 _ _ (by simp only [hasLbl_append, hno_pfx, hasLbl_cmpAlign,
       hno_d1 80 (by decide), hno_s1 80 (by decide), hno_cb1, hno_cb2 80 (by decide) (by decide), Bool.or_self])]
     simp only [asmLen_append, kD2, kC2, kC1, kS1, kD1, kA]
+  have hL100 : k.dst = .any → L 100 = kD2 + asmLen (findExtWay rdi rdx false i32 ctxOffRegionGuess 80 100 81) := fun hd => by
+    let w0 := findExtWay rdi rdx false i32 ctxOffRegionGuess 80 100 81
+    let w1 := findExtWay rdi rdx false i32 ctxOffRegionGuessHi 100 lOut 81
+    have hd2_eq : d.2 = w0 ++ .lbl 100 :: w1.tail := by simp [d, hd, find, w0, w1, findExtWay]
+    have heq : cs ++ [.lbl lOut] = (pfx ++ cmpAlign ++ d.1 ++ s_f.1 ++ cb.1 ++ cb.2 ++ w0) ++ .lbl 100 :: (w1.tail ++ s_f.2 ++ [.lbl lOut]) := by
+      rw [hcs_c, hd2_eq]; simp [List.append_assoc]
+    dsimp only [L]; rw [heq, labelAt_at 100 _ _ (by simp only [w0, hasLbl_append, hno_pfx, hasLbl_cmpAlign,
+      hno_d1 100 (by decide), hno_s1 100 (by decide), hno_cb1, hno_cb2 100 (by decide) (by decide),
+      hasLbl_findExtWay 100 rdi rdx false i32 ctxOffRegionGuess 80 100 81 (by decide), Bool.or_self])]
+    simp only [asmLen_append, w0, kD2, kC2, kC1, kS1, kD1, kA]
   have hL83 : k.src = .any → L 83 = kC1 := fun hs => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ cmpAlign ++ d.1) ++ s_f.1 ++ (cb.1 ++ cb.2 ++ d.2 ++ s_f.2 ++ [.lbl lOut]) := by
       rw [hcs_c]; simp [List.append_assoc]
@@ -2032,11 +2085,22 @@ private theorem constCmp_exec {s3 : State}
     simp [s_f, hs, find, labelAt, asmLen_append, asmLen, Asm.len, kC1, kS1, kD1, kA]; omega
   have hL82 : k.src = .any → L 82 = kS2 := fun hs => by
     have heq : cs ++ [.lbl lOut] = (pfx ++ cmpAlign ++ d.1 ++ s_f.1 ++ cb.1 ++ cb.2 ++ d.2) ++ .lbl 82 :: (s_f.2.tail ++ [.lbl lOut]) := by
-      rw [hcs_c]; simp [s_f, hs, find, List.append_assoc]
+      rw [hcs_c]; simp [s_f, hs, find, findExtWay, List.append_assoc]
     dsimp only [L]; rw [heq, labelAt_at 82 _ _ (by simp only [hasLbl_append, hno_pfx, hasLbl_cmpAlign,
-      hno_d1 82 (by decide), hno_d2 82 (by decide), hno_s1 82 (by decide),
+      hno_d1 82 (by decide), hno_d2 82 (by decide) (by decide), hno_s1 82 (by decide),
       hno_cb1, hno_cb2 82 (by decide) (by decide), Bool.or_self])]
     simp only [asmLen_append, kS2, kD2, kC2, kC1, kS1, kD1, kA]
+  have hL102 : k.src = .any → L 102 = kS2 + asmLen (findExtWay rsi rcx false i32 ctxOffRegionGuess 82 102 83) := fun hs => by
+    let w0 := findExtWay rsi rcx false i32 ctxOffRegionGuess 82 102 83
+    let w1 := findExtWay rsi rcx false i32 ctxOffRegionGuessHi 102 lOut 83
+    have hs2_eq : s_f.2 = w0 ++ .lbl 102 :: w1.tail := by simp [s_f, hs, find, w0, w1, findExtWay]
+    have heq : cs ++ [.lbl lOut] = (pfx ++ cmpAlign ++ d.1 ++ s_f.1 ++ cb.1 ++ cb.2 ++ d.2 ++ w0) ++ .lbl 102 :: (w1.tail ++ [.lbl lOut]) := by
+      rw [hcs_c, hs2_eq]; simp [List.append_assoc]
+    dsimp only [L]; rw [heq, labelAt_at 102 _ _ (by simp only [w0, hasLbl_append, hno_pfx, hasLbl_cmpAlign,
+      hno_d1 102 (by decide), hno_d2 102 (by decide) (by decide), hno_s1 102 (by decide),
+      hno_cb1, hno_cb2 102 (by decide) (by decide),
+      hasLbl_findExtWay 102 rsi rcx false i32 ctxOffRegionGuess 82 102 83 (by decide), Bool.or_self])]
+    simp only [asmLen_append, w0, kS2, kD2, kC2, kC1, kS1, kD1, kA]
   have hL70 : L 70 = kC2 := by
     have heq : cs ++ [.lbl lOut] = (pfx ++ cmpAlign ++ d.1 ++ s_f.1 ++ cb.1) ++ .lbl 70 :: (cb.2.tail ++ d.2 ++ s_f.2 ++ [.lbl lOut]) := by
       rw [hcs_c]; simp [cb, cmpBody, List.append_assoc]
@@ -2065,8 +2129,9 @@ private theorem constCmp_exec {s3 : State}
     hhp64 E.probe.topIn E.hctx E.hent (by omega) (by omega) hvd_dst
     hD1' (fun _ => hD2') (by dsimp only [kD1, kA, d, i32, n] at hlen_c ⊢; omega)
     (fun _ => by dsimp only [kD2, kC2, kC1, kS1, kD1, kA, d, i32, n] at hlen_c ⊢; omega)
-    hL80 hL81 (by rw [hLout]; exact hOutLt)
+    hL80 hL100 hL81 (by rw [hLout]; exact hOutLt)
     hcanOut (fun _ => hcanAt (by dsimp only [kD2, kC2, kC1, kS1, kD1, kA]; omega))
+    (fun hd => hcanAt (by rw [hL100 hd]; have : asmLen d.2 = asmLen (findExtWay rdi rdx false i32 ctxOffRegionGuess 80 100 81) + asmLen (findExtWay rdi rdx false i32 ctxOffRegionGuessHi 100 lOut 81) := (by simp [d, hd, find, asmLen_append]); dsimp only [kD2, kC2, kC1, kS1, kD1, kA] at hlen_c ⊢; omega))
     (fun _ => hcanAt (by dsimp only [kD1, kA, d, i32, n] at hlen_c ⊢; omega))
     hA (by rw [kgA rdi (by decide)]) (by rw [kgA rsp (by decide), E.probe.rsp]))
     fun s4 ⟨g4, k4, h4⟩ => ?_
@@ -2080,8 +2145,9 @@ private theorem constCmp_exec {s3 : State}
     hhp64 E.probe.topIn E.hctx E.hent (by omega) (by omega) (hvd_src (by rw [hkind]; decide))
     hS1' (fun _ => hS2') (by dsimp only [kS1, kD1, kA, s_f, i32, n] at hlen_c ⊢; omega)
     (fun _ => by dsimp only [kS2, kD2, kC2, kC1, kS1, kD1, kA, s_f, i32, n] at hlen_c ⊢; omega)
-    hL82 hL83 (by rw [hLout]; exact hOutLt)
+    hL82 hL102 hL83 (by rw [hLout]; exact hOutLt)
     hcanOut (fun _ => hcanAt (by dsimp only [kS2, kD2, kC2, kC1, kS1, kD1, kA]; omega))
+    (fun hs => hcanAt (by rw [hL102 hs]; have : asmLen s_f.2 = asmLen (findExtWay rsi rcx false i32 ctxOffRegionGuess 82 102 83) + asmLen (findExtWay rsi rcx false i32 ctxOffRegionGuessHi 102 lOut 83) := (by simp [s_f, hs, find, asmLen_append]); dsimp only [kS2, kD2, kC2, kC1, kS1, kD1, kA] at hlen_c ⊢; omega))
     (fun _ => hcanAt (by dsimp only [kS1, kD1, kA, s_f, i32, n] at hlen_c ⊢; omega))
     (h4.cast rfl rfl)
     (by rw [kg4 rsi (by decide)]) (by rw [kg4 rsp (by decide), E.probe.rsp]))

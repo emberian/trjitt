@@ -11,5 +11,5 @@ def bytes (ws : List (BitVec 32)) : ByteArray :=
 
 def main (args : List String) : IO Unit := do
   let [plain, fixed] := args | throw (.userError "two output files")
-  IO.FS.writeBinFile plain (bytes (memWords false))
-  IO.FS.writeBinFile fixed (bytes (memWords true))
+  IO.FS.writeBinFile plain (bytes (memWords .v3 false))
+  IO.FS.writeBinFile fixed (bytes (memWords .v2 true))

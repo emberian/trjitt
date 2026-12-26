@@ -1,5 +1,6 @@
 import Trjitt.Backend.X64MemCopy
 import Trjitt.Backend.X64WinProbe
+import Trjitt.Backend.X64OpSimSlow
 
 /-!
 # The lookup of a slice
@@ -18,12 +19,28 @@ open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend Trjitt.Backend.BitVecBridges Trjitt.Backend.X64IsaLemmas
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
 open Trjitt.Backend.X64HostOracle
+open Trjitt.Backend.X64XmmProofs
 open Trjitt.Backend.X64StoreFault Trjitt.Backend.X64CallKit
-open Trjitt.Backend.X64OpSimMem (WinPtr)
+open Trjitt.Backend.X64OpSimMem (WinPtr envOk_of_sameMem)
+open Trjitt.Backend.X64OpSimSlow (LoadsAt oreach_of_exec)
 open Trjitt.Backend.X64OpSimWinGuard (table_hit entryWord entryLen_le)
 open Trjitt.Backend.X64Adequacy (tblWords)
 
 /-! ## What the routine keeps while it looks -/
+
+theorem zmm_lo (vec : VecRegs) (i : Fin 16) (v : BitVec 64) :
+    ((vecSetXmmLo vec i v).zmm (xmmOf i.val)).setWidth 64 = v := by
+  unfold vecSetXmmLo
+  simp only [withZmm, ↓reduceIte]
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_append]
+  simp [hj, show j < 128 by omega]
+
+theorem zmm_ne (vec : VecRegs) (i : Fin 16) (v : BitVec 64) {q : Fin 32} (h : q ≠ xmmOf i.val) :
+    (vecSetXmmLo vec i v).zmm q = vec.zmm q := by
+  unfold vecSetXmmLo
+  simp [withZmm, h]
 
 /-- Memory and vector registers while the routine looks: only the native stack below the return
     address and the remembered index were written, the hash is on the stack, and `xmm1`, `xmm2`
@@ -39,11 +56,20 @@ structure Placed (prof : Profile) (ver : Version) (env : HostEnv) (img : ByteArr
   loaded : CodeBuf.LoadedX64 prof.feat s0 env.code.base img
   code   : ∀ {o bs}, Ins o bs → CodeBuf.SliceAt img (J + o) (bs.map byteToU8)
   inside : ∀ w, res w < img.size
-  after  : J + 1225 < img.size
+  after  : J + 1569 < img.size
   answers : ∀ w, ResolvesAt prof ver env img (res w) w
-  /-- The five calls of a resolver. -/
-  calls  : ∀ {o w}, (o, w) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true)] →
+  /-- The seven calls of a resolver. -/
+  calls  : ∀ {o w},
+    (o, w) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
+      (1333, true), (1542, false)] →
     CodeBuf.SliceAt img (J + o) ((callRel32 (rel32Disp (J + o + 5) (res w))).map byteToU8)
+
+theorem Placed.rebase {prof : Profile} {ver : Version} {env : HostEnv} {img : ByteArray}
+    {J : Nat} {res : Bool → Nat} {s0 s0' : State}
+    (P : Placed prof ver env img J res s0)
+    (hl : CodeBuf.LoadedX64 prof.feat s0' env.code.base img) :
+    Placed prof ver env img J res s0' :=
+  { P with loaded := hl }
 
 section
 variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {m : GuestMem}
@@ -263,29 +289,34 @@ theorem look_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UI
 
 /-! ## By the resolver -/
 
-/-- The instructions of `viaExt va out tid x back` from `kx` on. -/
-structure ExtAt (kx kb : Nat) (va out : X64Reg) : Prop where
-  i1 : Ins kx (mov64rr rax va)
-  i2 : Ins (kx + 3) (mov64rr rcx r8)
-  i4 : Ins (kx + 11) (test64rr rax rax)
-  j4 : Ins (kx + 14) (jccRel32 .e (toward (kx + 20) 1214))
-  d4 : BitVec.ofNat 64 (kx + 20) + (toward (kx + 20) 1214).toBitVec.signExtend 64 = BitVec.ofNat 64 1214
-  i5 : Ins (kx + 20) (mov64rr out rax)
-  i6 : Ins (kx + 23) (mov64rm rcx rsp 64)
-  j7 : Ins (kx + 28) (jmpRel32 (toward (kx + 33) kb))
-  d7 : BitVec.ofNat 64 (kx + 33) + (toward (kx + 33) kb).toBitVec.signExtend 64 = BitVec.ofNat 64 kb
+/-- The instructions of `viaExtLoad` / `viaExt` from `kx` on, jumping to `kl` on miss and `kb` on hit. -/
+structure ExtToAt (kx kl kb : Nat) (va out : X64Reg) : Prop where
+  i1   : Ins kx (mov64rr rax va)
+  i2   : Ins (kx + 3) (mov64rr rcx r8)
+  i4   : Ins (kx + 11) (test64rr rax rax)
+  j4   : Ins (kx + 14) (jccRel32 .e (toward (kx + 20) kl))
+  d4   : BitVec.ofNat 64 (kx + 20) + (toward (kx + 20) kl).toBitVec.signExtend 64 = BitVec.ofNat 64 kl
+  i5   : Ins (kx + 20) (mov64rr out rax)
+  i6   : Ins (kx + 23) (mov64rm rcx rsp 64)
+  j7   : Ins (kx + 28) (jmpRel32 (toward (kx + 33) kb))
+  d7   : BitVec.ofNat 64 (kx + 33) + (toward (kx + 33) kb).toBitVec.signExtend 64 = BitVec.ofNat 64 kb
+  lazy : Tgt kl
   back : Tgt kb
 
-theorem ext_run {va out : X64Reg} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
+/-- `ExtToAt` when a miss goes straight to `lMiss` (`1214`). -/
+abbrev ExtAt (kx kb : Nat) (va out : X64Reg) : Prop := ExtToAt kx 1214 kb va out
+
+theorem extTo_run {va out : X64Reg} {kx kl kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
     (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
-    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true)])
-    (L : ExtAt kx kb va out) (hn : 0 < n) (hn' : n < 2750)
+    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
+      (1333, true), (1542, false)])
+    (L : ExtToAt kx kl kb va out) (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kx g s)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
     ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, out] g g' ∧
       ((At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kb g' s' ∧ WinPtr HL m v.toNat n wr (g'.get out) ∧
           g'.get rcx = Addr.add env.stack.base top) ∨
-        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1214 g' s')) := by
+        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kl g' s')) := by
   have C : Code prof s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) := placed_code P hE
   have hbel := hE.below
   have htop := hE.topIn
@@ -310,7 +341,7 @@ theorem ext_run {va out : X64Reg} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Re
   have hcanT : Addr.canonical prof.feat.la57 (Addr.add env.code.base (res wr)) = true :=
     HostSpan.canonicalLa48_implies_x86_canonical henv.code_canon prof.feat.la57 (Nat.lt_of_lt_of_le (P.inside wr) P.fits)
   have hret : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + (kx + 11))) = true := by
-    have := canon_of_code C h2 (o := kx + 11) (by unfold Tgt; rw [show insAt (memItems 0 0) (kx + 11) = _ from L.i4]; decide)
+    have := canon_of_code C h2 (o := kx + 11) (by unfold Tgt; rw [show insAt (memItems 0 0 0) (kx + 11) = _ from L.i4]; decide)
     rwa [addr_add_add] at this
   obtain ⟨mem2, vec2, cf2, zf2, is2, fr2, hx2, hc2, hb2⟩ := h2
   have hin : J + (kx + 6) + 5 ≤ img.size := hcode.1
@@ -369,8 +400,8 @@ theorem ext_run {va out : X64Reg} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Re
     · subst hqs; rw [sp4, hsp]; congr 1; omega
     · rw [k4 q (by simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hq ⊢; exact ⟨hq.1, hqs⟩), gprs_get_set_ne _ (Ne.symm hqs)]
       exact k2 q hq
-  have t5 := h4.br C .e 1214 (k1 := kx + 14) (g' := g4) (x := false) (y := g4.get rax &&& g4.get rax == 0)
-    (fun mem vec cf zf is _ => K.test64rr is rax rax _ (C h4 L.i4) rfl) L.j4 L.d4 (by decide +kernel) rfl
+  have t5 := h4.br C .e kl (k1 := kx + 14) (g' := g4) (x := false) (y := g4.get rax &&& g4.get rax == 0)
+    (fun mem vec cf zf is _ => K.test64rr is rax rax _ (C h4 L.i4) rfl) L.j4 L.d4 L.lazy rfl
   refine ExecReach.trans (ExecReach.of_steps t5) fun s5 h5 => ?_
   rw [BitVec.and_self, a4] at h5
   by_cases hp0 : p = 0
@@ -389,11 +420,25 @@ theorem ext_run {va out : X64Reg} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Re
   rw [gprs_get_set_ne _ (Ne.symm R.out_cx), gprs_get_set_self]
   exact hwin hp0
 
-/-- **The lookup.** -/
-theorem find_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
+theorem ext_run {va out : X64Reg} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
     (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
-    (hd : d = if wr then 136 else 56) (L : LookAt k kx kb va out d) (X : ExtAt kx kb va out)
-    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true)])
+    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
+      (1333, true), (1542, false)])
+    (L : ExtAt kx kb va out) (hn : 0 < n) (hn' : n < 2750)
+    (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kx g s)
+    (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
+    ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, out] g g' ∧
+      ((At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kb g' s' ∧ WinPtr HL m v.toNat n wr (g'.get out) ∧
+          g'.get rcx = Addr.add env.stack.base top) ∨
+        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1214 g' s')) :=
+  extTo_run R P hE hc L hn hn' h0 hva h8 hsp
+
+/-- **The lookup, branching to `kl` when the table and the resolver both miss.** -/
+theorem findTo_run {va out : X64Reg} {d : Int32} {kx kl kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
+    (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
+    (hd : d = if wr then 136 else 56) (L : LookAt k kx kb va out d) (X : ExtToAt kx kl kb va out)
+    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
+      (1333, true), (1542, false)])
     (hn : 0 < n) (hn' : n < 2750)
     (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) k g s)
     (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hT : g.get rcx = Addr.add env.stack.base top)
@@ -401,7 +446,7 @@ theorem find_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UI
     ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, out] g g' ∧
       ((At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kb g' s' ∧ WinPtr HL m v.toNat n wr (g'.get out) ∧
           g'.get rcx = Addr.add env.stack.base top) ∨
-        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1214 g' s')) := by
+        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kl g' s')) := by
   have sub : ∀ r, r ∈ [rax, out] → r ∈ [rax, rcx, out] := fun r hr => by
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hr ⊢; exact hr.elim .inl fun h => .inr (.inr h)
   refine ExecReach.trans (look_run R P hE hd L hn hn' h0 hva h8 hT) ?_
@@ -409,18 +454,467 @@ theorem find_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UI
   · exact ExecReach.refl ⟨g1, k1.mono sub, .inl ⟨h1, w1,
       (k1 rcx (by simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or]; exact ⟨by decide, Ne.symm R.out_cx⟩)).trans hT⟩⟩
   have k1' := k1.mono sub
-  refine (ext_run R P hE hc X hn hn' h1
+  refine (extTo_run R P hE hc X hn hn' h1
     ((k1 va (by simp [Ne.symm R.va_ax, Ne.symm R.va_out])).trans hva)
     ((k1 r8 (by simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or]; exact ⟨by decide, Ne.symm R.out_8⟩)).trans h8)
     ((k1 rsp (by simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or]; exact ⟨by decide, Ne.symm R.out_sp⟩)).trans hsp)).mono ?_
   rintro s2 ⟨g2, k2, h2⟩
   exact ⟨g2, k1'.trans k2, h2⟩
 
+/-- **The lookup.** -/
+theorem find_run {va out : X64Reg} {d : Int32} {kx kb : Nat} {wr : Bool} {v : UInt64} (R : Regs va out)
+    (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
+    (hd : d = if wr then 136 else 56) (L : LookAt k kx kb va out d) (X : ExtAt kx kb va out)
+    (hc : (kx + 6, wr) ∈ [(1055, true), (1088, false), (1121, false), (1154, false), (1187, true),
+      (1333, true), (1542, false)])
+    (hn : 0 < n) (hn' : n < 2750)
+    (h0 : At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) k g s)
+    (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n) (hT : g.get rcx = Addr.add env.stack.base top)
+    (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
+    ExecReach prof s (fun s' => ∃ g', Keep [rax, rcx, out] g g' ∧
+      ((At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) kb g' s' ∧ WinPtr HL m v.toNat n wr (g'.get out) ∧
+          g'.get rcx = Addr.add env.stack.base top) ∨
+        At s0 (Addr.add env.code.base J) (Looking env s0 hp x c b) 1214 g' s')) :=
+  findTo_run R P hE hd L X hc hn hn' h0 hva h8 hT hsp
+
 end
+
+/-! ## Lazy-read upgrade via `translateLoad` -/
+
+/-- `Placed`, together with the `translateLoad` helper that the three lazy-read fallbacks call. -/
+structure LazyPlaced (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver arch.profile env sys) (cfg : AgaveConfig) (img : ByteArray)
+    (J : Nat) (res : Bool → Nat) (tl : Nat) (s0 : State) : Prop
+    extends Placed arch.profile ver env img J res s0 where
+  tlIn      : tl < img.size
+  loads     : LoadsAt arch H cfg img tl
+  lazyCalls : ∀ {o}, o ∈ [1242, 1372, 1437] →
+    CodeBuf.SliceAt img (J + o) ((callRel32 (rel32Disp (J + o + 5) tl)).map byteToU8)
+
+theorem LazyPlaced.rebase {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    {H : HostCallContract ver arch.profile env sys} {cfg : AgaveConfig} {img : ByteArray}
+    {J : Nat} {res : Bool → Nat} {tl : Nat} {s0 s0' : State}
+    (LP : LazyPlaced arch H cfg img J res tl s0)
+    (hl : CodeBuf.LoadedX64 arch.profile.feat s0' env.code.base img) :
+    LazyPlaced arch H cfg img J res tl s0' :=
+  { LP with toPlaced := LP.toPlaced.rebase hl }
+
+/-- Stack room, alignment, and host-callback invariants required to invoke `translateLoad`. -/
+structure LazyReady (prof : Profile) (env : HostEnv) (HL : HostLayout) (m : GuestMem)
+    (hp : Nat) (s0 : State) : Prop where
+  room240 : 240 ≤ hp
+  align   : (env.stack.base.toNat + (hp - 8)) % 16 = 0
+  serv    : HL.Servable prof.feat env m s0
+  tramp   : TrampOk prof.feat env s0.proc.mm.mem
+  codeR   : X86SpanPerm prof.feat s0 env.code .read
+
+/-- How the routine's reference state `s0` and layout `HL` rebase across zero or more
+    `TRJITT_EXT_REGION_LAZY_READ` callbacks: `s0'.cpu = s0.cpu`, `s0'.thread = s0.thread`, flat
+    region pointers stay fixed, the entry-frame window tables are refreshed, and every native-stack
+    byte at or above `hp` outside `TableBytes` is preserved. -/
+structure Rebased (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
+    (img : ByteArray) (HL : HostLayout) (m : GuestMem) (hp top : Nat) (s0 : State)
+    (HL' : HostLayout) (s0' : State) : Prop where
+  cpu    : s0'.cpu = s0.cpu
+  thread : s0'.thread = s0.thread
+  probe  : ProbeEntry ver cfg prof.feat env HL' m s0' hp top
+  ready  : LazyReady prof env HL' m hp s0'
+  loaded : CodeBuf.LoadedX64 prof.feat s0' env.code.base img
+  flat   : HL'.flatPtr = HL.flatPtr
+  frames : ∀ a : Addr, env.stack.base.toNat + hp ≤ a.toNat →
+             a.toNat < env.stack.base.toNat + env.stack.len → ¬ TableBytes env top a →
+             s0'.proc.mm.mem.readByte a = s0.proc.mm.mem.readByte a
+
+theorem Rebased.refl {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
+    {img : ByteArray} {HL : HostLayout} {m : GuestMem} {hp top : Nat} {s0 : State}
+    (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top)
+    (hR : LazyReady prof env HL m hp s0)
+    (hl : CodeBuf.LoadedX64 prof.feat s0 env.code.base img) :
+    Rebased prof ver cfg env img HL m hp top s0 HL s0 :=
+  ⟨rfl, rfl, hE, hR, hl, rfl, fun _ _ _ _ => rfl⟩
+
+theorem Rebased.trans {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
+    {img : ByteArray} {HL HL₁ HL₂ : HostLayout} {m : GuestMem} {hp top : Nat}
+    {s0 s1 s2 : State}
+    (h1 : Rebased prof ver cfg env img HL m hp top s0 HL₁ s1)
+    (h2 : Rebased prof ver cfg env img HL₁ m hp top s1 HL₂ s2) :
+    Rebased prof ver cfg env img HL m hp top s0 HL₂ s2 :=
+  ⟨h2.cpu.trans h1.cpu, h2.thread.trans h1.thread, h2.probe, h2.ready, h2.loaded,
+    h2.flat.trans h1.flat,
+    fun a q1 q2 q3 => (h2.frames a q1 q2 q3).trans (h1.frames a q1 q2 q3)⟩
+
+/-- The instructions of `lazyHead va out tl lazy` from `kl` on (`40` bytes, `.call tl` at `kl + 12`). -/
+structure LazyHeadAt (kl : Nat) (va out : X64Reg) : Prop where
+  i1  : Ins kl (pop64 rax)
+  i2  : Ins (kl + 1) (movqXmmFromGprBytes 0 rax)
+  i3  : Ins (kl + 6) (mov64rr rax va)
+  i4  : Ins (kl + 9) (mov64rr rcx r8)
+  i6  : Ins (kl + 17) (movqGprFromXmmBytes rcx 0)
+  i7  : Ins (kl + 22) (push64 rcx)
+  i8  : Ins (kl + 23) (test64rr rax rax)
+  j8  : Ins (kl + 26) (jccRel32 .e (toward (kl + 32) 1214))
+  d8  : BitVec.ofNat 64 (kl + 32) + (toward (kl + 32) 1214).toBitVec.signExtend 64 = BitVec.ofNat 64 1214
+  i9  : Ins (kl + 32) (mov64rr out rax)
+  i10 : Ins (kl + 35) (mov64rm rcx rsp 64)
+  l10 : (mov64rm rcx rsp 64).length = 5
+
+section LazyRun
+variable {arch : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv}
+  {sys : SyscallHandler} {H : HostCallContract ver arch.profile env sys}
+  {HL : HostLayout} {m : GuestMem} {s0 s : State} {hp top J tl n : Nat}
+  {img : ByteArray} {res : Bool → Nat} {kl : Nat} {g : Gprs}
+
+theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
+    (LP : LazyPlaced arch H cfg img J res tl s0)
+    (hE : ProbeEntry ver cfg arch.profile.feat env HL m s0 hp top)
+    (hR : LazyReady arch.profile env HL m hp s0)
+    (hc : kl + 12 ∈ [1242, 1372, 1437])
+    (L : LazyHeadAt kl va out) (hn : 0 < n) (hn' : n < 2750)
+    (h0 : At s0 (Addr.add env.code.base J)
+      (Looking env s0 hp (s0.cpu.gpr.get rax) (s0.cpu.gpr.get rcx) (s0.cpu.gpr.get rbx)) kl g s)
+    (hva : g.get va = v.toBitVec) (h8 : g.get r8 = BitVec.ofNat 64 n)
+    (hsp : g.get rsp = Addr.add env.stack.base (hp - 8)) :
+    X64Arch.OReach arch H s (fun s' => ∃ HL' s0' g',
+      Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' ∧
+      Keep [rax, rcx, out] g g' ∧
+      ((At s0' (Addr.add env.code.base J)
+          (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
+          (kl + 40) g' s' ∧
+        WinPtr HL' m v.toNat n false (g'.get out) ∧
+        g'.get rcx = Addr.add env.stack.base top) ∨
+        At s0' (Addr.add env.code.base J)
+          (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
+          1214 g' s')) := by
+  have P := LP.toPlaced
+  have henv := hE.env_ok
+  have hbel := hE.below
+  have htop := hE.topIn
+  have h240 := hR.room240
+  have ma : rax ∈ [rax, rcx, out] := by simp
+  have mc' : rcx ∈ [rax, rcx, out] := by simp
+  have mo : out ∈ [rax, rcx, out] := by simp
+  have bytes0 : ∀ {st : State} {o bs}, st.cpu.pkru = s0.cpu.pkru →
+      MemFrame (FastW env hp) s0.proc.mm.mem st.proc.mm.mem → Ins o bs →
+      BytesAt arch.profile.feat st (Addr.add (Addr.add env.code.base J) o) bs := fun hpk hf hi => by
+    rw [addr_add_add]
+    exact bytesAt_of_sliceAt_x64 (loaded_of_frame (hi := hp) henv (by omega) P.fits hpk hf P.loaded)
+      (P.code hi)
+  have p0 : X86SpanPerm arch.profile.feat s env.stack .read := at_perm h0 henv.stack_read
+  obtain ⟨mem0, vec0, cf0, zf0, is0, fr0, hx0, hc0, hb0⟩ := h0
+  -- 1..5: pop rax; movq xmm0, rax; mov rax, va; mov rcx, r8; call tl
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
+    (K.pop64 is0 rax (kl + 1) env.stack (hp - 8)
+      (bytes0 is0.pkru (by rw [is0.mem]; exact fr0) L.i1) p0 (by omega) hsp rfl))) fun s1 is1 => ?_
+  rw [hx0, show hp - 8 + 8 = hp by omega] at is1
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
+    (K.movqXmmFromGpr is1 0 rax (kl + 6)
+      (bytes0 is1.pkru (by rw [is1.mem]; exact fr0) L.i2) rfl))) fun s2 is2 => ?_
+  rw [gprs_get_set_self] at is2
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
+    (K.mov64rr is2 rax va (kl + 9)
+      (bytes0 is2.pkru (by rw [is2.mem]; exact fr0) L.i3) rfl))) fun s3 is3 => ?_
+  have eva : ((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).get va =
+      v.toBitVec := by
+    rw [gprs_get_set_ne _ R.va_ax, gprs_get_set_ne _ (Ne.symm R.va_sp), hva]
+  rw [eva] at is3
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
+    (K.mov64rr is3 rcx r8 (kl + 12)
+      (bytes0 is3.pkru (by rw [is3.mem]; exact fr0) L.i4) rfl))) fun s4 is4 => ?_
+  have er8 : (((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).set rax
+      v.toBitVec).get r8 = BitVec.ofNat 64 n := by
+    rw [gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide),
+      gprs_get_set_ne _ (by decide), h8]
+  rw [er8] at is4
+  have g4_ax : ((((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).set rax
+      v.toBitVec).set rcx (BitVec.ofNat 64 n)).get rax = v.toBitVec := by
+    rw [gprs_get_set_ne _ (by decide), gprs_get_set_self]
+  have g4_cx : ((((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).set rax
+      v.toBitVec).set rcx (BitVec.ofNat 64 n)).get rcx = BitVec.ofNat 64 n :=
+    gprs_get_set_self _ _ _
+  have g4_sp : ((((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).set rax
+      v.toBitVec).set rcx (BitVec.ofNat 64 n)).get rsp = Addr.add env.stack.base hp := by
+    rw [gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide),
+      gprs_get_set_ne _ (by decide), gprs_get_set_self]
+  have g4_keep : ∀ q, q ∉ [rax, rcx, rsp] →
+      ((((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).set rax
+        v.toBitVec).set rcx (BitVec.ofNat 64 n)).get q = g.get q := fun q hq => by
+    simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hq
+    rw [gprs_get_set_ne _ (Ne.symm hq.2.1), gprs_get_set_ne _ (Ne.symm hq.1),
+      gprs_get_set_ne _ (Ne.symm hq.1), gprs_get_set_ne _ (Ne.symm hq.2.2)]
+  generalize ((((g.set rsp (Addr.add env.stack.base hp)).set rax (s0.cpu.gpr.get rax)).set rax
+      v.toBitVec).set rcx (BitVec.ofNat 64 n)) = g4 at is4 g4_ax g4_cx g4_sp g4_keep
+  generalize hvec2 : vecSetXmmLo vec0 0 (s0.cpu.gpr.get rax) = vec2 at is2 is3 is4
+  have hcode := LP.lazyCalls hc
+  have hin : J + (kl + 12) + 5 ≤ img.size := hcode.1
+  have hw4 : X86SpanPerm arch.profile.feat s4 env.stack .write := by
+    intro i hi
+    obtain ⟨c1, c2⟩ := henv.stack_write i hi
+    exact ⟨c1, by rw [is4.mem, is4.pkru, fr0.check]; exact c2⟩
+  have hload4 : CodeBuf.LoadedX64 arch.profile.feat s4 env.code.base img :=
+    loaded_of_frame (hi := hp) henv (by omega) P.fits is4.pkru (by rw [is4.mem]; exact fr0) P.loaded
+  have bcall := bytesAt_of_sliceAt_x64 hload4 hcode
+  have hcanTl : Addr.canonical arch.profile.feat.la57 (Addr.add env.code.base tl) = true :=
+    HostSpan.canonicalLa48_implies_x86_canonical henv.code_canon arch.profile.feat.la57
+      (Nat.lt_of_lt_of_le LP.tlIn P.fits)
+  have hret : Addr.canonical arch.profile.feat.la57
+      (Addr.add env.code.base (J + (kl + 17))) = true := by
+    have h6 := (P.code L.i6).1
+    have hlen6 : 0 < ((movqGprFromXmmBytes rcx 0).map byteToU8).length := by decide
+    exact HostSpan.canonicalLa48_implies_x86_canonical henv.code_canon arch.profile.feat.la57
+      (by have := P.fits; omega)
+  have is4' : Is s0.cpu.pkru s0.cpu.rflags.df s4
+      ⟨Addr.add env.code.base (J + (kl + 12)), g4, mem0, vec2, cf0, zf0⟩ := by
+    have := is4; rw [addr_add_add] at this; exact this
+  have stc := K.callRel32 is4' _ (J + (kl + 12) + 5) tl env.stack (hp - 8) bcall hw4 (by omega)
+    (by rw [g4_sp]; congr 1; omega)
+    (rel32_target_exact _ _ _ (by have := P.fits; have := P.reach; omega)
+      (by have := P.fits; have := P.reach; have := LP.tlIn; omega)) hcanTl rfl
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps stc)) fun s5 is5 => ?_
+  -- 6: invoke `translateLoad` (`LP.loads.run`)
+  have fr5 : MemFrame (FastW env hp) s0.proc.mm.mem s5.proc.mm.mem := by
+    rw [is5.mem]
+    exact fr0.wr64 _ _ (fun i hi => Or.inl (stackBelow_push henv (by omega) (by omega) i hi))
+  have mapS : ∀ q, q + 8 ≤ env.stack.len → ∀ j, j < 8 →
+      (mem0.map (pageOf (Addr.add (Addr.add env.stack.base q) j))).isSome = true := by
+    intro q hq
+    have := mapped_of_spanPerm hw4 hq
+    rwa [is4.mem] at this
+  have r5 : rd64 s5.proc.mm.mem (Addr.add env.stack.base (hp - 8)) =
+      Addr.add env.code.base (J + (kl + 17)) := by
+    rw [is5.mem, show J + (kl + 17) = J + (kl + 12) + 5 by omega]
+    have hcan := henv.stack_canon
+    have := span_add_toNat henv.stack_canon (i := hp - 8) (by omega)
+    unfold HostSpan.canonicalLa48 la48UserLimit at hcan
+    exact rd64_wr64_same fr0.noalias (by rw [this]; omega) (mapS _ (by omega))
+  have up5 : ∀ q, hp ≤ q → q + 8 ≤ env.stack.len →
+      rd64 s5.proc.mm.mem (Addr.add env.stack.base q) =
+        rd64 s0.proc.mm.mem (Addr.add env.stack.base q) :=
+    fun q h1 h2 => fr5.rd64 (fastW_above henv h1 h2)
+  have up5_byte : ∀ a : Addr, env.stack.base.toNat + hp ≤ a.toNat →
+      a.toNat < env.stack.base.toNat + env.stack.len →
+      s5.proc.mm.mem.readByte a = s0.proc.mm.mem.readByte a := fun a q1 q2 =>
+    fr5.read a (by
+      have hc := henv.ctx_stack
+      unfold HostSpan.disjoint HostEnv.ctxSpan at hc
+      dsimp only [HostEnv.ctxSpan] at hc
+      unfold FastW StackBelow
+      omega)
+  have henv5 : EnvOk arch.profile.feat env s5 := envOk_of_frame henv is5.pkru fr5
+  have hm5 : GuestMapped ver arch.profile.feat env HL m s5 :=
+    mapped_of_frame hE.mapped henv (by omega) is5.pkru fr5
+  have htr5 : TrampOk arch.profile.feat env s5.proc.mm.mem :=
+    TrampOk.of_eq (fr5.rd64 fun i hi => by
+      have e := span_add_toNat (sp := env.ctxSpan) henv.ctx_canon (i := 0xB0 + i)
+        (by show 0xB0 + i ≤ 0x918; omega)
+      have hc := henv.ctx_stack
+      unfold HostSpan.disjoint HostEnv.ctxSpan at hc
+      dsimp only [HostEnv.ctxSpan] at e hc
+      rw [addr_add_add]
+      unfold FastW StackBelow
+      omega) hR.tramp
+  have htab5 : TablesHold ver cfg env top s5.proc.mm.mem :=
+    TablesHold.of_bytes henv htop hE.mapped hm5 rfl rfl
+      (fun a ha => up5_byte a (by unfold TableBytes at ha; omega)
+        (by unfold TableBytes at ha; omega)) hE.tables
+  have hcodeR5 : X86SpanPerm arch.profile.feat s5 env.code .read :=
+    spanPerm_frame is5.pkru fr5.check hR.codeR
+  have hE5 : Entry arch.profile.feat env s5 (hp - 8) n :=
+    { tf := is5.tf, ac := is5.ac, df := is5.df.trans hE.df, shstk := is5.shstk
+      rsp := by rw [is5.gpr]; exact gprs_get_set_self g4 rsp _
+      room := by omega
+      top := by omega
+      ctx := by rw [show hp - 8 + 24 = hp + 16 by omega, up5 _ (by omega) (by omega)]; exact hE.ctx
+      rcx := by rw [is5.gpr, gprs_get_set_ne _ (by decide)]; exact g4_cx
+      wpos := hn
+      wlt := by omega
+      ret := by rw [r5]; exact hret
+      env := henv5 }
+  have hC5 : CallbackReady arch.profile.feat env (hp - 8) top s5 :=
+    { align := hR.align
+      below := by omega
+      room := htop
+      entryRsp := by
+        rw [show hp - 8 + 64 = hp + 56 by omega, up5 _ (by omega) (by omega)]
+        exact hE.entry
+      tramp := htr5 }
+  have hload5 : CodeBuf.LoadedX64 arch.profile.feat s5 env.code.base img :=
+    loaded_of_frame (hi := hp) henv (by omega) P.fits is5.pkru fr5 P.loaded
+  have hserv5 : HL.Servable arch.profile.feat env m s5 :=
+    hR.serv.frame is5.pkru fr5.check (fun _ => rfl) rfl
+  refine X64Arch.OReach.trans (LP.loads.run HL m s5 (hp - 8) top n v (by omega) hE5 hC5 is5.rip
+    (by rw [is5.gpr, gprs_get_set_ne _ (by decide)]; exact g4_ax) hload5 hm5 hserv5) ?_
+  rintro s6 ⟨HL', ptr, Ret, hxmms, hflat, hserv6, hm6, htab6_imp, hout⟩
+  have htab6 := htab6_imp htab5
+  -- 7: rebase `s0' := { s6 with cpu := s0.cpu, thread := s0.thread }`
+  let s0' : State := { s6 with cpu := s0.cpu, thread := s0.thread }
+  have hpk6 : s6.cpu.pkru = s0.cpu.pkru := Ret.pkru.trans is5.pkru
+  have hpk0' : s0'.cpu.pkru = s6.cpu.pkru := hpk6.symm
+  have hframes : ∀ a : Addr, env.stack.base.toNat + hp ≤ a.toNat →
+      a.toNat < env.stack.base.toNat + env.stack.len → ¬ TableBytes env top a →
+      s0'.proc.mm.mem.readByte a = s0.proc.mm.mem.readByte a := fun a q1 q2 q3 =>
+    (Ret.frames a (by omega) q2 q3).trans (up5_byte a q1 q2)
+  have hrd_above : ∀ q, hp ≤ q → q + 8 ≤ top + 56 →
+      rd64 s0'.proc.mm.mem (Addr.add env.stack.base q) =
+        rd64 s0.proc.mm.mem (Addr.add env.stack.base q) := fun q q1 q2 => by
+    refine rd64_congr fun i hi => hframes _ ?_ ?_ ?_
+    · rw [addr_add_add, span_add_toNat henv.stack_canon (by omega)]; omega
+    · rw [addr_add_add, span_add_toNat henv.stack_canon (by omega)]; omega
+    · unfold TableBytes
+      rw [addr_add_add, span_add_toNat henv.stack_canon (by omega)]; omega
+  have henv0' : EnvOk arch.profile.feat env s0' := envOk_of_sameMem Ret.env_ok rfl hpk0'
+  have hm0' : GuestMapped ver arch.profile.feat env HL' m s0' :=
+    hm6.frame Ret.env_ok hpk0' (fun _ _ _ _ => rfl) (fun _ _ => rfl)
+  have hserv0' : HL'.Servable arch.profile.feat env m s0' :=
+    hserv6.frame hpk0' (fun _ _ _ _ => rfl) (fun _ => rfl) rfl
+  have hload0' : CodeBuf.LoadedX64 arch.profile.feat s0' env.code.base img := by
+    intro i hi
+    obtain ⟨c1, c2, c3⟩ := hload5 i hi
+    obtain ⟨k1, k2⟩ := Ret.code i (Nat.lt_of_lt_of_le hi P.fits)
+    exact ⟨c1, by rw [show s0'.cpu.pkru = s5.cpu.pkru from is5.pkru.symm, k2]; exact c2,
+      k1.trans c3⟩
+  have hcodeR0' : X86SpanPerm arch.profile.feat s0' env.code .read := by
+    intro i hi
+    obtain ⟨c1, c2⟩ := hcodeR5 i hi
+    exact ⟨c1, by rw [show s0'.cpu.pkru = s5.cpu.pkru from is5.pkru.symm, (Ret.code i hi).2]; exact c2⟩
+  have hE0' : ProbeEntry ver cfg arch.profile.feat env HL' m s0' hp top :=
+    { tf := hE.tf, ac := hE.ac, df := hE.df, shstk := hE.shstk, rsp := hE.rsp
+      room := hE.room, below := hE.below, topIn := hE.topIn
+      ctx := (hrd_above (hp + 16) (by omega) (by omega)).trans hE.ctx
+      entry := (hrd_above (hp + 56) (by omega) (by omega)).trans hE.entry
+      ret := by rw [hrd_above hp (by omega) (by omega)]; exact hE.ret
+      env_ok := henv0'
+      mapped := hm0'
+      tables := htab6 }
+  have hR0' : LazyReady arch.profile env HL' m hp s0' :=
+    { room240 := hR.room240, align := hR.align, serv := hserv0', tramp := Ret.tramp htr5
+      codeR := hcodeR0' }
+  have hReb : Rebased arch.profile ver cfg env img HL m hp top s0 HL' s0' :=
+    ⟨rfl, rfl, hE0', hR0', hload0', hflat, hframes⟩
+  have P' : Placed arch.profile ver env img J res s0' := P.rebase hload0'
+  have C' : Code arch.profile s0' (Addr.add env.code.base J)
+      (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx)) :=
+    placed_code P' hE0'
+  have bytes' : ∀ {st : State} {o bs}, st.cpu.pkru = s0'.cpu.pkru →
+      MemFrame (FastW env hp) s0'.proc.mm.mem st.proc.mm.mem → Ins o bs →
+      BytesAt arch.profile.feat st (Addr.add (Addr.add env.code.base J) o) bs := fun hpk hf hi => by
+    rw [addr_add_add]
+    exact bytesAt_of_sliceAt_x64 (loaded_of_frame (hi := hp) henv0' (by omega) P'.fits hpk hf
+      P'.loaded) (P'.code hi)
+  -- 8..10: movq rcx, xmm0; push rcx; test rax, rax; je 1214; mov out, rax; frame
+  have hvec5 : s5.cpu.vec = vec2 := is5.vec
+  have hxm0 : ((s6.cpu.vec.zmm (xmmOf (0 : Fin 16).val)).setWidth 64) = s0'.cpu.gpr.get rax := by
+    change xmmLo s6 0 = s0.cpu.gpr.get rax
+    rw [hxmms 0]
+    unfold xmmLo
+    rw [hvec5, ← hvec2]
+    exact zmm_lo vec0 0 _
+  have hxm1 : ((s6.cpu.vec.zmm (xmmOf 1)).setWidth 64) = s0'.cpu.gpr.get rcx := by
+    change xmmLo s6 1 = s0.cpu.gpr.get rcx
+    rw [hxmms 1]
+    unfold xmmLo
+    rw [hvec5, ← hvec2, zmm_ne vec0 0 _ (by decide)]
+    exact hc0
+  have hxm2 : ((s6.cpu.vec.zmm (xmmOf 2)).setWidth 64) = s0'.cpu.gpr.get rbx := by
+    change xmmLo s6 2 = s0.cpu.gpr.get rbx
+    rw [hxmms 2]
+    unfold xmmLo
+    rw [hvec5, ← hvec2, zmm_ne vec0 0 _ (by decide)]
+    exact hb0
+  have is6 : Is s0'.cpu.pkru s0'.cpu.rflags.df s6
+      ⟨Addr.add (Addr.add env.code.base J) (kl + 17), s6.cpu.gpr, s0'.proc.mm.mem, s6.cpu.vec,
+        s6.cpu.rflags.cf, s6.cpu.rflags.zf⟩ :=
+    ⟨by rw [Ret.rip, r5, ← addr_add_add], rfl, rfl, rfl, rfl, rfl, Ret.tf, Ret.ac,
+      Ret.df.trans hE.df.symm, hpk6, Ret.shstk⟩
+  have fr6 : MemFrame (FastW env hp) s0'.proc.mm.mem s6.proc.mm.mem := MemFrame.refl henv0'.noalias
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
+    (K.movqGprFromXmm is6 rcx 0 (kl + 22) (bytes' is6.pkru fr6 L.i6) rfl))) fun s7 is7 => ?_
+  rw [hxm0] at is7
+  have hw7 : X86SpanPerm arch.profile.feat s7 env.stack .write := by
+    intro i hi
+    obtain ⟨c1, c2⟩ := henv0'.stack_write i hi
+    exact ⟨c1, by rw [is7.mem, is7.pkru]; exact c2⟩
+  have hsp7 : (s6.cpu.gpr.set rcx (s0'.cpu.gpr.get rax)).get rsp = Addr.add env.stack.base hp := by
+    rw [gprs_get_set_ne _ (by decide), Ret.rsp, show hp - 8 + 8 = hp by omega]
+  refine X64Arch.OReach.trans (oreach_of_exec (ExecReach.of_steps
+    (K.push64 is7 rcx (kl + 23) env.stack (hp - 8)
+      (bytes' is7.pkru (by rw [is7.mem]; exact fr6) L.i7) hw7 (by omega)
+      (by rw [show hp - 8 + 8 = hp by omega]; exact hsp7) rfl))) fun s8 is8 => ?_
+  have fr8 : MemFrame (FastW env hp) s0'.proc.mm.mem s8.proc.mm.mem := by
+    rw [is8.mem]
+    exact (MemFrame.refl henv0'.noalias).wr64 _ _
+      (fun i hi => Or.inl (stackBelow_push henv0' (by omega) (by omega) i hi))
+  have hx8 : rd64 s8.proc.mm.mem (Addr.add env.stack.base (hp - 8)) = s0'.cpu.gpr.get rax := by
+    rw [is8.mem, gprs_get_set_self]
+    have hcan := henv0'.stack_canon
+    have := span_add_toNat henv0'.stack_canon (i := hp - 8) (by omega)
+    unfold HostSpan.canonicalLa48 la48UserLimit at hcan
+    have hm7 := mapped_of_spanPerm hw7 (o := hp - 8) (n := 8) (by omega)
+    rw [is7.mem] at hm7
+    exact rd64_wr64_same henv0'.noalias (by rw [this]; omega) hm7
+  let g8 := (s6.cpu.gpr.set rcx (s0'.cpu.gpr.get rax)).set rsp (Addr.add env.stack.base (hp - 8))
+  have h8_at : At s0' (Addr.add env.code.base J)
+      (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
+      (kl + 23) g8 s8 :=
+    ⟨s8.proc.mm.mem, s6.cpu.vec, s6.cpu.rflags.cf, s6.cpu.rflags.zf,
+      ⟨is8.rip, is8.gpr, rfl, is8.vec, is8.cf, is8.zf, is8.tf, is8.ac, is8.df, is8.pkru, is8.shstk⟩,
+      fr8, hx8, hxm1, hxm2⟩
+  have kg8 : Keep [rax, rcx, out] g g8 := by
+    intro q hq
+    by_cases hqs : q = rsp
+    · subst hqs
+      rw [show g8.get rsp = _ from gprs_get_set_self _ _ _, hsp]
+    · have n1 : q ≠ rax := fun e => hq (by simp [e])
+      have n2 : q ≠ rcx := fun e => hq (by simp [e])
+      show ((s6.cpu.gpr.set rcx (s0'.cpu.gpr.get rax)).set rsp
+        (Addr.add env.stack.base (hp - 8))).get q = g.get q
+      rw [gprs_get_set_ne _ (Ne.symm hqs), gprs_get_set_ne _ (Ne.symm n2),
+        Ret.keep q (by simp [n1, hqs]), is5.gpr, gprs_get_set_ne _ (Ne.symm hqs),
+        g4_keep q (by simp [n1, n2, hqs])]
+  have g8_ax : g8.get rax = ptr := by
+    show ((s6.cpu.gpr.set rcx (s0'.cpu.gpr.get rax)).set rsp
+      (Addr.add env.stack.base (hp - 8))).get rax = ptr
+    rw [gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide), Ret.rax]
+  have g8_sp : g8.get rsp = Addr.add env.stack.base (hp - 8) := gprs_get_set_self _ _ _
+  have htail : ExecReach arch.profile s8 (fun s' => ∃ g',
+      Keep [rax, rcx, out] g g' ∧
+      ((At s0' (Addr.add env.code.base J)
+          (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
+          (kl + 40) g' s' ∧
+        WinPtr HL' m v.toNat n false (g'.get out) ∧
+        g'.get rcx = Addr.add env.stack.base top) ∨
+        At s0' (Addr.add env.code.base J)
+          (Looking env s0' hp (s0'.cpu.gpr.get rax) (s0'.cpu.gpr.get rcx) (s0'.cpu.gpr.get rbx))
+          1214 g' s')) := by
+    have t9 := h8_at.br C' .e 1214 (k1 := kl + 26) (g' := g8) (x := false)
+      (y := g8.get rax &&& g8.get rax == 0)
+      (fun mem vec cf zf is _ => K.test64rr is rax rax _ (C' h8_at L.i8) rfl) L.j8 L.d8
+      (by decide +kernel) rfl
+    refine ExecReach.trans (ExecReach.of_steps t9) fun s9 h9 => ?_
+    rw [BitVec.and_self, g8_ax] at h9
+    by_cases hp0 : ptr = 0
+    · rw [beq_iff_eq.mpr hp0] at h9
+      exact ExecReach.refl ⟨g8, kg8, .inr h9⟩
+    rw [beq_eq_false_iff_ne.mpr hp0] at h9
+    refine ExecReach.trans (ExecReach.of_steps (At.movrr C' (k := kl + 32) h9 out rax L.i9))
+      fun s10 h10 => ?_
+    rw [g8_ax] at h10
+    have hTq : (g8.set out ptr).get rsp + (64 : Int32).toBitVec.signExtend 64 =
+        Addr.add env.stack.base (hp + 56) := by
+      rw [gprs_get_set_ne _ R.out_sp, g8_sp]
+      exact addr_up (c := 64) (by decide +kernel) (by omega)
+    refine ExecReach.of_steps ((h10.loadStk P' hE0' rcx rsp 64 (hp + 56) _ (by omega) (by omega)
+      hTq hE0'.entry L.i10).mono fun s11 h11 => ?_)
+    rw [L.l10] at h11
+    refine ⟨_, keep_set (keep_set kg8 mo) mc', .inl ⟨h11, ?_, gprs_get_set_self _ _ _⟩⟩
+    rw [gprs_get_set_ne _ (Ne.symm R.out_cx), gprs_get_set_self]
+    exact winPtr_of_loadOut hout hp0
+  exact (oreach_of_exec htail).mono fun s' ⟨g', kg', h'⟩ => ⟨HL', s0', g', hReb, kg', h'⟩
+
+end LazyRun
 
 #trjitt_verify_axioms ext_run
 #trjitt_verify_axioms find_run
-
 #trjitt_verify_axioms look_run
+#trjitt_verify_axioms lazyHead_run
 
 end Trjitt.Backend.X64MemRoutine

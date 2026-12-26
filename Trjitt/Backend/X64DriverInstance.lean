@@ -205,6 +205,10 @@ instance costs_emitShift32imm {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (op : X64
     [h : Costs b₀ b n] : Costs b₀ (emitShift32imm b op dst imm) (n + 16) :=
   h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitShift32imm; byte_cost)
 
+instance costs_emitRor32ri8 {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst : X64Reg) (imm : UInt8)
+    [h : Costs b₀ b n] : Costs b₀ (emitRor32ri8 b dst imm) (n + 16) :=
+  h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitRor32ri8; byte_cost)
+
 instance costs_emitLea64Disp {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst base : X64Reg) (disp : Int32)
     [h : Costs b₀ b n] : Costs b₀ (emitLea64Disp b dst base disp) (n + 16) :=
   h.step (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitLea64Disp; byte_cost)
@@ -272,9 +276,9 @@ instance costs_emitGuessSlot {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (dst src c
     (h := costs_emitMov64rr _ _ _)))
 
 instance costs_emitGuessTry {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (wr : Bool) (span : UInt32) (w o : X64Reg)
-    [h : Costs b₀ b n] : Costs b₀ (emitGuessTry b wr span w o) (n + 512) := by
+    [h : Costs b₀ b n] : Costs b₀ (emitGuessTry b wr span w o) (n + 1024) := by
   refine h.step ?_
-  have hc : Costs b (emitGuessTry b wr span w o) 512 := by
+  have hc : Costs b (emitGuessTry b wr span w o) 1024 := by
     haveI : Costs b b 0 := ⟨Nat.le_refl _⟩
     unfold emitGuessTry
     cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
@@ -431,7 +435,8 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
   obtain ⟨b1, b2, b3, b4, b5, b6⟩ := label_facts_of (t := sLoad ir (drvInp plan))
     (s := sRefresh ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).translateLoad)
     (f := fun b => emitX64TranslateHelper ir.version
-      plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16)) none)
+      plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
+      (some (drvTargets ir (drvInp plan)).refreshWinTables))
     (by unfold sLoad loadPhase; rfl)
   obtain ⟨c1, c2, c3, c4, c5, c6⟩ := label_facts_of (t := sStore ir (drvInp plan))
     (s := sLoad ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).translateStore)
@@ -473,7 +478,8 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
     frameOffRoWinTbl frameOffWrWinTbl).le
   have q2 := (costs_extFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16)).le
   have q3 := (costs_translate ir.version plan.cfg false
-    (emitX64ExtFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16)) none).le
+    (emitX64ExtFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16))
+    (some (drvTargets ir (drvInp plan)).refreshWinTables)).le
   have q4 := (costs_extFast true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16)).le
   have q5 := (costs_translate ir.version plan.cfg true
     (emitX64ExtFast true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16))

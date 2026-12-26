@@ -56,6 +56,29 @@ theorem emitSub64rm_eq (b : CodeBuf) (dst base : X64Reg) (disp : Int32) :
       ⟨CodeBuf.pushBytes b.bytes ((sub64rm dst base disp).map byteToU8), b.pcOffs, b.fixupData⟩ :=
   mk_of_bytes (emitSub64rm_bytes b dst base disp) (by cases b; rfl) (by cases b; rfl)
 
+theorem emitMovzx16rm_bytes' (b : CodeBuf) (dst base : X64Reg) (disp : Int32) :
+    (emitMovzx16rm b dst base disp).bytes =
+      CodeBuf.pushBytes b.bytes ((Trjitt.Emit.X64Encoder.movzx16rm dst base disp).map byteToU8) := by
+  simp only [emitMovzx16rm, Trjitt.Emit.X64Encoder.movzx16rm, pushMemRM_eq, pushRexOpt_eq,
+             ← pushByteList_eq_pushBytes, pushByteList_append, pushByteList, byteToU8]; rfl
+
+theorem emitMovzx16rm_eq (b : CodeBuf) (dst base : X64Reg) (disp : Int32) :
+    emitMovzx16rm b dst base disp =
+      ⟨CodeBuf.pushBytes b.bytes ((Trjitt.Emit.X64Encoder.movzx16rm dst base disp).map byteToU8),
+       b.pcOffs, b.fixupData⟩ :=
+  mk_of_bytes (emitMovzx16rm_bytes' b dst base disp) (by cases b; rfl) (by cases b; rfl)
+
+theorem emitRor32ri8_eq (b : CodeBuf) (dst : X64Reg) (imm : UInt8) :
+    emitRor32ri8 b dst imm =
+      ⟨CodeBuf.pushBytes b.bytes ((ror32ri8 dst imm).map byteToU8), b.pcOffs, b.fixupData⟩ :=
+  mk_of_bytes (emitRor32ri8_bytes b dst imm) (by cases b; rfl) (by cases b; rfl)
+
+theorem emitShift32imm_eq (b : CodeBuf) (op : X64ShiftOp) (dst : X64Reg) (imm : UInt8) :
+    emitShift32imm b op dst imm =
+      ⟨CodeBuf.pushBytes b.bytes ((Trjitt.Emit.X64Encoder.shift32imm op dst imm).map byteToU8),
+       b.pcOffs, b.fixupData⟩ :=
+  mk_of_bytes (emitShift32imm_bytes b op dst imm) (by cases b; rfl) (by cases b; rfl)
+
 theorem patchRel8At_pushBytes (buf : ByteArray) (L : List UInt8) (j t : Nat) :
     patchRel8At (CodeBuf.pushBytes buf L) (buf.size + j) (buf.size + t) =
       CodeBuf.pushBytes buf
@@ -85,56 +108,81 @@ def extFastBytes (w : Bool) (q : Bool := false) : List UInt8 :=
   match w with
   | true => [
     0x41, 0x53, 0x41, 0x52, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x49, 0x89, 0xC2, 0x49, 0xC1, 0xEA, 0x0B,
-    0x41, 0x81, 0xE2, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDA, 0x45, 0x8B, 0x92, 0x18, 0x01, 0x00,
-    0x00, 0x4D, 0x3B, 0x93, 0x10, 0x01, 0x00, 0x00, 0x73, 0x38, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x03,
-    0x93, 0x08, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC3, 0x4D, 0x2B, 0x1A, 0x72, 0x25, 0x49, 0x01, 0xCB,
-    0x72, 0x20, 0x4D, 0x3B, 0x5A, 0x08, 0x77, 0x1A, 0x45, 0x8B, 0x5A, 0x18, 0x41, 0x83, 0xE3, 0x03,
-    0x41, 0x83, 0xFB, 0x01, 0x75, 0x0C, 0x49, 0x2B, 0x02, 0x49, 0x03, 0x42, 0x10, 0x41, 0x5A, 0x41,
-    0x5B, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85,
-    0xDB, 0x0F, 0x84, 0xD4, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x08,
-    0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xBF, 0x00, 0x00, 0x00, 0x49, 0x3B, 0x03, 0x0F,
-    0x82, 0xB6, 0x00, 0x00, 0x00, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x4C, 0x8B, 0x64, 0x24, d2,
-    0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5, 0x73, 0x2B,
-    0x4D, 0x89, 0xE6, 0x4D, 0x29, 0xEE, 0x49, 0xC1, 0xEE, 0x01, 0x4D, 0x01, 0xEE, 0x4D, 0x89, 0xF2,
-    0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x01, 0xDA, 0x4D, 0x8B, 0x12, 0x4C, 0x39, 0xD0, 0x4D, 0x0F, 0x42,
-    0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xEB, 0xD0, 0x4D, 0x85, 0xED, 0x74, 0x65,
-    0x49, 0x83, 0xED, 0x01, 0x4D, 0x89, 0xEC, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD, 0x49, 0x89,
-    0xC2, 0x4D, 0x8B, 0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x4B, 0x4D, 0x8B, 0x75, 0x08, 0x49, 0x29,
-    0xCE, 0x72, 0x42, 0x4D, 0x39, 0xF2, 0x77, 0x3D, 0x4C, 0x8B, 0x5C, 0x24, d2, 0x49, 0x89, 0xC6,
-    0x49, 0xC1, 0xEE, 0x0B, 0x41, 0x81, 0xE6, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDE, 0x45, 0x89,
-    0xA6, 0x18, 0x01, 0x00, 0x00, 0x45, 0x8B, 0x75, 0x18, 0x41, 0x83, 0xE6, 0x03, 0x41, 0x83, 0xFE,
+    0x41, 0x81, 0xE2, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDA, 0x45, 0x0F, 0xB7, 0x92, 0x18, 0x01,
+    0x00, 0x00, 0x4D, 0x3B, 0x93, 0x10, 0x01, 0x00, 0x00, 0x73, 0x38, 0x49, 0xC1, 0xE2, 0x05, 0x4D,
+    0x03, 0x93, 0x08, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC3, 0x4D, 0x2B, 0x1A, 0x72, 0x25, 0x49, 0x01,
+    0xCB, 0x72, 0x20, 0x4D, 0x3B, 0x5A, 0x08, 0x77, 0x1A, 0x45, 0x8B, 0x5A, 0x18, 0x41, 0x83, 0xE3,
+    0x03, 0x41, 0x83, 0xFB, 0x01, 0x75, 0x0C, 0x49, 0x2B, 0x02, 0x49, 0x03, 0x42, 0x10, 0x41, 0x5A,
+    0x41, 0x5B, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x49, 0x89, 0xC2, 0x49, 0xC1, 0xEA, 0x0B, 0x41,
+    0x81, 0xE2, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDA, 0x45, 0x0F, 0xB7, 0x92, 0x1A, 0x01, 0x00,
+    0x00, 0x4D, 0x3B, 0x93, 0x10, 0x01, 0x00, 0x00, 0x73, 0x5D, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x03,
+    0x93, 0x08, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC3, 0x4D, 0x2B, 0x1A, 0x72, 0x4A, 0x49, 0x01, 0xCB,
+    0x72, 0x45, 0x4D, 0x3B, 0x5A, 0x08, 0x77, 0x3F, 0x45, 0x8B, 0x5A, 0x18, 0x41, 0x83, 0xE3, 0x03,
+    0x41, 0x83, 0xFB, 0x01, 0x75, 0x31, 0x49, 0x89, 0xC3, 0x49, 0x2B, 0x02, 0x49, 0x03, 0x42, 0x10,
+    0x49, 0xC1, 0xEB, 0x0B, 0x41, 0x81, 0xE3, 0xFC, 0x07, 0x00, 0x00, 0x4C, 0x03, 0x5C, 0x24, d1,
+    0x45, 0x8B, 0x93, 0x18, 0x01, 0x00, 0x00, 0x41, 0xC1, 0xCA, 0x10, 0x45, 0x89, 0x93, 0x18, 0x01,
+    0x00, 0x00, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x10,
+    0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xEF, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24,
+    d1, 0x4D, 0x8B, 0x9B, 0x08, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xDA, 0x00, 0x00,
+    0x00, 0x49, 0x3B, 0x03, 0x0F, 0x82, 0xD1, 0x00, 0x00, 0x00, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
+    0x4C, 0x8B, 0x64, 0x24, d2, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x45, 0x31, 0xED,
+    0x4D, 0x39, 0xE5, 0x73, 0x2B, 0x4D, 0x89, 0xE6, 0x4D, 0x29, 0xEE, 0x49, 0xC1, 0xEE, 0x01, 0x4D,
+    0x01, 0xEE, 0x4D, 0x89, 0xF2, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x01, 0xDA, 0x4D, 0x8B, 0x12, 0x4C,
+    0x39, 0xD0, 0x4D, 0x0F, 0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xEB, 0xD0,
+    0x4D, 0x85, 0xED, 0x0F, 0x84, 0x7C, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED, 0x01, 0x4D, 0x89, 0xEC,
+    0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD, 0x49, 0x89, 0xC2, 0x4D, 0x8B, 0x75, 0x00, 0x4D, 0x29,
+    0xF2, 0x72, 0x62, 0x4D, 0x8B, 0x75, 0x08, 0x49, 0x29, 0xCE, 0x72, 0x59, 0x4D, 0x39, 0xF2, 0x77,
+    0x54, 0x49, 0x81, 0xFC, 0x00, 0x00, 0x01, 0x00, 0x73, 0x2B, 0x4C, 0x8B, 0x5C, 0x24, d2, 0x49,
+    0x89, 0xC6, 0x49, 0xC1, 0xEE, 0x0B, 0x41, 0x81, 0xE6, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDE,
+    0x45, 0x8B, 0x9E, 0x18, 0x01, 0x00, 0x00, 0x41, 0xC1, 0xE3, 0x10, 0x45, 0x09, 0xE3, 0x45, 0x89,
+    0x9E, 0x18, 0x01, 0x00, 0x00, 0x45, 0x8B, 0x75, 0x18, 0x41, 0x83, 0xE6, 0x03, 0x41, 0x83, 0xFE,
     0x01, 0x75, 0x12, 0x49, 0x8B, 0x45, 0x10, 0x4C, 0x01, 0xD0, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,
     0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B]
   | false => [
     0x41, 0x53, 0x41, 0x52, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x49, 0x89, 0xC2, 0x49, 0xC1, 0xEA, 0x0B,
-    0x41, 0x81, 0xE2, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDA, 0x45, 0x8B, 0x92, 0x18, 0x01, 0x00,
-    0x00, 0x4D, 0x3B, 0x93, 0x10, 0x01, 0x00, 0x00, 0x73, 0x2A, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x03,
-    0x93, 0x08, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC3, 0x4D, 0x2B, 0x1A, 0x72, 0x17, 0x49, 0x01, 0xCB,
-    0x72, 0x12, 0x4D, 0x3B, 0x5A, 0x08, 0x77, 0x0C, 0x49, 0x2B, 0x02, 0x49, 0x03, 0x42, 0x10, 0x41,
-    0x5A, 0x41, 0x5B, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00,
-    0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xC6, 0x00, 0x00, 0x00, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B,
-    0x9B, 0x08, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xB1, 0x00, 0x00, 0x00, 0x49, 0x3B,
-    0x03, 0x0F, 0x82, 0xA8, 0x00, 0x00, 0x00, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x4C, 0x8B, 0x64,
-    0x24, d2, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00, 0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5,
-    0x73, 0x2B, 0x4D, 0x89, 0xE6, 0x4D, 0x29, 0xEE, 0x49, 0xC1, 0xEE, 0x01, 0x4D, 0x01, 0xEE, 0x4D,
-    0x89, 0xF2, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x01, 0xDA, 0x4D, 0x8B, 0x12, 0x4C, 0x39, 0xD0, 0x4D,
-    0x0F, 0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F, 0x43, 0xEE, 0xEB, 0xD0, 0x4D, 0x85, 0xED,
-    0x74, 0x57, 0x49, 0x83, 0xED, 0x01, 0x4D, 0x89, 0xEC, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD,
-    0x49, 0x89, 0xC2, 0x4D, 0x8B, 0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x3D, 0x4D, 0x8B, 0x75, 0x08,
-    0x49, 0x29, 0xCE, 0x72, 0x34, 0x4D, 0x39, 0xF2, 0x77, 0x2F, 0x4C, 0x8B, 0x5C, 0x24, d2, 0x49,
-    0x89, 0xC6, 0x49, 0xC1, 0xEE, 0x0B, 0x41, 0x81, 0xE6, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDE,
-    0x45, 0x89, 0xA6, 0x18, 0x01, 0x00, 0x00, 0x49, 0x8B, 0x45, 0x10, 0x4C, 0x01, 0xD0, 0x41, 0x5E,
-    0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41,
-    0x5A, 0x41, 0x5B]
+    0x41, 0x81, 0xE2, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDA, 0x45, 0x0F, 0xB7, 0x92, 0x18, 0x01,
+    0x00, 0x00, 0x4D, 0x3B, 0x93, 0x10, 0x01, 0x00, 0x00, 0x73, 0x2A, 0x49, 0xC1, 0xE2, 0x05, 0x4D,
+    0x03, 0x93, 0x08, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC3, 0x4D, 0x2B, 0x1A, 0x72, 0x17, 0x49, 0x01,
+    0xCB, 0x72, 0x12, 0x4D, 0x3B, 0x5A, 0x08, 0x77, 0x0C, 0x49, 0x2B, 0x02, 0x49, 0x03, 0x42, 0x10,
+    0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, d1, 0x49, 0x89, 0xC2, 0x49, 0xC1, 0xEA,
+    0x0B, 0x41, 0x81, 0xE2, 0xFC, 0x07, 0x00, 0x00, 0x4D, 0x01, 0xDA, 0x45, 0x0F, 0xB7, 0x92, 0x1A,
+    0x01, 0x00, 0x00, 0x4D, 0x3B, 0x93, 0x10, 0x01, 0x00, 0x00, 0x73, 0x4F, 0x49, 0xC1, 0xE2, 0x05,
+    0x4D, 0x03, 0x93, 0x08, 0x01, 0x00, 0x00, 0x49, 0x89, 0xC3, 0x4D, 0x2B, 0x1A, 0x72, 0x3C, 0x49,
+    0x01, 0xCB, 0x72, 0x37, 0x4D, 0x3B, 0x5A, 0x08, 0x77, 0x31, 0x49, 0x89, 0xC3, 0x49, 0x2B, 0x02,
+    0x49, 0x03, 0x42, 0x10, 0x49, 0xC1, 0xEB, 0x0B, 0x41, 0x81, 0xE3, 0xFC, 0x07, 0x00, 0x00, 0x4C,
+    0x03, 0x5C, 0x24, d1, 0x45, 0x8B, 0x93, 0x18, 0x01, 0x00, 0x00, 0x41, 0xC1, 0xCA, 0x10, 0x45,
+    0x89, 0x93, 0x18, 0x01, 0x00, 0x00, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x4C, 0x8B, 0x5C, 0x24, d1,
+    0x4D, 0x8B, 0x9B, 0x10, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F, 0x84, 0xE1, 0x00, 0x00, 0x00,
+    0x4C, 0x8B, 0x5C, 0x24, d1, 0x4D, 0x8B, 0x9B, 0x08, 0x01, 0x00, 0x00, 0x4D, 0x85, 0xDB, 0x0F,
+    0x84, 0xCC, 0x00, 0x00, 0x00, 0x49, 0x3B, 0x03, 0x0F, 0x82, 0xC3, 0x00, 0x00, 0x00, 0x41, 0x54,
+    0x41, 0x55, 0x41, 0x56, 0x4C, 0x8B, 0x64, 0x24, d2, 0x4D, 0x8B, 0xA4, 0x24, 0x10, 0x01, 0x00,
+    0x00, 0x45, 0x31, 0xED, 0x4D, 0x39, 0xE5, 0x73, 0x2B, 0x4D, 0x89, 0xE6, 0x4D, 0x29, 0xEE, 0x49,
+    0xC1, 0xEE, 0x01, 0x4D, 0x01, 0xEE, 0x4D, 0x89, 0xF2, 0x49, 0xC1, 0xE2, 0x05, 0x4D, 0x01, 0xDA,
+    0x4D, 0x8B, 0x12, 0x4C, 0x39, 0xD0, 0x4D, 0x0F, 0x42, 0xE6, 0x4D, 0x8D, 0x76, 0x01, 0x4D, 0x0F,
+    0x43, 0xEE, 0xEB, 0xD0, 0x4D, 0x85, 0xED, 0x0F, 0x84, 0x6E, 0x00, 0x00, 0x00, 0x49, 0x83, 0xED,
+    0x01, 0x4D, 0x89, 0xEC, 0x49, 0xC1, 0xE5, 0x05, 0x4D, 0x01, 0xDD, 0x49, 0x89, 0xC2, 0x4D, 0x8B,
+    0x75, 0x00, 0x4D, 0x29, 0xF2, 0x72, 0x54, 0x4D, 0x8B, 0x75, 0x08, 0x49, 0x29, 0xCE, 0x72, 0x4B,
+    0x4D, 0x39, 0xF2, 0x77, 0x46, 0x49, 0x81, 0xFC, 0x00, 0x00, 0x01, 0x00, 0x73, 0x2B, 0x4C, 0x8B,
+    0x5C, 0x24, d2, 0x49, 0x89, 0xC6, 0x49, 0xC1, 0xEE, 0x0B, 0x41, 0x81, 0xE6, 0xFC, 0x07, 0x00,
+    0x00, 0x4D, 0x01, 0xDE, 0x45, 0x8B, 0x9E, 0x18, 0x01, 0x00, 0x00, 0x41, 0xC1, 0xE3, 0x10, 0x45,
+    0x09, 0xE3, 0x45, 0x89, 0x9E, 0x18, 0x01, 0x00, 0x00, 0x49, 0x8B, 0x45, 0x10, 0x4C, 0x01, 0xD0,
+    0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x41, 0x5A, 0x41, 0x5B, 0xC3, 0x41, 0x5E, 0x41, 0x5D, 0x41,
+    0x5C, 0x41, 0x5A, 0x41, 0x5B]
 
-/-- Offset of the return for a guess that serves the access. -/
-def guessTail (w : Bool) : Nat := if w then 86 else 72
+/-- Offset of the return for a primary (`row0`) guess that serves the access. -/
+def guessTail (w : Bool) : Nat := if w then 87 else 73
 
-/-- Offset of the search, behind that return. -/
-def slowOff (w : Bool) : Nat := if w then 98 else 84
+/-- Offset of the secondary (`row1`) guess check. -/
+def way1Off (w : Bool) : Nat := if w then 99 else 85
+
+/-- Offset of the swap-and-return tail for a secondary (`row1`) guess hit. -/
+def guessTail1 (w : Bool) : Nat := if w then 182 else 154
+
+/-- Offset of the search, behind both guess checks. -/
+def slowOff (w : Bool) : Nat := if w then 231 else 203
 
 /-- Offset of the hit return after a search; what precedes it depends on the permission tests. -/
-def extFastTail (w : Bool) : Nat := if w then 307 else 279
+def extFastTail (w : Bool) : Nat := if w then 467 else 425
 
 theorem extFastBytes_length (w q : Bool) : (extFastBytes w q).length = extFastTail w + 28 := by
   cases w <;> cases q <;> decide +kernel
@@ -151,7 +199,8 @@ theorem extFast_eq (w : Bool) (b : CodeBuf) (q : Bool := false) :
       emitPush64_eq, emitPop64_eq, emitTest64rr_eq, emitJccRel8_eq, emitJccRel32_eq,
       emitJmpRel32_eq, emitJmpRel8_eq, emitCmp64rm_eq, emitAdd64rm_eq, emitSub64rm_eq, emitLea64Disp_eq, emitAlu64rr_eq,
       emitAlu32rr_eq, emitAlu64ri32_eq, emitAlu32ri32_eq, emitRet_eq, emitMov64rm_eq,
-      emitMov32rm_eq, emitMov32mr_eq, emitMov64rr_eq, emitShift64imm_eq, emitCmovcc64rr_eq,
+      emitMov32rm_eq, emitMovzx16rm_eq, emitMov32mr_eq, emitMov64rr_eq, emitShift64imm_eq,
+      emitShift32imm_eq, emitRor32ri8_eq, emitCmovcc64rr_eq,
       CodeBuf.withBytes, pushBytes_pushBytes, CodeBuf.pushBytes_size, Nat.add_assoc,
       patchRel8At_pushBytes, patchRel32At_pushBytes, evalMapBytes, evalAppendBytes, evalSetBytes,
       evalLengthBytes, evalSetLE32, Nat.reduceAdd, Bool.false_eq_true, ↓reduceIte]
@@ -301,36 +350,30 @@ theorem SlotCode.imp {P Q : Nat → List Byte → Prop} {k : Nat} {dst ctx : X64
     (hi : ∀ k bs, P k bs → Q k bs) (c : SlotCode P k dst ctx) : SlotCode Q k dst ctx :=
   ⟨hi _ _ c.1, hi _ _ c.2, hi _ _ c.3, hi _ _ c.4⟩
 
-/-- The guess: its entry is taken when it holds the access, else control goes to `slowOff w`. -/
-structure GuessCode (P : Nat → List Byte → Prop) (w : Bool) (q : Bool) : Prop where
-  push11   : P 0 (Trjitt.Emit.X64Encoder.push64 r11)
-  push10   : P 2 (Trjitt.Emit.X64Encoder.push64 r10)
-  ctx0     : P 4 (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp1 q))
-  slot     : SlotCode P 9 r10 r11
-  guess    : P 26 (Trjitt.Emit.X64Encoder.mov32rm r10 r10 0x118)
-  cmp_g    : P 33 (cmp64rm r10 r11 0x110)
-  jae_g    : JccP P 40 .ae 42 (slowOff w)
-  shl_g    : P 42 (Trjitt.Emit.X64Encoder.shift64imm .shl r10 5)
-  add_g    : P 46 (add64rm r10 r11 0x108)
-  mov_g    : P 53 (Trjitt.Emit.X64Encoder.mov64rr r11 rax)
-  sub_g    : P 56 (sub64rm r11 r10 0)
-  jb_g     : JccP P 59 .b 61 (slowOff w)
-  end_g    : P 61 (alu64rr .add r11 rcx)
-  jc_g     : JccP P 64 .b 66 (slowOff w)
-  len_g    : P 66 (cmp64rm r11 r10 8)
-  ja_g     : JccP P 70 .a 72 (slowOff w)
-  fl_g     : w = true → P 72 (Trjitt.Emit.X64Encoder.mov32rm r11 r10 24)
-  and_g    : w = true → P 76 (alu32ri32 .and r11 3)
-  one_g    : w = true → P 80 (alu32ri32 .cmp r11 1)
-  jne_g    : w = true → JccP P 84 .ne 86 (slowOff w)
-  rsub     : P (guessTail w) (sub64rm rax r10 0)
-  radd     : P (guessTail w + 3) (add64rm rax r10 16)
-  rpop10   : P (guessTail w + 7) (Trjitt.Emit.X64Encoder.pop64 r10)
-  rpop11   : P (guessTail w + 9) (Trjitt.Emit.X64Encoder.pop64 r11)
-  rret     : P (guessTail w + 11) Trjitt.Emit.X64Encoder.ret
+/-- One 16-bit guess-way probe starting at `k0`, reading `disp` (`0x118` or `0x11A`),
+    falling through to `k0 + (if w then 83 else 69)` on hit or jumping to `kt` on miss. -/
+structure GuessWayCode (P : Nat → List Byte → Prop) (w q : Bool) (k0 : Nat) (disp : Int32) (kt : Nat) : Prop where
+  ctx0  : P k0 (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp1 q))
+  slot  : SlotCode P (k0 + 5) r10 r11
+  guess : P (k0 + 22) (Trjitt.Emit.X64Encoder.movzx16rm r10 r10 disp)
+  cmp_g : P (k0 + 30) (cmp64rm r10 r11 0x110)
+  jae_g : JccP P (k0 + 37) .ae (k0 + 39) kt
+  shl_g : P (k0 + 39) (Trjitt.Emit.X64Encoder.shift64imm .shl r10 5)
+  add_g : P (k0 + 43) (add64rm r10 r11 0x108)
+  mov_g : P (k0 + 50) (Trjitt.Emit.X64Encoder.mov64rr r11 rax)
+  sub_g : P (k0 + 53) (sub64rm r11 r10 0)
+  jb_g  : JccP P (k0 + 56) .b (k0 + 58) kt
+  end_g : P (k0 + 58) (alu64rr .add r11 rcx)
+  jc_g  : JccP P (k0 + 61) .b (k0 + 63) kt
+  len_g : P (k0 + 63) (cmp64rm r11 r10 8)
+  ja_g  : JccP P (k0 + 67) .a (k0 + 69) kt
+  fl_g  : w = true → P (k0 + 69) (Trjitt.Emit.X64Encoder.mov32rm r11 r10 24)
+  and_g : w = true → P (k0 + 73) (alu32ri32 .and r11 3)
+  one_g : w = true → P (k0 + 77) (alu32ri32 .cmp r11 1)
+  jne_g : w = true → JccP P (k0 + 81) .ne (k0 + 83) kt
 
-theorem GuessCode.imp {P Q : Nat → List Byte → Prop} {w q : Bool} (hi : ∀ k bs, P k bs → Q k bs)
-    (c : GuessCode P w q) : GuessCode Q w q := by
+theorem GuessWayCode.imp {P Q : Nat → List Byte → Prop} {w q : Bool} {k0 : Nat} {disp : Int32} {kt : Nat}
+    (hi : ∀ k bs, P k bs → Q k bs) (c : GuessWayCode P w q k0 disp kt) : GuessWayCode Q w q k0 disp kt := by
   cases c
   constructor <;> first
     | (apply hi; assumption)
@@ -338,6 +381,37 @@ theorem GuessCode.imp {P Q : Nat → List Byte → Prop} {w q : Bool} (hi : ∀ 
     | (apply SlotCode.imp hi; assumption)
     | (intro hw; apply hi; solve_by_elim)
     | (intro hw; apply JccP.imp hi; solve_by_elim)
+
+/-- Both 16-bit guess ways (`row0` at `+0x118`, `row1` at `+0x11A` with rotate-swap on hit). -/
+structure GuessCode (P : Nat → List Byte → Prop) (w : Bool) (q : Bool) : Prop where
+  push11   : P 0 (Trjitt.Emit.X64Encoder.push64 r11)
+  push10   : P 2 (Trjitt.Emit.X64Encoder.push64 r10)
+  way0     : GuessWayCode P w q 4 0x118 (way1Off w)
+  rsub0    : P (guessTail w) (sub64rm rax r10 0)
+  radd0    : P (guessTail w + 3) (add64rm rax r10 16)
+  rpop10_0 : P (guessTail w + 7) (Trjitt.Emit.X64Encoder.pop64 r10)
+  rpop11_0 : P (guessTail w + 9) (Trjitt.Emit.X64Encoder.pop64 r11)
+  rret0    : P (guessTail w + 11) Trjitt.Emit.X64Encoder.ret
+  way1     : GuessWayCode P w q (way1Off w) 0x11A (slowOff w)
+  sv_va1   : P (guessTail1 w) (Trjitt.Emit.X64Encoder.mov64rr r11 rax)
+  rsub1    : P (guessTail1 w + 3) (sub64rm rax r10 0)
+  radd1    : P (guessTail1 w + 6) (add64rm rax r10 16)
+  shr_s1   : P (guessTail1 w + 10) (Trjitt.Emit.X64Encoder.shift64imm .shr r11 11)
+  and_s1   : P (guessTail1 w + 14) (alu32ri32 .and r11 0x7FC)
+  ctx_s1   : P (guessTail1 w + 21) (add64rm r11 rsp (ctxDisp1 q))
+  ld_w1    : P (guessTail1 w + 26) (Trjitt.Emit.X64Encoder.mov32rm r10 r11 0x118)
+  ror_w1   : P (guessTail1 w + 33) (ror32ri8 r10 16)
+  st_w1    : P (guessTail1 w + 37) (Trjitt.Emit.X64Encoder.mov32mr r11 0x118 r10)
+  rpop10_1 : P (guessTail1 w + 44) (Trjitt.Emit.X64Encoder.pop64 r10)
+  rpop11_1 : P (guessTail1 w + 46) (Trjitt.Emit.X64Encoder.pop64 r11)
+  rret1    : P (guessTail1 w + 48) Trjitt.Emit.X64Encoder.ret
+
+theorem GuessCode.imp {P Q : Nat → List Byte → Prop} {w q : Bool} (hi : ∀ k bs, P k bs → Q k bs)
+    (c : GuessCode P w q) : GuessCode Q w q := by
+  cases c
+  constructor <;> first
+    | (apply hi; assumption)
+    | (apply GuessWayCode.imp hi; assumption)
 
 /-- Every instruction of the fast path, at its offset. The search starts at `slowOff w`, its hit
     return at `extFastTail w`, the two restore entries of the fall-through at `+ 18` and `+ 24`. -/
@@ -361,19 +435,24 @@ structure ExtFastCode (P : Nat → List Byte → Prop) (w : Bool) (q : Bool := f
   zero_lo  : P (slowOff w + 70) (alu32rr .xor r13 r13)
   loop     : LoopCode P (slowOff w + 73) (slowOff w + 78) (slowOff w + 121)
   test_lo  : P (slowOff w + 121) (Trjitt.Emit.X64Encoder.test64rr r13 r13)
-  je_lo    : JccP P (slowOff w + 124) .e (slowOff w + 126) (extFastTail w + 18)
-  dec      : P (slowOff w + 126) (alu64ri32 .sub r13 1)
-  mov_ix   : P (slowOff w + 130) (Trjitt.Emit.X64Encoder.mov64rr r12 r13)
-  shl_ix   : P (slowOff w + 133) (Trjitt.Emit.X64Encoder.shift64imm .shl r13 5)
-  add_ix   : P (slowOff w + 137) (alu64rr .add r13 r11)
-  check2   : CheckCode P (slowOff w + 140) (extFastTail w + 18)
-  ctx4     : P (slowOff w + 166) (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp2 q))
-  slot2    : SlotCode P (slowOff w + 171) r14 r11
-  remember : P (slowOff w + 188) (Trjitt.Emit.X64Encoder.mov32mr r14 0x118 r12)
-  load_fl  : w = true → P (slowOff w + 195) (Trjitt.Emit.X64Encoder.mov32rm r14 r13 24)
-  and3     : w = true → P (slowOff w + 199) (alu32ri32 .and r14 3)
-  cmp1     : w = true → P (slowOff w + 203) (alu32ri32 .cmp r14 1)
-  jne_fl   : w = true → JccP P (slowOff w + 207) .ne (extFastTail w) (extFastTail w + 18)
+  je_lo    : JccP P (slowOff w + 124) .e (slowOff w + 130) (extFastTail w + 18)
+  dec      : P (slowOff w + 130) (alu64ri32 .sub r13 1)
+  mov_ix   : P (slowOff w + 134) (Trjitt.Emit.X64Encoder.mov64rr r12 r13)
+  shl_ix   : P (slowOff w + 137) (Trjitt.Emit.X64Encoder.shift64imm .shl r13 5)
+  add_ix   : P (slowOff w + 141) (alu64rr .add r13 r11)
+  check2   : CheckCode P (slowOff w + 144) (extFastTail w + 18)
+  cmp_64k  : P (slowOff w + 170) (alu64ri32 .cmp r12 0x10000)
+  jae_64k  : JccP P (slowOff w + 177) .ae (slowOff w + 179) (slowOff w + 222)
+  ctx4     : P (slowOff w + 179) (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp2 q))
+  slot2    : SlotCode P (slowOff w + 184) r14 r11
+  ld_old   : P (slowOff w + 201) (Trjitt.Emit.X64Encoder.mov32rm r11 r14 0x118)
+  shl_old  : P (slowOff w + 208) (Trjitt.Emit.X64Encoder.shift32imm .shl r11 16)
+  or_new   : P (slowOff w + 212) (alu32rr .or r11 r12)
+  remember : P (slowOff w + 215) (Trjitt.Emit.X64Encoder.mov32mr r14 0x118 r11)
+  load_fl  : w = true → P (slowOff w + 222) (Trjitt.Emit.X64Encoder.mov32rm r14 r13 24)
+  and3     : w = true → P (slowOff w + 226) (alu32ri32 .and r14 3)
+  cmp1     : w = true → P (slowOff w + 230) (alu32ri32 .cmp r14 1)
+  jne_fl   : w = true → JccP P (slowOff w + 234) .ne (extFastTail w) (extFastTail w + 18)
   load_hp  : P (extFastTail w) (Trjitt.Emit.X64Encoder.mov64rm rax r13 16)
   add_hp   : P (extFastTail w + 4) (alu64rr .add rax r10)
   hpop14   : P (extFastTail w + 7) (Trjitt.Emit.X64Encoder.pop64 r14)
@@ -432,39 +511,71 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
     { front := by exact
         { push11 := P _ _ (by decide +kernel) (by decide +kernel)
           push10 := P _ _ (by decide +kernel) (by decide +kernel)
-          ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
-          slot := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
-          guess := P _ _ (by decide +kernel) (by decide +kernel)
-          cmp_g := P _ _ (by decide +kernel) (by decide +kernel)
-          jae_g := jcc8P (42) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          shl_g := P _ _ (by decide +kernel) (by decide +kernel)
-          add_g := P _ _ (by decide +kernel) (by decide +kernel)
-          mov_g := P _ _ (by decide +kernel) (by decide +kernel)
-          sub_g := P _ _ (by decide +kernel) (by decide +kernel)
-          jb_g := jcc8P (23) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          end_g := P _ _ (by decide +kernel) (by decide +kernel)
-          jc_g := jcc8P (18) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          len_g := P _ _ (by decide +kernel) (by decide +kernel)
-          ja_g := jcc8P (12) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          fl_g := fun h => by cases h
-          and_g := fun h => by cases h
-          one_g := fun h => by cases h
-          jne_g := fun h => by cases h
-          rsub := P _ _ (by decide +kernel) (by decide +kernel)
-          radd := P _ _ (by decide +kernel) (by decide +kernel)
-          rpop10 := P _ _ (by decide +kernel) (by decide +kernel)
-          rpop11 := P _ _ (by decide +kernel) (by decide +kernel)
-          rret := P _ _ (by decide +kernel) (by decide +kernel) }
+          way0 := by exact
+            { ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
+              slot := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
+              guess := P _ _ (by decide +kernel) (by decide +kernel)
+              cmp_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jae_g := jcc8P (42) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              shl_g := P _ _ (by decide +kernel) (by decide +kernel)
+              add_g := P _ _ (by decide +kernel) (by decide +kernel)
+              mov_g := P _ _ (by decide +kernel) (by decide +kernel)
+              sub_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jb_g := jcc8P (23) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              end_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jc_g := jcc8P (18) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              len_g := P _ _ (by decide +kernel) (by decide +kernel)
+              ja_g := jcc8P (12) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              fl_g := fun h => by cases h
+              and_g := fun h => by cases h
+              one_g := fun h => by cases h
+              jne_g := fun h => by cases h }
+          rsub0 := P _ _ (by decide +kernel) (by decide +kernel)
+          radd0 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop10_0 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop11_0 := P _ _ (by decide +kernel) (by decide +kernel)
+          rret0 := P _ _ (by decide +kernel) (by decide +kernel)
+          way1 := by exact
+            { ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
+              slot := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
+              guess := P _ _ (by decide +kernel) (by decide +kernel)
+              cmp_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jae_g := jcc8P (79) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              shl_g := P _ _ (by decide +kernel) (by decide +kernel)
+              add_g := P _ _ (by decide +kernel) (by decide +kernel)
+              mov_g := P _ _ (by decide +kernel) (by decide +kernel)
+              sub_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jb_g := jcc8P (60) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              end_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jc_g := jcc8P (55) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              len_g := P _ _ (by decide +kernel) (by decide +kernel)
+              ja_g := jcc8P (49) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              fl_g := fun h => by cases h
+              and_g := fun h => by cases h
+              one_g := fun h => by cases h
+              jne_g := fun h => by cases h }
+          sv_va1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rsub1 := P _ _ (by decide +kernel) (by decide +kernel)
+          radd1 := P _ _ (by decide +kernel) (by decide +kernel)
+          shr_s1 := P _ _ (by decide +kernel) (by decide +kernel)
+          and_s1 := P _ _ (by decide +kernel) (by decide +kernel)
+          ctx_s1 := P _ _ (by decide +kernel) (by decide +kernel)
+          ld_w1 := P _ _ (by decide +kernel) (by decide +kernel)
+          ror_w1 := P _ _ (by decide +kernel) (by decide +kernel)
+          st_w1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop10_1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop11_1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rret1 := P _ _ (by decide +kernel) (by decide +kernel) }
       ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
       count1 := P _ _ (by decide +kernel) (by decide +kernel)
       test_cnt := P _ _ (by decide +kernel) (by decide +kernel)
-      je_cnt := jcc32P (198) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      je_cnt := jcc32P (225) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
       ptr := P _ _ (by decide +kernel) (by decide +kernel)
       test_ptr := P _ _ (by decide +kernel) (by decide +kernel)
-      je_ptr := jcc32P (177) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      je_ptr := jcc32P (204) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       cmp_low := P _ _ (by decide +kernel) (by decide +kernel)
-      jb_low := jcc32P (168) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      jb_low := jcc32P (195) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       push12 := P _ _ (by decide +kernel) (by decide +kernel)
       push13 := P _ _ (by decide +kernel) (by decide +kernel)
       push14 := P _ _ (by decide +kernel) (by decide +kernel)
@@ -488,7 +599,7 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
           cmovae := P _ _ (by decide +kernel) (by decide +kernel)
           jmp := jmp8P (-48) (P _ _ (by decide +kernel) (by decide +kernel)) (by decide +kernel) }
       test_lo := P _ _ (by decide +kernel) (by decide +kernel)
-      je_lo := jcc8P (87) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      je_lo := jcc32P (110) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       dec := P _ _ (by decide +kernel) (by decide +kernel)
       mov_ix := P _ _ (by decide +kernel) (by decide +kernel)
       shl_ix := P _ _ (by decide +kernel) (by decide +kernel)
@@ -497,14 +608,19 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
         { mov_off := P _ _ (by decide +kernel) (by decide +kernel)
           load_vm := P _ _ (by decide +kernel) (by decide +kernel)
           sub_off := P _ _ (by decide +kernel) (by decide +kernel)
-          jb_low := jcc8P (61) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+          jb_low := jcc8P (84) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
           load_ln := P _ _ (by decide +kernel) (by decide +kernel)
           sub_ln := P _ _ (by decide +kernel) (by decide +kernel)
-          jb_ln := jcc8P (52) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+          jb_ln := jcc8P (75) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
           cmp_off := P _ _ (by decide +kernel) (by decide +kernel)
-          ja_off := jcc8P (47) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
+          ja_off := jcc8P (70) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
+      cmp_64k := P _ _ (by decide +kernel) (by decide +kernel)
+      jae_64k := jcc8P (43) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       ctx4 := P _ _ (by decide +kernel) (by decide +kernel)
       slot2 := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
+      ld_old := P _ _ (by decide +kernel) (by decide +kernel)
+      shl_old := P _ _ (by decide +kernel) (by decide +kernel)
+      or_new := P _ _ (by decide +kernel) (by decide +kernel)
       remember := P _ _ (by decide +kernel) (by decide +kernel)
       load_fl := fun h => by cases h
       and3 := fun h => by cases h
@@ -527,39 +643,71 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
     { front := by exact
         { push11 := P _ _ (by decide +kernel) (by decide +kernel)
           push10 := P _ _ (by decide +kernel) (by decide +kernel)
-          ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
-          slot := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
-          guess := P _ _ (by decide +kernel) (by decide +kernel)
-          cmp_g := P _ _ (by decide +kernel) (by decide +kernel)
-          jae_g := jcc8P (56) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          shl_g := P _ _ (by decide +kernel) (by decide +kernel)
-          add_g := P _ _ (by decide +kernel) (by decide +kernel)
-          mov_g := P _ _ (by decide +kernel) (by decide +kernel)
-          sub_g := P _ _ (by decide +kernel) (by decide +kernel)
-          jb_g := jcc8P (37) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          end_g := P _ _ (by decide +kernel) (by decide +kernel)
-          jc_g := jcc8P (32) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          len_g := P _ _ (by decide +kernel) (by decide +kernel)
-          ja_g := jcc8P (26) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          fl_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
-          and_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
-          one_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
-          jne_g := fun _ => jcc8P (12) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
-          rsub := P _ _ (by decide +kernel) (by decide +kernel)
-          radd := P _ _ (by decide +kernel) (by decide +kernel)
-          rpop10 := P _ _ (by decide +kernel) (by decide +kernel)
-          rpop11 := P _ _ (by decide +kernel) (by decide +kernel)
-          rret := P _ _ (by decide +kernel) (by decide +kernel) }
+          way0 := by exact
+            { ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
+              slot := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
+              guess := P _ _ (by decide +kernel) (by decide +kernel)
+              cmp_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jae_g := jcc8P (56) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              shl_g := P _ _ (by decide +kernel) (by decide +kernel)
+              add_g := P _ _ (by decide +kernel) (by decide +kernel)
+              mov_g := P _ _ (by decide +kernel) (by decide +kernel)
+              sub_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jb_g := jcc8P (37) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              end_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jc_g := jcc8P (32) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              len_g := P _ _ (by decide +kernel) (by decide +kernel)
+              ja_g := jcc8P (26) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              fl_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
+              and_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
+              one_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
+              jne_g := fun _ => jcc8P (12) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
+          rsub0 := P _ _ (by decide +kernel) (by decide +kernel)
+          radd0 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop10_0 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop11_0 := P _ _ (by decide +kernel) (by decide +kernel)
+          rret0 := P _ _ (by decide +kernel) (by decide +kernel)
+          way1 := by exact
+            { ctx0 := P _ _ (by decide +kernel) (by decide +kernel)
+              slot := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
+              guess := P _ _ (by decide +kernel) (by decide +kernel)
+              cmp_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jae_g := jcc8P (93) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              shl_g := P _ _ (by decide +kernel) (by decide +kernel)
+              add_g := P _ _ (by decide +kernel) (by decide +kernel)
+              mov_g := P _ _ (by decide +kernel) (by decide +kernel)
+              sub_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jb_g := jcc8P (74) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              end_g := P _ _ (by decide +kernel) (by decide +kernel)
+              jc_g := jcc8P (69) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              len_g := P _ _ (by decide +kernel) (by decide +kernel)
+              ja_g := jcc8P (63) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+              fl_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
+              and_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
+              one_g := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
+              jne_g := fun _ => jcc8P (49) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
+          sv_va1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rsub1 := P _ _ (by decide +kernel) (by decide +kernel)
+          radd1 := P _ _ (by decide +kernel) (by decide +kernel)
+          shr_s1 := P _ _ (by decide +kernel) (by decide +kernel)
+          and_s1 := P _ _ (by decide +kernel) (by decide +kernel)
+          ctx_s1 := P _ _ (by decide +kernel) (by decide +kernel)
+          ld_w1 := P _ _ (by decide +kernel) (by decide +kernel)
+          ror_w1 := P _ _ (by decide +kernel) (by decide +kernel)
+          st_w1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop10_1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rpop11_1 := P _ _ (by decide +kernel) (by decide +kernel)
+          rret1 := P _ _ (by decide +kernel) (by decide +kernel) }
       ctx1 := P _ _ (by decide +kernel) (by decide +kernel)
       count1 := P _ _ (by decide +kernel) (by decide +kernel)
       test_cnt := P _ _ (by decide +kernel) (by decide +kernel)
-      je_cnt := jcc32P (212) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      je_cnt := jcc32P (239) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       ctx2 := P _ _ (by decide +kernel) (by decide +kernel)
       ptr := P _ _ (by decide +kernel) (by decide +kernel)
       test_ptr := P _ _ (by decide +kernel) (by decide +kernel)
-      je_ptr := jcc32P (191) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      je_ptr := jcc32P (218) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       cmp_low := P _ _ (by decide +kernel) (by decide +kernel)
-      jb_low := jcc32P (182) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      jb_low := jcc32P (209) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       push12 := P _ _ (by decide +kernel) (by decide +kernel)
       push13 := P _ _ (by decide +kernel) (by decide +kernel)
       push14 := P _ _ (by decide +kernel) (by decide +kernel)
@@ -583,7 +731,7 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
           cmovae := P _ _ (by decide +kernel) (by decide +kernel)
           jmp := jmp8P (-48) (P _ _ (by decide +kernel) (by decide +kernel)) (by decide +kernel) }
       test_lo := P _ _ (by decide +kernel) (by decide +kernel)
-      je_lo := jcc8P (101) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+      je_lo := jcc32P (124) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       dec := P _ _ (by decide +kernel) (by decide +kernel)
       mov_ix := P _ _ (by decide +kernel) (by decide +kernel)
       shl_ix := P _ _ (by decide +kernel) (by decide +kernel)
@@ -592,14 +740,19 @@ theorem extFastCode_of_at {feat : Features} {s : State} {env : HostEnv} {buf : B
         { mov_off := P _ _ (by decide +kernel) (by decide +kernel)
           load_vm := P _ _ (by decide +kernel) (by decide +kernel)
           sub_off := P _ _ (by decide +kernel) (by decide +kernel)
-          jb_low := jcc8P (75) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+          jb_low := jcc8P (98) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
           load_ln := P _ _ (by decide +kernel) (by decide +kernel)
           sub_ln := P _ _ (by decide +kernel) (by decide +kernel)
-          jb_ln := jcc8P (66) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
+          jb_ln := jcc8P (89) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
           cmp_off := P _ _ (by decide +kernel) (by decide +kernel)
-          ja_off := jcc8P (61) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
+          ja_off := jcc8P (84) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel) }
+      cmp_64k := P _ _ (by decide +kernel) (by decide +kernel)
+      jae_64k := jcc8P (43) (P _ _ (by decide +kernel) (by decide +kernel)) rfl (by decide +kernel)
       ctx4 := P _ _ (by decide +kernel) (by decide +kernel)
       slot2 := ⟨P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel), P _ _ (by decide +kernel) (by decide +kernel)⟩
+      ld_old := P _ _ (by decide +kernel) (by decide +kernel)
+      shl_old := P _ _ (by decide +kernel) (by decide +kernel)
+      or_new := P _ _ (by decide +kernel) (by decide +kernel)
       remember := P _ _ (by decide +kernel) (by decide +kernel)
       load_fl := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
       and3 := fun _ => P _ _ (by decide +kernel) (by decide +kernel)
@@ -797,6 +950,86 @@ theorem sub64rm (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst ba
   · simp only [Rflags.arith, setWidth_64_self, bitvec_sub_zero_bool, rd64]
     exact bitvec_sub_eq_zero_iff _ _
 
+theorem is_of_stateAt_fast {pk : BitVec 32} {df : Bool} {s s' : State} {rip rip' : Addr}
+    {g g' : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
+    (h : Is pk df s ⟨rip, g, mem, vec, cf, zf⟩) (hs : StateAt s s' rip' g') :
+    ∃ cf' zf', Is pk df s' ⟨rip', g', mem, vec, cf', zf'⟩ :=
+  ⟨s'.cpu.rflags.cf, s'.cpu.rflags.zf, hs.rip_eq, hs.gprs_eq,
+    (congrArg (fun p => p.mm.mem) hs.proc_eq).trans h.mem, hs.vec_eq.trans h.vec,
+    rfl, rfl, hs.tf_false, hs.ac_eq.trans h.ac, hs.df_eq.trans h.df,
+    hs.pkru_eq.trans h.pkru, (congrArg (fun t => t.shstk) hs.thread_eq).trans h.shstk⟩
+
+/-- `MOVZX r32, word [base + disp]`. -/
+theorem movzx16rm (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst base : X64Reg)
+    (disp : Int32) (k' : Nat) (sp : HostSpan) (off : Nat)
+    (hc : BytesAt prof.feat s (Addr.add e k) (Trjitt.Emit.X64Encoder.movzx16rm dst base disp))
+    (hperm : X86SpanPerm prof.feat s sp .read) (hin : off + 2 ≤ sp.len)
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
+    (hk : k + (Trjitt.Emit.X64Encoder.movzx16rm dst base disp).length = k' := by kit_k) :
+    ExecSteps prof 1 s (fun s' => Is pk df s'
+      ⟨Addr.add e k',
+        g.set dst ((ofBytesLE 16 (readBytes mem (Addr.add sp.base off) 2)).setWidth 64), mem, vec,
+        cf, zf⟩) := by
+  kit_open h
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_movzx16rm prof.feat f dst base disp) ?_
+  have hsext := decode_sext32_64_toNat disp.toUInt32
+  have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
+  dsimp only [exec, Sem.movzx, readOp, memRef, effOffset, Prog.read]
+  trjitt_x86_req
+  have haddr : s.cpu.gpr.get base + 0 * BitVec.ofNat 64 1 +
+      BitVec.ofNat 64 (Decode.sext 32 64 disp.toUInt32.toNat) = Addr.add sp.base off := by
+    simpa [hsext, heq] using hea
+  rw [haddr, show (16 / 8 : Nat) = 2 by decide,
+      checkAccess_rip_rf_fast prof.feat s sp .read _ off 2 _ false hac hperm hin]
+  trjitt_x86_req
+  refine ⟨_, rfl, ⟨rip_step hrip hk, ?_, rfl, rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+  simp
+
+/-- `ROR r32, imm8` (flags untracked). -/
+theorem ror32ri8_at (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst : X64Reg)
+    (imm : UInt8) (k' : Nat)
+    (hc : BytesAt prof.feat s (Addr.add e k) (ror32ri8 dst imm))
+    (hk : k + (ror32ri8 dst imm).length = k' := by kit_k) :
+    ExecSteps prof 1 s (fun s' => ∃ cf' zf', Is pk df s'
+      ⟨Addr.add e k',
+        g.set dst ((((g.get dst).setWidth 32).rotateRight (imm.toNat % 32)).setWidth 64), mem, vec,
+        cf', zf'⟩) := by
+  refine (step_ror32ri8 prof s dst imm h.tf (by rw [h.rip]; exact hc)).mono fun s' hs => ?_
+  have h' := is_of_stateAt_fast h hs
+  rwa [rip_step h.rip hk, h.gpr] at h'
+
+/-- `SHL r32, imm8` (flags untracked). -/
+theorem shl32imm_at (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst : X64Reg)
+    (imm : UInt8) (k' : Nat)
+    (hc : BytesAt prof.feat s (Addr.add e k) (Trjitt.Emit.X64Encoder.shift32imm .shl dst imm))
+    (hk : k + (Trjitt.Emit.X64Encoder.shift32imm .shl dst imm).length = k' := by kit_k) :
+    ExecSteps prof 1 s (fun s' => ∃ cf' zf', Is pk df s'
+      ⟨Addr.add e k',
+        g.set dst ((evalX64Shift .shl ((g.get dst).setWidth 32) (imm.toNat % 32)).setWidth 64), mem,
+        vec, cf', zf'⟩) := by
+  refine (Trjitt.Backend.IndexedWinGuard.step_shift32imm_ac prof s .shl dst imm h.tf h.ac
+    (by rw [h.rip]; exact hc)).mono fun s' hs => ?_
+  have h' := is_of_stateAt_fast h hs.base
+  rwa [rip_step h.rip hk, h.gpr] at h'
+
+/-- `OR r32, r32` (flags untracked). -/
+theorem or32rr_at (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩) (dst src : X64Reg) (k' : Nat)
+    (hc : BytesAt prof.feat s (Addr.add e k) (alu32rr .or dst src))
+    (hk : k + (alu32rr .or dst src).length = k' := by kit_k) :
+    ExecSteps prof 1 s (fun s' => ∃ cf' zf', Is pk df s'
+      ⟨Addr.add e k',
+        g.set dst (((g.get dst).setWidth 32 ||| (g.get src).setWidth 32).setWidth 64), mem, vec,
+        cf', zf'⟩) := by
+  kit_open h
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_alu32rr prof.feat f .or dst src) ?_
+  simp only [X64AluOp.toMn]
+  trjitt_x86_req
+  refine ⟨_, rfl, _, _, ⟨rip_step hrip hk, ?_, rfl, rfl, rfl, rfl, by simp [Rflags.arith, htf],
+    by simp [Rflags.arith, hac], by simp [Rflags.arith], rfl, hss⟩⟩
+  simp
+
 end K
 
 #trjitt_verify_axioms K.jmp8
@@ -854,15 +1087,40 @@ theorem Run.store32 (h : Run X s ⟨Addr.add e k, g, mem, vec, cf, zf⟩ o vs) (
     fun s' hs => ⟨hs, h.frame.wr32 _ _ hW, h.sp, h.fit, fun i hi => ?_⟩
   exact (rd64_wr32_other h.frame.noalias (hsep i hi)).trans (h.words i hi)
 
+/-- `MOVZX r32, word [base + disp]` in a `Run`. -/
+theorem Run.load16 (h : Run X s ⟨Addr.add e k, g, mem, vec, cf, zf⟩ o vs) (dst base : X64Reg)
+    (disp : Int32) (k' : Nat) (sp : HostSpan) (off : Nat) (v : BitVec 16)
+    (c : CodeK prof.feat X (Addr.add e k) (Trjitt.Emit.X64Encoder.movzx16rm dst base disp))
+    (hperm : X86SpanPerm prof.feat X.s0 sp .read) (hin : off + 2 ≤ sp.len)
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
+    (hv : ofBytesLE 16 (readBytes mem (Addr.add sp.base off) 2) = v)
+    (hrsp : dst ≠ rsp := by decide)
+    (hk : k + (Trjitt.Emit.X64Encoder.movzx16rm dst base disp).length = k' := by kit_k) :
+    ExecSteps prof 1 s (fun s' => Run X s'
+      ⟨Addr.add e k', g.set dst (v.setWidth 64), mem, vec, cf, zf⟩ o vs) :=
+  h.reg (hv ▸ K.movzx16rm h.is dst base disp k' sp off (h.code c) (h.perm hperm) hin hea hk)
+    (gprs_get_set_ne _ hrsp _)
+
 end Steps
 
 #trjitt_verify_axioms Run.jcc_fall
 #trjitt_verify_axioms Run.jcc_taken
 #trjitt_verify_axioms Run.jmp_to
 #trjitt_verify_axioms Run.store32
+#trjitt_verify_axioms Run.load16
 
 theorem sext_i32_0x118 : (0x118 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 0x118 := by
   decide +kernel
+
+theorem sext_i32_0x11A : (0x11A : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 0x11A := by
+  decide +kernel
+
+theorem sext_i32_0x10000 : (0x10000 : Int32).toBitVec.signExtend 64 = BitVec.ofNat 64 0x10000 := by
+  decide +kernel
+
+theorem zext16_ofNat (x : BitVec 16) : x.setWidth 64 = BitVec.ofNat 64 x.toNat := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
 
 theorem evalShr11 (x : BitVec 64) : evalX64Shift .shr x ((11 : UInt8).toNat % 64) = x >>> 11 := rfl
 
@@ -1154,8 +1412,8 @@ theorem fast_out5 (F : FastFrame prof.feat X ctx lo n tab ext q)
   kit_norm at h5
   exact ⟨_, _, _, h5.congr_g (by kit_gext hsp)⟩
 
-/-- The return for a guess that serves the access. -/
-theorem guess_ret (F : FastFrame prof.feat X ctx lo n tab ext q)
+/-- The return for a primary (`row0`) guess that serves the access. -/
+theorem guess_ret0 (F : FastFrame prof.feat X ctx lo n tab ext q)
     (C : GuessCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     {i : Nat} (hi : i < n) (hb : InEntry g (ext i)) (hfl : w = true → (ext i).flags &&& 3 = 1)
     {r11v : BitVec 64}
@@ -1168,104 +1426,175 @@ theorem guess_ret (F : FastFrame prof.feat X ctx lo n tab ext q)
   have hq := ctxSlot_ge q
   kit_norm at h
   refine ExecReach.of_steps (n := 5) ?_
-  have k1 := K.sub64rm h.is rax r10 0 (guessTail w + 3) ⟨tab, 32 * n⟩ (32 * i) (h.code C.rsub)
+  have k1 := K.sub64rm h.is rax r10 0 (guessTail w + 3) ⟨tab, 32 * n⟩ (32 * i) (h.code C.rsub0)
     (h.perm F.table.read) (show 32 * i + 8 ≤ 32 * n by omega) (ea_tab' tab _)
   have v1 := F.table.load_vm h hi
   dsimp only at v1 k1
   rw [v1] at k1
   kreg h k1 => s1 h1
   have k2 := K.add64rm_at h1.is rax r10 16 (guessTail w + 7) ⟨tab, 32 * n⟩ (32 * i + 16)
-    (h1.code C.radd) (h1.perm F.table.read) (show 32 * i + 16 + 8 ≤ 32 * n by omega)
+    (h1.code C.radd0) (h1.perm F.table.read) (show 32 * i + 16 + 8 ≤ 32 * n by omega)
     (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_16)
   have v2 := F.table.load_ptr h1 hi
   dsimp only at v2 k2
   rw [v2] at k2
   kregx h1 k2 => s2 h2
   rw [BitVec.add_comm (_ - _) _] at h2
-  kstep (Run.pop hX h2 r10 (guessTail w + 9) C.rpop10) => s3 h3
-  kstep (Run.pop hX h3 r11 (guessTail w + 11) C.rpop11) => s4 h4
-  refine (Run.ret hX h4 C.rret (by omega) F.retK F.retCanon).mono ?_
+  kstep (Run.pop hX h2 r10 (guessTail w + 9) C.rpop10_0) => s3 h3
+  kstep (Run.pop hX h3 r11 (guessTail w + 11) C.rpop11_0) => s4 h4
+  refine (Run.ret hX h4 C.rret0 (by omega) F.retK F.retCanon).mono ?_
   rintro s5 ⟨h5, hf⟩
   kit_norm at h5
   exact ⟨i, _, _, _, hi, hb, hfl, by kit_norm_goal; exact h5, hf⟩
 
-/-- The guess, any 32-bit value: when it names an entry that holds the access (and a store may use),
-    the access is resolved; otherwise control is at the search. -/
-theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
-    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
-    (h : Run X s ⟨Addr.add e 0, g, mem, vec, cf, zf⟩ (lo + 40) []) :
-    ExecReach prof s (fun s' => FastRet X lo n ext w g vec s' ∨
-      ∃ r10v r11v mem' cf' zf', Run X s' ⟨Addr.add e (slowOff w),
-        ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 r10v).set r11 r11v, mem', vec,
+/-- The swap-and-return for a secondary (`row1`) guess that serves the access. -/
+theorem guess_ret1 (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : GuessCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
+    {i : Nat} (hi : i < n) (hb : InEntry g (ext i)) (hfl : w = true → (ext i).flags &&& 3 = 1)
+    {r11v : BitVec 64}
+    (h : Run X s ⟨Addr.add e (guessTail1 w),
+      ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (Addr.add tab (32 * i))).set r11 r11v,
+      mem, vec, cf, zf⟩ (lo + 24) [g.get r10, g.get r11]) :
+    ExecReach prof s (FastRet X lo n ext w g vec) := by
+  have hX := F.act
+  have hin := F.slotIn
+  have hq := ctxSlot_ge q
+  obtain ⟨j, hj, hslot⟩ := guess_slot (g.get rax)
+  kit_norm at hslot
+  kit_norm at h
+  refine ExecReach.of_steps (n := 12) ?_
+  kreg h (K.mov64rr h.is r11 rax (guessTail1 w + 3) (h.code C.sv_va1) rfl) => s1 h1
+  have k2 := K.sub64rm h1.is rax r10 0 (guessTail1 w + 6) ⟨tab, 32 * n⟩ (32 * i) (h1.code C.rsub1)
+    (h1.perm F.table.read) (show 32 * i + 8 ≤ 32 * n by omega) (ea_tab' tab _) (by cases w <;> decide +kernel)
+  have v2 := F.table.load_vm h1 hi
+  dsimp only at v2 k2
+  rw [v2] at k2
+  kreg h1 k2 => s2 h2
+  have k3 := K.add64rm_at h2.is rax r10 16 (guessTail1 w + 10) ⟨tab, 32 * n⟩ (32 * i + 16)
+    (h2.code C.radd1) (h2.perm F.table.read) (show 32 * i + 16 + 8 ≤ 32 * n by omega)
+    (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_16) (by cases w <;> decide +kernel)
+  have v3 := F.table.load_ptr h2 hi
+  dsimp only at v3 k3
+  rw [v3] at k3
+  kregx h2 k3 => s3 h3
+  rw [BitVec.add_comm (_ - _) _] at h3
+  kregx h3 (K.shift64imm h3.is .shr r11 11 (guessTail1 w + 14) (h3.code C.shr_s1) (by cases w <;> decide +kernel)) => s4 h4
+  rw [evalShr11] at h4
+  kreg h4 (K.and32ri h4.is r11 0x7FC (guessTail1 w + 21) (h4.code C.and_s1) (by cases w <;> decide +kernel)) => s5 h5
+  rw [hslot] at h5
+  have k6 := K.add64rm_at h5.is r11 rsp (ctxDisp1 q) (guessTail1 w + 26) X.stack (lo + ctxSlot q)
+    (h5.code C.ctx_s1) (h5.perm hX.read) (by omega) (ea_ctx1 q rfl)
+    (by cases q <;> cases w <;> decide +kernel)
+  have v6 := (h5.kept64 F.slotK).trans F.slot
+  dsimp only at v6 k6
+  rw [v6] at k6
+  kregx h5 k6 => s6 h6
+  rw [ofNat_add_tab] at h6
+  kstep (Run.load32 h6 r10 r11 0x118 (guessTail1 w + 33) ⟨ctx, 0x918⟩ (4 * j + 0x118) _ C.ld_w1
+    F.ctxR (show 4 * j + 0x118 + 4 ≤ 0x918 by omega) (ea_off (sp := ⟨ctx, 0x918⟩) rfl sext_i32_0x118)
+    rfl (by cases w <;> decide +kernel)) => s7 h7
+  kregx h7 (K.ror32ri8_at h7.is r10 16 (guessTail1 w + 37) (h7.code C.ror_w1) (by cases w <;> decide +kernel)) => s8 h8
+  kstep (Run.store32 h8 r11 0x118 r10 (guessTail1 w + 44) ⟨ctx, 0x918⟩ (4 * j + 0x118) C.st_w1
+    F.ctxW (show 4 * j + 0x118 + 4 ≤ 0x918 by omega) (ea_off (sp := ⟨ctx, 0x918⟩) rfl sext_i32_0x118)
+    (F.guessW j hj)
+    (fun idx hidx => F.guessSep j hj _ (by
+      simp only [List.length_cons, List.length_nil] at hidx; omega))
+    (by cases w <;> decide +kernel)) => s9 h9
+  kstep (Run.pop hX h9 r10 (guessTail1 w + 46) C.rpop10_1 (by decide) (by cases w <;> decide +kernel)) => s10 h10
+  kstep (Run.pop hX h10 r11 (guessTail1 w + 48) C.rpop11_1 (by decide) (by cases w <;> decide +kernel)) => s11 h11
+  refine (Run.ret hX h11 C.rret1 (by omega) F.retK F.retCanon).mono ?_
+  rintro s12 ⟨h12, hf⟩
+  kit_norm at h12
+  exact ⟨i, _, _, _, hi, hb, hfl, by kit_norm_goal; exact h12, hf⟩
+
+/-- One 16-bit guess-way check starting at `k0`: either lands at `k0 + (if w then 83 else 69)` with
+    a valid entry `i < n` in `r10`, or jumps to `kt`. -/
+theorem guess_way (F : FastFrame prof.feat X ctx lo n tab ext q)
+    {k0 kt dOff : Nat} {disp : Int32} {r10v r11v : BitVec 64}
+    (G : GuessWayCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q k0 disp kt)
+    (hd_sext : disp.toBitVec.signExtend 64 = BitVec.ofNat 64 dOff)
+    (hd_in : dOff = 0x118 ∨ dOff = 0x11A)
+    (hcx_len : k0 + (Trjitt.Emit.X64Encoder.mov64rm r11 rsp (ctxDisp1 q)).length = k0 + 5)
+    (hg_len : (k0 + 22) + (Trjitt.Emit.X64Encoder.movzx16rm r10 r10 disp).length = k0 + 30)
+    (hkt : Addr.canonical prof.feat.la57 (Addr.add e kt) = true)
+    (h : Run X s ⟨Addr.add e k0,
+      ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 r10v).set r11 r11v,
+      mem, vec, cf, zf⟩ (lo + 24) [g.get r10, g.get r11]) :
+    ExecReach prof s (fun s' =>
+      (∃ i r11v' cf' zf', i < n ∧ InEntry g (ext i) ∧ (w = true → (ext i).flags &&& 3 = 1) ∧
+        Run X s' ⟨Addr.add e (k0 + (if w then 83 else 69)),
+          ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (Addr.add tab (32 * i))).set r11 r11v',
+          mem, vec, cf', zf'⟩ (lo + 24) [g.get r10, g.get r11]) ∨
+      ∃ r10v' r11v' cf' zf', Run X s' ⟨Addr.add e kt,
+        ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 r10v').set r11 r11v', mem, vec,
         cf', zf'⟩ (lo + 24) [g.get r10, g.get r11]) := by
   have hX := F.act
-  have G := C.front
   have hin := F.slotIn
   have hq := ctxSlot_ge q
   have hn := table_bound F.table.canon
-  have hslow : Addr.canonical prof.feat.la57 (Addr.add e (slowOff w)) = true :=
-    C.ctx1.canon (by cases q <;> decide +kernel)
   obtain ⟨j, hj, hslot⟩ := guess_slot (g.get rax)
   kit_norm at hslot
-  have hpre : ExecSteps prof 9 s (fun s' => ∃ i mem' zf', i < 2 ^ 32 ∧ Run X s' ⟨Addr.add e 40,
+  have hpre : ExecSteps prof 7 s (fun s' => ∃ i zf', i < 2 ^ 32 ∧ Run X s' ⟨Addr.add e (k0 + 37),
       ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (BitVec.ofNat 64 i)).set r11 ctx,
-      mem', vec, decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 n).toNat), zf'⟩ (lo + 24)
+      mem, vec, decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 n).toNat), zf'⟩ (lo + 24)
       [g.get r10, g.get r11]) := by
-    kstep (Run.push hX h r11 2 G.push11 (F.pushW (lo + 32) (by omega) (by omega))) => s1 h1
-    kstep (Run.push hX h1 r10 4 G.push10 (F.pushW (lo + 24) (by omega) (by omega))) => s2 h2
-    kstep (Run.load64 h2 r11 rsp (ctxDisp1 q) 9 X.stack (lo + ctxSlot q) ctx G.ctx0 hX.read (by omega)
-      (ea_ctx1 q rfl) ((h2.kept64 F.slotK).trans F.slot) (by cases q <;> decide +kernel)) => s3 h3
-    kreg h3 (K.mov64rr h3.is r10 rax 12 (h3.code G.slot.mov_a)) => s4 h4
-    kregx h4 (K.shift64imm h4.is .shr r10 11 16 (h4.code G.slot.shr_a)) => s5 h5
+    kit_norm at h
+    kstep (Run.load64 h r11 rsp (ctxDisp1 q) (k0 + 5) X.stack (lo + ctxSlot q) ctx G.ctx0 hX.read (by omega)
+      (ea_ctx1 q rfl) ((h.kept64 F.slotK).trans F.slot) hcx_len) => s3 h3
+    kreg h3 (K.mov64rr h3.is r10 rax (k0 + 8) (h3.code G.slot.mov_a) (by show (k0 + 5) + 3 = k0 + 8; omega)) => s4 h4
+    kregx h4 (K.shift64imm h4.is .shr r10 11 (k0 + 12) (h4.code G.slot.shr_a) (by show (k0 + 8) + 4 = k0 + 12; omega)) => s5 h5
     rw [evalShr11] at h5
-    kreg h5 (K.and32ri h5.is r10 0x7FC 23 (h5.code G.slot.and_a)) => s6 h6
+    kreg h5 (K.and32ri h5.is r10 0x7FC (k0 + 19) (h5.code G.slot.and_a) (by show (k0 + 12) + 7 = k0 + 19; omega)) => s6 h6
     rw [hslot] at h6
-    kreg h6 (K.add64rr h6.is r10 r11 26 (h6.code G.slot.add_a)) => s7 h7
+    kreg h6 (K.add64rr h6.is r10 r11 (k0 + 22) (h6.code G.slot.add_a) (by show (k0 + 19) + 3 = k0 + 22; omega)) => s7 h7
     rw [ofNat_add_tab] at h7
-    kstep (Run.load32 h7 r10 r10 0x118 33 ⟨ctx, 0x918⟩ (4 * j + 0x118) _ G.guess F.ctxR
-      (show 4 * j + 0x118 + 4 ≤ 0x918 by omega) (ea_off (sp := ⟨ctx, 0x918⟩) rfl sext_i32_0x118)
-      rfl) => s8 h8
-    rw [zext_ofNat] at h8
-    have k9 := K.cmp64rm h8.is r10 r11 0x110 40 ⟨ctx, 0x918⟩ 0x110 (h8.code G.cmp_g)
+    kstep (Run.load16 h7 r10 r10 disp (k0 + 30) ⟨ctx, 0x918⟩ (4 * j + dOff) _ G.guess F.ctxR
+      (show 4 * j + dOff + 2 ≤ 0x918 by rcases hd_in with rfl | rfl <;> omega)
+      (ea_off (sp := ⟨ctx, 0x918⟩) rfl hd_sext) rfl (by decide) hg_len) => s8 h8
+    rw [zext16_ofNat] at h8
+    have k9 := K.cmp64rm h8.is r10 r11 0x110 (k0 + 37) ⟨ctx, 0x918⟩ 0x110 (h8.code G.cmp_g)
       (h8.perm F.ctxR) (show 0x110 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0x110)
+      (by show (k0 + 30) + 7 = k0 + 37; omega)
     have v9 := (h8.kept64 (F.ctxK 0x110 8 (by decide))).trans F.count
     dsimp only at v9 k9
     rw [v9] at k9
     refine (Run.reg h8 k9 rfl).mono ?_
     intro s9 h9
-    exact ⟨_, _, _, BitVec.isLt _, by kit_norm_goal; exact h9⟩
+    exact ⟨_, _, Nat.lt_trans (show _ < 2 ^ 16 from BitVec.isLt _) (by decide), by kit_norm_goal; exact h9⟩
   refine ExecReach.trans (ExecReach.of_steps hpre) ?_
-  rintro s1 ⟨i, m1, zf1, hi32, h1⟩
+  rintro s1 ⟨i, zf1, hi32, h1⟩
   by_cases hlt : i < n
   case neg =>
     have hcf : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 n).toNat) = false := by
       rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
       exact decide_eq_false (by omega)
-    refine (ExecReach.of_steps (Run.jcc_taken h1 G.jae_g rfl (cc_ae_t hcf) hslow)).mono ?_
+    refine (ExecReach.of_steps (Run.jcc_taken h1 G.jae_g rfl (cc_ae_t hcf) hkt)).mono ?_
     intro s2 h2
-    exact Or.inr ⟨_, _, _, _, _, h2⟩
+    exact Or.inr ⟨_, _, _, _, h2⟩
   have hcf : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 n).toNat) = true := by
     rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
     exact decide_eq_true (by omega)
-  have hpre2 : ExecSteps prof 5 s1 (fun s' => Run X s' ⟨Addr.add e 59,
+  have hpre2 : ExecSteps prof 5 s1 (fun s' => Run X s' ⟨Addr.add e (k0 + 56),
       ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (Addr.add tab (32 * i))).set r11
-        (g.get rax - (ext i).vmAddr), m1, vec,
+        (g.get rax - (ext i).vmAddr), mem, vec,
       decide ((g.get rax).toNat < (ext i).vmAddr.toNat), g.get rax == (ext i).vmAddr⟩ (lo + 24)
       [g.get r10, g.get r11]) := by
     kit_norm at h1
     kstep (Run.jcc_fall h1 G.jae_g rfl (cc_ae_f hcf)) => s2 h2
-    kregx h2 (K.shift64imm h2.is .shl r10 5 46 (h2.code G.shl_g)) => s3 h3
+    kregx h2 (K.shift64imm h2.is .shl r10 5 (k0 + 43) (h2.code G.shl_g) (by show (k0 + 39) + 4 = k0 + 43; omega)) => s3 h3
     rw [evalShl5, ofNat_shl5] at h3
-    have k4 := K.add64rm_at h3.is r10 r11 0x108 53 ⟨ctx, 0x918⟩ 0x108 (h3.code G.add_g)
+    have k4 := K.add64rm_at h3.is r10 r11 0x108 (k0 + 50) ⟨ctx, 0x918⟩ 0x108 (h3.code G.add_g)
       (h3.perm F.ctxR) (show 0x108 + 8 ≤ 0x918 by decide) (ea_base rfl sext_i32_0x108)
+      (by show (k0 + 43) + 7 = k0 + 50; omega)
     have v4 := (h3.kept64 (F.ctxK 0x108 8 (by decide))).trans F.ptr
     dsimp only at v4 k4
     rw [v4] at k4
     kregx h3 k4 => s4 h4
     rw [ofNat_add_tab] at h4
-    kreg h4 (K.mov64rr h4.is r11 rax 56 (h4.code G.mov_g)) => s5 h5
-    have k6 := K.sub64rm h5.is r11 r10 0 59 ⟨tab, 32 * n⟩ (32 * i) (h5.code G.sub_g)
+    kreg h4 (K.mov64rr h4.is r11 rax (k0 + 53) (h4.code G.mov_g) (by show (k0 + 50) + 3 = k0 + 53; omega)) => s5 h5
+    have k6 := K.sub64rm h5.is r11 r10 0 (k0 + 56) ⟨tab, 32 * n⟩ (32 * i) (h5.code G.sub_g)
       (h5.perm F.table.read) (show 32 * i + 8 ≤ 32 * n by omega) (ea_tab' tab _)
+      (by show (k0 + 53) + 3 = k0 + 56; omega)
     have v6 := F.table.load_vm h5 hlt
     dsimp only at v6 k6
     rw [v6] at k6
@@ -1278,16 +1607,16 @@ theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
   intro s6 h6
   by_cases c1 : (g.get rax).toNat < (ext i).vmAddr.toNat
   · refine (ExecReach.of_steps
-      (Run.jcc_taken h6 G.jb_g rfl (cc_b_t (decide_eq_true c1)) hslow)).mono ?_
+      (Run.jcc_taken h6 G.jb_g rfl (cc_b_t (decide_eq_true c1)) hkt)).mono ?_
     intro s7 h7
-    exact Or.inr ⟨_, _, _, _, _, h7⟩
-  have hpre3 : ExecSteps prof 2 s6 (fun s' => ∃ zf', Run X s' ⟨Addr.add e 64,
+    exact Or.inr ⟨_, _, _, _, h7⟩
+  have hpre3 : ExecSteps prof 2 s6 (fun s' => ∃ zf', Run X s' ⟨Addr.add e (k0 + 61),
       ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (Addr.add tab (32 * i))).set r11
-        (g.get rax - (ext i).vmAddr + g.get rcx), m1, vec,
+        (g.get rax - (ext i).vmAddr + g.get rcx), mem, vec,
       decide (2 ^ 64 ≤ (g.get rax - (ext i).vmAddr).toNat + (g.get rcx).toNat), zf'⟩ (lo + 24)
       [g.get r10, g.get r11]) := by
     kstep (Run.jcc_fall h6 G.jb_g rfl (cc_b_f (decide_eq_false c1))) => s7 h7
-    refine (Run.reg h7 (K.add64rr h7.is r11 rcx 64 (h7.code G.end_g)) (by kit_rsp)).mono ?_
+    refine (Run.reg h7 (K.add64rr h7.is r11 rcx (k0 + 61) (h7.code G.end_g) (by show (k0 + 58) + 3 = k0 + 61; omega)) (by kit_rsp)).mono ?_
     intro s8 h8
     kit_norm at h8
     exact ⟨_, by kit_norm_goal; exact h8⟩
@@ -1295,22 +1624,22 @@ theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
   rintro s8 ⟨zf8, h8⟩
   by_cases c2 : 2 ^ 64 ≤ (g.get rax - (ext i).vmAddr).toNat + (g.get rcx).toNat
   · refine (ExecReach.of_steps
-      (Run.jcc_taken h8 G.jc_g rfl (cc_b_t (decide_eq_true c2)) hslow)).mono ?_
+      (Run.jcc_taken h8 G.jc_g rfl (cc_b_t (decide_eq_true c2)) hkt)).mono ?_
     intro s9 h9
-    exact Or.inr ⟨_, _, _, _, _, h9⟩
+    exact Or.inr ⟨_, _, _, _, h9⟩
   have hsum : (g.get rax - (ext i).vmAddr + g.get rcx).toNat =
       (g.get rax - (ext i).vmAddr).toNat + (g.get rcx).toNat := by
     rw [BitVec.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
-  have hpre4 : ExecSteps prof 2 s8 (fun s' => Run X s' ⟨Addr.add e 70,
+  have hpre4 : ExecSteps prof 2 s8 (fun s' => Run X s' ⟨Addr.add e (k0 + 67),
       ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (Addr.add tab (32 * i))).set r11
-        (g.get rax - (ext i).vmAddr + g.get rcx), m1, vec,
+        (g.get rax - (ext i).vmAddr + g.get rcx), mem, vec,
       decide ((g.get rax - (ext i).vmAddr + g.get rcx).toNat < (ext i).len.toNat),
       g.get rax - (ext i).vmAddr + g.get rcx == (ext i).len⟩ (lo + 24)
       [g.get r10, g.get r11]) := by
     kstep (Run.jcc_fall h8 G.jc_g rfl (cc_b_f (decide_eq_false c2))) => s9 h9
-    have k10 := K.cmp64rm h9.is r11 r10 8 70 ⟨tab, 32 * n⟩ (32 * i + 8) (h9.code G.len_g)
+    have k10 := K.cmp64rm h9.is r11 r10 8 (k0 + 67) ⟨tab, 32 * n⟩ (32 * i + 8) (h9.code G.len_g)
       (h9.perm F.table.read) (show 32 * i + 8 + 8 ≤ 32 * n by omega)
-      (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_8)
+      (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_8) (by show (k0 + 63) + 4 = k0 + 67; omega)
     have v10 := F.table.load_len h9 hlt
     dsimp only at v10 k10
     rw [v10] at k10
@@ -1329,9 +1658,9 @@ theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
       intro heq
       rw [heq] at c3
       exact Nat.lt_irrefl _ c3
-    refine (ExecReach.of_steps (Run.jcc_taken h10 G.ja_g rfl (cc_a_t hc hz) hslow)).mono ?_
+    refine (ExecReach.of_steps (Run.jcc_taken h10 G.ja_g rfl (cc_a_t hc hz) hkt)).mono ?_
     intro s11 h11
-    exact Or.inr ⟨_, _, _, _, _, h11⟩
+    exact Or.inr ⟨_, _, _, _, h11⟩
   have hbe : decide ((g.get rax - (ext i).vmAddr + g.get rcx).toNat < (ext i).len.toNat) = true ∨
       (g.get rax - (ext i).vmAddr + g.get rcx == (ext i).len) = true := by
     by_cases hl : (g.get rax - (ext i).vmAddr + g.get rcx).toNat < (ext i).len.toNat
@@ -1345,18 +1674,19 @@ theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
   refine ExecReach.trans (ExecReach.of_steps (Run.jcc_fall h10 G.ja_g rfl (cc_a_f hbe))) ?_
   intro s11 h11
   cases w with
-  | false => exact (guess_ret F G hlt hb (fun h => by cases h) h11).mono fun _ h => Or.inl h
+  | false => exact ExecReach.refl (Or.inl ⟨i, _, _, _, hlt, hb, (fun h => by cases h), h11⟩)
   | true =>
-    have hpre5 : ExecSteps prof 3 s11 (fun s' => ∃ r11v' cf', Run X s' ⟨Addr.add e 84,
+    have hpre5 : ExecSteps prof 3 s11 (fun s' => ∃ r11v' cf', Run X s' ⟨Addr.add e (k0 + 81),
         ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (Addr.add tab (32 * i))).set r11
-          r11v', m1, vec, cf', (ext i).flags &&& 3 == 1⟩ (lo + 24) [g.get r10, g.get r11]) := by
+          r11v', mem, vec, cf', (ext i).flags &&& 3 == 1⟩ (lo + 24) [g.get r10, g.get r11]) := by
       kit_norm at h11
-      kstep (Run.load32 h11 r11 r10 24 76 ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags (G.fl_g rfl)
+      kstep (Run.load32 h11 r11 r10 24 (k0 + 73) ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags (G.fl_g rfl)
         F.table.read (show 32 * i + 24 + 4 ≤ 32 * n by omega)
-        (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_24) (F.table.load_flags h11 hlt)) => s12 h12
-      kreg h12 (K.and32ri h12.is r11 3 80 (h12.code (G.and_g rfl))) => s13 h13
+        (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_24) (F.table.load_flags h11 hlt)
+        (by show (k0 + 69) + 4 = k0 + 73; omega)) => s12 h12
+      kreg h12 (K.and32ri h12.is r11 3 (k0 + 77) (h12.code (G.and_g rfl)) (by show (k0 + 73) + 4 = k0 + 77; omega)) => s13 h13
       simp only [zext_trunc32, i32_bv_3] at h13
-      refine (Run.reg h13 (K.cmp32ri h13.is r11 1 84 (h13.code (G.one_g rfl))) rfl).mono ?_
+      refine (Run.reg h13 (K.cmp32ri h13.is r11 1 (k0 + 81) (h13.code (G.one_g rfl)) (by show (k0 + 77) + 4 = k0 + 81; omega)) rfl).mono ?_
       intro s14 h14
       kit_norm at h14
       simp only [zext_trunc32, i32_bv_1] at h14
@@ -1364,14 +1694,55 @@ theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
     refine ExecReach.trans (ExecReach.of_steps hpre5) ?_
     rintro s14 ⟨r11', cf14, h14⟩
     by_cases hf : (ext i).flags &&& 3 = 1
-    · refine ExecReach.trans (ExecReach.of_steps
-        (Run.jcc_fall h14 (G.jne_g rfl) rfl (cc_ne_f (beq_iff_eq.mpr hf)))) ?_
+    · refine (ExecReach.of_steps
+        (Run.jcc_fall h14 (G.jne_g rfl) rfl (cc_ne_f (beq_iff_eq.mpr hf)))).mono ?_
       intro s15 h15
-      exact (guess_ret F G hlt hb (fun _ => hf) h15).mono fun _ h => Or.inl h
+      exact Or.inl ⟨i, _, _, _, hlt, hb, fun _ => hf, h15⟩
     · refine (ExecReach.of_steps (Run.jcc_taken h14 (G.jne_g rfl) rfl
-        (cc_ne_t (beq_eq_false_iff_ne.mpr hf)) hslow)).mono ?_
+        (cc_ne_t (beq_eq_false_iff_ne.mpr hf)) hkt)).mono ?_
       intro s15 h15
-      exact Or.inr ⟨_, _, _, _, _, h15⟩
+      exact Or.inr ⟨_, _, _, _, h15⟩
+
+/-- Both packed 16-bit guesses (`row0`, then `row1` with rotate-swap on hit): when either names an
+    entry that holds the access (and a store may use), the access is resolved; otherwise control
+    is at `slowOff w`. -/
+theorem fast_guess (F : FastFrame prof.feat X ctx lo n tab ext q)
+    (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
+    (h : Run X s ⟨Addr.add e 0, g, mem, vec, cf, zf⟩ (lo + 40) []) :
+    ExecReach prof s (fun s' => FastRet X lo n ext w g vec s' ∨
+      ∃ r10v r11v mem' cf' zf', Run X s' ⟨Addr.add e (slowOff w),
+        ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 r10v).set r11 r11v, mem', vec,
+        cf', zf'⟩ (lo + 24) [g.get r10, g.get r11]) := by
+  have hX := F.act
+  have G := C.front
+  have hin := F.slotIn
+  have hq := ctxSlot_ge q
+  have hway1 : Addr.canonical prof.feat.la57 (Addr.add e (way1Off w)) = true :=
+    G.way1.ctx0.canon (by cases q <;> decide +kernel)
+  have hslow : Addr.canonical prof.feat.la57 (Addr.add e (slowOff w)) = true :=
+    C.ctx1.canon (by cases q <;> decide +kernel)
+  have hpushes : ExecSteps prof 2 s (fun s' => ∃ m1, Run X s' ⟨Addr.add e 4,
+      ((g.set rsp (Addr.add X.stack.base (lo + 24))).set r10 (g.get r10)).set r11 (g.get r11),
+      m1, vec, cf, zf⟩ (lo + 24) [g.get r10, g.get r11]) := by
+    kstep (Run.push hX h r11 2 G.push11 (F.pushW (lo + 32) (by omega) (by omega))) => s1 h1
+    refine (Run.push hX h1 r10 4 G.push10 (F.pushW (lo + 24) (by omega) (by omega))).mono ?_
+    intro s2 h2
+    exact ⟨_, h2.congr_g (by cases g; rfl)⟩
+  refine ExecReach.trans (ExecReach.of_steps hpushes) ?_
+  rintro s2 ⟨m1, h2⟩
+  refine ExecReach.trans (guess_way F G.way0 sext_i32_0x118 (.inl rfl)
+    (by cases q <;> decide +kernel) (by decide +kernel) hway1 h2) ?_
+  rintro s3 (⟨i, r11v', cf', zf', hi, hb, hfl, hhit0⟩ | ⟨r10v', r11v', cf', zf', hmiss0⟩)
+  · have hgt0 : 4 + (if w then 83 else 69) = guessTail w := by cases w <;> rfl
+    rw [hgt0] at hhit0
+    exact (guess_ret0 F G hi hb hfl hhit0).mono fun _ h => Or.inl h
+  · refine ExecReach.trans (guess_way F G.way1 sext_i32_0x11A (.inr rfl)
+      (by cases q <;> cases w <;> decide +kernel) (by cases w <;> decide +kernel) hslow hmiss0) ?_
+    rintro s4 (⟨i, r11v'', cf'', zf'', hi, hb, hfl, hhit1⟩ | ⟨r10v'', r11v'', cf'', zf'', hmiss1⟩)
+    · have hgt1 : way1Off w + (if w then 83 else 69) = guessTail1 w := by cases w <;> rfl
+      rw [hgt1] at hhit1
+      exact (guess_ret1 F G hi hb hfl hhit1).mono fun _ h => Or.inl h
+    · exact ExecReach.refl (Or.inr ⟨_, _, _, _, _, hmiss1⟩)
 
 /-- From the search's first instruction to its pushes: with no table, or an address below its first
     entry, control is at the last two pops. -/
@@ -1555,7 +1926,7 @@ theorem fast_check (F : TabFrame prof.feat X n tab ext) {k kt o : Nat} {vs : Lis
     exact ⟨_, _, _, Or.inr ⟨⟨by omega, by omega, by omega⟩, h10⟩⟩
 
 /-- The table search and the bounds test of its candidate: control is at the restore sequence or,
-    with the candidate's index written to the guess table, at the hit. -/
+    with the candidate's index shifted into the guess table (when `< 65536`), at the hit. -/
 theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
     (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (hmono : ∀ i j, i ≤ j → j < n → (ext i).vmAddr.toNat ≤ (ext j).vmAddr.toNat)
@@ -1568,7 +1939,7 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
         Run X s' ⟨Addr.add e (extFastTail w + 18),
           searchRegs g (Addr.add X.stack.base lo) r10v' tab r12v' r13v' r14v',
           mem', vec, cf', zf'⟩ lo [v14, v13, v12, v10, v11]) ∨
-      (∃ i r11v' r12v' r14v' mem' cf' zf', i < n ∧ InEntry g (ext i) ∧ Run X s' ⟨Addr.add e (slowOff w + 195),
+      (∃ i r11v' r12v' r14v' mem' cf' zf', i < n ∧ InEntry g (ext i) ∧ Run X s' ⟨Addr.add e (slowOff w + 222),
         searchRegs g (Addr.add X.stack.base lo) (g.get rax - (ext i).vmAddr) r11v' r12v'
           (Addr.add tab (32 * i)) r14v', mem', vec, cf', zf'⟩ lo [v14, v13, v12, v10, v11])) := by
   have hX := F.act
@@ -1577,6 +1948,10 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
   have hn := table_bound F.table.canon
   have hout : Addr.canonical prof.feat.la57 (Addr.add e (extFastTail w + 18)) = true :=
     C.fpop14.canon (by decide +kernel)
+  have hafter : Addr.canonical prof.feat.la57 (Addr.add e (slowOff w + 222)) = true := by
+    cases w
+    · exact C.load_hp.canon (by decide +kernel)
+    · exact (C.load_fl rfl).canon (by decide +kernel)
   have hpre : ExecSteps prof 1 s (fun s' => ∃ cf' zf', Run X s' ⟨Addr.add e (slowOff w + 73),
       searchRegs g (Addr.add X.stack.base lo) r10v tab (BitVec.ofNat 64 n) (BitVec.ofNat 64 0)
         r14v, mem, vec, cf', zf'⟩ lo [v14, v13, v12, v10, v11]) := by
@@ -1604,18 +1979,18 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
   obtain ⟨i, rfl⟩ : ∃ i, c = i + 1 := ⟨c - 1, by omega⟩
   have hi : i < n := by omega
   have hz := ofNat_and_self_ne (x := i + 1) (by omega) (by omega)
-  have hpre2 : ExecSteps prof 6 s2 (fun s' => ∃ cf' zf', Run X s' ⟨Addr.add e (slowOff w + 140),
+  have hpre2 : ExecSteps prof 6 s2 (fun s' => ∃ cf' zf', Run X s' ⟨Addr.add e (slowOff w + 144),
       searchRegs g (Addr.add X.stack.base lo) r10' tab (BitVec.ofNat 64 i)
         (Addr.add tab (32 * i)) r14', mem, vec, cf', zf'⟩ lo [v14, v13, v12, v10, v11]) := by
     dsimp only [searchRegs] at h2
     kreg h2 (K.test64rr h2.is r13 r13 (slowOff w + 124) (h2.code C.test_lo)) => s3 h3
     kstep (Run.jcc_fall h3 C.je_lo rfl (cc_e_f hz)) => s4 h4
-    kreg h4 (K.sub64ri h4.is r13 1 (slowOff w + 130) (h4.code C.dec)) => s5 h5
+    kreg h4 (K.sub64ri h4.is r13 1 (slowOff w + 134) (h4.code C.dec)) => s5 h5
     rw [sext_i32_1, ofNat_sub_ofNat (by omega) (by omega), show i + 1 - 1 = i by omega] at h5
-    kreg h5 (K.mov64rr h5.is r12 r13 (slowOff w + 133) (h5.code C.mov_ix)) => s6 h6
-    kregx h6 (K.shift64imm h6.is .shl r13 5 (slowOff w + 137) (h6.code C.shl_ix)) => s7 h7
+    kreg h5 (K.mov64rr h5.is r12 r13 (slowOff w + 137) (h5.code C.mov_ix)) => s6 h6
+    kregx h6 (K.shift64imm h6.is .shl r13 5 (slowOff w + 141) (h6.code C.shl_ix)) => s7 h7
     rw [evalShl5, ofNat_shl5] at h7
-    refine (Run.reg h7 (K.add64rr h7.is r13 r11 (slowOff w + 140) (h7.code C.add_ix)) (by kit_rsp)).mono ?_
+    refine (Run.reg h7 (K.add64rr h7.is r13 r11 (slowOff w + 144) (h7.code C.add_ix)) (by kit_rsp)).mono ?_
     intro s8 h8
     kit_norm at h8
     rw [ofNat_add_tab] at h8
@@ -1625,27 +2000,59 @@ theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
   refine ExecReach.trans (fast_check F.table C.check2 hout hi h8) ?_
   rintro s9 ⟨r14'', cf9, zf9, h9 | ⟨hb, h9⟩⟩
   · exact ExecReach.refl (Or.inl ⟨_, _, _, _, _, _, _, h9⟩)
-  · obtain ⟨j, hj, hslot⟩ := guess_slot (g.get rax)
+  · have hcmp64 : ExecSteps prof 1 s9 (fun s' => ∃ zf', Run X s' ⟨Addr.add e (slowOff w + 177),
+        searchRegs g (Addr.add X.stack.base lo) (g.get rax - (ext i).vmAddr) tab (BitVec.ofNat 64 i)
+          (Addr.add tab (32 * i)) r14'', mem, vec,
+        decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 0x10000).toNat), zf'⟩ lo
+        [v14, v13, v12, v10, v11]) := by
+      dsimp only [searchRegs] at h9
+      have k9 := K.cmp64ri h9.is r12 0x10000 (slowOff w + 177) (h9.code C.cmp_64k)
+        (by cases w <;> decide +kernel)
+      rw [sext_i32_0x10000] at k9
+      refine (Run.reg h9 k9 rfl).mono ?_
+      intro s10 h10
+      kit_norm at h10
+      exact ⟨_, by dsimp only [searchRegs]; kit_norm_goal; exact h10⟩
+    refine ExecReach.trans (ExecReach.of_steps hcmp64) ?_
+    rintro s9a ⟨zf9a, h9a⟩
+    by_cases h64k : i < 0x10000
+    case neg =>
+      have hcf64 : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 0x10000).toNat) = false := by
+        rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+        exact decide_eq_false (by omega)
+      refine (ExecReach.of_steps (Run.jcc_taken h9a C.jae_64k rfl (cc_ae_t hcf64) hafter)).mono ?_
+      intro s10 h10
+      exact Or.inr ⟨i, _, _, _, _, _, _, hi, hb, h10⟩
+    have hcf64 : decide ((BitVec.ofNat 64 i).toNat < (BitVec.ofNat 64 0x10000).toNat) = true := by
+      rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+      exact decide_eq_true (by omega)
+    obtain ⟨j, hj, hslot⟩ := guess_slot (g.get rax)
     kit_norm at hslot
-    refine ExecReach.of_steps (n := 6) ?_
-    dsimp only [searchRegs] at h9
-    have hfit := h9.fit
-    kstep (Run.load64 h9 r11 rsp (ctxDisp2 q) (slowOff w + 171) X.stack (lo + ctxSlot q) ctx C.ctx4 hX.read
-      (by omega) (ea_ctx2 q rfl) ((h9.kept64 F.slotK).trans F.slot)
+    refine ExecReach.of_steps (n := 10) ?_
+    dsimp only [searchRegs] at h9a
+    have hfit := h9a.fit
+    kstep (Run.jcc_fall h9a C.jae_64k rfl (cc_ae_f hcf64)) => s9b h9b
+    kstep (Run.load64 h9b r11 rsp (ctxDisp2 q) (slowOff w + 184) X.stack (lo + ctxSlot q) ctx C.ctx4 hX.read
+      (by omega) (ea_ctx2 q rfl) ((h9b.kept64 F.slotK).trans F.slot)
       (by cases q <;> cases w <;> decide +kernel)) => s10 h10
-    kreg h10 (K.mov64rr h10.is r14 rax (slowOff w + 174) (h10.code C.slot2.mov_a)) => s11 h11
-    kregx h11 (K.shift64imm h11.is .shr r14 11 (slowOff w + 178) (h11.code C.slot2.shr_a)) => s12 h12
+    kreg h10 (K.mov64rr h10.is r14 rax (slowOff w + 187) (h10.code C.slot2.mov_a)) => s11 h11
+    kregx h11 (K.shift64imm h11.is .shr r14 11 (slowOff w + 191) (h11.code C.slot2.shr_a)) => s12 h12
     rw [evalShr11] at h12
-    kreg h12 (K.and32ri h12.is r14 0x7FC (slowOff w + 185) (h12.code C.slot2.and_a)) => s13 h13
+    kreg h12 (K.and32ri h12.is r14 0x7FC (slowOff w + 198) (h12.code C.slot2.and_a)) => s13 h13
     rw [hslot] at h13
-    kreg h13 (K.add64rr h13.is r14 r11 (slowOff w + 188) (h13.code C.slot2.add_a)) => s14 h14
+    kreg h13 (K.add64rr h13.is r14 r11 (slowOff w + 201) (h13.code C.slot2.add_a)) => s14 h14
     rw [ofNat_add_tab] at h14
-    refine (Run.store32 h14 r14 0x118 r12 (slowOff w + 195) ⟨ctx, 0x918⟩ (4 * j + 0x118) C.remember F.ctxW
+    kstep (Run.load32 h14 r11 r14 0x118 (slowOff w + 208) ⟨ctx, 0x918⟩ (4 * j + 0x118) _ C.ld_old
+      F.ctxR (show 4 * j + 0x118 + 4 ≤ 0x918 by omega) (ea_off (sp := ⟨ctx, 0x918⟩) rfl sext_i32_0x118)
+      rfl) => s15 h15
+    kregx h15 (K.shl32imm_at h15.is r11 16 (slowOff w + 212) (h15.code C.shl_old)) => s16 h16
+    kregx h16 (K.or32rr_at h16.is r11 r12 (slowOff w + 215) (h16.code C.or_new)) => s17 h17
+    refine (Run.store32 h17 r14 0x118 r11 (slowOff w + 222) ⟨ctx, 0x918⟩ (4 * j + 0x118) C.remember F.ctxW
       (show 4 * j + 0x118 + 4 ≤ 0x918 by omega) (ea_off (sp := ⟨ctx, 0x918⟩) rfl sext_i32_0x118)
       (F.guessW j hj)
       (fun q hq => F.guessSep j hj _ (by simp only [List.length_cons, List.length_nil] at hq; omega))).mono ?_
-    intro s15 h15
-    exact Or.inr ⟨i, _, _, _, _, _, _, hi, hb, by dsimp only [searchRegs]; exact h15⟩
+    intro s18 h18
+    exact Or.inr ⟨i, _, _, _, _, _, _, hi, hb, by dsimp only [searchRegs]; exact h18⟩
 
 /-- The hit return from its first instruction. -/
 theorem fast_ret (F : FastFrame prof.feat X ctx lo n tab ext q)
@@ -1681,7 +2088,7 @@ theorem fast_hit (F : FastFrame prof.feat X ctx lo n tab ext q)
     (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (hsp : g.get rsp = Addr.add X.stack.base (lo + 40))
     {i : Nat} (hi : i < n) (hb : InEntry g (ext i)) {r11v r12v r14v : BitVec 64}
-    (h : Run X s ⟨Addr.add e (slowOff w + 195),
+    (h : Run X s ⟨Addr.add e (slowOff w + 222),
       searchRegs g (Addr.add X.stack.base lo) (g.get rax - (ext i).vmAddr) r11v r12v
         (Addr.add tab (32 * i)) r14v, mem, vec, cf, zf⟩ lo
       [g.get r14, g.get r13, g.get r12, g.get r10, g.get r11]) :
@@ -1689,17 +2096,17 @@ theorem fast_hit (F : FastFrame prof.feat X ctx lo n tab ext q)
   cases w with
   | false => exact (fast_ret F C hi hb (fun h => by cases h) h).mono fun _ h => Or.inr h
   | true =>
-    have hpre : ExecSteps prof 3 s (fun s' => ∃ r14v' cf', Run X s' ⟨Addr.add e (slowOff true + 207),
+    have hpre : ExecSteps prof 3 s (fun s' => ∃ r14v' cf', Run X s' ⟨Addr.add e (slowOff true + 234),
         searchRegs g (Addr.add X.stack.base lo) (g.get rax - (ext i).vmAddr) r11v r12v
           (Addr.add tab (32 * i)) r14v', mem, vec, cf', (ext i).flags &&& 3 == 1⟩ lo
         [g.get r14, g.get r13, g.get r12, g.get r10, g.get r11]) := by
       dsimp only [searchRegs] at h
-      kstep (Run.load32 h r14 r13 24 (slowOff true + 199) ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags (C.load_fl rfl)
+      kstep (Run.load32 h r14 r13 24 (slowOff true + 226) ⟨tab, 32 * n⟩ (32 * i + 24) (ext i).flags (C.load_fl rfl)
         F.table.read (show 32 * i + 24 + 4 ≤ 32 * n by omega)
         (ea_off (sp := ⟨tab, 32 * n⟩) rfl sext_i32_24) (F.table.load_flags h hi)) => s1 h1
-      kreg h1 (K.and32ri h1.is r14 3 (slowOff true + 203) (h1.code (C.and3 rfl))) => s2 h2
+      kreg h1 (K.and32ri h1.is r14 3 (slowOff true + 230) (h1.code (C.and3 rfl))) => s2 h2
       simp only [zext_trunc32, i32_bv_3] at h2
-      refine (Run.reg h2 (K.cmp32ri h2.is r14 1 (slowOff true + 207) (h2.code (C.cmp1 rfl))) rfl).mono ?_
+      refine (Run.reg h2 (K.cmp32ri h2.is r14 1 (slowOff true + 234) (h2.code (C.cmp1 rfl))) rfl).mono ?_
       intro s3 h3
       kit_norm at h3
       simp only [zext_trunc32, i32_bv_1] at h3

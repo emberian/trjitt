@@ -115,22 +115,36 @@ theorem holds_of_agree {vm1 vm2 : VmState} (h : CtxHolds env vm1 s) (hr : ∀ i,
 abbrev RegisterCall (ver : Version) (env : HostEnv) (sys : SyscallHandler) (s : ArmState) (g : HostSide) (t : ArmState) (g' : HostSide) : Prop :=
   AapcsReturn env s t ∧
     (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu s t ∧ g' = g) ∧
+    (∀ L m v width cu, LoadFaultEntry ver env L m v width cu s → LoadFaultResult ver env L m v width cu s t ∧ g' = g) ∧
     (∀ L vm hash, SyscallEntry ver env L vm hash s → g = .of vm → SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g') ∧
     (CanTake ver env s → env.exitCode t = 0)
 
 theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : ∀ {s : ArmState} {g : HostSide},
-    ((∃ L m vaddr width cu, FaultEntry ver env L m vaddr width cu s) ∨ (∃ L vm hash, SyscallEntry ver env L vm hash s ∧ g = .of vm)) → ∃ t g', RegisterCall ver env sys s g t g' := by
+    (((∃ L m vaddr width cu, FaultEntry ver env L m vaddr width cu s) ∨
+      (∃ L m vaddr width cu, LoadFaultEntry ver env L m vaddr width cu s)) ∨
+     (∃ L vm hash, SyscallEntry ver env L vm hash s ∧ g = .of vm)) → ∃ t g', RegisterCall ver env sys s g t g' := by
   intro s g h
-  -- a state is a fault or a syscall, not both
-  have split : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s →
+  -- a state is a store fault, a load fault, or a syscall
+  have splitFS : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s →
+      SyscallEntry ver env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
+  have splitFL : ∀ {L m v width cu L' m' v' width' cu'} {P : Prop}, FaultEntry ver env L m v width cu s →
+      LoadFaultEntry ver env L' m' v' width' cu' s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
+  have splitLS : ∀ {L m v width cu L' vm hash} {P : Prop}, LoadFaultEntry ver env L m v width cu s →
       SyscallEntry ver env L' vm hash s → P := fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
   by_cases hc : CanTake ver env s
   · obtain ⟨t, ht⟩ := id hc
     obtain ⟨_, _, _, _, _, he⟩ := ht.fault
-    exact ⟨t, g, ht.aapcs hw, fun _ _ _ _ _ he' => ⟨(ht.result hw he').1, rfl⟩, fun _ _ _ he' _ => split he he', fun _ => (ht.result hw he).2⟩
-  rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
-  · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_, fun _ _ _ he' _ => split he0 he', fun h => absurd h hc⟩
+    exact ⟨t, g, ht.aapcs hw, fun _ _ _ _ _ he' => ⟨(ht.result hw he').1, rfl⟩,
+      fun _ _ _ _ _ hl' => splitFL he hl', fun _ _ _ he' _ => splitFS he he', fun _ => (ht.result hw he).2⟩
+  rcases h with (⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, m0, v0, w0, cu0, hl0⟩) | ⟨L0, vm0, hash0, he0, hg⟩
+  · refine ⟨refuseState env s, g, refuse_aapcs hw he0.abi, fun L m v width cu he => ?_,
+      fun _ _ _ _ _ hl => splitFL he0 hl, fun _ _ _ he' _ => splitFS he0 he', fun h => absurd h hc⟩
     refine ⟨⟨(refuse_field64 hw _ (by decide)).trans he.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw he.mapped, fun h0 => ?_, fun _ => rfl⟩, rfl⟩
+    rw [refuse_exit hw] at h0
+    exact absurd h0 (by decide)
+  · refine ⟨refuseState env s, g, refuse_aapcs hw hl0.abi, fun _ _ _ _ _ he => splitFL he hl0,
+      fun L m v width cu hl => ?_, fun _ _ _ he' _ => splitLS hl0 he', fun h => absurd h hc⟩
+    refine ⟨⟨(refuse_field64 hw _ (by decide)).trans hl.cu, fun x _ h => refuse_mem hw s (.inl (by omega)), L, rfl, refuse_mapped hw hl.mapped, fun h0 => ?_, fun _ => ⟨rfl, rfl, rfl⟩⟩, rfl⟩
     rw [refuse_exit hw] at h0
     exact absurd h0 (by decide)
   · -- every guest this entry state may stand for gets the same answer
@@ -140,7 +154,8 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
       exact hsys.visible hash0 vm0 _ hr hcu
     cases ho : sys hash0 vm0 with
     | cont vm' =>
-      refine ⟨answerState env vm' 0 s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_,
+      refine ⟨answerState env vm' 0 s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => splitFS he he0,
+        fun _ _ _ _ _ hl => splitLS hl he0, fun L vm hash he hg' => ?_,
         fun h => absurd h hc⟩
       have hs := same he
       have hq := hsys.quiet hash vm
@@ -162,8 +177,8 @@ theorem registerCall_returns (hw : EnvWf env) (hsys : RegisterSyscalls sys) : �
           unfold HostSide.of
           rw [hq.2.1, hq.2.2]
     | halt c vm' =>
-      refine ⟨answerState env vm' c.toUInt32.toBitVec s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => split he he0,
-        fun L vm hash he _ => ?_, fun h => absurd h hc⟩
+      refine ⟨answerState env vm' c.toUInt32.toBitVec s, g, answer_aapcs hw he0.abi, fun _ _ _ _ _ he => splitFS he he0,
+        fun _ _ _ _ _ hl => splitLS hl he0, fun L vm hash he _ => ?_, fun h => absurd h hc⟩
       have hs := same he
       have hq := hsys.quiet hash vm
       rw [ho] at hs
@@ -193,8 +208,9 @@ def registerHost (ver : Version) (env : HostEnv) (hw : EnvWf env) (hsys : Regist
   canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestStoreOk m v width → CanTake ver env s
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
-  fault_live h he hok hs := h.2.2.2 (hs _ _ _ _ _ he hok)
-  sys_sound h he := h.2.2.1 _ _ _ he rfl
+  load_sound h he := h.2.2.1 _ _ _ _ _ he
+  fault_live h he hok hs := h.2.2.2.2 (hs _ _ _ _ _ he hok)
+  sys_sound h he := h.2.2.2.1 _ _ _ he rfl
   returns := registerCall_returns hw hsys
 
 /-- It keeps the promise the store slots ask for. -/

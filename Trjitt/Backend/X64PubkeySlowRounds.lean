@@ -48,13 +48,16 @@ variable {a : X64Arch} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL :
   {av : Nat → UInt32} {X Y : UInt64}
 
 /-- The host at the fault stub of word `j`, all earlier words loaded. -/
-def WordFault (a : X64Arch) (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout)
-    (L : X64Site) (top n : Nat) (st : PackedIrState) (ms : X64Arch.MachineState) (img : ByteArray)
-    (X Y : UInt64) (stub : Nat → Nat) (j : Nat) : Prop :=
+def WordFault (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (HL : HostLayout)
+    (L : X64Site) (top n : Nat) (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide)
+    (img : ByteArray) (X Y : UInt64) (stub : Nat → Nat) (j : Nat) : Prop :=
   (∀ i, i < j → st.vm.mem.loadWithCfg cfg .b8 (pkAddr X Y i) = some (pkWord st.vm.mem cfg X Y i)) ∧
   st.vm.mem.loadWithCfg cfg .b8 (pkAddr X Y j) = none ∧
-  ∃ (k : Nat) (mt : X64Arch.MachineState), StepN a.machine k ms mt ∧
-    MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64Boundary mt.1 st n ∧
+  ∃ (k : Nat) (mt : X64Arch.MachineState) (HL' : HostLayout),
+    StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+    HL'.flatPtr = HL.flatPtr ∧
+    MemInv ver cfg a.profile.feat env HL' L top st mt.1 ∧ X64Boundary mt.1 st n ∧
     X64At a.profile.feat env.code.base img (stub j) mt.1 ∧
     env.faultVaddr mt.1.proc.mm.mem = (pkAddr X Y j).toBitVec
 
@@ -64,7 +67,8 @@ theorem keep3 {g1 g2 g3 : Gprs} (h1 : Keep [rax, rcx, rdx] g1 g2) (h2 : Keep [ra
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hr ⊢
     exact hr.elim Or.inl fun h => Or.inr (Or.inl h))
 
-theorem rounds_run (hA : bA.toNat < 11) (hB : bB.toNat < 11)
+theorem rounds_run {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
+    {g : HostSide} (hA : bA.toNat < 11) (hB : bB.toNat < 11)
     (eA : ∀ k, k < 4 → guestAddr st bA (oA k) = pkAddr X Y (2 * k))
     (eB : ∀ k, k < 4 → guestAddr st bB (oB k) = pkAddr X Y (2 * k + 1))
     (T : ∀ j, j < 8 → Targets env cb offs tid tl (av j))
@@ -72,7 +76,7 @@ theorem rounds_run (hA : bA.toNat < 11) (hB : bB.toNat < 11)
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
     (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs b.bytes.size) ms.1)
-    (hT : LoadsAt a.profile ver cfg env (finalizeX64CodeBuf cb offs tid).1
+    (hT : LoadsAt a H cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
     ∀ k, k ≤ 4 → X64Ext (pkRounds b bA bB oA oB tl av k) cb →
       ((∀ i, i < 2 * k →
@@ -87,7 +91,7 @@ theorem rounds_run (hA : bA.toNat < 11) (hB : bB.toNat < 11)
             (fun i => pkWord st.vm.mem cfg X Y (2 * i + 1)) k ∧
           mt.1.cpu.rflags.zf = (pkAcc (fun i => pkWord st.vm.mem cfg X Y (2 * i))
             (fun i => pkWord st.vm.mem cfg X Y (2 * i + 1)) k == 0)) ∨
-      ∃ j, j < 2 * k ∧ WordFault a ver cfg env HL L top n st ms (finalizeX64CodeBuf cb offs tid).1 X Y
+      ∃ j, j < 2 * k ∧ WordFault a H cfg HL L top n st ms g (finalizeX64CodeBuf cb offs tid).1 X Y
         (fun j => x64RemapOff cb offs offs[(av j).toNat]!.toNat) j := by
   have hcb := wf.sizeLt
   intro k
@@ -123,26 +127,30 @@ theorem rounds_run (hA : bA.toNat < 11) (hB : bB.toNat < 11)
     · exact .inr ⟨j, by omega, F⟩
     -- the left word
     subst e1
-    obtain ⟨n1, m1, r1, i1, b1, v1, k1, h1⟩ := word_load hA i0 b0 w0 wf y1 (T (2 * k) (by omega)) a0 hT
+    have h1 := word_load (H := H) (g := g) hA i0 b0 w0 wf y1 (T (2 * k) (by omega)) a0 hT
     rw [eA k (by omega)] at h1
-    rcases h1 with ⟨v, hv, a1, p1, d1⟩ | ⟨hv, a1, f1⟩
+    rcases h1 with ⟨n1, m1, v, r1, i1, b1, v1, k1, hv, a1, p1, d1⟩ |
+      ⟨n1, m1, HL1, r1, hf1, i1, b1, hv, a1, f1⟩
     rotate_left
-    · exact .inr ⟨2 * k, by omega, old, hv, _, m1, r0.trans r1, i1, b1, a1, f1⟩
+    · exact .inr ⟨2 * k, by omega, old, hv, _, m1, HL1,
+        (X64Arch.stepN_oracle_of_machine a H g r0).trans r1, hf1, i1, b1, a1, f1⟩
     obtain ⟨hv', ev⟩ := pkWord_of hv
     subst e2
     obtain ⟨n2, m2, r2, i2, b2, a2, k2, u2, z2, o2⟩ := left_run i1 b1 w1 wf y2 a1 p1 d1
     -- the right word
     subst e3
-    obtain ⟨n3, m3, r3, i3, b3, v3, k3, h3⟩ := word_load hB i2 b2 w2 wf y3 (T (2 * k + 1) (by omega)) a2 hT
+    have h3 := word_load (H := H) (g := g) hB i2 b2 w2 wf y3 (T (2 * k + 1) (by omega)) a2 hT
     rw [eB k (by omega)] at h3
     have old1 : ∀ i, i < 2 * k + 1 → st.vm.mem.loadWithCfg cfg .b8 (pkAddr X Y i) =
         some (pkWord st.vm.mem cfg X Y i) := fun i hi => by
       rcases Nat.lt_succ_iff_lt_or_eq.mp hi with h | h
       · exact old i h
       · rw [h]; exact hv'
-    rcases h3 with ⟨w, hw', a3, p3, d3⟩ | ⟨hw', a3, f3⟩
+    rcases h3 with ⟨n3, m3, w, r3, i3, b3, v3, k3, hw', a3, p3, d3⟩ |
+      ⟨n3, m3, HL3, r3, hf3, i3, b3, hw', a3, f3⟩
     rotate_left
-    · exact .inr ⟨2 * k + 1, by omega, old1, hw', _, m3, ((r0.trans r1).trans r2).trans r3, i3, b3, a3,
+    · exact .inr ⟨2 * k + 1, by omega, old1, hw', _, m3, HL3,
+        (X64Arch.stepN_oracle_of_machine a H g ((r0.trans r1).trans r2)).trans r3, hf3, i3, b3, a3,
         f3⟩
     obtain ⟨hw'', ew⟩ := pkWord_of hw'
     have x5 : ∀ y, xmmLo m1.1 y = xmmLo m0.1 y := fun y => by unfold xmmLo; rw [v1]

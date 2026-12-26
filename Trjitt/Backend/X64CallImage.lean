@@ -57,30 +57,35 @@ theorem compiled_faultShared_items (h : DriverFits ir plan) :
 /-- **The memory routine and the syscall trampoline of every compiled program with syscalls**, and where its label is. -/
 theorem compiled_front (h : DriverFits ir plan) (hsys : plan.hasSyscalls = true) (hgap : plan.cfg.enableStackFrameGaps = false) :
     ItemsAt (compileX64 ir plan).code (land ir plan) (land ir plan (ir.numSlots + 8).toUInt32)
-        (X64MemRoutine.frontItems (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32) ∧
+        (X64MemRoutine.frontItems (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32
+          (ir.numSlots + 1).toUInt32) ∧
       TrampAt (compileX64 ir plan).code (land ir plan)
-        (land ir plan (ir.numSlots + 8).toUInt32 + 1247) (x64FrameBias ir plan.cfg)
+        (land ir plan (ir.numSlots + 8).toUInt32 + 1591) (x64FrameBias ir plan.cfg)
         (ir.numSlots + 18).toUInt32 (ir.numSlots + 0).toUInt32 := by
   rw [land_fixed h (by decide)]
   have L := compiled_syscallTramp h hsys
   unfold emitSyscallFront at L
   rw [hgap] at L
   have E := (X64MemRoutine.front_emits (sStore ir (drvInp plan)).cb (drvTargets ir (drvInp plan)).winExtLoad
-    (drvTargets ir (drvInp plan)).winExtStore).trans (trampoline_emits _ (drvTargets ir (drvInp plan)))
+    (drvTargets ir (drvInp plan)).winExtStore (drvTargets ir (drvInp plan)).translateLoad).trans
+    (trampoline_emits _ (drvTargets ir (drvInp plan)))
   have I := Emits.at_label h L E fun opc t hm => by
-    have hm' : t = (ir.numSlots + 18).toUInt32 ∨ t = (ir.numSlots + 0).toUInt32 ∨ t = (ir.numSlots + 10).toUInt32 ∨
-        t = (ir.numSlots + 11).toUInt32 := by
+    have hm' : t = (ir.numSlots + 18).toUInt32 ∨ t = (ir.numSlots + 0).toUInt32 ∨
+        t = (ir.numSlots + 10).toUInt32 ∨ t = (ir.numSlots + 11).toUInt32 ∨
+        t = (ir.numSlots + 1).toUInt32 := by
       rcases List.mem_append.mp hm with hm | hm
-      · rcases X64MemRoutine.front_callees _ _ _ _ hm with h1 | h1
+      · rcases X64MemRoutine.front_callees _ _ _ _ _ hm with h1 | h1 | h1
         · exact .inr (.inr (.inl h1))
-        · exact .inr (.inr (.inr h1))
+        · exact .inr (.inr (.inr (.inl h1)))
+        · exact .inr (.inr (.inr (.inr h1)))
       · simp only [trampItems, trEntry, trSync, trCall, trHint, trConsume, trResume, trReturn, trRefresh,
           trRefill, trNull, trAbort, List.mem_append, List.mem_cons, List.not_mem_nil, or_false,
           false_or, reduceCtorEq, Item.rel.injEq] at hm
         rcases hm with ⟨-, h1⟩ | ⟨-, h1⟩
         · exact .inl h1
         · exact .inr (.inl h1)
-    rcases hm' with rfl | rfl | rfl | rfl
+    rcases hm' with rfl | rfl | rfl | rfl | rfl
+    · exact (fixedId_lt h (by decide)).2
     · exact (fixedId_lt h (by decide)).2
     · exact (fixedId_lt h (by decide)).2
     · exact (fixedId_lt h (by decide)).2

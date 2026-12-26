@@ -394,6 +394,7 @@ theorem flags_shared (key : SharedStub) (tid : UInt32) (st : EmitState) :
   | singleton wr span => unfold emitSingleton; dsimp only; infer_instance
   | window slot wr span => unfold emitProbe; dsimp only; infer_instance
   | mem k deepest => dsimp only; infer_instance
+  | callx step maxD tv ns => dsimp only; infer_instance
 
 /-- **From behind a block to where the resolvers are emitted no flag goes down.** -/
 theorem flags_tail (ir : PackedIrProg) (inp : X64Stream.Input) {i : Nat} (hi : i ≤ inp.headers.size) :

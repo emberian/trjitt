@@ -1,6 +1,7 @@
 import Trjitt.Backend.Arm64DriverTables
 import Trjitt.Backend.Arm64OpSimDiv
 import Trjitt.Backend.Arm64SyscallHelper
+import Trjitt.Backend.Arm64LoadLazy
 
 /-!
 # The lookup helpers in the image
@@ -24,10 +25,18 @@ theorem fast_emitted (b : CodeBuf) (w : Bool) : emitArm64ExtFast b w = b.emitArm
   cases w <;> simp only [Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append, List.append_assoc, CodeBuf.emitArm64Words] <;> rfl
 
 theorem loadWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
-    emitSlowMemHelperToBuf b ver cfg false = b.emitArm64Words (loadHelperWords ver) := by
-  unfold emitSlowMemHelperToBuf loadHelperWords lookupWords guardWords probeWords rodataWords tableWords loopWords missWords leaveWords tailWords
-  simp only [hg, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false, List.cons_append, List.nil_append, List.append_assoc, CodeBuf.emitArm64Words]
-  cases ver.lowerRodataVaddr <;> rfl
+    emitSlowMemHelperToBuf b ver cfg false = b.emitArm64Words (lazyLoadHelperWords ver) := by
+  unfold emitSlowMemHelperToBuf lazyLoadHelperWords storeEnterWords guardWords loadLookupWords probeWords rodataWords
+    loadTableWords storeSearchWords loadEntryWords missWords storeLeaveWords lazyWords cowHeadWords loadSaveWords
+    restoreWords loadTailWords
+  cases hro : ver.lowerRodataVaddr <;>
+    simp only [hg, hro, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false, List.cons_append,
+      List.nil_append, List.append_assoc, CodeBuf.emitArm64Words, emitWords_append, tableFill_emitted _ ver cfg hg] <;>
+    (generalize tableFillWords ver = ws;
+     simp only [emitArm64Word_size, emitArm64Words_size, Nat.add_assoc, Nat.add_sub_add_left, Nat.reduceAdd,
+       Nat.reduceSub, Nat.reduceDiv];
+     rw [show (472 + (4 * ws.length + 8) - 36) / 4 = 111 + ws.length by omega];
+     rfl)
 
 theorem storeWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     emitSlowMemHelperToBuf b ver cfg true = b.emitArm64Words (storeHelperWords ver) := by
@@ -46,6 +55,7 @@ section
 variable {ir : PackedIrProg} {plan : MachPlan} (F : Fits ir plan) {base : BitVec 64} {s : ArmState}
 include F
 
+omit F in
 theorem Fits.helperAt {k : UInt32} {w : Bool} {ws : List (BitVec 32)} (h : AtWordOf ir plan (fidWord ir plan k) (fun b => (b.emitArm64Words (fastWords w)).emitArm64Words ws))
     (hl : CodeBuf.LoadedArm64 s base (image ir plan)) : HelperAt w base (fidWord ir plan k) s ws := by
   obtain ⟨b, w1, z, x⟩ := h
@@ -56,17 +66,17 @@ theorem Fits.helperAt {k : UInt32} {w : Bool} {ws : List (BitVec 32)} (h : AtWor
 
 /-- **The load helper is where slow loads call it.** -/
 theorem Fits.loadHelper (hg : plan.cfg.enableStackFrameGaps = false) (hl : CodeBuf.LoadedArm64 s base (image ir plan)) :
-    HelperAt false base (fidWord ir plan 8) s (loadHelperWords plan.version) := by
-  refine F.helperAt ?_ hl
+    HelperAt false base (fidWord ir plan 8) s (lazyLoadHelperWords plan.version) := by
+  refine Fits.helperAt ?_ hl
   obtain ⟨b, w, z, x⟩ := F.load.word F
   exact ⟨b, w, z, by
-    show CodeBufExtends ((b.emitArm64Words (fastWords false)).emitArm64Words (loadHelperWords plan.version)) _
+    show CodeBufExtends ((b.emitArm64Words (fastWords false)).emitArm64Words (lazyLoadHelperWords plan.version)) _
     rw [← fast_emitted, ← loadWords_emitted _ _ _ hg]; exact x⟩
 
 /-- **The store helper is where slow stores call it.** -/
 theorem Fits.storeHelper (hg : plan.cfg.enableStackFrameGaps = false) (hl : CodeBuf.LoadedArm64 s base (image ir plan)) :
     HelperAt true base (fidWord ir plan 9) s (storeHelperWords plan.version) := by
-  refine F.helperAt ?_ hl
+  refine Fits.helperAt ?_ hl
   obtain ⟨b, w, z, x⟩ := F.store.word F
   exact ⟨b, w, z, by
     show CodeBufExtends ((b.emitArm64Words (fastWords true)).emitArm64Words (storeHelperWords plan.version)) _

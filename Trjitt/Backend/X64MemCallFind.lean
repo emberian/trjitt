@@ -168,8 +168,8 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {H
   {J k kc hp top n l : Nat} {g : Gprs} {M : ZellicX86.Memory → VecRegs → Prop}
 
 set_option maxHeartbeats 800000 in
-/-- Cold path of `find .any` for `va >>> 32 == 4`: inline guess-table lookup into `HL.ext`. -/
-theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
+/-- Single 16-bit guess-way probe of `find .any` for `va >>> 32 == 4`. -/
+theorem find_any_way {va out : X64Reg} {store : Bool} {v : UInt64} {disp : Int32} {dOff lHere lMissWay : Nat}
     (R : FindRegs va out)
     (C : ImgCode prof s0 img env.code.base M)
     (hM_mem : ∀ {mem vec}, M mem vec → mem = s0.proc.mm.mem)
@@ -177,33 +177,35 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     (hp1 : hp + 24 ≤ env.stack.len)
     (hctx : rd64 s0.proc.mm.mem (Addr.add env.stack.base (hp + 16)) = env.ctx)
     (hn1 : 1 ≤ n) (hn2 : n < 2750) (htag : v.toNat / 2 ^ 32 = 4)
-    (hc : AsmAt img off L J kc (find va out .any store (Int32.ofNat n) l).2)
-    (hkc : kc + asmLen (find va out .any store (Int32.ofNat n) l).2 < 2 ^ 30)
-    (hlOut : L lOut < 2 ^ 30) (hlBack : L (l + 1) < 2 ^ 30)
-    (hcanOut : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L lOut)) = true)
+    (hd_sext : disp.toBitVec.signExtend 64 = BitVec.ofNat 64 dOff)
+    (hd_in : dOff = 0x118 ∨ dOff = 0x11A)
+    (hc : AsmAt img off L J kc (findExtWay va out store (Int32.ofNat n) disp lHere lMissWay (l + 1)))
+    (hkc : kc + asmLen (findExtWay va out store (Int32.ofNat n) disp lHere lMissWay (l + 1)) < 2 ^ 30)
+    (hlMiss : L lMissWay < 2 ^ 30) (hlBack : L (l + 1) < 2 ^ 30)
+    (hcanMiss : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L lMissWay)) = true)
     (hcanBack : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L (l + 1))) = true)
     (h0 : At s0 env.code.base M (J + kc) g s)
     (hva : g.get va = v.toBitVec) (hsp : g.get rsp = Addr.add env.stack.base hp) :
     ExecReach prof s (fun s' => ∃ g', Keep [rax, out] g g' ∧
       ((At s0 env.code.base M (J + L (l + 1)) g' s' ∧ WinPtr HL m v.toNat n store (g'.get out)) ∨
-       At s0 env.code.base M (J + L lOut) g' s')) := by
+       At s0 env.code.base M (J + L lMissWay) g' s')) := by
   have hlt_v : v.toNat < 5 * 2 ^ 32 := by omega
   have hsn : (Int32.ofNat n).toBitVec.signExtend 64 = BitVec.ofNat 64 n := sext_ofNat_small (by omega)
   have htb := table_bound (hm.owned_canon _ .table)
   have htabR : X86SpanPerm prof.feat s0 ⟨HL.extPtr, 32 * HL.count⟩ .read := hm.owned_read _ .table
   -- Unpack cold assembly sequence
-  dsimp only [find] at hc hkc
+  dsimp only [findExtWay] at hc hkc
   rw [asmAt_append, asmAt_append] at hc
   obtain ⟨⟨hpre, hmid⟩, htail⟩ := hc
-  have hlen_pre : kc + (asmLen ([.lbl l, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
+  have hlen_pre : kc + (asmLen ([.lbl lHere, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
       .ins (alu32ri32 .and out guessMask), .ins (add64rm out rsp 16),
-      .ins (mov32rm rax out ctxOffRegionGuess), .ins (mov64rm out rsp 16),
-      .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lOut,
+      .ins (movzx16rm rax out disp), .ins (mov64rm out rsp 16),
+      .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lMissWay,
       .ins (shift64imm .shl rax 5), .ins (add64rm rax out ctxOffExtRegionsPtr),
-      .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lOut,
-      .ins (alu64ri32 .add out (Int32.ofNat n)), .ins (cmp64rm out rax 8), .jcc .a lOut]) +
+      .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lMissWay,
+      .ins (alu64ri32 .add out (Int32.ofNat n)), .ins (cmp64rm out rax 8), .jcc .a lMissWay]) +
       asmLen (if store then [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3),
-        .ins (alu32ri32 .cmp out 1), .jcc .ne lOut, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
+        .ins (alu32ri32 .cmp out 1), .jcc .ne lMissWay, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
       else [.ins (alu64ri32 .sub out (Int32.ofNat n))]) +
       asmLen [.ins (add64rm out rax 16), .jmp (l + 1)]) < 2 ^ 30 := by
     simpa only [asmLen_append] using hkc
@@ -235,15 +237,19 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
       (by rw [k3 rsp R.rsp_not_mem, hsp]; exact addr_up (c := 16) (by decide +kernel) rfl) rfl
     rw [gprs_get_set_self, hctx, BitVec.add_comm, Nat.add_assoc] at st; exact st)) fun s4 h4 => ?_
   have k4 := keep_set k3 keep_mem_out (v := env.ctx + BitVec.ofNat 64 (4 * j))
-  -- Step 5: mov32rm rax out 0x118 -> idx < 2^32
-  let idx := (rd32 s0.proc.mm.mem (Addr.add env.ctxSpan.base (4 * j + 0x118))).toNat
-  have hidx32 : idx < 2 ^ 32 := BitVec.isLt _
+  -- Step 5: movzx16rm rax out disp -> idx < 2^16 < 2^32
+  let idxBv := ofBytesLE 16 (readBytes s0.proc.mm.mem (Addr.add env.ctxSpan.base (4 * j + dOff)) 2)
+  let idx := idxBv.toNat
+  have hidx32 : idx < 2 ^ 32 := Nat.lt_trans idxBv.isLt (by decide)
+  have hzext16 : idxBv.setWidth 64 = BitVec.ofNat 64 idx := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_setWidth, BitVec.toNat_ofNat]
   refine ExecReach.trans (ExecReach.of_steps (h4.reg fun mem _ cf zf is hM => by
     obtain rfl : mem = s0.proc.mm.mem := hM_mem hM
-    have st := K.mov32rm is rax out ctxOffRegionGuess _ env.ctxSpan (4 * j + 0x118) (C h4 c5)
-      (perm_of_at hM_mem h4 henv.ctx_read) (show 4 * j + 0x118 + 4 ≤ 0x918 by omega)
-      (by rw [gprs_get_set_self]; exact addr_up (c := 0x118) (by decide +kernel) rfl) rfl
-    rw [zext_ofNat, Nat.add_assoc] at st
+    have st := K.movzx16rm is rax out disp _ env.ctxSpan (4 * j + dOff) (C h4 c5)
+      (perm_of_at hM_mem h4 henv.ctx_read) (show 4 * j + dOff + 2 ≤ 0x918 by rcases hd_in with rfl | rfl <;> omega)
+      (by rw [gprs_get_set_self]; exact addr_up hd_sext rfl) rfl
+    rw [hzext16, Nat.add_assoc] at st
     exact st.mono fun _ h => ⟨cf, zf, h⟩)) fun s5 h5 => ?_
   have k5 := keep_set k4 keep_mem_ax (v := BitVec.ofNat 64 idx)
   -- Step 6: mov64rm out rsp 16 -> env.ctx
@@ -262,20 +268,20 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
       (env.ctx + BitVec.ofNat 64 (4 * j)) |>.set rax (BitVec.ofNat 64 idx) |>.set out env.ctx).get out = env.ctx :=
     gprs_get_set_self _ _ _
   have h6' : At s0 env.code.base M (J + (kc + 3 + 4 + (alu32ri32 .and out 2044).length + (add64rm out rsp 16).length +
-      (mov32rm rax out ctxOffRegionGuess).length + (mov64rm out rsp 16).length))
+      (movzx16rm rax out disp).length + (mov64rm out rsp 16).length))
       ((((g.set out v.toBitVec).set out (v.toBitVec >>> 11)).set out (BitVec.ofNat 64 (4 * j))).set out
         (env.ctx + BitVec.ofNat 64 (4 * j)) |>.set rax (BitVec.ofNat 64 idx) |>.set out env.ctx) s6 := h6
   generalize ((((g.set out v.toBitVec).set out (v.toBitVec >>> 11)).set out (BitVec.ofNat 64 (4 * j))).set out
       (env.ctx + BitVec.ofNat 64 (4 * j)) |>.set rax (BitVec.ofNat 64 idx) |>.set out env.ctx) = g6 at h6' k6 hax6 hout6
   clear h6; rename_i _
   have h6 := h6'; clear h6'
-  -- Step 7..8: cmp rax, [out + 0x110]; jae lOut
+  -- Step 7..8: cmp rax, [out + 0x110]; jae lMissWay
   have hk7_lt : kc + (mov64rr out va).length + (shift64imm .shr out guessShift).length +
       (alu32ri32 .and out guessMask).length + (add64rm out rsp 16).length +
-      (mov32rm rax out ctxOffRegionGuess).length + (mov64rm out rsp 16).length +
+      (movzx16rm rax out disp).length + (mov64rm out rsp 16).length +
       (cmp64rm rax out ctxOffExtRegionsCount).length + 6 < 2 ^ 30 := by
     simp only [asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len] at hlen_pre; omega
-  have t7 := at_jcc_step C h6 .ae lOut
+  have t7 := at_jcc_step C h6 .ae lMissWay
     (fun mem _ _ _ is hM => by
       obtain rfl : mem = s0.proc.mm.mem := hM_mem hM
       have st := K.cmp64rm is rax out ctxOffExtRegionsCount _ env.ctxSpan 0x110 (C h6 c7)
@@ -283,7 +289,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
         (by rw [hout6]; exact congrArg (env.ctx + ·) (by decide +kernel)) rfl
       rw [show rd64 s0.proc.mm.mem (Addr.add env.ctxSpan.base 0x110) = BitVec.ofNat 64 HL.count from hm.ext_count,
           hax6, Nat.add_assoc] at st
-      exact st) c8 hk7_lt hlOut hcanOut rfl
+      exact st) c8 hk7_lt hlMiss hcanMiss rfl
   refine ExecReach.trans (ExecReach.of_steps t7) fun s7 h7 => ?_
   by_cases hlt : idx < HL.count
   case neg =>
@@ -310,7 +316,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
         BitVec.add_comm, Nat.add_assoc] at st
     exact st)) fun s9 h9 => ?_
   have k9 := keep_set k8 keep_mem_ax (v := HL.extPtr + BitVec.ofNat 64 (32 * idx))
-  -- Step 11..13: mov out, va; sub out, [rax + 0]; jb lOut
+  -- Step 11..13: mov out, va; sub out, [rax + 0]; jb lMissWay
   refine ExecReach.trans (ExecReach.of_steps (h9.reg fun _ _ _ _ is _ => by
     have st := K.mov64rr is out va _ (C h9 c11) rfl
     rw [k9 va R.va_not_mem, hva, Nat.add_assoc] at st
@@ -326,12 +332,12 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
   have hext := hm.ext_at idx hlt
   have hk12_lt : kc + (mov64rr out va).length + (shift64imm .shr out guessShift).length +
       (alu32ri32 .and out guessMask).length + (add64rm out rsp 16).length +
-      (mov32rm rax out ctxOffRegionGuess).length + (mov64rm out rsp 16).length +
+      (movzx16rm rax out disp).length + (mov64rm out rsp 16).length +
       (cmp64rm rax out ctxOffExtRegionsCount).length + 6 +
       (shift64imm .shl rax 5).length + (add64rm rax out ctxOffExtRegionsPtr).length +
       (mov64rr out va).length + (sub64rm out rax 0).length + 6 < 2 ^ 30 := by
     simp only [asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len] at hlen_pre; omega
-  have t12 := at_jcc_step C h10 .b lOut
+  have t12 := at_jcc_step C h10 .b lMissWay
     (fun mem _ _ _ is hM => by
       obtain rfl : mem = s0.proc.mm.mem := hM_mem hM
       have st := K.sub64rm is out rax 0 _ ⟨HL.extPtr, 32 * HL.count⟩ (32 * idx) (C h10 c12)
@@ -339,7 +345,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
         (by rw [hax10]; exact addr_up (c := 0) (by decide +kernel) (Nat.add_zero _)) rfl
       rw [show rd64 s0.proc.mm.mem (Addr.add HL.extPtr (32 * idx)) = (HL.ext idx).vmAddr from hext.1,
           hout10, Nat.add_assoc] at st
-      exact st) c13 hk12_lt hlOut hcanOut rfl
+      exact st) c13 hk12_lt hlMiss hcanMiss rfl
   refine ExecReach.trans (ExecReach.of_steps t12) fun s11 h11 => ?_
   have k11 := keep_set k10 keep_mem_out (v := v.toBitVec - (HL.ext idx).vmAddr)
   by_cases hlo : v.toNat < (HL.ext idx).vmAddr.toNat
@@ -349,7 +355,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
   have hle : (HL.ext idx).vmAddr.toNat ≤ v.toNat := by omega
   have hcf11 : decide (v.toBitVec.toNat < (HL.ext idx).vmAddr.toNat) = false := decide_eq_false hlo
   simp only [cc_b_f hcf11, Bool.false_eq_true, ↓reduceIte] at h11
-  -- Step 14..16: add out, n; cmp out, [rax + 8]; ja lOut
+  -- Step 14..16: add out, n; cmp out, [rax + 8]; ja lMissWay
   refine ExecReach.trans (ExecReach.of_steps (h11.reg fun _ _ _ _ is _ => by
     have st := K.add64ri is out (Int32.ofNat n) _ (C h11 c14) rfl
     rw [gprs_get_set_self, hsn, Nat.add_assoc] at st; exact st.mono fun _ h => ⟨_, _, h⟩)) fun s12 h12 => ?_
@@ -364,7 +370,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
       (v.toBitVec - (HL.ext idx).vmAddr + BitVec.ofNat 64 n)) = g12 at h12 k12 hax12 hout12
   have hk15_lt : kc + (mov64rr out va).length + (shift64imm .shr out guessShift).length +
       (alu32ri32 .and out guessMask).length + (add64rm out rsp 16).length +
-      (mov32rm rax out ctxOffRegionGuess).length + (mov64rm out rsp 16).length +
+      (movzx16rm rax out disp).length + (mov64rm out rsp 16).length +
       (cmp64rm rax out ctxOffExtRegionsCount).length + 6 +
       (shift64imm .shl rax 5).length + (add64rm rax out ctxOffExtRegionsPtr).length +
       (mov64rr out va).length + (sub64rm out rax 0).length + 6 +
@@ -375,7 +381,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     have hsub : (v.toBitVec - (HL.ext idx).vmAddr).toNat = v.toNat - (HL.ext idx).vmAddr.toNat := by
       rw [BitVec.toNat_sub_of_le (BitVec.le_def.mpr hle)]; rfl
     rw [BitVec.toNat_add, hsub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
-  have t15 := at_jcc_step C h12 .a lOut
+  have t15 := at_jcc_step C h12 .a lMissWay
     (fun mem _ _ _ is hM => by
       obtain rfl : mem = s0.proc.mm.mem := hM_mem hM
       have st := K.cmp64rm is out rax 8 _ ⟨HL.extPtr, 32 * HL.count⟩ (32 * idx + 8) (C h12 c15)
@@ -384,7 +390,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
       have hlen_at : rd64 s0.proc.mm.mem (Addr.add HL.extPtr (32 * idx + 8)) = (HL.ext idx).len := by
         rw [← addr_add_add]; exact hext.2.1
       rw [hlen_at, hout12, Nat.add_assoc] at st
-      exact st) c16 hk15_lt hlOut hcanOut rfl
+      exact st) c16 hk15_lt hlMiss hcanMiss rfl
   refine ExecReach.trans (ExecReach.of_steps t15) fun s13 h13 => ?_
   by_cases hov : (HL.ext idx).len.toNat < v.toNat - (HL.ext idx).vmAddr.toNat + n
   · have hcf13 : decide ((v.toBitVec - (HL.ext idx).vmAddr + BitVec.ofNat 64 n).toNat < (HL.ext idx).len.toNat) = false := by
@@ -401,15 +407,15 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
   simp only [cc_a_f hbe, Bool.false_eq_true, ↓reduceIte] at h13
   have hfit : v.toNat - (HL.ext idx).vmAddr.toNat + n ≤ (HL.ext idx).len.toNat := by omega
   -- Helper for final 2 instructions: add out, [rax + 16]; jmp (l + 1)
-  let preAsm : List Asm := [.lbl l, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
+  let preAsm : List Asm := [.lbl lHere, .ins (mov64rr out va), .ins (shift64imm .shr out guessShift),
       .ins (alu32ri32 .and out guessMask), .ins (add64rm out rsp 16),
-      .ins (mov32rm rax out ctxOffRegionGuess), .ins (mov64rm out rsp 16),
-      .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lOut,
+      .ins (movzx16rm rax out disp), .ins (mov64rm out rsp 16),
+      .ins (cmp64rm rax out ctxOffExtRegionsCount), .jcc .ae lMissWay,
       .ins (shift64imm .shl rax 5), .ins (add64rm rax out ctxOffExtRegionsPtr),
-      .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lOut,
-      .ins (alu64ri32 .add out (Int32.ofNat n)), .ins (cmp64rm out rax 8), .jcc .a lOut]
+      .ins (mov64rr out va), .ins (sub64rm out rax 0), .jcc .b lMissWay,
+      .ins (alu64ri32 .add out (Int32.ofNat n)), .ins (cmp64rm out rax 8), .jcc .a lMissWay]
   let midAsm : List Asm := if store then [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3),
-      .ins (alu32ri32 .cmp out 1), .jcc .ne lOut, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
+      .ins (alu32ri32 .cmp out 1), .jcc .ne lMissWay, .ins (mov64rr out va), .ins (sub64rm out rax 0)]
       else [.ins (alu64ri32 .sub out (Int32.ofNat n))]
   change kc + (asmLen preAsm + asmLen midAsm + asmLen [.ins (add64rm out rax 16), .jmp (l + 1)]) < 2 ^ 30 at hlen_pre
   change AsmAt img off L J (kc + asmLen preAsm) midAsm at hmid
@@ -422,7 +428,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
       At s0 env.code.base M (J + (kc + asmLen preAsm + asmLen midAsm)) g14 s14 →
       ExecReach prof s14 (fun s' => ∃ g', Keep [rax, out] g g' ∧
         ((At s0 env.code.base M (J + L (l + 1)) g' s' ∧ WinPtr HL m v.toNat n store (g'.get out)) ∨
-         At s0 env.code.base M (J + L lOut) g' s')) := by
+         At s0 env.code.base M (J + L lMissWay) g' s')) := by
     intro s14 g14 k14 hax14 hout14 hfl h14
     rw [asmAt_cons_ins, asmAt_cons_jmp] at htail
     obtain ⟨ct1, ct2, -⟩ := htail
@@ -445,7 +451,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     exact ⟨_, k15, .inl ⟨h16, by rw [gprs_get_set_self]; exact winPtr_ext hlt hle hfit hfl⟩⟩
   have hpre_eq : kc + (mov64rr out va).length + (shift64imm .shr out guessShift).length +
       (alu32ri32 .and out guessMask).length + (add64rm out rsp 16).length +
-      (mov32rm rax out ctxOffRegionGuess).length + (mov64rm out rsp 16).length +
+      (movzx16rm rax out disp).length + (mov64rm out rsp 16).length +
       (cmp64rm rax out ctxOffExtRegionsCount).length + 6 +
       (shift64imm .shl rax 5).length + (add64rm rax out ctxOffExtRegionsPtr).length +
       (mov64rr out va).length + (sub64rm out rax 0).length + 6 +
@@ -468,7 +474,7 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
   | true =>
     have hmid' : AsmAt img off L J (kc + asmLen preAsm)
         [.ins (mov32rm out rax 24), .ins (alu32ri32 .and out 3), .ins (alu32ri32 .cmp out 1),
-         .jcc .ne lOut, .ins (mov64rr out va), .ins (sub64rm out rax 0)] := hmid
+         .jcc .ne lMissWay, .ins (mov64rr out va), .ins (sub64rm out rax 0)] := hmid
     rw [asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_jcc, asmAt_cons_ins, asmAt_cons_ins] at hmid'
     obtain ⟨cm1, cm2, cm3, cm4, cm5, cm6, -⟩ := hmid'
     refine ExecReach.trans (ExecReach.of_steps (h13.reg fun mem _ cf zf is hM => by
@@ -488,11 +494,11 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     have hkm_lt : kc + asmLen preAsm + (mov32rm out rax 24).length + (alu32ri32 .and out 3).length +
         (alu32ri32 .cmp out 1).length + 6 < 2 ^ 30 := by
       simp only [midAsm, ↓reduceIte, asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len] at hlen_pre ⊢; omega
-    have t15 := at_jcc_step C h15 .ne lOut
+    have t15 := at_jcc_step C h15 .ne lMissWay
       (fun _ _ _ _ is _ => by
         have st := step_cmp32ri is out 1 (C h15 cm3)
         rw [gprs_get_set_self, zext_trunc32, i32_bv_1, Nat.add_assoc] at st; exact st)
-      cm4 hkm_lt hlOut hcanOut rfl
+      cm4 hkm_lt hlMiss hcanMiss rfl
     refine ExecReach.trans (ExecReach.of_steps t15) fun s16 h16 => ?_
     by_cases hfl : (HL.ext idx).flags &&& 3 = 1
     case neg =>
@@ -522,6 +528,43 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     have hl5 : (mov64rr out va).length = 3 := rfl
     simp only [midAsm, ↓reduceIte, asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len, hl5]; omega
 
+/-- Cold 2-way path of `find .any` for `va >>> 32 == 4`: tries `row0` (`+0x118`) then `row1` (`+0x11A`). -/
+theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
+    (R : FindRegs va out)
+    (C : ImgCode prof s0 img env.code.base M)
+    (hM_mem : ∀ {mem vec}, M mem vec → mem = s0.proc.mm.mem)
+    (henv : EnvOk prof.feat env s0) (hm : GuestMapped ver prof.feat env HL m s0)
+    (hp1 : hp + 24 ≤ env.stack.len)
+    (hctx : rd64 s0.proc.mm.mem (Addr.add env.stack.base (hp + 16)) = env.ctx)
+    (hn1 : 1 ≤ n) (hn2 : n < 2750) (htag : v.toNat / 2 ^ 32 = 4)
+    (hc : AsmAt img off L J kc (find va out .any store (Int32.ofNat n) l).2)
+    (hkc : kc + asmLen (find va out .any store (Int32.ofNat n) l).2 < 2 ^ 30)
+    (hlWay1 : L (l + 20) = kc + asmLen (findExtWay va out store (Int32.ofNat n) ctxOffRegionGuess l (l + 20) (l + 1)))
+    (hlOut : L lOut < 2 ^ 30) (hlBack : L (l + 1) < 2 ^ 30)
+    (hcanWay1 : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L (l + 20))) = true)
+    (hcanOut : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L lOut)) = true)
+    (hcanBack : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L (l + 1))) = true)
+    (h0 : At s0 env.code.base M (J + kc) g s)
+    (hva : g.get va = v.toBitVec) (hsp : g.get rsp = Addr.add env.stack.base hp) :
+    ExecReach prof s (fun s' => ∃ g', Keep [rax, out] g g' ∧
+      ((At s0 env.code.base M (J + L (l + 1)) g' s' ∧ WinPtr HL m v.toNat n store (g'.get out)) ∨
+       At s0 env.code.base M (J + L lOut) g' s')) := by
+  dsimp only [find] at hc hkc
+  rw [asmLen_append] at hkc
+  rw [asmAt_append] at hc
+  obtain ⟨hw0, hw1⟩ := hc
+  refine ExecReach.trans (find_any_way R C hM_mem henv hm hp1 hctx hn1 hn2 htag
+    (dOff := 0x118) (by decide +kernel) (.inl rfl) hw0 (by omega)
+    (by rw [hlWay1]; omega) hlBack hcanWay1 hcanBack h0 hva hsp) fun s1 ⟨g1, k1, h1⟩ => ?_
+  rcases h1 with hhit | hmiss0
+  · exact ExecReach.refl ⟨g1, k1, .inl hhit⟩
+  rw [hlWay1] at hmiss0
+  refine (find_any_way R C hM_mem henv hm hp1 hctx hn1 hn2 htag
+    (dOff := 0x11A) (by decide +kernel) (.inr rfl) hw1 (by omega)
+    hlOut hlBack hcanOut hcanBack hmiss0
+    (by rw [k1 va R.va_not_mem, hva]) (by rw [k1 rsp R.rsp_not_mem, hsp])).mono fun s2 ⟨g2, k2, h2⟩ => ?_
+  exact ⟨g2, k1.trans k2, h2⟩
+
 /-! ## 4. Unified `find_run` for `.frame`, `.region i`, and `.any` -/
 
 set_option maxHeartbeats 800000 in
@@ -543,10 +586,12 @@ theorem find_run {va out : X64Reg} {sd : Side} {store : Bool} {v : UInt64}
     (hk1 : k + asmLen (find va out sd store (Int32.ofNat n) l).1 < 2 ^ 30)
     (hk2 : sd = .any → kc + asmLen (find va out sd store (Int32.ofNat n) l).2 < 2 ^ 30)
     (hlCold : sd = .any → L l = kc)
+    (hlWay1 : sd = .any → L (l + 20) = kc + asmLen (findExtWay va out store (Int32.ofNat n) ctxOffRegionGuess l (l + 20) (l + 1)))
     (hlBack : sd = .any → L (l + 1) = k + asmLen (find va out sd store (Int32.ofNat n) l).1)
     (hlOut : L lOut < 2 ^ 30)
     (hcanOut : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L lOut)) = true)
     (hcanCold : sd = .any → Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + kc)) = true)
+    (hcanWay1 : sd = .any → Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L (l + 20))) = true)
     (hcanBack : sd = .any → Addr.canonical prof.feat.la57
       (Addr.add env.code.base (J + (k + asmLen (find va out sd store (Int32.ofNat n) l).1))) = true)
     (h0 : At s0 env.code.base M (J + k) g s)
@@ -712,8 +757,10 @@ theorem find_run {va out : X64Reg} {sd : Side} {store : Bool} {v : UInt64}
     have hc2' := hc2 rfl
     have hk2' := hk2 rfl
     have hlCold' := hlCold rfl
+    have hlWay1' := hlWay1 rfl
     have hlBack' := hlBack rfl
     have hcanCold' := hcanCold rfl
+    have hcanWay1' := hcanWay1 rfl
     have hcanBack' := hcanBack rfl
     dsimp only [find] at hc1 hc2' hk1 hk2' hlBack' hcanBack' ⊢
     rw [asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_jcc, asmAt_cons_jcc,
@@ -785,8 +832,8 @@ theorem find_run {va out : X64Reg} {sd : Side} {store : Bool} {v : UInt64}
       refine ExecReach.trans (ExecReach.of_steps hje) fun s5 is5 => ?_
       have h5 : At s0 env.code.base M (J + kc) ((g.set out v.toBitVec).set out (BitVec.ofNat 64 (v.toNat / 2 ^ 32))) s5 := by
         rw [← hlCold']; exact ⟨mem2, vec2, _, _, is5, hM2⟩
-      refine (find_any_cold R C hM_mem henv hm (by omega) hctx hn1 hn2 heq4 hc2' hk2' hlOut
-        (by rw [hlBack']; exact hk1) hcanOut (by rw [hlBack']; exact hcanBack') h5
+      refine (find_any_cold R C hM_mem henv hm (by omega) hctx hn1 hn2 heq4 hc2' hk2' hlWay1' hlOut
+        (by rw [hlBack']; exact hk1) hcanWay1' hcanOut (by rw [hlBack']; exact hcanBack') h5
         (by rw [k2 va R.va_not_mem, hva]) (by rw [k2 rsp R.rsp_not_mem, hsp])).mono ?_
       rintro s' ⟨g', kg', hres⟩
       rw [hlBack'] at hres

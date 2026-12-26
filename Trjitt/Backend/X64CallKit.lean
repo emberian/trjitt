@@ -1141,6 +1141,28 @@ theorem CS.aluJcc (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {g'
     exact (K.jcc32_fall is1 cc _ _ (h1.code z hc) hcc (by simpa using hv) rfl).mono
       fun _ h' => ⟨_, _, _, _, h', fr, hF⟩
 
+/-- An instruction that sets flags and possibly one register, then `jcc +n`. -/
+theorem CS.aluJcc8 (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) {g' : Gprs}
+    (bs : List Byte) (cc : X64Cond) (n : Nat) (x y : Bool) (hcc : ccTracked cc = true) (hn : n < 128)
+    (ht : k + bs.length + 2 + n < img.size)
+    (hst : ∀ mem vec cf zf,
+      Is s0.cpu.pkru s0.cpu.rflags.df s ⟨a.codeBase.add k, g, mem, vec, cf, zf⟩ →
+      ExecSteps prof 1 s (fun s' => Is s0.cpu.pkru s0.cpu.rflags.df s'
+        ⟨a.codeBase.add (k + bs.length), g', mem, vec, x, y⟩))
+    (hc : CodeBuf.SliceAt img (k + bs.length) ((jccRel8 cc (Int8.ofInt (n : Int))).map byteToU8)) :
+    ExecSteps prof 2 s
+      (CS a lo hi c s0 (if ccVal cc x y then k + bs.length + 2 + n else k + bs.length + 2) g' F) := by
+  obtain ⟨mem, vec, cf, zf, is, fr, hF⟩ := h
+  refine ExecSteps.step (hst mem vec cf zf is) fun s1 is1 => ?_
+  have h1 : CS a lo hi c s0 (k + bs.length) g' F s1 := ⟨mem, vec, x, y, is1, fr, hF⟩
+  by_cases hv : ccVal cc x y = true
+  · rw [ite_eq_left hv]
+    exact (K.jcc8_taken is1 cc _ _ _ (h1.code z hc) hcc hv (rel8_exact _ _ n hn)
+      (code_canon z ht) rfl).mono fun _ h' => ⟨_, _, _, _, h', fr, hF⟩
+  · rw [ite_eq_right hv]
+    exact (K.jcc8_fall is1 cc _ _ (h1.code z hc) hcc (by simpa using hv) rfl).mono
+      fun _ h' => ⟨_, _, _, _, h', fr, hF⟩
+
 /-- `cmp r32, imm; jb +n`. -/
 theorem CS.cmpJb8 (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r : X64Reg)
     (imm : Int32) (n : Nat) (hn : n < 128)

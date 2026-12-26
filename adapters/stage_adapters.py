@@ -679,21 +679,28 @@ const REGION_GUESS_COUNT: usize = 512;
 /// Pages of each entry that are filled in; native code finds the others when it first gets there.
 const REGION_GUESS_SEED: u64 = 2;
 
-/// As `trjitt_host_guess_regions`: where entries share a page, the one that starts there first is kept.
+/// As `trjitt_host_guess_regions`: packs two 16-bit indices `(row1 << 16) | row0` per 8 KiB page
+/// purely write-only so `MaybeUninit` never reads uninitialized slots.
 fn guess_regions(
     guess: &mut std::mem::MaybeUninit<[u32; REGION_GUESS_COUNT]>,
     table: &[TrjittExtRegion],
 ) {
     let guess = guess.as_mut_ptr().cast::<u32>();
+    let mut prev_slot = usize::MAX;
+    let mut prev_row: u32 = 0xFFFF;
     for (i, r) in table.iter().enumerate().rev() {
-        if r.len == 0 {
+        if r.len == 0 || i >= 65536 {
             continue;
         }
         let first = r.vm_addr >> REGION_GUESS_SHIFT;
         let last = (r.vm_addr + r.len - 1) >> REGION_GUESS_SHIFT;
-        for page in first..=last.min(first + REGION_GUESS_SEED - 1) {
+        for page in (first..=last.min(first + REGION_GUESS_SEED - 1)).rev() {
+            let slot = page as usize % REGION_GUESS_COUNT;
+            let hi = if slot == prev_slot { prev_row } else { 0xFFFF };
             // SAFETY: the index is below the length of the array.
-            unsafe { guess.add(page as usize % REGION_GUESS_COUNT).write(i as u32) };
+            unsafe { guess.add(slot).write((hi << 16) | (i as u32)) };
+            prev_slot = slot;
+            prev_row = i as u32;
         }
     }
 }

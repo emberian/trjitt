@@ -63,7 +63,7 @@ def emitArm64GuessTry (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let b := b.emitArm64Word (encodeLdp64Signed xTmp3 30#5 xCtx 33#7)                -- `table, count`
   let b := b.emitArm64Word (encodeUbfx64 xCallDepth xTmp1 13 9)                    -- page
   let b := b.emitArm64Word (encodeAddReg64 xCallDepth xCtx xCallDepth 0#2 2#6)
-  let b := b.emitArm64Word (encodeLdr32 xCallDepth xCallDepth 70#12)               -- `region_guess`
+  let b := b.emitArm64Word (encodeLdrh xCallDepth xCallDepth 140#12)               -- `region_guess` `row0` (`+0x118`)
   let b := b.emitArm64Word (encodeCmpReg64 xCallDepth 30#5)
   let b := b.emitArm64Word (encodeBcond Cond.cs (to 8))
   let b := b.emitArm64Word (encodeAddReg64 xTmp3 xTmp3 xCallDepth 0#2 5#6)
@@ -91,9 +91,9 @@ def emitArm64GuessTry (b : CodeBuf) (writable : Bool) : CodeBuf :=
     (emitArm64GuessTry b writable).bytes.size = b.bytes.size + 4 * measureArm64GuessTryWords writable := by
   cases writable <;> simp [emitArm64GuessTry, measureArm64GuessTryWords]
 
-/-- Exact word count of `emitArm64ExtSearch` (`53` load / `61` store). -/
+/-- Exact word count of `emitArm64ExtSearch` (`57` load / `65` store). -/
 @[inline] def measureArm64ExtSearchWords (writable : Bool) : Nat :=
-  53 + (if writable then 8 else 0)
+  57 + (if writable then 8 else 0)
 
 /-- The lookup in the region table, in front of a region lookup helper (`emitSlowMemHelperToBuf` or
     `emitArm64ResolveWindowExtHelper`), as `X64EmitOps.emitX64ExtFast`: resolves an access that lies
@@ -110,7 +110,7 @@ def emitArm64GuessTry (b : CodeBuf) (writable : Bool) : CodeBuf :=
       as at entry. Clobbers only `xTmp3` and flags. -/
 def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let srchIdx : Nat := 23 + (if writable then 4 else 0)
-  let hitIdx : Nat := srchIdx + 23
+  let hitIdx : Nat := srchIdx + 27
   let outIdx : Nat := hitIdx + (if writable then 4 else 0) + 5
   let to := fun (tgt idx : Nat) => BitVec.ofInt 19 ((tgt : Int) - (idx : Int))
   let b := b.emitArm64Word (encodeLdr64 xTmp3 xCtx 34#12)                          -- `count`
@@ -122,10 +122,10 @@ def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let b := b.emitArm64Word (encodeCmpReg64 xTmp1 xCallDepth)                       -- below `table[0]`
   let b := b.emitArm64Word (encodeBcond Cond.cc (to (outIdx + 1) 7))
   let b := b.emitArm64Word (encodeStp64Signed xWin0 xWin1 31#5 2#7)
-  -- Guessed entry (idx 9..22, store 9..26)
+  -- Secondary guessed entry `row1` (high 16 bits, idx 9..22, store 9..26)
   let b := b.emitArm64Word (encodeUbfx64 xCallDepth xTmp1 13 9)                    -- page
   let b := b.emitArm64Word (encodeAddReg64 xCallDepth xCtx xCallDepth 0#2 2#6)
-  let b := b.emitArm64Word (encodeLdr32 xCallDepth xCallDepth 70#12)               -- `region_guess`
+  let b := b.emitArm64Word (encodeLdrh xCallDepth xCallDepth 141#12)               -- `region_guess` `row1` (`+0x11A`)
   let b := b.emitArm64Word (encodeLdr64 xFrameTop xCtx 34#12)
   let b := b.emitArm64Word (encodeCmpReg64 xCallDepth xFrameTop)
   let b := b.emitArm64Word (encodeBcond Cond.cs (to srchIdx 14))
@@ -157,7 +157,7 @@ def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let b := b.emitArm64Word (encodeCmpReg64 xTmp1 xWin0)
   let b := b.emitArm64Word (encodeCsel64 xCallDepth xWin1 xCallDepth Cond.cs)
   let b := b.emitArm64Word (encodeB (BitVec.ofInt 26 (-9)))
-  -- Range check, then remember the index (idx 34..45)
+  -- Range check, then shift `old_row0` into `row1` and write `(old_row0 << 16) | found` when `found < 65536` (idx 34..49)
   let b := b.emitArm64Word (encodeAddReg64 xFrameTop xTmp3 xCallDepth 0#2 5#6)
   let b := b.emitArm64Word (encodeLdp64Signed xWin0 xWin1 xFrameTop 0#7)
   let b := b.emitArm64Word (encodeSubsReg64 xWin0 xTmp1 xWin0)
@@ -166,9 +166,13 @@ def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let b := b.emitArm64Word (encodeBcond Cond.cc (to outIdx (srchIdx + 16)))
   let b := b.emitArm64Word (encodeCmpReg64 xWin1 xTmp2)
   let b := b.emitArm64Word (encodeBcond Cond.cc (to outIdx (srchIdx + 18)))
+  let b := b.emitArm64Word (encodeLsrImm64 xTmp3 xCallDepth 16#6)
+  let b := b.emitArm64Word (encodeCbnz64 xTmp3 6#19)
   let b := b.emitArm64Word (encodeUbfx64 xWin1 xTmp1 13 9)
   let b := b.emitArm64Word (encodeAddReg64 xWin1 xCtx xWin1 0#2 2#6)
-  let b := b.emitArm64Word (encodeStr32 xCallDepth xWin1 70#12)
+  let b := b.emitArm64Word (encodeLdr32 xTmp3 xWin1 70#12)
+  let b := b.emitArm64Word (encodeAddReg64 xTmp3 xCallDepth xTmp3 0#2 16#6)
+  let b := b.emitArm64Word (encodeStr32 xTmp3 xWin1 70#12)
   let b := b.emitArm64Word (encodeMovReg64 xCallDepth xFrameTop)
   -- Hit: `xCallDepth = &entry`, `xWin0 = off`
   let b :=
@@ -997,3 +1001,227 @@ def emitArm64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
 #trjitt_verify_axioms emitArm64ColdMidEntry_size
 
 end Trjitt.Backend.Arm64ColdStepper
+
+namespace Trjitt.Backend.Arm64Emit
+
+open BitVec
+open Trjitt.Sbpf
+open Trjitt.Ir
+open Trjitt.Backend.Arm64IsaLemmas
+open Trjitt.Emit.Arm64Encoder
+open Trjitt.Tactics.FrameSpec
+
+/-- Exact closed-form word count of `emitSlowMemHelperToBuf`. -/
+@[inline] def measureSlowMemHelperWords (ver : Version) (cfg : AgaveConfig) (isStore : Bool) : Nat :=
+  let checkGap := cfg.enableStackFrameGaps && cfg.stackFrameSize == 4096
+  let stackProbeW := if checkGap then 17 else 10
+  let roProbeW    := if isStore then 0 else 10
+  let extLoopW    := if isStore then 33 else 26
+  9 + stackProbeW + 20 + roProbeW + extLoopW + 11 + 35 + measureArm64InitRegionTablesWords ver cfg
+
+/-- Emit shared slow-path memory lookup helper (`helperLoadSlow` / `helperStoreSlow`).
+    - Inputs: `xTmp1 = vaddr`, `xTmp2 = len` (`1/2/4/8`, or slice length `< 2^32` for loads).
+    - Outputs: on hit, `xTmp1 = hostPtr` (`!= 0`); on miss, `xTmp1 = 0`, `xTmp2 = faultKind` (`1/2/3`),
+      `xTmp3 = vaddr`. Preserves ALL guest regs, `xWin0`/`xWin1`, `xCallDepth`, `xFrameTop`, `xCu`!
+    - Supports all 4 standard regions, `v0` stack guard gaps (`fault_kind = 3`), `ext_regions`
+      (`+0x108` ptr, `+0x110` count, 32B/entry: `vm_addr, len, host_ptr, flags, region_index`),
+      `(isStore = false)` `TRJITT_EXT_REGION_LAZY_READ` (`1 << 3`) `FAULT_LOAD_AV` (`1`) host callbacks,
+      AND `(isStore = true)` `TRJITT_EXT_REGION_COW` (`1 << 1`) & `TRJITT_EXT_REGION_GROWABLE`
+      (`1 << 2`) `FAULT_STORE_AV` (`2`) host callbacks with `[roTbl, wrTbl]` table refresh and bounded retry! -/
+def emitSlowMemHelperToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (isStore : Bool) : CodeBuf :=
+  let checkGap := cfg.enableStackFrameGaps && cfg.stackFrameSize == 4096
+  let stackProbeW := if checkGap then 17 else 10
+  let inputProbeW := 10
+  let heapProbeW  := 10
+  let roProbeW    := if isStore then 0 else 10
+  let extLoopW    := if isStore then 33 else 26
+  let failW       := 6
+  let okW         := 4
+  let tailBeforeOk := 1 + failW
+  let toFailAvFromWrap := 1 + stackProbeW + inputProbeW + heapProbeW + roProbeW + extLoopW
+  let b0Pre := (((b.emitArm64Word (encodeStp64Pre xWin0 xWin1 31#5 (BitVec.ofInt 7 (-2))))
+                  |>.emitArm64Word (encodeStp64Pre xCallDepth xFrameTop 31#5 (BitVec.ofInt 7 (-2))))
+                  |>.emitArm64Word (encodeStp64Pre 21#5 22#5 31#5 (BitVec.ofInt 7 (-2))))
+                  |>.emitArm64Word (encodeMovz64 21#5 0#16 0#2)
+  let b0 := (b0Pre.emitArm64Word (encodeMovReg64 xWin0 xTmp1))   -- `xWin0 := vaddr`
+             |>.emitArm64Word (encodeMovReg64 xWin1 xTmp2)       -- `xWin1 := len`
+             -- 64-bit wrap guard: reject if `vaddr + (len - 1)` overflows 64 bits
+             |>.emitArm64Word (encodeSubImm64 xTmp3 xWin1 1#12)
+             |>.emitArm64Word (encodeAddsReg64 31#5 xWin0 xTmp3)
+             |>.emitArm64Word (encodeBcond Cond.cs (BitVec.ofInt 19 (Int.ofNat toFailAvFromWrap)))
+  let retryTopByteOff := b0.bytes.size
+  let (stPair, inPair, hpPair) : BitVec 7 × BitVec 7 × BitVec 7 :=
+    if isStore then (25#7, 29#7, 27#7) else (15#7, 19#7, 17#7)
+  let toOkFromStack := inputProbeW + heapProbeW + roProbeW + extLoopW + tailBeforeOk
+  let toOkFromInput := heapProbeW + roProbeW + extLoopW + tailBeforeOk
+  let toOkFromHeap  := roProbeW + extLoopW + tailBeforeOk
+  let toOkFromRo    := extLoopW + tailBeforeOk
+  let emitFixedProbe (bIn : CodeBuf) (regHi : BitVec 16) (pair7 : BitVec 7) (toOk : Nat) : CodeBuf :=
+    let b1 := bIn.emitArm64Word (encodeMovz64 xTmp1 regHi 2#2)
+    let b2 := b1.emitArm64Word (encodeSubsReg64 xTmp1 xWin0 xTmp1)
+    let b3 := b2.emitArm64Word (encodeBcond Cond.cc 8#19)
+    let b4 := b3.emitArm64Word (encodeLdp64Signed xTmp2 xTmp3 xCtx pair7)
+    let b5 := b4.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp1)
+    let b6 := b5.emitArm64Word (encodeBcond Cond.cc 5#19)
+    let b7 := b6.emitArm64Word (encodeCmpReg64 xTmp3 xWin1)
+    let b8 := b7.emitArm64Word (encodeBcond Cond.cc 3#19)
+    let b9 := b8.emitArm64Word (encodeAddReg64 xTmp1 xTmp2 xTmp1)
+    b9.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (toOk + 1))))
+  let s1 :=
+    let missSkip := if checkGap then 15 else 8
+    let ba := b0.emitArm64Word (encodeMovz64 xTmp1 2#16 2#2)
+    let bb := ba.emitArm64Word (encodeSubsReg64 xTmp1 xWin0 xTmp1)
+    let bc := bb.emitArm64Word (encodeBcond Cond.cc (BitVec.ofInt 19 (Int.ofNat missSkip)))
+    let bd := bc.emitArm64Word (encodeLdp64Signed xTmp2 xTmp3 xCtx stPair)
+    let be := bd.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp1)
+    let bf := be.emitArm64Word (encodeBcond Cond.cc (BitVec.ofInt 19 (Int.ofNat (missSkip - 3))))
+    let bg := bf.emitArm64Word (encodeCmpReg64 xTmp3 xWin1)
+    let bh := bg.emitArm64Word (encodeBcond Cond.cc (BitVec.ofInt 19 (Int.ofNat (missSkip - 5))))
+    let bi :=
+      if checkGap then
+        let g1 := bh.emitArm64Word (encodeSubImm64 xTmp3 xWin1 1#12)
+        let g2 := g1.emitArm64Word (encodeAddReg64 xTmp3 xTmp1 xTmp3)
+        let g3 := g2.emitArm64Word (encodeOrrReg64 xTmp3 xTmp3 xTmp1)
+        let g4 := g3.emitArm64Word (encodeUbfx64 xTmp3 xTmp3 12 1)
+        let g5 := g4.emitArm64Word (encodeCbz64 xTmp3 3#19)
+        let g6 := g5.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 faultKindStackGapAv.toNat) 0#2)
+        let skipToFail := 3 + inputProbeW + heapProbeW + roProbeW + extLoopW + 1
+        g6.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat skipToFail)))
+      else bh
+    let bj := bi.emitArm64Word (encodeAddReg64 xTmp1 xTmp2 xTmp1)
+    bj.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (toOkFromStack + 1))))
+  let s2 := emitFixedProbe s1 4#16 inPair toOkFromInput
+  let s3 := emitFixedProbe s2 3#16 hpPair toOkFromHeap
+  let s4 :=
+    if isStore then s3
+    else
+      let r0 :=
+        if ver.lowerRodataVaddr then s3.emitArm64Word (encodeMovz64 xTmp1 0#16 0#2)
+        else s3.emitArm64Word (encodeLdr64 xTmp1 xCtx 21#12)
+      let r1 := r0.emitArm64Word (encodeSubsReg64 xTmp1 xWin0 xTmp1)
+      let r2 := r1.emitArm64Word (encodeBcond Cond.cc 8#19)
+      let r3 := r2.emitArm64Word (encodeLdp64Signed xTmp2 xTmp3 xCtx 13#7)
+      let r4 := r3.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp1)
+      let r5 := r4.emitArm64Word (encodeBcond Cond.cc 5#19)
+      let r6 := r5.emitArm64Word (encodeCmpReg64 xTmp3 xWin1)
+      let r7 := r6.emitArm64Word (encodeBcond Cond.cc 3#19)
+      let r8 := r7.emitArm64Word (encodeAddReg64 xTmp1 xTmp2 xTmp1)
+      r8.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (toOkFromRo + 1))))
+  let okIdx  := extLoopW + tailBeforeOk -- 40 (store) / 33 (load)
+  let cbIdx  := okIdx + okW             -- 44 (store) / 37 (load)
+  let to := fun (tgt idx : Nat) => BitVec.ofInt 19 (Int.ofNat (tgt - idx))
+  -- Shared binary search (`idx 0..18`) locating the last entry at or below `vaddr`:
+  let e0  := s4.emitArm64Word (encodeLdp64Signed xCallDepth xFrameTop xCtx 33#7)               -- idx 0: entry, count
+  let e1  := e0.emitArm64Word (encodeCbz64 xFrameTop (to extLoopW 1))                          -- idx 1 -> failAv
+  let e2  := e1.emitArm64Word (encodeCmpImm64 xFrameTop 1#12)                                  -- idx 2
+  let e3  := e2.emitArm64Word (encodeBcond Cond.ls (to 12 3))                                  -- idx 3 -> 12
+  let e4  := e3.emitArm64Word (encodeUbfx64 xTmp2 xFrameTop 1 63)                              -- idx 4: half
+  let e5  := e4.emitArm64Word (encodeAddReg64 xTmp1 xCallDepth xTmp2 0#2 5#6)                  -- idx 5: middle entry
+  let e6  := e5.emitArm64Word (encodeSubReg64 xFrameTop xFrameTop xTmp2)                       -- idx 6
+  let e7  := e6.emitArm64Word (encodeLdr64 xTmp3 xTmp1 0#12)                                   -- idx 7: its `vm_addr`
+  let e8  := e7.emitArm64Word (encodeCmpReg64 xWin0 xTmp3)                                     -- idx 8
+  let e9  := e8.emitArm64Word (encodeCsel64 xCallDepth xTmp1 xCallDepth Cond.cs)               -- idx 9
+  let e10 := e9.emitArm64Word (encodeCmpImm64 xFrameTop 1#12)                                  -- idx 10
+  let e11 := e10.emitArm64Word (encodeBcond Cond.hi (BitVec.ofInt 19 (-7)))                    -- idx 11 -> 4
+  let pastIdx := if isStore then 29 else 22
+  let e12 := e11.emitArm64Word (encodeLdp64Signed xTmp2 xTmp3 xCallDepth 0#7)                  -- idx 12
+  let e13 := e12.emitArm64Word (encodeSubsReg64 xTmp1 xWin0 xTmp2)                             -- idx 13
+  let e14 := e13.emitArm64Word (encodeBcond Cond.cc (to extLoopW 14))                          -- idx 14: below table -> failAv
+  let e15 := e14.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp1)                             -- idx 15
+  let e16 := e15.emitArm64Word (encodeBcond Cond.cc (to pastIdx 16))                           -- idx 16 -> past
+  let e17 := e16.emitArm64Word (encodeCmpReg64 xTmp3 xWin1)                                    -- idx 17
+  let e18 := e17.emitArm64Word (encodeBcond Cond.cc (to pastIdx 18))                           -- idx 18 -> past
+  let eEnd :=
+    if !isStore then
+      -- In-bounds load hit (`idx 19..21`) + out-of-bounds `LAZY_READ` check (`idx 22..25`):
+      let l19 := e18.emitArm64Word (encodeLdr64 xTmp2 xCallDepth 2#12)                         -- idx 19
+      let l20 := l19.emitArm64Word (encodeAddReg64 xTmp1 xTmp2 xTmp1)                          -- idx 20
+      let l21 := l20.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (okIdx - 21))))        -- idx 21 -> ok (33)
+      let l22 := l21.emitArm64Word (encodeLdr32 xTmp3 xCallDepth 6#12)                         -- idx 22
+      let l23 := l22.emitArm64Word (encodeUbfx64 xTmp3 xTmp3 3 1)                              -- idx 23: (flags >> 3) & 1
+      let l24 := l23.emitArm64Word (encodeCbz64 xTmp3 (to extLoopW 24))                        -- idx 24 -> failAv (26)
+      l24.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (cbIdx - 25))))                   -- idx 25 -> lazy (37)
+    else
+      -- In-bounds store permission dispatch (`idx 19..25`) + hit (`26..28`) + past (`29..32`):
+      let e19 := e18.emitArm64Word (encodeLdr32 xTmp3 xCallDepth 6#12)                         -- idx 19
+      let e20 := e19.emitArm64Word (encodeUbfx64 xTmp3 xTmp3 0 2)                              -- idx 20: flags & 3
+      let e21 := e20.emitArm64Word (encodeCmpImm64 xTmp3 1#12)                                 -- idx 21: WRITABLE && !COW?
+      let e22 := e21.emitArm64Word (encodeBcond Cond.eq (to 26 22))                            -- idx 22 -> hit (26)
+      let e23 := e22.emitArm64Word (encodeCmpImm64 xTmp3 2#12)                                 -- idx 23: in-bounds COW?
+      let e24 := e23.emitArm64Word (encodeBcond Cond.eq (to cbIdx 24))                         -- idx 24 -> cow (44)
+      let e25 := e24.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (extLoopW - 25))))     -- idx 25 -> failAv (33)
+      let e26 := e25.emitArm64Word (encodeLdr64 xTmp2 xCallDepth 2#12)                         -- idx 26
+      let e27 := e26.emitArm64Word (encodeAddReg64 xTmp1 xTmp2 xTmp1)                          -- idx 27
+      let e28 := e27.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (okIdx - 28))))        -- idx 28 -> ok (40)
+      let e29 := e28.emitArm64Word (encodeLdr32 xTmp3 xCallDepth 6#12)                         -- idx 29
+      let e30 := e29.emitArm64Word (encodeUbfx64 xTmp3 xTmp3 1 2)                              -- idx 30: (flags >> 1) & 3
+      let e31 := e30.emitArm64Word (encodeCbz64 xTmp3 (to extLoopW 31))                        -- idx 31 -> failAv (33)
+      e31.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (cbIdx - 32))))                   -- idx 32 -> cow (44)
+  let fk := if isStore then faultKindStoreAv else faultKindLoadAv
+  -- `failAv` (1 word) + `fail` (6 words) + `ok` (4 words):
+  let failAvByteOff := eEnd.bytes.size
+  let f0 := eEnd.emitArm64Word (encodeMovz64 xTmp2 (BitVec.ofNat 16 fk.toNat) 0#2)
+  let f1 := f0.emitArm64Word (encodeMovz64 xTmp1 0#16 0#2)
+  let f2 := f1.emitArm64Word (encodeMovReg64 xTmp3 xWin0)
+  let f3 := f2.emitArm64Word (encodeLdp64Post 21#5 22#5 31#5 2#7)
+  let f4 := f3.emitArm64Word (encodeLdp64Post xCallDepth xFrameTop 31#5 2#7)
+  let f5 := f4.emitArm64Word (encodeLdp64Post xWin0 xWin1 31#5 2#7)
+  let f6 := f5.emitArm64Word (encodeRet 30#5)
+  let o1 := f6.emitArm64Word (encodeLdp64Post 21#5 22#5 31#5 2#7)
+  let o2 := o1.emitArm64Word (encodeLdp64Post xCallDepth xFrameTop 31#5 2#7)
+  let o3 := o2.emitArm64Word (encodeLdp64Post xWin0 xWin1 31#5 2#7)
+  let o4 := o3.emitArm64Word (encodeRet 30#5)
+  -- `lazy` / `cow`: bounded `FAULT_LOAD_AV` / `FAULT_STORE_AV` host callback + region-table refresh + retry!
+  let c0 := o4.emitArm64Word (encodeCmpImm64 21#5 2#12)
+  let toFailFromC0 : Int := -(((c0.bytes.size - failAvByteOff) / 4 : Nat) : Int)
+  let c1 := c0.emitArm64Word (encodeBcond Cond.cs (BitVec.ofInt 19 toFailFromC0))
+  let c2 := c1.emitArm64Word (encodeLdr64 xTmp2 xCtx 22#12) -- `ctx->syscall_trampoline` (`+0xB0`)
+  let toFailFromC2 : Int := -(((c2.bytes.size - failAvByteOff) / 4 : Nat) : Int)
+  let c3 := c2.emitArm64Word (encodeCbz64 xTmp2 (BitVec.ofInt 19 toFailFromC2))
+  let c4 := c3.emitArm64Word (encodeAddImm64 21#5 21#5 1#12)
+  let c5 := c4.emitArm64Word (encodeMovReg64 xCallDepth xWin0) -- `x19 := vaddr` (callee-saved!)
+  let c6 := c5.emitArm64Word (encodeMovReg64 xFrameTop xWin1)  -- `x20 := width` (callee-saved!)
+  let c7 := c6.emitArm64Word (encodeStr64 xCu xCtx 11#12)      -- `ctx->cu := xCu` (`+0x58`)
+  let c8 := c7.emitArm64Word (encodeStr64 xCallDepth xCtx 31#12) -- `ctx->fault_vaddr := vaddr` (`+0xF8`)
+  let c9 := c8.emitArm64Word (encodeStr32 xFrameTop xCtx 64#12)  -- `ctx->fault_len := width` (`+0x100`)
+  let c10 := c9.emitArm64Word (encodeMovz64 xTmp1 (BitVec.ofNat 16 fk.toNat) 0#2)
+  let c11 := c10.emitArm64Word (encodeStr32 xTmp1 xCtx 65#12)    -- `ctx->fault_kind` (`+0x104`)
+  let c12 := c11.emitArm64Word (encodeStr32 31#5 xCtx 24#12)     -- `ctx->exit_code := 0` (`+0x60`)
+  -- Spill `x0, x30` and `x1..x11` across C callback (`112` B = 16-byte aligned!)
+  let c13 := c12.emitArm64Word (encodeStp64Pre xCtx 30#5 31#5 (BitVec.ofInt 7 (-14)))
+  let c14 := c13.emitArm64Word (encodeStp64Signed (gprOf 0) (gprOf 1) 31#5 2#7)
+  let c15 := c14.emitArm64Word (encodeStp64Signed (gprOf 2) (gprOf 3) 31#5 4#7)
+  let c16 := c15.emitArm64Word (encodeStp64Signed (gprOf 4) (gprOf 5) 31#5 6#7)
+  let c17 := c16.emitArm64Word (encodeStp64Signed (gprOf 6) (gprOf 7) 31#5 8#7)
+  let c18 := c17.emitArm64Word (encodeStp64Signed (gprOf 8) (gprOf 9) 31#5 10#7)
+  let c19 := c18.emitArm64Word (encodeStr64 (gprOf 10) 31#5 12#12)
+  let c20 := c19.emitArm64Word (encodeBlr xTmp2)
+  let c21 := c20.emitArm64Word (encodeLdr64 (gprOf 10) 31#5 12#12)
+  let c22 := c21.emitArm64Word (encodeLdp64Signed (gprOf 8) (gprOf 9) 31#5 10#7)
+  let c23 := c22.emitArm64Word (encodeLdp64Signed (gprOf 6) (gprOf 7) 31#5 8#7)
+  let c24 := c23.emitArm64Word (encodeLdp64Signed (gprOf 4) (gprOf 5) 31#5 6#7)
+  let c25 := c24.emitArm64Word (encodeLdp64Signed (gprOf 2) (gprOf 3) 31#5 4#7)
+  let c26 := c25.emitArm64Word (encodeLdp64Signed (gprOf 0) (gprOf 1) 31#5 2#7)
+  let c27 := c26.emitArm64Word (encodeLdp64Post xCtx 30#5 31#5 14#7)
+  let c28 := c27.emitArm64Word (encodeLdr64 xCu xCtx 11#12)
+  let c29 := c28.emitArm64Word (encodeLdr32 xTmp1 xCtx 24#12)
+  let c30 := c29.emitArm64Word (encodeMovReg64 xWin0 xCallDepth) -- ensure `xWin0 == vaddr` if `failAv` taken
+  let toFailFromC30 : Int := -(((c30.bytes.size - failAvByteOff) / 4 : Nat) : Int)
+  let c31 := c30.emitArm64Word (encodeCbnz64 xTmp1 (BitVec.ofInt 19 toFailFromC30))
+  let c32 := emitArm64InitRegionTables c31 ver cfg arm64RoWinTblOff arm64WrWinTblOff
+  let c33 := (c32.emitArm64Word (encodeMovReg64 xWin0 xCallDepth))
+               |>.emitArm64Word (encodeMovReg64 xWin1 xFrameTop)
+  let toRetryDelta : Int := -(((c33.bytes.size - retryTopByteOff) / 4 : Nat) : Int)
+  c33.emitArm64Word (encodeB (BitVec.ofInt 26 toRetryDelta))
+
+@[simp] theorem emitSlowMemHelperToBuf_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
+    (isStore : Bool) :
+    (emitSlowMemHelperToBuf b ver cfg isStore).bytes.size =
+      b.bytes.size + 4 * measureSlowMemHelperWords ver cfg isStore := by
+  unfold emitSlowMemHelperToBuf measureSlowMemHelperWords
+  cases isStore <;> cases (cfg.enableStackFrameGaps && cfg.stackFrameSize == 4096) <;>
+    cases ver.lowerRodataVaddr <;> simp [emitArm64InitRegionTables_size] <;> omega
+
+#trjitt_verify_axioms emitSlowMemHelperToBuf_size
+
+end Trjitt.Backend.Arm64Emit

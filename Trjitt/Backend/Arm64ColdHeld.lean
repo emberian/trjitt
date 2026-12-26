@@ -1,4 +1,5 @@
 import Trjitt.Backend.Arm64ColdAlu32
+import Trjitt.Backend.Arm64LoadLazy
 
 /-!
 # What memory holds during an ARM64 cold run
@@ -112,6 +113,23 @@ theorem Held.quiet (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb)
   · have hb : (env.ctx + BitVec.ofNat 64 (8 * i)).toNat = env.ctx.toNat + 8 * i := add_toNat (by omega)
     rw [read_keep (by decide) (by omega) (fun x a b => out x (by omega) (by omega))]; exact h.regs i hi
 
+/-- **The load helper**: a lazy-read callback may have opened or refreshed regions. -/
+theorem Held.lazyLoaded {v : UInt64} {width : Nat} (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb)
+    (hx : r (.GPR xCtx) s = env.ctx) (hsp : r (.GPR 31#5) s = sp - 16#64)
+    (o : LazyLoadOut ver env HL m fb.toNat v width s t) :
+    ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Held ver env sp fb lr HL' m R E t ∧ ArmLoadOut HL' m v width (r (.GPR xTmp1) t) := by
+  obtain ⟨l1, l2, l3, l4⟩ := g.lines
+  have g1 := g.lo
+  have g2 := g.le
+  have g3 := g.hi
+  obtain ⟨ret, ready, _, HL', e, mp, tb, ans⟩ := o
+  have up : ∀ x : BitVec 64, sp.toNat - 16 ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < fb.toNat ∨ fb.toNat + 160 ≤ x.toNat) → t.mem x = s.mem x :=
+    fun x a b c => ret.above x (by rw [hsp, l4]; exact a) b c
+  refine ⟨HL', e, ⟨?_, fun i hi => ?_, ⟨mp, tb, ready⟩, fun x a b c => (up x (by omega) b c).trans (h.above x a b c)⟩, ans⟩
+  · rw [read_keep (by decide) (by omega) (fun x a b => up x (by omega) (by omega) (.inl (by omega)))]; exact h.link
+  · have hb : (env.ctx + BitVec.ofNat 64 (8 * i)).toNat = env.ctx.toNat + 8 * i := add_toNat (by omega)
+    rw [read_keep (by decide) (by omega) (fun x a b => ret.held hx x (by omega) (by omega))]; exact h.regs i hi
+
 /-- **The store helper**: the regions may have moved. -/
 theorem Held.stored {v : UInt64} {w : MemWidth} (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) (hx : r (.GPR xCtx) s = env.ctx) (hsp : r (.GPR 31#5) s = sp - 16#64)
     (o : StoreOut ver env HL m fb.toNat v w s t) : ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Held ver env sp fb lr HL' m R E t ∧ StoreAnswer HL' m v w t := by
@@ -150,6 +168,7 @@ theorem Held.image (h : Held ver env sp fb lr HL m R E t) : Arm64Call.ImageIn en
 
 #trjitt_verify_axioms Held.back
 #trjitt_verify_axioms Held.quiet
+#trjitt_verify_axioms Held.lazyLoaded
 #trjitt_verify_axioms Held.stored
 #trjitt_verify_axioms Held.wrote
 

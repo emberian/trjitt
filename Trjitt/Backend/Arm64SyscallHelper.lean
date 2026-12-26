@@ -69,7 +69,7 @@ theorem fill_length (ver : Version) (cfg : AgaveConfig) (hg : cfg.enableStackFra
     measureArm64InitRegionTablesWords ver cfg = (tableFillWords ver).length := by
   unfold measureArm64InitRegionTablesWords; rw [hg]; cases ver <;> rfl
 
-def syscallWords (ver : Version) (fixed : Bool) : List (BitVec 32) := Arm64MemRoutine.memWords fixed ++ helperWords ver fixed
+def syscallWords (ver : Version) (fixed : Bool) : List (BitVec 32) := Arm64MemRoutine.memWords ver fixed ++ helperWords ver fixed
 
 theorem emitWords_append (b : CodeBuf) (l l' : List (BitVec 32)) :
     b.emitArm64Words (l ++ l') = (b.emitArm64Words l).emitArm64Words l' := by
@@ -745,7 +745,7 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
     {vm : VmState} {hash : UInt32} (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s) (hl : CodeBuf.LoadedArm64 s base img)
     (hw : ∀ s : ArmState, CodeBuf.LoadedArm64 s base img → HasWords base j s (syscallWords ver fixed)) (hwf : EnvWf env) (hm : GuestMapped ver env L vm.mem s) (htab : RegionTables ver L vm.mem F s)
     (hrw : RegsWf vm) (htr : HostReady env s) (hx : r (.GPR xCtx) s = env.ctx) (hF : (r (.GPR 29#5) s).toNat = F)
-    (hlo : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
+    (hlo : env.stack.base.toNat + 160 ≤ (r (.GPR 31#5) s).toNat) (hSF : (r (.GPR 31#5) s).toNat ≤ F)
     (hhi : F + 160 ≤ env.stack.base.toNat + env.stack.len)
     (hregs : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.regs[k.val]!).toBitVec) (hcu : r (.GPR xCu) s = vm.cu.toBitVec) (h0 : 0 ≤ vm.cu.toInt)
     (hid : BitVec.setWidth 32 (r (.GPR xTmp1) s) = hash.toBitVec) :
@@ -755,10 +755,10 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
   unfold HostSpan.canonicalLa48 la48UserLimit at hsc
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
-  let S : Site := ⟨base, img, j, fixed, fun s h => (hw s h).append.1⟩
+  let S : Site := ⟨base, img, j, ver, fixed, fun s h => (hw s h).append.1⟩
   have al : Aligned (r (.GPR 31#5) s) 4 := by simpa only [CheckSPAlignment, read_gpr, BitVec.setWidth_eq] using hsp
   have o : At S 0 (Arm64Cold.here s) s := Arm64Cold.On.start herr ⟨hl, hpc⟩
-  have R : Ready ver env L vm.mem F (Arm64Cold.here s) s := ⟨hm, htab, hwf, hx, by
+  have R : Ready ver env L vm.mem F (Arm64Cold.here s) s := ⟨hm, htab, htr, hwf, hx, by
     show r (.GPR 29#5) s = _
     rw [← hF, BitVec.ofNat_toNat, BitVec.setWidth_eq], al, show env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧ _ from ⟨by omega, hSF, hhi⟩⟩
   -- the handler the routine is measured by
@@ -771,70 +771,51 @@ theorem syscallHelper (H : HostCallContract ver env sys) (base : BitVec 64) (img
   have arg : ∀ k : Fin 11, k.val.toUInt8.toNat = k.val := by decide
   have reg : ∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) s = (vm.getReg k.val.toUInt8).toBitVec := fun k => by
     rw [hregs k]; unfold VmState.getReg; rw [arg k]
-  obtain ⟨k1, u, run, out⟩ := mem_run (c := c) (vm := vm) (hash := hash) (F := F) o R rfl hlo hg (reg 1) (reg 2) (reg 3) (reg 4) hcu hid h0
-  have lift := stepN_oracle H (.of vm) run
-  rcases out with ⟨z', ou, sm, qu⟩ | ⟨leave, hmem, m', hh, A⟩
+  obtain ⟨k1, u, run, out⟩ := mem_run H (.of vm) rfl (c := c) (vm := vm) (hash := hash) (F := F) o R rfl hlo hg (reg 1) (reg 2) (reg 3) (reg 4) hcu hid h0
+  rcases out with ⟨⟨z', ou, sm⟩, ⟨L1, hflat1, hm1, htab1⟩, htr1, above1⟩ | ⟨leave, hmem, m', hh, A⟩
   · -- refused: the helper from the word behind the routine
-    have same : ∀ rn, rn ∉ ([14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) → r (.GPR rn) u = r (.GPR rn) s := fun rn h => (ou.gpr rn).trans (sm rn h)
-    have quiet : ∀ a : BitVec 64, ¬ ((r (.GPR 31#5) s).toNat - 48 ≤ a.toNat ∧ a.toNat < (r (.GPR 31#5) s).toNat) → ¬ Hint env.ctx a → u.mem a = s.mem a := fun a h1 h2 =>
-      (congrFun ou.mem a).trans (qu a h1 h2)
+    have same : ∀ rn, rn ∉ ([14#5, 15#5, 16#5, 17#5, 18#5] : List (BitVec 5)) → r (.GPR rn) u = r (.GPR rn) s := fun rn h => (ou.gpr rn).trans (sm rn h)
     have sp := same 31#5 (by decide)
     have wu := (hw u ou.at'.1).append.2
     rw [memWords_length] at wu
-    obtain ⟨k2, t, g', r2, T⟩ := trampolineHelper H base (j + 430) F fixed u (vm := vm) (hash := hash) ou.at'.2 ou.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf
-      (hm.frame (fun o ho a h1 h2 => quiet a (by have hd := (hm.owned_sep o ho).2; unfold HostSpan.disjoint at hd; omega)
-          (by have hd := (hm.owned_sep o ho).1; unfold HostSpan.disjoint HostEnv.ctxSpan at hd; dsimp only at hd; unfold Hint; omega))
-        (fun i hi => quiet _ (by rw [hwf.ctx_add (by omega)]; omega) (by unfold Hint; rw [hwf.ctx_add (by omega)]; omega)))
-      hrw (htr.congr hwf (fun x hx => by
-        have h1 := hwf.ready_apart hx
-        have h2 := hwf.ctx_code
-        unfold ReadyByte at hx
-        unfold HostSpan.disjoint HostEnv.ctxSpan at h2
-        dsimp only at h2
-        exact quiet x (by omega) (by unfold Hint; omega)))
-      (htab.congr (fun x h1 h2 => quiet x (by omega) (by unfold Hint; omega)))
+    obtain ⟨k2, t, g', r2, T⟩ := trampolineHelper (L := L1) H base (j + memEnd ver) F fixed u (vm := vm) (hash := hash)
+      ou.at'.2 ou.err (CheckSPAlignment_of_r_sp_eq sp hsp) wu hwf hm1 hrw htr1 htab1
       ((same _ (by decide)).trans hx) (by rw [same _ (by decide)]; exact hF) (by rw [sp]; omega) (by rw [sp]; exact hSF) hhi
       (fun k => (same _ (by revert k; decide)).trans (hregs k)) ((same _ (by decide)).trans hcu) (by rw [same _ (by decide)]; exact hid)
-    refine ⟨_, t, g', lift.trans r2, T.pc.trans (same _ (by decide)), T.err, loadedArm64_of_program_eq ou.at'.1 T.prog, T.sp.trans sp, fun rn hrn => (T.gpr rn hrn).trans (same rn ?_), T.done, T.ready,
-      fun x h1 h2 h3 => (T.above x (by rw [sp]; exact h1) h2 h3).trans (quiet x (by omega) (by unfold Hint; omega))⟩
+    have doneL : SysEnd ver env sys L vm hash F fixed t g' := by
+      have td := T.done; unfold SysEnd at td ⊢; rwa [hflat1] at td
+    refine ⟨_, t, g', run.trans r2, T.pc.trans (same _ (by decide)), T.err, loadedArm64_of_program_eq ou.at'.1 T.prog, T.sp.trans sp,
+      fun rn hrn => (T.gpr rn hrn).trans (same rn ?_), doneL, T.ready,
+      fun x h1 h2 h3 => (T.above x (by rw [sp]; exact h1) h2 h3).trans (above1 x h1 h2 h3)⟩
     revert hrn
     simp only [List.mem_cons, List.not_mem_nil, or_false]
     rintro (rfl | rfl | rfl | rfl) <;> decide
   · -- answered
     have ans : env.answers = true := hm.leave ((Arm64Walk.read_state _ _ _).trans leave)
     have hsys := hc ans hash hmem vm _ hh
-    have off : ∀ {x : BitVec 64}, ReadyByte env x → u.mem x = s.mem x := fun {x} hx => by
-      have h1 := hwf.ready_apart hx
-      have h2 := hwf.ctx_code
-      have h3 := fun sp ho => hm.ready_apart hx (sp := sp) ho
-      unfold ReadyByte at hx
-      unfold HostSpan.disjoint HostEnv.ctxSpan at h2
-      dsimp only at h2
-      exact A.mem x (by show ¬ ((r (.GPR 31#5) s).toNat - 48 ≤ x.toNat ∧ x.toNat < (r (.GPR 31#5) s).toNat); omega) (by unfold Hint; omega) h3
-    have stk : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → u.mem x = s.mem x := fun x h1 h2 =>
-      A.mem x (by show ¬ (_ ∧ x.toNat < (r (.GPR 31#5) s).toNat); omega) (by unfold Hint; omega) (fun sp ho => by have hd := (hm.owned_sep sp ho).2; unfold HostSpan.disjoint at hd; omega)
-    refine ⟨_, u, .of vm, lift, A.pc, A.err, A.loaded, A.gpr _ (by decide), fun rn hrn => A.gpr rn ?_, ?_, htr.congr hwf (fun x hx => off hx), fun x h1 h2 _ => stk x h1 h2⟩
+    obtain ⟨L1, hflat1, hm1, htab1⟩ := A.host
+    refine ⟨_, u, .of vm, run, A.pc, A.err, A.loaded, A.gpr _ (by decide), fun rn hrn => A.gpr rn ?_, ?_, A.ready, A.above⟩
     · revert hrn
       simp only [List.mem_cons, List.not_mem_nil, or_false]
       rintro (rfl | rfl | rfl | rfl) <;> decide
     · unfold SysEnd
       rw [hsys]
       have hz : 11 ≤ vm.regs.size := hrw
-      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L, A.mapped, rfl, (htab.congr (fun x h1 h2 => stk x (by omega) (by omega))).relayout rfl rfl A.layout, ?_⟩
+      refine ⟨A.code, ⟨fun k => ?_, A.cu.trans ?_⟩, rfl, L1, hm1, congrFun hflat1 .stack, htab1, ?_⟩
       · by_cases e : k = 0
         · subst e
           refine A.r0.trans ?_
           show _ = ((vm.regs.set! 0 0)[0]!).toBitVec
           rw [getElem!_pos _ 0 (by simp [Array.set!_eq_setIfInBounds]; omega)]
           simp [Array.set!_eq_setIfInBounds]
-        · have ne : ∀ k : Fin 11, k ≠ 0 → sbpfGpr k.val ∉ ([1#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5, 20#5] : List (BitVec 5)) := by decide
+        · have ne : ∀ k : Fin 11, k ≠ 0 → sbpfGpr k.val ∉ ([1#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5, 18#5, 20#5] : List (BitVec 5)) := by decide
           refine (A.gpr _ (ne k e)).trans ((hregs k).trans ?_)
           show _ = ((vm.regs.set! 0 0)[k.val]!).toBitVec
           rw [regs_zero _ (fun h => e (Fin.ext h))]
       · show r (.GPR xCu) s - 10#64 = (vm.cu - 10).toBitVec
         rw [hcu]; rfl
-      · refine A.top.trans ?_
-        show L.flatPtr .stack + (r (.GPR 11#5) s - _) - _ = L.flatPtr .stack + (((vm.regs.set! 0 0)[10]!).toBitVec - _) - _
+      · refine (congrArg (fun p => p + (r (.GPR 11#5) s - 0x200000000#64) - (if fixed then 4096#64 else 0#64)) (congrFun hflat1 .stack) ▸ A.top).trans ?_
+        show L1.flatPtr .stack + (r (.GPR 11#5) s - _) - _ = L1.flatPtr .stack + (((vm.regs.set! 0 0)[10]!).toBitVec - _) - _
         rw [regs_zero _ (by decide), show (vm.regs[10]!).toBitVec = r (.GPR 11#5) s from (hregs 10).symm]
 
 #trjitt_verify_axioms syscallWords_emitted

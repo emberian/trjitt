@@ -354,22 +354,29 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
   mem := hmem
   call s g t g' := AapcsReturn env s t ∧
     (∀ L m v width cu, FaultEntry ver env L m v width cu s → FaultResult ver env L m v width cu s t ∧ g' = g) ∧
+    (∀ L m v width cu, LoadFaultEntry ver env L m v width cu s → LoadFaultResult ver env L m v width cu s t ∧ g' = g) ∧
     (∀ L vm hash, SyscallEntry ver env L vm hash s → g = .of vm → SyscallResult ver env sys L vm hash t ∧ SideResult sys vm hash g') ∧
     (CanTake ver env s → env.exitCode t = 0)
   canServe s := ∀ L m v width cu, FaultEntry ver env L m v width cu s → GuestStoreOk m v width → CanTake ver env s
   aapcs h := h.1
   fault_sound h he := h.2.1 _ _ _ _ _ he
-  fault_live h he hok hs := h.2.2.2 (hs _ _ _ _ _ he hok)
-  sys_sound h he := h.2.2.1 _ _ _ he rfl
+  load_sound h he := h.2.2.1 _ _ _ _ _ he
+  fault_live h he hok hs := h.2.2.2.2 (hs _ _ _ _ _ he hok)
+  sys_sound h he := h.2.2.2.1 _ _ _ he rfl
   returns := by
     intro s g h
-    have split : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s → SyscallEntry ver env L' vm hash s → P :=
+    have splitFS : ∀ {L m v width cu L' vm hash} {P : Prop}, FaultEntry ver env L m v width cu s → SyscallEntry ver env L' vm hash s → P :=
       fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
-    rcases h with ⟨L0, m0, v0, w0, cu0, he0⟩ | ⟨L0, vm0, hash0, he0, hg⟩
-    · -- a store fault is served as for any other handler
-      obtain ⟨t, g', h1, h2, -, h4⟩ := registerCall_returns hwf defaultSyscallHandler_registerSyscalls (s := s) (g := g) (.inl ⟨L0, m0, v0, w0, cu0, he0⟩)
-      exact ⟨t, g', h1, h2, fun _ _ _ he _ => split he0 he, h4⟩
-    · have nofault : ¬ CanTake ver env s := fun ⟨_, h⟩ => let ⟨_, _, _, _, _, he⟩ := h.fault; split he he0
+    have splitLS : ∀ {L m v width cu L' vm hash} {P : Prop}, LoadFaultEntry ver env L m v width cu s → SyscallEntry ver env L' vm hash s → P :=
+      fun h1 h2 => absurd (h1.kind.symm.trans h2.kind) (by decide)
+    rcases h with hfl | ⟨L0, vm0, hash0, he0, hg⟩
+    · -- a store or load fault is served as for any other handler
+      obtain ⟨t, g', h1, h2, h3, -, h5⟩ := registerCall_returns hwf defaultSyscallHandler_registerSyscalls (s := s) (g := g) (.inl hfl)
+      refine ⟨t, g', h1, h2, h3, fun _ _ _ he _ => ?_, h5⟩
+      rcases hfl with ⟨_, _, _, _, _, he0⟩ | ⟨_, _, _, _, _, hl0⟩
+      · exact splitFS he0 he
+      · exact splitLS hl0 he
+    · have nofault : ¬ CanTake ver env s := fun ⟨_, h⟩ => let ⟨_, _, _, _, _, he⟩ := h.fault; splitFS he he0
       -- every guest this state may stand for gets the same answer
       have same : ∀ {L vm hash}, SyscallEntry ver env L vm hash s → g = .of vm →
           SameReply (sys hash0 vm0) (sys hash vm) ∧ L.flatPtr = L0.flatPtr ∧ L.opened = L0.opened := fun he hg' => by
@@ -383,7 +390,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
       | cont vm' =>
         rw [ho] at w0
         obtain ⟨t, L1, h1, h2, h3, h5, h5', h6⟩ := answer_exists hwf he0 (vm' := vm') w0 0
-        refine ⟨t, .of vm', h1, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_, fun h => absurd h nofault⟩
+        refine ⟨t, .of vm', h1, fun _ _ _ _ _ he => splitFS he he0, fun _ _ _ _ _ hl => splitLS hl he0, fun L vm hash he hg' => ?_, fun h => absurd h nofault⟩
         obtain ⟨hs, hp, ho'⟩ := same he hg'
         rw [ho] at hs
         cases hv : sys hash vm with
@@ -407,7 +414,7 @@ def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemoryS
         rw [ho] at w0
         obtain ⟨hne, w0⟩ := w0
         obtain ⟨t, L1, h1, h2, h3, h5, -, h6⟩ := answer_exists hwf he0 (vm' := vm') w0 c.toUInt32.toBitVec
-        refine ⟨t, g, h1, fun _ _ _ _ _ he => split he he0, fun L vm hash he hg' => ?_, fun h => absurd h nofault⟩
+        refine ⟨t, g, h1, fun _ _ _ _ _ he => splitFS he he0, fun _ _ _ _ _ hl => splitLS hl he0, fun L vm hash he hg' => ?_, fun h => absurd h nofault⟩
         obtain ⟨hs, -⟩ := same he hg'
         rw [ho] at hs
         cases hv : sys hash vm with

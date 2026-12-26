@@ -440,9 +440,9 @@ theorem sys_word (I : ColdImage arch H cfg img off n core pool tl ts epi mid dic
     in the placement the host left guest memory in. -/
 theorem sys_out (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc < 2 ^ 32)
     (hkeeps : SyscallKeeps sys) (hgap : cfg.enableStackFrameGaps = false) (hmem : a.answers = true → AnswersMem sys cfg)
-    (hcu : ¬ st.vm.cu ≤ 0) {tramp refresh l s' : UInt32} {hash : UInt32} {k : Nat}
+    (hcu : ¬ st.vm.cu ≤ 0) {tramp refresh l s' tl : UInt32} {hash : UInt32} {k : Nat}
     (h : AtSys arch ver cfg a img off n tramp vmE bias ret thunk st hash k s) (h21 : off (lid n 21) < img.size)
-    (FR : FrontAt arch.profile ver (oracleEnv a) img off (off tramp) bias refresh epi l s') (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
+    (FR : FrontAt arch H cfg img off (off tramp) bias refresh epi l s' tl) (hrf : off refresh < img.size) (hepi : off epi < img.size) {bR bE : CodeBuf}
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
     arch.OReachSide H s (.of st.vm) (fun t g => match sys hash (syscallVm st) with

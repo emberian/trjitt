@@ -284,11 +284,41 @@ theorem costs_chunks {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (span miss : UInt3
     · split <;> (simp only [emitX64SubSpanChunks]; exact Costs.mono inferInstance (by decide))
   exact .mk (by have := key.le; have := h.le; omega)
 
-attribute [local instance] costs_chunks
+/-- The span addition is one to three steps. -/
+theorem costs_addChunks {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (span : UInt32) [h : Costs b₀ b n] :
+    Costs b₀ (emitX64AddSpanChunks b (x64SpanSubChunks span)) (n + 96) := by
+  have key : Costs b (emitX64AddSpanChunks b (x64SpanSubChunks span)) 96 := by
+    unfold x64SpanSubChunks
+    dsimp only
+    split
+    · simp only [emitX64AddSpanChunks]; exact Costs.mono inferInstance (by decide)
+    · split <;> (simp only [emitX64AddSpanChunks]; exact Costs.mono inferInstance (by decide))
+  exact .mk (by have := key.le; have := h.le; omega)
+
+attribute [local instance] costs_chunks costs_addChunks
+
+theorem costs_calleeFrame (b : CodeBuf) (step : Int32) : Costs b (emitX64CalleeFrame step b) 288 := by
+  unfold emitX64CalleeFrame; dsimp only; exact Costs.mono inferInstance (by decide)
+
+theorem costs_lookup (b : CodeBuf) (r : X64Reg) (t : UInt32) : Costs b (lookupCallPc b r t) 256 := by
+  unfold lookupCallPc; dsimp only; exact Costs.mono inferInstance (by decide)
+
+theorem costs_targetCheck (b : CodeBuf) (ok : X64Cond) (t : UInt32) : Costs b (emitX64TargetCheck b ok t) 64 := by
+  unfold emitX64TargetCheck; dsimp only; exact Costs.mono inferInstance (by decide)
+
+theorem costs_callxStub (b : CodeBuf) (step maxD : Int32) (tv ns : UInt64) (t : FixedTargets) :
+    Costs b (emitX64CallxStub b step maxD tv ns t) 1024 := by
+  haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) [Costs b₀ b n], Costs b₀ (emitX64CalleeFrame step b) (n + 288) := by
+    intro b₀ n b h; exact h.step (costs_calleeFrame b step).le
+  haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (r : X64Reg) (t : UInt32) [Costs b₀ b n], Costs b₀ (lookupCallPc b r t) (n + 256) := by
+    intro b₀ n b r t h; exact h.step (costs_lookup b r t).le
+  haveI : ∀ {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (ok : X64Cond) (t : UInt32) [Costs b₀ b n], Costs b₀ (emitX64TargetCheck b ok t) (n + 64) := by
+    intro b₀ n b ok t h; exact h.step (costs_targetCheck b ok t).le
+  unfold emitX64CallxStub; dsimp only; exact Costs.mono inferInstance (by decide)
 
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :
-    Grown 1536 st (sharedNext key tid st) ∧ (sharedNext key tid st).coldRawPool = st.coldRawPool := by
+    Grown 1920 st (sharedNext key tid st) ∧ (sharedNext key tid st).coldRawPool = st.coldRawPool := by
   unfold sharedNext
   have hm : Grown 0 st (st.markTargetHere tid) ∧ (st.markTargetHere tid).coldRawPool = st.coldRawPool :=
     ⟨grown_mark st tid, (mark_tasks st tid).2.2.2.2.2⟩
@@ -299,17 +329,19 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
     unfold emitSingleton
     dsimp only
     exact (pooled (pooled (pooled hm (grown_alloc s)) (grown_alloc s.allocTarget.1)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
-      (pooled (grown_label _ _ _ (Costs.mono (m := 736) inferInstance (by decide)))
+      (pooled (grown_label _ _ _ (Costs.mono (m := 1280) inferInstance (by decide)))
         (grown_label _ _ _ (Costs.mono (m := 256) inferInstance (by decide)))))).imp (fun h => h.mono (by decide)) id
   | window slot wr span =>
     unfold emitProbe
     dsimp only
     exact (pooled (pooled hm (grown_alloc s)) (pooled (grown_codeP _ _ (Costs.mono (m := 384) inferInstance (by decide)))
-      (grown_label _ _ _ (Costs.mono (m := 768) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
+      (grown_label _ _ _ (Costs.mono (m := 1280) inferInstance (by decide))))).imp (fun h => h.mono (by decide)) id
   | mem k deepest =>
     exact (pooled hm (grown_codeP _ _
       ⟨X64MemCall.memCall_size_le s.cb k deepest s.targets.frameBias s.targets.winExtLoad s.targets.winExtStore
         (s.targets.directProFor k.callee.toNat)⟩)).imp (fun h => h.mono (by decide)) id
+  | callx step maxD tv ns =>
+    exact (pooled hm (grown_codeP _ _ (costs_callxStub s.cb step maxD tv ns s.targets))).imp (fun h => h.mono (by decide)) id
 
 local instance sameSize_patchI32 {x y : ByteArray} (k : Nat) (v : Int32) [h : SameSize x y] : SameSize x (CodeBuf.patchI32LE y k v) :=
   ⟨by unfold CodeBuf.patchI32LE; rw [CodeBuf.patchU32LE_size]; exact h.eq⟩

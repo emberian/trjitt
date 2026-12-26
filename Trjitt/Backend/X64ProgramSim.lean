@@ -1443,7 +1443,7 @@ theorem transfer_moves (X : Setting arch a ir plan fast H) {vm0 vmE : VmState} {
     rw [eMs] at hext htx hret he
     have hcr := X.live (runs_of_reach G.entry G.reach) hlt hop'
     rcases callReg_run (sys := sys) (H := H) h X.starts hcr.1 X.cfg_eq X.cov.canon.toMachPlanWf.numSlots_eq X.cov.wf (X.stepper hcr) X.abi X.room X.img hlast hop' hcu hlt hcold
-      hT hwb hext htx hret hL with ⟨code, vm, g1, g2⟩ | ⟨tgt, htn, g1, g2⟩
+      hwb hext htx hret hL with ⟨code, vm, g1, g2⟩ | ⟨tgt, htn, g1, g2⟩
     · exact fails_of_exec X g1 (stepPackedIr_slot_not_ok hcold (by rw [hop']; simp) (by rw [hop']; simp) g1) hL g2
     · obtain ⟨k, mt, r1, r2⟩ := of_execReach arch g2 m.1.2
       have G' : Guest ir plan fast sys vm0 vmE (PackedIrState.clearWins (calledVm ir st tgt) (!ir.isLeader tgt)) m.2 :=

@@ -734,6 +734,13 @@ instance appends_emitX64SubSpanChunks {P : UInt32 → Prop} {b₀ : CodeBuf} (ch
   | nil => exact h
   | cons c cs ih => unfold emitX64SubSpanChunks; exact ih _
 
+instance appends_emitX64AddSpanChunks {P : UInt32 → Prop} {b₀ : CodeBuf} (chunks : List Int32)
+    (b : CodeBuf) [h : Appends P b₀ b] :
+    Appends P b₀ (emitX64AddSpanChunks b chunks) := by
+  induction chunks generalizing b with
+  | nil => exact h
+  | cons c cs ih => unfold emitX64AddSpanChunks; exact ih _
+
 instance appends_emitX64PinFrame {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (idx : X64Reg)
     (bias : Nat) [Appends P b₀ b] : Appends P b₀ (emitX64PinFrame b idx bias) := by
   unfold emitX64PinFrame; infer_instance
@@ -755,8 +762,8 @@ instance appends_emitX64ExitPopRet {P : UInt32 → Prop} {b₀ : CodeBuf} (b : C
     [Appends P b₀ b] : Appends P b₀ (emitX64ExitPopRet b) := by
   unfold emitX64ExitPopRet; dsimp only; infer_instance
 
-instance appends_emitX64CalleeFrame {P : UInt32 → Prop} {b₀ : CodeBuf} (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
-    [Appends P b₀ b] : Appends P b₀ (emitX64CalleeFrame ver cfg b) := by
+instance appends_emitX64CalleeFrame {P : UInt32 → Prop} {b₀ : CodeBuf} (step : Int32) (b : CodeBuf)
+    [Appends P b₀ b] : Appends P b₀ (emitX64CalleeFrame step b) := by
   unfold emitX64CalleeFrame; dsimp only; infer_instance
 
 instance appends_emitX64InitRegionSlot {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)

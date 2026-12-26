@@ -152,7 +152,8 @@ theorem lone_call {c1 c2 : CodeBuf} {tid miss fault helper epi : UInt32} {wr : B
   have hr2 : ∀ r, r ≠ rsp → m2.1.cpu.gpr.get r = ms.1.cpu.gpr.get r := fun r hr => by
     rw [hg2]; exact gprs_get_set_ne _ (Ne.symm hr) _
   obtain ⟨k3, ⟨m3, g'⟩, run3, hend, hg⟩ := lone_run (H := H) (HL := HL) (wr := wr) (va := va) (Q := Q) rfl hE2
-    (by rw [show hi - 8 - 8 = hi - 16 by omega]; omega) (hI.serv.frame hpk2 hf2.check (fun _ => rfl) rfl) htr2 h0 himg hsz hl2 C hB.hlpIn hH
+    (by omega) (by rw [show hi - 8 - 8 = hi - 16 by omega]; omega)
+    (hI.serv.frame hpk2 hf2.check (fun _ => rfl) rfl) htr2 h0 himg hsz hl2 C hB.hlpIn hH
     (by rw [← hB.tidAt]; exact hrip2) ((hr2 _ (by decide)).trans hva) g m2.2
   subst hg
   refine ⟨_, m3, (X64Arch.stepN_oracle_of_machine a H _ run2).trans run3, ?_⟩
@@ -629,7 +630,7 @@ theorem minOff_eq (off : Int16) : sextInt64 (Int32.ofInt off.toInt).toInt = sext
 /-- **A lone load.** -/
 theorem sim_loneLoad {d : Fin 10} (hbase : base.toNat < 11) (G : LoneGuard gd w base off false)
     (P : LoneAt a H ir b bs cb offs ptid gd pc refund tid miss fault helper epi x)
-    (hT : LoadsAt a.profile ver ir.cfg env (finalizeX64CodeBuf cb offs ptid).1
+    (hT : LoadsAt a H ir.cfg (finalizeX64CodeBuf cb offs ptid).1
       (x64RemapOff cb offs offs[helper.toNat]!.toNat))
     (hop : ir.getSlot st.vm.pc = .fastWinLoad 0 w d.val.toUInt8 base off 0) (hv : PackedIrStateValid st)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)

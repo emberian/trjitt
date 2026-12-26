@@ -29,20 +29,8 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {H
 
 /-- The routine refused: it stands at the trampoline with every register but `rdx` as at entry. -/
 def Refused (env : HostEnv) (J : Nat) (s0 : State) (hp : Nat) (s' : State) : Prop :=
-  ∃ g' mem vec cf zf, Is s0.cpu.pkru s0.cpu.rflags.df s' ⟨Addr.add env.code.base (J + 1225), g', mem, vec, cf, zf⟩ ∧
+  ∃ g' mem vec cf zf, Is s0.cpu.pkru s0.cpu.rflags.df s' ⟨Addr.add env.code.base (J + 1569), g', mem, vec, cf, zf⟩ ∧
     Keep [rdx] s0.cpu.gpr g' ∧ MemFrame (FastW env hp) s0.proc.mm.mem mem
-
-theorem zmm_lo (vec : VecRegs) (i : Fin 16) (v : BitVec 64) : ((vecSetXmmLo vec i v).zmm (xmmOf i.val)).setWidth 64 = v := by
-  unfold vecSetXmmLo
-  simp only [withZmm, ↓reduceIte]
-  apply BitVec.eq_of_getLsbD_eq
-  intro j hj
-  rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_append]
-  simp [hj, show j < 128 by omega]
-
-theorem zmm_ne (vec : VecRegs) (i : Fin 16) (v : BitVec 64) {q : Fin 32} (h : q ≠ xmmOf i.val) : (vecSetXmmLo vec i v).zmm q = vec.zmm q := by
-  unfold vecSetXmmLo
-  simp [withZmm, h]
 
 theorem At.clear {e : Addr} {M : ZellicX86.Memory → VecRegs → Prop} (C : Code prof s0 e M) (h : At s0 e M k g s) (r : X64Reg)
     (ci : Ins k (alu32rr .xor r r)) : ExecSteps prof 1 s (At s0 e M (k + (alu32rr .xor r r).length) (g.set r 0)) :=
@@ -156,9 +144,22 @@ theorem refuse_run (P : Placed prof ver env img J res s0) (hE : ProbeEntry ver c
   obtain ⟨mem, vec, cf, zf, is, fr, hx, -, -⟩ := h2
   have hsp : ((g.set rcx (s0.cpu.gpr.get rcx)).set rbx (s0.cpu.gpr.get rbx)).get rsp = Addr.add env.stack.base (hp - 8) := by
     rw [gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide)]; exact hg.2
-  refine ExecReach.of_steps ((K.pop64 is rax 1225 env.stack (hp - 8) cd p (by omega) hsp rfl).mono fun s3 is3 => ?_)
-  rw [hx, show hp - 8 + 8 = hp by omega, addr_add_add] at is3
-  refine ⟨_, mem, vec, cf, zf, is3, fun r hr => ?_, fr⟩
+  refine ExecReach.trans (ExecReach.of_steps (K.pop64 is rax 1225 env.stack (hp - 8) cd p (by omega) hsp rfl)) fun s3 is3 => ?_
+  rw [hx, show hp - 8 + 8 = hp by omega] at is3
+  have cj : BytesAt prof.feat s3 (Addr.add (Addr.add env.code.base J) 1225)
+      (jmpRel32 (toward 1230 1569)) := by
+    rw [addr_add_add]
+    exact bytesAt_of_sliceAt_x64
+      (loaded_of_frame (hi := hp) hE.env_ok (by omega) P.fits is3.pkru (by rw [is3.mem]; exact fr) P.loaded)
+      (P.code (by decide +kernel))
+  have hcan9 : Addr.canonical prof.feat.la57 (Addr.add (Addr.add env.code.base J) 1569) = true := by
+    rw [addr_add_add]
+    exact HostSpan.canonicalLa48_implies_x86_canonical hE.env_ok.code_canon prof.feat.la57
+      (Nat.lt_of_lt_of_le P.after P.fits)
+  refine ExecReach.of_steps ((K.jmp32 is3 _ 1230 1569 cj (disp_exact _ (by decide +kernel))
+    hcan9 rfl).mono fun s4 is4 => ?_)
+  rw [addr_add_add] at is4
+  refine ⟨_, mem, vec, cf, zf, is4, fun r hr => ?_, fr⟩
   by_cases e1 : r = rax
   · subst e1; exact gprs_get_set_self _ _ _
   rw [gprs_get_set_ne _ (Ne.symm e1)]

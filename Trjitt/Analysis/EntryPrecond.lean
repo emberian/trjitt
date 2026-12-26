@@ -74,7 +74,8 @@ theorem callShape_holds (base : VmState) (pid : ByteArray) (A B : Array SolanaAc
     · intro i hi
       have : base.frames.size = 0 := by rw [hframes]; rfl
       exact absurd hi (by show ¬ i < base.frames.size; omega)
-  · exact ⟨rfl, hregs, zeroByteArray_size 16, fun _ _ => rfl⟩
+  · exact ⟨rfl, hregs, Nat.le_trans (by decide : 11 ≤ 16) (Nat.le_of_eq (zeroByteArray_size 16).symm),
+      fun _ _ => rfl⟩
   · refine MemRel.mkFlat (regionRel_zero _) ?_ (regionRel_zero _) rfl hext hext rfl
     refine ⟨rfl, rfl, hsize.symm, shapeMask_size _ _ _ _, ?_⟩
     intro i hi hm

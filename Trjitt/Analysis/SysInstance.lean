@@ -439,7 +439,7 @@ theorem analyze_expected : expected (analyze prog shape 100 100) = true := by
 theorem shape_holds (cu : Int64) : shape.Holds { shape.tmpl with cu := cu } where
   pc := rfl
   frames := ⟨rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩
-  regs := ⟨rfl, by decide, rfl, fun _ _ => rfl⟩
+  regs := ⟨rfl, by decide, Nat.le_trans (by decide : 11 ≤ 16) (Nat.le_of_eq rfl), fun _ _ => rfl⟩
   mem :=
     ⟨⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩,
      ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, rfl, rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩

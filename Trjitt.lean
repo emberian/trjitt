@@ -775,3 +775,5 @@ import Trjitt.Backend.X64FundedMulti3
 import Trjitt.Ir.CfgGvnConstProp
 import Trjitt.Ir.KnownBitsElide
 import Trjitt.Backend.Rv64Target
+import Trjitt.Decompile.SymTail
+import Trjitt.Decompile.TokenLifecycleBytecode

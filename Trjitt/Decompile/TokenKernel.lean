@@ -62,6 +62,10 @@ def transferChecked (signer srcWritable dstWritable : Bool) (srcLen dstLen authL
   (if amount == 0 then (if checked then 160 else 149)
    else (if checked then 138 else 131)) + (if delegate then 2 else 0)
 
+/-- First little-endian word of 1nc1nerator11111111111111111111111111111111.
+    Checked against the public key and both Burn paths in TokenMintBurnBytecode. -/
+abbrev incineratorWord : UInt64 := 0x6011348d72903300
+
 /-- Common guards for SPL Token `Burn` and `BurnChecked`: accounts token, mint, authority.
     Rejects ownerless (word-0 zero or incinerator `0x6011348d72903300`) and native accounts so
     the instruction stays on the canonical owner-signed branch of `spl_token.so`. -/
@@ -74,7 +78,7 @@ def transferChecked (signer srcWritable dstWritable : Bool) (srcLen dstLen authL
   amount ≤ have_ && amount ≤ supply &&
   am0 == mk0 && am1 == mk1 && am2 == mk2 && am3 == mk3 &&
   ao0 == ak0 && ao1 == ak1 && ao2 == ak2 && ao3 == ak3 &&
-  ao0 != 0 && ao0 != 6922372452995052288 &&
+  ao0 != 0 && ao0 != incineratorWord &&
   (delTag != 1 || del0 != ak0)
 
 /-- `Burn`: accounts token, mint, authority. -/

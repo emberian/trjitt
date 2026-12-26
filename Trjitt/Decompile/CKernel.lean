@@ -542,7 +542,7 @@ def burnableExpr : CExpr :=
       .bin .eqU64 (.var 12) (.var 27),
       .bin .eqU64 (.var 13) (.var 28),
       .bin .neU64 (.var 10) (.litU64 0),
-      .bin .neU64 (.var 10) (.litU64 6922372452995052288),
+      .bin .neU64 (.var 10) (.litU64 TokenKernel.incineratorWord),
       .bin .orB (.bin .neU8 (.var 16) (.litU8 1)) (.bin .neU64 (.var 15) (.var 25)) ]
 
 def burnCostExpr (checked : Bool) : CExpr :=

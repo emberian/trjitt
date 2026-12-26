@@ -362,7 +362,7 @@ inductive PtrOrigin where
   | stackTop      -- exact `0x2_0000_1000` (`r10`)
   | lowAligned16  -- `join64 lo 0` with `lo.toNat ≤ 0xFFFC ∧ lo.toNat % 4 = 0`
   | inputAligned  -- `join64 lo 4` with `lo.toNat ≤ 0xFFFC ∧ lo.toNat % 4 = 0`
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, Hashable
 
 def PtrOrigin.denotes (o : PtrOrigin) (v : UInt64) : Prop :=
   match o with
@@ -372,11 +372,41 @@ def PtrOrigin.denotes (o : PtrOrigin) (v : UInt64) : Prop :=
   | .lowAligned16 => hi v = 0 ∧ (lo v).toNat ≤ 0xFFFC ∧ (lo v).toNat % 4 = 0
   | .inputAligned => hi v = 4 ∧ (lo v).toNat ≤ 0xFFFC ∧ (lo v).toNat % 4 = 0
 
-def initPtrOrigins : Reg → PtrOrigin :=
-  fun r => if r == 10 then .stackTop else .other
+/-- A fixed-size array, copied only when another path still needs its input. -/
+structure PtrEnv where
+  slots : Vector PtrOrigin 11
+  deriving DecidableEq
 
-def setPtrOrigin (env : Reg → PtrOrigin) (d : Reg) (o : PtrOrigin) : Reg → PtrOrigin :=
-  fun r => if r == d then o else env r
+instance : Hashable PtrEnv := ⟨fun env => hash env.slots.toArray⟩
+
+@[inline] def PtrEnv.get (env : PtrEnv) (r : Reg) : PtrOrigin :=
+  if h : r.toNat < 11 then env.slots[r.toNat] else .other
+
+instance : CoeFun PtrEnv (fun _ => Reg → PtrOrigin) := ⟨PtrEnv.get⟩
+
+def setPtrOrigin (env : PtrEnv) (d : Reg) (o : PtrOrigin) : PtrEnv :=
+  if h : d.toNat < 11 then ⟨env.slots.set d.toNat o h⟩ else env
+
+theorem setPtrOrigin_apply (env : PtrEnv) (d : Reg) (o : PtrOrigin) (r : Reg)
+    (hr : r.toNat ≤ 10) : (setPtrOrigin env d o) r = if r == d then o else env r := by
+  change (if h : r.toNat < 11 then (setPtrOrigin env d o).slots[r.toNat] else .other) =
+    if r == d then o else (if h : r.toNat < 11 then env.slots[r.toNat] else .other)
+  by_cases he : r = d
+  · subst d
+    simp [setPtrOrigin, show r.toNat < 11 by omega]
+  · have hne : d.toNat ≠ r.toNat := fun h => he (UInt8.toNat_inj.mp h.symm)
+    by_cases hd : d.toNat < 11 <;>
+      simp [setPtrOrigin, hd, he, hne, show r.toNat < 11 by omega]
+
+def initPtrOrigins : PtrEnv := setPtrOrigin ⟨Vector.replicate 11 .other⟩ 10 .stackTop
+
+theorem initPtrOrigins_apply (r : Reg) (hr : r.toNat ≤ 10) :
+    initPtrOrigins r = if r == 10 then .stackTop else .other := by
+  rw [initPtrOrigins, setPtrOrigin_apply _ _ _ r hr]
+  have ho : (⟨Vector.replicate 11 .other⟩ : PtrEnv) r = .other := by
+    change (if h : r.toNat < 11 then (Vector.replicate 11 PtrOrigin.other)[r.toNat] else .other) = _
+    simp [show r.toNat < 11 by omega]
+  rw [ho]
 
 /-- VGPR index for low 32-bit limb of sBPF register `r ∈ 0..10` (`v2 .. v22`). -/
 @[inline] def regLoVgpr (r : Reg) : Nat := 2 + 2 * r.toNat
@@ -475,10 +505,8 @@ def emitAlu64Pair (ver : Version) (isImm : Bool) (op : AluOp) (dst : Reg) (sLo :
   match op with
   | .mov =>
     some (Code.ofList [
-      .vec .mov 30 (256 + sLo) 0 0 0,
-      .vec .mov 31 (256 + sHi) 0 0 0,
-      .vec .mov dLo 286 0 0 0,
-      .vec .mov dHi 287 0 0 0
+      .vec .mov dLo (256 + sLo) 0 0 0,
+      .vec .mov dHi (256 + sHi) 0 0 0
     ])
   | .add =>
     some (Code.ofList [
@@ -682,7 +710,7 @@ def emitStx (w : MemWidth) (dst src : Reg) (off : Int16) (orig : PtrOrigin) : Op
       | _ => none
     | _ => none
 
-def nextOriginAlu64Imm (_env : Reg → PtrOrigin) (op : AluOp) (_dst : Reg) (imm : Int32) : PtrOrigin :=
+def nextOriginAlu64Imm (_env : PtrEnv) (op : AluOp) (_dst : Reg) (imm : Int32) : PtrOrigin :=
   if op == .and && 0 ≤ imm.toInt && imm.toInt ≤ 0xFFFC && imm.toInt % 4 == 0 then
     .lowAligned16
   else if op == .mov && sext32To64 imm == 0 then
@@ -690,87 +718,191 @@ def nextOriginAlu64Imm (_env : Reg → PtrOrigin) (op : AluOp) (_dst : Reg) (imm
   else
     .other
 
-def nextOriginAlu64Reg (env : Reg → PtrOrigin) (op : AluOp) (dst src : Reg) : PtrOrigin :=
+def nextOriginAlu64Reg (env : PtrEnv) (op : AluOp) (dst src : Reg) : PtrOrigin :=
   if op == .mov then env src
   else if op == .add && env dst == .inputBase && env src == .lowAligned16 then .inputAligned
   else .other
 
-def compileDag (p : VerifiedProgram) :
-    Nat → Nat → Nat → (Reg → PtrOrigin) → Option Code
+/-- One instruction and the continuation(s) whose code it needs. The
+    recursive specification and the memoizing evaluator share this decoder. -/
+private inductive DagStep where
+  | halt (code : Code)
+  | next (pc : Nat) (env : PtrEnv) (emit : Code → Code)
+  | fork (taken fall : Nat) (emit : Code → Code → Code)
+
+private def dagStep (p : VerifiedProgram) (pc maskDepth : Nat) (env : PtrEnv) :
+    Option DagStep := do
+  guard (pc < p.numSlots && pc < p.insns.size)
+  let some insn := p.insns[pc]! | none
+  match insn with
+  | .exit =>
+    return .halt (emitChargeCu.append (emitHaltActive 0))
+  | .callSyscall _ =>
+    return .halt (emitChargeCu.append (emitHaltActive 7))
+  | .lddw dst imm =>
+    guard (dst.toNat < 10)
+    let orig' : PtrOrigin :=
+      if imm == 0x400000000 then .inputBase
+      else if imm == 0x200001000 then .stackTop
+      else .other
+    return .next (pc + 2) (setPtrOrigin env dst orig') fun rest =>
+      (emitChargeCu.append ((emitLddw dst imm).append rest))
+  | .alu64Reg op dst src =>
+    guard (dst.toNat < 10 && src.toNat ≤ 10)
+    let body ← emitAlu64Pair p.version false op dst (regLoVgpr src)
+    let orig' := nextOriginAlu64Reg env op dst src
+    return .next (pc + 1) (setPtrOrigin env dst orig') fun rest =>
+      (emitChargeCu.append (body.append rest))
+  | .alu64Imm op dst imm =>
+    guard (dst.toNat < 10)
+    let b := sext32To64 imm
+    let loadImm := emitLoadImm28 b
+    let body ← emitAlu64Pair p.version true op dst 28
+    let orig' := nextOriginAlu64Imm env op dst imm
+    return .next (pc + 1) (setPtrOrigin env dst orig') fun rest =>
+      (emitChargeCu.append (loadImm.append (body.append rest)))
+  | .ldx w dst src off =>
+    guard (dst.toNat < 10 && src.toNat ≤ 10)
+    let body ← emitLdx w dst src off (env src)
+    return .next (pc + 1) (setPtrOrigin env dst .other) fun rest =>
+      (emitChargeCu.append (body.append rest))
+  | .stx w dst src off =>
+    guard (dst.toNat ≤ 10 && src.toNat ≤ 10)
+    let body ← emitStx w dst src off (env dst)
+    return .next (pc + 1) env fun rest =>
+      (emitChargeCu.append (body.append rest))
+  | .ja off =>
+    guard (0 ≤ off.toInt)
+    return .next (jumpTargetPc pc off) env fun rest =>
+      (emitChargeCu.append rest)
+  | .jcc64Reg cond dst src off =>
+    guard (dst.toNat ≤ 10 && src.toNat ≤ 10 && 0 ≤ off.toInt && maskDepth < 48)
+    let savedMask := 6 + 2 * maskDepth
+    let cmpCode := emitCmp64ToVcc cond (regLoVgpr dst) (regLoVgpr src)
+    return .fork (jumpTargetPc pc off) (pc + 1) fun takenCode fallCode =>
+      let splitCode : Code :=
+        .next (.slogic .andn2 savedMask 126 106 true)
+          (.next (.slogic .band 126 126 106 true)
+            (.skip .execz takenCode
+              (.next (.smov 126 savedMask true)
+                (.skip .execz fallCode .stop))))
+      (emitChargeCu.append (cmpCode.append splitCode))
+  | .jcc64Imm cond dst off imm =>
+    guard (dst.toNat ≤ 10 && 0 ≤ off.toInt && maskDepth < 48)
+    let savedMask := 6 + 2 * maskDepth
+    let b := sext32To64 imm
+    let loadImm := emitLoadImm28 b
+    let cmpCode := emitCmp64ToVcc cond (regLoVgpr dst) 28
+    return .fork (jumpTargetPc pc off) (pc + 1) fun takenCode fallCode =>
+      let splitCode : Code :=
+        .next (.slogic .andn2 savedMask 126 106 true)
+          (.next (.slogic .band 126 126 106 true)
+            (.skip .execz takenCode
+              (.next (.smov 126 savedMask true)
+                (.skip .execz fallCode .stop))))
+      (emitChargeCu.append (loadImm.append (cmpCode.append splitCode)))
+  | _ => none
+
+def compileDag (p : VerifiedProgram) : Nat → Nat → Nat → PtrEnv → Option Code
   | 0, _, _, _ => none
-  | fuel + 1, pc, maskDepth, env => do
-    guard (pc < p.numSlots && pc < p.insns.size)
-    let some insn := p.insns[pc]! | none
-    match insn with
-    | .exit =>
-      some (emitChargeCu.append (emitHaltActive 0))
-    | .callSyscall _ =>
-      some (emitChargeCu.append (emitHaltActive 7))
-    | .lddw dst imm =>
-      guard (dst.toNat < 10)
-      let orig' : PtrOrigin :=
-        if imm == 0x400000000 then .inputBase
-        else if imm == 0x200001000 then .stackTop
-        else .other
-      let rest ← compileDag p fuel (pc + 2) maskDepth (setPtrOrigin env dst orig')
-      some (emitChargeCu.append ((emitLddw dst imm).append rest))
-    | .alu64Reg op dst src =>
-      guard (dst.toNat < 10 && src.toNat ≤ 10)
-      let body ← emitAlu64Pair p.version false op dst (regLoVgpr src)
-      let orig' := nextOriginAlu64Reg env op dst src
-      let rest ← compileDag p fuel (pc + 1) maskDepth (setPtrOrigin env dst orig')
-      some (emitChargeCu.append (body.append rest))
-    | .alu64Imm op dst imm =>
-      guard (dst.toNat < 10)
-      let b := sext32To64 imm
-      let loadImm := emitLoadImm28 b
-      let body ← emitAlu64Pair p.version true op dst 28
-      let orig' := nextOriginAlu64Imm env op dst imm
-      let rest ← compileDag p fuel (pc + 1) maskDepth (setPtrOrigin env dst orig')
-      some (emitChargeCu.append (loadImm.append (body.append rest)))
-    | .ldx w dst src off =>
-      guard (dst.toNat < 10 && src.toNat ≤ 10)
-      let body ← emitLdx w dst src off (env src)
-      let rest ← compileDag p fuel (pc + 1) maskDepth (setPtrOrigin env dst .other)
-      some (emitChargeCu.append (body.append rest))
-    | .stx w dst src off =>
-      guard (dst.toNat ≤ 10 && src.toNat ≤ 10)
-      let body ← emitStx w dst src off (env dst)
-      let rest ← compileDag p fuel (pc + 1) maskDepth env
-      some (emitChargeCu.append (body.append rest))
-    | .ja off =>
-      guard (0 ≤ off.toInt)
-      let rest ← compileDag p fuel (jumpTargetPc pc off) maskDepth env
-      some (emitChargeCu.append rest)
-    | .jcc64Reg cond dst src off =>
-      guard (dst.toNat ≤ 10 && src.toNat ≤ 10 && 0 ≤ off.toInt && maskDepth < 48)
-      let savedMask := 6 + 2 * maskDepth
-      let cmpCode := emitCmp64ToVcc cond (regLoVgpr dst) (regLoVgpr src)
-      let takenCode ← compileDag p fuel (jumpTargetPc pc off) (maskDepth + 1) env
-      let fallCode  ← compileDag p fuel (pc + 1) (maskDepth + 1) env
-      let splitCode : Code :=
-        .next (.slogic .andn2 savedMask 126 106 true)
-          (.next (.slogic .band 126 126 106 true)
-            (.skip .execz takenCode
-              (.next (.smov 126 savedMask true)
-                (.skip .execz fallCode .stop))))
-      some (emitChargeCu.append (cmpCode.append splitCode))
-    | .jcc64Imm cond dst off imm =>
-      guard (dst.toNat ≤ 10 && 0 ≤ off.toInt && maskDepth < 48)
-      let savedMask := 6 + 2 * maskDepth
-      let b := sext32To64 imm
-      let loadImm := emitLoadImm28 b
-      let cmpCode := emitCmp64ToVcc cond (regLoVgpr dst) 28
-      let takenCode ← compileDag p fuel (jumpTargetPc pc off) (maskDepth + 1) env
-      let fallCode  ← compileDag p fuel (pc + 1) (maskDepth + 1) env
-      let splitCode : Code :=
-        .next (.slogic .andn2 savedMask 126 106 true)
-          (.next (.slogic .band 126 126 106 true)
-            (.skip .execz takenCode
-              (.next (.smov 126 savedMask true)
-                (.skip .execz fallCode .stop))))
-      some (emitChargeCu.append (loadImm.append (cmpCode.append splitCode)))
-    | _ => none
+  | fuel + 1, pc, depth, env => do
+    match ← dagStep p pc depth env with
+    | .halt c => some c
+    | .next dst env' emit => return emit (← compileDag p fuel dst depth env')
+    | .fork t f emit =>
+      let taken ← compileDag p fuel t (depth + 1) env
+      let fall ← compileDag p fuel f (depth + 1) env
+      return emit taken fall
+
+/-! Cache only proved successful results. A join can be reached by paths
+of different lengths. Store the required fuel with the code, so a path
+with any sufficient budget can share the very same subtree. Mask depth
+and all eleven origins are significant for instruction selection. -/
+
+private abbrev DagKey := Nat × Nat × PtrEnv
+
+private structure DagEntry (p : VerifiedProgram) (k : DagKey) where
+  need : Nat
+  code : Code
+  valid : ∀ n, need ≤ n → compileDag p n k.1 k.2.1 k.2.2 = some code
+
+private abbrev DagCache (p : VerifiedProgram) := Std.DHashMap DagKey (DagEntry p)
+
+private inductive DagAnswer (p : VerifiedProgram) (fuel : Nat) (k : DagKey) where
+  | failed (h : compileDag p fuel k.1 k.2.1 k.2.2 = none)
+  | ok (e : DagEntry p k) (h : e.need ≤ fuel)
+
+/-- Only block entries can be shared. Before the first split there is
+    no sibling to share with. Missing leader metadata costs extra caching. -/
+private def cacheable (p : VerifiedProgram) (k : DagKey) : Bool :=
+  k.2.1 != 0 && p.isLeader[k.1]?.getD true
+
+private def remember {p : VerifiedProgram} {fuel : Nat} {k : DagKey}
+    (cache : DagCache p) (e : DagEntry p k) (h : e.need ≤ fuel) :
+    DagAnswer p fuel k × DagCache p :=
+  (.ok e h, if cacheable p k then cache.insert k e else cache)
+
+private def memoDag (p : VerifiedProgram) :
+    (fuel : Nat) → (k : DagKey) → DagCache p → DagAnswer p fuel k × DagCache p
+  | 0, _, cache => (.failed rfl, cache)
+  | fuel + 1, k, cache => Id.run do
+    if cacheable p k then
+      if let some e := cache.get? k then
+        if h : e.need ≤ fuel + 1 then return (.ok e h, cache)
+    match hs : dagStep p k.1 k.2.1 k.2.2 with
+    | none => return (.failed (by simp [compileDag, hs]), cache)
+    | some (.halt c) =>
+      return remember cache ⟨1, c, by
+        rintro (_ | n) hn
+        · contradiction
+        · simp [compileDag, hs]⟩ (Nat.succ_pos _)
+    | some (.next dst env emit) =>
+      match memoDag p fuel (dst, k.2.1, env) cache with
+      | (.failed h, cache) =>
+        return (.failed (by simp only at h; simp [compileDag, hs, h]), cache)
+      | (.ok e he, cache) =>
+        return remember cache ⟨e.need + 1, emit e.code, by
+          rintro (_ | n) hn
+          · contradiction
+          · have h := e.valid n (Nat.le_of_succ_le_succ hn)
+            simp only at h
+            simp [compileDag, hs, h]⟩ (Nat.succ_le_succ he)
+    | some (.fork t f emit) =>
+      match memoDag p fuel (t, k.2.1 + 1, k.2.2) cache with
+      | (.failed h, cache) =>
+        return (.failed (by simp only at h; simp [compileDag, hs, h]), cache)
+      | (.ok a ha, cache) =>
+        match memoDag p fuel (f, k.2.1 + 1, k.2.2) cache with
+        | (.failed h, cache) =>
+          return (.failed (by
+            have ht := a.valid fuel ha
+            simp only at h ht
+            simp [compileDag, hs, ht, h]), cache)
+        | (.ok b hb, cache) =>
+          return remember cache ⟨max a.need b.need + 1, emit a.code b.code, by
+            rintro (_ | n) hn
+            · contradiction
+            · have h : a.need ≤ n ∧ b.need ≤ n := by omega
+              have ht := a.valid n h.1
+              have hf := b.valid n h.2
+              simp only at ht hf
+              simp [compileDag, hs, ht, hf]⟩ (by dsimp only; omega)
+
+private def compileDagMemo (p : VerifiedProgram) (fuel pc depth : Nat) (env : PtrEnv) :
+    Option Code :=
+  match (memoDag p fuel (pc, depth, env) ∅).1 with
+  | .failed _ => none
+  | .ok e _ => some e.code
+
+@[csimp] theorem compileDag_eq_memo : compileDag = compileDagMemo := by
+  funext p fuel pc depth env
+  unfold compileDagMemo
+  split
+  · assumption
+  · rename_i e h _
+    exact e.valid fuel h
+
+#trjitt_verify_axioms Trjitt.Gpu.Rdna2.compileDag_eq_memo
 
 def compileSbpfToRdna2Code (p : VerifiedProgram) : Except String Code :=
   if p.version.manualStackFrameBump || p.cfg.enableStackFrameGaps then
@@ -959,12 +1091,12 @@ theorem cleanWait_emitStx {w : MemWidth} {dst src : Reg} {off : Int16} {orig : P
       exact cleanWait_of_hazards_empty rfl
 
 theorem compileDag_cleanWait (p : VerifiedProgram) :
-    ∀ (fuel pc maskDepth : Nat) (env : Reg → PtrOrigin) (c : Code),
+    ∀ (fuel pc maskDepth : Nat) (env : PtrEnv) (c : Code),
       compileDag p fuel pc maskDepth env = some c →
       CleanWait c
   | 0, _, _, _, _, h => by simp [compileDag] at h
   | fuel + 1, pc, maskDepth, env, c, h => by
-    unfold compileDag at h
+    unfold compileDag dagStep at h
     by_cases hpc : (pc < p.numSlots && pc < p.insns.size) = true; rotate_left
     · simp [hpc, guard, Alternative.failure, bind, Option.bind] at h
     simp only [hpc, guard, pure, ↓reduceIte, bind, Option.bind] at h
@@ -1232,7 +1364,7 @@ structure WaveStructInv (cfg : Rdna2AbiLayout) {numWaves : Nat}
     interpreter state `vm : VmState` at `(pc, env)`. -/
 structure LaneLiveRel (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (w : Fin numWaves) (vram : Vram) (s : SyncWaveState) (i : Lane)
-    (pc : Nat) (env : Reg → PtrOrigin) (vm : VmState) : Prop where
+    (pc : Nat) (env : PtrEnv) (vm : VmState) : Prop where
   pc_eq      : vm.pc = pc
   regs_size  : vm.regs.size = 11
   frames_nil : vm.frames = #[]
@@ -1288,7 +1420,7 @@ theorem BytesMatchDwords.congr_fun {n : Nat} {b : ByteArray} {f1 f2 : Nat → UI
 
 theorem LaneLiveRel.congr_frame {cfg : Rdna2AbiLayout} {numWaves : Nat}
     {w : Fin numWaves} {vram : Vram} {s1 s2 : SyncWaveState} {i : Lane}
-    {pc : Nat} {env : Reg → PtrOrigin} {vm : VmState}
+    {pc : Nat} {env : PtrEnv} {vm : VmState}
     (hrel : LaneLiveRel cfg w vram s1 i pc env vm)
     (hfr : LaneFrameEq cfg w vram s1 s2 i) :
     LaneLiveRel cfg w vram s2 i pc env vm where
@@ -2775,7 +2907,7 @@ theorem emitPrologue_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves
         change join64 (s0.regs.vgpr 22 i) (s0.regs.vgpr 23 i) = 0x200001000
         rw [congrFun hs0_v22 i, congrFun hs0_v23 i]; decide
     · intro r hr
-      unfold initPtrOrigins
+      rw [initPtrOrigins_apply r hr]
       by_cases h10 : r == 10
       · have hrEq : r = 10 := beq_iff_eq.mp h10; subst hrEq
         simp [PtrOrigin.denotes, laneInitVmState, VmState.getReg]
@@ -2913,7 +3045,7 @@ theorem emitChargeCu_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (∀ m, m ≠ 106 → m ≠ 126 → s'.regs.mask m = s.regs.mask m) ∧
     (∀ i : Lane, s.regs.mask 126 i = false →
       s'.regs.mask 126 i = false ∧ LaneFrameEq cfg w vram s s' i) ∧
-    (∀ (i : Lane) {pc : Nat} {env : Reg → PtrOrigin} {vm : VmState},
+    (∀ (i : Lane) {pc : Nat} {env : PtrEnv} {vm : VmState},
       s.regs.mask 126 i = true →
       LaneLiveRel cfg w vram s i pc env vm →
       if vm.cu ≤ 0 then
@@ -3075,7 +3207,7 @@ theorem emitHaltActive_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
     s'.regs.mask 126 = (fun _ => false) ∧
     (∀ m, m ≠ 126 → s'.regs.mask m = s.regs.mask m) ∧
     (∀ i : Lane, s.regs.mask 126 i = false → LaneFrameEq cfg w vram s s' i) ∧
-    (∀ (i : Lane) {pc : Nat} {env : Reg → PtrOrigin} {vm : VmState},
+    (∀ (i : Lane) {pc : Nat} {env : PtrEnv} {vm : VmState},
       s.regs.mask 126 i = true →
       LaneLiveRel cfg w vram s i pc env vm →
       LaneHaltedRel cfg w vram s' i exitCode vm) := by
@@ -3123,7 +3255,7 @@ theorem emitLddw_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
     WaveStructInv cfg w s' ∧
     s'.regs.mask = s.regs.mask ∧
     (∀ i : Lane, s.regs.mask 126 i = false → LaneFrameEq cfg w vram s s' i) ∧
-    (∀ (i : Lane) {pc nextPc : Nat} {env : Reg → PtrOrigin} {orig' : PtrOrigin} {vm : VmState},
+    (∀ (i : Lane) {pc nextPc : Nat} {env : PtrEnv} {orig' : PtrOrigin} {vm : VmState},
       s.regs.mask 126 i = true →
       orig'.denotes imm →
       LaneLiveRel cfg w vram s i pc env vm →
@@ -3184,7 +3316,7 @@ theorem emitLddw_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
         exact hrel.reg_eq r hr
     · intro r hr
       change (setPtrOrigin env dst orig' r).denotes ((vm.setReg dst imm).getReg r)
-      unfold setPtrOrigin
+      rw [setPtrOrigin_apply _ _ _ r hr]
       by_cases hrd : r == dst
       · have heq := beq_iff_eq.mp hrd; subst heq
         simp only [beq_self_eq_true, ↓reduceIte]
@@ -3598,49 +3730,35 @@ theorem emitAlu64Pair_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
       simpa [lo_join, hi_join, Logic.eval, Logic.wide] using hl
   -- 8. `.mov`
   · dsimp only [Code.ofList, syncRunCode]
-    generalize h1 : syncStepInst vram (.vec .mov 30 (256 + sLo) 0 0 0) s = s1
-    have hs1 := h1.symm.trans (step_vec_mov vram 30 (256 + sLo) s hinv.err_none (by omega) (validVecOp_vgpr _ false (by omega)))
+    generalize h1 : syncStepInst vram (.vec .mov (regLoVgpr dst) (256 + sLo) 0 0 0) s = s1
+    have hs1 := h1.symm.trans (step_vec_mov vram (regLoVgpr dst) (256 + sLo) s hinv.err_none (by omega) (validVecOp_vgpr _ false (by omega)))
     have hs1_err : s1.regs.err = none := by rw [hs1]; exact hinv.err_none
-    generalize h2 : syncStepInst vram (.vec .mov 31 (256 + (sLo + 1)) 0 0 0) s1 = s2
-    have hs2 := h2.symm.trans (step_vec_mov vram 31 (256 + (sLo + 1)) s1 hs1_err (by omega) (validVecOp_vgpr _ false (by omega)))
-    have hs2_err : s2.regs.err = none := by rw [hs2]; exact hs1_err
-    generalize h3 : syncStepInst vram (.vec .mov (regLoVgpr dst) 286 0 0 0) s2 = s3
-    have hs3 := h3.symm.trans (step_vec_mov vram (regLoVgpr dst) 286 s2 hs2_err (by omega) (validVecOp_vgpr 30 false (by omega)))
-    have hs3_err : s3.regs.err = none := by rw [hs3]; exact hs2_err
-    generalize h4 : syncStepInst vram (.vec .mov (regHiVgpr dst) 287 0 0 0) s3 = s4
-    have hs4 := h4.symm.trans (step_vec_mov vram (regHiVgpr dst) 287 s3 hs3_err (by omega) (validVecOp_vgpr 31 false (by omega)))
-    have hdirty : s4.gl0Dirty = s.gl0Dirty := by rw [hs4, hs3, hs2, hs1]
-    have hlog : s4.log = s.log := by rw [hs4, hs3, hs2, hs1]
-    have hmask : ∀ m, m ≠ 106 → s4.regs.mask m = s.regs.mask m := by intro m _; rw [hs4, hs3, hs2, hs1]; rfl
-    have hvgpr_keep : ∀ r < 28, r ≠ regLoVgpr dst → r ≠ regHiVgpr dst → s4.regs.vgpr r = s.regs.vgpr r := by
-      intro r hr h1 h2; funext i; rw [hs4, hs3, hs2, hs1]
-      simp [setVgprMasked, h1, h2, show r ≠ 30 by omega, show r ≠ 31 by omega]
-    refine ⟨⟨by rw [hs4]; exact hs3_err, fun j => by rw [hs4, hs3, hs2, hs1]; exact hinv.sgpr_desc j,
+    generalize h2 : syncStepInst vram (.vec .mov (regHiVgpr dst) (256 + (sLo + 1)) 0 0 0) s1 = s2
+    have hs2 := h2.symm.trans (step_vec_mov vram (regHiVgpr dst) (256 + (sLo + 1)) s1 hs1_err (by omega) (validVecOp_vgpr _ false (by omega)))
+    have hdirty : s2.gl0Dirty = s.gl0Dirty := by rw [hs2, hs1]
+    have hlog : s2.log = s.log := by rw [hs2, hs1]
+    have hmask : ∀ m, m ≠ 106 → s2.regs.mask m = s.regs.mask m := by intro m _; rw [hs2, hs1]; rfl
+    have hvgpr_keep : ∀ r < 28, r ≠ regLoVgpr dst → r ≠ regHiVgpr dst → s2.regs.vgpr r = s.regs.vgpr r := by
+      intro r hr h1 h2; funext i; rw [hs2, hs1]
+      simp [setVgprMasked, h1, h2]
+    refine ⟨⟨by rw [hs2]; exact hs1_err, fun j => by rw [hs2, hs1]; exact hinv.sgpr_desc j,
       by rw [hvgpr_keep 0 (by omega) (by omega) (by omega)]; exact hinv.v0_eq,
       by rw [hmask 4 (by omega)]; exact hinv.mask4_eq,
       by rw [hlog]; exact hinv.writes_ok, by rw [hlog]; exact hinv.reads_ok⟩, hmask, ?_, ?_⟩
     · intro i hexf; refine ⟨fun r _ => ?_, fun _ _ => by rw [hdirty]⟩
-      rw [hs4, hs3, hs2, hs1]; simp [setVgprMasked, hexf]
+      rw [hs2, hs1]; simp [setVgprMasked, hexf]
     · intro i hext
       refine ⟨_, rfl, ?_, fun r hr h1 h2 => congrFun (hvgpr_keep r hr h1 h2) i, fun _ _ => by rw [hdirty]⟩
       have hex1 : s1.regs.mask 126 i = true := by rw [hs1]; exact hext
-      have hex2 : s2.regs.mask 126 i = true := by rw [hs2]; exact hex1
-      have hex3 : s3.regs.mask 126 i = true := by rw [hs3]; exact hex2
-      have hv30_2 : s2.regs.vgpr 30 i = s.regs.vgpr sLo i := by
-        rw [hs2, hs1]; simp [setVgprMasked, hext, readSrc32_vgpr]
+      -- The source high limb is odd and the first destination is even,
+      -- including when the source and destination are the same register.
       have hs1_shi : s1.regs.vgpr (sLo + 1) i = s.regs.vgpr (sLo + 1) i := by
-        rw [hs1]; simp [setVgprMasked, show sLo + 1 ≠ 30 by omega]
-      have hv31_3 : s3.regs.vgpr 31 i = s.regs.vgpr (sLo + 1) i := by
-        have a1 : s3.regs.vgpr 31 i = s2.regs.vgpr 31 i := by
-          rw [hs3]; simp [setVgprMasked, show 31 ≠ regLoVgpr dst by omega]
-        rw [a1, hs2]; simp [setVgprMasked, hex1, readSrc32_vgpr, hs1_shi]
-      have hlo4 : s4.regs.vgpr (regLoVgpr dst) i = s.regs.vgpr sLo i := by
-        have a1 : s4.regs.vgpr (regLoVgpr dst) i = s3.regs.vgpr (regLoVgpr dst) i := by
-          rw [hs4]; simp [setVgprMasked, show regLoVgpr dst ≠ regHiVgpr dst by omega]
-        rw [a1, hs3]; simp [setVgprMasked, hex2, readSrc32_286, hv30_2]
-      have hhi4 : s4.regs.vgpr (regHiVgpr dst) i = s.regs.vgpr (sLo + 1) i := by
-        rw [hs4]; simp [setVgprMasked, hex3, readSrc32_287, hv31_3]
-      rw [hlo4, hhi4]
+        rw [hs1]; simp [setVgprMasked, show sLo + 1 ≠ regLoVgpr dst by omega]
+      have hlo : s2.regs.vgpr (regLoVgpr dst) i = s.regs.vgpr sLo i := by
+        rw [hs2, hs1]; simp [setVgprMasked, show regLoVgpr dst ≠ regHiVgpr dst by omega, hext, readSrc32_vgpr]
+      have hhi : s2.regs.vgpr (regHiVgpr dst) i = s.regs.vgpr (sLo + 1) i := by
+        rw [hs2]; simp [setVgprMasked, hex1, readSrc32_vgpr, hs1_shi]
+      rw [hlo, hhi]
   -- 9. `.arsh`
   · dsimp only [Code.ofList, syncRunCode]
     generalize h1 : syncStepInst vram (.vec .ashr64 (regLoVgpr dst) (256 + sLo) (256 + regLoVgpr dst) 0 0) s = s1
@@ -3783,7 +3901,7 @@ private theorem and_mask16_aligned (a : UInt64) (imm : Int32)
 private theorem aluOp_beq_iff {a b : AluOp} : (a == b) = true ↔ a = b := by
   cases a <;> cases b <;> decide
 
-theorem nextOriginAlu64Imm_sound (env : Reg → PtrOrigin) (ver : Version)
+theorem nextOriginAlu64Imm_sound (env : PtrEnv) (ver : Version)
     (op : AluOp) (dst : Reg) (imm : Int32) (a v : UInt64)
     (heval : evalAlu64 ver op true a (sext32To64 imm) = some v) :
     (nextOriginAlu64Imm env op dst imm).denotes v := by
@@ -3806,7 +3924,7 @@ theorem nextOriginAlu64Imm_sound (env : Reg → PtrOrigin) (ver : Version)
       exact ⟨rfl, by decide, by decide⟩
     · simp [hc2, PtrOrigin.denotes]
 
-theorem nextOriginAlu64Reg_sound (env : Reg → PtrOrigin) (ver : Version)
+theorem nextOriginAlu64Reg_sound (env : PtrEnv) (ver : Version)
     (op : AluOp) (dst src : Reg) (a b v : UInt64)
     (ha : (env dst).denotes a) (hb : (env src).denotes b)
     (heval : evalAlu64 ver op false a b = some v) :
@@ -3952,7 +4070,7 @@ private def inputAlignedPrefix (oNat ptrLo lim : Nat) : Code :=
 private theorem inputAlignedPrefix_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (hv : cfg.validForWaves numWaves = true)
     (w : Fin numWaves) (vram : Vram) (s : SyncWaveState)
-    (pc oNat lim : Nat) (env : Reg → PtrOrigin) (vms : Lane → VmState) (ptr : Reg)
+    (pc oNat lim : Nat) (env : PtrEnv) (vms : Lane → VmState) (ptr : Reg)
     (hinv : WaveStructInv cfg w s)
     (hoNat : oNat ≤ 64 ∧ oNat % 4 = 0) (hlim : lim ≤ 60) (hptr : ptr.toNat ≤ 10)
     (horig : env ptr = .inputAligned)
@@ -4134,7 +4252,7 @@ private theorem inputAlignedPrefix_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
 theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (hv : cfg.validForWaves numWaves = true)
     (w : Fin numWaves) (vram : Vram) (s : SyncWaveState)
-    (pc : Nat) (env : Reg → PtrOrigin) (vms : Lane → VmState)
+    (pc : Nat) (env : PtrEnv) (vms : Lane → VmState)
     (mw : MemWidth) (dst src : Reg) (off : Int16) (orig : PtrOrigin) (body : Code)
     (hinv : WaveStructInv cfg w s)
     (hdst : dst.toNat < 10) (hsrc : src.toNat ≤ 10)
@@ -4275,7 +4393,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
             exact hrel.reg_eq r hr
         · intro r hr
           change (setPtrOrigin env dst .other r).denotes (((vms i).setReg dst _).getReg r)
-          unfold setPtrOrigin
+          rw [setPtrOrigin_apply _ _ _ r hr]
           by_cases hrd : r == dst
           · simp [hrd, PtrOrigin.denotes]
           · simp only [hrd, Bool.false_eq_true, ↓reduceIte]
@@ -4360,7 +4478,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
             exact hrel.reg_eq r hr
         · intro r hr
           change (setPtrOrigin env dst .other r).denotes (((vms i).setReg dst _).getReg r)
-          unfold setPtrOrigin
+          rw [setPtrOrigin_apply _ _ _ r hr]
           by_cases hrd : r == dst
           · simp [hrd, PtrOrigin.denotes]
           · simp only [hrd, Bool.false_eq_true, ↓reduceIte]
@@ -4485,7 +4603,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
               exact hrel.reg_eq r hr
           · intro r hr
             change (setPtrOrigin env dst .other r).denotes (((vms i).setReg dst _).getReg r)
-            unfold setPtrOrigin
+            rw [setPtrOrigin_apply _ _ _ r hr]
             by_cases hrd : r == dst
             · simp [hrd, PtrOrigin.denotes]
             · simp only [hrd, Bool.false_eq_true, ↓reduceIte]
@@ -4582,7 +4700,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
             exact hrel.reg_eq r hr
         · intro r hr
           change (setPtrOrigin env dst .other r).denotes (((vms i).setReg dst _).getReg r)
-          unfold setPtrOrigin
+          rw [setPtrOrigin_apply _ _ _ r hr]
           by_cases hrd : r == dst
           · simp [hrd, PtrOrigin.denotes]
           · simp only [hrd, Bool.false_eq_true, ↓reduceIte]
@@ -4651,7 +4769,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
             exact hrel.reg_eq r hr
         · intro r hr
           change (setPtrOrigin env dst .other r).denotes (((vms i).setReg dst _).getReg r)
-          unfold setPtrOrigin
+          rw [setPtrOrigin_apply _ _ _ r hr]
           by_cases hrd : r == dst
           · simp [hrd, PtrOrigin.denotes]
           · simp only [hrd, Bool.false_eq_true, ↓reduceIte]
@@ -4755,7 +4873,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
               exact hrel.reg_eq r hr
           · intro r hr
             change (setPtrOrigin env dst .other r).denotes (((vms i).setReg dst _).getReg r)
-            unfold setPtrOrigin
+            rw [setPtrOrigin_apply _ _ _ r hr]
             by_cases hrd : r == dst
             · simp [hrd, PtrOrigin.denotes]
             · simp only [hrd, Bool.false_eq_true, ↓reduceIte]
@@ -4790,7 +4908,7 @@ theorem emitLdx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
 theorem emitStx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (hv : cfg.validForWaves numWaves = true)
     (w : Fin numWaves) (vram : Vram) (s : SyncWaveState)
-    (pc : Nat) (env : Reg → PtrOrigin) (vms : Lane → VmState)
+    (pc : Nat) (env : PtrEnv) (vms : Lane → VmState)
     (mw : MemWidth) (dst src : Reg) (off : Int16) (orig : PtrOrigin) (body : Code)
     (hinv : WaveStructInv cfg w s)
     (hdst : dst.toNat ≤ 10) (hsrc : src.toNat ≤ 10)
@@ -5273,7 +5391,7 @@ theorem emitStx_spec (cfg : Rdna2AbiLayout) {numWaves : Nat}
 /-- Full Wave64 simulation contract for a compiled DAG sub-tree `c : Code` at `(fuel, pc, maskDepth, env)`. -/
 def DagCodeSpec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (w : Fin numWaves) (vram : Vram)
-    (fuel pc maskDepth : Nat) (env : Reg → PtrOrigin) (c : Code) : Prop :=
+    (fuel pc maskDepth : Nat) (env : PtrEnv) (c : Code) : Prop :=
   ∀ (s : SyncWaveState) (vms : Lane → VmState),
     WaveStructInv cfg w s →
     (∀ i : Lane, s.regs.mask 126 i = true → LaneLiveRel cfg w vram s i pc env (vms i)) →
@@ -5301,7 +5419,7 @@ private theorem evalCond_execz_true_imp (r : ArchRegs)
 
 private theorem skip_execz_dag_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (w : Fin numWaves) (vram : Vram)
-    (fuel pc maskDepth : Nat) (env : Reg → PtrOrigin) (c : Code)
+    (fuel pc maskDepth : Nat) (env : PtrEnv) (c : Code)
     (hc : DagCodeSpec p cfg w vram fuel pc maskDepth env c) :
     DagCodeSpec p cfg w vram fuel pc maskDepth env (.skip .execz c .stop) := by
   intro s vms hinv hlive
@@ -5317,7 +5435,7 @@ private theorem skip_execz_dag_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout)
 
 private theorem splitCode_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves : Nat}
     (w : Fin numWaves) (vram : Vram)
-    (fuel tgtPc fallPc maskDepth : Nat) (env : Reg → PtrOrigin)
+    (fuel tgtPc fallPc maskDepth : Nat) (env : PtrEnv)
     (takenCode fallCode : Code)
     (s : SyncWaveState) (takenPred : Lane → Bool) (vmsT vmsF : Lane → VmState)
     (hdepth : maskDepth < 48)
@@ -5491,12 +5609,12 @@ theorem compileDag_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves :
     (hv : cfg.validForWaves numWaves = true)
     (hgap : p.cfg.enableStackFrameGaps = false)
     (w : Fin numWaves) (vram : Vram) :
-    ∀ (fuel pc maskDepth : Nat) (env : Reg → PtrOrigin) (c : Code),
+    ∀ (fuel pc maskDepth : Nat) (env : PtrEnv) (c : Code),
       compileDag p fuel pc maskDepth env = some c →
       DagCodeSpec p cfg w vram fuel pc maskDepth env c
   | 0, _, _, _, _, h => by simp [compileDag] at h
   | fuel + 1, pc, maskDepth, env, c, h => by
-    unfold compileDag at h
+    unfold compileDag dagStep at h
     by_cases hpc : (pc < p.numSlots && pc < p.insns.size) = true; rotate_left
     · simp [hpc, guard, Alternative.failure, bind, Option.bind] at h
     simp only [hpc, guard, pure, ↓reduceIte, bind, Option.bind] at h
@@ -5714,7 +5832,7 @@ theorem compileDag_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves :
                     exact hrel1.reg_eq r hr
                 · intro r hr
                   change (env' r).denotes (({ vms i with cu := (vms i).cu - 1 } : VmState).setReg dst res64 |>.getReg r)
-                  dsimp only [env']; unfold setPtrOrigin
+                  dsimp only [env']; rw [setPtrOrigin_apply _ _ _ r hr]
                   by_cases hrd : r == dst
                   · have heq := beq_iff_eq.mp hrd; subst heq
                     simp only [beq_self_eq_true, ↓reduceIte]
@@ -5843,7 +5961,7 @@ theorem compileDag_spec (p : VerifiedProgram) (cfg : Rdna2AbiLayout) {numWaves :
                     exact hrel2.reg_eq r hr
                 · intro r hr
                   change (env' r).denotes (({ vms i with cu := (vms i).cu - 1 } : VmState).setReg dst res64 |>.getReg r)
-                  dsimp only [env']; unfold setPtrOrigin
+                  dsimp only [env']; rw [setPtrOrigin_apply _ _ _ r hr]
                   by_cases hrd : r == dst
                   · have heq := beq_iff_eq.mp hrd; subst heq
                     simp only [beq_self_eq_true, ↓reduceIte]

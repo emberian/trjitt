@@ -199,6 +199,11 @@ def emitOneContract (workDir : System.FilePath) (name : String) (seedBase : UInt
   let mut abortCnt := 0
   let stackZero := pushZeroBytes 128 ByteArray.empty
 
+  -- Keep the one-in-six mix for short programs. Use a denser stride when
+  -- necessary to fit a complete budget sweep and at least one full run.
+  unless prog.numSlots + 1 < 512 do
+    throw <| IO.userError s!"{name}: too many budgets for the 512-case fixture"
+  let stride := min 6 (511 / (prog.numSlots + 1))
   for idx in [:512] do
     let s0 := splitMix64 (seedBase + idx.toUInt64 * 17)
     -- Build 64-byte initial guest input slice (8 x UInt64 words)
@@ -224,9 +229,9 @@ def emitOneContract (workDir : System.FilePath) (name : String) (seedBase : UInt
       else if idx % 7 == 0 then 64 + ((idx % 8).toUInt64 * 8) -- OOB (> 56) -> AccessViolation = 3!
       else ((idx % 7).toUInt64 * 8) -- in-bounds 8-byte aligned [0..48]
 
-    -- Every sixth lane gets the next budget of 0 .. numSlots, so that lanes stop at each place they can.
+    -- Count sampled lanes, so strides sharing a factor with the period work too.
     let cuInit : UInt64 :=
-      if idx % 6 == 0 then (idx / 6 % (prog.numSlots + 1)).toUInt64
+      if idx < 511 && idx % stride == 0 then (idx / stride % (prog.numSlots + 1)).toUInt64
       else (prog.numSlots + 4).toUInt64
 
     let vm0 : VmState := {

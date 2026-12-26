@@ -149,6 +149,7 @@ structure CompiledElf where
   image : LoadedElf
   prog : VerifiedProgram
   compiled : VerifiedProgram
+  frameWords : Nat
 
 /-- Why `compileToElf` returned no ELF. -/
 inductive ElfCompileError where
@@ -163,9 +164,10 @@ inductive ElfCompileError where
     `.ok` only when the loaded program has the compiler's entry and code and the image that
     read-only data, below the stack. -/
 def compileToElf (f : LcnfFun) (rodata : ByteArray := ByteArray.empty) : Except ElfCompileError CompiledElf :=
-  match compileLcnfToSbpf f with
+  match compileAlloc f with
   | .error e => .error (.compile e)
-  | .ok compiled =>
+  | .ok (plan, code) =>
+    let compiled := buildVerifiedProgram code
     let elf := writeElf compiled.version (encodeProgramText compiled) rodata
       compiled.entryPc
     match parseElf elf with
@@ -177,7 +179,7 @@ def compileToElf (f : LcnfFun) (rodata : ByteArray := ByteArray.empty) : Except 
       | .ok prog =>
         if decide (prog.entryPc = compiled.entryPc) && sameCodeB prog compiled &&
             decide (image.rodata.data = rodata.data) && decide (rodata.size ≤ 0x200000000) then
-          .ok { elf, image, prog, compiled }
+          .ok { elf, image, prog, compiled, frameWords := plan.frame }
         else .error .mismatch
 
 /-- What `compileToElf` checked, as equations. -/
@@ -194,7 +196,10 @@ theorem compileToElf_spec {f : LcnfFun} {rodata : ByteArray} {out : CompiledElf}
   unfold compileToElf at h
   split at h
   · cases h
-  · rename_i compiled hc
+  · rename_i plan code ha
+    have hc : compileLcnfToSbpf f = .ok (buildVerifiedProgram code) := by
+      rw [compileLcnfToSbpf, ha]
+      rfl
     dsimp only at h
     split at h
     · cases h
@@ -208,6 +213,25 @@ theorem compileToElf_spec {f : LcnfFun} {rodata : ByteArray} {out : CompiledElf}
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
           exact ⟨hc, rfl, hp, hv, hchk.1.1.1, sameCodeB_sound hchk.1.1.2, ByteArray.ext hchk.1.2, hchk.2⟩
         · cases h
+
+/-- The allocation returned with the bytes is the one used in the run theorem. -/
+theorem compileToElf_frameWords {f : LcnfFun} {rodata : ByteArray} {out : CompiledElf}
+    (h : compileToElf f rodata = .ok out) : out.frameWords = frameWords f := by
+  unfold compileToElf at h
+  split at h
+  · cases h
+  · rename_i plan code ha
+    rw [frameWords, ha]
+    dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · cases h; rfl
+        · cases h
+
+#trjitt_verify_axioms Trjitt.Lcnf.compileToElf_frameWords
 
 /-- **Soundness of the deployed bytes.** If `compileToElf f rodata = .ok out`, then trjitt's loader
     accepts `out.elf` with image `out.image`, the verifier under the runtime's configuration
@@ -490,18 +514,35 @@ def rankOkB (prog : VerifiedProgram) (rank : Array Nat) : Bool :=
       !isCallInsn insn &&
         (succPcs pc insn).all fun s => decide (s < prog.numSlots) && decide (rank[s]! < rank[pc]!)
 
-/-- The longest path to a halting instruction from each slot, by relaxation (it reaches its
-    fixed point within one pass more than the longest path when the graph has no cycle). -/
+/-- Compute longest paths in reverse topological order. A forward-only program
+    needs just a backwards pass. For an earlier successor, defer the slot until
+    all its successors are ready. Each deferred edge is visited once more.
+    Cyclic components stay unresolved and fail the independent `rankOkB` check. -/
 def computeRanks (prog : VerifiedProgram) : Array Nat := Id.run do
-  let mut r : Array Nat := Array.replicate prog.numSlots 0
-  for _ in [0:prog.numSlots + 1] do
-    let r' := (Array.range prog.numSlots).map fun pc =>
-      match prog.insns[pc]! with
-      | none => 0
-      | some insn => (succPcs pc insn).foldl (fun m s => max m (r[s]! + 1)) 0
-    if r' == r then return r
-    r := r'
-  return r
+  let n := prog.numSlots
+  let mut rank := Array.replicate n 0
+  let mut pending := Array.replicate n 0
+  let mut preds : Array (List Nat) := Array.replicate n []
+  let mut ready : List Nat := []
+  for i in [:n] do
+    let pc := n - 1 - i
+    if let some insn := prog.insns[pc]! then
+      for s in succPcs pc insn do
+        if s >= n then continue -- rejected by rankOkB
+        if pc < s && pending[s]! == 0 then
+          rank := rank.set! pc (max rank[pc]! (rank[s]! + 1))
+        else
+          pending := pending.set! pc (pending[pc]! + 1)
+          preds := preds.modify s (pc :: ·)
+    if pending[pc]! == 0 && !preds[pc]!.isEmpty then ready := pc :: ready
+  for _ in [:n] do
+    let s :: rest := ready | break
+    ready := rest
+    for pc in preds[s]! do
+      rank := rank.set! pc (max rank[pc]! (rank[s]! + 1))
+      pending := pending.set! pc (pending[pc]! - 1)
+      if pending[pc]! == 0 then ready := pc :: ready
+  return rank
 
 /-- The number of instructions a run from the entry with no call frames executes at most, when
     the control-flow graph has no cycle: the longest path from the entry plus its final

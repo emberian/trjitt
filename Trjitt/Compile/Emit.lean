@@ -112,7 +112,7 @@ def compileCmd (name path : String) : IO UInt32 := do
       | some b => s!"{b}"
       | none => "none"
     IO.FS.writeFile (path ++ ".stepbound") (bound ++ "\n")
-    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, {frameWords f} frame words, entry {out.prog.entryPc}, stepBound {bound} -> {path}, {path}.stepbound"
+    IO.println s!"{name}: {out.elf.size} bytes, {out.prog.numSlots} slots, {out.frameWords} frame words, entry {out.prog.entryPc}, stepBound {bound} -> {path}, {path}.stepbound"
     pure 0
 
 /-- Load `elf`, run it from `MainnetBench.scenarioVm` on `input` with `cuLimit` compute units, and

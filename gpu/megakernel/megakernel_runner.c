@@ -181,11 +181,13 @@ static void generate(Block *b, unsigned n) {
   }
 }
 
-// Build outgoing lists directly, walking backwards. Each account has
-// separate lists of later readers and writers. Read/read pairs cost no
-// traversal. A target touched through several keys gets only one ticket.
+// Reverse last-writer scan, so outgoing tickets are already contiguous.
+// Readers depend on the next writer. A write also orders every intervening
+// reader, then replaces the frontier for that key. Earlier conflicts reach
+// all later ones through that writer. Each reader is drained at most once.
 static void prepare(Block *b, unsigned n, int baseline) {
-  unsigned head[2 * MAX_N][2] = {0}, link[3 * MAX_N + 1], seen[MAX_N] = {0};
+  unsigned writer[2 * MAX_N] = {0}, readers[2 * MAX_N] = {0};
+  unsigned link[MAX_N], seen[MAX_N] = {0}; // one-based transaction indices
   b->ne = b->nb = 0;
   for (unsigned i = 0; i < n; i++)
     b->tx[i].tickets = 0;
@@ -195,23 +197,36 @@ static void prepare(Block *b, unsigned n, int baseline) {
              arity = t->prog == DERIVE ? 1 : 3;
     t->begin = b->ne;
     for (unsigned k = 0; k < arity; k++) {
-      unsigned *h = head[keys[k]];
-      for (unsigned kind = 0; kind < (k == 2 ? 1 : 2); kind++) {
-        for (unsigned m = h[kind]; m; m = link[m]) {
-          unsigned j = (m - 1) / 3;
-          if (seen[j] == i + 1)
-            continue;
-          seen[j] = i + 1;
-          CHECK(b->ne < 6 * MAX_N);
-          b->edges[b->ne++] = j;
-          b->tx[j].tickets++;
-        }
+      unsigned key = keys[k];
+      CHECK(key < 2 * n);
+      unsigned next = writer[key];
+      if (next && seen[next - 1] != i + 1) {
+        seen[next - 1] = i + 1;
+        CHECK(b->ne < 6 * MAX_N);
+        b->edges[b->ne++] = next - 1;
+        b->tx[next - 1].tickets++;
       }
+      if (k == 2)
+        continue;
+      for (unsigned m = readers[key]; m; m = link[m - 1]) {
+        unsigned j = m - 1;
+        if (seen[j] == i + 1)
+          continue;
+        seen[j] = i + 1;
+        CHECK(b->ne < 6 * MAX_N);
+        b->edges[b->ne++] = j;
+        b->tx[j].tickets++;
+      }
+      readers[key] = 0;
     }
-    for (unsigned k = 0; k < arity; k++) {
-      unsigned *h = &head[keys[k]][k == 2], m = 3 * i + k + 1;
-      link[m] = *h;
-      *h = m;
+    // Publish after all lookups. A read aliasing either write is subsumed.
+    writer[t->src] = i + 1;
+    if (arity == 3) {
+      writer[t->dst] = i + 1;
+      if (t->oracle != t->src && t->oracle != t->dst) {
+        link[i] = readers[t->oracle];
+        readers[t->oracle] = i + 1;
+      }
     }
     t->edges = b->ne - t->begin;
   }
@@ -255,23 +270,34 @@ static int writes(Wire a, unsigned k) {
 static int touches(Wire a, unsigned k) {
   return writes(a, k) || (a.prog == ROUTER && a.oracle == k);
 }
+static int conflict(Wire a, Wire b) {
+  return touches(b, a.src) ||
+         (a.prog == ROUTER && (touches(b, a.dst) || writes(b, a.oracle)));
+}
 static void check_graph(const Block *b, unsigned n) {
-  unsigned seen[MAX_N] = {0}, incoming[MAX_N] = {0};
+  unsigned seen[MAX_N] = {0}, incoming[MAX_N] = {0}, reached[MAX_N] = {0};
   for (unsigned i = 0; i < n; i++) {
     Wire a = b->tx[i];
     CHECK(a.initial == incoming[i] && a.tickets == incoming[i]);
-    for (unsigned e = 0; e < a.edges; e++) {
-      unsigned j = b->edges[a.begin + e];
-      CHECK(i < j && j < n && seen[j] != i + 1);
-      incoming[j]++;
-      seen[j] = i + 1;
-    }
-    for (unsigned j = i + 1; j < n; j++) {
+    // Every ticket is a real conflict and every conflict has a path.
+    // Together these imply equality of the two transitive closures.
+    reached[i] = i + 1;
+    for (unsigned j = i; j < n; j++) {
       Wire t = b->tx[j];
-      int hazard =
-          touches(t, a.src) ||
-          (a.prog == ROUTER && (touches(t, a.dst) || writes(t, a.oracle)));
-      CHECK(hazard == (seen[j] == i + 1));
+      if (reached[j] != i + 1) {
+        CHECK(!conflict(a, t));
+        continue;
+      }
+      for (unsigned e = 0; e < t.edges; e++) {
+        unsigned k = b->edges[t.begin + e];
+        CHECK(j < k && k < n);
+        if (i == j) {
+          CHECK(seen[k] != i + 1 && conflict(a, b->tx[k]));
+          incoming[k]++;
+          seen[k] = i + 1;
+        }
+        reached[k] = i + 1;
+      }
     }
   }
 }

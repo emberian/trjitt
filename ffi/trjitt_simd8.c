@@ -19,8 +19,8 @@
  * `meta[2 * tile]` is the set of lanes whose column of the tile is present; `meta[2 * tile + 1]`
  * the lanes whose column may be stored to directly (the backing bytes are plainly writable) and
  * may therefore be newer than the host buffer. Before the host gets control for a lane (syscall
- * or copy-on-write callback) that lane's newer columns are written back, and afterwards its
- * columns are dropped, since the host may have changed anything.
+ * or copy-on-write callback) that lane's newer columns are written back and its columns dropped,
+ * since the host may change anything.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -138,11 +138,11 @@ typedef struct TrjittSimd8Rt {
     trjitt_host_syscall_cb_t host_cb[8];
     uint32_t  depth[8];            /* per-lane call depth, authoritative while udepth < 0 */
     uint32_t  frames_cap;
-    uint64_t  arena_cap;           /* guest bytes the arena, meta and listed arrays cover */
-    uint8_t  *listed;              /* tile is in `touched` */
-    uint32_t *touched;
-    uint32_t  n_touched;
-    uint32_t  touched_cap;
+    uint64_t  arena_cap;           /* guest bytes the arena and meta arrays cover */
+    /* One entry per present column. m[0] doubles as membership bits. Dropping
+     * a lane rewinds its cursor, so a refill of the same tile is listed again. */
+    uint32_t *touched[8];
+    uint32_t  n_touched[8], touched_cap[8];
     uint64_t  pend_cap;            /* blocks the pend / sum arrays cover */
     uint64_t  halted;              /* lanes halted since their columns were last written back */
     int       busy;
@@ -390,17 +390,17 @@ static int s8_tile_region(const TrjittSimd8Rt *rt, uint64_t a, uint64_t *ro) {
     return -1;
 }
 
-static void s8_touch(TrjittSimd8Rt *rt, uint64_t tile) {
-    if (rt->listed[tile]) return;
-    if (rt->n_touched == rt->touched_cap) {
-        uint32_t cap = rt->touched_cap ? rt->touched_cap * 2 : 256;
-        uint32_t *t = (uint32_t *)realloc(rt->touched, sizeof(uint32_t) * cap);
-        if (!t) return;   /* the tile stays unlisted: it is never marked, so it stays absent */
-        rt->touched = t;
-        rt->touched_cap = cap;
+/* Slow fill may grow a lane's list. The emitted-code helper cannot call out. */
+static int s8_touch(TrjittSimd8Rt *rt, unsigned L, uint64_t tile) {
+    if (rt->n_touched[L] == rt->touched_cap[L]) {
+        uint32_t cap = rt->touched_cap[L] ? rt->touched_cap[L] * 2 : 256;
+        uint32_t *t = (uint32_t *)realloc(rt->touched[L], sizeof(uint32_t) * cap);
+        if (!t) return 0;
+        rt->touched[L] = t;
+        rt->touched_cap[L] = cap;
     }
-    rt->listed[tile] = 1;
-    rt->touched[rt->n_touched++] = (uint32_t)tile;
+    rt->touched[L][rt->n_touched[L]++] = (uint32_t)tile;
+    return 1;
 }
 
 /* Make lane `L`'s column of the tile at region `r`, offset `ro` (64-aligned) present, and
@@ -416,8 +416,7 @@ static void s8_fill_tile(TrjittSimd8Rt *rt, int r, uint64_t ro, unsigned L, int 
             src[w] = s8_word_host(rt->prog, c, r, ro + 8ULL * w, 0);
             if (!src[w]) return;
         }
-        s8_touch(rt, tile);
-        if (!rt->listed[tile]) return;
+        if (!s8_touch(rt, L, tile)) return;
         uint8_t *line = rt->arena + (a << 3) + 8 * L;
         for (int w = 0; w < 8; w++) memcpy(line + 64 * w, src[w], 8);
         m[0] |= bit;
@@ -431,72 +430,35 @@ static void s8_fill_tile(TrjittSimd8Rt *rt, int r, uint64_t ro, unsigned L, int 
     }
 }
 
-/* Write lane `L`'s storable columns back to the host buffers. */
-static void s8_flush_lane(TrjittSimd8Rt *rt, unsigned L) {
+static inline void s8_flush_column(TrjittSimd8Rt *rt, unsigned L, uint64_t tile) {
     uint8_t bit = (uint8_t)(1U << L);
-    const TrjittNativeCtx *c = rt->ctx[L];
-    for (uint32_t i = 0; i < rt->n_touched; i++) {
-        uint64_t tile = rt->touched[i];
-        uint8_t *m = s8_meta(rt, tile);
-        if (!(m[1] & bit)) continue;
-        uint64_t a = tile << 6, ro = 0;
-        int r = s8_tile_region(rt, a, &ro);
-        const uint8_t *line = rt->arena + (a << 3) + 8 * L;
-        for (int w = 0; r >= 0 && w < 8; w++) {
-            uint8_t *dst = s8_word_host(rt->prog, c, r, ro + 8ULL * w, 1);
-            if (dst) memcpy(dst, line + 64 * w, 8);
-        }
-        m[1] &= (uint8_t)~bit;
+    uint8_t *m = s8_meta(rt, tile);
+    if (!(m[1] & bit)) return;
+    uint64_t a = tile << 6, ro = 0;
+    int r = s8_tile_region(rt, a, &ro);
+    const uint8_t *line = rt->arena + (a << 3) + 8 * L;
+    for (int w = 0; r >= 0 && w < 8; w++) {
+        uint8_t *dst = s8_word_host(rt->prog, rt->ctx[L], r, ro + 8ULL * w, 1);
+        if (dst) memcpy(dst, line + 64 * w, 8);
     }
+    m[1] &= (uint8_t)~bit;
 }
 
-/* Forget lane `L`'s columns (after `s8_flush_lane`). */
-static void s8_invalidate_lane(TrjittSimd8Rt *rt, unsigned L) {
-    uint8_t keep = (uint8_t)~(1U << L);
-    for (uint32_t i = 0; i < rt->n_touched; i++) {
-        uint8_t *m = s8_meta(rt, rt->touched[i]);
-        m[0] &= keep;
-        m[1] &= keep;
+/* Commit and invalidate before transferring control. Other lanes retain
+ * their columns, even when they touch exactly the same tiles. */
+static void s8_drop_lane(TrjittSimd8Rt *rt, unsigned L) {
+    for (uint32_t i = 0; i < rt->n_touched[L]; i++) {
+        uint64_t tile = rt->touched[L][i];
+        s8_flush_column(rt, L, tile);
+        s8_meta(rt, tile)[0] &= (uint8_t)~(1U << L);
     }
+    rt->n_touched[L] = 0;
 }
 
-/* Write back and forget the columns of the lanes that halted since the last call. A halted
- * lane's buffers are not looked at again before the batch returns, so one pass over the touched
- * tiles at the end of each runtime entry serves every lane that halted in it. */
 static void s8_sync_halted(TrjittSimd8Rt *rt) {
-    uint8_t hm = (uint8_t)rt->halted;
-    if (!hm) return;
+    for (uint32_t m = (uint32_t)rt->halted; m; m &= m - 1)
+        s8_drop_lane(rt, (unsigned)__builtin_ctz(m));
     rt->halted = 0;
-    for (uint32_t i = 0; i < rt->n_touched; i++) {
-        uint64_t tile = rt->touched[i];
-        uint8_t *m = s8_meta(rt, tile);
-        uint8_t dirty = m[1] & hm;
-        if (dirty) {
-            uint64_t a = tile << 6, ro = 0;
-            int r = s8_tile_region(rt, a, &ro);
-            for (uint8_t d = dirty; r >= 0 && d; d &= (uint8_t)(d - 1)) {
-                unsigned L = (unsigned)__builtin_ctz(d);
-                const uint8_t *line = rt->arena + (a << 3) + 8 * L;
-                for (int w = 0; w < 8; w++) {
-                    uint8_t *dst = s8_word_host(rt->prog, rt->ctx[L], r, ro + 8ULL * w, 1);
-                    if (dst) memcpy(dst, line + 64 * w, 8);
-                }
-            }
-        }
-        m[0] &= (uint8_t)~hm;
-        m[1] &= (uint8_t)~hm;
-    }
-}
-
-static void s8_reset_tiles(TrjittSimd8Rt *rt) {
-    for (uint32_t i = 0; i < rt->n_touched; i++) {
-        uint64_t tile = rt->touched[i];
-        uint8_t *m = s8_meta(rt, tile);
-        m[0] = 0;
-        m[1] = 0;
-        rt->listed[tile] = 0;
-    }
-    rt->n_touched = 0;
 }
 
 /* ------------------------------------------------------------------------------------------
@@ -510,15 +472,12 @@ static int64_t s8_host_cb(TrjittNativeCtx *ctx) {
     for (; rt; rt = rt->outer) {
         for (unsigned L = 0; L < 8; L++) {
             if (rt->ctx[L] != ctx) continue;
-            s8_flush_lane(rt, L);
+            s8_drop_lane(rt, L);
             trjitt_host_syscall_cb_t cb = rt->host_cb[L];
             ctx->syscall_trampoline = cb;
             int64_t rc = cb(ctx);
             if (ctx->syscall_trampoline != cb) rt->host_cb[L] = ctx->syscall_trampoline;
             ctx->syscall_trampoline = rt->host_cb[L] ? s8_host_cb : NULL;
-            /* Dropping the lane's columns costs a refill only for tiles used again. Recopying
-             * every present tile here instead measured 1.7x slower on Token-2022 transfers. */
-            s8_invalidate_lane(rt, L);
             rt->stats.host_callbacks++;
             return rc;
         }
@@ -553,10 +512,11 @@ static inline int s8_arange(const TrjittSimd8Rt *rt, uint64_t va, unsigned w, in
     return *ro + w <= rt->span[*r];
 }
 
-/* Before lane `L`'s host buffer is used for `[a, a + w)`: if a tile of the range is newer in
- * the arena, write the lane's newer columns back. */
+/* A scalar access overlaps at most two columns. They stay present. */
 static inline void s8_sync(TrjittSimd8Rt *rt, unsigned L, uint64_t a, unsigned w) {
-    if ((s8_meta(rt, a >> 6)[1] | s8_meta(rt, (a + w - 1) >> 6)[1]) & (1U << L)) s8_flush_lane(rt, L);
+    uint64_t first = a >> 6, last = (a + w - 1) >> 6;
+    s8_flush_column(rt, L, first);
+    if (first != last) s8_flush_column(rt, L, last);
 }
 
 static int s8_load(TrjittSimd8Rt *rt, unsigned L, uint64_t va, unsigned w, uint64_t *val, uint8_t *fk) {
@@ -1049,11 +1009,6 @@ static uint64_t s8_fn_fill(TrjittSimd8Rt *rt, uint64_t a, uint32_t want_store, u
     if (r == 0 && rt->prog->memcfg.enable_stack_frame_gaps) return 0;
     uint64_t tile = a >> 6;
     uint8_t *m = rt->meta + 2 * tile;
-    if (!rt->listed[tile]) {
-        if (rt->n_touched == rt->touched_cap) return 0;
-        rt->listed[tile] = 1;
-        rt->touched[rt->n_touched++] = (uint32_t)tile;
-    }
     uint64_t *line = (uint64_t *)(void *)(rt->arena + (a << 3));
     for (uint32_t mm = mask & (uint32_t)rt->live; mm; mm &= mm - 1) {
         unsigned L = (unsigned)__builtin_ctz(mm);
@@ -1066,6 +1021,8 @@ static uint64_t s8_fn_fill(TrjittSimd8Rt *rt, uint64_t a, uint32_t want_store, u
         else { src = c->input_ptr; len = c->input_len; wp = c->input_wptr; wlen = c->input_wlen; }
         if (!src || ro + 64 > len) return 0;
         if (!(m[0] & bit)) {
+            if (rt->n_touched[L] == rt->touched_cap[L]) return 0;
+            rt->touched[L][rt->n_touched[L]++] = (uint32_t)tile;
             for (unsigned w = 0; w < 8; w++) {
                 uint64_t v;
                 __builtin_memcpy(&v, src + ro + 8 * w, 8);
@@ -1090,8 +1047,7 @@ static void s8_rt_free(TrjittSimd8Rt *rt) {
     if (!rt) return;
     if (rt->arena) munmap(rt->arena, (size_t)(rt->arena_cap * 8));
     free(rt->meta);
-    free(rt->listed);
-    free(rt->touched);
+    for (unsigned L = 0; L < 8; L++) free(rt->touched[L]);
     free(rt->pend);
     free(rt->sum);
     free(rt->frames);
@@ -1142,17 +1098,13 @@ static int s8_rt_prepare(TrjittSimd8Rt *rt, const TrjittSimd8Program *p, const u
         uint64_t cap = (total + (1ULL << 20) - 1) & ~((1ULL << 20) - 1);
         if (rt->arena) munmap(rt->arena, (size_t)(rt->arena_cap * 8));
         free(rt->meta);
-        free(rt->listed);
-        rt->n_touched = 0;
         rt->arena_cap = 0;
         rt->meta = NULL;
-        rt->listed = NULL;
         rt->arena = (uint8_t *)mmap(NULL, (size_t)(cap * 8), PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (rt->arena == MAP_FAILED) { rt->arena = NULL; return 0; }
         rt->meta = (uint8_t *)calloc((size_t)(cap >> 6), 2);
-        rt->listed = (uint8_t *)calloc((size_t)(cap >> 6), 1);
-        if (!rt->meta || !rt->listed) return 0;
+        if (!rt->meta) return 0;
         rt->arena_cap = cap;
     }
     uint64_t nblk = (uint64_t)p->nb + 1;
@@ -1165,7 +1117,7 @@ static int s8_rt_prepare(TrjittSimd8Rt *rt, const TrjittSimd8Program *p, const u
         rt->pend_cap = (rt->pend && rt->sum) ? words * 64 : 0;
         if (!rt->pend_cap) return 0;
     } else {
-        memset(rt->sum, 0, (size_t)(((rt->pend_cap + 63) / 64) * 8));
+        memset(rt->sum, 0, (size_t)words * 8);
     }
     rt->n_sum_words = words;
     uint32_t depth = p->max_call_depth ? p->max_call_depth : 1;
@@ -1176,10 +1128,11 @@ static int s8_rt_prepare(TrjittSimd8Rt *rt, const TrjittSimd8Program *p, const u
         if (posix_memalign((void **)&rt->frames, 64, (size_t)S8_FRAME_BYTES * depth) != 0) return 0;
         rt->frames_cap = depth;
     }
-    if (!rt->touched) {
-        rt->touched = (uint32_t *)malloc(sizeof(uint32_t) * 1024);
-        if (!rt->touched) return 0;
-        rt->touched_cap = 1024;
+    for (unsigned L = 0; L < 8; L++) {
+        if (rt->touched[L]) continue;
+        rt->touched[L] = (uint32_t *)malloc(sizeof(uint32_t) * 256);
+        if (!rt->touched[L]) return 0;
+        rt->touched_cap[L] = 256;
     }
     rt->prog = p;
     rt->pool = p->pool;
@@ -1303,7 +1256,6 @@ static int64_t s8_exec_chunk(const TrjittSimd8Program *p, TrjittNativeCtx *const
 
     s8_tls_rt = rt->outer;
     rt->busy = 0;
-    s8_reset_tiles(rt);
     for (unsigned i = 0; i < n; i++) {
         TrjittNativeCtx *c = lanes[i];
         c->syscall_trampoline = rt->host_cb[i];
@@ -1325,18 +1277,44 @@ static int64_t s8_exec_chunk(const TrjittSimd8Program *p, TrjittNativeCtx *const
     return rc;
 }
 
+static int s8_ctx_order(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)*(TrjittNativeCtx *const *)a;
+    uintptr_t y = (uintptr_t)*(TrjittNativeCtx *const *)b;
+    return (x > y) - (x < y);
+}
+
+/* Validate the entire call before starting its first chunk. Keep the
+ * common one-wave case allocation-free, including nested calls. */
+static int s8_check_lanes(TrjittNativeCtx *const *lanes, size_t n) {
+    if (n <= 32) {
+        for (size_t i = 0; i < n; i++) {
+            if (!lanes[i]) return -1;
+            for (size_t j = 0; j < i; j++) if (lanes[j] == lanes[i]) return -1;
+        }
+        return 0;
+    }
+    if (n > SIZE_MAX / sizeof(*lanes)) return -1;
+    TrjittNativeCtx **sorted = malloc(n * sizeof(*sorted));
+    if (!sorted) return -10;
+    memcpy(sorted, lanes, n * sizeof(*sorted));
+    qsort(sorted, n, sizeof(*sorted), s8_ctx_order);
+    int rc = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!sorted[i] || (i && sorted[i - 1] == sorted[i])) { rc = -1; break; }
+    }
+    free(sorted);
+    return rc;
+}
+
 S8_API int64_t trjitt_host_exec_simd8(const TrjittSimd8Program *prog, TrjittNativeCtx *const *lanes,
                                       size_t lane_count, TrjittSimd8Stats *out_stats) {
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
     if (!prog || !prog->entry) return -1;
     if (lane_count == 0) return 0;
     if (!lanes) return -1;
-    for (size_t i = 0; i < lane_count; i++) {
-        if (!lanes[i]) return -1;
-        for (size_t j = 0; j < i; j++) if (lanes[j] == lanes[i]) return -1;
-    }
+    int64_t rc = s8_check_lanes(lanes, lane_count);
+    if (rc) return rc;
     if (!trjitt_host_simd8_available()) return -1;
-    int64_t rc = 0;
     for (size_t base = 0; base < lane_count; base += 8) {
         unsigned n = lane_count - base >= 8 ? 8U : (unsigned)(lane_count - base);
         int64_t r = s8_exec_chunk(prog, lanes + base, n, out_stats);

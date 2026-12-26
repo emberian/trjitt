@@ -1,3 +1,4 @@
+import Std.Data.HashSet.Lemmas
 import Trjitt.AxiomGate
 
 /-!
@@ -33,13 +34,87 @@ def isSource (d : Slot) (ps : List (Slot × Slot)) : Bool := ps.any fun p => p.2
 def retarget (d t : Slot) (ps : List (Slot × Slot)) : List (Slot × Slot) :=
   ps.map fun p => (p.1, if p.2 == d then t else p.2)
 
+/-! Index the sources once per elimination step. The allocator uses registers
+and up to 512 stack slots. Use a dense table for that range and a hash set
+for sparse external slot numbers, so a large identifier cannot force a
+large allocation. The proof covers arbitrary inputs, including duplicates. -/
+
+private def countSources (a : Array Nat) : List (Slot × Slot) → Array Nat
+  | [] => a
+  | p :: rest => countSources (a.modify p.2 (· + 1)) rest
+
+private theorem countSources_pos (a : Array Nat) (ps : List (Slot × Slot)) (d : Slot)
+    (hd : d < a.size) :
+    ((countSources a ps)[d]?.getD 0 != 0) = ((a[d] != 0) || isSource d ps) := by
+  induction ps generalizing a with
+  | nil => simp [countSources, isSource, hd]
+  | cons p ps ih =>
+    rw [countSources, ih _ (by simpa using hd)]
+    by_cases he : p.2 = d
+    · simp [Array.getElem_modify, he, isSource]
+    · simp [Array.getElem_modify, he, beq_false_of_ne he, isSource]
+
+private def findFree (ps : List (Slot × Slot)) : Option (Slot × Slot) :=
+  ps.find? fun p => !isSource p.1 ps
+
+private def findFreeIndexed (ps : List (Slot × Slot)) : Option (Slot × Slot) :=
+  let n := ps.foldl (fun m p => max m (p.2 + 1)) 0
+  if n ≤ 522 + ps.length then
+    let counts := countSources (Array.replicate n 0) ps
+    ps.find? fun p => !(p.1 < n && counts[p.1]?.getD 0 != 0)
+  else
+    let sources := Std.HashSet.ofList (ps.map Prod.snd)
+    ps.find? fun p => !sources.contains p.1
+
+private theorem source_bound (ps : List (Slot × Slot)) (m : Nat) :
+    m ≤ ps.foldl (fun n p => max n (p.2 + 1)) m ∧
+    ∀ p ∈ ps, p.2 < ps.foldl (fun n p => max n (p.2 + 1)) m := by
+  induction ps generalizing m with
+  | nil => simp
+  | cons p ps ih =>
+    obtain ⟨h, hp⟩ := ih (max m (p.2 + 1))
+    simp only [List.foldl_cons, List.mem_cons]
+    refine ⟨by omega, fun q hq => ?_⟩
+    rcases hq with rfl | hq
+    · exact Nat.lt_of_succ_le (Nat.le_trans (Nat.le_max_right _ _) h)
+    · exact hp q hq
+
+@[csimp] theorem findFree_eq_indexed : findFree = findFreeIndexed := by
+  funext ps
+  unfold findFree findFreeIndexed
+  generalize hn : ps.foldl (fun (m : Nat) (p : Slot × Slot) => max m (p.2 + 1)) 0 = n
+  dsimp only
+  split
+  · congr 1
+    funext p
+    by_cases h : p.1 < n
+    · have hc := countSources_pos (Array.replicate n 0) ps p.1 (by simpa using h)
+      simp at hc
+      simp [h, hc]
+    · have ha : isSource p.1 ps = false := by
+        apply Bool.eq_false_iff.mpr
+        intro hs
+        obtain ⟨q, hq, he⟩ := List.any_eq_true.mp hs
+        have hq' := (source_bound ps 0).2 q hq
+        rw [hn, beq_iff_eq.mp he] at hq'
+        exact h hq'
+      simp [ha, h]
+  · congr 1
+    funext p
+    have hs : (Std.HashSet.ofList (ps.map Prod.snd)).contains p.1 = isSource p.1 ps := by
+      apply Bool.eq_iff_iff.mpr
+      simp [isSource, List.any_eq_true]
+    rw [hs]
+
+#trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.findFree_eq_indexed
+
 /-- The moves for `ps`, in at most `fuel` steps: a pair whose destination no pair reads is moved
     and dropped; when there is none, the first destination is saved in `tmp`. -/
 def scheduleGo (tmp : Slot) : Nat → List (Slot × Slot) → Option (List MoveOp)
   | _, [] => some []
   | 0, _ :: _ => none
   | fuel + 1, p0 :: rest =>
-    match (p0 :: rest).find? fun p => !isSource p.1 (p0 :: rest) with
+    match findFree (p0 :: rest) with
     | some p =>
       (scheduleGo tmp fuel ((p0 :: rest).filter fun q => q.1 != p.1)).map (.mov p.1 p.2 :: ·)
     | none =>
@@ -109,7 +184,7 @@ private theorem scheduleGo_spec {α : Type} (tmp : Slot) :
     cases ps with
     | nil => simp only [scheduleGo, Option.some.injEq] at h; subst h; exact ⟨nofun, fun _ _ _ => rfl⟩
     | cons p0 rest =>
-      simp only [scheduleGo] at h
+      simp only [scheduleGo, findFree] at h
       generalize hps : p0 :: rest = ps at h hnd htmp
       split at h
       · rename_i p hfind
@@ -189,7 +264,7 @@ private theorem scheduleGo_mem (tmp : Slot) (D S : Slot → Prop) (hDS : ∀ k, 
     cases ps with
     | nil => simp only [scheduleGo, Option.some.injEq] at h; subst h; cases hm
     | cons p0 rest =>
-      simp only [scheduleGo] at h
+      simp only [scheduleGo, findFree] at h
       split at h
       · rename_i p hfind
         obtain ⟨ops', hops', rfl⟩ := Option.map_eq_some_iff.mp h
@@ -246,7 +321,7 @@ private theorem scheduleGo_isSome (tmp : Slot) :
     cases ps with
     | nil => rfl
     | cons p0 rest =>
-      simp only [scheduleGo]
+      simp only [scheduleGo, findFree]
       generalize hps : p0 :: rest = ps at hf hnd htmp
       have hp0 : p0 ∈ ps := hps ▸ List.mem_cons_self ..
       split

@@ -4168,8 +4168,59 @@ static inline void sim_count_small_mem(SimCallFrame *f, uint64_t n) {
     if (n <= 128ULL) f->small_mem++;
 }
 
-/* Syscall and store-fault handler behind `TrjittNativeCtx.syscall_trampoline`. */
+/* Keep one chunk pending until another byte arrives. Only the last chunk
+ * can be a single-chunk root, and only the last parent gets the root flag.
+ * Each set bit of chunks represents a complete subtree on the stack. */
+typedef struct SimBlake3Stream {
+    uint8_t chunk[1024];
+    uint32_t stack[64][8];
+    uint64_t chunks;
+    size_t used, depth;
+} SimBlake3Stream;
 
+static const uint32_t sim_b3_iv[8] = {
+    0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+    0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+};
+
+static void sim_b3_parent(SimBlake3Stream *s, uint32_t cv[8], int final) {
+    uint32_t m[16];
+    memcpy(m, s->stack[--s->depth], 32);
+    memcpy(m + 8, cv, 32);
+    memcpy(cv, sim_b3_iv, 32);
+    sim_blake3_compress(cv, m, 0, 64, 4U | (final && !s->depth ? 8U : 0U));
+}
+
+/* Nonempty leaf of a multi-chunk message. Fold equal-sized siblings on
+ * push, or the entire left frontier on the final leaf. */
+static void sim_b3_chunk(SimBlake3Stream *s, uint8_t *out) {
+    uint32_t cv[8];
+    memcpy(cv, sim_b3_iv, 32);
+    for (size_t off = 0; off < s->used; off += 64) {
+        size_t n = s->used - off;
+        if (n > 64) n = 64;
+        if (n < 64) memset(s->chunk + off + n, 0, 64 - n);
+        uint32_t m[16];
+        for (unsigned j = 0; j < 16; j++) m[j] = sim_rd32_le(s->chunk + off + 4 * j);
+        uint32_t flags = (off == 0 ? 1U : 0U) | (off + n == s->used ? 2U : 0U);
+        sim_blake3_compress(cv, m, s->chunks, (uint32_t)n, flags);
+    }
+    if (out) {
+        while (s->depth) sim_b3_parent(s, cv, 1);
+        memcpy(out, cv, 32);
+    } else {
+        for (uint64_t n = ++s->chunks; !(n & 1U); n >>= 1) sim_b3_parent(s, cv, 0);
+        memcpy(s->stack[s->depth++], cv, 32);
+        s->used = 0;
+    }
+}
+
+static void sim_b3_final(SimBlake3Stream *s, uint8_t out[32]) {
+    if (!s->chunks) sim_blake3_hash(s->chunk, s->used, out);
+    else sim_b3_chunk(s, out);
+}
+
+/* Syscall and store-fault handler behind `TrjittNativeCtx.syscall_trampoline`. */
 static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
     TrjittSimWorker *w = (TrjittSimWorker *)trjitt_host_ctx_data(c);
     SimCallFrame    *f = &w->frames[w->cur_depth - 1U];
@@ -4547,28 +4598,27 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                 return 1;
             }
-            SimSha256    sha;
-            SimSha512    sha512;
-            SimKeccak256 kec;
-            if (c->syscall_id == SIM_SYS_SHA256) sim_sha256_init(&sha);
-            else if (c->syscall_id == SIM_SYS_SHA512) sim_sha512_init(&sha512);
-            else if (c->syscall_id == SIM_SYS_KECCAK256) sim_keccak256_init(&kec);
-
-            uint8_t *b3_cat = NULL;
-            size_t   b3_len = 0U, b3_cap = 0U;
+            union {
+                SimSha256 sha;
+                SimSha512 sha512;
+                SimKeccak256 kec;
+                SimBlake3Stream b3;
+            } hash;
+            if (c->syscall_id == SIM_SYS_SHA256) sim_sha256_init(&hash.sha);
+            else if (c->syscall_id == SIM_SYS_SHA512) sim_sha512_init(&hash.sha512);
+            else if (c->syscall_id == SIM_SYS_KECCAK256) sim_keccak256_init(&hash.kec);
+            else hash.b3.chunks = hash.b3.used = hash.b3.depth = 0;
 
             for (uint64_t i = 0ULL; i < cnt; i++) {
                 uint8_t sl[16];
                 (void)sim_vm_read(w, f, arr_va + i * 16ULL, sl, 16U);
                 uint64_t ptr = sim_rd64_le(sl), sz = sim_rd64_le(sl + 8U);
                 if (!sim_vm_check_readable(w, f, ptr, (size_t)sz)) {
-                    free(b3_cat);
                     c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
                     return 1;
                 }
                 uint64_t scost = (sz / 2ULL > 10ULL) ? (sz / 2ULL) : 10ULL;
                 if (c->cu < (int64_t)scost) {
-                    free(b3_cat);
                     c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 1;
                 }
                 c->cu -= (int64_t)scost;
@@ -4576,31 +4626,33 @@ static int64_t sim_syscall_dispatch(TrjittNativeCtx *c) {
                 uint8_t chunk[512];
                 uint64_t done = 0ULL;
                 while (done < sz) {
+                    if (c->syscall_id == SIM_SYS_BLAKE3) {
+                        if (hash.b3.used == sizeof(hash.b3.chunk)) sim_b3_chunk(&hash.b3, NULL);
+                        size_t take = sizeof(hash.b3.chunk) - hash.b3.used;
+                        if (take > sz - done) take = (size_t)(sz - done);
+                        (void)sim_vm_read(w, f, ptr + done, hash.b3.chunk + hash.b3.used, take);
+                        hash.b3.used += take;
+                        done += take;
+                        continue;
+                    }
                     size_t take = (sz - done > sizeof(chunk)) ? sizeof(chunk) : (size_t)(sz - done);
                     (void)sim_vm_read(w, f, ptr + done, chunk, take);
                     if (c->syscall_id == SIM_SYS_SHA256) {
-                        sim_sha256_update(&sha, chunk, take);
+                        sim_sha256_update(&hash.sha, chunk, take);
                     } else if (c->syscall_id == SIM_SYS_SHA512) {
-                        sim_sha512_update(&sha512, chunk, take);
+                        sim_sha512_update(&hash.sha512, chunk, take);
                     } else if (c->syscall_id == SIM_SYS_KECCAK256) {
-                        sim_keccak256_update(&kec, chunk, take);
-                    } else {
-                        if (b3_len + take > b3_cap) {
-                            b3_cap = (b3_len + take) * 2U + 256U;
-                            b3_cat = (uint8_t *)realloc(b3_cat, b3_cap);
-                        }
-                        memcpy(b3_cat + b3_len, chunk, take);
-                        b3_len += take;
+                        sim_keccak256_update(&hash.kec, chunk, take);
                     }
                     done += (uint64_t)take;
                 }
             }
             uint8_t digest[64];
             const size_t digest_len = (c->syscall_id == SIM_SYS_SHA512) ? 64U : 32U;
-            if (c->syscall_id == SIM_SYS_SHA256) sim_sha256_final(&sha, digest);
-            else if (c->syscall_id == SIM_SYS_SHA512) sim_sha512_final(&sha512, digest);
-            else if (c->syscall_id == SIM_SYS_KECCAK256) sim_keccak256_final(&kec, digest);
-            else { sim_blake3_hash(b3_cat, b3_len, digest); free(b3_cat); }
+            if (c->syscall_id == SIM_SYS_SHA256) sim_sha256_final(&hash.sha, digest);
+            else if (c->syscall_id == SIM_SYS_SHA512) sim_sha512_final(&hash.sha512, digest);
+            else if (c->syscall_id == SIM_SYS_KECCAK256) sim_keccak256_final(&hash.kec, digest);
+            else sim_b3_final(&hash.b3, digest);
 
             if (!sim_vm_write(w, f, digest, out_va, digest_len, &regions_mutated)) {
                 c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
@@ -5029,7 +5081,12 @@ static int sim_prepare_frame(TrjittSimWorker *w,
 
     /* Initialize `TrjittNativeCtx` */
     TrjittNativeCtx *c = &f->host.native;
-    memset(&f->host, 0, sizeof(f->host));
+    /* Guesses are checked on every hit and reseeded for the new map.
+     * Reset all other native and host fields, including the callback state. */
+    const size_t guesses = offsetof(TrjittHostCtx, native.region_guess);
+    const size_t after = guesses + sizeof(c->region_guess);
+    memset(&f->host, 0, guesses);
+    memset((uint8_t *)&f->host + after, 0, sizeof(f->host) - after);
     uint32_t sbpf_ver = f->prog ? f->prog->sbpf_ver : 0U;
     c->regs[1]  = 0x400000000ULL;
     c->regs[2]  = f->ix_data_va; /* SIMD-0449 fast instruction-data pointer! */

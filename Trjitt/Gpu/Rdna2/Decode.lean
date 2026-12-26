@@ -224,6 +224,60 @@ def parse : Nat → Bool → List UInt32 → Option Code
       guard (d ≥ 0 && d.toNat ≤ tail.length)
       return .skip c (← parse fuel false (tail.take d.toNat)) (← parse fuel last (tail.drop d.toNat))
 
+/-- Stop at the branch target. Looking at the rest of the containing
+    region here would make a sequence of short skips quadratic. -/
+private def splitRegion : Nat → List UInt32 → List UInt32 → Option (List UInt32 × List UInt32)
+  | 0, ws, acc => some (acc.reverse, ws)
+  | _ + 1, [], _ => none
+  | n + 1, w :: ws, acc => splitRegion n ws (w :: acc)
+
+private theorem splitRegion_spec (n : Nat) (ws acc : List UInt32) :
+    splitRegion n ws acc =
+      if n ≤ ws.length then some (acc.reverse ++ ws.take n, ws.drop n) else none := by
+  induction n generalizing ws acc with
+  | zero => simp [splitRegion]
+  | succ n ih =>
+    cases ws with
+    | nil => simp [splitRegion]
+    | cons w ws => simp [splitRegion, ih, List.reverse_cons, List.append_assoc]
+
+private def parseFast : Nat → Bool → List UInt32 → Option Code
+  | 0, _, _ => none
+  | _ + 1, last, [] => if last then none else some .stop
+  | fuel + 1, last, w :: ws => do
+    let (pkt, k) ← decodeInst w ws.head?
+    let tail := ws.drop (k - 1)
+    match pkt with
+    | .stop => guard (last && tail.isEmpty); return .stop
+    | .inst i => return .next i (← parseFast fuel last tail)
+    | .branch c d =>
+      guard (d ≥ 0)
+      let (region, rest) ← splitRegion d.toNat tail []
+      return .skip c (← parseFast fuel false region) (← parseFast fuel last rest)
+
+@[csimp] theorem parse_eq_parseFast : parse = parseFast := by
+  funext fuel last words
+  induction fuel generalizing last words with
+  | zero => rfl
+  | succ fuel ih =>
+    cases words with
+    | nil => rfl
+    | cons w ws =>
+      unfold parse parseFast
+      cases decodeInst w ws.head? with
+      | none => rfl
+      | some pair =>
+        obtain ⟨pkt, k⟩ := pair
+        cases pkt with
+        | stop => rfl
+        | inst => simp only [bind, Option.bind, pure, ih]
+        | branch c d =>
+          by_cases hd : d ≥ 0 <;>
+            by_cases hn : d.toNat ≤ (ws.drop (k - 1)).length <;>
+              simp only [bind, Option.bind, guard, Alternative.failure, pure,
+                splitRegion_spec, ih, Bool.and_eq_true, decide_eq_true_eq, hd, hn,
+                and_self, and_false, false_and, ↓reduceIte, List.reverse_nil, List.nil_append]
+
 def decode (words : List UInt32) := parse (words.length + 1) true words
 
 end Trjitt.Gpu.Rdna2

@@ -1,0 +1,13 @@
+# The programs of the fixture: <sha256>  <file>  <address>
+# Deployed mainnet programs, as fetched on 26 December 2026. fetch_programs.py
+# gets and checks them. ROUTER is built from router/ and takes an address made from the seed.
+8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697  spl_token.so       TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d  spl_token_2022.so  TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
+6804554e69fd3a58caa191dc4a58f4c67223d30ca28ab8987f39fc18d2f7374d  spl_ata.so         ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL
+f520eaf096361abbb9639ea4dc3e5388a87b9330e121f476607b87c46ef67954  spl_memo.so        MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr
+c383e1c5b1f578f3d1bf42f12360fca67225b9adda0f3b6c293ad0d6b966818d  raydium_cpmm.so    CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C
+c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f  orca_whirlpool.so  whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc
+54a3415532ebe838778ff29383f6ea3f2e063cb250d39ed1981e8858210e567a  meteora_dlmm.so    LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo
+ab497fa0c0194a80337ac4fe532753e5a363ff451d5278077782e07f9cb25bfe  pump_fun.so        6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P
+303fd7a4540bcd42e9ce715cb7ee5bcde9a1dae27605955d6a45228ed9503e73  pump_fees.so       pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ
+7fdec4838d872b55f04ec300d00f8d7845a66a4fb6b6c6ef7decaea54ecb183b  storm_router.so    ROUTER

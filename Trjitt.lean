@@ -313,6 +313,7 @@ import Trjitt.Backend.X64OracleHost
 import Trjitt.Backend.X64TxHost
 import Trjitt.Backend.RegionTable
 import Trjitt.Backend.RegionTableCheck
+import Trjitt.Backend.RegionTableGrow
 import Trjitt.Backend.RegionTableSame
 import Trjitt.Backend.TxPlacement
 import Trjitt.Backend.X64TxEntry

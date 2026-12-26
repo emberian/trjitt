@@ -9,26 +9,22 @@ output scraping or regular-expression rewriting.
 
   scripts/kernel_c.py            write the headers
   scripts/kernel_c.py --check    verify that the headers match CKernel.emit
+
+The work is done by the Lake executable `trjitt-kernel-c` (Trjitt/KernelCMain.lean). `lake exe` brings it up to date first, so
+that --check never compares the headers with an older CKernel.lean. TRJITT_KERNEL_C names a finished executable to run instead.
 """
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OLEAN = ROOT / ".lake" / "build" / "lib" / "lean" / "Trjitt" / "Decompile" / "CKernel.olean"
 
 
 def main() -> int:
-    if not OLEAN.exists():
-        subprocess.run(["lake", "build", "Trjitt.Decompile.CKernel"], cwd=ROOT, check=True)
-    lean_cmd = shlex.split(os.environ.get("LEAN", "lake env lean"))
-    proc = subprocess.run(
-        [*lean_cmd, "--run", "scripts/KernelC.lean", *sys.argv[1:]],
-        cwd=ROOT,
-    )
-    return proc.returncode
+    exe = os.environ.get("TRJITT_KERNEL_C")
+    cmd = [exe] if exe else ["lake", "exe", "trjitt-kernel-c"]
+    return subprocess.run([*cmd, *sys.argv[1:]], cwd=ROOT).returncode
 
 
 if __name__ == "__main__":

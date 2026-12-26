@@ -45,6 +45,10 @@ lean_exe «trjitt-emit-direct-rdna2» where
 lean_exe «trjitt-slot-spec» where
   root := `Trjitt.SlotSpecMain
 
+/-- Writes and checks the C headers of the kernels (`scripts/kernel_c.py`). -/
+lean_exe «trjitt-kernel-c» where
+  root := `Trjitt.KernelCMain
+
 lean_exe «trjitt-simd8-image» where
   root := `Trjitt.Simd8Image
 

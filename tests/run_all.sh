@@ -17,6 +17,7 @@
 #   TEST_RUNS      a directory of recorded program runs (the format is in tests/keep_run_replay.c), for the replays of kinds
 #   TEST_ENVELOPES "PROGRAM.so FILE.env...": recorded calls of one program (scripts/slot-spec-envelopes)
 #   TEST_CLMM      a world of concentrated-liquidity transactions (scripts/block-replay/clmm_world.py)
+#   TEST_RACE      the programs of scripts/complected-defi-race (fetch_programs.py), a directory of NAME.so
 set -uo pipefail
 cd "$(dirname "$0")/.."
 LIB=${LEAN_LIB_DIR:-$PWD/.lake/build/lib}; OUT=${TEST_OUT:-$(mktemp -d)}; mkdir -p "$OUT/bin" "$OUT/obj"
@@ -187,6 +188,7 @@ only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
 for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend CfgGvnConstProp KnownBitsElide LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64FundedUdiv128 X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$oleans" "$nooleans" l SlotSpecFastIntrinsics
+only "[ -f \"\${TEST_RACE:-}/meteora_dlmm.so\" ] && $oleans" "needs TEST_RACE, or $nooleans" l X64FundedDivModRemShift "${TEST_RACE:-}"
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
 only "$oleans && [ $OS = Linux ]" "needs Linux, with the compiled Lean library" add Arm64FundedIntrinsics "" bash tests/run-arm64-funded.sh
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so

@@ -17,8 +17,8 @@ open Trjitt.Ir Trjitt.Sbpf
 private theorem toUInt32_toNat_of_lt {n : Nat} (h : n < 2 ^ 32) : n.toUInt32.toNat = n :=
   UInt32.toNat_ofNat_of_lt h
 
-/-- Mark `t.toNat` true for every valid direct call `.callImm t` in `[0, k)`. -/
-def collectDirectCallees (ir : PackedIrProg) : Nat → Array Bool → Array Bool
+/-- Mark `t.toNat` with 1 for every valid direct call `.callImm t` in `[0, k)`. -/
+def collectDirectCallees (ir : PackedIrProg) : Nat → ByteArray → ByteArray
   | 0, flags => flags
   | pc + 1, flags =>
     let flags' :=
@@ -26,12 +26,83 @@ def collectDirectCallees (ir : PackedIrProg) : Nat → Array Bool → Array Bool
       | .callImm t =>
         let tn := t.toNat
         if tn < flags.size && tn < ir.numSlots && (ir.getSlot tn == .empty) == false then
-          flags.set! tn true
+          flags.set! tn 1
         else flags
       | _ => flags
     collectDirectCallees ir pc flags'
 
-theorem collectDirectCallees_size (ir : PackedIrProg) (k : Nat) (flags : Array Bool) :
+@[inline] private def nonemptyAt (ir : PackedIrProg) (pc : Nat) : Bool :=
+  let base := 16 * pc
+  if base + 16 ≤ ir.slots.size then (FastByteSlab.baReadU64LE ir.slots base).toUInt8 != 0
+  else false
+
+/-- Scan the packed slots backwards, reading just the tag of non-calls.
+    The builder still checks the destination, including incomplete slots. -/
+private def scanCalls (ir : PackedIrProg) (endOff : Nat) (flags : ByteArray) : ByteArray :=
+  if endOff < 16 then flags else
+    let pos := endOff - 16
+    let flags :=
+      if (FastByteSlab.baReadU64LE ir.slots pos).toUInt8 == 15 then
+        let t := (FastByteSlab.baReadU64LE ir.slots (pos + 8)).toUInt32.toNat
+        if t < flags.size && t < ir.numSlots && nonemptyAt ir t then
+          flags.set! t 1
+        else flags
+      else flags
+    scanCalls ir pos flags
+
+private theorem slot_empty (ir : PackedIrProg) (pc : Nat) :
+    ((ir.getSlot pc == .empty) == false) = nonemptyAt ir pc := by
+  have e : nonemptyAt ir pc = (IrOpView.byte0 (ir.getSlotRaw pc).1 != 0) := by
+    rw [PackedIrProg.getSlotRaw_eq_fast]
+    unfold nonemptyAt PackedIrProg.getSlotRawFast
+    dsimp only
+    split <;> rfl
+  rw [e]
+  unfold PackedIrProg.getSlot IrOpView.decodeSlot
+  dsimp only
+  generalize IrOpView.byte0 _ = tag
+  by_cases h : tag = 0
+  · subst tag; rfl
+  · rw [bne_iff_ne.mpr h]
+    split <;> first | rfl | contradiction
+
+/-- Check the input length once. Even for a truncated slot slab the
+    compiled collector has exactly the semantics of the reference loop. -/
+private def collectFast (ir : PackedIrProg) (k : Nat) (flags : ByteArray) : ByteArray :=
+  if 16 * k ≤ ir.slots.size then scanCalls ir (16 * k) flags
+  else collectDirectCallees ir k flags
+
+@[csimp] private theorem collect_eq : collectDirectCallees = collectFast := by
+  funext ir k flags
+  unfold collectFast
+  split
+  · rename_i h
+    induction k generalizing flags with
+    | zero => rw [collectDirectCallees, scanCalls]; rfl
+    | succ k ih =>
+      rw [collectDirectCallees, scanCalls, ite_eq_right (by omega),
+          show 16 * (k + 1) - 16 = 16 * k by omega]
+      dsimp only
+      rw [ih _ (by omega)]
+      congr 1
+      simp only [slot_empty]
+      unfold PackedIrProg.getSlot IrOpView.decodeSlot
+      rw [PackedIrProg.getSlotRaw_eq_fast]
+      have hk : 16 * k + 16 ≤ ir.slots.size := by omega
+      simp only [PackedIrProg.getSlotRawFast, hk, ↓reduceIte, IrOpView.byte0, IrOpView.word0]
+      generalize (FastByteSlab.baReadU64LE ir.slots (16 * k)).toUInt8 = tag
+      by_cases ht : tag = 15
+      · subst tag; rfl
+      · rw [ite_eq_right (fun e => ht (beq_iff_eq.mp e))]
+        split
+        · rename_i _ _ heq
+          split at heq <;> contradiction
+        · rfl
+  · rfl
+
+#trjitt_verify_axioms collect_eq
+
+theorem collectDirectCallees_size (ir : PackedIrProg) (k : Nat) (flags : ByteArray) :
     (collectDirectCallees ir k flags).size = flags.size := by
   induction k generalizing flags with
   | zero => rfl
@@ -40,8 +111,8 @@ theorem collectDirectCallees_size (ir : PackedIrProg) (k : Nat) (flags : Array B
     cases ir.getSlot k <;> try rfl
     dsimp only; split <;> simp
 
-theorem collectDirectCallees_mono (ir : PackedIrProg) (k : Nat) (flags : Array Bool) {q : Nat}
-    (h : flags[q]! = true) : (collectDirectCallees ir k flags)[q]! = true := by
+theorem collectDirectCallees_mono (ir : PackedIrProg) (k : Nat) (flags : ByteArray) {q : Nat}
+    (h : flags[q]! = 1) : (collectDirectCallees ir k flags)[q]! = 1 := by
   induction k generalizing flags with
   | zero => exact h
   | succ k ih =>
@@ -53,15 +124,15 @@ theorem collectDirectCallees_mono (ir : PackedIrProg) (k : Nat) (flags : Array B
       have hlt : t.toNat < flags.size :=
         of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hcond).1).1
       by_cases eq : t.toNat = q
-      · subst eq; rw [getElem_bang_set_bang_self _ _ _ hlt]
-      · rw [getElem_bang_set_bang_ne _ _ _ _ eq]; exact h
+      · subst eq; rw [ByteArray.getElem!_set!_self _ _ _ hlt]
+      · rw [ByteArray.getElem!_set!_ne _ _ _ _ eq]; exact h
     · exact h
 
-theorem collectDirectCallees_mem (ir : PackedIrProg) (k : Nat) (flags : Array Bool)
+theorem collectDirectCallees_mem (ir : PackedIrProg) (k : Nat) (flags : ByteArray)
     {pc : Nat} {t : UInt32} (hpc : pc < k) (hop : ir.getSlot pc = .callImm t)
     (hfl : t.toNat < flags.size) (htn : t.toNat < ir.numSlots)
     (hne : (ir.getSlot t.toNat == .empty) = false) :
-    (collectDirectCallees ir k flags)[t.toNat]! = true := by
+    (collectDirectCallees ir k flags)[t.toNat]! = 1 := by
   induction k generalizing flags with
   | zero => omega
   | succ k ih =>
@@ -74,24 +145,24 @@ theorem collectDirectCallees_mem (ir : PackedIrProg) (k : Nat) (flags : Array Bo
         rw [hne]; simp [hfl, htn]
       dsimp only
       rw [ite_eq_left hcond]
-      exact collectDirectCallees_mono ir pc _ (getElem_bang_set_bang_self _ _ _ hfl)
+      exact collectDirectCallees_mono ir pc _ (ByteArray.getElem!_set!_self _ _ _ hfl)
     · apply ih _ (by omega)
       cases ir.getSlot k <;> try exact hfl
       dsimp only; split <;> simp [hfl]
 
 /-- Assign dense fixed target IDs `[base, base + cnt)` to every block start `sp`
-    with `flags[sp]! = true`, scanning block indices `k - 1 .. 0`. -/
-def assignProIds (headers : Array X64Stream.Header) (flags : Array Bool) (base : Nat) :
+    with `flags[sp]! = 1`, scanning block indices `k - 1 .. 0`. -/
+def assignProIds (headers : Array X64Stream.Header) (flags : ByteArray) (base : Nat) :
     Nat → Array UInt32 → Nat → Array UInt32 × Nat
   | 0, map, cnt => (map, cnt)
   | i + 1, map, cnt =>
     let sp := headers[i]!.startPc.toNat
-    if sp < flags.size && flags[sp]! && sp < map.size && map[sp]! == 0xFFFFFFFF then
+    if sp < flags.size && flags[sp]! == 1 && sp < map.size && map[sp]! == 0xFFFFFFFF then
       assignProIds headers flags base i (map.set! sp (base + cnt).toUInt32) (cnt + 1)
     else
       assignProIds headers flags base i map cnt
 
-theorem assignProIds_size (headers : Array X64Stream.Header) (flags : Array Bool) (base k : Nat)
+theorem assignProIds_size (headers : Array X64Stream.Header) (flags : ByteArray) (base k : Nat)
     (map : Array UInt32) (cnt : Nat) :
     (assignProIds headers flags base k map cnt).1.size = map.size ∧
     cnt ≤ (assignProIds headers flags base k map cnt).2 ∧
@@ -107,7 +178,7 @@ theorem assignProIds_size (headers : Array X64Stream.Header) (flags : Array Bool
       refine ⟨r.1, r.2.1, by omega⟩
 
 /-- Once `map[q]! ≠ 0xFFFFFFFF`, `assignProIds` never overwrites `map[q]!`. -/
-theorem assignProIds_stable (headers : Array X64Stream.Header) (flags : Array Bool) (base k : Nat)
+theorem assignProIds_stable (headers : Array X64Stream.Header) (flags : ByteArray) (base k : Nat)
     (map : Array UInt32) (cnt : Nat) {q : Nat} (hne : map[q]! ≠ 0xFFFFFFFF) :
     (assignProIds headers flags base k map cnt).1[q]! = map[q]! := by
   induction k generalizing map cnt with
@@ -126,7 +197,7 @@ theorem assignProIds_stable (headers : Array X64Stream.Header) (flags : Array Bo
 
 /-- Every entry newly written by `assignProIds` lies in `[base + cnt, base + endCnt)`
     and is distinct from any entry written at another step (since `cnt` strictly increases!). -/
-theorem assignProIds_range (headers : Array X64Stream.Header) (flags : Array Bool) (base k : Nat)
+theorem assignProIds_range (headers : Array X64Stream.Header) (flags : ByteArray) (base k : Nat)
     (map : Array UInt32) (cnt : Nat)
     (hfit : base + (assignProIds headers flags base k map cnt).2 ≤ 0xFFFFFFFF)
     (hinit : ∀ q, q < map.size → map[q]! ≠ 0xFFFFFFFF → base ≤ map[q]!.toNat ∧ map[q]!.toNat < base + cnt) :
@@ -160,7 +231,7 @@ theorem assignProIds_range (headers : Array X64Stream.Header) (flags : Array Boo
       exact ih map cnt hfit hinit
 
 /-- Distinct slots never receive the same prologue target ID! -/
-theorem assignProIds_inj (headers : Array X64Stream.Header) (flags : Array Bool) (base k : Nat)
+theorem assignProIds_inj (headers : Array X64Stream.Header) (flags : ByteArray) (base k : Nat)
     (map : Array UInt32) (cnt : Nat)
     (hfit : base + (assignProIds headers flags base k map cnt).2 ≤ 0xFFFFFFFF)
     (hinitR : ∀ q, q < map.size → map[q]! ≠ 0xFFFFFFFF → base ≤ map[q]!.toNat ∧ map[q]!.toNat < base + cnt)
@@ -217,11 +288,11 @@ theorem assignProIds_inj (headers : Array X64Stream.Header) (flags : Array Bool)
       exact ih map cnt hfit hinitR hinitI
 
 /-- Every flagged block start `i < k` gets assigned a valid non-sentinel prologue target ID. -/
-theorem assignProIds_hit (headers : Array X64Stream.Header) (flags : Array Bool) (base k : Nat)
+theorem assignProIds_hit (headers : Array X64Stream.Header) (flags : ByteArray) (base k : Nat)
     (map : Array UInt32) (cnt : Nat)
     (hfit : base + (assignProIds headers flags base k map cnt).2 ≤ 0xFFFFFFFF)
     {i : Nat} (hi : i < k)
-    (hfl : headers[i]!.startPc.toNat < flags.size ∧ flags[headers[i]!.startPc.toNat]! = true)
+    (hfl : headers[i]!.startPc.toNat < flags.size ∧ flags[headers[i]!.startPc.toNat]! = 1)
     (hmp : headers[i]!.startPc.toNat < map.size) :
     (assignProIds headers flags base k map cnt).1[headers[i]!.startPc.toNat]! ≠ 0xFFFFFFFF := by
   induction k generalizing map cnt with
@@ -232,7 +303,7 @@ theorem assignProIds_hit (headers : Array X64Stream.Header) (flags : Array Bool)
     · subst eq
       by_cases hcur : map[headers[i]!.startPc.toNat]! = 0xFFFFFFFF
       · have hcond : (decide (headers[i]!.startPc.toNat < flags.size) &&
-            flags[headers[i]!.startPc.toNat]! && decide (headers[i]!.startPc.toNat < map.size) &&
+            (flags[headers[i]!.startPc.toNat]! == 1) && decide (headers[i]!.startPc.toNat < map.size) &&
             (map[headers[i]!.startPc.toNat]! == 0xFFFFFFFF)) = true := by
           rw [hfl.2, hcur]; simp [hfl.1, hmp]
         rw [ite_eq_left hcond] at hfit ⊢
@@ -247,7 +318,7 @@ theorem assignProIds_hit (headers : Array X64Stream.Header) (flags : Array Bool)
         rw [assignProIds_stable headers flags base i _ _ hne]
         exact hne
       · have hcond : (decide (headers[i]!.startPc.toNat < flags.size) &&
-            flags[headers[i]!.startPc.toNat]! && decide (headers[i]!.startPc.toNat < map.size) &&
+            (flags[headers[i]!.startPc.toNat]! == 1) && decide (headers[i]!.startPc.toNat < map.size) &&
             (map[headers[i]!.startPc.toNat]! == 0xFFFFFFFF)) = false := by
           have : (map[headers[i]!.startPc.toNat]! == 0xFFFFFFFF) = false := beq_false_of_ne hcur
           simp [this]
@@ -264,7 +335,7 @@ theorem assignProIds_hit (headers : Array X64Stream.Header) (flags : Array Bool)
     the unique fixed target ID in `[base, base + numPros)` or `0xFFFFFFFF`. -/
 def buildDirectProMap (ir : PackedIrProg) (headers : Array X64Stream.Header) (base : Nat) :
     Array UInt32 × Nat :=
-  let flags := collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false)
+  let flags := collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots)
   assignProIds headers flags base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0
 
 /-- Prologue target ID of layout block `i`, if block `i` is a direct-call target. -/
@@ -289,11 +360,11 @@ theorem buildDirectProMap_ok (ir : PackedIrProg) (headers : Array X64Stream.Head
         base ≤ proId.toNat ∧ proId.toNat < base + res.2) := by
   unfold buildDirectProMap at hfit ⊢
   dsimp only at hfit ⊢
-  have hfit' : base + (assignProIds headers (collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false))
+  have hfit' : base + (assignProIds headers (collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots))
       base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0).2 ≤ 0xFFFFFFFF := by omega
-  let flags := collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false)
+  let flags := collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots)
   have hflSz : flags.size = ir.numSlots := by
-    rw [collectDirectCallees_size, Array.size_replicate]
+    rw [collectDirectCallees_size, zeroByteArray_size]
   have hinitR : ∀ q, q < (Array.replicate ir.numSlots (0xFFFFFFFF : UInt32)).size →
       (Array.replicate ir.numSlots (0xFFFFFFFF : UInt32))[q]! ≠ 0xFFFFFFFF →
       base ≤ (Array.replicate ir.numSlots (0xFFFFFFFF : UInt32))[q]!.toNat ∧
@@ -318,9 +389,9 @@ theorem buildDirectProMap_ok (ir : PackedIrProg) (headers : Array X64Stream.Head
     fun q hq hne => hrg q (by rw [Array.size_replicate]; exact hq) hne,
     fun a b ha hb hne hab => hinj a b (by rw [Array.size_replicate]; exact ha) (by rw [Array.size_replicate]; exact hb) hne hab,
     fun pc i t hpc hop htn hne hi hsp => ?_⟩
-  have hfl : flags[t.toNat]! = true :=
-    collectDirectCallees_mem ir ir.numSlots (Array.replicate ir.numSlots false) hpc hop
-      (by rw [Array.size_replicate]; exact htn) htn hne
+  have hfl : flags[t.toNat]! = 1 :=
+    collectDirectCallees_mem ir ir.numSlots (zeroByteArray ir.numSlots) hpc hop
+      (by rw [zeroByteArray_size]; exact htn) htn hne
   have hhit : (assignProIds headers flags base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0).1[t.toNat]! ≠ 0xFFFFFFFF := by
     rw [← hsp]
     exact assignProIds_hit headers flags base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0
@@ -339,7 +410,7 @@ def countProIds (proMap : Array UInt32) (headers : Array X64Stream.Header) : Nat
   | 0 => 0
   | i + 1 => countProIds proMap headers i + if (proIdAt proMap headers i).isSome then 1 else 0
 
-theorem assignProIds_count_le (headers : Array X64Stream.Header) (flags : Array Bool) (base : Nat) :
+theorem assignProIds_count_le (headers : Array X64Stream.Header) (flags : ByteArray) (base : Nat) :
     ∀ k (map : Array UInt32) (cnt : Nat),
       base + cnt + k < 0xFFFFFFFF →
       (assignProIds headers flags base k map cnt).2 ≤
@@ -384,11 +455,11 @@ theorem buildDirectProMap_count_le (ir : PackedIrProg) (headers : Array X64Strea
       countProIds (buildDirectProMap ir headers base).1 headers headers.size := by
   unfold buildDirectProMap
   have h := assignProIds_count_le headers
-    (collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false))
+    (collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots))
     base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0 (by omega)
   simpa using h
 
-theorem assignProIds_mem_gen (headers : Array X64Stream.Header) (flags : Array Bool) (base : Nat) :
+theorem assignProIds_mem_gen (headers : Array X64Stream.Header) (flags : ByteArray) (base : Nat) :
     ∀ k (map : Array UInt32) (cnt : Nat) q,
       q < map.size → (assignProIds headers flags base k map cnt).1[q]! ≠ 0xFFFFFFFF →
       map[q]! ≠ 0xFFFFFFFF ∨ ∃ i, i < k ∧ headers[i]!.startPc.toNat = q
@@ -417,10 +488,10 @@ theorem buildDirectProMap_mem (ir : PackedIrProg) (headers : Array X64Stream.Hea
       proIdAt (buildDirectProMap ir headers base).1 headers i =
         some (buildDirectProMap ir headers base).1[q]! := by
   have hsz := (assignProIds_size headers
-    (collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false))
+    (collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots))
     base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0).1
   have hmem := assignProIds_mem_gen headers
-    (collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false))
+    (collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots))
     base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0 q
     (by rw [Array.size_replicate]; exact hq) hne
   rcases hmem with hinit | ⟨i, hi, hsp⟩
@@ -432,7 +503,7 @@ theorem buildDirectProMap_mem (ir : PackedIrProg) (headers : Array X64Stream.Hea
     dsimp only at hne ⊢
     rw [hsp, hsz, Array.size_replicate]
     have hcond : (decide (q < ir.numSlots) &&
-        ((assignProIds headers (collectDirectCallees ir ir.numSlots (Array.replicate ir.numSlots false))
+        ((assignProIds headers (collectDirectCallees ir ir.numSlots (zeroByteArray ir.numSlots))
           base headers.size (Array.replicate ir.numSlots 0xFFFFFFFF) 0).1[q]! != 0xFFFFFFFF)) = true := by
       simp [hq, bne_iff_ne, hne]
     exact ite_eq_left hcond

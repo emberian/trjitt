@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.AxiomGate
-import Trjitt.Ir.SlotSpecBehind
+import Trjitt.Ir.SlotSpecFastIntrinsics
 
 /-!
 # Prepared pool- and user-general prefix specialization (`Trjitt.Ir.SlotSpecFast`)
@@ -313,10 +313,32 @@ private def wordsCovered (a : @& Trail) : Bool := Id.run do
        !fastWordCovered fm.m8 fs.2.2.1 || !fastWordCovered fm.m9 fs.2.2.2 then return false
   return true
 
+/-- Store-by-store accounting also handles aliases and partly overwritten words. -/
+private def observe (c : SyscallCfg) (P : PackedIrProg) : Intrinsics.Watch :=
+  fun op a missing =>
+    let writes := stepWrites c P a.t op
+    let remaining := missing - missingWrites a writes
+    ⟨remaining, fun b => missingWrites b writes⟩
+
+@[inline] private def advance (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg)
+    (table : Intrinsics.Table P) (topLevelOnly : Bool) (op : IrOpView) (fuel missing : Nat)
+    (a : Trail) : Option Intrinsics.Hit := Id.run do
+  -- Only a top-level search can ignore the cut points inside a call.
+  if let .callImm g := op then
+    if topLevelOnly then
+      let some b := Intrinsics.decodedStep c allow M P op a | return none
+      let some h := Intrinsics.follow table g.toNat (observe c P) missing (fuel-1) b | return none
+      return some { h with steps := h.steps + 1 }
+  let writes := stepWrites c P a.t op
+  let remaining := missing - missingWrites a writes
+  let some b := Intrinsics.decodedStep c allow M P op a | return none
+  return some ⟨1, b, remaining + missingWrites b writes⟩
+
 /-- Untrusted discovery. Subtract the overwritten bytes before consuming the trail and
     count the replacements afterwards. For top-level cuts the other work per candidate
     is bounded by the eleven registers. A log over budget cannot fit at any later cut. -/
-def scanFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg)
+private def scanWith (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg)
+    (table : Intrinsics.Table P)
     (topLevelOnly : Bool) (maxLog : Option Nat) :
     Nat → Nat → Nat → Nat → Trail → Option Nat → Option Nat
   | 0, _, _, _, _, best => best
@@ -327,23 +349,28 @@ def scanFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P 
       | .callSyscall h => if h == SYS_SOL_LOG then logSize + 4 + (a.t.getReg 2).toNat else logSize
       | _ => logSize
     if maxLog.any (logSize > ·) then best else
-    let writes := stepWrites c P a.t op
-    let remaining := missing - missingWrites a writes
-    match skipStep c allow M P a with
+    match advance c allow M P table topLevelOnly op (fuel+1) missing a with
     | none => best
-    | some b =>
-      let missing := remaining + missingWrites b writes
-      let ok := missing == 0 && (!topLevelOnly || b.t.frames.isEmpty) &&
+    | some ⟨n, b, count⟩ =>
+      if n = 0 then best else
+      let ok := count == 0 && (!topLevelOnly || b.t.frames.isEmpty) &&
         b.t.pc < P.numSlots && wordsCovered b
-      let best' := if ok then some (steps + 1) else best
-      scanFastPrefix c allow M P topLevelOnly maxLog fuel (steps + 1) missing logSize b best'
+      let best' := if ok then some (steps + n) else best
+      scanWith c allow M P table topLevelOnly maxLog (fuel+1-n) (steps+n) count logSize b best'
+termination_by fuel _ _ _ _ _ => fuel
+decreasing_by omega
+
+def scanFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg)
+    (topLevelOnly : Bool) (maxLog : Option Nat) :=
+  scanWith c allow M P {} topLevelOnly maxLog
 
 /-- Every initially marked input or external byte has its own source. Only stack and
     heap marks can be uncovered at entry, and both masks start clear in the C ABI. -/
 private def discover (initial : Prov) (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv)
-    (opened : PackedIrProg) (topLevelOnly : Bool) (maxLog : Option Nat) (missing : Nat) :=
+    (opened : PackedIrProg) (topLevelOnly : Bool) (maxLog : Option Nat) (missing : Nat)
+    (table : Intrinsics.Table opened := {}) : Option Nat :=
   let init : Trail := ⟨env.template, env.marks, initial, 0⟩
-  scanFastPrefix c allow M opened topLevelOnly maxLog env.maxSteps 0 missing 0 init none
+  scanWith c allow M opened table topLevelOnly maxLog env.maxSteps 0 missing 0 init none
 
 /-- Check a `FastPrefixPlan` without cached program facts: `P` has valid
     `DirectEntries`, `env.template` starts at call depth `0`, `skipRun` reaches a covered trail `a`
@@ -992,41 +1019,21 @@ def planSparseFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysMode
     program ready for both discovery and replay. A failed scan disables specialization. -/
 structure PreparedPrefix (P : PackedIrProg) where
   opened : PackedIrProg
+  intrinsics : Intrinsics.Table opened
   opened_eq : opened = openBase P
   scanOk : (DirectEntries.scan P P.numSlots 0 (BitSet.empty P.numSlots)).isSome = true
 
 def preparePrefix (P : PackedIrProg) : Option (PreparedPrefix P) :=
   if h : (DirectEntries.scan P P.numSlots 0 (BitSet.empty P.numSlots)).isSome then
-    some ⟨openBase P, rfl, h⟩
+    let opened := openBase P
+    some ⟨opened, Intrinsics.prepare opened, rfl, h⟩
   else none
-
-/-- One consuming replay produces both the trail and the host's skipped-call records. -/
-private def replay (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg) :
-    Nat → Trail → ByteArray × Nat → Option (Trail × ByteArray × Nat)
-  | 0, a, out => some (a, out)
-  | n + 1, a, out =>
-    let out := recordSkippedCall c P a out
-    match skipStep c allow M P a with
-    | none => none
-    | some b => replay c allow M P n b out
-
-private theorem replay_eq (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
-    (P : PackedIrProg) (n : Nat) (a : Trail) (out : ByteArray × Nat) :
-    replay c allow M P n a out =
-      (skipRun c allow M P n a).map (fun b => (b, skippedCalls c allow M P n a out)) := by
-  induction n generalizing a out with
-  | zero => rfl
-  | succ n ih =>
-    rw [replay, skipRun, skippedCalls]
-    cases skipStep c allow M P a with
-    | none => rfl
-    | some b => exact ih b _
 
 private def evalFrom (initial : Prov) {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
     (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (steps : Nat) :
     Option (FastPrefixPlan × ByteArray × Nat) :=
   if decide (env.template.frames.size = 0) && decide (0 < steps) then
-    match replay c allow M pp.opened steps
+    match Intrinsics.replay pp.intrinsics c allow M steps
         ⟨env.template, env.marks, initial, 0⟩ (ByteArray.empty, 0) with
     | none => none
     | some (a, out) =>
@@ -1044,7 +1051,7 @@ theorem evalPrepared_eq {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallC
       (evalFastPrefix c allow M env P true steps).map fun plan =>
         (plan, skippedCalls c allow M (openBase P) steps
           ⟨env.template, env.marks, .start env.template env.marks, 0⟩ (ByteArray.empty, 0)) := by
-  simp only [evalPrepared, evalFrom, replay_eq, pp.opened_eq, evalFastPrefix, pp.scanOk, Bool.true_and,
+  simp only [evalPrepared, evalFrom, Intrinsics.replay_eq, pp.opened_eq, evalFastPrefix, pp.scanOk, Bool.true_and,
     Bool.not_true, Bool.false_or]
   split
   · cases skipRun c allow M (openBase P) steps
@@ -1058,7 +1065,7 @@ theorem evalPrepared_eq {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallC
 def planPrepared {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCfg)
     (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (maxLog : Nat) :
     Option (SparseFastPlan × ByteArray × Nat) := do
-  let steps ← discover (.start env.template env.marks) c allow M env pp.opened true (some maxLog) 0
+  let steps ← discover (.start env.template env.marks) c allow M env pp.opened true (some maxLog) 0 pp.intrinsics
   let (plan, out) ← evalPrepared pp c allow M env steps
   let sp ← buildSparseFastPlan env plan
   if sp.resumePc < P.numSlots ∧ out.1.size ≤ maxLog then some (sp, out) else none
@@ -1069,7 +1076,7 @@ private def planShared {P : PackedIrProg} (pp : PreparedPrefix P) (c : SyscallCf
     (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (maxLog : Nat) :
     Option (SparseFastPlan × ByteArray × Nat) := do
   let initial := Prov.start env.template env.marks
-  let steps ← discover initial c allow M env pp.opened true (some maxLog) 0
+  let steps ← discover initial c allow M env pp.opened true (some maxLog) 0 pp.intrinsics
   let (plan, out) ← evalFrom initial pp c allow M env steps
   let sp ← buildFrom initial env plan
   if sp.resumePc < P.numSlots ∧ out.1.size ≤ maxLog then some (sp, out) else none

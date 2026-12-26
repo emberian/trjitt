@@ -1891,8 +1891,10 @@ def streamEdges (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat →
       child := none
   return out
 
-def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := true) :
-    (CodeBuf × Array UInt32) × UInt32 :=
+/-- The resume directory consumes the same checked meter and frame bias
+    as the body. Return them with the layout so it need not plan twice. -/
+def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := true) :
+    ((CodeBuf × Array UInt32) × UInt32) × Array Meter.At × Nat :=
   let ⟨plan, headers, callx, getBlock⟩ := input
   let n := headers.size
   let numSlots := ir.numSlots
@@ -2188,7 +2190,11 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invert
     for pc in [:numSlots] do
       if offs[pc]! == 0 then offs := offs.set! pc overrun
     return offs
-  ((st.cb, offs), hotEnd)
+  (((st.cb, offs), hotEnd), meter, targets.frameBias)
+
+def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := true) :
+    (CodeBuf × Array UInt32) × UInt32 :=
+  (layoutWithMeter workers ir input invertNext).1
 
 def compileX64LayoutWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) :
     (CodeBuf × Array UInt32) × UInt32 :=

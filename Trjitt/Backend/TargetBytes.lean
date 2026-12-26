@@ -116,18 +116,20 @@ theorem x64Bytes_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :
   rfl
 
 /-- The x86-64 planner cuts the blocks itself and reads the flags and the order alone. -/
+theorem X64Stream.build_flags (ir : PackedIrProg) (order : Array UInt32) :
+    X64Stream.build ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order } =
+      X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order } := by
+  obtain ⟨h1, h2, h3⟩ := FastFrontend.buildCallFlagsCfg_flags ir
+  unfold X64Stream.build directBounds Reach.mask
+  dsimp only
+  rw [h1, h2, h3]
+  rfl
+
 theorem x64Bytes_flags (workers : Nat) (ir : PackedIrProg) (order : Array UInt32) :
     x64Bytes workers ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order } =
       x64Bytes workers ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order } := by
-  obtain ⟨h1, h2, h3⟩ := FastFrontend.buildCallFlagsCfg_flags ir
-  have h : X64Stream.build ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order } =
-      X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order } := by
-    unfold X64Stream.build directBounds Reach.mask
-    dsimp only
-    rw [h1, h2, h3]
-    rfl
   unfold x64Bytes
-  rw [h]
+  rw [X64Stream.build_flags]
 
 /-- `imageOf`, with the plan made by `workers` threads. -/
 def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
@@ -165,6 +167,7 @@ theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (pres
       rfl
 
 #trjitt_verify_axioms codeFor_eq_fast
+#trjitt_verify_axioms X64Stream.build_flags
 #trjitt_verify_axioms x64Bytes_eq
 #trjitt_verify_axioms imageFor_eq
 

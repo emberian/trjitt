@@ -67,7 +67,7 @@ HOT_C_SLAB_EMITTERS = [
 
 def extract_c_functions(c_src: str):
     """Yield `(func_name, body)` for top-level Lean-generated C functions."""
-    rx = re.compile(r"^LEAN_EXPORT\s+[A-Za-z0-9_* ]+\s+(l(?:p)?_[A-Za-z0-9_]+)\([^)]*\)\s*\{", re.M)
+    rx = re.compile(r"^LEAN_EXPORT\s+[A-Za-z0-9_* ]+\s+(l(?:p)?_[A-Za-z0-9_]+|trjitt_cabi_compile_resumable)\([^)]*\)\s*\{", re.M)
     matches = list(rx.finditer(c_src))
     for idx, m in enumerate(matches):
         start = m.end()
@@ -114,6 +114,11 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
             fail("forward table writes lost the ownership check")
     if name.endswith("_FusedPipeline_fusedScanAndLowerFrameLoop___redArg") and "_ensureRunTable(" not in body:
         fail("first register run can detach a persistent array")
+    # The resume directory reads the meter and the blocks that the layout used.
+    if rel.name == "CAbiExports.c" and ("_resumableX64" in name or name == "trjitt_cabi_compile_resumable"):
+        for call in ("_Meter_checkedOwned(", "_Meter_checked(", "_buildDirectProMap(", "_buildBlockBoundsCfg("):
+            if call in body:
+                fail(f"resume directory plans again through {call[:-1]}")
     if name.endswith("_X64Emit_Meter_make"):
         # Mutable suffixes contain the header/calls/free flags and counters.
         # A single shared seed can occur both within and across these calls.
@@ -154,7 +159,7 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
         # 2. Hot inner loops must not allocate heap closures
         for fname, body in extract_c_functions(c_src):
             if rel.stem in {"FusedPipeline", "DeadStoreAndCopyDce", "DomWindowHoist",
-                             "X64Meter", "X64Emit", "X64PlanDefs"}:
+                             "X64Meter", "X64Emit", "X64PlanDefs", "CAbiExports"}:
                 audit_optimizer(rel, fname, body, errors)
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
                 if "lean_alloc_closure(" in body:

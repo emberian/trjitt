@@ -70,34 +70,8 @@ private theorem macro_frameOp {ver : Version} {cfg : AgaveConfig} {q : Nat} (r :
 private theorem spec_forwardWin_frameOp (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots)
     (h : FrameOpOk p.version p.cfg (p.getSlot q)) :
     FrameOpOk p.version p.cfg
-      ((optimizePackedForwardWin.run
-        (StackAliasFold.stackAliasFoldPass.run
-          (LeafInline.leafInlinePass.run
-            (IntrinsicCollapse.intrinsicCollapsePass.run
-              (DirectEntries.specialize.run p))))).getSlot q) := by
-  let p0 := DirectEntries.specialize.run p
-  have h0 : FrameOpOk p.version p.cfg (p0.getSlot q) := h
-  have hdr1 := IntrinsicCollapse.intrinsicCollapsePass_hdr p0
-  have h1 : FrameOpOk p.version p.cfg ((IntrinsicCollapse.intrinsicCollapsePass.run p0).getSlot q) :=
-    IntrinsicCollapse.intrinsicCollapsePass_frameOps p0 q hq h0
-  let p1 := IntrinsicCollapse.intrinsicCollapsePass.run p0
-  have hq1 : q < p1.numSlots := by rw [hdr1.numSlots_eq]; exact hq
-  have hdr2 := LeafInline.leafInlinePass_hdr p1
-  have h2 : FrameOpOk p.version p.cfg ((LeafInline.leafInlinePass.run p1).getSlot q) := by
-    have := LeafInline.leafInlinePass_frameOps p1 q hq1 (by rw [hdr1.version_eq, hdr1.cfg_eq]; exact h1)
-    rwa [hdr1.version_eq, hdr1.cfg_eq] at this
-  let p2 := LeafInline.leafInlinePass.run p1
-  have hq2 : q < p2.numSlots := by rw [hdr2.numSlots_eq]; exact hq1
-  have hdr3 := StackAliasFold.stackAliasFoldPass_hdr p2
-  have h3 : FrameOpOk p.version p.cfg ((StackAliasFold.stackAliasFoldPass.run p2).getSlot q) := by
-    have := StackAliasFold.stackAliasFoldPass_frameOps p2 q
-      (by rw [hdr2.version_eq, hdr1.version_eq, hdr2.cfg_eq, hdr1.cfg_eq]; exact h2)
-    rwa [hdr2.version_eq, hdr1.version_eq, hdr2.cfg_eq, hdr1.cfg_eq] at this
-  let p3 := StackAliasFold.stackAliasFoldPass.run p2
-  have hq3 : q < p3.numSlots := by rw [hdr3.numSlots_eq]; exact hq2
-  have h4 := optimizePackedForwardWin_frameOps p3 q hq3
-    (by rw [hdr3.version_eq, hdr2.version_eq, hdr1.version_eq, hdr3.cfg_eq, hdr2.cfg_eq, hdr1.cfg_eq]; exact h3)
-  rwa [hdr3.version_eq, hdr2.version_eq, hdr1.version_eq, hdr3.cfg_eq, hdr2.cfg_eq, hdr1.cfg_eq] at h4
+      ((optimizePackedForwardWin.run (DirectEntries.specialize.run p)).getSlot q) :=
+  optimizePackedForwardWin_frameOps (DirectEntries.specialize.run p) q hq h
 
 theorem optimizePackedFusedFull_frameOps (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots)
     (h : FrameOpOk p.version p.cfg (p.getSlot q)) :
@@ -339,11 +313,7 @@ theorem optimizePackedFusedFull_header (p : PackedIrProg) :
   rw [optimizePackedFusedFull_run_eq]
   exact (runMacroAndBranchFusion_header _).trans ((dead_header _).trans
     ((SameHeader.of_hdr (chainWindowPass_rel _).hdr).trans
-      ((SameHeader.of_hdr (optimizePackedForwardWin_hdr _)).trans
-        ((SameHeader.of_hdr (StackAliasFold.stackAliasFoldPass_hdr _)).trans
-          ((SameHeader.of_hdr (LeafInline.leafInlinePass_hdr _)).trans
-            ((SameHeader.of_hdr (IntrinsicCollapse.intrinsicCollapsePass_hdr _)).trans
-              (spec_header p)))))))
+      ((SameHeader.of_hdr (optimizePackedForwardWin_hdr _)).trans (spec_header p))))
 
 private theorem frameSafe_of_header {ver : Version} {text : ByteArray} {entryPc : Nat}
     {cfg : AgaveConfig} {prog : VerifiedProgram}

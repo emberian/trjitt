@@ -644,22 +644,10 @@ theorem optimizePackedFusedFull_heads (p : PackedIrProg) (hwf : PackedIrWf p) (h
   have h1 := directEntries_heads p hwf F
   generalize e1 : DirectEntries.specialize.run p = p1 at w1 h1 ⊢
   have n1 : p1.numSlots = p.numSlots := by rw [← e1]; rfl
-  have w1a := IntrinsicCollapse.intrinsicCollapsePass.wf p1 w1
-  have h1a := intrinsicCollapseCore_heads p1 w1 h1
-  have n1a := IntrinsicCollapse.intrinsicCollapsePass_numSlots_eq p1
-  generalize IntrinsicCollapse.intrinsicCollapsePass.run p1 = p1a at w1a h1a n1a ⊢
-  have w1b := LeafInline.leafInlinePass.wf p1a w1a
-  have h1b := leafInlineCore_heads p1a w1a h1a
-  have n1b := LeafInline.leafInlinePass_numSlots_eq p1a
-  generalize LeafInline.leafInlinePass.run p1a = p1b at w1b h1b n1b ⊢
-  have w1c := StackAliasFold.stackAliasFoldPass.wf p1b w1b
-  have h1c := stackAliasFold_heads p1b w1b h1b
-  have n1c := StackAliasFold.stackAliasFoldPass_numSlots_eq p1b
-  generalize StackAliasFold.stackAliasFoldPass.run p1b = p1c at w1c h1c n1c ⊢
-  have w2 := optimizePackedForwardWin.wf p1c w1c
-  have h2 := optimizePackedForwardWin_heads p1c w1c h1c
-  have n2 := optimizePackedForwardWin_numSlots_eq p1c
-  generalize optimizePackedForwardWin.run p1c = p2 at w2 h2 n2 ⊢
+  have w2 := optimizePackedForwardWin.wf p1 w1
+  have h2 := optimizePackedForwardWin_heads p1 w1 h1
+  have n2 := optimizePackedForwardWin_numSlots_eq p1
+  generalize optimizePackedForwardWin.run p1 = p2 at w2 h2 n2 ⊢
   have w3 := chainWindowPass.wf p2 w2
   have h3 := chainWindowPass_heads p2 w2 h2
   have n3 := chainWindowPass_numSlots_eq p2
@@ -674,24 +662,9 @@ theorem optimizePackedFusedFull_heads (p : PackedIrProg) (hwf : PackedIrWf p) (h
 theorem optimizePackedFusedFull_empty (p : PackedIrProg) (hwf : PackedIrWf p) {i : Nat} (hi : i < p.numSlots) :
     ((optimizePackedFusedFull.run p).getSlot i == .empty) = (p.getSlot i == .empty) := by
   rw [optimizePackedFusedFull_run_eq]
-  let p0 := DirectEntries.specialize.run p
-  have hi0 : i < p0.numSlots := hi
-  let p1 := IntrinsicCollapse.intrinsicCollapsePass.run p0
-  have hi1 : i < p1.numSlots := by
-    rw [IntrinsicCollapse.intrinsicCollapsePass_numSlots_eq]; exact hi0
-  let p2 := LeafInline.leafInlinePass.run p1
-  have hi2 : i < p2.numSlots := by
-    rw [LeafInline.leafInlinePass_numSlots_eq]; exact hi1
-  let p3 := StackAliasFold.stackAliasFoldPass.run p2
-  have hi3 : i < p3.numSlots := by
-    rw [StackAliasFold.stackAliasFoldPass_numSlots_eq]; exact hi2
-  have w := deadDefElimPass.wf _ (chainWindowPass.wf _ (optimizePackedForwardWin.wf _
-    (StackAliasFold.stackAliasFoldPass.wf _ (LeafInline.leafInlinePass.wf _
-      (IntrinsicCollapse.intrinsicCollapsePass.wf _ (DirectEntries.specialize.wf p hwf))))))
+  have w := deadDefElimPass.wf _ (chainWindowPass.wf _ (optimizePackedForwardWin.wf _ (DirectEntries.specialize.wf p hwf)))
   exact (macroAndBranchFusionPass_empty _ w i).trans ((deadDefElimPass_flow _ i).empty.trans
-    ((chainWindowPass_flow _ i).empty.trans ((optimizePackedForwardWin_flow p3 i hi3).empty.trans
-      ((stackAliasFold_flow p2 i hi2).empty.trans ((leafInlineCore_flow p1 i hi1).empty.trans
-        (intrinsicCollapseCore_flow p0 i hi0).empty)))))
+    ((chainWindowPass_flow _ i).empty.trans (optimizePackedForwardWin_flow (DirectEntries.specialize.run p) i hi).empty))
 
 #trjitt_verify_axioms macroAndBranchFusionPass_heads
 #trjitt_verify_axioms directEntries_heads

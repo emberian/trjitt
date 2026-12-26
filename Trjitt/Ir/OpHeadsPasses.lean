@@ -1,4 +1,6 @@
 import Trjitt.Ir.FrameBoundsPasses
+import Trjitt.Ir.IntrinsicCollapseCore
+import Trjitt.Ir.LeafInlineCore
 import Trjitt.SbpfLeaders
 import Trjitt.Backend.OpHeads
 

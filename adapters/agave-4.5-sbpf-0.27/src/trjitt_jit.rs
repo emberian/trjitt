@@ -25,11 +25,13 @@
 
 #![allow(missing_docs, dead_code, clippy::arithmetic_side_effects, clippy::ptr_as_ptr)]
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::ffi::{c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering},
+    atomic::{AtomicU64, AtomicU8, Ordering},
     Mutex, OnceLock,
 };
 use std::time::Instant;
@@ -226,8 +228,10 @@ fn counts_invocations() -> bool {
     *COUNTS.get_or_init(|| env_flag("TRJITT_STATS", false))
 }
 
-/// Live compiled programs, for the sizes in [`runtime_stats`].
-static LIVE_TRJITT_HANDLES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Live compiled programs by the number of their handle, for the sizes in [`runtime_stats`].
+/// Handles come and go with the host's program cache, thousands at an epoch boundary: taking one
+/// out must not look at the others.
+static LIVE_TRJITT_HANDLES: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[allow(dead_code)]
@@ -300,8 +304,8 @@ pub fn runtime_stats() -> JitRuntimeStats {
             .unwrap_or_else(|e| e.into_inner());
         let sum = match LIB.get() {
             Some(Ok(lib)) => guard
-                .iter()
-                .map(|&(_, prog)| unsafe { lib.code_bytes(prog as *const TrjittHostProgram) })
+                .values()
+                .map(|&prog| unsafe { lib.code_bytes(prog as *const TrjittHostProgram) })
                 .fold(0u64, u64::saturating_add),
             _ => 0,
         };
@@ -355,7 +359,16 @@ struct TrjittExtRegion {
 
 const EXT_INLINE_CAP: usize = 64;
 
-/// The region table of one run: in place for up to `N` entries, otherwise on the heap.
+thread_local! {
+    /// Heap tables that finished runs of this thread have given back, for its next runs. A run
+    /// inside a run (a program that a builtin of another one starts) holds a table of its own
+    /// while the outer one is still read, so there is one for each depth the thread has reached.
+    static SPARE_TABLES: RefCell<Vec<Vec<std::mem::MaybeUninit<TrjittExtRegion>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The region table of one run: in place for up to `N` entries, otherwise on the heap, in a
+/// table that the thread keeps between runs.
 struct ExtRegionsBuf<const N: usize> {
     inline: [std::mem::MaybeUninit<TrjittExtRegion>; N],
     spill: Vec<std::mem::MaybeUninit<TrjittExtRegion>>,
@@ -376,8 +389,23 @@ impl<const N: usize> ExtRegionsBuf<N> {
         if len <= N {
             &mut self.inline
         } else {
+            if self.spill.capacity() == 0 {
+                // None while the thread is ending: then this run allocates, as every run once did.
+                if let Ok(Some(spare)) = SPARE_TABLES.try_with(|spare| spare.borrow_mut().pop()) {
+                    self.spill = spare;
+                }
+            }
             self.spill.resize_with(len, std::mem::MaybeUninit::uninit);
             &mut self.spill
+        }
+    }
+}
+
+impl<const N: usize> Drop for ExtRegionsBuf<N> {
+    fn drop(&mut self) {
+        if self.spill.capacity() != 0 {
+            let table = std::mem::take(&mut self.spill);
+            let _ = SPARE_TABLES.try_with(|spare| spare.borrow_mut().push(table));
         }
     }
 }
@@ -419,8 +447,13 @@ struct BlockProfile {
     fns: ProfileFns,
     path: PathBuf,
     profile: Mutex<ProfileHandle>,
-    runs_left: AtomicU32,
+    /// In the low half the runs still to hand out, in the high half those handed out whose
+    /// blocks are not in the profile yet.
+    runs: AtomicU64,
 }
+
+/// One run that is handed out and not yet added, in [`BlockProfile::runs`].
+const RUN_OUT: u64 = 1 << 32;
 
 struct ProfileHandle {
     raw: *mut c_void,
@@ -475,7 +508,7 @@ impl BlockProfile {
             fns,
             path,
             profile: Mutex::new(ProfileHandle { raw, changed: false }),
-            runs_left: AtomicU32::new(wanted.saturating_sub(had)),
+            runs: AtomicU64::new(u64::from(wanted.saturating_sub(had))),
         })
     }
 
@@ -488,53 +521,87 @@ impl BlockProfile {
         order
     }
 
-    /// Whether the next run is one to record.
+    /// Whether the next run is one to record. A run that is told yes ends in [`Self::add`].
     #[inline]
     fn wants_run(&self) -> bool {
-        let mut left = self.runs_left.load(Ordering::Relaxed);
-        while left != 0 {
-            match self.runs_left.compare_exchange_weak(
-                left,
-                left - 1,
+        let mut runs = self.runs.load(Ordering::Relaxed);
+        while runs as u32 != 0 {
+            match self.runs.compare_exchange_weak(
+                runs,
+                runs - 1 + RUN_OUT,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return true,
-                Err(now) => left = now,
+                Err(now) => runs = now,
             }
         }
         false
     }
 
     fn add(&self, kind: u32, starts: &[u32]) {
-        let mut handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
-        handle.changed = true;
-        unsafe { (self.fns.add_run)(handle.raw, kind, starts.as_ptr(), starts.len() as u32) };
-        if self.runs_left.load(Ordering::Relaxed) == 0 {
-            self.save(&mut handle);
+        let image = {
+            let mut handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+            handle.changed = true;
+            unsafe { (self.fns.add_run)(handle.raw, kind, starts.as_ptr(), starts.len() as u32) };
+            // The last runs are handed out together and end one after the other, each when
+            // there is none left to hand out. Only the one whose blocks complete the profile
+            // writes the file, with the blocks of all of them, since each was added under the lock.
+            if self.runs.fetch_sub(RUN_OUT, Ordering::Relaxed) == RUN_OUT {
+                self.image(&mut handle)
+            } else {
+                None
+            }
+        };
+        // Written without the lock: no run waits for the disk to hand its blocks in.
+        if let Some(image) = image {
+            self.publish(&image);
         }
     }
 
-    fn save(&self, handle: &mut ProfileHandle) {
+    /// The words of the profile's file, if the profile changed since they were last taken.
+    fn image(&self, handle: &mut ProfileHandle) -> Option<Vec<u32>> {
         if !std::mem::take(&mut handle.changed) {
-            return;
+            return None;
         }
         let len = unsafe { (self.fns.write)(handle.raw, std::ptr::null_mut(), 0) };
         let mut words = vec![0u32; len as usize];
         unsafe { (self.fns.write)(handle.raw, words.as_mut_ptr(), len) };
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        // Other processes may read or write the same file: replace it whole.
-        let temporary = self.path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, bytes).is_ok() {
-            let _ = std::fs::rename(&temporary, &self.path);
+        words.iter_mut().for_each(|word| *word = word.to_le());
+        Some(words)
+    }
+
+    fn publish(&self, image: &[u32]) {
+        static WRITTEN: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: the bytes of initialized `u32`s, in the order of the file.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(image.as_ptr().cast::<u8>(), std::mem::size_of_val(image))
+        };
+        // Other processes, and other handles of this one, may read or write the same file:
+        // replace it whole, from a file that only this call writes.
+        let temporary = self.path.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        if std::fs::write(&temporary, bytes).is_err()
+            || std::fs::rename(&temporary, &self.path).is_err()
+        {
+            let _ = std::fs::remove_file(&temporary);
         }
     }
 }
 
 impl Drop for BlockProfile {
     fn drop(&mut self) {
-        let mut handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
-        self.save(&mut handle);
+        let image = {
+            let mut handle = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+            self.image(&mut handle)
+        };
+        if let Some(image) = image {
+            self.publish(&image);
+        }
+        let handle = self.profile.get_mut().unwrap_or_else(|e| e.into_inner());
         unsafe { (self.fns.free)(handle.raw) }
     }
 }
@@ -1038,9 +1105,7 @@ impl Drop for TrjittJitProgram {
             let mut guard = LIVE_TRJITT_HANDLES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard.iter().position(|(id, _)| *id == self.id) {
-                guard.swap_remove(pos);
-            }
+            guard.remove(&self.id);
         }
         unsafe { (self.lib.free)(self.prog) }
     }
@@ -1761,7 +1826,7 @@ impl TrjittJitProgram {
             let mut guard = LIVE_TRJITT_HANDLES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.push((id, prog as usize));
+            guard.insert(id, prog as usize);
             id
         };
         Ok(Self {
@@ -1774,7 +1839,7 @@ impl TrjittJitProgram {
             region_mem: RegionMem::new(executable),
             direct_stack,
             tracking: entry.and(Tracking::new(lib)),
-            profile: profile.filter(|p| p.runs_left.load(Ordering::Relaxed) != 0),
+            profile: profile.filter(|p| p.runs.load(Ordering::Relaxed) != 0),
         })
     }
 

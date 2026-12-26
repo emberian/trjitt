@@ -38,8 +38,11 @@ static inline const CabiCacheEntry *cabi_cache_find(
         if (e->h1 == h1 && e->h2 == h2 && e->len == len && e->mode == mode &&
             (!raw || (e->entry_pc == entry_pc && e->sbpf_ver == sbpf_ver)) &&
             memcmp(e->content, content, (size_t)len) == 0) {
-            /* Readers can race only with other readers on this byte. */
-            __atomic_store_n(&e->accessed, 1, __ATOMIC_RELAXED);
+            /* Readers can race only with other readers on this byte, and all of them store 1.
+             * A hit on an entry that is already marked stores nothing: the store would take the
+             * entry's cache line away from every other core that looks the same program up. */
+            if (!__atomic_load_n(&e->accessed, __ATOMIC_RELAXED))
+                __atomic_store_n(&e->accessed, 1, __ATOMIC_RELAXED);
             return e;
         }
     }

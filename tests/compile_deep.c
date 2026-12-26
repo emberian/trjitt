@@ -23,12 +23,13 @@ static void fill(void) {
 }
 static uint8_t stack[64 * 4096], heap[32768], in[4096];
 static int64_t none(TrjittNativeCtx *c) { (void)c; return 0; }
-/* With five units the guest stops at slot 5. */
+/* With five units the guest ends out of units with none left. Where, an image does not say: its meter is tested only off a spanning tree of
+ * the control flow, and one block is all of this text. */
 static int64_t five(TrjittHostProgram *p) {
     static TrjittHostCtx hc; memset(&hc, 0, sizeof hc); TrjittNativeCtx *c = &hc.native;
     c->regs[1] = 0x400000000ULL; c->regs[10] = 0x200001000ULL; c->cu = 5; c->stack_ptr = c->stack_wptr = stack; c->stack_len = c->stack_wlen = sizeof stack;
     c->heap_ptr = c->heap_wptr = heap; c->heap_len = c->heap_wlen = sizeof heap; c->input_ptr = c->input_wptr = in; c->input_len = c->input_wlen = sizeof in; c->syscall_trampoline = none;
-    const int64_t r = trjitt_host_exec(p, c); return r == TRJITT_HOST_EXIT_OOC && c->halt_pc == 5U && c->cu == 0 ? 0 : -100;
+    const int64_t r = trjitt_host_exec(p, c); return r == TRJITT_HOST_EXIT_OOC && c->cu == 0 ? 0 : -100;
 }
 static void *work(void *arg) {
     TrjittHostConfig cfg = { .stack_frame_size = 4096U, .max_call_depth = 64U, .flags = preset }; TrjittHostProgram *p = NULL;

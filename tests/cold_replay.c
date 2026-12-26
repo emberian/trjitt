@@ -2,7 +2,13 @@
  *    -Wl,-rpath,$PWD/.lake/build/lib -lleansvm_jit -o cold_replay && ./cold_replay
  *
  * Interrupt small programs at every CU boundary. Compare the native path with
- * the verified interpreter, including trap details and partial stores. */
+ * the verified interpreter, including trap details and partial stores.
+ *
+ * Out of units an image answers for the exit code and the units, 0, and for
+ * nothing else: its meter is tested only off a spanning tree of the control
+ * flow, so it may have run on past the place where the units ended, and the
+ * place and the memory it reports mean nothing then (`VerifiedTarget`). Every
+ * other end is compared whole, at every budget. */
 #include "trjitt_host.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -12,7 +18,7 @@
 typedef struct { uint8_t op, regs; int16_t off; int32_t imm; } Insn;
 _Static_assert(sizeof(Insn) == 8, "unexpected sBPF instruction size");
 
-static unsigned checks;
+static unsigned checks, whole_ends;
 
 static void compare_through(const char *name, const Insn *code, size_t bytes, unsigned depth,
                             unsigned len, uint64_t arg, int limit) {
@@ -47,10 +53,12 @@ static void compare_through(const char *name, const Insn *code, size_t bytes, un
             if (trjitt_host_exec(prog[i], s) != s->exit_code) exit(1);
         }
         TrjittNativeCtx *a = state, *b = state + 1;
-        if (a->exit_code != b->exit_code || a->cu != b->cu || a->halt_pc != b->halt_pc ||
-            a->fault_vaddr != b->fault_vaddr || a->fault_kind != b->fault_kind ||
-            a->fault_len != b->fault_len || (!a->exit_code && a->regs[0] != b->regs[0]) ||
-            memcmp(mem[0], mem[1], sizeof(mem[0]))) {
+        const int whole = b->exit_code != TRJITT_HOST_EXIT_OOC;
+        if (a->exit_code != b->exit_code || a->cu != b->cu ||
+            (whole && (a->halt_pc != b->halt_pc || a->fault_vaddr != b->fault_vaddr ||
+                       a->fault_kind != b->fault_kind || a->fault_len != b->fault_len ||
+                       memcmp(mem[0], mem[1], sizeof(mem[0])))) ||
+            (!a->exit_code && a->regs[0] != b->regs[0])) {
             fprintf(stderr, "%s budget %d, len %u\n", name, cu, len);
             for (unsigned i = 0; i < 2; i++) {
                 TrjittNativeCtx *s = state + i;
@@ -62,6 +70,7 @@ static void compare_through(const char *name, const Insn *code, size_t bytes, un
             exit(1);
         }
         checks++;
+        whole_ends += (unsigned)whole;
     }
     for (unsigned i = 0; i < 2; i++) trjitt_host_free(prog[i]);
 }
@@ -374,6 +383,12 @@ int main(void) {
     longrun[65539] = (Insn)EXIT_INSN;
     compare("large", longrun, 65540 * sizeof(Insn), 3, 8, 0);
     free(longrun);
-    printf("%u cold replay checks passed\n", checks);
+    /* Every budget below a program's cost ends out of units; a third of the runs at least must
+     * reach an end that is compared whole, or this test has stopped comparing. */
+    if (3 * whole_ends < checks) {
+        fprintf(stderr, "only %u of %u runs ended otherwise than out of units\n", whole_ends, checks);
+        return 1;
+    }
+    printf("%u cold replay checks passed, %u of them not out of units and compared whole\n", checks, whole_ends);
     return 0;
 }

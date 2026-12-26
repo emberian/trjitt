@@ -1364,11 +1364,12 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native_svm_full(
  *   - 0 malloc / free heap allocations
  *
  * Slot discipline: `install_code` bump-allocates and NEVER wraps; a full arena returns an explicit
- * out-of-capacity error. Every successful install is recorded in a slot table
- * `(offset, code_len, generation, valid)` and returns an opaque handle
- * `(generation << 32) | slot_index`. `exec_slot` rejects handles that were never issued, belong to
- * an earlier generation (invalidated by `reset`), or whose `entry_off` lies outside that slot's own
- * installed code bytes. Generations start at 1, so the zero handle is never valid.
+ * out-of-capacity error. Every successful install is recorded in a slot table `(offset, code_len)`
+ * and returns an opaque handle `(generation << 32) | slot_index`. The table holds the slots of the
+ * current generation only: `reset` empties it by setting its length to zero and moving to the next
+ * generation, whatever its length was. `exec_slot` rejects handles that were never issued, belong
+ * to an earlier generation, or whose `entry_off` lies outside that slot's own installed code bytes.
+ * Generations start at 1, so the zero handle is never valid.
  *
  * Concurrency: one mutex per arena serializes install / reset / stats / exec, because execution
  * shares the guest slabs and (on Linux) installs re-`mprotect` code pages other slots live on.
@@ -1377,8 +1378,6 @@ LEAN_EXPORT lean_obj_res trjitt_exec_native_svm_full(
 typedef struct {
     size_t   offset;
     size_t   code_len;
-    uint32_t generation;
-    uint8_t  valid;
 } TrjittArenaSlot;
 
 typedef struct {
@@ -1588,8 +1587,6 @@ LEAN_EXPORT lean_obj_res trjitt_arena_install_code(
     uint32_t idx = a->slot_count;
     a->slots[idx].offset     = slot_off;
     a->slots[idx].code_len   = code_len;
-    a->slots[idx].generation = a->generation;
-    a->slots[idx].valid      = 1;
     a->slot_count = idx + 1;
     a->code_used = slot_off + aligned_len;
     a->install_count += 1;
@@ -1604,9 +1601,7 @@ LEAN_EXPORT lean_obj_res trjitt_arena_reset(b_lean_obj_arg arena_obj) {
     if (a->generation == UINT32_MAX) {
         return trjitt_arena_err(a, "trjitt_arena_reset: slot generation space exhausted");
     }
-    for (uint32_t i = 0; i < a->slot_count; i++) {
-        a->slots[i].valid = 0;
-    }
+    /* Every handle of this generation dies with it: no slot needs a mark of its own. */
     a->slot_count = 0;
     a->code_used = 0;
     a->generation += 1;
@@ -1668,8 +1663,7 @@ static lean_obj_res trjitt_arena_exec_under_lock(
 ) {
     uint32_t slot_gen = (uint32_t)(slot_handle >> 32);
     uint32_t slot_idx = (uint32_t)(slot_handle & 0xFFFFFFFFULL);
-    if (slot_gen != a->generation || slot_idx >= a->slot_count || !a->slots[slot_idx].valid ||
-        a->slots[slot_idx].generation != slot_gen) {
+    if (slot_gen != a->generation || slot_idx >= a->slot_count) {
         return lean_io_result_mk_error(lean_mk_io_user_error(
             lean_mk_string("trjitt_arena_exec_slot: stale, reset, or never-installed arena slot handle")));
     }
@@ -1989,8 +1983,7 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_raw_buf(
 
     uint32_t slot_gen = (uint32_t)(slot_handle >> 32);
     uint32_t slot_idx = (uint32_t)(slot_handle & 0xFFFFFFFFULL);
-    if (slot_gen != a->generation || slot_idx >= a->slot_count || !a->slots[slot_idx].valid ||
-        a->slots[slot_idx].generation != slot_gen) {
+    if (slot_gen != a->generation || slot_idx >= a->slot_count) {
         pthread_mutex_unlock(&a->lock);
         lean_dec_ref(io_buf);
         return lean_io_result_mk_error(lean_mk_io_user_error(

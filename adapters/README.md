@@ -79,7 +79,7 @@ Three bounds together cover every write. Checked native stores stay below a limi
 
 ## 3. Automated Locked Verification
 
-Run [`verify_adapters.sh`](verify_adapters.sh) to execute locked builds and full RPC `logs`, `return_data`, compute-unit, `0`-byte `realloc`, and missing-library fallback tests across both `0.23.0` and `0.27.0`, to compare memory syscalls with the host's own over overlaps, region edges, copy-on-write, exact budgets and foreign prices, and to run random programs over buffers that are cleared only as far as the VM says:
+Run [`verify_adapters.sh`](verify_adapters.sh) to execute locked builds and full RPC `logs`, `return_data`, compute-unit, `0`-byte `realloc`, and missing-library fallback tests across both `0.23.0` and `0.27.0`, to compare memory syscalls with the host's own over overlaps, region edges, copy-on-write, exact budgets and foreign prices, and to run random programs over buffers that are cleared only as far as the VM says. The `0.27.0` harness also checks what the adapter does around a run (`verify-agave-4.5/src/adapter.rs`): a mapping of more than 64 regions gets its table from the thread's own store, also for a program that a builtin of another one starts; compiled programs leave `runtime_stats()` in any order; and the last recorded runs of a block profile, ending together, write its file once:
 
 ```bash
 ./adapters/verify_adapters.sh

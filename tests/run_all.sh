@@ -125,6 +125,7 @@ add diff_fuzz_gate "" diff_fuzz
 only "$corpus" "$nocorpus" c exit_while_compiling ""
 c ext_load_fast ""
 c fast_mem ""
+c mem_leaf ""
 c fused_identity_latch ""
 c image_mem ""
 c inline_mem_ctx ""

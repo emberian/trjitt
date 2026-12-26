@@ -1,0 +1,960 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* See pool_fission_slotspec_tree.h. */
+#include "pool_fission_slotspec_tree.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* The tree as x86-64 code; elsewhere, and with TRJITT_HYBRID_NO_CODE, it is interpreted. */
+#if defined(__x86_64__) && !defined(TRJITT_HYBRID_NO_CODE)
+#define HYBRID_CODE 1
+#include "pool_fission_asm.h"
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#define MM_STACK 0x200000000ULL
+#define TAG_STACK 0xFFFFFFFDU
+#define TAG_HEAP  0xFFFFFFFEU
+#define TAG_INPUT 0xFFFFFFFFU
+
+#define MAX_EXT    256U
+#define MAX_VALUES (1U << 16)
+#define MAX_STEPS  200000U
+#define MAX_FRAMES 64U
+
+/* ---- values ---------------------------------------------------------------------------------- */
+
+/* An operation on values. The constants are values too: they are written when they are made and never again. */
+enum {
+    V_CONST, V_REG, V_LOAD1, V_LOAD2, V_LOAD4, V_LOAD8,
+    V_ADD, V_SUB, V_MUL, V_DIV, V_MOD, V_OR, V_AND, V_XOR, V_LSH, V_RSH, V_ARSH,
+    V_ADD32, V_SUB32, V_MUL32, V_DIV32, V_MOD32, V_LSH32, V_RSH32, V_ARSH32, V_ZEXT32,
+    V_BSWAP16, V_BSWAP32, V_BSWAP64,
+    V_EQ, V_LTU, V_LTS
+};
+
+typedef struct Value {
+    uint8_t  op;
+    uint8_t  bits;  /* the value is below 2^bits */
+    uint32_t a, b;  /* values; a load: region and offset; V_REG: the register */
+} Value;
+
+/* A value as a run computes it: `v[to] = op(v[a], v[b])`. */
+typedef struct Step { uint32_t op, to, a, b; } Step;
+
+typedef struct Store {
+    uint32_t region, off, value;
+    uint32_t width;
+} Store;
+
+enum { N_OPEN, N_COLD, N_BRANCH, N_LEAF };
+
+typedef struct Node {
+    uint8_t  kind;
+    uint32_t first, n;     /* what to compute on arriving: `step[first .. first + n)` */
+    uint32_t cond;         /* N_BRANCH: `yes` when this value is not zero */
+    uint32_t yes, no;
+    uint32_t store0, n_stores, r0, units, halt_pc;  /* N_LEAF */
+} Node;
+
+typedef struct Run { uint32_t region, off, len, at; } Run;   /* `len` bytes that every call has, at `guard + at` */
+
+/* The regions by number: the table's, then input, stack, heap. */
+typedef struct Mem {
+    uint8_t *ptr;
+    uint64_t va, len;
+    uint8_t  writable;
+} Mem;
+
+struct TrjittHybridTree {
+    const TrjittHostProgram *whole;
+    const uint8_t *text;
+    uint64_t       slots;
+    TrjittHostConfig cfg;
+    uint32_t       spec_flags;
+    TrjittFastPrefix *fp;
+    TrjittFastPrefixInfo pinfo;
+    trjitt_fn_t    fn;
+    uint64_t       code_len;
+
+    /* the kind of call */
+    TrjittNativeCtx shape;     /* the template's context; its pointers are compared where the caller promises the bytes behind them */
+    TrjittExtRegion ext[MAX_EXT];
+    uint32_t n_ext, n_mem;
+    Run     *runs;   uint32_t n_runs;
+    uint8_t *guard;  uint32_t guard_len;
+    uint8_t *known[MAX_EXT + 3]; /* behind the prefix: 1 where a byte is the same in every call */
+
+    /* the prefix */
+    uint64_t base[11];
+    const TrjittFastRegPatch *rp; uint32_t n_rp;
+    struct { uint32_t reg, region, off; } word[11];   /* registers that are eight bytes in a row */
+    uint32_t n_word, words;                            /* `words`: those registers, as bits */
+    const TrjittFastMemPatch *mp; uint32_t n_mp;
+    const uint8_t *pool;
+    uint8_t *stage;  uint32_t stage_len;
+
+    /* the paths */
+    Value    *val;   uint32_t n_val;
+    uint64_t *v;
+    uint32_t *hash;
+    Node     *node;  uint32_t n_node, cap_node;
+    Store    *store; uint32_t n_store, cap_store;
+    Step     *step;  uint32_t n_step, cap_step;
+    uint32_t *stamp, epoch;     /* scratch of `seal` */
+    uint32_t  path_values;
+
+    /* `code(v, regions, registers)`: every value on the way, and the node the call ends at; or NULL */
+    uint32_t (*code)(uint64_t *v, uint8_t *const *ptr, const uint64_t *regs);
+    size_t    code_map;
+};
+
+static uint64_t mask_of(uint32_t w) { return w >= 8U ? ~0ULL : (1ULL << (8U * w)) - 1ULL; }
+
+static inline uint64_t rd(const uint8_t *p, uint32_t w) {
+    switch (w) {
+        case 1: return *p;
+        case 2: { uint16_t x; memcpy(&x, p, 2); return x; }
+        case 4: { uint32_t x; memcpy(&x, p, 4); return x; }
+        default: { uint64_t x; memcpy(&x, p, 8); return x; }
+    }
+}
+
+static inline void wr(uint8_t *p, uint32_t w, uint64_t x) {
+    switch (w) {
+        case 1: *p = (uint8_t)x; break;
+        case 2: { uint16_t y = (uint16_t)x; memcpy(p, &y, 2); break; }
+        case 4: { uint32_t y = (uint32_t)x; memcpy(p, &y, 4); break; }
+        default: memcpy(p, &x, 8);
+    }
+}
+
+static uint64_t sx32(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
+
+/* The operations on two words, for the run and for the recorder. A division is made only where the divisor is known not to be zero. */
+#define WORD_OPS(a, b, give)                                              \
+    case V_ADD: give(a + b);                                              \
+    case V_SUB: give(a - b);                                              \
+    case V_MUL: give(a * b);                                              \
+    case V_DIV: give(a / b);                                              \
+    case V_MOD: give(a % b);                                              \
+    case V_OR:  give(a | b);                                              \
+    case V_AND: give(a & b);                                              \
+    case V_XOR: give(a ^ b);                                              \
+    case V_LSH: give(a << (b & 63U));                                     \
+    case V_RSH: give(a >> (b & 63U));                                     \
+    case V_ARSH: give((uint64_t)((int64_t)a >> (b & 63U)));               \
+    case V_ADD32: give(sx32((uint32_t)a + (uint32_t)b));                  \
+    case V_SUB32: give(sx32((uint32_t)a - (uint32_t)b));                  \
+    case V_MUL32: give(sx32((uint32_t)a * (uint32_t)b));                  \
+    case V_DIV32: give((uint32_t)a / (uint32_t)b);                        \
+    case V_MOD32: give((uint32_t)a % (uint32_t)b);                        \
+    case V_LSH32: give((uint32_t)((uint32_t)a << (b & 31U)));             \
+    case V_RSH32: give((uint32_t)a >> (b & 31U));                         \
+    case V_ARSH32: give((uint32_t)((int32_t)(uint32_t)a >> (b & 31U)));   \
+    case V_ZEXT32: give((uint32_t)a);                                     \
+    case V_BSWAP16: give(__builtin_bswap16((uint16_t)a));                 \
+    case V_BSWAP32: give(__builtin_bswap32((uint32_t)a));                 \
+    case V_BSWAP64: give(__builtin_bswap64(a));                           \
+    case V_EQ:  give(a == b);                                             \
+    case V_LTU: give(a < b);                                              \
+    case V_LTS: give((int64_t)a < (int64_t)b);
+
+static uint64_t apply(uint8_t op, uint64_t a, uint64_t b) {
+#define GIVE(x) return (x)
+    switch (op) { WORD_OPS(a, b, GIVE) default: return 0U; }
+#undef GIVE
+}
+
+static uint32_t value(TrjittHybridTree *t, uint8_t op, uint8_t bits, uint32_t a, uint32_t b, uint64_t k) {
+    uint64_t h = ((uint64_t)op * 0x9E3779B97F4A7C15ULL) ^ (((uint64_t)a << 32 | b) * 0xC2B2AE3D27D4EB4FULL) ^ (k * 0x165667B19E3779F9ULL);
+    h ^= h >> 29;
+    for (uint32_t i = (uint32_t)h & (2U * MAX_VALUES - 1U);; i = (i + 1U) & (2U * MAX_VALUES - 1U)) {
+        uint32_t at = t->hash[i];
+        if (at == 0U) {
+            if (t->n_val == MAX_VALUES) return 0U;
+            at = t->n_val++;
+            t->val[at] = (Value){ .op = op, .bits = bits, .a = a, .b = b };
+            t->v[at] = op == V_CONST ? k : 0ULL;
+            t->hash[i] = at;
+            return at;
+        }
+        const Value *q = &t->val[at];
+        if (q->op == op && q->a == a && q->b == b && (op != V_CONST || t->v[at] == k)) return at;
+    }
+}
+
+/* ---- the call's regions ---------------------------------------------------------------------- */
+
+static uint32_t region_of_tag(const TrjittHybridTree *t, uint32_t tag) {
+    return tag == TAG_INPUT ? t->n_ext : tag == TAG_STACK ? t->n_ext + 1U : tag == TAG_HEAP ? t->n_ext + 2U : tag;
+}
+
+static inline void mem_table(const TrjittHybridTree *t, const TrjittNativeCtx *c, uint8_t *ptr[]) {
+    for (uint32_t i = 0; i < t->n_ext; i++) ptr[i] = c->ext_regions_ptr[i].host_ptr;
+    ptr[t->n_ext] = c->input_ptr;
+    ptr[t->n_ext + 1U] = c->stack_ptr;
+    ptr[t->n_ext + 2U] = c->heap_ptr;
+}
+
+static inline int low(const void *p) { return ((uint64_t)(uintptr_t)p >> 47) == 0U; }
+
+/* **The guards**: the shape of the call, its registers, that no two regions of the table share memory, and the bytes that all calls
+ * have. Nothing is written before they hold. */
+static int guards(const TrjittHybridTree *t, const TrjittNativeCtx *c) {
+    const TrjittNativeCtx *s = &t->shape;
+    if (c->ext_regions_count != t->n_ext || c->input_len != s->input_len || c->stack_len != s->stack_len || c->heap_len != s->heap_len ||
+        c->rodata_ptr != s->rodata_ptr || c->rodata_len != s->rodata_len || c->rodata_vaddr != s->rodata_vaddr ||
+        c->input_wlen != s->input_wlen || c->stack_wlen != s->stack_wlen || c->heap_wlen != s->heap_wlen ||
+        c->stack_wptr != c->stack_ptr || c->heap_wptr != c->heap_ptr || (c->input_wlen != 0U && c->input_wptr != c->input_ptr) ||
+        memcmp(c->regs, s->regs, sizeof(c->regs)) != 0 || !low(c) || !low(c->input_ptr) || !low(c->stack_ptr) || !low(c->heap_ptr) ||
+        !low(c->ext_regions_ptr)) return 0;
+    const TrjittExtRegion *r = c->ext_regions_ptr;
+    uintptr_t end = 0;
+    int ordered = 1;
+    for (uint32_t i = 0; i < t->n_ext; i++) {
+        if (r[i].vm_addr != t->ext[i].vm_addr || r[i].len != t->ext[i].len || r[i].flags != t->ext[i].flags || !low(r[i].host_ptr)) return 0;
+        if (r[i].len == 0U) continue;
+        ordered &= (uintptr_t)r[i].host_ptr >= end;
+        end = (uintptr_t)r[i].host_ptr + (uintptr_t)r[i].len;
+    }
+    if (!ordered) {
+        for (uint32_t i = 0; i < t->n_ext; i++) {
+            for (uint32_t j = i + 1U; j < t->n_ext; j++) {
+                uintptr_t a = (uintptr_t)r[i].host_ptr, b = (uintptr_t)r[j].host_ptr;
+                if (r[i].len != 0U && r[j].len != 0U && a < b + r[j].len && b < a + r[i].len) return 0;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < t->n_runs; i++) {
+        const Run *q = &t->runs[i];
+        const uint8_t *p = q->region == t->n_ext ? c->input_ptr : r[q->region].host_ptr;
+        if (memcmp(p + q->off, t->guard + q->at, q->len) != 0) return 0;
+    }
+    return 1;
+}
+
+/* The state behind the prefix. The sources are the call's bytes as they came: those that land in accounts are taken first. */
+static void patch(const TrjittHybridTree *t, uint8_t *const ptr[], uint64_t regs[11]) {
+    memcpy(regs, t->base, sizeof(t->base));
+    for (uint32_t i = 0; i < t->n_word; i++) regs[t->word[i].reg] = rd(ptr[t->word[i].region] + t->word[i].off, 8U);
+    for (uint32_t i = 0; i < t->n_rp; i++) {
+        const TrjittFastRegPatch *q = &t->rp[i];
+        if ((t->words >> q->reg & 1U) != 0U) { i += 7U; continue; }
+        uint32_t sh = 8U * q->byte;
+        regs[q->reg] = (regs[q->reg] & ~(0xFFULL << sh)) | ((uint64_t)ptr[region_of_tag(t, q->src_tag)][q->src_off] << sh);
+    }
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < t->n_mp && t->stage_len != 0U; i++) {
+        const TrjittFastMemPatch *q = &t->mp[i];
+        if (q->kind == 1U || q->dst_tag == TAG_STACK || q->dst_tag == TAG_HEAP) continue;
+        memcpy(t->stage + at, ptr[region_of_tag(t, q->src_tag)] + q->src_or_const_off, q->len);
+        at += q->len;
+    }
+    /* Two rounds, because a copy to the stack may read what a patch to an account overwrites. */
+    for (uint32_t i = 0; i < t->n_mp; i++) {
+        const TrjittFastMemPatch *q = &t->mp[i];
+        if (q->dst_tag != TAG_STACK && q->dst_tag != TAG_HEAP) continue;
+        const uint8_t *s = q->kind == 1U ? t->pool + q->src_or_const_off : ptr[region_of_tag(t, q->src_tag)] + q->src_or_const_off;
+        memcpy(ptr[region_of_tag(t, q->dst_tag)] + q->dst_off, s, q->len);
+    }
+    at = 0;
+    for (uint32_t i = 0; i < t->n_mp; i++) {
+        const TrjittFastMemPatch *q = &t->mp[i];
+        if (q->dst_tag == TAG_STACK || q->dst_tag == TAG_HEAP) continue;
+        const uint8_t *s = q->kind == 1U ? t->pool + q->src_or_const_off : t->stage + at;
+        if (q->kind != 1U) at += q->len;
+        memcpy(ptr[region_of_tag(t, q->dst_tag)] + q->dst_off, s, q->len);
+    }
+}
+
+/* ---- the run --------------------------------------------------------------------------------- */
+
+int64_t trjitt_hybrid_exec(TrjittHybridTree *t, TrjittNativeCtx *c, TrjittHybridRoute *route) {
+    if (t == NULL || c == NULL) return -1;
+    if (c->cu < (int64_t)t->pinfo.cu_cost || !guards(t, c)) {
+        if (route != NULL) *route = TRJITT_HYBRID_WHOLE;
+        return trjitt_host_exec(t->whole, c);
+    }
+    uint8_t *ptr[MAX_EXT + 3];
+    mem_table(t, c, ptr);
+    patch(t, ptr, c->regs);
+    c->cu -= (int64_t)t->pinfo.cu_cost;
+    c->exit_code = 0U;
+    c->fault_vaddr = 0ULL;
+    c->fault_len = 0U;
+    c->fault_kind = TRJITT_FAULT_NONE;
+
+    uint64_t *v = t->v;
+    const Node *n = &t->node[0];
+    if (t->code != NULL) n = &t->node[t->code(v, ptr, c->regs)];
+    else for (;;) {
+#define GIVE(x) v[q->to] = (x); continue
+        for (const Step *q = t->step + n->first, *e = q + n->n; q != e; q++) {
+            switch (q->op) {
+                case V_REG:   GIVE(c->regs[q->a]);
+                case V_LOAD1: GIVE(rd(ptr[q->a] + q->b, 1U));
+                case V_LOAD2: GIVE(rd(ptr[q->a] + q->b, 2U));
+                case V_LOAD4: GIVE(rd(ptr[q->a] + q->b, 4U));
+                case V_LOAD8: GIVE(rd(ptr[q->a] + q->b, 8U));
+                WORD_OPS(v[q->a], v[q->b], GIVE)
+                default: __builtin_unreachable();
+            }
+        }
+#undef GIVE
+        if (n->kind != N_BRANCH) break;
+        n = &t->node[v[n->cond] != 0U ? n->yes : n->no];
+    }
+    if (n->kind == N_LEAF && c->cu >= (int64_t)n->units) {
+        for (const Store *s = t->store + n->store0, *e = s + n->n_stores; s != e; s++) wr(ptr[s->region] + s->off, s->width, v[s->value]);
+        c->regs[0] = v[n->r0];
+        c->cu -= (int64_t)n->units;
+        c->halt_pc = n->halt_pc;
+        if (route != NULL) *route = TRJITT_HYBRID_LEAF;
+        return 0;
+    }
+    if (route != NULL) *route = TRJITT_HYBRID_HANDOVER;
+    if (t->n_ext != 0U) trjitt_host_guess_regions(c);
+    t->fn(c);
+    return (int64_t)c->exit_code;
+}
+
+/* ---- the recorder ---------------------------------------------------------------------------- */
+
+/* A word the recorder holds: its number in this call, and its value (always a value; a constant is one). 0 is no value. */
+typedef struct Word { uint64_t x; uint32_t id; } Word;
+
+typedef struct Rec {
+    TrjittHybridTree *t;
+    Mem       mem[MAX_EXT + 3];
+    const uint8_t *ro;
+    uint32_t *src[MAX_EXT + 3];   /* the value a written byte is of, or 0 */
+    uint8_t  *idx[MAX_EXT + 3];   /* and which of its bytes */
+    Store    *store; uint32_t n_store, cap_store;
+    uint32_t *fact;  uint32_t n_fact, cap_fact;   /* decided on the way here: value << 1 | nonzero */
+    uint32_t  at;                 /* node */
+    int       full;               /* no memory, or too many values */
+} Rec;
+
+static int is_k(const Rec *r, Word w) { return r->t->val[w.id].op == V_CONST; }
+
+static Word konst(Rec *r, uint64_t k) {
+    uint32_t bits = k == 0U ? 0U : 64U - (uint32_t)__builtin_clzll(k);
+    Word w = { k, value(r->t, V_CONST, (uint8_t)bits, 0U, 0U, k) };
+    if (w.id == 0U) r->full = 1;
+    return w;
+}
+
+static Word op2(Rec *r, uint8_t op, Word a, Word b) {
+    if ((op == V_DIV || op == V_MOD) ? b.x == 0U : (op == V_DIV32 || op == V_MOD32) ? (uint32_t)b.x == 0U : 0) { r->full = 1; return a; }
+    uint64_t x = apply(op, a.x, b.x);
+    if (is_k(r, a) && is_k(r, b)) return konst(r, x);
+    const Value *p = &r->t->val[a.id], *q = &r->t->val[b.id];
+    if (is_k(r, b)) {
+        if (b.x == 0U && (op == V_ADD || op == V_SUB || op == V_OR || op == V_XOR || op == V_LSH || op == V_RSH || op == V_ARSH)) return a;
+        if (op == V_AND && (b.x & (b.x + 1U)) == 0U && p->bits <= q->bits) return a;
+        if (op == V_ZEXT32 && p->bits <= 32U) return a;
+        if (op == V_AND && b.x == 0U) return b;
+    }
+    if (is_k(r, a) && a.x == 0U && (op == V_ADD || op == V_OR || op == V_XOR)) return b;
+    uint32_t bits = 64U;
+    if (op == V_AND) bits = p->bits < q->bits ? p->bits : q->bits;
+    else if (op == V_OR || op == V_XOR) bits = p->bits > q->bits ? p->bits : q->bits;
+    else if (op == V_RSH && is_k(r, b)) bits = p->bits > (b.x & 63U) ? p->bits - (uint32_t)(b.x & 63U) : 0U;
+    else if (op == V_EQ || op == V_LTU || op == V_LTS) bits = 1U;
+    else if (op == V_DIV) bits = p->bits;
+    else if (op == V_ZEXT32 || (op >= V_DIV32 && op <= V_ARSH32) || op == V_BSWAP32) bits = 32U;
+    else if (op == V_BSWAP16) bits = 16U;
+    if ((op == V_ADD || op == V_MUL || op == V_OR || op == V_AND || op == V_XOR || op == V_EQ) && a.id > b.id) { Word s = a; a = b; b = s; }
+    Word w = { x, value(r->t, op, (uint8_t)bits, a.id, b.id, 0U) };
+    if (w.id == 0U) { r->full = 1; return a; }
+    return w;
+}
+
+static int find(const Rec *r, uint64_t va, uint64_t len, uint32_t *region, uint32_t *off) {
+    /* input, heap and stack come before the table, as in the reference */
+    const uint32_t e = r->t->n_ext, first[3] = { e + 1U, e, e + 2U };
+    for (uint32_t k = 0; k < e + 3U; k++) {
+        uint32_t i = k < 3U ? first[k] : k - 3U;
+        const Mem *m = &r->mem[i];
+        if (va >= m->va && va - m->va <= m->len && len <= m->len - (va - m->va)) {
+            *region = i; *off = (uint32_t)(va - m->va);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static Word byte_at(Rec *r, uint32_t g, uint32_t o) {
+    uint8_t x = r->mem[g].ptr[o];
+    if (r->src[g][o] != 0U) {
+        const TrjittHybridTree *t = r->t;
+        uint32_t id = r->src[g][o];
+        Word whole = { 0U, id };
+        if (t->val[id].op == V_CONST) return konst(r, x);
+        whole.x = t->v[id];                       /* the recorder keeps the call's words in `v` */
+        Word b = op2(r, V_AND, op2(r, V_RSH, whole, konst(r, 8U * r->idx[g][o])), konst(r, 255U));
+        return b;
+    }
+    if (r->t->known[g][o]) return konst(r, x);
+    Word w = { x, value(r->t, V_LOAD1, 8U, g, o, 0U) };
+    if (w.id == 0U) r->full = 1; else r->t->v[w.id] = x;
+    return w;
+}
+
+static Word load(Rec *r, uint32_t g, uint32_t o, uint32_t w) {
+    uint64_t x = rd(r->mem[g].ptr + o, w);
+    uint32_t written = 0, known = 0, same = 0;
+    for (uint32_t i = 0; i < w; i++) {
+        uint32_t s = r->src[g][o + i];
+        written += s != 0U;
+        known += s == 0U ? r->t->known[g][o + i] : r->t->val[s].op == V_CONST;
+        same += s != 0U && s == r->src[g][o] && r->idx[g][o + i] == r->idx[g][o] + i;
+    }
+    if (known == w) return konst(r, x);
+    if (same == w) {
+        Word whole = { r->t->v[r->src[g][o]], r->src[g][o] };
+        return op2(r, V_AND, op2(r, V_RSH, whole, konst(r, 8U * r->idx[g][o])), konst(r, mask_of(w)));
+    }
+    if (written == 0U) {
+        Word q = { x, value(r->t, w == 1U ? V_LOAD1 : w == 2U ? V_LOAD2 : w == 4U ? V_LOAD4 : V_LOAD8, (uint8_t)(8U * w), g, o, 0U) };
+        if (q.id == 0U) r->full = 1; else r->t->v[q.id] = x;
+        return q;
+    }
+    Word a = konst(r, 0U);
+    for (uint32_t i = 0; i < w; i++) a = op2(r, V_OR, a, op2(r, V_LSH, byte_at(r, g, o + i), konst(r, 8U * i)));
+    return a;
+}
+
+static void *grow(void *p, uint32_t n, uint32_t *cap, size_t size) {
+    if (n < *cap) return p;
+    uint32_t c = *cap == 0U ? 64U : 2U * *cap;
+    void *q = realloc(p, (size_t)c * size);
+    if (q != NULL) *cap = c;
+    return q;
+}
+
+static void put(Rec *r, uint32_t g, uint32_t o, uint32_t w, Word x) {
+    Store *s = grow(r->store, r->n_store, &r->cap_store, sizeof(Store));
+    if (s == NULL) { r->full = 1; return; }
+    r->store = s;
+    s[r->n_store++] = (Store){ .region = g, .off = o, .value = x.id, .width = w };
+    wr(r->mem[g].ptr + o, w, x.x);
+    if (!is_k(r, x)) r->t->v[x.id] = x.x;
+    for (uint32_t i = 0; i < w; i++) { r->src[g][o + i] = x.id; r->idx[g][o + i] = (uint8_t)i; }
+}
+
+static uint32_t new_node(Rec *r) {
+    TrjittHybridTree *t = r->t;
+    Node *p = grow(t->node, t->n_node, &t->cap_node, sizeof(Node));
+    if (p == NULL) { r->full = 1; return 0U; }
+    t->node = p;
+    p[t->n_node] = (Node){ .kind = N_OPEN };
+    return t->n_node++;
+}
+
+/* The path goes where `c` is not zero, or where it is. Returns 0 when the tree cannot take it. */
+static int decide(Rec *r, Word c) {
+    TrjittHybridTree *t = r->t;
+    if (is_k(r, c)) return 1;
+    int yes = c.x != 0U;
+    for (uint32_t i = 0; i < r->n_fact; i++) if (r->fact[i] >> 1 == c.id) return 1;
+    if (t->node[r->at].kind == N_OPEN) {
+        uint32_t a = new_node(r), b = new_node(r);
+        if (r->full) return 0;
+        t->node[r->at].cond = c.id; t->node[r->at].yes = a; t->node[r->at].no = b;
+        t->node[r->at].kind = N_BRANCH;
+    }
+    if (t->node[r->at].kind != N_BRANCH || t->node[r->at].cond != c.id) return 0;
+    uint32_t *f = grow(r->fact, r->n_fact, &r->cap_fact, sizeof(uint32_t));
+    if (f == NULL) { r->full = 1; return 0; }
+    r->fact = f;
+    f[r->n_fact++] = c.id << 1 | (uint32_t)yes;
+    r->at = yes ? t->node[r->at].yes : t->node[r->at].no;
+    return 1;
+}
+
+/* An address or a length has the value it has in this call, on this path. */
+static int pin(Rec *r, Word *w) {
+    if (is_k(r, *w)) return 1;
+    Word k = konst(r, w->x);
+    if (r->full || !decide(r, op2(r, V_EQ, *w, k))) return 0;
+    *w = k;
+    return 1;
+}
+
+static int mem_call(Rec *r, uint32_t hash, Word reg[11], uint32_t *units) {
+    if ((r->t->spec_flags & (TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS | TRJITT_SLOT_SPEC_STD_SYSCALLS)) == 0U) return 0;
+    const int copy = hash == 0x717cc4a3U, move = hash == 0x434371f8U, set = hash == 0x3770fb22U;
+    if (!copy && !move && !set) return 0;
+    if (!pin(r, &reg[1]) || !pin(r, &reg[3]) || (!set && !pin(r, &reg[2]))) return 0;
+    uint64_t dst = reg[1].x, src = reg[2].x, n = reg[3].x;
+    if (n > 65536U) return 0;
+    *units += (uint32_t)(n / 250U > 10U ? n / 250U : 10U);
+    if (n != 0U) {
+        uint32_t dg, d, sg = 0, s = 0;
+        if (!find(r, dst, n, &dg, &d) || !r->mem[dg].writable || (!set && !find(r, src, n, &sg, &s))) return 0;
+        if (copy && (dst > src ? dst - src : src - dst) < n) return 0;
+        Word b = set ? op2(r, V_AND, reg[2], konst(r, 255U)) : (Word){ 0U, 0U };
+        /* word by word, from the end where the ranges overlap that way; a word is read whole before it is written */
+        const int back = !set && dst > src;
+        for (uint64_t done = 0; done < n && !r->full;) {
+            uint32_t w = 8U;
+            while (w > n - done) w >>= 1;
+            if (!set && move && (dst > src ? dst - src : src - dst) < w) w = 1U;
+            uint32_t o = (uint32_t)(back ? n - done - w : done);
+            if (set && !is_k(r, b)) w = 1U, o = (uint32_t)done;
+            Word x = set ? (is_k(r, b) ? konst(r, (b.x * 0x0101010101010101ULL) & mask_of(w)) : b) : load(r, sg, s + o, w);
+            put(r, dg, d + o, w, x);
+            done += w;
+        }
+    }
+    reg[0] = konst(r, 0U);
+    return 1;
+}
+
+typedef struct Frame { Word s[5]; uint32_t ret; } Frame;
+
+/* From `resume_pc` to the exit. 1: the path ends at `*halt` with `reg[0]`, for `*units`. 0: it has no words from here on. */
+static int follow(Rec *r, Word reg[11], uint32_t *units, uint32_t *halt) {
+    const TrjittHybridTree *t = r->t;
+    Frame frame[MAX_FRAMES];
+    uint32_t depth = 0, max_depth = t->cfg.max_call_depth < MAX_FRAMES ? t->cfg.max_call_depth : MAX_FRAMES;
+    uint64_t pc = t->pinfo.resume_pc;
+    for (uint32_t step = 0; step < MAX_STEPS && !r->full; step++) {
+        if (pc >= t->slots) return 0;
+        const uint8_t *q = t->text + 8U * pc;
+        uint8_t op = q[0], d = q[1] & 15U, s = q[1] >> 4;
+        int16_t off = (int16_t)rd(q + 2, 2U);
+        int32_t imm = (int32_t)rd(q + 4, 4U);
+        if (d > 10U || s > 10U) return 0;
+        uint64_t next = pc + 1U;
+        *units += 1U;
+        const uint8_t cls = op & 7U;
+        if (op == 0x18U) {
+            if (pc + 1U >= t->slots) return 0;
+            reg[d] = konst(r, (uint64_t)(uint32_t)imm | rd(q + 12, 4U) << 32);
+            next = pc + 2U;
+        } else if (op == 0xd4U || op == 0xdcU) {
+            const uint32_t w = (uint32_t)imm / 8U;
+            if (imm != 16 && imm != 32 && imm != 64) return 0;
+            if (op == 0xd4U) reg[d] = op2(r, V_AND, reg[d], konst(r, mask_of(w)));
+            else reg[d] = op2(r, imm == 16 ? V_BSWAP16 : imm == 32 ? V_BSWAP32 : V_BSWAP64, reg[d], konst(r, 0U));
+        } else if (cls == 7U || cls == 4U) {
+            static const uint8_t w64[13] = { V_ADD, V_SUB, V_MUL, V_DIV, V_OR, V_AND, V_LSH, V_RSH, 0, V_MOD, V_XOR, 0, V_ARSH };
+            static const uint8_t w32[13] = { V_ADD32, V_SUB32, V_MUL32, V_DIV32, V_OR, V_AND, V_LSH32, V_RSH32, 0, V_MOD32, V_XOR, 0, V_ARSH32 };
+            const uint32_t o = op >> 4, small = cls == 4U;
+            if (o > 12U || (o == 8U && (op & 8U) != 0U)) return 0;
+            Word b = (op & 8U) != 0U ? reg[s] : konst(r, sx32((uint32_t)imm)), z = konst(r, 0U);
+            if (o == 11U) reg[d] = small ? op2(r, V_ZEXT32, b, z) : b;
+            else if (o == 8U) reg[d] = small ? op2(r, V_ZEXT32, op2(r, V_SUB, z, reg[d]), z) : op2(r, V_SUB, z, reg[d]);
+            else {
+                if (o == 3U || o == 9U) {   /* a divisor that varies is not zero on this path */
+                    Word y = small ? op2(r, V_ZEXT32, b, z) : b;
+                    if (y.x == 0U || !decide(r, op2(r, V_EQ, y, z))) return 0;
+                }
+                Word x = op2(r, small ? w32[o] : w64[o], reg[d], b);
+                reg[d] = small && (o == 4U || o == 5U || o == 10U) ? op2(r, V_ZEXT32, x, z) : x;
+            }
+        } else if (cls == 1U || cls == 2U || cls == 3U) {
+            static const uint8_t wide[4] = { 4U, 2U, 1U, 8U };
+            if ((op & 0xe0U) != 0x60U) return 0;
+            const uint32_t w = wide[(op >> 3) & 3U];
+            const uint32_t at = cls == 1U ? s : d;
+            uint32_t g, o;
+            if (!pin(r, &reg[at])) return 0;
+            const uint64_t a = reg[at].x + (uint64_t)(int64_t)off;
+            if (find(r, a, w, &g, &o)) {
+                if (cls == 1U) reg[d] = load(r, g, o, w);
+                else if (!r->mem[g].writable) return 0;
+                else put(r, g, o, w, cls == 3U ? reg[s] : konst(r, sx32((uint32_t)imm)));
+            } else if (cls == 1U && a >= t->shape.rodata_vaddr && a - t->shape.rodata_vaddr <= t->shape.rodata_len &&
+                       w <= t->shape.rodata_len - (a - t->shape.rodata_vaddr)) {
+                reg[d] = konst(r, rd(r->ro + (a - t->shape.rodata_vaddr), w));
+            } else return 0;
+        } else if (op == 0x05U) {
+            next = pc + 1U + (uint64_t)(int64_t)off;
+        } else if (op == 0x85U) {
+            if (s == 0U) {
+                if (!mem_call(r, (uint32_t)imm, reg, units)) return 0;
+            } else if (s == 1U) {
+                if (depth + 1U >= max_depth) return 0;
+                Frame *f = &frame[depth++];
+                memcpy(f->s, reg + 6, sizeof(f->s));
+                f->ret = (uint32_t)next;
+                reg[10] = op2(r, V_ADD, reg[10], konst(r, t->cfg.stack_frame_size != 0U ? t->cfg.stack_frame_size : 4096U));
+                next = pc + 1U + (uint64_t)(int64_t)imm;
+            } else return 0;
+        } else if (op == 0x95U) {
+            if (depth == 0U) { *halt = (uint32_t)pc; return !r->full; }
+            const Frame *f = &frame[--depth];
+            memcpy(reg + 6, f->s, sizeof(f->s));
+            next = f->ret;
+        } else if (cls == 5U) {
+            Word a = reg[d], b = (op & 8U) != 0U ? reg[s] : konst(r, sx32((uint32_t)imm)), c;
+            int neg = 0;
+            switch (op >> 4) {
+                case 0x1: c = op2(r, V_EQ, a, b); break;
+                case 0x5: c = op2(r, V_EQ, a, b); neg = 1; break;
+                case 0x2: c = op2(r, V_LTU, b, a); break;
+                case 0x3: c = op2(r, V_LTU, a, b); neg = 1; break;
+                case 0xa: c = op2(r, V_LTU, a, b); break;
+                case 0xb: c = op2(r, V_LTU, b, a); neg = 1; break;
+                case 0x4: c = op2(r, V_AND, a, b); break;
+                case 0x6: c = op2(r, V_LTS, b, a); break;
+                case 0x7: c = op2(r, V_LTS, a, b); neg = 1; break;
+                case 0xc: c = op2(r, V_LTS, a, b); break;
+                case 0xd: c = op2(r, V_LTS, b, a); neg = 1; break;
+                default: return 0;
+            }
+            if (r->full || !decide(r, c)) return 0;
+            if ((c.x != 0U) != neg) next = pc + 1U + (uint64_t)(int64_t)off;
+        } else return 0;
+        /* the call's own words, for the bytes of a stored value that are read again */
+        for (uint32_t i = 0; i < 11U; i++) if (!is_k(r, reg[i])) r->t->v[reg[i].id] = reg[i].x;
+        pc = next;
+    }
+    return 0;
+}
+
+/* What a node needs and nobody above it has computed, operands first. */
+static int want(TrjittHybridTree *t, uint32_t id) {
+    if (t->val[id].op == V_CONST || t->stamp[id] != 0U) return 1;
+    const Value q = t->val[id];
+    if (q.op > V_LOAD8 && (!want(t, q.a) || !want(t, q.b))) return 0;
+    Step *p = grow(t->step, t->n_step, &t->cap_step, sizeof(Step));
+    if (p == NULL) return 0;
+    t->step = p;
+    p[t->n_step++] = (Step){ .op = q.op, .to = id, .a = q.a, .b = q.b };
+    t->stamp[id] = 1U;
+    return 1;
+}
+
+static int seal_at(TrjittHybridTree *t, uint32_t at, uint32_t above) {
+    Node *n = &t->node[at];
+    n->first = t->n_step;
+    int ok = 1;
+    if (n->kind == N_BRANCH) ok = want(t, n->cond);
+    if (n->kind == N_LEAF) {
+        ok = want(t, n->r0);
+        for (uint32_t i = 0; i < n->n_stores && ok; i++) ok = want(t, t->store[n->store0 + i].value);
+    }
+    n->n = t->n_step - n->first;
+    const uint32_t first = n->first, k = n->n;
+    if (n->kind == N_LEAF) t->path_values += above + k;
+    if (n->kind == N_BRANCH) ok = ok && seal_at(t, n->yes, above + k) && seal_at(t, n->no, above + k);
+    for (uint32_t i = 0; i < k; i++) t->stamp[t->step[first + i].to] = 0U;
+    return ok;
+}
+
+static int seal(TrjittHybridTree *t) {
+    t->n_step = 0U;
+    t->path_values = 0U;
+    memset(t->stamp, 0, MAX_VALUES * sizeof(uint32_t));
+    return seal_at(t, 0U, 0U);
+}
+
+#ifdef HYBRID_CODE
+/* rdi: the values, rsi: the regions, r8: the registers. Each value goes through rax to its place; a constant is an operand where it fits. */
+static FxX operand(const TrjittHybridTree *t, uint32_t id) {
+    return t->val[id].op == V_CONST && x_s32(t->v[id]) ? x_imm(t->v[id]) : x_mem(RDI, (int32_t)(8U * id));
+}
+
+/* A comparison that only a branch reads (`used` is 0) leaves the flags: its condition is returned. Else 0. */
+static int code_step(const TrjittHybridTree *t, FxAsm *a, const Step *q, uint32_t *held, const uint8_t *used) {
+    static const uint8_t alu[8] = { [V_ADD - V_ADD] = X_ADD, [V_SUB - V_ADD] = X_SUB, [V_OR - V_ADD] = X_OR, [V_AND - V_ADD] = X_AND, [V_XOR - V_ADD] = X_XOR };
+    const FxX to = x_mem(RDI, (int32_t)(8U * q->to));
+    int cc = 0;
+    if (q->op == V_REG) a_mov(a, RAX, x_mem(R8, (int32_t)(8U * q->a)));
+    else if (q->op >= V_LOAD1 && q->op <= V_LOAD8) {
+        a_mov(a, RCX, x_mem(RSI, (int32_t)(8U * q->a)));
+        const FxX m = x_mem(RCX, (int32_t)q->b);
+        if (q->op == V_LOAD8) a_mov(a, RAX, m);
+        else if (q->op == V_LOAD4) a_mov32(a, RAX, m);
+        else a_op(a, 0, 0, 0, 1, q->op == V_LOAD1 ? 0xB6U : 0xB7U, RAX, m);
+    } else {
+        const FxX y = operand(t, q->b);
+        if (*held != q->a) a_mov(a, RAX, operand(t, q->a));
+        switch (q->op) {
+            case V_ADD: case V_SUB: case V_OR: case V_AND: case V_XOR: a_alu(a, 1, alu[q->op - V_ADD], RAX, y, RCX); break;
+            case V_ADD32: case V_SUB32: a_alu(a, 0, q->op == V_ADD32 ? X_ADD : X_SUB, RAX, y, RCX); break;
+            case V_MUL: case V_MUL32: a_mov(a, RCX, y); a_op(a, 0, q->op == V_MUL, 0, 1, 0xAFU, RAX, x_reg(RCX)); break;
+            case V_DIV: case V_MOD: case V_DIV32: case V_MOD32: {
+                const int w = q->op == V_DIV || q->op == V_MOD;
+                a_mov(a, RCX, y);
+                a_movi(a, RDX, 0U);
+                a_op(a, 0, w, 0, 0, 0xF7U, 6U, x_reg(RCX));
+                if (q->op == V_MOD || q->op == V_MOD32) a_mov(a, RAX, x_reg(RDX));
+                break;
+            }
+            case V_LSH: case V_RSH: case V_ARSH: case V_LSH32: case V_RSH32: case V_ARSH32: {
+                const int w = q->op <= V_ARSH;
+                const uint8_t ext = q->op == V_LSH || q->op == V_LSH32 ? 4U : q->op == V_RSH || q->op == V_RSH32 ? 5U : 7U;
+                if (y.kind == X_IMM) a_shifti(a, w, ext, RAX, (uint8_t)(y.c & (w ? 63U : 31U)));
+                else { a_mov(a, RCX, y); a_shiftcl(a, w, ext, RAX); }
+                if (!w) a_mov32(a, RAX, x_reg(RAX));     /* a count of zero leaves the upper half */
+                break;
+            }
+            case V_ZEXT32: a_mov32(a, RAX, x_reg(RAX)); break;
+            case V_BSWAP16: a_b(a, 0x66U); a_op(a, 0, 0, 0, 0, 0xC1U, 0U, x_reg(RAX)); a_b(a, 8U); a_op(a, 0, 0, 0, 1, 0xB7U, RAX, x_reg(RAX)); break;
+            case V_BSWAP32: a_b(a, 0x0FU); a_b(a, 0xC8U); break;
+            case V_BSWAP64: a_b(a, 0x48U); a_b(a, 0x0FU); a_b(a, 0xC8U); break;
+            default:
+                cc = q->op == V_EQ ? CC_E : q->op == V_LTU ? CC_B : CC_L;
+                a_alu(a, 1, X_CMP, RAX, y, RCX);
+                if (used[q->to] == 0U) { *held = 0U; return cc; }
+                a_setcc(a, cc, RAX);
+        }
+        if (q->op >= V_ADD32 && q->op <= V_MUL32) a_op(a, 0, 1, 0, 0, 0x63U, RAX, x_reg(RAX));   /* movsxd */
+    }
+    a_store(a, to, RAX);
+    *held = q->to;
+    return 0;
+}
+
+static void code_node(const TrjittHybridTree *t, FxAsm *a, uint32_t at, uint32_t held, const uint8_t *used) {
+    const Node *n = &t->node[at];
+    int cc = 0;
+    for (uint32_t i = 0; i < n->n; i++) cc = code_step(t, a, &t->step[n->first + i], &held, used);
+    if (n->kind != N_BRANCH) { a_movi(a, RAX, at); a_b(a, 0xC3U); return; }
+    if (cc == 0) {
+        a_mov(a, RAX, x_mem(RDI, (int32_t)(8U * n->cond)));
+        a_test(a, 1, RAX, RAX);
+        cc = CC_NE;
+        held = n->cond;
+    }
+    const size_t no = a_jcc(a, cc ^ 1);
+    code_node(t, a, n->yes, held, used);
+    a_here(a, no);
+    code_node(t, a, n->no, held, used);
+}
+
+static void drop_code(TrjittHybridTree *t) {
+    if (t->code != NULL) munmap((void *)(uintptr_t)t->code, t->code_map);
+    t->code = NULL;
+}
+
+/* Without it the tree is interpreted: no memory is no error. */
+static void make_code(TrjittHybridTree *t) {
+    drop_code(t);
+    uint8_t *used = calloc(MAX_VALUES, 1U);       /* the values something else than a branch reads */
+    if (used == NULL) return;
+    for (uint32_t i = 0; i < t->n_step; i++) if (t->step[i].op > V_LOAD8) used[t->step[i].a] = used[t->step[i].b] = 1U;
+    for (uint32_t i = 0; i < t->n_node; i++) {
+        const Node *n = &t->node[i];
+        if (n->kind == N_LEAF) { used[n->r0] = 1U; for (uint32_t k = 0; k < n->n_stores; k++) used[t->store[n->store0 + k].value] = 1U; }
+        if (n->kind == N_BRANCH && (n->n == 0U || t->step[n->first + n->n - 1U].to != n->cond)) used[n->cond] = 1U;
+    }
+    FxAsm a = { 0 };
+    a_mov(&a, R8, x_reg(RDX));
+    code_node(t, &a, 0U, 0U, used);
+    free(used);
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), len = (a.n + page - 1U) / page * page;
+    void *p = a.bad ? MAP_FAILED : mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+        memcpy(p, a.p, a.n);
+        if (mprotect(p, len, PROT_READ | PROT_EXEC) == 0) { memcpy(&t->code, &p, sizeof(p)); t->code_map = len; }
+        else munmap(p, len);
+    }
+    free(a.p);
+}
+#else
+static void drop_code(TrjittHybridTree *t) { (void)t; }
+static void make_code(TrjittHybridTree *t) { (void)t; }
+#endif
+
+/* The path's stores without those that later ones cover. `src` is all zero here and is used as marks. */
+static int keep_stores(Rec *r, Node *leaf) {
+    TrjittHybridTree *t = r->t;
+    uint32_t first = t->n_store, n = 0;
+    for (uint32_t g = 0; g < t->n_mem; g++) if (r->mem[g].len != 0U) memset(r->src[g], 0, r->mem[g].len * sizeof(uint32_t));
+    for (uint32_t i = r->n_store; i-- > 0U;) {
+        const Store *s = &r->store[i];
+        uint32_t fresh = 0;
+        for (uint32_t k = 0; k < s->width; k++) { fresh += r->src[s->region][s->off + k] == 0U; r->src[s->region][s->off + k] = 1U; }
+        if (fresh == 0U) continue;
+        Store *p = grow(t->store, t->n_store, &t->cap_store, sizeof(Store));
+        if (p == NULL) return 0;
+        t->store = p;
+        p[t->n_store++] = *s;
+        n++;
+    }
+    for (uint32_t i = 0; i < n / 2U; i++) { Store x = t->store[first + i]; t->store[first + i] = t->store[first + n - 1U - i]; t->store[first + n - 1U - i] = x; }
+    leaf->store0 = first;
+    leaf->n_stores = n;
+    return 1;
+}
+
+int64_t trjitt_hybrid_record(TrjittHybridTree *t, const TrjittNativeCtx *c) {
+    if (t == NULL || c == NULL || !guards(t, c)) return -1;
+    Rec r = { .t = t, .ro = c->rodata_ptr };
+    int64_t rc = -10;
+    uint8_t *ptr[MAX_EXT + 3], *copy[MAX_EXT + 3] = { 0 };
+    mem_table(t, c, ptr);
+    int ok = 1;
+    for (uint32_t g = 0; g < t->n_mem; g++) {
+        Mem *m = &r.mem[g];
+        if (g < t->n_ext) *m = (Mem){ .va = t->ext[g].vm_addr, .len = t->ext[g].len, .writable = (t->ext[g].flags & TRJITT_EXT_REGION_WRITABLE) != 0U };
+        else if (g == t->n_ext) *m = (Mem){ .va = 0x400000000ULL, .len = c->input_len, .writable = c->input_wlen != 0U };
+        else if (g == t->n_ext + 1U) *m = (Mem){ .va = MM_STACK, .len = c->stack_len, .writable = c->stack_wlen != 0U };
+        else *m = (Mem){ .va = 0x300000000ULL, .len = c->heap_len, .writable = c->heap_wlen != 0U };
+        copy[g] = m->ptr = malloc(m->len + 1U);
+        r.src[g] = calloc(m->len + 1U, sizeof(uint32_t));
+        r.idx[g] = calloc(m->len + 1U, 1U);
+        ok = ok && m->ptr != NULL && r.src[g] != NULL && r.idx[g] != NULL;
+        if (ok && m->len != 0U) memcpy(m->ptr, ptr[g], m->len);
+    }
+    if (ok) {
+        uint64_t regs[11];
+        Word reg[11];
+        patch(t, copy, regs);
+        uint32_t varies = 0;
+        for (uint32_t i = 0; i < t->n_rp; i++) varies |= 1U << t->rp[i].reg;
+        for (uint32_t i = 0; i < 11U; i++) {
+            if ((varies >> i & 1U) == 0U) reg[i] = konst(&r, regs[i]);
+            else {
+                reg[i] = (Word){ regs[i], value(t, V_REG, 64U, i, 0U, 0U) };
+                if (reg[i].id == 0U) r.full = 1; else t->v[reg[i].id] = regs[i];
+            }
+        }
+        uint32_t units = 0, halt = 0;
+        int whole = !r.full && follow(&r, reg, &units, &halt);
+        rc = r.full ? -10 : 0;
+        if (t->node[r.at].kind == N_OPEN) {
+            Node leaf = { .kind = N_LEAF, .r0 = reg[0].id, .units = units, .halt_pc = halt };
+            if (whole && keep_stores(&r, &leaf)) { t->node[r.at] = leaf; rc = 1; }
+            else if (!r.full) t->node[r.at].kind = N_COLD;
+        }
+        if (seal(t)) make_code(t); else rc = -10;
+    }
+    for (uint32_t g = 0; g < t->n_mem; g++) { free(copy[g]); free(r.src[g]); free(r.idx[g]); }
+    free(r.store);
+    free(r.fact);
+    return rc;
+}
+
+/* ---- making one ------------------------------------------------------------------------------ */
+
+static int by_len(const void *a, const void *b) {
+    const Run *x = a, *y = b;
+    return x->len != y->len ? (x->len < y->len ? -1 : 1) : (x->at < y->at ? -1 : x->at > y->at);
+}
+
+static int add_runs(TrjittHybridTree *t, uint32_t g, const uint8_t *p, const uint8_t *mark, uint64_t len, uint32_t *cap) {
+    for (uint64_t i = 0; i < len;) {
+        if (mark != NULL && mark[i] != 0U) { i++; continue; }
+        uint64_t j = i;
+        while (j < len && (mark == NULL || mark[j] == 0U)) j++;
+        Run *q = grow(t->runs, t->n_runs, cap, sizeof(Run));
+        uint8_t *b = realloc(t->guard, t->guard_len + (size_t)(j - i));
+        if (q != NULL) t->runs = q;
+        if (b != NULL) t->guard = b;
+        if (q == NULL || b == NULL) return 0;
+        memcpy(b + t->guard_len, p + i, (size_t)(j - i));
+        q[t->n_runs++] = (Run){ .region = g, .off = (uint32_t)i, .len = (uint32_t)(j - i), .at = t->guard_len };
+        t->guard_len += (uint32_t)(j - i);
+        i = j;
+    }
+    return 1;
+}
+
+void trjitt_hybrid_free(TrjittHybridTree *t) {
+    if (t == NULL) return;
+    trjitt_fast_prefix_free(t->fp);
+    drop_code(t);
+    for (uint32_t g = 0; g < t->n_mem; g++) free(t->known[g]);
+    free(t->runs); free(t->guard); free(t->stage); free(t->val); free(t->v); free(t->hash);
+    free(t->node); free(t->store); free(t->step); free(t->stamp);
+    free(t);
+}
+
+int64_t trjitt_hybrid_new(const TrjittSlotProg *prog, const TrjittHostProgram *whole, const uint8_t *text, uint64_t text_len,
+                          const TrjittHostConfig *cfg, const TrjittNativeCtx *c, const uint8_t *unknown_input_mask,
+                          const uint8_t *const *unknown_ext_masks, const TrjittSlotSpecConfig *spec, TrjittHybridTree **out) {
+    if (out != NULL) *out = NULL;
+    if (prog == NULL || whole == NULL || text == NULL || cfg == NULL || c == NULL || spec == NULL || out == NULL || text_len % 8U != 0U ||
+        cfg->enable_stack_frame_gaps != 0U || c->ext_regions_count > MAX_EXT || (c->ext_regions_count != 0U && unknown_ext_masks == NULL) ||
+        (c->input_len != 0U && unknown_input_mask == NULL) || c->input_len > UINT32_MAX || c->heap_len > UINT32_MAX) return -1;
+    const uint64_t frame = cfg->stack_frame_size != 0U ? cfg->stack_frame_size : 4096U;
+    const uint64_t deep = cfg->max_call_depth > 1U ? (cfg->max_call_depth - 1U) * frame : 0U;
+    if (c->stack_len > UINT32_MAX || c->regs[10] < MM_STACK + frame || c->regs[10] + deep > MM_STACK + c->stack_len ||
+        c->stack_wptr != c->stack_ptr) return -1;
+    TrjittHybridTree *t = calloc(1, sizeof(*t));
+    if (t == NULL) return -10;
+    t->whole = whole; t->text = text; t->slots = text_len / 8U; t->cfg = *cfg; t->spec_flags = spec->flags;
+    t->shape = *c;
+    t->n_ext = (uint32_t)c->ext_regions_count;
+    t->n_mem = t->n_ext + 3U;
+    int64_t rc = trjitt_slot_prog_fast_prefix(prog, c, unknown_input_mask, unknown_ext_masks, spec, &t->pinfo, &t->fp);
+    if (rc == 0 && t->pinfo.ok != 1U) rc = -7;
+    if (rc == 0 && trjitt_fast_prefix_compile_resume(prog, t->fp, 0U, &t->code_len) == NULL) rc = -7;
+    if (rc == 0 && (t->fn = trjitt_fast_prefix_fn_ptr(t->fp)) == NULL) rc = -7;
+    uint64_t pool_len = 0;
+    if (rc == 0 && trjitt_fast_prefix_export_patches(t->fp, t->base, &t->rp, &t->n_rp, &t->mp, &t->n_mp, &t->pool, &pool_len) != 0) rc = -7;
+    if (rc != 0) { t->n_mem = 0U; trjitt_hybrid_free(t); return rc; }
+
+    uint32_t cap = 0;
+    int ok = 1;
+    for (uint32_t g = 0; g < t->n_mem && ok; g++) {
+        const uint64_t len = g < t->n_ext ? c->ext_regions_ptr[g].len : g == t->n_ext ? c->input_len : g == t->n_ext + 1U ? c->stack_len : c->heap_len;
+        const uint8_t *mark = g < t->n_ext ? unknown_ext_masks[g] : g == t->n_ext ? unknown_input_mask : NULL;
+        if (len > UINT32_MAX) { ok = 0; break; }
+        t->known[g] = malloc((size_t)len + 1U);
+        ok = t->known[g] != NULL;
+        for (uint64_t i = 0; i < len && ok; i++) t->known[g][i] = mark == NULL || mark[i] == 0U;
+        if (g < t->n_ext) t->ext[g] = c->ext_regions_ptr[g];
+        if (g <= t->n_ext && ok) ok = add_runs(t, g, g < t->n_ext ? c->ext_regions_ptr[g].host_ptr : c->input_ptr, mark, len, &cap);
+    }
+    if (ok && t->n_runs > 1U) qsort(t->runs, t->n_runs, sizeof(Run), by_len);
+    /* Behind the prefix a byte is known where it was and nobody wrote it, or where the prefix wrote a constant. */
+    for (uint32_t i = 0; i < t->n_mp && ok; i++) {
+        const TrjittFastMemPatch *q = &t->mp[i];
+        memset(t->known[region_of_tag(t, q->dst_tag)] + q->dst_off, q->kind == 1U, q->len);
+        if (q->kind != 1U && q->dst_tag != TAG_STACK && q->dst_tag != TAG_HEAP) t->stage_len += q->len;
+    }
+    for (uint32_t i = 0; i + 8U <= t->n_rp && ok; i++) {
+        const TrjittFastRegPatch *q = &t->rp[i];
+        uint32_t k = 0;
+        while (k < 8U && q[k].reg == q->reg && q[k].byte == k && q[k].src_tag == q->src_tag && q[k].src_off == q->src_off + k) k++;
+        if (k != 8U) continue;
+        t->word[t->n_word].reg = q->reg; t->word[t->n_word].region = region_of_tag(t, q->src_tag); t->word[t->n_word++].off = (uint32_t)q->src_off;
+        t->words |= 1U << q->reg;
+        i += 7U;
+    }
+    t->stage = malloc(t->stage_len + 1U);
+    t->val = malloc(MAX_VALUES * sizeof(Value));
+    t->v = malloc(MAX_VALUES * sizeof(uint64_t));
+    t->hash = calloc(2U * (size_t)MAX_VALUES, sizeof(uint32_t));
+    t->stamp = malloc(MAX_VALUES * sizeof(uint32_t));
+    t->node = malloc(64U * sizeof(Node));
+    t->cap_node = 64U;
+    if (!ok || t->stage == NULL || t->val == NULL || t->v == NULL || t->hash == NULL || t->stamp == NULL || t->node == NULL) {
+        trjitt_hybrid_free(t);
+        return -10;
+    }
+    t->n_val = 1U;                      /* 0 is no value */
+    t->val[0] = (Value){ .op = V_CONST };
+    t->v[0] = 0U;
+    t->node[0] = (Node){ .kind = N_OPEN };
+    t->n_node = 1U;
+    *out = t;
+    return 0;
+}
+
+void trjitt_hybrid_info(const TrjittHybridTree *t, TrjittHybridInfo *out) {
+    if (t == NULL || out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    out->prefix = t->pinfo;
+    out->resume_code_len = t->code_len;
+    out->guard_bytes = t->guard_len;
+    out->path_values = t->path_values;
+    uint8_t *seen = calloc(MAX_VALUES, 1U);
+    for (uint32_t i = 0; i < t->n_step && seen != NULL; i++) { out->values += seen[t->step[i].to] == 0U; seen[t->step[i].to] = 1U; }
+    free(seen);
+    for (uint32_t i = 0; i < t->n_node; i++) {
+        out->branches += t->node[i].kind == N_BRANCH;
+        out->leaves += t->node[i].kind == N_LEAF;
+        out->cold += t->node[i].kind == N_COLD;
+    }
+}

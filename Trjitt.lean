@@ -642,6 +642,8 @@ import Trjitt.Decompile.PathTakeSound
 import Trjitt.Decompile.CpiBatchFission
 import Trjitt.Decompile.ShiftBatchBridge
 import Trjitt.Decompile.FissionTreeWitness
+import Trjitt.Decompile.SlotSpecFissionBridge
+import Trjitt.Decompile.SlotSpecFissionWitness
 import Trjitt.Decompile.GuardMemo
 import Trjitt.Decompile.KindWitness
 import Trjitt.Decompile.KindObeys

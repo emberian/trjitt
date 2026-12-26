@@ -276,7 +276,7 @@ def extMeta (m : GuestMem) : Array (UInt64 × Bool × Nat) :=
 theorem extMeta_size (m : GuestMem) : (extMeta m).size = m.extRegions.size := Array.size_map
 
 theorem extMeta_set! (m : GuestMem) (idx : Nat) (da : ByteArray)
-    (hidx : idx < m.extRegions.size) (hsz : da.size = (m.extRegions[idx]!).data.size) :
+    (_hidx : idx < m.extRegions.size) (hsz : da.size = (m.extRegions[idx]!).data.size) :
     extMeta { m with extRegions := m.extRegions.set! idx { m.extRegions[idx]! with data := da } } = extMeta m := by
   unfold extMeta
   apply Array.ext
@@ -314,6 +314,41 @@ theorem padZeros_getD (a : Array Nat) (sz j : Nat) : (padZeros a sz).getD j 0 = 
     · rfl
     · rename_i hge
       symm; rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
+  · rfl
+
+/-- Single-allocation fast implementation of `padZeros`: avoids allocating `Array.range sz` + `.map`
+    on 256 KiB stack / 64 KiB heap buffers. -/
+def padZerosFast (a : Array Nat) (sz : Nat) : Array Nat :=
+  if a.size < sz then
+    if a.size == 0 then Array.replicate sz 0
+    else a ++ Array.replicate (sz - a.size) 0
+  else a
+
+@[csimp] theorem padZeros_eq_fast : @padZeros = @padZerosFast := by
+  funext a sz
+  unfold padZeros padZerosFast
+  split
+  · rename_i hlt
+    split
+    · rename_i h0
+      have ha0 : a.size = 0 := beq_iff_eq.mp h0
+      apply Array.ext
+      · simp only [Array.size_map, Array.size_range, Array.size_replicate]
+      · intro i h1 h2
+        rw [Array.getElem_map, Array.getElem_range, Array.getElem_replicate,
+            Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]
+        rfl
+    · apply Array.ext
+      · simp only [Array.size_map, Array.size_range, Array.size_append, Array.size_replicate]
+        omega
+      · intro i h1 h2
+        rw [Array.getElem_map, Array.getElem_range]
+        by_cases hi : i < a.size
+        · rw [Array.getElem_append_left hi, Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem hi]
+          rfl
+        · rw [Array.getElem_append_right (Nat.le_of_not_lt hi), Array.getElem_replicate,
+              Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (Nat.le_of_not_lt hi)]
+          rfl
   · rfl
 
 theorem MemOk.pad {I : ByteArray} {a : Array Nat} {d : ByteArray} (h : MemOk I a d) (sz : Nat) :
@@ -455,7 +490,7 @@ theorem Copy.store {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s) {ri
 
 theorem Copy.putExt {S : Prov} {I : ByteArray} {s : VmState} (h : Copy S I s)
     {idx sz o n : Nat} {f : Nat → Nat} {da : ByteArray}
-    (hidx : idx < s.mem.extRegions.size)
+    (_hidx : idx < s.mem.extRegions.size)
     (hm : MemOk I (putSrc (padZeros (S.ext.getD idx #[]) sz) o n f) da) :
     Copy (S.putExtAt idx sz o n f) I
       { s with mem := { s.mem with extRegions := s.mem.extRegions.set! idx { s.mem.extRegions[idx]! with data := da } } } := by
@@ -722,6 +757,7 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
   | callSyscall h => exact absurd rfl (hns _)
   | _ => simp only [cstepOp] at h; cases h
 
+#trjitt_verify_axioms padZeros_eq_fast
 #trjitt_verify_axioms Copy.step
 
 end Trjitt.Ir.SlotSpec

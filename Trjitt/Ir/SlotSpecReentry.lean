@@ -297,6 +297,158 @@ theorem sameBytes_sound {I : ByteArray} {m1 m2 : ByteArray} {a1 a2 : Array Nat} 
   have hw : x1.writable = x2.writable := by rw [e1.writable, e2.writable, g2]
   cases x1; cases x2; simp only at hd hv hw; subst hd hv hw; rfl
 
+private theorem baReadU64LE_eq_readU64LE (b : ByteArray) (o : Nat) (h : o + 8 ≤ b.size) :
+    FastByteSlab.baReadU64LE b o = readU64LE b o := by
+  unfold FastByteSlab.baReadU64LE FastByteSlab.baReadU32LE readU64LE readU32LE
+  simp only [h, show o + 4 ≤ b.size by omega, ↓reduceIte]
+
+private theorem byteOf_baReadU64LE (b : ByteArray) (o k : Nat) (h : o + 8 ≤ b.size) (hk : k < 8) :
+    byteOf (FastByteSlab.baReadU64LE b o) k = b.get! (o + k) := by
+  rw [baReadU64LE_eq_readU64LE b o h]
+  have hr := read_byte ⟨0, b, false⟩ .b8 o hk
+  rw [bytes_toNat_b8, if_pos hk] at hr
+  exact hr
+
+private theorem byteOf_zero (k : Nat) : byteOf 0 k = 0 := by
+  unfold byteOf
+  simp
+
+@[inline] private def sameByteAt (m1 : @& ByteArray) (a1 : @& Array Nat) (d1 : @& ByteArray)
+    (m2 : @& ByteArray) (a2 : @& Array Nat) (d2 : @& ByteArray) (i : Nat) : Bool :=
+  let b1 := m1.get! i != 0
+  let b2 := m2.get! i != 0
+  if !b1 && !b2 then
+    d1.get! i == d2.get! i
+  else
+    let x := if b1 then a1.getD i 0 else (d1.get! i).toNat + 1
+    let y := if b2 then a2.getD i 0 else (d2.get! i).toNat + 1
+    x != 0 && x == y
+
+private theorem sameByteAt_eq (m1 : ByteArray) (a1 : Array Nat) (d1 : ByteArray)
+    (m2 : ByteArray) (a2 : Array Nat) (d2 : ByteArray) (i : Nat) :
+    sameByteAt m1 a1 d1 m2 a2 d2 i =
+      same (srcAt (m1.get! i != 0) (a1.getD i 0) (d1.get! i))
+           (srcAt (m2.get! i != 0) (a2.getD i 0) (d2.get! i)) := by
+  unfold sameByteAt same srcAt
+  cases h1 : (m1.get! i != 0) <;> cases h2 : (m2.get! i != 0)
+  · simp only [Bool.not_false, Bool.and_self, ↓reduceIte, Bool.false_eq_true]
+    apply Bool.eq_iff_iff.mpr
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, beq_iff_eq, Nat.add_right_cancel_iff]
+    exact ⟨fun h => ⟨Nat.succ_ne_zero _, by rw [h]⟩, fun h => UInt8.toNat.inj h.2⟩
+  · rfl
+  · rfl
+  · rfl
+
+/-- Zero-closure tail-recursive `sameBytes` verifier with 8-byte `baReadU64LE` fast-stride over
+    unmarked matching words (skips `a1`/`a2` provenance arrays completely when both marks are `0`). -/
+private def sameBytesLoop (m1 : @& ByteArray) (a1 : @& Array Nat) (d1 : @& ByteArray)
+    (m2 : @& ByteArray) (a2 : @& Array Nat) (d2 : @& ByteArray) (n i : Nat) : Bool :=
+  if h : i < n then
+    if i + 8 ≤ n && i + 8 ≤ m1.size && i + 8 ≤ m2.size && i + 8 ≤ d1.size && i + 8 ≤ d2.size &&
+       FastByteSlab.baReadU64LE m1 i == 0 && FastByteSlab.baReadU64LE m2 i == 0 &&
+       FastByteSlab.baReadU64LE d1 i == FastByteSlab.baReadU64LE d2 i then
+      sameBytesLoop m1 a1 d1 m2 a2 d2 n (i + 8)
+    else if sameByteAt m1 a1 d1 m2 a2 d2 i then
+      sameBytesLoop m1 a1 d1 m2 a2 d2 n (i + 1)
+    else false
+  else true
+termination_by n - i
+
+def sameBytesFast (m1 : ByteArray) (a1 : Array Nat) (r1 : MemRegion)
+    (m2 : ByteArray) (a2 : Array Nat) (r2 : MemRegion) : Bool :=
+  decide (r1.vaddr = r2.vaddr) && decide (r1.writable = r2.writable) &&
+  decide (r1.data.size = r2.data.size) &&
+    sameBytesLoop m1 a1 r1.data m2 a2 r2.data r1.data.size 0
+
+private theorem allBelow_iff_forall (f : Nat → Bool) :
+    ∀ n, allBelow f n = true ↔ ∀ i, i < n → f i = true
+  | 0 => ⟨fun _ _ hi => absurd hi (Nat.not_lt_zero _), fun _ => rfl⟩
+  | n + 1 => by
+    constructor
+    · intro h i hi
+      exact allBelow_spec f (n + 1) h i hi
+    · intro h
+      rw [allBelow]
+      have hn : f n = true := h n (Nat.lt_succ_self n)
+      rw [if_pos hn]
+      exact (allBelow_iff_forall f n).mpr fun i hi => h i (Nat.lt_succ_of_lt hi)
+
+private theorem sameBytesLoop_iff (m1 : ByteArray) (a1 : Array Nat) (d1 : ByteArray)
+    (m2 : ByteArray) (a2 : Array Nat) (d2 : ByteArray) (n : Nat) :
+    ∀ (rem i : Nat), n - i ≤ rem →
+      (sameBytesLoop m1 a1 d1 m2 a2 d2 n i = true ↔
+        ∀ j, i ≤ j → j < n → sameByteAt m1 a1 d1 m2 a2 d2 j = true)
+  | 0, i, hrem => by
+    have hge : ¬ i < n := by omega
+    rw [sameBytesLoop, dif_neg hge]
+    exact ⟨fun _ _ h1 h2 => by omega, fun _ => rfl⟩
+  | rem + 1, i, hrem => by
+    by_cases hlt : i < n
+    · rw [sameBytesLoop, dif_pos hlt]
+      split
+      · rename_i h8
+        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h8
+        obtain ⟨⟨⟨⟨⟨⟨⟨hn8, hm1⟩, hm2⟩, hd1⟩, hd2⟩, hzm1⟩, hzm2⟩, heqd⟩ := h8
+        have ih := sameBytesLoop_iff m1 a1 d1 m2 a2 d2 n rem (i + 8) (by omega)
+        have hchunk : ∀ j, i ≤ j → j < i + 8 → sameByteAt m1 a1 d1 m2 a2 d2 j = true := by
+          intro j hj1 hj2
+          have hk : j - i < 8 := by omega
+          have hjEq : i + (j - i) = j := by omega
+          have hm1j : m1.get! j = 0 := by
+            rw [← hjEq, ← byteOf_baReadU64LE m1 i (j - i) hm1 hk, hzm1, byteOf_zero]
+          have hm2j : m2.get! j = 0 := by
+            rw [← hjEq, ← byteOf_baReadU64LE m2 i (j - i) hm2 hk, hzm2, byteOf_zero]
+          have hdj : d1.get! j = d2.get! j := by
+            rw [← hjEq, ← byteOf_baReadU64LE d1 i (j - i) hd1 hk,
+                ← byteOf_baReadU64LE d2 i (j - i) hd2 hk, heqd]
+          unfold sameByteAt
+          simp [hm1j, hm2j, hdj]
+        rw [ih]
+        constructor
+        · intro htail j hj1 hj2
+          by_cases h8j : j < i + 8
+          · exact hchunk j hj1 h8j
+          · exact htail j (by omega) hj2
+        · intro hall j hj1 hj2
+          exact hall j (by omega) hj2
+      · split
+        · rename_i h1
+          have ih := sameBytesLoop_iff m1 a1 d1 m2 a2 d2 n rem (i + 1) (by omega)
+          rw [ih]
+          constructor
+          · intro htail j hj1 hj2
+            by_cases heq : j = i
+            · subst heq; exact h1
+            · exact htail j (by omega) hj2
+          · intro hall j hj1 hj2
+            exact hall j (by omega) hj2
+        · rename_i h1
+          have hf : sameByteAt m1 a1 d1 m2 a2 d2 i = false := by
+            cases hc : sameByteAt m1 a1 d1 m2 a2 d2 i
+            · rfl
+            · exact absurd hc h1
+          constructor
+          · intro h; cases h
+          · intro hall
+            have := hall i (Nat.le_refl _) hlt
+            rw [hf] at this; cases this
+    · rw [sameBytesLoop, dif_neg hlt]
+      exact ⟨fun _ _ h1 h2 => by omega, fun _ => rfl⟩
+
+@[csimp] theorem sameBytes_eq_fast : @sameBytes = @sameBytesFast := by
+  funext m1 a1 r1 m2 a2 r2
+  unfold sameBytes sameBytesFast
+  congr 1
+  apply Bool.eq_iff_iff.mpr
+  rw [allBelow_iff_forall, sameBytesLoop_iff m1 a1 r1.data m2 a2 r2.data r1.data.size r1.data.size 0 (by omega)]
+  constructor
+  · intro h j _ hj
+    rw [sameByteAt_eq]
+    exact h j hj
+  · intro h j hj
+    rw [← sameByteAt_eq]
+    exact h j (Nat.zero_le _) hj
+
 def sameFrame (a b : Trail) (k : Nat) : Bool :=
   let f := a.t.frames[k]!; let g := b.t.frames[k]!
   let m := a.T.fm[k]!; let n := b.T.fm[k]!
@@ -401,6 +553,135 @@ def Prov.start (t : VmState) (T : Marks) : Prov where
     let sz := (t.mem.extRegions[idx]!).data.size
     let mk := T.ext[idx]!
     (Array.range sz).map fun i => if mk.get! i = 0 then 0 else 257 + base + i
+
+private def initMarkedSrcLoop (mk : @& ByteArray) (base sz i : Nat) (acc : Array Nat) : Array Nat :=
+  if h : i < sz then
+    let v := if mk.get! i == 0 then 0 else base + i
+    initMarkedSrcLoop mk base sz (i + 1) (acc.push v)
+  else acc
+termination_by sz - i
+
+private def initMarkedSrcFast (mk : @& ByteArray) (base sz : Nat) : Array Nat :=
+  initMarkedSrcLoop mk base sz 0 (Array.emptyWithCapacity sz)
+
+private def initExtSrcLoop (m : @& GuestMem) (extMks : @& Array ByteArray) (idx base : Nat)
+    (acc : Array (Array Nat)) : Array (Array Nat) :=
+  if h : idx < m.extRegions.size then
+    let sz := (m.extRegions[idx]!).data.size
+    let mk := extMks[idx]!
+    initExtSrcLoop m extMks (idx + 1) (base + sz) (acc.push (initMarkedSrcFast mk (257 + base) sz))
+  else acc
+termination_by m.extRegions.size - idx
+
+/-- Single-allocation, `O(N)` incremental-base implementation of `Prov.start` (zero `Array.range`,
+    zero closure calls, zero `O(k²)` `extSrcBase` recomputation). -/
+def Prov.startFast (t : VmState) (T : Marks) : Prov where
+  regs := Array.replicate 11 #[]
+  stack := Array.replicate t.mem.stack.data.size 0
+  heap := Array.replicate t.mem.heap.data.size 0
+  input := initMarkedSrcFast T.input 257 t.mem.input.data.size
+  ext := initExtSrcLoop t.mem T.ext 0 t.mem.input.data.size (Array.emptyWithCapacity t.mem.extRegions.size)
+
+private theorem initMarkedSrcLoop_eq (mk : ByteArray) (base sz : Nat) :
+    ∀ (rem i : Nat) (acc : Array Nat) (_hrem : sz - i ≤ rem) (_hle : i ≤ sz) (hsz : acc.size = i),
+      (∀ k (hk : k < i), acc[k]'(hsz ▸ hk) = if mk.get! k = 0 then 0 else base + k) →
+      initMarkedSrcLoop mk base sz i acc =
+        (Array.range sz).map (fun k => if mk.get! k = 0 then 0 else base + k)
+  | 0, i, acc, hrem, hle, hsz, hinv => by
+    have heq : i = sz := by omega
+    subst heq
+    rw [initMarkedSrcLoop, dif_neg (Nat.lt_irrefl _)]
+    apply Array.ext
+    · rw [Array.size_map, Array.size_range, hsz]
+    · intro k h1 h2
+      rw [Array.getElem_map, Array.getElem_range]
+      exact hinv k (by omega)
+  | rem + 1, i, acc, hrem, hle, hsz, hinv => by
+    by_cases hlt : i < sz
+    · rw [initMarkedSrcLoop, dif_pos hlt]
+      refine initMarkedSrcLoop_eq mk base sz rem (i + 1) _ (by omega) (by omega)
+        (by rw [Array.size_push, hsz]) (fun k hk => ?_)
+      by_cases hki : k < i
+      · rw [Array.getElem_push_lt (hsz ▸ hki)]
+        exact hinv k hki
+      · have hkeq : k = i := by omega
+        subst hkeq
+        have hidx : k = acc.size := by omega
+        simp only [hidx, Array.getElem_push_eq]
+        rw [← hidx]
+        cases hc : (mk.get! k == 0)
+        · have hne : mk.get! k ≠ 0 := by intro he; rw [he] at hc; cases hc
+          simp [hne]
+        · have heq : mk.get! k = 0 := beq_iff_eq.mp hc
+          simp [heq]
+    · have heq : i = sz := by omega
+      subst heq
+      rw [initMarkedSrcLoop, dif_neg (Nat.lt_irrefl _)]
+      apply Array.ext
+      · rw [Array.size_map, Array.size_range, hsz]
+      · intro k h1 h2
+        rw [Array.getElem_map, Array.getElem_range]
+        exact hinv k (by omega)
+
+private theorem initMarkedSrcFast_eq (mk : ByteArray) (base sz : Nat) :
+    initMarkedSrcFast mk base sz =
+      (Array.range sz).map (fun k => if mk.get! k = 0 then 0 else base + k) :=
+  initMarkedSrcLoop_eq mk base sz sz 0 (Array.emptyWithCapacity sz) (by omega) (Nat.zero_le _)
+    rfl (fun _ hk => absurd hk (Nat.not_lt_zero _))
+
+private theorem initExtSrcLoop_eq (m : GuestMem) (extMks : Array ByteArray) :
+    ∀ (rem idx base : Nat) (acc : Array (Array Nat))
+      (_hrem : m.extRegions.size - idx ≤ rem) (_hle : idx ≤ m.extRegions.size)
+      (_hbase : base = extSrcBase m idx) (hsz : acc.size = idx),
+      (∀ k (hk : k < idx), acc[k]'(hsz ▸ hk) =
+        (Array.range (m.extRegions[k]!).data.size).map
+          (fun j => if (extMks[k]!).get! j = 0 then 0 else 257 + extSrcBase m k + j)) →
+      initExtSrcLoop m extMks idx base acc =
+        (Array.range m.extRegions.size).map fun k =>
+          let b := extSrcBase m k
+          let sz := (m.extRegions[k]!).data.size
+          let mk := extMks[k]!
+          (Array.range sz).map fun j => if mk.get! j = 0 then 0 else 257 + b + j
+  | 0, idx, base, acc, hrem, hle, hbase, hsz, hinv => by
+    have heq : idx = m.extRegions.size := by omega
+    subst heq
+    rw [initExtSrcLoop, dif_neg (Nat.lt_irrefl _)]
+    apply Array.ext
+    · rw [Array.size_map, Array.size_range, hsz]
+    · intro k h1 h2
+      rw [Array.getElem_map, Array.getElem_range]
+      exact hinv k (by omega)
+  | rem + 1, idx, base, acc, hrem, hle, hbase, hsz, hinv => by
+    by_cases hlt : idx < m.extRegions.size
+    · rw [initExtSrcLoop, dif_pos hlt]
+      refine initExtSrcLoop_eq m extMks rem (idx + 1) (base + (m.extRegions[idx]!).data.size) _
+        (by omega) (by omega) (by simp only [extSrcBase, hlt, ↓reduceIte, hbase])
+        (by rw [Array.size_push, hsz]) (fun k hk => ?_)
+      by_cases hki : k < idx
+      · rw [Array.getElem_push_lt (hsz ▸ hki)]
+        exact hinv k hki
+      · have hkeq : k = idx := by omega
+        subst hkeq
+        have hidx : k = acc.size := by omega
+        simp only [hidx, Array.getElem_push_eq]
+        rw [← hidx, hbase, initMarkedSrcFast_eq]
+    · have heq : idx = m.extRegions.size := by omega
+      subst heq
+      rw [initExtSrcLoop, dif_neg (Nat.lt_irrefl _)]
+      apply Array.ext
+      · rw [Array.size_map, Array.size_range, hsz]
+      · intro k h1 h2
+        rw [Array.getElem_map, Array.getElem_range]
+        exact hinv k (by omega)
+
+@[csimp] theorem provStart_eq_fast : @Prov.start = @Prov.startFast := by
+  funext t T
+  unfold Prov.start Prov.startFast
+  congr 1
+  · exact (initMarkedSrcFast_eq T.input 257 t.mem.input.data.size).symm
+  · exact (initExtSrcLoop_eq t.mem T.ext t.mem.extRegions.size 0 t.mem.input.data.size
+      (Array.emptyWithCapacity t.mem.extRegions.size) (by omega) (Nat.zero_le _) rfl
+      rfl (fun _ hk => absurd hk (Nat.not_lt_zero _))).symm
 
 theorem Copy.startAll {t s : VmState} {T : Marks} (hm : MemRel T s.mem t.mem) (hf : s.frames.size = 0) :
     Copy (.start t T) (srcBytes s.mem) s := by
@@ -510,6 +791,8 @@ theorem reentry_run {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {P
     simp only at a1 a2 a3; subst a1 a2 a3; rfl
   exact ⟨s2.vm, o1.rel, fun f => by rw [es] at r1; exact r1 f, fun f => by rw [es] at r2; exact r2 f⟩
 
+#trjitt_verify_axioms sameBytes_eq_fast
+#trjitt_verify_axioms provStart_eq_fast
 #trjitt_verify_axioms skipRun_run
 #trjitt_verify_axioms agree_sound
 #trjitt_verify_axioms reentry_run

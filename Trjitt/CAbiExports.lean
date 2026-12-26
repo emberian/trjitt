@@ -1294,12 +1294,14 @@ def prepareSlotProgWithRegistriesCAbi (code : ByteArray) (startPc : UInt64) (sbp
     let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
     prepareSlotProgCAbi resolved startPc sbpfVer textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
 
-/-- Compile contiguous position-independent native machine code for `resumeBase prog.ir1 resumePc`
-    (pruning unreachable prefix blocks while retaining `.pc_table` for any indirect `callx`). -/
+/-- Compile contiguous position-independent native machine code for `pruneResumeBase prog.ir1 resumePc`
+    (overwriting unreachable non-`.empty`/non-`.lddw` slots with `.exit` whenever no indirect `callReg`
+    is reachable from `resumePc`, preserving `OpHeads`/`TargetIrWf` across x86-64 and ARM64; otherwise
+    falling back to `resumeBase prog.ir1 resumePc` with full `.pc_table`). -/
 @[export trjitt_cabi_fast_prefix_resume_code]
 def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
     (arch : UInt32) (quick : UInt8) : UInt64 × ByteArray :=
-  let r0 := Trjitt.Ir.SlotSpecialize.resumeBase prog.ir1 resumePc.toNat
+  let r0 := Trjitt.Ir.SlotSpecFast.pruneResumeBase prog.ir1 resumePc.toNat
   let preset : OptPreset := if quick != 0 then .quick else .full
   let rOpt := preset.pass.run r0
   let bytes := codeFor arch #[] rOpt (buildMachPlan rOpt (FastFrontend.buildBlockBoundsCfg rOpt))

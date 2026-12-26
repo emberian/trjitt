@@ -241,22 +241,28 @@ structure FastPrefixPlan where
 @[inline] def FastPrefixPlan.apply (p : FastPrefixPlan) (st : VmState) (cu : Int64) : VmState :=
   materializeTrail st p.trail cu
 
-/-- Conservative `O(1)` update of the lowest stack byte offset possibly written by one step from `t`. -/
-@[inline] private def stepStackLo (P : @& PackedIrProg) (t : @& VmState) (lo : Nat) : Nat :=
+/-- Conservative `O(1)` update of `(stackLo, heapHi)` — the dirty stack suffix `[stackLo, stack.size)`
+    and dirty heap prefix `[0, heapHi)` possibly written by one step from `t`. -/
+@[inline] private def stepDirtyBounds (P : @& PackedIrProg) (t : @& VmState)
+    (stackLo heapHi : Nat) : Nat × Nat :=
   if t.pc < P.numSlots then
     match P.getSlot t.pc with
     | .stx w dst _ off | .stImm w dst off _ =>
       match locateAll P.cfg t.mem w.bytes (t.getReg dst + sextInt64 off.toInt) with
-      | some (.flat .stack, o) => Nat.min lo o
-      | _ => lo
-    | .callSyscall _ => 0
-    | _ => lo
-  else lo
+      | some (.flat .stack, o) => (Nat.min stackLo o, heapHi)
+      | some (.flat .heap, o)  => (stackLo, Nat.max heapHi (o + w.bytes.toNat))
+      | _ => (stackLo, heapHi)
+    | .callSyscall _ => (0, t.mem.heap.data.size)
+    | _ => (stackLo, heapHi)
+  else (stackLo, heapHi)
 
 private def fastMemCovered (mk : @& ByteArray) (src : @& Array Nat) (lo hi : Nat) : Bool := Id.run do
   let stop := Nat.min mk.size hi
   let mut i := lo
   while i < stop do
+    while i + 8 ≤ stop && FastByteSlab.baReadU64LE mk i == 0 do
+      i := i + 8
+    if i ≥ stop then break
     if mk.get! i != 0 && src.getD i 0 == 0 then
       return false
     i := i + 1
@@ -271,9 +277,9 @@ private def fastWordCovered (mk : Bool) (src : @& Srcs) : Bool :=
 
 /-- Borrowed `O(dirty)` coverage test for `scanFastPrefix`: avoids bumping `Trail` refcounts
     (keeping the 256 KiB stack `ByteArray` unique for in-place `O(1)` updates) and checks only
-    `[stackLo, S.stack.size)` / `[0, S.heap.size)` instead of scanning 320 KiB on every step.
+    `[stackLo, S.stack.size)` / `[0, heapHi)` with 8-byte `baReadU64LE` zero-mark skipping.
     The resulting cut-point `steps` is independently verified by `evalFastPrefix` (`covered a`). -/
-private def fastCovered (a : @& Trail) (stackLo : Nat) : Bool := Id.run do
+private def fastCovered (a : @& Trail) (stackLo heapHi : Nat) : Bool := Id.run do
   for r in [:11] do
     if !fastWordCovered (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) then return false
   for k in [:a.t.frames.size] do
@@ -282,7 +288,7 @@ private def fastCovered (a : @& Trail) (stackLo : Nat) : Bool := Id.run do
     if !fastWordCovered fm.m6 fs.1 || !fastWordCovered fm.m7 fs.2.1 ||
        !fastWordCovered fm.m8 fs.2.2.1 || !fastWordCovered fm.m9 fs.2.2.2 then return false
   if !fastMemCovered a.T.stack a.S.stack stackLo a.S.stack.size then return false
-  if !fastMemCovered a.T.heap a.S.heap 0 a.S.heap.size then return false
+  if !fastMemCovered a.T.heap a.S.heap 0 heapHi then return false
   if !fastMemCovered a.T.input a.S.input 0 a.T.input.size then return false
   for idx in [:a.T.ext.size] do
     if !fastMemCovered (a.T.ext[idx]!) (a.S.ext.getD idx #[]) 0 (a.T.ext[idx]!).size then
@@ -292,16 +298,16 @@ private def fastCovered (a : @& Trail) (stackLo : Nat) : Bool := Id.run do
 /-- Linear `O(fuel)` prefix scan recording the farthest covered top-level cut-point (`frames.size = 0`)
     when `topLevelOnly = true`, or any covered cut-point when `topLevelOnly = false`. -/
 def scanFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg)
-    (topLevelOnly : Bool) : Nat → Nat → Nat → Trail → Option Nat → Option Nat
-  | 0, _, _, _, best => best
-  | fuel + 1, steps, stackLo, a, best =>
-    let stackLo' := stepStackLo P a.t stackLo
+    (topLevelOnly : Bool) : Nat → Nat → Nat → Nat → Trail → Option Nat → Option Nat
+  | 0, _, _, _, _, best => best
+  | fuel + 1, steps, stackLo, heapHi, a, best =>
+    let (stackLo', heapHi') := stepDirtyBounds P a.t stackLo heapHi
     match skipStep c allow M P a with
     | none => best
     | some b =>
-      let ok := (!topLevelOnly || b.t.frames.isEmpty) && fastCovered b stackLo'
+      let ok := (!topLevelOnly || b.t.frames.isEmpty) && fastCovered b stackLo' heapHi'
       let best' := if ok then some (steps + 1) else best
-      scanFastPrefix c allow M P topLevelOnly fuel (steps + 1) stackLo' b best'
+      scanFastPrefix c allow M P topLevelOnly fuel (steps + 1) stackLo' heapHi' b best'
 
 /-- Construct and check a `FastPrefixPlan` at `steps` in `O(steps)` steps: `P` has valid
     `DirectEntries`, `env.template` starts at call depth `0`, `skipRun` reaches a covered trail `a`
@@ -325,7 +331,7 @@ def planFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel)
     (env : SlotEnv) (P : PackedIrProg) (topLevelOnly : Bool := true) : Option FastPrefixPlan :=
   let init : Trail := ⟨env.template, env.marks, .start env.template env.marks, 0⟩
   let initLo := env.template.mem.stack.data.size
-  (scanFastPrefix c allow M (openBase P) topLevelOnly env.maxSteps 0 initLo init none).bind
+  (scanFastPrefix c allow M (openBase P) topLevelOnly env.maxSteps 0 initLo 0 init none).bind
     (evalFastPrefix c allow M env P topLevelOnly)
 
 /-! ## 3. Mechanized Soundness (Zero `CallsLand` Premise, Full `extRegions` Generality) -/
@@ -778,13 +784,24 @@ def checkSparseFastPlan (env : SlotEnv) (plan : FastPrefixPlan) (sp : SparseFast
 
 /-! ### 4.2 Untrusted sparse run extractor -/
 
-/-- Extract coalesced sparse `RegionPatch`es turning `(preMk, d0)` into `(postMk, postSrc, d1)`. -/
+/-- Extract coalesced sparse `RegionPatch`es turning `(preMk, d0)` into `(postMk, postSrc, d1)`.
+    Untrusted (independently verified by `checkSparseFastPlan`): uses an untouched-region fast path
+    plus an 8-byte `baReadU64LE` word scan to skip zeroed stack prefixes and invariant buffers 8× faster. -/
 def extractRegionPatches (mTmpl : GuestMem) (selfLoc : Option SrcLoc)
     (preMk d0 postMk : ByteArray) (postSrc : Array Nat) (d1 : ByteArray) : Array RegionPatch := Id.run do
+  if postSrc.isEmpty && preMk == postMk && d0 == d1 then
+    return #[]
   let n := d1.size
+  let wordLim := Nat.min n (Nat.min d0.size (Nat.min preMk.size postMk.size))
   let mut out : Array RegionPatch := #[]
   let mut i : Nat := 0
   while i < n do
+    while i + 8 ≤ wordLim &&
+          FastByteSlab.baReadU64LE preMk i == 0 &&
+          FastByteSlab.baReadU64LE postMk i == 0 &&
+          FastByteSlab.baReadU64LE d0 i == FastByteSlab.baReadU64LE d1 i do
+      i := i + 8
+    if i ≥ n then break
     let mk := postMk.get! i != 0
     let s  := postSrc.getD i 0
     let constVal? : Option UInt8 :=
@@ -889,15 +906,15 @@ def planSparseFastPrefix (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysMode
 
 /-! ### 4.3 End-to-end Sparse Patch Soundness -/
 
-theorem checkSparseFastPlan_apply_eq {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
-    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan} {sp : SparseFastPlan}
-    (hplan : planFastPrefix c allow M env P true = some plan)
+/-- `checkSparseFastPlan_apply_eq` from the two checks alone: how the cut-point `steps` was found is no premise. -/
+theorem checkSparseFastPlan_apply_eq_of_eval {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {steps : Nat} {plan : FastPrefixPlan} {sp : SparseFastPlan}
+    (heval : evalFastPrefix c allow M env P true steps = some plan)
     (hsp : checkSparseFastPlan env plan sp = true)
     {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
     {st : VmState} (hm : env.Matches st) (hcu : (sp.cuCost : Int) ≤ st.cu.toInt)
     {cu : Int64} (hd : cu.toInt = st.cu.toInt - sp.cuCost) :
     sp.apply st cu = plan.apply st cu := by
-  obtain ⟨steps, _, heval⟩ := Option.bind_eq_some_iff.mp hplan
   have hsp' := hsp
   unfold checkSparseFastPlan at hsp'
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hsp'
@@ -996,6 +1013,17 @@ theorem checkSparseFastPlan_apply_eq {c : SyscallCfg} {allow : UInt32 → Bool} 
         subst eqRegs eqStack eqHeap eqInput eqExt eqFr eqPc hcuEq eqRo eqFv eqFl eqFk eqRd eqRp
         rfl
 
+theorem checkSparseFastPlan_apply_eq {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan} {sp : SparseFastPlan}
+    (hplan : planFastPrefix c allow M env P true = some plan)
+    (hsp : checkSparseFastPlan env plan sp = true)
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (sp.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - sp.cuCost) :
+    sp.apply st cu = plan.apply st cu := by
+  obtain ⟨_, _, heval⟩ := Option.bind_eq_some_iff.mp hplan
+  exact checkSparseFastPlan_apply_eq_of_eval heval hsp hM hX hm hcu hd
+
 /-- **Sparse delta fast-prefix soundness (`sparseFastPrefix_sound`).**
     Applying ONLY the sparse register and memory patches `sp.apply st cu` (`< 15 ns` in C, zero
     256 KiB stack snapshot copy) and entering `resumeBase P sp.resumePc` produces the exact
@@ -1031,9 +1059,367 @@ theorem sparseFastPrefix_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : S
     rw [happly]
     exact fastPrefix_sound hp hM hX hm hcu hd f
 
+/-! ## 5. Proved Call-Graph-Pruned Resume Program (`pruneResumeBase`) -/
+
+/-- Plain lifted sBPF opcode (or `.empty`) with no indirect `callReg` and no multi-slot macro/fusion op. -/
+@[inline] def isPlainNoCallxOp : IrOpView → Bool
+  | .empty | .alu64Imm _ _ _ | .alu64Reg _ _ _ | .alu32Imm _ _ _ | .alu32Reg _ _ _
+  | .endian _ _ | .lddw _ _ | .ldx _ _ _ _ | .stx _ _ _ _ | .stImm _ _ _ _
+  | .ja _ | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _
+  | .callImm _ | .callSyscall _ | .exit => true
+  | _ => false
+
+/-- Overwrite every unreachable non-`.empty`, non-`.lddw` slot with `.exit` (preserving `OpHeads`
+    and `TargetIrWf` across `0 .. numSlots` while eliminating unreachable `callReg`, branches,
+    and calls so `OptPreset` / `buildBlockBoundsCfg` / `buildMachPlan` / `codeFor` emit only
+    reachable blocks across both x86-64 and ARM64). -/
+private def copyKeptSlots (slots : ByteArray) (S : @& BitSet) (numSlots : Nat) : ByteArray := Id.run do
+  let (exitLo, exitHi) := IrOpView.exit.encodeSlot
+  let mut out := slots
+  for pc in [:numSlots] do
+    if !S.test pc then
+      let base := 16 * pc
+      if base + 16 ≤ out.size then
+        let tag := IrOpView.byte0 (FastByteSlab.baReadU64LE out base)
+        if tag != 0 && tag != 6 && tag != 18 then
+          out := FastByteSlab.baWriteU64LE out base exitLo
+          out := FastByteSlab.baWriteU64LE out (base + 8) exitHi
+  return out
+
+/-- Intersect `leaders` with reachable set `S` and ensure `resumePc` is a leader. -/
+private def maskResumeLeaders (leaders S : @& BitSet) (numSlots resumePc : Nat) : BitSet := Id.run do
+  let nBytes := (numSlots + 7) / 8
+  let mut bs := zeroByteArray nBytes
+  let lim := Nat.min nBytes (Nat.min leaders.bytes.size S.bytes.size)
+  for i in [:lim] do
+    let b := leaders.bytes.get! i &&& S.bytes.get! i
+    if b != 0 then
+      bs := bs.set! i b
+  return (⟨numSlots, bs⟩ : BitSet).set resumePc
+
+/-- Trusted static certificate for a call-graph-pruned resume program: `noKeptCallx`, closed under
+    all static successors of `B` (including every syscall continuation, so valid for any `SyscallPcWf`
+    handler), plain non-macro slots, identical raw slots on `S`, and `resumePc` kept & marked leader. -/
+def certifyResumePrune (B : PackedIrProg) (ns : ByteArray) (L : BitSet) (S : BitSet) : Bool :=
+  let R : PackedIrProg := { B with slots := ns, leaders := L }
+  decide (ns.size = B.slots.size) &&
+  (!decide (B.entryPc < B.numSlots) || R.isLeader B.entryPc) &&
+  inS S B.numSlots B.entryPc &&
+  noKeptCallx B S &&
+  allBelow (fun pc => !S.test pc ||
+    (R.getSlotRaw pc == B.getSlotRaw pc &&
+     isPlainNoCallxOp (B.getSlot pc) &&
+     succsOk (fun _ => false) S B.numSlots pc (B.getSlot pc))) B.numSlots
+
+/-- Compute the reachable slot bitset from `resumePc`, overwrite unreachable non-`.empty`/non-`.lddw`
+    slots with `.exit` (preserving `OpHeads` / `TargetIrWf`), prune unreachable `leaders`, and certify
+    closure + `noKeptCallx`. Falls back to `resumeBase P resumePc` whenever any reachable indirect
+    `callReg` exists or certification fails. -/
+def pruneResumeBase (P : PackedIrProg) (resumePc : Nat) : PackedIrProg :=
+  let B := resumeBase P resumePc
+  let S := closureLoop (fun _ => false) B (2 * B.numSlots + 2) #[resumePc] (BitSet.empty B.numSlots)
+  if noKeptCallx B S then
+    let ns := copyKeptSlots B.slots S B.numSlots
+    let L := maskResumeLeaders B.leaders S B.numSlots resumePc
+    if certifyResumePrune B ns L S then { B with slots := ns, leaders := L } else B
+  else B
+
+private theorem certifyResumePrune_step (B : PackedIrProg) (ns : ByteArray) (L S : BitSet)
+    (hcert : certifyResumePrune B ns L S = true) (sys : SyscallHandler) (hsys : SyscallPcWf sys) :
+    let R : PackedIrProg := { B with slots := ns, leaders := L }
+    let Inv : PackedIrState → PackedIrState → Prop := fun s2 s1 =>
+      s2 = s1 ∧ RegsWf s1.vm ∧ s1.coldMidBlock = false ∧
+      inS S B.numSlots s1.vm.pc = true ∧ FramesIn S B.numSlots s1.vm.frames
+    ∀ s2 s1, Inv s2 s1 → StepOutcomeRel Inv (stepPackedIr R sys s2) (stepPackedIr B sys s1) := by
+  intro R Inv s2 s1 hinv
+  obtain ⟨rfl, hwf, hwarm, hin, hfr⟩ := hinv
+  simp only [certifyResumePrune, Bool.and_eq_true, decide_eq_true_eq] at hcert
+  obtain ⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hall⟩ := hcert
+  by_cases hcu : s2.vm.cu ≤ 0
+  · simp only [stepPackedIr, hcu, ↓reduceIte]; exact ⟨rfl, rfl⟩
+  by_cases hlt : s2.vm.pc < B.numSlots
+  rotate_left
+  · have hge : s2.vm.pc ≥ B.numSlots := Nat.le_of_not_gt hlt
+    simp only [stepPackedIr, R, hcu, hge, ↓reduceIte]; exact ⟨rfl, rfl⟩
+  have hR := step_warm R sys s2 hcu hlt hwarm
+  have hB := step_warm B sys s2 hcu hlt hwarm
+  have htest := inS_test hin hlt
+  have hslot := allBelow_spec _ _ hall s2.vm.pc hlt
+  simp only [htest, Bool.not_true, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at hslot
+  obtain ⟨⟨hraw, hplain⟩, hsucc⟩ := hslot
+  have hsame : R.getSlot s2.vm.pc = B.getSlot s2.vm.pc := getSlot_eq_of_raw R B s2.vm.pc hraw
+  rw [hR, hB, hsame]
+  have setReg_wf : ∀ (vm : VmState) (r : Reg) (v : UInt64), RegsWf vm → RegsWf (vm.setReg r v) :=
+    fun vm r v h => by show 11 ≤ (vm.regs.set! r.toNat v).size; rw [array_set_bang_size]; exact h
+  have hstepEq : stepOpView R sys (B.getSlot s2.vm.pc) { s2 with coldMidBlock := false } false =
+      stepOpView B sys (B.getSlot s2.vm.pc) { s2 with coldMidBlock := false } false := by
+    cases hop : B.getSlot s2.vm.pc with
+    | callImm tgtU32 =>
+      rw [hop] at hsucc
+      simp only [succsOk, Bool.and_eq_true] at hsucc
+      have hcond : (decide (tgtU32.toNat ≥ R.numSlots) || (R.getSlot tgtU32.toNat == .empty)) =
+          (decide (tgtU32.toNat ≥ B.numSlots) || (B.getSlot tgtU32.toNat == .empty)) := by
+        by_cases hge : tgtU32.toNat ≥ B.numSlots
+        · simp [R, hge]
+        · have htlt : tgtU32.toNat < B.numSlots := Nat.lt_of_not_ge hge
+          have hst := inS_test hsucc.1 htlt
+          have htslot := allBelow_spec _ _ hall tgtU32.toNat htlt
+          simp only [hst, Bool.not_true, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at htslot
+          have hteq := getSlot_eq_of_raw R B tgtU32.toNat htslot.1.1
+          simp [R, hge, hteq]
+      simp only [stepOpView, R, Bool.false_and] at hcond ⊢
+      rw [hcond]
+    | empty | alu64Imm _ _ _ | alu64Reg _ _ _ | alu32Imm _ _ _ | alu32Reg _ _ _
+    | endian _ _ | lddw _ _ | ldx _ _ _ _ | stx _ _ _ _ | stImm _ _ _ _
+    | ja _ | jcc64Imm _ _ _ _ | jcc64Reg _ _ _ _ | jcc32Imm _ _ _ _ | jcc32Reg _ _ _ _
+    | callSyscall _ | exit =>
+      simp only [stepOpView, R, Bool.false_and]
+    | callReg _ | nop _ | frameBump _ | fastFrameLoad _ _ _ | fastFrameStoreReg _ _ _
+    | fastFrameStoreImm _ _ _ | checkedWindow _ _ _ _ _ | fastWinLoad _ _ _ _ _ _
+    | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ | fusedCmpBranch _ _ _ _ _ _ _ _ _
+    | macroOp _ _ _ _ _ _ _ _ _ _ =>
+      rw [hop] at hplain; cases hplain
+  rw [hstepEq]
+  cases hop : B.getSlot s2.vm.pc with
+  | empty =>
+    simp only [stepOpView]; exact ⟨rfl, rfl⟩
+  | alu64Imm aop dst imm =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | alu64Reg aop dst src =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | alu32Imm aop dst imm =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | alu32Reg aop dst src =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | endian k dst =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | lddw dst imm64 =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | ldx w dst src off =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, hsucc, hfr⟩
+  | stx w dst src off =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, hwf, rfl, hsucc, hfr⟩
+  | stImm w dst off imm =>
+    rw [hop] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · exact ⟨rfl, hwf, rfl, hsucc, hfr⟩
+  | ja off =>
+    rw [hop] at hsucc
+    simp only [stepOpView]
+    exact ⟨rfl, hwf, rfl, hsucc, hfr⟩
+  | jcc64Imm c dst off imm =>
+    rw [hop] at hsucc
+    simp only [succsOk, Bool.and_eq_true] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    refine ⟨rfl, hwf, rfl, ?_, hfr⟩
+    show inS S B.numSlots (if _ then _ else _) = true
+    split
+    · exact hsucc.1
+    · exact hsucc.2
+  | jcc64Reg c dst src off =>
+    rw [hop] at hsucc
+    simp only [succsOk, Bool.and_eq_true] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    refine ⟨rfl, hwf, rfl, ?_, hfr⟩
+    show inS S B.numSlots (if _ then _ else _) = true
+    split
+    · exact hsucc.1
+    · exact hsucc.2
+  | jcc32Imm c dst off imm =>
+    rw [hop] at hsucc
+    simp only [succsOk, Bool.and_eq_true] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    refine ⟨rfl, hwf, rfl, ?_, hfr⟩
+    show inS S B.numSlots (if _ then _ else _) = true
+    split
+    · exact hsucc.1
+    · exact hsucc.2
+  | jcc32Reg c dst src off =>
+    rw [hop] at hsucc
+    simp only [succsOk, Bool.and_eq_true] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    refine ⟨rfl, hwf, rfl, ?_, hfr⟩
+    show inS S B.numSlots (if _ then _ else _) = true
+    split
+    · exact hsucc.1
+    · exact hsucc.2
+  | callImm tgtU32 =>
+    rw [hop] at hsucc
+    simp only [succsOk, Bool.and_eq_true] at hsucc
+    obtain ⟨htgt, hret⟩ := hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    split
+    · exact ⟨rfl, rfl⟩
+    · split
+      · exact ⟨rfl, rfl⟩
+      · exact ⟨rfl, setReg_wf _ _ _ hwf, rfl, htgt, framesIn_push hfr _ hret⟩
+  | callSyscall hash =>
+    rw [hop] at hsucc
+    simp only [succsOk, Bool.false_or] at hsucc
+    simp only [stepOpView, IrOpView.slotSpan]
+    cases hs : sys hash { s2.vm with cu := s2.vm.cu - 1, pc := s2.vm.pc + 1 } with
+    | halt c vm' => exact ⟨rfl, rfl⟩
+    | cont vm' =>
+      obtain ⟨hwf', hpc', hfr'⟩ := hsys hash { s2.vm with cu := s2.vm.cu - 1, pc := s2.vm.pc + 1 } vm' hwf hs
+      exact ⟨rfl, hwf', rfl, hpc' ▸ hsucc, hfr' ▸ hfr⟩
+  | exit =>
+    simp only [stepOpView]
+    split
+    · rename_i hpos
+      refine ⟨rfl, ?_, rfl, framesIn_back hfr hpos, framesIn_pop hfr⟩
+      exact setReg_wf _ _ _ (setReg_wf _ _ _ (setReg_wf _ _ _ (setReg_wf _ _ _ (setReg_wf _ _ _ hwf))))
+    · exact ⟨rfl, rfl⟩
+  | callReg _ | nop _ | frameBump _ | fastFrameLoad _ _ _ | fastFrameStoreReg _ _ _
+  | fastFrameStoreImm _ _ _ | checkedWindow _ _ _ _ _ | fastWinLoad _ _ _ _ _ _
+  | fastWinStoreReg _ _ _ _ _ _ | fastWinStoreImm _ _ _ _ _ _ | fusedCmpBranch _ _ _ _ _ _ _ _ _
+  | macroOp _ _ _ _ _ _ _ _ _ _ =>
+    rw [hop] at hplain; cases hplain
+
+/-- **Call-graph-pruned resume soundness (`pruneResumeBase_run`).**
+    Running `pruneResumeBase P resumePc` from any valid entry state at `resumePc` produces the
+    exact `OutcomeObsEq` outcome of `resumeBase P resumePc` at every fuel and for every
+    `SyscallPcWf` handler — with **zero `CallsLand` hypothesis** (only prunes when `noKeptCallx`
+    and full static successor closure are certified). -/
+theorem pruneResumeBase_run (P : PackedIrProg) (resumePc : Nat)
+    (sys : SyscallHandler) (hsys : SyscallPcWf sys) (fuel : Nat) (st : VmState)
+    (hst : EntryState (resumeBase P resumePc) st) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (pruneResumeBase P resumePc) sys fuel st)
+      (packedSemantics.runFuel (resumeBase P resumePc) sys fuel st) := by
+  unfold pruneResumeBase
+  dsimp only
+  split
+  · split
+    · rename_i hcert
+      have hEntryInS : inS (closureLoop (fun _ => false) (resumeBase P resumePc)
+          (2 * (resumeBase P resumePc).numSlots + 2) #[resumePc]
+          (BitSet.empty (resumeBase P resumePc).numSlots)) (resumeBase P resumePc).numSlots resumePc = true := by
+        have hc := hcert
+        simp only [certifyResumePrune, Bool.and_eq_true] at hc
+        exact hc.1.1.2
+      refine runFuel_obsEq_of_stepRel
+        (fun s2 s1 => s2 = s1 ∧ RegsWf s1.vm ∧ s1.coldMidBlock = false ∧
+          inS _ (resumeBase P resumePc).numSlots s1.vm.pc = true ∧
+          FramesIn _ (resumeBase P resumePc).numSlots s1.vm.frames)
+        (fun _ _ h => by rw [h.1])
+        (certifyResumePrune_step (resumeBase P resumePc) _ _ _ hcert sys hsys)
+        fuel st ⟨rfl, hst.regsWf, rfl, hst.pc ▸ hEntryInS, fun i hi => by
+          rw [hst.frames] at hi; exact absurd hi (Nat.not_lt_zero _)⟩
+    · exact OutcomeObsEq.refl _
+  · exact OutcomeObsEq.refl _
+
+theorem pruneResumeBase_entryPc (P : PackedIrProg) (resumePc : Nat) :
+    (pruneResumeBase P resumePc).entryPc = resumePc := by
+  unfold pruneResumeBase; dsimp only
+  split
+  · split <;> rfl
+  · rfl
+
+theorem pruneResumeBase_numSlots (P : PackedIrProg) (resumePc : Nat) :
+    (pruneResumeBase P resumePc).numSlots = P.numSlots := by
+  unfold pruneResumeBase; dsimp only
+  split
+  · split <;> rfl
+  · rfl
+
+theorem pruneResumeBase_wf (P : PackedIrProg) (resumePc : Nat)
+    (hwf : PackedIrWf (resumeBase P resumePc)) :
+    PackedIrWf (pruneResumeBase P resumePc) := by
+  unfold pruneResumeBase; dsimp only
+  split
+  · split
+    · rename_i hcert
+      simp only [certifyResumePrune, Bool.and_eq_true, decide_eq_true_eq] at hcert
+      obtain ⟨⟨⟨⟨hsz, hlead⟩, _⟩, _⟩, _⟩ := hcert
+      have hlt : (resumeBase P resumePc).entryPc < (resumeBase P resumePc).numSlots := hwf.entryLt
+      simp only [hlt, decide_true, Bool.not_true, Bool.false_or] at hlead
+      exact ⟨hsz.trans hwf.slotsSize, hwf.rawSize, hlt, hlead⟩
+    · exact hwf
+  · exact hwf
+
+private theorem foldl_applyRegPatch_size (m0 : GuestMem) :
+    ∀ (ps : List RegBytePatch) (regs : Array UInt64),
+      (ps.foldl (applyRegPatch m0) regs).size = regs.size
+  | [], _ => rfl
+  | p :: ps, regs => by
+    simp only [List.foldl_cons, foldl_applyRegPatch_size, applyRegPatch, array_set_bang_size]
+
+/-- **End-to-end pruned sparse fast-prefix soundness (`sparseFastPrefix_pruned_sound`).**
+    Applies only sparse register/memory patches `sp.apply st cu` and enters the call-graph-pruned
+    residual `pruneResumeBase P sp.resumePc`, producing the exact `OutcomeObsEq` outcome of `P` at
+    fuel `sp.steps + f` with **zero `CallsLand` hypothesis**. -/
+theorem sparseFastPrefix_pruned_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel}
+    {env : SlotEnv} {P : PackedIrProg} {plan : FastPrefixPlan} {sp : SparseFastPlan}
+    (h : planSparseFastPrefix c allow M env P = some (plan, sp))
+    {sys : SyscallHandler} (hM : M.Sound sys) (hX : Exact c allow sys) (hsys : SyscallPcWf sys)
+    {st : VmState} (hm : env.Matches st) (hcu : (sp.cuCost : Int) ≤ st.cu.toInt)
+    {cu : Int64} (hd : cu.toInt = st.cu.toInt - sp.cuCost) (f : Nat) :
+    OutcomeObsEq
+      (packedSemantics.runFuel (pruneResumeBase P sp.resumePc) sys f (sp.apply st cu))
+      (packedSemantics.runFuel P sys (sp.steps + f) st) := by
+  have hbaseSz : sp.baseRegs.size = 11 := by
+    unfold planSparseFastPrefix at h
+    cases hp : planFastPrefix c allow M env P true with
+    | none => simp [hp] at h
+    | some p =>
+      rw [hp] at h
+      simp only [Option.map_eq_some_iff] at h
+      obtain ⟨sp', hbuild, heq⟩ := h
+      injection heq with e1 e2; subst e1; subst e2
+      unfold buildSparseFastPlan at hbuild; dsimp only at hbuild
+      split at hbuild; rotate_left; · cases hbuild
+      rename_i hchk
+      injection hbuild with hbuild; subst hbuild
+      unfold checkSparseFastPlan at hchk
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
+      exact hchk.1.1.1.1.1.1.2
+  have hentry : EntryState (resumeBase P sp.resumePc) (sp.apply st cu) :=
+    { regsWf := by
+        show 11 ≤ (sp.regPatches.foldl (applyRegPatch st.mem) sp.baseRegs).size
+        rw [← Array.foldl_toList, foldl_applyRegPatch_size, hbaseSz]
+        exact Nat.le_refl 11
+      pc := rfl
+      frames := rfl }
+  exact OutcomeObsEq.trans
+    (pruneResumeBase_run P sp.resumePc sys hsys f (sp.apply st cu) hentry)
+    (sparseFastPrefix_sound h hM hX hm hcu hd f)
+
 #trjitt_verify_axioms materializeTrail_eq
 #trjitt_verify_axioms fastPrefix_sound
 #trjitt_verify_axioms fastPrefixDeep_sound
 #trjitt_verify_axioms sparseFastPrefix_sound
+#trjitt_verify_axioms pruneResumeBase_run
+#trjitt_verify_axioms pruneResumeBase_wf
+#trjitt_verify_axioms sparseFastPrefix_pruned_sound
 
 end Trjitt.Ir.SlotSpecFast

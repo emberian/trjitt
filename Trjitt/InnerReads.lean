@@ -32,8 +32,9 @@ structure CallView (γ : Type) where
   /-- `src c h vm p' p`: byte `p'` of the called program is made with byte `p` of its caller. -/
   src : γ → UInt32 → VmState → Spot → Spot → Prop
   back : γ → UInt32 → VmState → Spot → Prop
-  /-- What is stored in the caller at the end, given where the called program stored. -/
-  wr : γ → UInt32 → VmState → (Spot → Prop) → Spot → Prop
+  /-- `wr c h vm c' l W`: what is stored in the caller at the end, when the called invocation `c'` stored at `W` and left `l`. It may depend on what was left: a runtime clears what lies
+  behind the new end of an account. -/
+  wr : γ → UInt32 → VmState → γ → Left → (Spot → Prop) → Spot → Prop
 
 /-- **What is promised of the runtime**, for that of the early run, `K`, and that of the turn, `K'`. An invocation is what the runtime knows of a running program, the contents of its accounts among it. So
 those of the two runs are not the same: `E c e` says that `e` is at the turn what `c` was early. -/
@@ -49,10 +50,10 @@ structure RuntimeLike (R : CallView γ) (P : γ → VerifiedProgram) (E : γ →
     | .run c₁ v, .run c₂ w => E c₁ c₂ ∧ RunReads.Alike v w ∧ ∀ p', (∀ p, R.src c h s p' p → byteAt s.mem p = byteAt t.mem p) → byteAt v.mem p' = byteAt w.mem p'
     | _, _ => False
   /-- **End.** The programs were started from `v`, `w` and left `x`, `y`: the same where they stored (`W`), and all else as it was. Then the callers get the same there, and keep the rest. -/
-  back : ∀ {c e} h s t c₁ c₂ v w x y W, E c e → RunReads.Alike s t → K.ask c h s = .run c₁ v → K'.ask e h t = .run c₂ w → y = withMem x y.mem → Follow W v.mem w.mem x.mem y.mem →
+  back : ∀ {c e} h s t c₁ c₂ v w x y W, E c e → RunReads.Alike s t → K.ask c h s = .run c₁ v → K'.ask e h t = .run c₂ w → E c₁ c₂ → y = withMem x y.mem → Follow W v.mem w.mem x.mem y.mem →
     (∀ p, R.back c h s p → byteAt s.mem p = byteAt t.mem p) →
     match K.back c h s c₁ (.of x), K'.back e h t c₂ (.of y) with
-    | some a, some b => b = withMem a b.mem ∧ Follow (R.wr c h s W) s.mem t.mem a.mem b.mem
+    | some a, some b => b = withMem a b.mem ∧ Follow (R.wr c h s c₁ (.of x) W) s.mem t.mem a.mem b.mem
     | none, none => True
     | _, _ => False
 
@@ -65,7 +66,8 @@ def viewOf (P : γ → VerifiedProgram) (K : Runtime γ) (R : CallView γ) : Nat
       else (R.base (d + 1) c).rd h s p,
      fun h s p => if K.calls h then
         (∃ s', cpi P K (d + 1) c h s = .cont s') ∧ ((∃ x, K.ask c h s = .answer x) ∧ R.put c h s p ∨
-          ∃ c' v, K.ask c h s = .run c' v ∧ R.wr c h s (runWrites (P c') (viewOf P K R d c') (cpi P K d c') (enough v) v) p)
+          ∃ c' v x, K.ask c h s = .run c' v ∧ runFuel (P c') (cpi P K d c') (enough v) v = .halt .ok x ∧
+            R.wr c h s c' (.of x) (runWrites (P c') (viewOf P K R d c') (cpi P K d c') (enough v) v) p)
       else (R.base (d + 1) c).wr h s p⟩
 
 /-- The caller ends with everything but the units as it was. -/
@@ -112,7 +114,8 @@ theorem inner_like {P : γ → VerifiedProgram} {R : CallView γ} {E : γ → γ
         have hr' : ∀ p, (R.ask c h s p ∨ R.back c h s p ∨ ∃ c' v, K.ask c h s = .run c' v ∧ ∃ p', runReads (P c') (viewOf P K R d c') (cpi P K d c') (enough v) v p' ∧ R.src c h s p' p) →
             byteAt s.mem p = byteAt t.mem p := fun p hp => hr p (by simp only [viewOf, hc, ↓reduceIte]; exact hp)
         have hwr : ∀ p, (viewOf P K R (d + 1) c).wr h s p ↔ (∃ s', cpi P K (d + 1) c h s = .cont s') ∧ ((∃ x, K.ask c h s = .answer x) ∧ R.put c h s p ∨
-          ∃ c' v, K.ask c h s = .run c' v ∧ R.wr c h s (runWrites (P c') (viewOf P K R d c') (cpi P K d c') (enough v) v) p) := fun p => by simp only [viewOf, hc, ↓reduceIte]
+          ∃ c' v x, K.ask c h s = .run c' v ∧ runFuel (P c') (cpi P K d c') (enough v) v = .halt .ok x ∧
+            R.wr c h s c' (.of x) (runWrites (P c') (viewOf P K R d c') (cpi P K d c') (enough v) v) p) := fun p => by simp only [viewOf, hc, ↓reduceIte]
         have hcpi : cpi P K (d + 1) c h s = o := by unfold cpi; rw [hc]; simp only [↓reduceIte]; exact ho
         have stop : ∀ e x, o = .halt e x → ∀ p, ¬ (viewOf P K R (d + 1) c).wr h s p := fun e x he p hp => by
           obtain ⟨⟨s', h1⟩, -⟩ := (hwr p).mp hp
@@ -135,7 +138,7 @@ theorem inner_like {P : γ → VerifiedProgram} {R : CallView γ} {E : γ → γ
             rw [e1] at ho; dsimp only at ho ⊢
             subst ho
             refine ⟨h1, h2.congr fun p => ⟨fun hp => (hwr p).mpr ⟨⟨x, hcpi⟩, .inl ⟨⟨x, e1⟩, hp⟩⟩, fun hp => ?_⟩⟩
-            rcases ((hwr p).mp hp).2 with ⟨-, h⟩ | ⟨c', v, h, -⟩
+            rcases ((hwr p).mp hp).2 with ⟨-, h⟩ | ⟨c', v, x, h, -⟩
             · exact h
             · rw [e1] at h; cases h
           | _ => exact fun h => h.elim
@@ -176,7 +179,8 @@ theorem inner_like {P : γ → VerifiedProgram} {R : CallView γ} {E : γ → γ
                   simp only [Ended.of, Runtime.settle, Left.of, gc, g0] at ho ⊢
                   by_cases h0 : x.getReg 0 = 0
                   · simp only [h0, ↓reduceIte] at ho ⊢
-                    have hb := hK.back h s t c' c₂ v w x y W he ha e1 e2 g1 g2 fun p hp => hr' p (.inr (.inl hp))
+                    have hb := hK.back h s t c' c₂ v w x y W he ha e1 e2 he' g1 g2 fun p hp => hr' p (.inr (.inl hp))
+                    have el : Left.of x = { Left.of x with r0 := 0 } := congrArg (fun r => ({ Left.of x with r0 := r } : Left)) h0
                     simp only [Left.of, gc, g0, h0] at hb
                     revert hb ho
                     cases K.back c h s c' _ with
@@ -191,10 +195,10 @@ theorem inner_like {P : γ → VerifiedProgram} {R : CallView γ} {E : γ → γ
                         rintro ho ⟨k1, k2⟩
                         dsimp only at ho ⊢
                         subst ho
-                        refine ⟨k1, k2.congr fun p => ⟨fun hp => (hwr p).mpr ⟨⟨a, hcpi⟩, .inr ⟨c', v, e1, by rw [hW]; exact hp⟩⟩, fun hp => ?_⟩⟩
-                        rcases ((hwr p).mp hp).2 with ⟨⟨x, h⟩, -⟩ | ⟨c₃, v₃, h, h'⟩
+                        refine ⟨k1, k2.congr fun p => ⟨fun hp => (hwr p).mpr ⟨⟨a, hcpi⟩, .inr ⟨c', v, x, e1, hx, by rw [hW, el]; exact hp⟩⟩, fun hp => ?_⟩⟩
+                        rcases ((hwr p).mp hp).2 with ⟨⟨x, h⟩, -⟩ | ⟨c₃, v₃, x₃, h, h3, h'⟩
                         · rw [e1] at h; cases h
-                        · rw [e1] at h; cases h; rwa [hW] at h'
+                        · rw [e1] at h; cases h; rw [hx] at h3; cases h3; rw [hW, el] at h'; exact h'
                   · simp only [h0, ↓reduceIte] at ho ⊢
                     exact fail _ ho.symm
                 · have f : ∀ z, Ended.of (.halt e z) = .failed z.cu := fun z => by cases e <;> first | exact absurd rfl he | rfl
@@ -218,7 +222,7 @@ def CallView.all : CallView γ where
   put _ _ _ _ := True
   src _ _ _ _ _ := True
   back _ _ _ _ := True
-  wr _ _ _ _ _ := True
+  wr _ _ _ _ _ _ _ := True
 
 /-- Every runtime does, against itself, if its part of a call counts as reading the whole caller. What a called program does not read of its own accounts is lost then. -/
 theorem coarse_runtime (P : γ → VerifiedProgram) (K : Runtime γ) : RuntimeLike .all P Eq K K where
@@ -233,7 +237,7 @@ theorem coarse_runtime (P : γ → VerifiedProgram) (K : Runtime γ) : RuntimeLi
     | refuse a => rfl
     | answer x => exact ⟨rfl, SameLayout.refl _, fun _ _ => rfl, fun _ h => (h trivial).elim⟩
     | run c' v => exact ⟨rfl, ⟨rfl, SameLayout.refl _⟩, fun _ _ => rfl⟩
-  back h s t c₁ c₂ v w x y W he ha h1 h2 hy hf hr := by
+  back h s t c₁ c₂ v w x y W he ha h1 h2 _ hy hf hr := by
     subst he
     have e : t = s := by rw [ha.rest, ← mem_ext ha.layout fun p => hr p trivial]; rfl
     subst e
@@ -268,14 +272,14 @@ def view : CallView GuestMem where
   put _ _ _ _ := False
   src _ _ _ p' p := p = p'
   back _ _ _ _ := False
-  wr _ _ _ W p := W p ∧ ∃ o, p = .flat .input o
+  wr _ _ _ _ _ W p := W p ∧ ∃ o, p = .flat .input o
 
 theorem like (prog : VerifiedProgram) : RuntimeLike view (fun _ => prog) SameLayout runtime runtime where
   program _ := rfl
   calls _ := rfl
   base _ _ _ _ h s t ha _ := ⟨rfl, ha.rest, ha.layout, fun _ h => h.elim, fun _ _ => ⟨rfl, rfl⟩⟩
   ask h s t _ ha _ := ⟨ha.layout, ⟨by rw [ha.rest]; rfl, ha.layout⟩, fun p' hp => hp p' rfl⟩
-  back h s t c₁ c₂ v w x y W _ ha h1 h2 hy hf _ := by
+  back h s t c₁ c₂ v w x y W _ ha h1 h2 _ hy hf _ := by
     cases h1; cases h2
     have hc : y.cu = x.cu := by rw [hy]; rfl
     have hi := hf.layout.flat .input

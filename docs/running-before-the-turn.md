@@ -44,11 +44,22 @@ For a call into another program ([`InnerReads.lean`](../Trjitt/InnerReads.lean),
 
 Every handler keeps the promise if its calls count as reading everything (`coarse_like`, `coarse_runtime`). `Passing.like` is a small runtime that keeps it with marks as fine as the called program's reads.
 
+The Solana runtime of [`CpiSolana.lean`](../Trjitt/CpiSolana.lean) keeps it as well ([`CpiSolanaReads.lean`](../Trjitt/CpiSolanaReads.lean), `cpiSolana_runtimeLike`), for `sol_invoke_signed_rust` and `sol_invoke_signed_c`. The list that a host has to mark for such a call, in the caller:
+
+| | |
+| :--- | :--- |
+| To start it | The instruction, its list of accounts with the addresses, the account records (from Rust also the cells behind them, which hold pointers and lengths), the seeds, the instruction's data, and the lengths of the accounts. For a call of the System program also the lamports and owners that its instruction looks at. |
+| While it runs | Each byte of an account that the called program reads, or one that it calls. |
+| To finish it | The lengths of the accounts |
+| As stored | What the called program stored to, all that lies behind the new end of an account up to its room, and the lengths in the account records |
+
+An account's data is not read by handing it on. The accounts of the two runs may differ in every byte that was not read.
+
 ### From bytes to chunks of accounts
 
 [`ChunkReadsSound.lean`](../Trjitt/Decompile/ChunkReadsSound.lean) takes the bytes of a run to the masks that a host compares. `SpotAccountMap` says what each byte of a program's memory is: data of an account, its lamports, owner, length or executable flag, or the run's own. It covers accounts that are mapped by themselves and the flat input (`serialized`). `HostOwes` is what the host has to keep.
 
-- `chunk_tier_vm_run_sound`: if every account passes `accountTier`, every byte that the early run read is the same, so the run at the turn ends with the same exit, registers and units and the same bytes where it stored. This holds with calls into other programs at any depth, for a runtime that keeps `RuntimeLike`.
+- `chunk_tier_vm_run_sound`: if every account passes `accountTier`, every byte that the early run read is the same, so the run at the turn ends with the same exit, registers and units and the same bytes where it stored. This holds with calls into other programs at any depth, for a runtime that keeps `RuntimeLike`. `cpiSolana_chunk_commit_sound` is the same with the merge, for the Solana runtime, and `two_programs` ([`CpiSolanaReadsWitness.lean`](../Trjitt/CpiSolanaReadsWitness.lean)) an example: an account of 4 KiB goes to a program that reads chunk 0, another transaction has changed chunk 48, and both stores are in the result.
 - `chunk_merge_select_commit_sound`: if every byte that the run stored to is marked in `written_chunks` and `chunkMergeOk` says yes, the chunks that `chunkSelect` picks leave each byte of the data as the run at the turn would.
 - `blind_same_value_store_must_mark_written`, `Wrong.diff_loses`: marks for differences only are not enough. This is `diff_loses` from above, for chunks and with a program that runs.
 
@@ -84,5 +95,5 @@ The way to have that step proved is there for functions without a loop: `#trjitt
 ## What is not proved
 
 - That transactions with a lock in common have their turns in the order of the block is assumed, as is that a turn is one step.
-- That the Solana runtime of [`CpiSolana.lean`](../Trjitt/CpiSolana.lean) keeps `RuntimeLike` with marks finer than the whole caller.
+- That a host marks what the lists above say. They are lists for its C code, and no theorem reads that code.
 - What the runtime does around the programs, as a `Look`. The bytes of one program's memory are taken to accounts and chunks above. That the layout which the host builds is the one its `SpotAccountMap` describes, and that fees, rent and the checks after an instruction are a `Look` too, is what the field `inputs` and the marks of `MarkTurn` ask of the host. For whole versions nothing of this is needed.

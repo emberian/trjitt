@@ -720,6 +720,8 @@ import Trjitt.RunReads
 import Trjitt.InnerReads
 import Trjitt.CallReads
 import Trjitt.CallReadsWitness
+import Trjitt.CpiSolanaReads
+import Trjitt.CpiSolanaReadsWitness
 import Trjitt.Decompile.KindHandover
 import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.KindLoopSandwich

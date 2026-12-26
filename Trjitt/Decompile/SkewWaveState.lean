@@ -10,33 +10,15 @@ import Trjitt.ExportsProved
 # Multi-tile out-of-order speculative block replay (`Trjitt.Decompile.SkewWaveState`)
 
 `SkewWindow.lean` stacked one serial transaction driver over one syscall-free path image on whole-account private copies.
-A production validator executes across many parallel tiles whose speculative runs overlap across both transaction and block
-boundaries, call real host syscalls, hand cold branches over mid-execution from merged trace graphs to compiled native images,
-and commit selectively through four validation tiers without stopping in-flight sibling tiles.
+This file separates the per-image and handover lemmas from a transaction-level model.
+A fleet stages queues of `Look.run` results on supplied snapshots, including predictions
+for the next block. Each Frontier turn publishes one tile's next result. Its transaction,
+snapshot and receipt determine the checks against the current bank. A validated turn
+rebases the delta or merges marked chunks, while a rejected tier permits a live rerun.
 
-This module composes the three skew primitives into one end-to-end block and cross-block stream adequacy proof:
-
-1. **Per-tile stitched execution (`TileStitchedExec`, `tileStitchedNative_sound`)**:
-   Composes `KindHandover` (`HGraph` partial trace graphs with `.handover` cut-points, `SkewSpan.KindHandoverStitch`) with
-   `SlotSpecialize.resumeBase` and `ExportsProved.image_on` (`X64Safe.target` and `Arm64Safe.target`), supporting arbitrary
-   `TargetSyscallWf` host syscalls rather than `quiet = true` syscall-free tapes.
-2. **Out-of-order multi-tile `parallelSkew` fleet & zero-stall Frontier barriers (`fleetSelectiveFlush_sound`)**:
-   Tiles advance independently in `SkewSpan.parallelSkew` (`stackToParallelLeg` / `parallelToStackLeg`), allowing Frontier
-   commit layers to lead on one tile while speculative execution leads on sibling tiles. At each commit turn,
-   `SkewSpan.selectiveObserveWithin` flushes only the committing tile within `K` steps while every sibling in-flight tile
-   executes `stay` (`0` stall steps, `ComponentFlushed.idle`).
-3. **Four-tier `EarlyKernel` validation & selective chunk/balance commit (`TieredAccountPlan`, `tieredCommit_turn_sound`)**:
-   Connects selectively observed speculative runs to the live Frontier `Bank` across all four proved `EarlyKernelSound` tiers:
-   - Tier 0 (`verOk` / `overlay_`): `O(1)` version match or uncommitted overlay / predicted sysvar witness (`changedOv`),
-   - Tier 1 (`unreadDataOk`): unread `account.data` write-lock severing with `[lamLo, lamHi]` lamport shift,
-   - Tier 2 (`roomOk`, `leastEnd`, `mostEnd`, `balance`, `dataWord`): non-wrapping `[least, most]` balance shifts on both
-     account `lamports` and 64-bit in-data accumulators (`splTokenAmountOff = 64`),
-   - Tier 3 (`chunksOk`, `chunkMergeOk`, `mergeAccountChunks`): 64-bit chunk-disjoint validation and selective whole-chunk merge,
-   with in-turn fallback (`FramedTurn.inTurn`) whenever `accountTier = 0`.
-4. **Cross-block `stream_guess` multi-block replay adequacy (`waveState_stream_replay_sound`, `waveState_twoBlock_stream_guess_sound`)**:
-   Proves that out-of-order multi-tile execution—including speculative tiles leading in block `N + 1` against uncommitted
-   block-`N` overlays and predicted `N + 1` sysvars while Frontier tiles commit block `N`—produces the exact `Bank` state and
-   `List Receipt` of sequential Solana `serial` replay across the concatenated block stream.
+The model counts queue transitions. It does not measure wall time, certify a native
+scheduler or derive transaction predictions from the separate packed-IR handover lemma.
+The data-word room lemma is independent of the lamport and chunk commit operation.
 -/
 
 set_option autoImplicit false
@@ -55,7 +37,7 @@ open Trjitt.Decompile.EarlyRun
 open Trjitt.Decompile.EarlyKernel
 open Trjitt.Decompile.Kind
 
-/-! ## 1. Per-tile stitched execution (`KindHandover ▷ ExportsProved` with syscalls) -/
+/-! ## 1. Native image and packed handover lemmas -/
 
 /-- Native target execution of a verified sBPF program `T : ExportsProved.Text` on any `VerifiedTarget`
 (`X64Safe.target` on x86-64 or `Arm64Safe.target` on ARM64), supporting arbitrary `TargetSyscallWf` syscalls. -/
@@ -74,13 +56,9 @@ theorem tileNativeImage_sound {Arch MState : Type}
     (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
   ExportsProved.image_on vt T o hcode hsys host hvm hm hrun
 
-/-- **Unified per-tile `Sbpf.runFuel` `←` `SkewElide` `←` `SkewMeter` `←` `VerifiedTarget` native execution (`tileMeterElideNative_sound`).**
-On every tile and any `VerifiedTarget` (`X64Safe.target` on x86-64 or `Arm64Safe.target` on ARMv8-A):
-1. `SkewElide.skewElidePass` reindexes `.fastWin*` across affine `r0..r10` + `.alu64Imm .sub` RPO dominator chains while
-   preserving `TargetIrWf` and `CanonicalPlanWf`, and `SkewElide.elideRunFuel` with `0%` cold-block bloat agrees with `T.ir o`;
-2. `SkewMeter.checkedMeter` places Knuth spanning-tree potentials (`MeterOk`, `behind = 0` at every `.callSyscall` and `.exit`)
-   on `irE := SkewElide.skewElidePass.run (T.ir o)`, preserving exact `YieldObsEq` (`.outOfCompute` vs `.syscallAbort`);
-3. `vt.compile` executes natively to a clean ABI return reading back `ExportsProved.Reads` of `Sbpf.runFuel T.prog sys fuel vm`. -/
+/-- Meter and yield agreement for the reindexed IR, alongside the native result
+for its compiled image. The checked meter is an IR observation. As in `image_on`,
+running out of interpreter fuel with positive CU does not imply a native return. -/
 theorem tileMeterElideNative_sound {Arch MState : Type}
     [vt : VerifiedTarget Arch MState packedSemantics]
     (T : Text) (o : OptPreset) (callee : Nat → Bool) {s : Arch}
@@ -198,8 +176,8 @@ theorem tileFleet_commutes_with_compose
 
 /-- **Single-tile Frontier barrier flush (`fleetSelectiveFlush_sound`).**
 When the Frontier needs the speculative result executing on tile `commitTile : Fin numTiles`, flushing with selector
-`fun i => decide (i = commitTile)` brings `commitTile` to an observation point within `K` concrete steps while every
-other speculative tile `i ≠ commitTile` incurs `0` steps (`ComponentFlushed.idle`). -/
+`fun i => decide (i = commitTile)` brings `commitTile` to an observation point at cost at most `K` in the supplied measure.
+Every other tile `i ≠ commitTile` takes the identity at cost `0` (`ComponentFlushed.idle`). -/
 theorem fleetSelectiveFlush_sound
     {U : ∀ i, Skew (TileA i) (TileM i)} {L : ∀ i, Skew (TileM i) (TileC i)}
     {tr to : ∀ i, Test (TileM i)} {S : ∀ i, Test (TileC i)}
@@ -264,18 +242,24 @@ def commitAccount (snap B : Bank) (c : Change) (moved : Moves) (m : Nat → Acco
   else
     c.on moved B g
 
+def tier (a : AccountCommitMeta) (live : AcctSt) : UInt8 :=
+  accountTier a.seenVer a.curVer a.ovEq a.hdrSame a.dataReadTouched
+    a.lamLo a.lamHi live.lam a.readChunks a.dirtyChunksSince
+
+/-- Metadata for a named account is backed by observations on the supplied
+snapshot and by evidence about changes up to this live bank. -/
+def observedAt (q : Look (Option (Change × Receipt))) (snap B : Bank) (g : Nat)
+    (a : AccountCommitMeta) : Prop :=
+  TierWitness q snap B g a.seenVer a.curVer a.ovEq a.hdrSame a.dataReadTouched
+    a.postLam a.lamLo a.lamHi a.readChunks a.dirtyChunksSince a.chunkShift a.checks
+
 /-- Soundness invariants for a speculative early run `q` of transaction `t` on snapshot/overlay bank `snap`
 validated against live Frontier bank `B`. -/
-structure WaveCommitValid (t : Tx) (q : Look (Option (Change × Receipt)))
-    (snap B : Bank) (c : Change) (r : Receipt) (m : Nat → AccountCommitMeta) : Prop where
+structure WaveCommitChecks (t : Tx) (q : Look (Option (Change × Receipt)))
+    (snap B : Bank) (c : Change) (m : Nat → AccountCommitMeta) : Prop where
   runs    : Runs t q
-  early   : (q.run snap fun _ => 0).val = some (c, r)
-  tierWit : ∀ g, t.names g = true →
-    TierWitness q snap B g (m g).seenVer (m g).curVer (m g).ovEq (m g).hdrSame (m g).dataReadTouched
-      (m g).postLam (m g).lamLo (m g).lamHi (m g).readChunks (m g).dirtyChunksSince (m g).chunkShift (m g).checks
-  tierOk  : ∀ g, t.names g = true →
-    accountTier (m g).seenVer (m g).curVer (m g).ovEq (m g).hdrSame (m g).dataReadTouched
-      (m g).lamLo (m g).lamHi (B g).lam (m g).readChunks (m g).dirtyChunksSince ≠ 0
+  tierWit : ∀ g, t.names g = true → observedAt q snap B g (m g)
+  tierOk  : ∀ g, t.names g = true → tier (m g) (B g) ≠ 0
   chunkOk : ∀ g, (m g).useChunkMerge = true →
     t.names g = true ∧
     roomOk (m g).lamLo (m g).lamHi (B g).lam = true ∧
@@ -285,6 +269,12 @@ structure WaveCommitValid (t : Tx) (q : Look (Option (Change × Receipt)))
     (∀ o, c.wr g (.data o) = true → ((m g).writtenChunks &&& chunkBit o.toUInt64 (m g).chunkShift) ≠ 0) ∧
     (∀ o, ((m g).fullWrittenChunks &&& chunkBit o.toUInt64 (m g).chunkShift) ≠ 0 → c.wr g (.data o) = true) ∧
     chunkMergeOk (m g).writtenChunks (m g).fullWrittenChunks (m g).dirtyChunksSince = true
+
+/-- The live checks together with the actual result of the prediction. -/
+structure WaveCommitValid (t : Tx) (q : Look (Option (Change × Receipt)))
+    (snap B : Bank) (c : Change) (r : Receipt) (m : Nat → AccountCommitMeta) : Prop
+    extends WaveCommitChecks t q snap B c m where
+  early : (q.run snap fun _ => 0).val = some (c, r)
 
 /-- **Four-tier `WaveState` selective commit theorem (`tieredCommit_turn_sound`).**
 Whenever every named account of `t` passes `accountTier` (Tier 0 version/overlay `verOk`, Tier 1 unread-data severing
@@ -323,7 +313,7 @@ theorem tieredCommit_turn_sound {t : Tx} {q : Look (Option (Change × Receipt))}
       exact hf,
     .runs hrunB⟩
 
-/-- **Tier 2 SPL-Token `u64 amount` (`offset = 64`) & lamport non-wrapping shift soundness (`splToken_room_shift_sound`).**
+/-- **Tier 2 SPL-Token `u64 amount` (`offset = 64`) non-wrapping shift soundness (`splToken_room_shift_sound`).**
 Within any closed `[leastEnd, mostEnd]` balance room, shifting an account's `dataWord` at `splTokenAmountOff` (`64`)
 never wraps mod `2^64`, applies the exact integer delta `post - seen`, and preserves every byte outside `64..72`. -/
 theorem splToken_room_shift_sound (a : AcctSt) (lo hi seen post : UInt64)
@@ -338,51 +328,209 @@ theorem splToken_room_shift_sound (a : AcctSt) (lo hi seen post : UInt64)
 
 /-! ## 4. Multi-tile `WaveState` & cross-block `stream_guess` block-replay adequacy -/
 
-/-- One Frontier commit decision for transaction `t` on live bank `B` in a multi-tile `WaveState` schedule:
-    - `specCommit`: tile `tileIdx` was selectively flushed (leaving sibling tiles `j ≠ tileIdx` running untouched) and its
-      speculative run on snapshot/overlay `snap` (possibly fed by uncommitted predecessors or cross-block `stream_guess`
-      predicted sysvars via `seenVer = overlay_`) passed 4-tier `WaveCommitValid` and committed selectively;
-    - `conflictRerun`: `accountTier = 0` detected a true read/write or sysvar-prediction conflict, so the Frontier ran `t`
-      in-turn on `B`. -/
-inductive WaveTurn (numTiles : Nat) (t : Tx) (B : Bank) : Bank → Receipt → Prop
-  | specCommit (tileIdx : Fin numTiles)
-      {q : Look (Option (Change × Receipt))} {snap : Bank} {c : Change} {r : Receipt}
-      {m : Nat → AccountCommitMeta} :
-      WaveCommitValid t q snap B c r m →
-      WaveTurn numTiles t B (commitAccount snap B c (q.run snap fun _ => 0).moved m) r
-  | conflictRerun {B' : Bank} {r : Receipt} :
-      t.run B = some (B', r) →
-      WaveTurn numTiles t B B' r
+/-- Each tile has an ordered queue. A live call reserves a slot without speculating. -/
+inductive Work where
+  | live (t : Tx)
+  | predict (t : Tx) (q : Look (Option (Change × Receipt))) (snap : Bank)
 
-theorem WaveTurn.toFramedTurn {numTiles : Nat} {t : Tx} {B B' : Bank} {r : Receipt}
-    (h : WaveTurn numTiles t B B' r) :
+abbrev Fleet (n : Nat) := Fin n → List Work
+abbrev Answer := Option (Change × Receipt)
+
+def Work.execute : Work → Answer
+  | .live _ => none
+  | .predict _ q snap => (q.run snap fun _ => 0).val
+
+/-- One step stages a tile's predictions independently of Frontier. One more
+hands off the head and retains the already staged tail. -/
+inductive TileState where
+  | assigned (jobs : List Work)
+  | staged (answers : List Answer)
+  | handed (answer : Option Answer) (pending : List Answer)
+
+def tileStep : TileState → Option TileState
+  | .assigned jobs => some (.staged (jobs.map Work.execute))
+  | .staged xs => some (.handed xs.head? xs.tail)
+  | .handed .. => none
+
+def tileMachine : Comp := runs tileStep
+
+def queueBridge : Skew tileMachine tileMachine where
+  B := tileMachine
+  up := ⟨id, id, fun _ => rfl, fun _ _ => rfl⟩
+  down := ⟨id, id, fun _ => rfl, fun _ _ => rfl⟩
+  RealizePt := List Work
+  ObservePt := Option Answer × List Answer
+  realizeAt := TileState.assigned
+  observeAt := fun p => TileState.handed p.1 p.2
+
+def stage (jobs : List Work) :
+    tileMachine.Run (.assigned jobs) (.staged (jobs.map Work.execute)) := ⟨1, rfl⟩
+
+def consume {n : Nat} (F : Fleet n) (i : Fin n) : Fleet n :=
+  fun j => if j = i then (F j).tail else F j
+
+/-- The selected tile publishes a result. Its pending queue is the staging of the
+remaining jobs. Siblings stay at their staged queues. -/
+def Flushed {n : Nat} (F : Fleet n) (i : Fin n) (a : Answer) : Prop :=
+  ∃ (z : Fin n → TileState)
+    (k : ∀ j, tileMachine.Run (.staged ((F j).map Work.execute)) (z j)),
+    (∀ j, ComponentFlushed queueBridge (fun _ => True) (F j) (stage (F j))
+      (decide (j = i)) (z j) (k j)) ∧
+    z i = .handed (some a) (((consume F i) i).map Work.execute) ∧
+    (steps tileStep).of (k i) = 1 ∧
+    ∀ j, j ≠ i → z j = .staged (((consume F i) j).map Work.execute) ∧
+      (steps tileStep).of (k j) = 0
+
+/-- A nonempty tile can always hand its next prediction to Frontier. -/
+theorem flush_head {n : Nat} {F : Fleet n} {i : Fin n} {w : Work} {ws : List Work}
+    (head : F i = w :: ws) : Flushed F i w.execute := by
+  let deliver (jobs : List Work) (selected : Bool) :
+      Σ z : TileState, tileMachine.Run (.staged (jobs.map Work.execute)) z :=
+    let xs := jobs.map Work.execute
+    if selected then ⟨.handed xs.head? xs.tail, 1, rfl⟩ else ⟨.staged xs, 0, rfl⟩
+  let result := fun j => deliver (F j) (decide (j = i))
+  refine ⟨fun j => (result j).1, fun j => (result j).2, ?_, ?_, ?_, ?_⟩
+  · intro j
+    dsimp only [result]
+    cases decide (j = i) with
+    | false => exact .idle
+    | true =>
+      let xs := (F j).map Work.execute
+      exact ComponentFlushed.selected (I := queueBridge) (S := fun _ => True) (r := F j) (f := stage (F j))
+        (xs.head?, xs.tail) ⟨2, rfl⟩ (deliver (F j) true).2 trivial rfl
+  · simp [result, deliver, consume, head]
+  · dsimp only [result]
+    rw [decide_eq_true (Eq.refl i)]
+    rfl
+  · intro j h
+    dsimp only [result]
+    rw [decide_eq_false h]
+    exact ⟨by simp [deliver, consume, h], rfl⟩
+
+/-- Read the delivered value back through the actual selected run. -/
+theorem Flushed.answer {n : Nat} {F : Fleet n} {i : Fin n} {w : Work} {ws : List Work}
+    {a : Answer} (flush : Flushed F i a) (head : F i = w :: ws) : w.execute = a := by
+  obtain ⟨z, k, _, sent, one, _⟩ := flush
+  have run : iter tileStep ((steps tileStep).of (k i)) (.staged ((F i).map Work.execute)) =
+      some (z i) := (k i).2
+  rw [one, head, sent] at run
+  exact Option.some.inj (TileState.handed.inj (Option.some.inj run)).1
+
+/-- A trace keeps the exact tile, snapshot, prediction and validation policy.
+The kind is data, so proof irrelevance cannot erase the distinction between paths. -/
+inductive TurnKind (n : Nat) where
+  | inOrder (i : Fin n)
+  | specCommit (i : Fin n) (q : Look Answer) (snap : Bank) (m : Nat → AccountCommitMeta)
+  | conflictRerun (i : Fin n) (q : Look Answer) (snap : Bank) (m : Nat → AccountCommitMeta)
+
+/-- A turn consumes the selected queue head. Only a named account with a
+rejected tier can trigger a conflict rerun. A scheduled live call is distinct. -/
+inductive WaveTurn {n : Nat} (F : Fleet n) (t : Tx) (B : Bank) :
+    TurnKind n → Bank → Receipt → Fleet n → Prop
+  | inOrder {i : Fin n} {ws : List Work} {B' : Bank} {r : Receipt} :
+      F i = .live t :: ws → Flushed F i none → t.run B = some (B', r) →
+      WaveTurn F t B (.inOrder i) B' r (consume F i)
+  | specCommit {i : Fin n} {ws : List Work} {q : Look Answer} {snap : Bank}
+      {c : Change} {r : Receipt} {m : Nat → AccountCommitMeta} :
+      F i = .predict t q snap :: ws → Flushed F i (some (c, r)) →
+      WaveCommitChecks t q snap B c m →
+      WaveTurn F t B (.specCommit i q snap m)
+        (commitAccount snap B c (q.run snap fun _ => 0).moved m) r (consume F i)
+  | conflictRerun {i : Fin n} {ws : List Work} {q : Look Answer} {snap : Bank}
+      {c : Change} {early r : Receipt} {m : Nat → AccountCommitMeta} {B' : Bank} :
+      F i = .predict t q snap :: ws → Flushed F i (some (c, early)) → Runs t q →
+      (∃ g, t.names g = true ∧ observedAt q snap B g (m g) ∧ tier (m g) (B g) = 0) → t.run B = some (B', r) →
+      WaveTurn F t B (.conflictRerun i q snap m) B' r (consume F i)
+
+theorem WaveTurn.toFramedTurn {n : Nat} {F F' : Fleet n} {t : Tx} {B B' : Bank}
+    {kind : TurnKind n} {r : Receipt} (h : WaveTurn F t B kind B' r F') :
     FramedTurn Tx.run t B B' r := by
   cases h with
-  | specCommit _ hv => exact (tieredCommit_turn_sound hv).2.1
-  | conflictRerun hrun => exact .inTurn hrun
+  | inOrder _ _ live => exact .inTurn live
+  | specCommit head flush checks =>
+    exact (tieredCommit_turn_sound ⟨checks, flush.answer head⟩).2.1
+  | conflictRerun _ _ _ _ live => exact .inTurn live
 
-/-- An out-of-order multi-tile `WaveState` commit schedule over a list of transactions `ts`. -/
-inductive WaveSchedule (numTiles : Nat) : List Tx → Bank → Bank → List Receipt → Prop
-  | nil (B : Bank) : WaveSchedule numTiles [] B B []
-  | cons {t : Tx} {ts : List Tx} {B B₁ B₂ : Bank} {r : Receipt} {rs : List Receipt} :
-      WaveTurn numTiles t B B₁ r →
-      WaveSchedule numTiles ts B₁ B₂ rs →
-      WaveSchedule numTiles (t :: ts) B B₂ (r :: rs)
+/-- One execution, threading both the live bank and the remaining tile queues. -/
+inductive WaveSchedule (n : Nat) :
+    Fleet n → List Tx → Bank → Bank → List Receipt → List (TurnKind n) → Fleet n → Prop
+  | nil (F : Fleet n) (B : Bank) : WaveSchedule n F [] B B [] [] F
+  | cons {F G H : Fleet n} {t : Tx} {ts : List Tx} {B B₁ B₂ : Bank}
+      {r : Receipt} {rs : List Receipt} {kind : TurnKind n} {trace : List (TurnKind n)} :
+      WaveTurn F t B kind B₁ r G →
+      WaveSchedule n G ts B₁ B₂ rs trace H →
+      WaveSchedule n F (t :: ts) B B₂ (r :: rs) (kind :: trace) H
 
-theorem WaveSchedule.toFramedCourse {numTiles : Nat} {ts : List Tx} {B B' : Bank} {rs : List Receipt}
-    (h : WaveSchedule numTiles ts B B' rs) :
+theorem WaveSchedule.toFramedCourse {n : Nat} {F G : Fleet n} {ts : List Tx} {B B' : Bank}
+    {rs : List Receipt} {trace : List (TurnKind n)} (h : WaveSchedule n F ts B B' rs trace G) :
     FramedCourse Tx.run ts B B' rs := by
   induction h with
-  | nil B => exact .nil B
+  | nil _ B => exact .nil B
   | cons ht _ ih => exact .cons ht.toFramedTurn ih
 
-theorem WaveSchedule.append {numTiles : Nat} {xs ys : List Tx} {B₀ B₁ B₂ : Bank} {rs₁ rs₂ : List Receipt}
-    (h₁ : WaveSchedule numTiles xs B₀ B₁ rs₁)
-    (h₂ : WaveSchedule numTiles ys B₁ B₂ rs₂) :
-    WaveSchedule numTiles (xs ++ ys) B₀ B₂ (rs₁ ++ rs₂) := by
+theorem WaveSchedule.append {n : Nat} {F G H : Fleet n} {xs ys : List Tx}
+    {B₀ B₁ B₂ : Bank} {rs₁ rs₂ : List Receipt} {t₁ t₂ : List (TurnKind n)}
+    (h₁ : WaveSchedule n F xs B₀ B₁ rs₁ t₁ G)
+    (h₂ : WaveSchedule n G ys B₁ B₂ rs₂ t₂ H) :
+    WaveSchedule n F (xs ++ ys) B₀ B₂ (rs₁ ++ rs₂) (t₁ ++ t₂) H := by
   induction h₁ with
-  | nil _ => exact h₂
+  | nil _ _ => exact h₂
   | cons ht _ ih => exact .cons ht (ih h₂)
+
+def TurnKind.tile {n : Nat} : TurnKind n → Fin n
+  | .inOrder i | .specCommit i .. | .conflictRerun i .. => i
+
+/-- Replay a decision already made by the validator. Read the transaction and
+snapshot from the selected queue and the delta and receipt from its actual handoff.
+The trace supplies the tile, mode and commit policy. `WaveTurn` checks its claims. -/
+def dispatch {n : Nat} (F : Fleet n) (mode : TurnKind n) (B : Bank) : Option (Bank × Receipt) := do
+  let jobs := F mode.tile
+  let some (.handed (some out) _) := iter tileStep 2 (.assigned jobs) | none
+  match mode, jobs.head?, out with
+  | .inOrder _, some (.live t), none => t.run B
+  | .specCommit _ _ _ m, some (.predict _ q snap), some (c, r) =>
+    some (commitAccount snap B c (q.run snap fun _ => 0).moved m, r)
+  | .conflictRerun .., some (.predict t ..), some _ => t.run B
+  | _, _, _ => none
+
+/-- The executable replay takes no transaction list, intermediate banks or receipts. -/
+def replayDecisions {n : Nat} (F : Fleet n) (B : Bank) :
+    List (TurnKind n) → Option (Bank × List Receipt)
+  | [] => some (B, [])
+  | mode :: rest => do
+    let (B₁, r) ← dispatch F mode B
+    let (B₂, rs) ← replayDecisions (consume F mode.tile) B₁ rest
+    return (B₂, r :: rs)
+
+theorem WaveTurn.dispatch_eq {n : Nat} {F G : Fleet n} {t : Tx} {B B' : Bank}
+    {mode : TurnKind n} {r : Receipt} (h : WaveTurn F t B mode B' r G) :
+    dispatch F mode B = some (B', r) ∧ consume F mode.tile = G := by
+  cases h with
+  | inOrder head _ live =>
+    refine ⟨?_, rfl⟩
+    simp only [dispatch, TurnKind.tile, head]
+    exact live
+  | specCommit head flush _ =>
+    refine ⟨?_, rfl⟩
+    have early := flush.answer head
+    simp only [dispatch, TurnKind.tile, head, iter, tileStep, Option.bind_some, List.map_cons,
+      List.head?_cons, early]
+  | conflictRerun head flush _ _ live =>
+    refine ⟨?_, rfl⟩
+    have early := flush.answer head
+    simp only [dispatch, TurnKind.tile, head, iter, tileStep, Option.bind_some, List.map_cons,
+      List.head?_cons, early]
+    exact live
+
+theorem WaveSchedule.replay {n : Nat} {F G : Fleet n} {ts : List Tx} {B B' : Bank}
+    {rs : List Receipt} {trace : List (TurnKind n)} (h : WaveSchedule n F ts B B' rs trace G) :
+    replayDecisions F B trace = some (B', rs) := by
+  induction h with
+  | nil => rfl
+  | cons turn _ ih =>
+    obtain ⟨out, next⟩ := turn.dispatch_eq
+    simp only [replayDecisions, out, next, ih, Option.bind_eq_bind, Option.bind_some]
+    rfl
 
 /-- `SkewSpan.replayWorld Tx.run` agrees identically with `PathWindow.serial`. -/
 theorem replayWorld_eq_serial : ∀ (ts : List Tx) (B : Bank),
@@ -424,55 +572,42 @@ theorem serial_append : ∀ (xs ys : List Tx) (B₀ : Bank),
           rcases w with ⟨B₃, rs₂⟩
           rfl
 
-/-- **End-to-end multi-tile `WaveState` block-stream replay adequacy (`waveState_stream_replay_sound`).**
-Any multi-tile out-of-order speculative schedule `WaveSchedule` (combining 4-tier `EarlyKernel` commits, uncommitted
-overlays, and conflict fallbacks across `numTiles` parallel tiles) produces the exact `Bank` and `List Receipt` of
-sequential Solana `serial` execution. -/
-theorem waveState_stream_replay_sound {numTiles : Nat} {ts : List Tx} {B₀ B' : Bank} {rs : List Receipt}
-    (h : WaveSchedule numTiles ts B₀ B' rs) :
-    serial ts B₀ = some (B', rs) := by
+/-- Serial meaning of a trace of tile handoffs and live checks. -/
+theorem waveState_stream_replay_sound {n : Nat} {F G : Fleet n} {ts : List Tx}
+    {B₀ B' : Bank} {rs : List Receipt} {trace : List (TurnKind n)}
+    (h : WaveSchedule n F ts B₀ B' rs trace G) :
+    replayDecisions F B₀ trace = some (B', rs) ∧ serial ts B₀ = some (B', rs) := by
+  refine ⟨h.replay, ?_⟩
   rw [← replayWorld_eq_serial]
   exact framedReplay_sound Tx.run h.toFramedCourse
 
-/-- **Unified cross-block `stream_guess` + `parallelSkew` + `KindHandover` two-block adequacy (`waveState_twoBlock_stream_guess_sound`).**
-Suppose `numTiles` tiles run concurrently in `parallelSkew`:
-1. While Frontier commits `blockN` from `B₀` to `(B₁, rsN)` (`hBlockN`), Wavefront tiles execute `blockN1` early against
-   uncommitted overlays and predicted `N + 1` sysvars (`seenVer = overlay_`), committing `(B₂, rsN1)` once Frontier crosses
-   the block boundary (`hBlockN1`),
-2. At every tile flush `commitTile`, `fleetSelectiveFlush_sound` bounds `commitTile`'s observation slack by `K` steps while
-   every sibling speculative tile `i ≠ commitTile` incurs `0` stall steps (`ComponentFlushed.idle`).
-Then the combined two-block execution equals exact sequential Solana replay of `blockN` followed by `blockN1`:
-`serial blockN B₀ = some (B₁, rsN)`, `serial blockN1 B₁ = some (B₂, rsN1)`, and
-`serial (blockN ++ blockN1) B₀ = some (B₂, rsN ++ rsN1)`. -/
-theorem waveState_twoBlock_stream_guess_sound
-    {numTiles : Nat}
-    {TileA TileM TileC : Fin numTiles → Comp}
-    {U : ∀ i, Skew (TileA i) (TileM i)} {L : ∀ i, Skew (TileM i) (TileC i)}
-    {tr to : ∀ i, Test (TileM i)} {S : ∀ i, Test (TileC i)}
-    {cost : ∀ i {x y}, (TileC i).Run x y → Nat} {K : Nat}
-    (commitTile : Fin numTiles)
-    (hU : (U commitTile).Observes (to commitTile))
-    (hL : (L commitTile).Observes (fun k => S commitTile k ∧ cost commitTile k ≤ K))
-    (hStayZero : ∀ i (x : (TileC i).State), cost i ((TileC i).stay x) = 0)
-    (r : ∀ i, (Skew.compose (U i) (L i) (tr i) (to i)).RealizePt)
-    {z : ∀ i, (TileC i).State}
-    (f : ∀ i, (TileC i).Run ((Skew.compose (U i) (L i) (tr i) (to i)).down.at_
-      ((Skew.compose (U i) (L i) (tr i) (to i)).realizeAt (r i))) (z i))
-    {blockN blockN1 : List Tx} {B₀ B₁ B₂ : Bank} {rsN rsN1 : List Receipt}
-    (hBlockN : WaveSchedule numTiles blockN B₀ B₁ rsN)
-    (hBlockN1 : WaveSchedule numTiles blockN1 B₁ B₂ rsN1) :
-    serial blockN B₀ = some (B₁, rsN) ∧
-    serial blockN1 B₁ = some (B₂, rsN1) ∧
-    serial (blockN ++ blockN1) B₀ = some (B₂, rsN ++ rsN1) ∧
-    ∃ (z' : ∀ i, (TileC i).State) (k : ∀ i, (TileC i).Run (z i) (z' i)),
-      cost commitTile (k commitTile) ≤ K ∧
-      (∀ i, i ≠ commitTile → cost i (k i) = 0) ∧
-      (∀ i, ComponentFlushed (Skew.compose (U i) (L i) (tr i) (to i)) (S i) (r i) (f i)
-        (decide (i = commitTile)) (z' i) (k i)) :=
-  ⟨waveState_stream_replay_sound hBlockN,
-   waveState_stream_replay_sound hBlockN1,
-   waveState_stream_replay_sound (hBlockN.append hBlockN1),
-   fleetSelectiveFlush_sound commitTile hU hL hStayZero r f⟩
+/-- Cut a single fleet execution at the block boundary. The next block inherits the
+unconsumed predictions as well as the live bank. The two receipt lists and turn
+traces come from the same handoffs, including any rejected predictions. -/
+theorem waveState_twoBlock_stream_guess_sound {n : Nat} {F H : Fleet n}
+    {blockN blockN1 : List Tx} {B₀ B₂ : Bank} {rs : List Receipt} {trace : List (TurnKind n)}
+    (h : WaveSchedule n F (blockN ++ blockN1) B₀ B₂ rs trace H) :
+    ∃ G B₁ rsN rsN1 tN tN1,
+      rs = rsN ++ rsN1 ∧ trace = tN ++ tN1 ∧
+      WaveSchedule n F blockN B₀ B₁ rsN tN G ∧
+      WaveSchedule n G blockN1 B₁ B₂ rsN1 tN1 H ∧
+      (replayDecisions F B₀ tN = some (B₁, rsN) ∧ serial blockN B₀ = some (B₁, rsN)) ∧
+      (replayDecisions G B₁ tN1 = some (B₂, rsN1) ∧ serial blockN1 B₁ = some (B₂, rsN1)) ∧
+      replayDecisions F B₀ trace = some (B₂, rsN ++ rsN1) ∧
+      serial (blockN ++ blockN1) B₀ = some (B₂, rsN ++ rsN1) := by
+  have cut : ∃ G B₁ rsN rsN1 tN tN1,
+      rs = rsN ++ rsN1 ∧ trace = tN ++ tN1 ∧
+      WaveSchedule n F blockN B₀ B₁ rsN tN G ∧ WaveSchedule n G blockN1 B₁ B₂ rsN1 tN1 H := by
+    induction blockN generalizing F B₀ rs trace with
+    | nil => exact ⟨F, B₀, [], rs, [], trace, rfl, rfl, .nil F B₀, h⟩
+    | cons t ts ih =>
+      cases h with
+      | cons turn tail =>
+        obtain ⟨G, B₁, xs, ys, us, vs, rfl, rfl, left, right⟩ := ih tail
+        exact ⟨G, B₁, _ :: xs, ys, _ :: us, vs, rfl, rfl, .cons turn left, right⟩
+  obtain ⟨G, B₁, xs, ys, us, vs, rfl, rfl, left, right⟩ := cut
+  exact ⟨G, B₁, xs, ys, us, vs, rfl, rfl, left, right, waveState_stream_replay_sound left,
+    waveState_stream_replay_sound right, waveState_stream_replay_sound h⟩
 
 /-! ## 5. Concrete 3-tile cross-block `WaveState` + `stream_guess` witness -/
 
@@ -668,18 +803,28 @@ private theorem on_data (c : Change) (m : Moves) (X : Bank) (g o : Nat) :
   have h := on_at c m X g (pl := .data o) nofun
   cases hw : c.wr g (.data o) <;> simpa [AcctSt.at, hw] using h
 
-/-- **Concrete 3-tile 2-block `WaveState` + `stream_guess` witness theorem (`twoBlock_waveState_witness_sound`).**
-Exercises Tier 0 `overlay_` (cross-block `stream_guess` predicted `Clock` sysvar + uncommitted pool output on Tile 2),
-Tier 1 `unreadDataOk` (severing `1.data[0]` write-lock on Tile 1), Tier 2 `[least, most]` shifted fee-payer lamports,
-and Tier 3 64-bit `chunksOk` + `chunkMergeOk` + `mergeAccountChunks` (`chunk 2` vs `chunk 0` on shared pool account `2`),
-proving exact agreement with 2-block sequential Solana `serial ([txN0, txN1] ++ [txN1_0]) initBank`
-(`0.lam = 970`, `1.lam = 530`, `2.data[0] = 55`, `2.data[128] = 142`). -/
+/-- All three jobs are assigned before the live call on tile 0. -/
+def jobs : Fleet 3 := fun i =>
+  if i = 0 then [.live txN0]
+  else if i = 1 then [.predict txN1 txN1Look initBank]
+  else [.predict txN1_0 txN1_0Look streamGuessSnap]
+
+/-- The concrete execution has one live turn and two speculative commits. The first
+rebases the pool update on the changed bank, merging chunk 2 while preserving chunk 0.
+The second consumes tile 2's prediction of the Clock and pool across the boundary. -/
 theorem twoBlock_waveState_witness_sound :
     ∃ B₁ B₂,
-      WaveSchedule 3 [txN0, txN1] initBank B₁ [⟨12, none⟩, ⟨18, none⟩] ∧
-      WaveSchedule 3 [txN1_0] B₁ B₂ [⟨9, none⟩] ∧
-      serial ([txN0, txN1] ++ [txN1_0]) initBank =
-        some (B₂, [⟨12, none⟩, ⟨18, none⟩, ⟨9, none⟩]) ∧
+      WaveSchedule 3 jobs [txN0, txN1] initBank B₁ [⟨12, none⟩, ⟨18, none⟩]
+        [.inOrder 0, .specCommit 1 txN1Look initBank metaTxN1] (consume (consume jobs 0) 1) ∧
+      WaveSchedule 3 (consume (consume jobs 0) 1) [txN1_0] B₁ B₂ [⟨9, none⟩]
+        [.specCommit 2 txN1_0Look streamGuessSnap metaTxN1_0] (consume (consume (consume jobs 0) 1) 2) ∧
+      tier (metaTxN1 2) (afterTxN0 2) = 3 ∧ (metaTxN1 2).useChunkMerge = true ∧
+      (metaTxN1_0 3).seenVer = overlay_ ∧ tier (metaTxN1_0 3) (B₁ 3) = 1 ∧
+      (replayDecisions jobs initBank [.inOrder 0, .specCommit 1 txN1Look initBank metaTxN1,
+          .specCommit 2 txN1_0Look streamGuessSnap metaTxN1_0] =
+          some (B₂, [⟨12, none⟩, ⟨18, none⟩, ⟨9, none⟩]) ∧
+        serial ([txN0, txN1] ++ [txN1_0]) initBank =
+          some (B₂, [⟨12, none⟩, ⟨18, none⟩, ⟨9, none⟩])) ∧
       (B₂ 0).lam = 970 ∧ (B₂ 1).lam = 530 ∧
       (B₂ 2).data 0 = 55 ∧ (B₂ 2).data 128 = 142 := by
   have hRun0 : txN0.run initBank = some (afterTxN0, ⟨12, none⟩) := rfl
@@ -688,8 +833,8 @@ theorem twoBlock_waveState_witness_sound :
   have hEarly1 : (txN1Look.run initBank fun _ => 0).val = some (c1, ⟨18, none⟩) := rfl
   have hSeen1 : (txN1Look.run initBank fun _ => 0).seen =
       [.least 0 20 true, .least 0 100 true, .place 2 (.data 128) 41] := rfl
-  have hValid1 : WaveCommitValid txN1 txN1Look initBank afterTxN0 c1 ⟨18, none⟩ metaTxN1 := by
-    refine ⟨txN1_runs, hEarly1, ?_, ?_, ?_⟩
+  have hValid1 : WaveCommitChecks txN1 txN1Look initBank afterTxN0 c1 metaTxN1 := by
+    refine ⟨txN1_runs, ?_, ?_, ?_⟩
     · intro g hg
       have hg3 : g = 0 ∨ g = 1 ∨ g = 2 := by
         have : g < 3 := of_decide_eq_true hg
@@ -780,8 +925,15 @@ theorem twoBlock_waveState_witness_sound :
             · exact absurd UInt64.zero_and hf
           | succ _ => cases hg
   let B₁ := commitAccount initBank afterTxN0 c1 (txN1Look.run initBank fun _ => 0).moved metaTxN1
-  have hSchedN : WaveSchedule 3 [txN0, txN1] initBank B₁ [⟨12, none⟩, ⟨18, none⟩] :=
-    .cons (.conflictRerun hRun0) (.cons (.specCommit ⟨1, by decide⟩ hValid1) (.nil B₁))
+  have head₀ : jobs 0 = [.live txN0] := rfl
+  have head₁ : consume jobs 0 1 = [.predict txN1 txN1Look initBank] := rfl
+  have sent₁ := flush_head head₁
+  change Flushed _ _ (txN1Look.run initBank fun _ => 0).val at sent₁
+  rw [hEarly1] at sent₁
+  have hSchedN : WaveSchedule 3 jobs [txN0, txN1] initBank B₁ [⟨12, none⟩, ⟨18, none⟩]
+      [.inOrder 0, .specCommit 1 txN1Look initBank metaTxN1] (consume (consume jobs 0) 1) :=
+    .cons (.inOrder head₀ (flush_head head₀) hRun0)
+      (.cons (.specCommit head₁ sent₁ hValid1) (.nil _ _))
   let c2 : Change :=
     ⟨fun g p => decide (g = 2 ∧ p = .data 128), fun _ => mkWitnessAcct 0 0 142⟩
   have hEarly2 : (txN1_0Look.run streamGuessSnap fun _ => 0).val = some (c2, ⟨9, none⟩) := rfl
@@ -822,8 +974,8 @@ theorem twoBlock_waveState_witness_sound :
         rw [on_data]
         unfold afterTxN0; rw [on_data]
         simp [c1, initBank, streamGuessSnap, mkWitnessAcct, h0]
-  have hValid2 : WaveCommitValid txN1_0 txN1_0Look streamGuessSnap B₁ c2 ⟨9, none⟩ metaTxN1_0 := by
-    refine ⟨txN1_0_runs, hEarly2, ?_, ?_, fun _ hg => by cases hg⟩
+  have hValid2 : WaveCommitChecks txN1_0 txN1_0Look streamGuessSnap B₁ c2 metaTxN1_0 := by
+    refine ⟨txN1_0_runs, ?_, ?_, fun _ hg => by cases hg⟩
     · intro g hg
       have hg23 : g = 2 ∨ g = 3 := of_decide_eq_true hg
       rcases hg23 with rfl | rfl
@@ -863,7 +1015,7 @@ theorem twoBlock_waveState_witness_sound :
                 last := by simp [metaTxN1_0] }
             reads := fun _ o v hm => by
               rw [hSeen2] at hm
-              simp only [List.mem_cons, reduceCtorEq, Ask.place.injEq, Place.data.injEq,
+              simp only [List.mem_cons, Ask.place.injEq, Place.data.injEq,
                 List.not_mem_nil, or_false] at hm
               rcases hm with ⟨_, rfl, _⟩ | ⟨h32, _, _⟩
               · decide
@@ -873,9 +1025,14 @@ theorem twoBlock_waveState_witness_sound :
       have hg23 : g = 2 ∨ g = 3 := of_decide_eq_true hg
       rcases hg23 with rfl | rfl <;> decide
   let B₂ := commitAccount streamGuessSnap B₁ c2 (txN1_0Look.run streamGuessSnap fun _ => 0).moved metaTxN1_0
-  have hSchedN1 : WaveSchedule 3 [txN1_0] B₁ B₂ [⟨9, none⟩] :=
-    .cons (.specCommit ⟨2, by decide⟩ hValid2) (.nil B₂)
-  refine ⟨B₁, B₂, hSchedN, hSchedN1,
+  have head₂ : consume (consume jobs 0) 1 2 = [.predict txN1_0 txN1_0Look streamGuessSnap] := rfl
+  have sent₂ := flush_head head₂
+  change Flushed _ _ (txN1_0Look.run streamGuessSnap fun _ => 0).val at sent₂
+  rw [hEarly2] at sent₂
+  have hSchedN1 : WaveSchedule 3 (consume (consume jobs 0) 1) [txN1_0] B₁ B₂ [⟨9, none⟩]
+      [.specCommit 2 txN1_0Look streamGuessSnap metaTxN1_0] (consume (consume (consume jobs 0) 1) 2) :=
+    .cons (.specCommit head₂ sent₂ hValid2) (.nil _ _)
+  exact ⟨B₁, B₂, hSchedN, hSchedN1, by decide +kernel, rfl, rfl, by rw [hB1_eq_3]; decide +kernel,
     waveState_stream_replay_sound (hSchedN.append hSchedN1),
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩
 
@@ -890,6 +1047,13 @@ end MultiTileWitness
 #trjitt_verify_axioms splToken_room_shift_sound
 #trjitt_verify_axioms replayWorld_eq_serial
 #trjitt_verify_axioms serial_append
+#trjitt_verify_axioms flush_head
+#trjitt_verify_axioms Flushed.answer
+#trjitt_verify_axioms WaveTurn.toFramedTurn
+#trjitt_verify_axioms WaveSchedule.toFramedCourse
+#trjitt_verify_axioms WaveSchedule.append
+#trjitt_verify_axioms WaveTurn.dispatch_eq
+#trjitt_verify_axioms WaveSchedule.replay
 #trjitt_verify_axioms waveState_stream_replay_sound
 #trjitt_verify_axioms waveState_twoBlock_stream_guess_sound
 #trjitt_verify_axioms MultiTileWitness.twoBlock_waveState_witness_sound

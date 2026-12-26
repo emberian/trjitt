@@ -18,6 +18,8 @@ import Trjitt.Lcnf.LowerOperandWf
 import Trjitt.Backend.Arm64VerifiedTarget
 import Trjitt.Backend.Arm64WholeSim
 import Trjitt.Backend.X64VerifiedTarget
+import Trjitt.Backend.X64Inst
+import Trjitt.Backend.X64ColdFits
 import Trjitt.Backend.ColdStepperProofs
 import Trjitt.Backend.RelaxationProofs
 import Trjitt.Lcnf.Syntax
@@ -52,8 +54,8 @@ validators**:
    `not_write_and_exec`, `mprotect_rwx_rejected`, `writeThenExecWithoutFlush_traps`, and
    `flushIcache_clean`.
 4. **Concrete Non-Vacuity Witnesses (`#trjitt_verify_axioms`-gated):**
-   Joint satisfiability of every hypothesis on real sBPF v3 bytecode, Quantitative LCNF, and
-   surface CIC (`CicSound.cicVaultDepositExpr`).
+   The add7 and vault examples exhibit funded x86-64 ABI calls and positive machine runs.
+   The target-polymorphic examples, including the raw v3 bytecode case, require related entries.
 
 Strictly `[propext, Classical.choice, Quot.sound]`; ZERO `sorry`, ZERO `bv_decide`,
 ZERO `native_decide`.
@@ -785,9 +787,8 @@ def nonVacLcnfAdd7Fun : LcnfFun where
     .letVal { id := 3, qty := .many } (.primOp .add64 (.var 0) (.litU64 7))
       (.ret (.var 3) (.var 1))
 
-/-- **Concrete Non-Vacuity Witness for `lcnf_compile_verifiedTarget_e2e_sound_with_pass`:**
-    Certifies that `nonVacLcnfAdd7Fun` passes `checkQttLinearFun`, compiles via `compileLcnfToSbpf`,
-    evaluates `add7(35) = 42`, and executes end-to-end on ANY `[VerifiedTarget Arch MState packedSemantics]`. -/
+/-- The add7 program compiles. On any verified target, a host for the image, a fit proof
+and a funded related entry with argument 35 suffice for a positive run returning 42. -/
 theorem nonvacuity_lcnf_e2e_witness
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
@@ -840,12 +841,9 @@ theorem nonvacuity_lcnf_e2e_witness
       subst hi0; exact hr1)
     hentryHost
 
-/-- **Concrete Non-Vacuity Witness for Surface CIC → Native `VerifiedTarget` (`cicVaultDepositExpr`):**
-    Certifies that the real Solana vault-deposit CIC program `CicSound.cicVaultDepositExpr`
-    (containing `Sort 0` proof witnesses, linear `GuestMem` load/store, and sum-typed guard)
-    typechecks, lowers via `lowerCicFun`, passes `checkQttLinearFun`, compiles via
-    `compileLcnfToSbpf`, and executes end-to-end on ANY `[VerifiedTarget Arch MState packedSemantics]`,
-    returning `r0 = 1250` and persisting `1250` at `[0x4_0000_0000]`! -/
+/-- The typed vault function compiles. Given a host, image fit and a funded related
+entry for the exhibited memory, deposit 250 with cap 500 returns and stores 1250.
+The concrete x86-64 witness below uses a different deposit and proves entry exists. -/
 theorem nonvacuity_cic_vault_e2e_witness
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)
@@ -906,6 +904,274 @@ theorem nonvacuity_cic_vault_e2e_witness
       | 1 => exact hr2
       | 2 => exact hr3)
     hentryHost
+
+/-! ### Closed x86-64 calls for add7 and the CIC vault -/
+
+namespace X64Calls
+
+open X64AdequacyBundle X64Adequacy X64EntryLive X64HostOracle X64ProgramSim X64OpSimCall
+open X64PlannerCover X64ColdFits X64DriverTotal X64Emit TargetCfgSim
+
+def compiled (f : LcnfFun) (h : (compileLcnfToSbpf f).toOption.isSome = true) : VerifiedProgram :=
+  (compileLcnfToSbpf f).toOption.get h
+
+theorem compiled_ok (f : LcnfFun) (h : (compileLcnfToSbpf f).toOption.isSome = true) :
+    compileLcnfToSbpf f = .ok (compiled f h) := by
+  unfold compiled
+  generalize compileLcnfToSbpf f = r at *
+  cases r with
+  | error _ => cases h
+  | ok _ => rfl
+
+def addProg := compiled nonVacLcnfAdd7Fun (by decide +kernel)
+def vaultProg := compiled cicVaultDepositFun (by decide +kernel)
+
+/-- Bound the finalized image by the unrelaxed buffer, so kernel evaluation stops
+before emission of the common helpers and the cold interpreter. -/
+theorem image_fits {ir : PackedIrProg} (front : ColdFront ir (planOf ir)) :
+    3 * (X64Safe.compileIn #[] ir (planOf ir)).code.size < 2 ^ 31 := by
+  rw [X64Safe.compileIn_eq, planIn_empty, X64LayoutProofs.compileX64_code]
+  have h := size_of_cold front
+  have h' := finalize_size_le (wf_compiled (fits_of_cold front))
+    (compileX64CodeBuf ir (planOf ir)).2 (mkFixedTargets ir.numSlots).pcTable
+  omega
+
+/-- Evaluate all nine bounds in one kernel check, sharing the same emitter state. -/
+def frontOk (ir : PackedIrProg) : Bool :=
+  let p := planOf ir
+  let out := sDeopt ir (drvInp p)
+  decide (p.hasCallReg = false ∧ out.cb.bytes.size ≤ 2 ^ 20 ∧ out.sharedStubs.size ≤ 2 ^ 8 ∧
+    out.exitStubs.size ≤ 2 ^ 16 ∧ out.faultStubs.size ≤ 2 ^ 16 ∧ out.faultDescs.size ≤ 2 ^ 16 ∧
+    out.coldRawPool.words.size ≤ 2 ^ 20 ∧ out.coldRawPool.refs.size ≤ 2 ^ 20 ∧
+    ir.numSlots + 2 * p.blocks.size < 2 ^ 30)
+
+theorem frontOk_sound {ir : PackedIrProg} (ok : frontOk ir = true) : ColdFront ir (planOf ir) := by
+  unfold frontOk at ok
+  dsimp only at ok
+  obtain ⟨a, b, c, d, e, f, g, h, i⟩ := of_decide_eq_true ok
+  exact ⟨a, b, c, d, e, f, g, h, i⟩
+
+#trjitt_verify_axioms frontOk_sound
+
+set_option maxHeartbeats 2000000 in
+theorem add_front : ColdFront (liftVerifiedProgram addProg) (planOf (liftVerifiedProgram addProg)) := by
+  exact frontOk_sound (by decide +kernel)
+
+set_option maxHeartbeats 4000000 in
+theorem vault_front : ColdFront (liftVerifiedProgram vaultProg) (planOf (liftVerifiedProgram vaultProg)) := by
+  exact frontOk_sound (by decide +kernel)
+
+#trjitt_verify_axioms compiled_ok
+#trjitt_verify_axioms image_fits
+#trjitt_verify_axioms add_front
+#trjitt_verify_axioms vault_front
+
+/-- A call of the exact emitted image with a transaction placement. The caller sees
+both the returned word and the final guest memory. All entry and fit evidence is inside. -/
+def Returned (prog : VerifiedProgram) (vm : VmState) (result : UInt64) (mem : GuestMem) : Prop :=
+  let ir := liftVerifiedProgram prog
+  let plan := planOf ir
+  let P := txPlacement ir.cfg.maxCallDepth vm.mem fun _ => false
+  let s : Site := ⟨X64Target.arch, P.toX64Abi⟩
+  let art := X64Safe.target.compile s ir plan
+  ∃ (wf : TargetIrWf ir) (host : Host s art ir.version ir.cfg defaultSyscallHandler)
+      (hfit : X64Safe.target.codeFits s art) (ms0 : HostedState),
+    let hp := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt
+    let spec := X64Safe.target.compile_sim s ir plan defaultSyscallHandler host wf hp
+      defaultSyscallHandler_targetWf hfit
+    ms0 = ((txEntry P art.code vm, 0), .of vm) ∧
+    EntryState ir vm ∧ Entered host vm ms0 ∧ spec.entryRel { vm := vm } ms0 ∧
+    ∃ (k : Nat) (ms' : HostedState) (vm' : VmState),
+      1 ≤ k ∧ StepN host.machine k ms0 ms' ∧ spec.haltRel .ok vm' ms' ∧
+      vm'.getReg 0 = result ∧ vm'.mem = mem ∧
+      atCleanReturn s.abi ms'.1.1 ∧ readExitCode s.abi ms'.1.1 = ExitCode.ok.toUInt32 ∧
+      readRetR0 s.abi ms'.1.1 = result ∧ X64ProgramMem.HostReads s.abi mem ms'.1.1
+
+/-- Instantiate the LCNF compiler theorem at the identity packed pass. The same host
+and machine state witness ABI entry, simulation entry, execution and readback. -/
+theorem call {f : LcnfFun} {prog : VerifiedProgram} {vm : VmState}
+    {fuel : Nat} {args : List UInt64} {ret : UInt64} {mem : GuestMem}
+    (hc : compileLcnfToSbpf f = .ok prog) (hw : frameWords f = 0)
+    (eval : evalLcnfFun fuel f args vm.mem = .ok ret mem)
+    (front : ColdFront (liftVerifiedProgram prog) (planOf (liftVerifiedProgram prog)))
+    (start : RegsWf vm ∧ vm.pc = 0 ∧ vm.frames = #[]) (hm : TxMem .v3 vm.mem)
+    (hs : X64ProgramSim.StackOk .v3 (.forVersion .v3) vm) (hu : UnitsOk vm)
+    (fund : (((fuel + 1) * prog.numSlots : Nat) : Int) ≤ vm.cu.toInt)
+    (ha : ∀ i (hi : i < args.length), vm.getReg (UInt8.ofNat (1 + i)) = args[i]) :
+    Returned prog vm ret mem := by
+  obtain ⟨_, code, _, _, _, eq⟩ := compileLcnfToSbpf_spec hc
+  have hmem : TxMem prog.version vm.mem := by rw [eq]; exact hm
+  have stack : X64ProgramSim.StackOk prog.version prog.cfg vm := by rw [eq]; exact hs
+  have start : EntryState (liftVerifiedProgram prog) vm := by
+    rw [eq]
+    exact ⟨start.1, start.2.1, start.2.2⟩
+  unfold Returned
+  intro ir plan P s art
+  have wf : TargetIrWf ir := (compileLcnfToSbpf_ir_props f prog hc).1
+  have hp := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt
+  have size : 3 * art.code.size < 2 ^ 31 := image_fits front
+  have room : art.code.size < P.codeLen := by
+    change art.code.size < 2 ^ 31 - 4096
+    omega
+  have abi := txEntry_call (prof := s.arch.profile) (vm := vm) hmem
+    (txPlacement_wf (cfg := ir.cfg) wf.callDepth_lt hmem fun _ => false) room
+  let host : Host s art ir.version ir.cfg defaultSyscallHandler :=
+    ⟨registerHost ir.version s.arch.profile (oracleEnv s.abi) defaultSyscallHandler_registerSyscalls,
+      registerHost_serves _ _ _ defaultSyscallHandler_registerSyscalls, abi.wf, abi.room,
+      abi.pre.env.imgFits, txPlacement_asks (cow := fun _ => false)⟩
+  let ms0 : HostedState := ((txEntry P art.code vm, 0), .of vm)
+  have entered : Entered host vm ms0 := ⟨abi, rfl, stack, hu⟩
+  let image := X64Safe.safeImage #[] wf hp size
+  have entry := image.accepts s host defaultSyscallHandler_targetWf start entered
+  obtain ⟨n, hn, run⟩ := lcnf_compile_verifiedTarget_e2e_sound_with_pass (vt := X64Safe.target)
+    (.id _) (fun _ h _ => h) s f prog hc fuel args vm.mem ret mem eval host size
+  rw [hw] at run
+  obtain ⟨k, ms', vm', hk, steps, halt, r0, memory⟩ :=
+    run n vm ms0 (Nat.le_refl _) (by omega) start.pc start.frames start.regsWf (frameReady_zero vm) rfl ha entry
+  obtain ⟨clean, exit, -, -, -, read⟩ := image.observes s host defaultSyscallHandler_targetWf halt
+  have final := (image.final s host defaultSyscallHandler_targetWf halt).1
+  rw [frameMask_zero] at memory
+  rw [memory] at final
+  exact ⟨wf, host, size, ms0, rfl, start, entered, entry, k, ms', vm', hk, steps, halt, r0, memory,
+    clean, exit (by decide), (read rfl).trans r0, final⟩
+
+/-- Stack for all 64 frames, with an independent flat input region. -/
+def initial (input : ByteArray) (r1 r2 r3 : UInt64) : VmState :=
+  { regs := #[0, r1, r2, r3, 0, 0, 0, 0, 0, 0, 0x200001000], pc := 0, cu := 100000, frames := #[]
+    mem := { canonicalStackGuestMem .v3 (64 * 4096) with
+      input := { vaddr := 0x400000000, data := input, writable := true } } }
+
+theorem initial_tx (input : ByteArray) (a b c : UInt64) (hi : input.size ≤ 2 ^ 32) :
+    TxMem .v3 (initial input a b c).mem := by
+  refine ⟨fun _ => rfl, by change 0 + 0 ≤ _; decide, rfl, rfl, rfl, rfl, ?_, Nat.zero_le _,
+    fun i h => False.elim (Nat.not_lt_zero i h), fun _ j _ h => False.elim (Nat.not_lt_zero j h),
+    fun i h => False.elim (Nat.not_lt_zero i h), fun i h => False.elim (Nat.not_lt_zero i h)⟩
+  intro rid
+  cases rid with
+  | stack =>
+    change (canonicalStackGuestMem .v3 (64 * 4096)).stack.data.size ≤ _
+    rw [canonicalStackGuestMem_stack_size]
+    decide
+  | input => exact hi
+  | rodata | heap => exact Nat.zero_le _
+
+theorem initial_stack (input : ByteArray) (a b c : UInt64) :
+    X64ProgramSim.StackOk .v3 (.forVersion .v3) (initial input a b c) := by
+  have sz : (initial input a b c).mem.stack.data.size = 64 * 4096 := canonicalStackGuestMem_stack_size .v3 (64 * 4096)
+  refine ⟨rfl, by rw [sz]; decide, ?_⟩
+  rw [sz, show (initial input a b c).getReg 10 = 0x200001000 from rfl]
+  constructor <;> decide
+
+#trjitt_verify_axioms call
+#trjitt_verify_axioms initial_tx
+#trjitt_verify_axioms initial_stack
+
+def vaultInput : ByteArray := ⟨#[0xf4, 1, 0, 0, 0, 0, 0, 0]⟩
+
+def vaultStart := initial vaultInput 0x400000000 750 750
+
+def vaultEnd : GuestMem :=
+  { vaultStart.mem with input := { vaultStart.mem.input with data := ⟨#[0xe2, 4, 0, 0, 0, 0, 0, 0]⟩ } }
+
+/-- The access is in the input buffer, above the entire configured stack. -/
+theorem vault_words :
+    vaultStart.mem.load .b8 0x400000000 = some 500 ∧
+    vaultStart.mem.store .b8 0x400000000 1250 = some vaultEnd ∧
+    vaultEnd.load .b8 0x400000000 = some 1250 := by
+  have miss : vaultStart.mem.stack.offsetOf 0x400000000 MemWidth.b8.bytes = none := by
+    have sz : vaultStart.mem.stack.data.size = 64 * 4096 := canonicalStackGuestMem_stack_size .v3 (64 * 4096)
+    unfold MemRegion.offsetOf
+    rw [sz, show vaultStart.mem.stack.vaddr = 0x200000000 from rfl]
+    rfl
+  have miss' : vaultEnd.stack.offsetOf 0x400000000 MemWidth.b8.bytes = none := miss
+  simp only [GuestMem.load, GuestMem.store, miss, miss']
+  exact ⟨rfl, rfl, rfl⟩
+
+def vaultEnv (m : GuestMem) : CicEnv :=
+  ((((CicEnv.empty.set 0 (.u64 0x400000000)).set 1 (.u64 750)).set 2 (.u64 750)).set 3
+    (.proof (.witness 0 [750, 750]))).set 4 (.mem m)
+
+theorem deposit {m m' : GuestMem} (load : m.load .b8 0x400000000 = some 500)
+    (store : m.store .b8 0x400000000 1250 = some m') :
+    evalCic 64 (vaultEnv m) cicVaultDepositExpr = .ok (.state 1250 m') ∧
+    evalLcnfFun 64 cicVaultDepositFun [0x400000000, 750, 750] m = .ok 1250 m' := by
+  have addr : (0x400000000 + Int64.toUInt64 0 : UInt64) = 0x400000000 := by decide
+  constructor
+  · simp [evalCic, cicVaultDepositExpr, vaultEnv, effMemAddr, addr, load, store,
+      evalPrimOp, evalJcc64, CicCmpOp.toJmpCond]
+  · rw [checkLinearToken_fun_sound_default cicVaultDepositFun (by decide)]
+    have fn : cicVaultDepositFun =
+        { name := "cic_vault_deposit",
+          params := [⟨0, .many⟩, ⟨1, .many⟩, ⟨2, .many⟩, ⟨3, .zero⟩, ⟨4, .one⟩],
+          body := lowerCicToLcnf
+            ((((CicCompileEnv.empty.set 3 .erased).set 2 (.scalar (.var 2))).set 1 (.scalar (.var 1))).set 0 (.scalar (.var 0)))
+            4 5 cicVaultDepositExpr } := rfl
+    rw [fn]
+    simp [evalLcnfImpFun, initImpFunEnv, initImpFunEnvAux, lowerCicToLcnf, lowerCicToLcnfWithPolicy,
+      lowerCont, cicVaultDepositExpr, allocJpParams, packJpArgs, LoweredVal.asScalar, LoweredVal.asSum, LoweredVal.asStateVal,
+      evalLcnfImp, evalImpArg, effMemAddr, addr, load, store, evalPrimOp, evalJcc64,
+      CicCmpOp.toJmpCond, CicCmpOp.toPrimOp, findImpJpWithTail, bindImpJpParams]
+
+#trjitt_verify_axioms vault_words
+#trjitt_verify_axioms deposit
+
+end X64Calls
+
+open X64Calls in
+/-- A closed x86-64 call of compiled add7 with argument 35. -/
+theorem nonvacuity_lcnf_x64_witness :
+    ∃ (prog : VerifiedProgram) (mem0 : GuestMem) (vm0 : VmState),
+      checkQttLinearFun nonVacLcnfAdd7Fun = true ∧
+      compileLcnfToSbpf nonVacLcnfAdd7Fun = .ok prog ∧
+      vm0.mem = mem0 ∧ mem0.load .b8 0x400000000 = some 500 ∧ vm0.cu = 100000 ∧
+      vm0.getReg 1 = 35 ∧ evalLcnfFun 16 nonVacLcnfAdd7Fun [35] mem0 = .ok 42 mem0 ∧
+      Returned prog vm0 42 mem0 := by
+  let vm := initial vaultInput 35 0 0
+  have hc : compileLcnfToSbpf nonVacLcnfAdd7Fun = .ok addProg := compiled_ok _ _
+  have ev : evalLcnfFun 16 nonVacLcnfAdd7Fun [35] vm.mem = .ok 42 vm.mem := rfl
+  refine ⟨addProg, vm.mem, vm, by decide, hc, rfl, vault_words.1, rfl, rfl, ev,
+    call hc (frameWords_eq_zero (by decide +kernel)) ev
+    add_front ⟨Nat.le_refl 11, rfl, rfl⟩ (initial_tx vaultInput 35 0 0 (by decide))
+    (initial_stack vaultInput 35 0 0) (by unfold vm; decide +kernel) (by unfold vm; decide +kernel) ?_⟩
+  intro i hi
+  have eq : i = 0 := by simp at hi; omega
+  subst i
+  rfl
+
+open X64Calls in
+/-- A closed x86-64 call of the typed vault program. Deposit 750 at cap 750.
+The same initial and final memories occur in CIC, LCNF and native readback. -/
+theorem nonvacuity_cic_vault_x64_witness :
+    ∃ (prog : VerifiedProgram) (mem0 mem1 : GuestMem) (vm0 : VmState),
+      CicHasType cicVaultDepositCtx (some 4) true cicVaultDepositExpr (.base (.data .stateU64)) ∧
+      cicVaultDepositFunRes = .ok cicVaultDepositFun ∧ checkQttLinearFun cicVaultDepositFun = true ∧
+      compileLcnfToSbpf cicVaultDepositFun = .ok prog ∧
+      vm0.mem = mem0 ∧ vm0.cu = 100000 ∧
+      vm0.getReg 1 = 0x400000000 ∧ vm0.getReg 2 = 750 ∧ vm0.getReg 3 = 750 ∧
+      mem0.load .b8 0x400000000 = some 500 ∧
+      evalCic 64 (vaultEnv mem0) cicVaultDepositExpr = .ok (.state 1250 mem1) ∧
+      evalLcnfFun 64 cicVaultDepositFun [0x400000000, 750, 750] mem0 = .ok 1250 mem1 ∧
+      Returned prog vm0 1250 mem1 ∧ mem1.load .b8 0x400000000 = some 1250 := by
+  have hc : compileLcnfToSbpf cicVaultDepositFun = .ok vaultProg := compiled_ok _ _
+  obtain ⟨load, store, final⟩ := vault_words
+  obtain ⟨cic, ev⟩ := deposit load store
+  refine ⟨vaultProg, vaultStart.mem, vaultEnd, vaultStart, cicVaultDepositExpr_hasType, rfl, by decide,
+    hc, rfl, rfl, rfl, rfl, rfl, load, cic, ev, ?_, final⟩
+  apply call hc (frameWords_eq_zero (by decide +kernel)) ev vault_front
+  · exact ⟨Nat.le_refl 11, rfl, rfl⟩
+  · exact initial_tx vaultInput 0x400000000 750 750 (by decide)
+  · exact initial_stack vaultInput 0x400000000 750 750
+  · decide +kernel
+  · decide +kernel
+  · intro i hi
+    simp only [List.length_cons, List.length_nil] at hi
+    match i with
+    | 0 => rfl
+    | 1 => rfl
+    | 2 => rfl
+
+#trjitt_verify_axioms nonvacuity_lcnf_x64_witness
+#trjitt_verify_axioms nonvacuity_cic_vault_x64_witness
 
 /-! ## 7. Direct Production C-ABI Entrypoint End-to-End Theorems (`CAbiExports` → `VerifiedTarget`) -/
 

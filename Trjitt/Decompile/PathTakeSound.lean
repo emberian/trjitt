@@ -50,15 +50,15 @@ theorem Need.side_holds {T : Array UInt64} {M N : Mem} {y b : Nat} {x : Option N
   have := w.toNat_lt
   rw [UInt64.lt_iff_toNat_lt, UInt64.lt_iff_toNat_lt, UInt64.lt_iff_toNat_lt, UInt64.lt_iff_toNat_lt, ← UInt64.toNat_inj, ← UInt64.toNat_inj]
   by_cases g : (w.toNat : Int) < v.toNat
-  · rw [if_pos g] at h1 h2; dsimp only at h1 h2
+  · rw [ite_eq_left g] at h1 h2; dsimp only at h1 h2
     have e := toNat_more (M := M) (N := N) (b := b) v (by omega) (by omega)
     omega
-  rw [if_neg g] at h1 h2
+  rw [ite_eq_right g] at h1 h2
   by_cases g' : (v.toNat : Int) < w.toNat
-  · rw [if_pos g'] at h1 h2; dsimp only at h1 h2
+  · rw [ite_eq_left g'] at h1 h2; dsimp only at h1 h2
     have e := toNat_more (M := M) (N := N) (b := b) v (by omega) (by omega)
     omega
-  · rw [if_neg g'] at h1 h2; dsimp only at h1 h2
+  · rw [ite_eq_right g'] at h1 h2; dsimp only at h1 h2
     have e := toNat_more (M := M) (N := N) (b := b) v (by omega) (by omega)
     omega
 
@@ -126,7 +126,7 @@ theorem Tied.push {h h' : TieSt} {s s' r r' : TSt} (H : Tied t M N T h s s') (hn
     · exact he
     · exact H.rel a
   · unfold TieSt.tie
-    rw [hd, getD_push, if_neg (by rw [H.size]; omega)]
+    rw [hd, getD_push, ite_eq_right (by rw [H.size]; omega)]
     exact H.const a ha
 
 theorem not_nil {h : TieSt} {l : List Nat} (hl : h.not l = []) : ∀ a ∈ l, h.tie a = .same := fun a ha => by
@@ -148,27 +148,27 @@ theorem tieBin_rel {h : TieSt} {s s' : TSt} (H : Tied t M N T h s s') (hC : ∀ 
     Need.side_holds h (H.final y (H.lt (by rw [hy]; simp))).symm (by unfold sideAt natAt; rw [H.final x (by rw [← H.size]; exact hl)])
   unfold tieBin at hN ⊢
   split at hN <;> rename_i g1
-  · rw [if_pos g1]
+  · rw [ite_eq_left g1]
     obtain ⟨k, hk, hi⟩ := any_some g1
     rw [kv hk, kv' hk, BinOp.idRight_eval hi, BinOp.idRight_eval hi]; exact H.rel a
-  rw [if_neg g1]
+  rw [ite_eq_right g1]
   split at hN <;> rename_i g2
-  · rw [if_pos g2]
+  · rw [ite_eq_left g2]
     obtain ⟨k, hk, hi⟩ := any_some g2
     rw [kv hk, kv' hk, BinOp.idLeft_eval hi, BinOp.idLeft_eval hi]; exact H.rel b
-  rw [if_neg g2]
+  rw [ite_eq_right g2]
   split at hN <;> rename_i ha hb
   · rw [H.same ha, H.same hb]; rfl
   · -- one that moves, on the left
     rw [H.moves ha, H.same hb]
     split at hN <;> rename_i g
-    · rw [if_pos g]
+    · rw [ite_eq_left g]
       rcases g with rfl | rfl
       · show s.v a + _ + s.v b = s.v a + s.v b + _; ac_rfl
       · show s.v a + _ - s.v b = s.v a - s.v b + _; rw [UInt64.sub_eq_add_neg, UInt64.sub_eq_add_neg]; ac_rfl
-    rw [if_neg g]
+    rw [ite_eq_right g]
     split at hN <;> rename_i g'
-    · rw [if_pos g']
+    · rw [ite_eq_left g']
       obtain ⟨c1, c2, c3⟩ := cmp ha hb g'.2 (hN _ (List.mem_singleton.mpr rfl))
       have c4 := not_congr c2
       rw [UInt64.not_lt, UInt64.not_lt] at c4
@@ -177,16 +177,16 @@ theorem tieBin_rel {h : TieSt} {s s' : TSt} (H : Tied t M N T h s s') (hC : ∀ 
       · show bit (s.v a + _ != s.v b) = bit (s.v a != s.v b); congr 1; rw [Bool.eq_iff_iff, bne_iff_ne, bne_iff_ne]; exact not_congr c3
       · show bit (decide (s.v a + _ < s.v b)) = bit (decide (s.v a < s.v b)); congr 1; rw [decide_eq_decide]; exact c1
       · show bit (decide (s.v a + _ ≤ s.v b)) = bit (decide (s.v a ≤ s.v b)); congr 1; rw [decide_eq_decide]; exact c4
-    · rw [if_neg g']; trivial
+    · rw [ite_eq_right g']; trivial
   · -- on the right
     rw [H.same ha, H.moves hb]
     split at hN <;> rename_i g
-    · rw [if_pos g]
+    · rw [ite_eq_left g]
       subst g
       show s.v a + (s.v b + _) = s.v a + s.v b + _; ac_rfl
-    rw [if_neg g]
+    rw [ite_eq_right g]
     split at hN <;> rename_i g'
-    · rw [if_pos g']
+    · rw [ite_eq_left g']
       obtain ⟨c1, c2, c3⟩ := cmp hb ha g'.2 (hN _ (List.mem_singleton.mpr rfl))
       have c4 := not_congr c1
       rw [UInt64.not_lt, UInt64.not_lt] at c4
@@ -195,24 +195,24 @@ theorem tieBin_rel {h : TieSt} {s s' : TSt} (H : Tied t M N T h s s') (hC : ∀ 
       · show bit (s.v a != s.v b + _) = bit (s.v a != s.v b); congr 1; rw [Bool.eq_iff_iff, bne_iff_ne, bne_iff_ne]; exact not_congr (by rw [eq_comm, c3, eq_comm])
       · show bit (decide (s.v a < s.v b + _)) = bit (decide (s.v a < s.v b)); congr 1; rw [decide_eq_decide]; exact c2
       · show bit (decide (s.v a ≤ s.v b + _)) = bit (decide (s.v a ≤ s.v b)); congr 1; rw [decide_eq_decide]; exact c4
-    · rw [if_neg g']; trivial
+    · rw [ite_eq_right g']; trivial
   · -- both
     split at hN <;> rename_i g
     rotate_left
-    · rw [if_neg g]; trivial
-    rw [if_pos g]
+    · rw [ite_eq_right g]; trivial
+    rw [ite_eq_left g]
     subst g
     rw [H.moves ha, H.moves hb]
     split at hN <;> rename_i g
-    · rw [if_pos g]
+    · rw [ite_eq_left g]
       subst g
       show s.v a + _ - (s.v b + _) = s.v a - s.v b
       generalize more M N _ = d
       rw [UInt64.sub_eq_add_neg, UInt64.sub_eq_add_neg, UInt64.neg_add, UInt64.sub_eq_add_neg, show s.v a + d + (-s.v b + -d) = s.v a + -s.v b + (d + -d) by ac_rfl,
         UInt64.add_right_neg, UInt64.add_zero]
-    rw [if_neg g]
+    rw [ite_eq_right g]
     split at hN <;> rename_i g'
-    · rw [if_pos g']
+    · rw [ite_eq_left g']
       have r1 := Need.range_holds (hN _ (List.mem_cons_self ..))
       have r2 := Need.range_holds (hN _ (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
       rw [← H.final a (H.lt (by rw [ha]; simp))] at r1
@@ -222,7 +222,7 @@ theorem tieBin_rel {h : TieSt} {s s' : TSt} (H : Tied t M N T h s s') (hC : ∀ 
       · show bit (s.v a + _ != s.v b + _) = bit (s.v a != s.v b); congr 1; rw [Bool.eq_iff_iff, bne_iff_ne, bne_iff_ne]; exact not_congr add_right_inj'
       · show bit (decide (s.v a + _ < s.v b + _)) = bit (decide (s.v a < s.v b)); congr 1; rw [decide_eq_decide, UInt64.lt_iff_toNat_lt, UInt64.lt_iff_toNat_lt]; omega
       · show bit (decide (s.v a + _ ≤ s.v b + _)) = bit (decide (s.v a ≤ s.v b)); congr 1; rw [decide_eq_decide, UInt64.le_iff_toNat_le, UInt64.le_iff_toNat_le]; omega
-    · rw [if_neg g']; trivial
+    · rw [ite_eq_right g']; trivial
   · trivial
 
 theorem tieStep_mono {h : TieSt} {o : FissionOp} : ((tieStep t ws h o).bad = [] → h.bad = []) ∧ ∀ n ∈ h.needs, n ∈ (tieStep t ws h o).needs := by
@@ -230,7 +230,7 @@ theorem tieStep_mono {h : TieSt} {o : FissionOp} : ((tieStep t ws h o).bad = [] 
 
 theorem tieRun_mono : ∀ (l : List FissionOp) (h : TieSt), ((l.foldl (tieStep t ws) h).bad = [] → h.bad = []) ∧ ∀ n ∈ h.needs, n ∈ (l.foldl (tieStep t ws) h).needs
   | [], _ => ⟨id, fun _ => id⟩
-  | o :: l, h => ⟨fun e => tieStep_mono.1 ((tieRun_mono l _).1 e), fun n hn => (tieRun_mono l _).2 n (tieStep_mono.2 n hn)⟩
+  | _ :: l, _ => ⟨fun e => tieStep_mono.1 ((tieRun_mono l _).1 e), fun n hn => (tieRun_mono l _).2 n (tieStep_mono.2 n hn)⟩
 
 theorem sum_perm {a b : List Nat} (h : a.Perm b) (f : Nat → Int) : (a.map f).sum = (b.map f).sum := by
   induction h with
@@ -250,7 +250,7 @@ theorem tieStep_tied {h : TieSt} {s s' r : TSt} {o : FissionOp} (H : Tied t M N 
     (hn : t.consts.size ≤ s.vals.size) (hb : (tieStep t ws h o).bad = []) (hN : ∀ n ∈ (tieStep t ws h o).needs, n.Holds T M N) (hR : ReadsOk ws M N s o)
     (ht : tstep Ps t M s o = some r) (hT : T.getD s.vals.size 0 = r.vals.getD s.vals.size 0) :
     ∃ r', tstep Ps t N s' o = some r' ∧ Tied t M N T (tieStep t ws h o) r r' := by
-  have last : ∀ x : UInt64, r.vals = s.vals.push x → T.getD s.vals.size 0 = x := fun x hx => by rw [hT, hx, getD_push, if_pos rfl]
+  have last : ∀ x : UInt64, r.vals = s.vals.push x → T.getD s.vals.size 0 = x := fun x hx => by rw [hT, hx, getD_push, ite_eq_left rfl]
   have plain : ∀ {h' : TieSt} {e : Tie} {x y : UInt64}, h'.ties = h.ties.push e → h'.la = h.la → h'.lb = h.lb → h'.marks = h.marks → r = s.push x → e.Rel M N x y →
       Tied t M N T h' r (s'.push y) := fun {h' e x y} e1 e2 e3 e4 e5 he => by
     subst e5
@@ -336,7 +336,7 @@ theorem tieStep_tied {h : TieSt} {s s' r : TSt} {o : FissionOp} (H : Tied t M N 
     cases ht
     simp only [tieStep] at hb hN ⊢
     split at hb <;> rename_i hp
-    · rw [if_pos hp]
+    · rw [ite_eq_left hp]
       refine ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl ?_⟩
       have hs : moreSum M N h.la = moreSum M N h.lb := by
         have := sum_perm (List.isPerm_iff.mp hp) (moreInt M N)
@@ -361,11 +361,11 @@ theorem tieStep_tied {h : TieSt} {s s' r : TSt} {o : FissionOp} (H : Tied t M N 
     · rename_i hg
       cases ht
       split at hb <;> rename_i ha
-      · rw [H.same ha, if_pos hg]; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
+      · rw [H.same ha, ite_eq_left hg]; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
       · rw [ha] at hN
         have := side0 ha (hN _ (List.mem_cons_self ..))
         have : (s'.v a != 0) = (s.v a != 0) := by rw [Bool.eq_iff_iff, bne_iff_ne, bne_iff_ne]; exact not_congr this
-        rw [this, if_pos hg]; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
+        rw [this, ite_eq_left hg]; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
       · cases hb
     · cases ht
   | store w a at' =>
@@ -378,7 +378,7 @@ theorem tieStep_tied {h : TieSt} {s s' r : TSt} {o : FissionOp} (H : Tied t M N 
     split at hb <;> rename_i ha
     · rw [H.same ha, H.stores]; rfl
     · split at hb <;> rename_i g
-      · rw [if_pos g, H.moves ha, H.stores]; rfl
+      · rw [ite_eq_left g, H.moves ha, H.stores]; rfl
       · cases hb
     · cases hb
   | storex w a b at' =>
@@ -393,7 +393,7 @@ theorem tieStep_tied {h : TieSt} {s s' r : TSt} {o : FissionOp} (H : Tied t M N 
     split at hb <;> rename_i ha
     · rw [H.same ha, H.stores]; rfl
     · split at hb <;> rename_i g
-      · rw [if_pos g, H.moves ha, H.stores]; rfl
+      · rw [ite_eq_left g, H.moves ha, H.stores]; rfl
       · cases hb
     · cases hb
   | out a slot =>
@@ -413,15 +413,15 @@ theorem tieStep_tied {h : TieSt} {s s' r : TSt} {o : FissionOp} (H : Tied t M N 
     · rename_i Q _
       generalize (if Q.p.version = .v3 then (0 : UInt64) else Q.roVaddr) = base at ht ⊢
       by_cases hx : base ≤ s.v a ∧ (s.v a - base).toNat + w.bytes.toNat ≤ Q.ro.size
-      · rw [if_pos hx] at ht ⊢; cases ht; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
-      · rw [if_neg hx] at ht; cases ht
+      · rw [ite_eq_left hx] at ht ⊢; cases ht; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
+      · rw [ite_eq_right hx] at ht; cases ht
   | range a b k =>
     simp only [tstep] at ht ⊢
     simp only [tieStep] at hb
     have hs := not_nil (List.append_eq_nil_iff.mp hb).1
     rw [H.same (hs a (by simp)), H.same (hs b (by simp)), H.same (hs k (by simp))]
     split at ht
-    · rename_i g; rw [if_pos g]; cases ht; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
+    · rename_i g; rw [ite_eq_left g]; cases ht; exact ⟨_, rfl, plain (e := .same) rfl rfl rfl rfl rfl rfl⟩
     · cases ht
   | loadx w at' b =>
     cases ht
@@ -494,21 +494,30 @@ theorem rangeOf_value {Ps : Array Prog} {t : FissionTape} {M : Mem} {fin s : TSt
     rw [b0.v (by omega)]; exact hg
   · cases d2
 
+/-- Every read starts at the first byte of the window plus the unsigned distance
+    checked by RANGE. The displacement may wrap, but the address in the account cannot. -/
+theorem windowIn_offset {at' w : Nat} {lo n v : UInt64} (h : windowIn at' w (some (lo, n)) = true) (hv : v - lo ≤ n) :
+    atx at' v = atx at' lo + (v - lo).toNat := by
+  have h := of_decide_eq_true h
+  have hv := UInt64.le_iff_toNat_le.mp hv
+  have e : (at' % 2 ^ 24).toUInt64 + v = ((at' % 2 ^ 24).toUInt64 + lo) + (v - lo) := by
+    generalize (at' % 2 ^ 24).toUInt64 = x
+    rw [UInt64.sub_eq_add_neg, show x + lo + (v + -lo) = x + v + (lo + -lo) by ac_rfl, UInt64.add_right_neg, UInt64.add_zero]
+  unfold atx
+  rw [e, UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), Nat.add_assoc]
+
 /-- A window that stays in its account. -/
 theorem windowIn_atx {at' w : Nat} {lo n v : UInt64} (h : windowIn at' w (some (lo, n)) = true) (hv : v - lo ≤ n) :
     at' / 2 ^ 24 * 2 ^ 24 ≤ atx at' v ∧ atx at' v + w ≤ at' / 2 ^ 24 * 2 ^ 24 + 2 ^ 24 := by
-  have h := of_decide_eq_true h
-  have g : windowApart (at' / 2 ^ 24 * 2 ^ 24 + 2 ^ 24) (at' / 2 ^ 24 * 2 ^ 24 + 2 ^ 65) at' w (some (lo, n)) = true := by
-    simp only [windowApart, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
-    omega
-  have g := windowApart_atx g hv
-  have hlt := ((at' % 2 ^ 24).toUInt64 + v).toNat_lt
-  unfold atx at g ⊢
+  rw [windowIn_offset h hv]
+  have := UInt64.le_iff_toNat_le.mp hv
+  have := of_decide_eq_true h
+  unfold atx
   omega
 
 /-- **What a host compares**: the accounts `M` that the path ran on, the values `T` of that run, and the accounts `N` as they are now. -/
 structure Agrees (F : Footprint) (T : Array UInt64) (M N : Mem) : Prop where
-  reads : ∀ r ∈ F.reads, ∀ i, i < r.2.bytes.toNat → N (r.1 + i) = M (r.1 + i)
+  reads : ∀ r ∈ F.reads, ∀ i, i < r.2 → N (r.1 + i) = M (r.1 + i)
   whole : ∀ u ∈ F.whole, ∀ i, i < 2 ^ 24 → N (u * 2 ^ 24 + i) = M (u * 2 ^ 24 + i)
   /-- Of a word that moves there is as much more or less as every need leaves room for. -/
   needs : ∀ n ∈ F.needs, (n.room T).1 ≤ moreInt M N n.word ∧ moreInt M N n.word ≤ (n.room T).2
@@ -529,9 +538,9 @@ theorem take_sound {Ps : Array Prog} {t : FissionTape} {F : Footprint} {M N : Me
     obtain ⟨fin', e1, H⟩ := tiePass_tied (N := N) hr hw.2 A3 fun i hi s b0 => by
       have hm : t.ops[i]! ∈ t.ops.toList := by rw [getElem!_pos t.ops i hi]; simp
       have hin := List.all_eq_true.mp hw.1 i (List.mem_range.mpr hi)
-      generalize t.ops[i]! = o at hm hin
+      generalize hop : t.ops[i]! = o at hm hin
       cases o with
-      | load w a => exact fun g => readM_congr fun k hk => A1 (a, w) (List.mem_filterMap.mpr ⟨_, hm, by simp only [if_neg g]⟩) k hk
+      | load w a => exact fun g => readM_congr fun k hk => A1 (a, w.bytes.toNat) (List.mem_append_left _ (List.mem_filterMap.mpr ⟨_, hm, by simp only [ite_eq_right g]⟩)) k hk
       | loadx w at' b =>
         refine readM_congr fun k hk => ?_
         dsimp only at hin
@@ -540,9 +549,21 @@ theorem take_sound {Ps : Array Prog} {t : FissionTape} {F : Footprint} {M N : Me
         | some r =>
           obtain ⟨lo, n⟩ := r
           rw [hR] at hin
-          have := windowIn_atx hin (rangeOf_value hr (by omega) b0 hR)
-          have := A2 (at' / 2 ^ 24) (List.mem_filterMap.mpr ⟨_, hm, rfl⟩) (atx at' (s.v b) + k - at' / 2 ^ 24 * 2 ^ 24) (by omega)
-          rwa [show at' / 2 ^ 24 * 2 ^ 24 + (atx at' (s.v b) + k - at' / 2 ^ 24 * 2 ^ 24) = atx at' (s.v b) + k by omega] at this
+          have hv := rangeOf_value hr (by omega) b0 hR
+          have dep : windowDep at' w.bytes.toNat (some (lo, n)) ∈ windowDeps t := by
+            refine List.mem_filterMap.mpr ⟨i, List.mem_range.mpr hi, ?_⟩
+            simp only [hop, hR]
+          simp only [windowDep] at dep
+          split at dep
+          · have hread : (atx at' lo, n.toNat + w.bytes.toNat) ∈ (windowDeps t).filterMap Sum.getRight? :=
+              List.mem_filterMap.mpr ⟨_, dep, rfl⟩
+            rw [windowIn_offset hin hv, Nat.add_assoc]
+            have := UInt64.le_iff_toNat_le.mp hv
+            exact A1 _ (List.mem_append_right _ hread) _ (by dsimp only; omega)
+          · have hu : at' / 2 ^ 24 ∈ (windowDeps t).filterMap Sum.getLeft? := List.mem_filterMap.mpr ⟨_, dep, rfl⟩
+            have := windowIn_atx hin hv
+            have := A2 _ hu (atx at' (s.v b) + k - at' / 2 ^ 24 * 2 ^ 24) (by omega)
+            rwa [show at' / 2 ^ 24 * 2 ^ 24 + (atx at' (s.v b) + k - at' / 2 ^ 24 * 2 ^ 24) = atx at' (s.v b) + k by omega] at this
       | _ => trivial
     unfold evalTape
     rw [e1, Option.map_some, H.units, H.stores]

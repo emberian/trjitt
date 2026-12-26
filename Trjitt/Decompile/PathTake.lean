@@ -157,9 +157,9 @@ def movers (t : FissionTape) : Nat → Std.HashSet Nat → Std.HashSet Nat
 
 /-- What a tape reads. -/
 structure Footprint where
-  /-- Loads at fixed places, but not those of words that move. -/
-  reads : List (Nat × MemWidth)
-  /-- Accounts that are read through a window. -/
+  /-- (Address, byte count) for fixed reads and bounded windows. -/
+  reads : List (Nat × Nat)
+  /-- Accounts with a window that cannot be represented by a compact read. -/
   whole : List Nat
   /-- The words that move. -/
   moves : List Nat
@@ -174,19 +174,39 @@ def windowsIn (t : FissionTape) : Bool :=
     | .loadx w at' b => windowIn at' w.bytes.toNat (rangeOf t i b)
     | _ => true
 
+/-- Maximum length of one window read on the wire (also checked by `fx_foot_new`). -/
+def maxWindowSpanBytes : Nat := 4096
+
+/-- RANGE supplies a lower displacement and the distance to the inclusive upper bound.
+    The lower displacement can be negative, encoded modulo 2^64. Use the same addition as
+    `atx`. Once `windowsIn` holds the interval from this first byte cannot wrap.
+    Lamports are compared as one word and cannot share a read with data. -/
+def windowDep (at' w : Nat) : Option (UInt64 × UInt64) → Nat ⊕ (Nat × Nat)
+  | some (lo, n) =>
+    let off := ((at' % 2 ^ 24).toUInt64 + lo).toNat
+    let len := n.toNat + w
+    if (off = 0 ∧ len ≤ 8) ∨ (8 ≤ off ∧ len ≤ maxWindowSpanBytes) then .inr (atx at' lo, len) else .inl (at' / 2 ^ 24)
+  | none => .inl (at' / 2 ^ 24)
+
+/-- Each indexed load contributes exactly one dependency, a span or its whole account. -/
+def windowDeps (t : FissionTape) : List (Nat ⊕ (Nat × Nat)) :=
+  (List.range t.ops.size).filterMap fun i => match t.ops[i]! with
+    | .loadx w at' b => some (windowDep at' w.bytes.toNat (rangeOf t i b))
+    | _ => none
+
 /-- **What the tape reads**; `none` if a window may leave its account. -/
 def footprint (t : FissionTape) : Option Footprint :=
   -- of an account: its lamports or its data, and not both
   let ws := movers t 16 (t.ops.foldl (fun s o => match o with | .load .b8 a => if a / 2 ^ 24 < 126 ∧ (a % 2 ^ 24 = 0 ∨ 8 ≤ a % 2 ^ 24) then s.insert a else s | _ => s) {})
   let h := tiePass t ws
   if windowsIn t && h.bad.isEmpty then
+    let deps := windowDeps t
+    let fixed := t.ops.toList.filterMap fun o => match o with
+      | .load w a => if w = .b8 ∧ ws.contains a = true then none else some (a, w.bytes.toNat)
+      | _ => none
     some {
-      reads := t.ops.toList.filterMap fun o => match o with
-        | .load w a => if w = .b8 ∧ ws.contains a = true then none else some (a, w)
-        | _ => none
-      whole := t.ops.toList.filterMap fun o => match o with
-        | .loadx _ at' _ => some (at' / 2 ^ 24)
-        | _ => none
+      reads := fixed ++ deps.filterMap Sum.getRight?
+      whole := deps.filterMap Sum.getLeft?
       moves := ws.toList
       needs := h.needs
       marks := h.marks }
@@ -195,7 +215,7 @@ def footprint (t : FissionTape) : Option Footprint :=
 /-! ## For the C interface -/
 
 /-- What `certifyWords` says of the certificate. When it is accepted, 0 if no footprint can be given, or 1 and how many reads, accounts read as wholes, words that move, needs and
-stores there are; then the reads as (address, width); the accounts; the words; the needs as (the word, value `y`, 0 for a range, 1 for a side of 0, 2 + `x` for one of value `x`);
+stores there are; then the reads as (address, byte count); the accounts; the words; the needs as (the word, value `y`, 0 for a range, 1 for a side of 0, 2 + `x` for one of value `x`);
 and for every store of the tape, in its order, 0 or 1 + the word it moves with. -/
 def footprintWords (Ps : Array Prog) (w : ByteArray) : ByteArray :=
   let ok := certifyWords Ps w
@@ -206,7 +226,7 @@ def footprintWords (Ps : Array Prog) (w : ByteArray) : ByteArray :=
         let whole := F.whole.eraseDups
         let put (b : ByteArray) (l : List Nat) := l.foldl (fun b v => b ++ le64 v.toUInt64) b
         let b := put .empty [1, F.reads.length, whole.length, F.moves.length, F.needs.length, F.marks.length]
-        let b := F.reads.foldl (fun b r => put b [r.1, r.2.bytes.toNat]) b
+        let b := F.reads.foldl (fun b r => put b [r.1, r.2]) b
         let b := put (put b whole) F.moves
         let b := F.needs.foldl (fun b n => match n with
           | .range y k => put b [k, y, 0]

@@ -4,7 +4,7 @@
  * Results that wait (`trjitt_path_run_receipt`, `trjitt_path_take`) against execution in full.
  *
  *   path_take_conformance ELF_DIR ROUNDS FIXTURE.bin...
- *   path_take_conformance --self-test      (made-up receipts only; needs nothing)
+ *   path_take_conformance --self-test      (synthetic receipts and recorded paths, no fixtures)
  *
  * The path of each captured transaction is recorded. In every round it leaves a receipt on the captured accounts, which must not change. Then something
  * happens to the accounts: bytes of their data, lamports, token amounts, and words that the receipt says are only moved, up or down. The receipt is taken on
@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include "../sim/pool_fission_internal.h"
 #include "lean_svm_jit.h"
+#include "sim_test_util.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -33,7 +34,6 @@
 #define MAX_AC TRJITT_SIM_MAX_TX_ACCOUNTS
 static uint64_t rs = 1ULL;
 static uint64_t rnd(void) { uint64_t z = (rs += 0x9E3779B97F4A7C15ULL); z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; return z ^ (z >> 31); }
-static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
 
 typedef struct Prog { uint8_t key[32]; TrjittSimProgram *p; } Prog;
 static Prog progs[512];
@@ -347,8 +347,166 @@ static int test_take_chunks_synthetic(void) {
     return 0;
 }
 
+/* Feed untrusted lengths directly to the word decoder. The path allocator
+ * normally returns zeroed memory lasting until the store is freed. */
+typedef struct FootArena { uint64_t words[256]; size_t used; } FootArena;
+static void *foot_alloc(void *arg, size_t n) {
+    FootArena *a = arg;
+    const size_t at = a->used;
+    a->used += (n + 7U) / 8U;
+    assert(a->used <= sizeof(a->words) / sizeof(a->words[0]));
+    return a->words + at;
+}
+
+static void test_window_decoder(void) {
+    const FxLog log = { .words = FX_LOG_AT / 8U };
+    const FxTapeX x = { .log = &log };
+    const uint64_t len[FX_SLOTS] = { 0x1000000ULL }, fixed[2] = { 0ULL, 0ULL };
+    const uint64_t bad[][2] = {
+        { 8U, 0U }, { 8U, 4097U }, { 8U, UINT64_MAX }, { 8U, (1ULL << 32) + 8U },
+        { 0xFFFFFFU, 2U }, { 7U, 2U }, { FX_AT(FX_SLOTS, 0U), 1U }
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FootArena a = { 0 };
+        const uint64_t w[] = { 1, 1, 0, 0, 0, 0, bad[i][0], bad[i][1] };
+        assert(!fx_foot_new(w, 8U, &x, len, fixed, foot_alloc, &a));
+    }
+    FootArena a = { 0 };
+    const uint64_t edges[] = { 1, 2, 0, 0, 0, 0, 7, 1, 0xFFF000, 4096 };
+    const FxFoot *f = fx_foot_new(edges, 10U, &x, len, fixed, foot_alloc, &a);
+    assert(f && f->n_read == 2U && f->read[0].off == 0U && f->read[0].len == 8U && f->read[1].len == 4096U);
+    /* Each input fits the limit, but the merged read needs a larger receipt. */
+    uint64_t words[6 + 2 * 16] = { 1, 16 };
+    for (size_t i = 0; i < 16U; i++) {
+        words[6 + 2 * i] = 8U + 4096U * i;
+        words[7 + 2 * i] = 4096U;
+    }
+    FootArena large = { 0 };
+    f = fx_foot_new(words, 38U, &x, len, fixed, foot_alloc, &large);
+    assert(f && f->n_read == 1U && f->read_bytes == 65536U && f->read[0].len == 65536U);
+    uint64_t buf[8192 + 64] = { 0 }, left[2] = { 0 };
+    TrjittPathReceipt *r = (TrjittPathReceipt *)(void *)buf;
+    static const uint8_t data[65536 + 8] = { 0 }, owner[32] = { 0 };
+    const FxSlots slots = { .at = { data } };
+    const TrjittPathAccount ac = { .owner = owner, .data_len = 65536U };
+    assert(!fx_receipt(f, &log, left, &slots, &ac, 1U, NULL, r, 65536U) && !r->size);
+    assert(fx_receipt(f, &log, left, &slots, &ac, 1U, NULL, r, sizeof(buf)));
+    assert(r->size > 65536U && r->whole[0] == 0ULL && r->whole[1] == 0ULL);
+    puts("[path_take_chunks] footprint decoder and receipt capacity PASS");
+}
+
+/* Record an actual RANGE/LOADX. The two fixed stores bound the window on
+ * either side. Recording at index 1 gives a negative lower displacement. */
+static void test_recorded_window(uint32_t span) {
+    const uint32_t len = span == 32U ? 4096U : 8192U;
+    const uint32_t end = 64U + span;
+    const uint8_t code[] = {
+        I(0x71, 3, 1, 96, 0),          /* first account's data[0] */
+        I(0x57, 3, 0, 0, 3),
+        I(0x67, 3, 0, 0, 3),
+        I(0x0f, 3, 1, 0, 0),
+        I(0x79, 4, 3, 96 + 64, 0),     /* data[64 + 8 * (data[0] & 3)] */
+        I(0x7b, 1, 4, 96 + 56, 0),
+        I(0x7b, 1, 4, 96 + end, 0),
+        I(0xb7, 0, 0, 0, 0),
+        I(0x95, 0, 0, 0, 0),
+    };
+    size_t elf_len;
+    uint8_t *elf = build_v3_elf(code, sizeof(code), &elf_len);
+    TrjittSimProgramStore *programs = trjitt_sim_program_store_new();
+    TrjittSimProgram *program = NULL;
+    assert(trjitt_sim_program_store_get(programs, elf, elf_len, LEAN_SVM_MODE_QUICK, &program) == 0);
+    free(elf);
+    const Key payer = key_fill(0x41), state = key_fill(0x42), prog = key_fill(0x43);
+    TIx ix = { .prog = prog };
+    ix_acct(&ix, state, KF_W);
+    TTx t;
+    compile_tx(&t, payer, &ix, 1U);
+    t.tx.host_rules = TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE;
+    t.tx.heap_bytes = 32768U;
+    t.tx.cu_limit = 200000U;
+    uint8_t data[8192] = { 1U }, expected[8192];
+    for (uint32_t i = 0U; i < 4U; i++) wr64(data + 64U + 8U * i, 1000ULL + i);
+    TrjittSimSnapshot *snap = trjitt_sim_snapshot_new(1000U, 1150U);
+    add_acct(snap, payer, SYSTEM_ID, 1000000000ULL, NULL, 0U);
+    add_acct(snap, state, prog, 1000000000ULL, data, len);
+    assert(trjitt_sim_snapshot_add_program_ref(snap, prog.b, program) == 0);
+    assert(trjitt_sim_snapshot_seal(snap) == 0);
+    TrjittSimClock clock;
+    assert(trjitt_sim_snapshot_get_clock(snap, &clock) == 0);
+    TrjittSimAccountView view[3];
+    TrjittPathAccount ac[3];
+    for (uint32_t a = 0U; a < 3U; a++) {
+        assert(trjitt_sim_snapshot_get_account(snap, t.keys[a], &view[a]) == 0);
+        ac[a] = (TrjittPathAccount){ .lamports = &view[a].lamports, .data = a == 1U ? data : NULL, .owner = view[a].owner,
+                                     .data_len = view[a].data_len, .program = a == 2U ? program : NULL, .executable = view[a].executable };
+    }
+    TrjittSimOptions opt = { .replace_recent_blockhash = 1U, .lamports_per_signature = UINT64_MAX };
+    TrjittPathStore *ps = trjitt_path_store_new(&opt, 0U, 4U);
+    const int64_t id = trjitt_path_record(ps, snap, &t.tx, ac);
+    if (id < 0) fprintf(stderr, "recording window of %u bytes failed: %" PRId64 "\n", span, id);
+    assert(id >= 0);
+    trjitt_path_publish(ps, (uint32_t)id, 0U);
+    TrjittPathStats stats;
+    trjitt_path_stats(ps, &stats);
+    assert(stats.windows == 1U);
+    uint64_t buf[8192];
+    TrjittPathReceipt *r = (TrjittPathReceipt *)(void *)buf;
+    assert(trjitt_path_run_receipt(ps, &t.tx, ac, &clock, r, sizeof(buf)) == 1);
+    assert(r->out.err.kind == TRJITT_SIM_OK);
+    const uint32_t size = r->size;
+    assert(!trjitt_path_run_receipt(ps, &t.tx, ac, &clock, r, size - 1U));
+    const uint64_t same[2] = { 5ULL, 0ULL };  /* only state (1) changes, program (2) is always whole */
+    /* For 32 bytes, 320 is in chunk 5. Both 72 and 104 are in chunk 1,
+     * but only 72 is in the read. Check both endpoints and untouched bytes too. */
+    const uint32_t changes[] = { 320U, 72U, 104U, 16U, 64U, end - 1U, end, end + 256U };
+    for (uint32_t i = 0U; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        const uint32_t off = changes[i];
+        for (int chunks = 0; chunks <= 1; chunks++) {
+            memcpy(data, view[1].data, len);
+            assert(trjitt_path_run_receipt(ps, &t.tx, ac, &clock, r, size) == 1);
+            assert(r->whole[0] == (span <= 4096U ? 4ULL : 6ULL) && r->whole[1] == 0ULL);
+            if (span <= 4096U) {
+                const TrjittPathBytes *re = (const TrjittPathBytes *)(const void *)((const uint8_t *)r + r->read);
+                uint32_t found = 0U;
+                for (uint32_t j = 0U; j < r->n_read; j++) if (re[j].account == 1U && re[j].offset == 64U && re[j].len == span) found++;
+                assert(found == 1U);
+            }
+            data[off] ^= 1U;
+            memcpy(expected, data, len);
+            const int stands = span <= 4096U && (off < 64U || off >= end);
+            if (stands) {
+                TrjittPathAccount sequential[3] = { ac[0], ac[1], ac[2] };
+                sequential[1].data = expected;
+                TrjittPathOutcome out;
+                assert(trjitt_path_run(ps, &t.tx, sequential, &clock, &out) == 1);
+                assert(out.err.kind == TRJITT_SIM_OK && out.units_consumed == r->out.units_consumed);
+                assert(rd64(expected + 56U) == 1001ULL && rd64(expected + end) == 1001ULL);
+            }
+            const uint64_t dirty[3] = { 0ULL, 1ULL << (off >> trjitt_path_chunk_shift(len)), 0ULL };
+            uint32_t why = UINT32_MAX;
+            const int ok = chunks ? trjitt_path_take_chunks(r, same, dirty, ac, NULL, NULL, &why)
+                                  : trjitt_path_take(r, same, ac, NULL, NULL, &why);
+            assert(ok == stands && (ok ? r->size == 0U : why == 1U && r->size == size));
+            assert(memcmp(data, expected, len) == 0);
+        }
+    }
+    trjitt_path_store_free(ps);
+    trjitt_sim_snapshot_free(snap);
+    trjitt_sim_program_release(program);
+    trjitt_sim_program_store_free(programs);
+    printf("[path_take_chunks] recorded %u-byte LOADX window PASS\n", span);
+}
+
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) return test_take_chunks_synthetic();
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
+        if (test_take_chunks_synthetic() != 0) return 1;
+        test_window_decoder();
+        test_recorded_window(32U);
+        test_recorded_window(4096U);
+        test_recorded_window(4097U);
+        return 0;
+    }
     if (argc < 4) { fprintf(stderr, "usage: path_take_conformance ELF_DIR ROUNDS FIXTURE.bin... | path_take_conformance --self-test\n"); return 2; }
     if (test_take_chunks_synthetic() != 0) return 1;
     const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10);

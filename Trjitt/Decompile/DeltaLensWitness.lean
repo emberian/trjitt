@@ -51,12 +51,10 @@ theorem footprint_one {t : FissionTape} {a : Nat} {h : TieSt}
     (hs : t.ops.foldl (fun s o => match o with | .load .b8 a => if a / 2 ^ 24 < 126 ∧ (a % 2 ^ 24 = 0 ∨ 8 ≤ a % 2 ^ 24) then s.insert a else s | _ => s) ({} : Std.HashSet Nat) = ({} : Std.HashSet Nat).insert a)
     (hp : t.ops.toList.foldl (tieStepP t fun x => a == x) (.start t) = h) (hb : h.bad = []) (hw : windowsIn t = true) :
     footprint t = some {
-      reads := t.ops.toList.filterMap fun o => match o with
-        | .load w x => if w = .b8 ∧ (a == x) = true then none else some (x, w)
-        | _ => none
-      whole := t.ops.toList.filterMap fun o => match o with
-        | .loadx _ at' _ => some (at' / 2 ^ 24)
-        | _ => none
+      reads := (t.ops.toList.filterMap fun o => match o with
+        | .load w x => if w = .b8 ∧ (a == x) = true then none else some (x, w.bytes.toNat)
+        | _ => none) ++ (windowDeps t).filterMap Sum.getRight?
+      whole := (windowDeps t).filterMap Sum.getLeft?
       moves := [a], needs := h.needs, marks := h.marks } := by
   have hc : ∀ x, (({} : Std.HashSet Nat).insert a).contains x = (a == x) := fun x => by rw [Std.HashSet.contains_insert, Std.HashSet.contains_empty, Bool.or_false]
   have ht : tiePass t (({} : Std.HashSet Nat).insert a) = h := by
@@ -97,8 +95,8 @@ def burn : FissionTape := tape 5 77 128 #[.bin .ltu 5 0, .guard 6 false, .bin .s
 /-- 7 are added, and the sum is not less than 7. -/
 def mint : FissionTape := tape 7 88 192 #[.bin .add 5 0, .bin .ltu 6 0, .guard 7 false, .store .b8 6 supplyAt]
 
-def footBurn : Footprint := { reads := [(53, .b1), (slotAt 128, .b4)], whole := [], moves := [supplyAt], needs := [.side 5 (some 0) supplyAt], marks := [none, some supplyAt] }
-def footMint : Footprint := { reads := [(53, .b1), (slotAt 192, .b4)], whole := [], moves := [supplyAt], needs := [.side 6 (some 0) supplyAt], marks := [none, some supplyAt] }
+def footBurn : Footprint := { reads := [(53, 1), (slotAt 128, 4)], whole := [], moves := [supplyAt], needs := [.side 5 (some 0) supplyAt], marks := [none, some supplyAt] }
+def footMint : Footprint := { reads := [(53, 1), (slotAt 192, 4)], whole := [], moves := [supplyAt], needs := [.side 6 (some 0) supplyAt], marks := [none, some supplyAt] }
 
 theorem burn_foot : footprint burn = some footBurn := by
   rw [footprint_one (a := supplyAt) (t := burn) rfl rfl (by decide +kernel) (by decide +kernel)]
@@ -200,7 +198,22 @@ theorem move_boundaries :
   rw [← extractDeltaLens_eq_fast, ← clean_eq_fast]
   decide +kernel
 
+/-- Window starts use the tape's modular displacements. Only a read starting at
+    byte zero may touch lamports. The span limit includes the last load's width. -/
+theorem window_boundaries :
+    windowDep (slotAt 72) 8 (some (0 - 8, 24)) = .inr (slotAt 64, 32) ∧
+    windowDep (slotAt 0) 8 (some (16, 4088)) = .inr (slotAt 16, 4096) ∧
+    windowDep (slotAt 0) 8 (some (16, 4089)) = .inl 1 ∧
+    windowDep 0 4 (some (0, 4)) = .inr (0, 8) ∧
+    windowDep 0 1 (some (1, 0)) = .inl 0 ∧
+    windowDep 0 8 (some (0, 1)) = .inl 0 ∧
+    windowsIn { consts := #[], ops := #[.loadx .b8 8 0], calls := #[], ros := #[] } = false ∧
+    windowIn (2 ^ 24 - 8) 8 (some (0, 1)) = false := by
+  decide +kernel
+
 end Witness
+
+#trjitt_verify_axioms Witness.window_boundaries
 
 #trjitt_verify_axioms Witness.move_boundaries
 

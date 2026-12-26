@@ -51,16 +51,19 @@ static uint16_t value_of(Build *b, uint32_t v) {
 }
 
 const FxFoot *fx_foot_new(const uint64_t *w, uint64_t n, const FxTapeX *x, const uint64_t len[FX_SLOTS], const uint64_t fixed[2], void *(*take)(void *user, size_t n), void *user) {
-    if (!w || n < 6U || w[0] != 1ULL) return NULL;
+    /* Bound the count arithmetic and allocations before decoding the sections. */
+    if (!w || n < 6U || n > UINT32_MAX || n > SIZE_MAX / 16U || w[0] != 1ULL) return NULL;
     for (uint32_t i = 1U; i < 6U; i++) if (w[i] > n) return NULL;
     const uint64_t n_read = w[1], n_whole = w[2], n_move = w[3], n_need = w[4], n_mark = w[5];
     if (6ULL + 2ULL * n_read + n_whole + n_move + 3ULL * n_need + n_mark != n || n_move > 4096ULL) return NULL;
     const uint64_t *const whole = w + 6U + 2U * n_read, *const move = whole + n_whole, *const need = move + n_move, *const mark = need + 3U * n_need;
     const FxLog *const log = x->log;
     FxFoot *f = (FxFoot *)take(user, sizeof(*f)), *done = NULL;
-    uint64_t *s = (uint64_t *)malloc((size_t)(n_read + n_move + 1U) * 16U);
+    /* Each move can become at most one read. Merging can only decrease the count. */
+    const size_t read_cap = (size_t)(n_read + n_move + 1U);
+    uint64_t *s = (uint64_t *)malloc(read_cap * 16U);
     Build b = { x, (FxFootOp *)malloc(FX_FOOT_OPS * sizeof(FxFootOp)), 0U, (uint16_t *)calloc((size_t)x->n_consts + x->n_ops + 1U, 2U), (uint32_t *)calloc((size_t)x->n_consts + x->n_ops + 1U, 4U) };
-    FxFootRead *read = (FxFootRead *)take(user, (size_t)(n_read + n_move + 1U) * sizeof(*read));
+    FxFootRead *read = (FxFootRead *)take(user, read_cap * sizeof(*read));
     FxFootMove *mv = (FxFootMove *)take(user, (size_t)(n_move + 1U) * sizeof(*mv));
     FxFootNeed *nd = (FxFootNeed *)take(user, (size_t)(n_need + 1U) * sizeof(*nd));
     FxFootAdjust *ad = (FxFootAdjust *)take(user, (size_t)(n_mark + 1U) * sizeof(*ad));
@@ -107,8 +110,11 @@ const FxFoot *fx_foot_new(const uint64_t *w, uint64_t n, const FxTapeX *x, const
     qsort(s, (size_t)nr, 16U, by_place);
     for (uint64_t i = 0ULL; i < nr; i++) {
         const uint64_t slot = s[2U * i] >> 24;
-        uint32_t off = (uint32_t)(s[2U * i] & 0xFFFFFFULL), end = off + (uint32_t)s[2U * i + 1U];
-        if (slot >= FX_SLOTS || s[2U * i + 1U] > 8ULL) goto out;
+        uint32_t off = (uint32_t)(s[2U * i] & 0xFFFFFFULL);
+        const uint64_t len64 = s[2U * i + 1U];
+        /* PathTake.maxWindowSpanBytes applies to input reads, before merging. */
+        if (slot >= FX_SLOTS || !len64 || len64 > 4096ULL || (uint64_t)off + len64 > 0x1000000ULL) goto out;
+        uint32_t end = off + (uint32_t)len64;
         if (slot >= FX_SLOT_KEYS || WHOLE(slot)) continue;
         if (off < 8U) { if (end > 8U) goto out; off = 0U; end = 8U; }       /* the lamports are one word */
         else {
@@ -119,6 +125,8 @@ const FxFoot *fx_foot_new(const uint64_t *w, uint64_t n, const FxTapeX *x, const
         if (q && q->slot == slot && off <= q->off + q->len && (q->off < 8U) == (off < 8U)) { if (end > q->off + q->len) q->len = end - q->off; }
         else read[f->n_read++] = (FxFootRead){ off, end - off, (uint8_t)slot };
     }
+    /* Merged reads are disjoint within each account, including the lamport word. */
+    _Static_assert(FX_SLOT_KEYS <= (UINT32_MAX >> 24), "read_bytes fits every account slot");
     for (uint32_t i = 0U; i < f->n_read; i++) f->read_bytes += read[i].len;
     /* the marks are of the stores of the tape, one for one */
     memset(&la, 0, sizeof(la));
@@ -189,8 +197,10 @@ int fx_receipt(const FxFoot *f, const FxLog *log, const uint64_t *left, const Fx
     const FxLogRun *const run = &log->run[log->first[0]];
     const uint8_t *const stored = (const uint8_t *)left + FX_LOG_AT;
     const uint32_t n_store = log->n[0], log_bytes = (uint32_t)(log->words * 8U - FX_LOG_AT);
-    const size_t form = sizeof(*r), read = form + n_ac * sizeof(TrjittPathForm), move = read + f->n_read * sizeof(TrjittPathBytes), store = move + f->n_move * sizeof(TrjittPathMove),
-                 adjust = store + n_store * sizeof(TrjittPathBytes), bytes = adjust + f->n_adjust * sizeof(TrjittPathAdjust), logged = (bytes + f->read_bytes + 7U) & ~(size_t)7U;
+    /* Compute the complete layout in 64 bits before narrowing any receipt offset or writing a byte. */
+    const uint64_t form = sizeof(*r), read = form + (uint64_t)n_ac * sizeof(TrjittPathForm), move = read + (uint64_t)f->n_read * sizeof(TrjittPathBytes),
+                   store = move + (uint64_t)f->n_move * sizeof(TrjittPathMove), adjust = store + (uint64_t)n_store * sizeof(TrjittPathBytes),
+                   bytes = adjust + (uint64_t)f->n_adjust * sizeof(TrjittPathAdjust), logged = (bytes + f->read_bytes + 7U) & ~7ULL;
     if (logged + log_bytes > room || logged + log_bytes > UINT32_MAX) return 0;
     uint8_t *const base = (uint8_t *)r;
     r->size = (uint32_t)(logged + log_bytes);

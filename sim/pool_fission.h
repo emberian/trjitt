@@ -562,8 +562,8 @@ int  trjitt_path_try_call(TrjittPathStore *s, uint32_t path, const TrjittSimTx *
  * tape that was certified, when the path is recorded. That this file compares and stores what those say is tested (`tests/path_take_conformance.c`).
  *
  * What the caller has to see to: it is the same transaction, with the same limit of compute units, and the clock is the same. An account whose version
- * he knows to be the same he need not have compared. Programs, and accounts the path reads at computed places (`whole`), have to be such. What he checks around a
- * transaction (fee, rent, balances) he checks at its turn as for a path that runs then.
+ * he knows to be the same he need not have compared. Programs and other accounts marked `whole` require that assurance. A bounded computed load can
+ * instead appear as a byte span in the reads. What he checks around a transaction (fee, rent, balances) he checks at its turn as for a path that runs then.
  *
  * A receipt is one piece of memory without pointers. */
 typedef struct TrjittPathForm { uint64_t data_len; uint8_t owner[32]; uint32_t account, executable; } TrjittPathForm;

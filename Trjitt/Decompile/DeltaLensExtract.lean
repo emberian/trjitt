@@ -78,9 +78,9 @@ theorem needRoom_holds {T : Array UInt64} {a : Nat} {d : Int} : ∀ {needs : Lis
 /-! ## Bytes and pieces -/
 
 /-- The addresses of the bytes at `l`. -/
-def bytesOf (l : List (Nat × MemWidth)) : List Nat := l.flatMap fun r => (List.range r.2.bytes.toNat).map (r.1 + ·)
+def bytesOf (l : List (Nat × Nat)) : List Nat := l.flatMap fun r => (List.range r.2).map (r.1 + ·)
 
-theorem mem_bytesOf {l : List (Nat × MemWidth)} {j : Nat} : j ∈ bytesOf l ↔ ∃ r ∈ l, r.1 ≤ j ∧ j < r.1 + r.2.bytes.toNat := by
+theorem mem_bytesOf {l : List (Nat × Nat)} {j : Nat} : j ∈ bytesOf l ↔ ∃ r ∈ l, r.1 ≤ j ∧ j < r.1 + r.2 := by
   unfold bytesOf
   simp only [List.mem_flatMap, List.mem_map, List.mem_range]
   exact ⟨fun ⟨r, hr, i, hi, e⟩ => ⟨r, hr, by omega, by omega⟩, fun ⟨r, hr, h1, h2⟩ => ⟨r, hr, j - r.1, by omega, by omega⟩⟩
@@ -140,7 +140,7 @@ def apart (a w b : Nat) : Bool := decide (a + w ≤ b) || decide (b + 8 ≤ a)
 /-- Which words of the footprint are words of accounts, and that nothing else is read or stored there. -/
 def clean (n : Nat) (len : Nat → Nat) (F : Footprint) (stores : List (Nat × MemWidth × UInt64)) : Bool :=
   F.moves.all (fun b => decide (b / 2 ^ 24 < n) && (b % 2 ^ 24 == 0 || (decide (8 ≤ b % 2 ^ 24) && decide (b % 2 ^ 24 ≤ len (b / 2 ^ 24)))) &&
-    F.moves.all (fun c => b == c || apart b 8 c) && F.reads.all (fun r => apart r.1 r.2.bytes.toNat b) && F.whole.all (fun u => u != b / 2 ^ 24)) &&
+    F.moves.all (fun c => b == c || apart b 8 c) && F.reads.all (fun r => apart r.1 r.2 b) && F.whole.all (fun u => u != b / 2 ^ 24)) &&
   F.needs.all (fun k => F.moves.contains k.word) &&
   F.marks.length == stores.length &&
   (F.marks.zip stores).all fun q => match q.1 with
@@ -148,9 +148,9 @@ def clean (n : Nat) (len : Nat → Nat) (F : Footprint) (stores : List (Nat × M
     | none => F.moves.all fun b => apart q.2.1 q.2.2.1.bytes.toNat b
 
 /-- The stores of values that move with no word. -/
-def plain (marks : List (Option Nat)) (stores : List (Nat × MemWidth × UInt64)) : List (Nat × MemWidth) :=
+def plain (marks : List (Option Nat)) (stores : List (Nat × MemWidth × UInt64)) : List (Nat × Nat) :=
   (marks.zip stores).filterMap fun q => match q.1 with
-    | none => some (q.2.1, q.2.2.1)
+    | none => some (q.2.1, q.2.2.1.bytes.toNat)
     | some _ => none
 
 def lensOf (shift : UInt64) (M : Mem) (F : Footprint) (fin : TSt) (s : Nat) : AcctLens :=
@@ -224,7 +224,7 @@ private theorem contains_index (xs : List Nat) (k : Nat) :
   exact Bool.eq_iff_iff.mpr (by rw [Std.HashSet.contains_iff_mem, Std.HashSet.mem_ofList])
 
 /-- A word can intersect [a, a+w) only if it starts in [a-7, a+w).
-    At most fifteen probes for an sBPF access, even at address zero. -/
+    At most fifteen probes for a fixed access, or the span length plus seven for a window. -/
 private def clearRange (starts : Std.HashSet Nat) (a w : Nat) : Bool :=
   let lo := a - 7
   (List.range (a + w - lo)).all fun i => !starts.contains (lo + i)
@@ -254,7 +254,7 @@ private def checkIndexed (n : Nat) (len : Nat → Nat) (F : Footprint)
     (b % 2 ^ 24 == 0 || (decide (8 ≤ b % 2 ^ 24) && decide (b % 2 ^ 24 ≤ len (b / 2 ^ 24)))) &&
     !whole.contains (b / 2 ^ 24)) &&
   movesOk F.moves &&
-  F.reads.all (fun r => clearRange starts r.1 r.2.bytes.toNat) &&
+  F.reads.all (fun r => clearRange starts r.1 r.2) &&
   F.needs.all (fun k => starts.contains k.word) &&
   (F.marks.zip stores).all fun q => match q.1 with
     | some b => starts.contains b && q.2.1 == b && decide (q.2.2.1 = .b8)
@@ -457,7 +457,7 @@ structure Clean (n : Nat) (len : Nat → Nat) (F : Footprint) (marks : List (Opt
   slot : ∀ b ∈ F.moves, b / 2 ^ 24 < n
   place : ∀ b ∈ F.moves, b % 2 ^ 24 = 0 ∨ 8 ≤ b % 2 ^ 24 ∧ b % 2 ^ 24 ≤ len (b / 2 ^ 24)
   moves : ∀ b ∈ F.moves, ∀ c ∈ F.moves, b = c ∨ b + 8 ≤ c ∨ c + 8 ≤ b
-  reads : ∀ b ∈ F.moves, ∀ r ∈ F.reads, r.1 + r.2.bytes.toNat ≤ b ∨ b + 8 ≤ r.1
+  reads : ∀ b ∈ F.moves, ∀ r ∈ F.reads, r.1 + r.2 ≤ b ∨ b + 8 ≤ r.1
   whole : ∀ b ∈ F.moves, ∀ u ∈ F.whole, u ≠ b / 2 ^ 24
   needs : ∀ k ∈ F.needs, k.word ∈ F.moves
   same : marks.length = stores.length
@@ -523,7 +523,7 @@ theorem byte_after {M N : Mem} {j : Nat} (hj : ∀ b ∈ F.moves, ¬ (b ≤ j �
       rw [writeM_out (by show _ ∨ a + 8 ≤ j; omega), writeM_out (by show _ ∨ a + 8 ≤ j; omega)]
       exact ih
     | none =>
-      show (j ∈ bytesOf ((a, w) :: plain ks l) ∧ writeM _ a w v j = writeM _ a w v j) ∨ (j ∉ bytesOf ((a, w) :: plain ks l) ∧ writeM _ a w v j = N j ∧ writeM _ a w v j = M j)
+      show (j ∈ bytesOf ((a, w.bytes.toNat) :: plain ks l) ∧ writeM _ a w v j = writeM _ a w v j) ∨ (j ∉ bytesOf ((a, w.bytes.toNat) :: plain ks l) ∧ writeM _ a w v j = N j ∧ writeM _ a w v j = M j)
       by_cases g : a ≤ j ∧ j < a + w.bytes.toNat
       · refine .inl ⟨mem_bytesOf.mpr ⟨_, List.mem_cons_self .., g⟩, ?_⟩
         unfold writeM; rw [ite_eq_left g, ite_eq_left g]

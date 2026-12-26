@@ -11,6 +11,7 @@
 //! 5. Zero-panic fallible degradation to stock Agave JIT when `TRJITT_LIB` is missing/invalid.
 
 mod mem;
+mod refused;
 
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -341,6 +342,10 @@ fn spawn_mode(exe: &std::path::Path, tag: &str, backend: &str, preset: Option<&s
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--refused-worker") {
+        refused::worker();
+        return;
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--mem-worker" {
         mem::worker();
@@ -374,6 +379,7 @@ fn main() {
             println!("[agave-4.3.2 trjitt preset={}] 100% RPC logs/return_data/CU/0-byte-realloc parity PASS", preset);
         }
         mem::compare(&exe);
+        refused::compare(&exe);
     } else if std::env::var_os("TRJITT_LIB").is_some() {
         panic!(
             "TRJITT_LIB was set but failed to load: {:?}",

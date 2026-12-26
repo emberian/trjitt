@@ -1012,11 +1012,8 @@ fn try_open_library(path: &str) -> Result<TrjittLib, String> {
             })
         })()
     };
-    if loaded.is_err() {
-        unsafe {
-            let _ = libc::dlclose(handle);
-        }
-    }
+    // A refused library stays mapped: it brought the Lean runtime, whose thread-exit handlers
+    // would run into unmapped code when the thread that got here ends.
     loaded
 }
 
@@ -1761,7 +1758,7 @@ impl TrjittJitProgram {
             return Err(EbpfError::JitNotCompiled);
         }
         let ver =
-            map_version(executable.get_sbpf_version()).ok_or(EbpfError::UnsupportedInstruction)?;
+            map_version(executable.get_sbpf_version()).ok_or(EbpfError::JitNotCompiled)?;
         let config = executable.get_config();
         let (text_vaddr, text) = executable.get_text_bytes();
         let (syscall_keys, func_keys_and_pcs) = collect_legacy_registries(executable);
@@ -1805,11 +1802,9 @@ impl TrjittJitProgram {
             )
         };
         if status != 0 || prog.is_null() {
-            return Err(match status {
-                // -7 is no verdict on the program: there is no native code for it.
-                -6..=-2 => EbpfError::UnsupportedInstruction,
-                _ => EbpfError::JitNotCompiled,
-            });
+            // No status is a verdict on the program. The host's own verifier has accepted it, and an
+            // error of `jit_compile` other than this one would make the host refuse to load it.
+            return Err(EbpfError::JitNotCompiled);
         }
         // Code for these versions reaches its frames through `r10` unchecked, see "Stack and
         // frame pointer" in `trjitt_host.h`. `trjitt_host_exec` checks that; `entry` does not.
@@ -2041,7 +2036,8 @@ impl TrjittJitProgram {
         };
         let ctx = &invocation.native;
         let TrampolineState { vm, pending, .. } = state;
-        if rc == -10 || rc == HOST_NOT_READY {
+        // No negative status is an exit code: the program has not run.
+        if rc < 0 {
             INTERP_FALLBACKS.add_one();
             let registers = vm.registers;
             vm.run_trjitt_interpreter_fallback(executable, registers, call_frames);

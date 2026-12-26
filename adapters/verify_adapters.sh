@@ -19,6 +19,13 @@ fi
 PROFILES="$(mktemp -d)"
 trap 'rm -rf "$PROFILES"' EXIT
 
+# The library as a host of another version sees it: everything is there, and the context has another size.
+if [[ "$(uname)" == Linux && -n "${TRJITT_LIB:-}" ]]; then
+  export TRJITT_OTHER_ABI_LIB="$PROFILES/other_abi.so"
+  echo 'unsigned long trjitt_host_ctx_size(void) { return 280; }' | "${CC:-cc}" -shared -fPIC -x c - -o "$TRJITT_OTHER_ABI_LIB" \
+    -Wl,--no-as-needed "-L$(dirname "$TRJITT_LIB")" "-l:$(basename "$TRJITT_LIB")" "-Wl,-rpath,$(dirname "$TRJITT_LIB")"
+fi
+
 # As it is, then with the first run of every program recorded, then laid out by those profiles:
 # every comparison of the harness has to hold each time.
 verify() {

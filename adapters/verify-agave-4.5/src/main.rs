@@ -394,6 +394,12 @@ fn main() {
         mem::bench();
         return;
     }
+    if args.len() == 3 && args[1] == "--thread-worker" {
+        // Validators load programs on threads that end.
+        let tag = args[2].clone();
+        std::thread::spawn(move || run_worker(&tag)).join().expect("worker thread");
+        return;
+    }
     if args.len() == 3 && args[1] == "--worker" {
         run_worker(&args[2]);
         return;
@@ -406,6 +412,20 @@ fn main() {
     let fallback = spawn_worker(&exe, "missing_lib", "trjitt", Some("quick"), true);
     assert_eq!(fallback, baseline);
     println!("[agave-4.5.x missing-lib zero-panic fallback] PASS");
+
+    // A library with another context layout, made by verify_adapters.sh
+    if let Some(lib) = std::env::var_os("TRJITT_OTHER_ABI_LIB") {
+        let out = Command::new(&exe)
+            .args(["--thread-worker", "missing_lib"])
+            .envs([("SBPF_JIT_BACKEND", "trjitt"), ("TRJITT_OPT_PRESET", "quick"), ("TRJITT_STATS", "1")])
+            .env("TRJITT_LIB", lib)
+            .env_remove("TRJITT_RUNTIME_DIR")
+            .output()
+            .expect("spawn worker");
+        assert!(out.status.success(), "a library of another ABI took the host down: {:?}", out.status);
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&baseline));
+        println!("[agave-4.5.x library of another ABI, loaded on a thread that ends] PASS");
+    }
 
     if trjitt_runtime_status().loaded {
         for preset in ["quick", "full", "lazy", "compact", "tiered"] {

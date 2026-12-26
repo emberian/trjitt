@@ -82,8 +82,271 @@ static const char *differs(const TrjittSimTx *tx, const Acct *ac, uint8_t *const
     return NULL;
 }
 
+/* ---- synthetic unit tests for trjitt_path_take_chunks ---- */
+
+typedef struct WriteRec { uint32_t account; uint64_t offset, len; uint8_t bytes[16]; } WriteRec;
+typedef struct WriteLog { uint32_t n; WriteRec rec[8]; } WriteLog;
+static void log_write_cb(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len) {
+    WriteLog *w = (WriteLog *)user;
+    if (w->n < 8U) {
+        WriteRec *e = &w->rec[w->n++];
+        e->account = account; e->offset = offset; e->len = len;
+        if (len <= sizeof(e->bytes)) memcpy(e->bytes, bytes, (size_t)len);
+    }
+}
+
+typedef struct TestReceiptSpec {
+    const TrjittPathForm *forms; uint32_t n_form;
+    const TrjittPathBytes *reads; const uint8_t *read_data; uint32_t n_read, read_data_len;
+    const TrjittPathMove *moves; uint32_t n_move;
+    const TrjittPathBytes *stores; const uint8_t *store_data; uint32_t n_store, store_data_len;
+    const TrjittPathAdjust *adjusts; uint32_t n_adjust;
+} TestReceiptSpec;
+
+static void build_test_receipt(TrjittPathReceipt *r, const TestReceiptSpec *sp) {
+    memset(r, 0, sizeof(*r));
+    uint8_t *base = (uint8_t *)r;
+    size_t off = sizeof(*r);
+    r->n_form = sp->n_form; r->form = (uint32_t)off;
+    if (sp->n_form) memcpy(base + off, sp->forms, sp->n_form * sizeof(TrjittPathForm));
+    off += sp->n_form * sizeof(TrjittPathForm);
+
+    r->n_read = sp->n_read; r->read = (uint32_t)off;
+    off += sp->n_read * sizeof(TrjittPathBytes);
+
+    r->n_move = sp->n_move; r->move = (uint32_t)off;
+    if (sp->n_move) memcpy(base + off, sp->moves, sp->n_move * sizeof(TrjittPathMove));
+    off += sp->n_move * sizeof(TrjittPathMove);
+
+    r->n_store = sp->n_store; r->store = (uint32_t)off;
+    off += sp->n_store * sizeof(TrjittPathBytes);
+
+    r->n_adjust = sp->n_adjust; r->adjust = (uint32_t)off;
+    off += sp->n_adjust * sizeof(TrjittPathAdjust);
+
+    const uint32_t read_base = (uint32_t)off;
+    if (sp->read_data_len) memcpy(base + read_base, sp->read_data, sp->read_data_len);
+    off = (off + sp->read_data_len + 7U) & ~(size_t)7U;
+
+    const uint32_t store_base = (uint32_t)off;
+    if (sp->store_data_len) memcpy(base + store_base, sp->store_data, sp->store_data_len);
+    off += sp->store_data_len;
+
+    TrjittPathBytes *re = (TrjittPathBytes *)(void *)(base + r->read);
+    for (uint32_t i = 0U; i < sp->n_read; i++) { re[i] = sp->reads[i]; re[i].at += read_base; }
+    TrjittPathBytes *st = (TrjittPathBytes *)(void *)(base + r->store);
+    for (uint32_t i = 0U; i < sp->n_store; i++) { st[i] = sp->stores[i]; st[i].at += store_base; }
+    TrjittPathAdjust *aj = (TrjittPathAdjust *)(void *)(base + r->adjust);
+    for (uint32_t i = 0U; i < sp->n_adjust; i++) { aj[i] = sp->adjusts[i]; aj[i].at += store_base; }
+    r->size = (uint32_t)off;
+}
+
+static int test_take_chunks_synthetic(void) {
+    uint64_t fail = 0ULL;
+    #define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, "[path_take_chunks] FAIL: %s\n", (msg)); fail++; } } while (0)
+
+    /* 1. Canonical chunk shift & range mask parity with WaveState (shift=2 for <=256 B, 3 for <=512 B, ..., 6 for <=4096 B). */
+    CHK(trjitt_path_chunk_shift(0ULL) == 2U, "shift(0)==2");
+    CHK(trjitt_path_chunk_shift(82ULL) == 2U, "shift(82)==2");
+    CHK(trjitt_path_chunk_shift(165ULL) == 2U, "shift(165)==2");
+    CHK(trjitt_path_chunk_shift(256ULL) == 2U, "shift(256)==2");
+    CHK(trjitt_path_chunk_shift(257ULL) == 3U, "shift(257)==3");
+    CHK(trjitt_path_chunk_shift(4096ULL) == 6U, "shift(4096)==6");
+    CHK(trjitt_path_chunk_shift(4097ULL) == 7U, "shift(4097)==7");
+    CHK(trjitt_path_chunk_shift(8192ULL) == 7U, "shift(8192)==7");
+    CHK(trjitt_path_chunk_shift(10485760ULL) == 18U, "shift(10MiB)==18");
+    CHK(trjitt_path_chunk_range_mask(36ULL, 8ULL, 2U) == ((1ULL << 9) | (1ULL << 10)), "mask(36,8,2)==bits9..10");
+    CHK(trjitt_path_chunk_range_mask(64ULL, 8ULL, 2U) == ((1ULL << 16) | (1ULL << 17)), "mask(64,8,2)==bits16..17");
+    CHK(trjitt_path_chunk_range_mask(60ULL, 8ULL, 6U) == 3ULL, "mask(60,8,6)==bits0..1");
+    CHK(trjitt_path_chunk_range_mask(0ULL, 256ULL, 2U) == UINT64_MAX, "mask(0,256,2)==all");
+    CHK(trjitt_path_chunk_range_mask(0ULL, 4096ULL, 6U) == UINT64_MAX, "mask(0,4096,6)==all");
+
+    uint64_t rbuf[256];
+    TrjittPathReceipt *r = (TrjittPathReceipt *)(void *)rbuf;
+    uint8_t owner0[32]; memset(owner0, 0x11, 32U);
+    uint8_t owner1[32]; memset(owner1, 0x22, 32U);
+    const uint64_t none_same[2] = { 0ULL, 0ULL };
+
+    /* 2. Disjoint dirty chunk skips ac[1].data completely (ac[1].data == NULL + write callback). */
+    {
+        const TrjittPathForm forms[2] = {
+            { .data_len = 82ULL, .account = 0U, .executable = 0U },
+            { .data_len = 256ULL, .account = 1U, .executable = 0U },
+        };
+        TrjittPathForm forms_m[2] = { forms[0], forms[1] };
+        memcpy(forms_m[0].owner, owner0, 32U);
+        memcpy(forms_m[1].owner, owner1, 32U);
+        const uint8_t rd_bytes[4] = { 0U, 0U, 0U, 0U };
+        const TrjittPathBytes reads[1] = { { .offset = 128ULL, .account = 1U, .len = 4U, .at = 0U } };
+        const uint64_t val77 = 77ULL;
+        const TrjittPathBytes stores[1] = { { .offset = 128ULL, .account = 1U, .len = 8U, .at = 0U } };
+        const TestReceiptSpec sp = { forms_m, 2U, reads, rd_bytes, 1U, 4U, NULL, 0U, stores, (const uint8_t *)&val77, 1U, 8U, NULL, 0U };
+        build_test_receipt(r, &sp);
+        uint64_t lam0 = 1000ULL, lam1 = 2000ULL;
+        const TrjittPathAccount ac[2] = {
+            { .lamports = &lam0, .data = NULL, .owner = owner0, .data_len = 82ULL, .program = NULL, .executable = 0U },
+            { .lamports = &lam1, .data = NULL, .owner = owner1, .data_len = 256ULL, .program = NULL, .executable = 0U },
+        };
+        const uint64_t dirty[2] = { 0ULL, 1ULL << 48 }; /* chunk 48 (192..195) dirty at shift=2; read is chunk 32 (128..131) */
+        WriteLog wl; memset(&wl, 0, sizeof(wl));
+        uint32_t why = UINT32_MAX;
+        const int ok = trjitt_path_take_chunks(r, none_same, dirty, ac, log_write_cb, &wl, &why);
+        CHK(ok == 1, "disjoint dirty chunk hit with NULL data pointer");
+        CHK(wl.n == 1U && wl.rec[0].account == 1U && wl.rec[0].offset == 128ULL && wl.rec[0].len == 8U, "disjoint write callback record");
+        uint64_t wrote = 0ULL; memcpy(&wrote, wl.rec[0].bytes, 8U);
+        CHK(wrote == 77ULL, "disjoint write value == 77");
+        CHK(r->size == 0U && trjitt_path_take_chunks(r, none_same, dirty, ac, log_write_cb, &wl, &why) == 0, "receipt cannot be taken twice");
+    }
+
+    /* 3. Mint supply at byte 36 (chunks 9..10 at shift=2) + read at byte 45 (chunk 11): hit + underflow/read rejects. */
+    {
+        TrjittPathForm form = { .data_len = 82ULL, .account = 0U, .executable = 0U };
+        memcpy(form.owner, owner0, 32U);
+        const uint8_t rd_init = 1U;
+        const TrjittPathBytes reads[1] = { { .offset = 45ULL, .account = 0U, .len = 1U, .at = 0U } };
+        const TrjittPathMove moves[1] = { { .offset = 36ULL, .found = 1000ULL, .least = 6ULL, .most = UINT64_MAX, .account = 0U } };
+        const uint64_t base_post = 995ULL; /* burn 5 */
+        const TrjittPathBytes stores[1] = { { .offset = 36ULL, .account = 0U, .len = 8U, .at = 0U } };
+        const TrjittPathAdjust adjusts[1] = { { .at = 0U, .move = 0U } };
+        const TestReceiptSpec sp = { &form, 1U, reads, &rd_init, 1U, 1U, moves, 1U, stores, (const uint8_t *)&base_post, 1U, 8U, adjusts, 1U };
+
+        /* 3a: in-room hit (supply 1000 -> 1007, byte 45 unchanged, unrelated byte 70 = 0xAB preserved). */
+        uint8_t data[82]; memset(data, 0, sizeof(data));
+        uint64_t sup = 1007ULL; memcpy(data + 36, &sup, 8U); data[45] = 1U; data[70] = 0xABU;
+        uint64_t lam = 1461600ULL;
+        const TrjittPathAccount ac[1] = { { .lamports = &lam, .data = data, .owner = owner0, .data_len = 82ULL } };
+        const uint64_t dirty[1] = { (1ULL << 9) | (1ULL << 10) | (1ULL << 11) | (1ULL << 17) };
+        build_test_receipt(r, &sp);
+        uint32_t why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty, ac, NULL, NULL, &why) == 1, "mint supply off36 in-room hit");
+        uint64_t got_sup = 0ULL; memcpy(&got_sup, data + 36, 8U);
+        CHK(got_sup == 1002ULL && data[45] == 1U && data[70] == 0xABU, "mint supply adjusted to 1002 and rest preserved");
+
+        /* 3b: out-of-room reject (supply = 4 < least 6). */
+        sup = 4ULL; memcpy(data + 36, &sup, 8U);
+        build_test_receipt(r, &sp);
+        why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty, ac, NULL, NULL, &why) == 0 && why == 0U, "mint supply off36 below-room rejected");
+        memcpy(&got_sup, data + 36, 8U);
+        CHK(got_sup == 4ULL && r->size != 0U, "rejected off36 take leaves account untouched");
+
+        /* 3c: read byte 45 mutated in dirty chunk 11 -> rejected. */
+        sup = 1007ULL; memcpy(data + 36, &sup, 8U); data[45] = 0U;
+        build_test_receipt(r, &sp);
+        why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty, ac, NULL, NULL, &why) == 0 && why == 0U, "mutated read byte in dirty chunk rejected");
+        memcpy(&got_sup, data + 36, 8U);
+        CHK(got_sup == 1007ULL, "rejected read take leaves supply untouched");
+    }
+
+    /* 4. SPL Token amount at byte 64 (chunks 16..17 at shift=2) with clean header read ([0, 64), chunks 0..15) + upper-bound room reject. */
+    {
+        TrjittPathForm form = { .data_len = 165ULL, .account = 0U, .executable = 0U };
+        memcpy(form.owner, owner0, 32U);
+        uint8_t hdr64[64]; memset(hdr64, 0x5A, 64U);
+        const TrjittPathBytes reads[1] = { { .offset = 0ULL, .account = 0U, .len = 64U, .at = 0U } };
+        const TrjittPathMove moves[1] = { { .offset = 64ULL, .found = 1000ULL, .least = 1ULL, .most = UINT64_MAX - 7ULL, .account = 0U } };
+        const uint64_t base_post = 1007ULL; /* credit +7 */
+        const TrjittPathBytes stores[1] = { { .offset = 64ULL, .account = 0U, .len = 8U, .at = 0U } };
+        const TrjittPathAdjust adjusts[1] = { { .at = 0U, .move = 0U } };
+        const TestReceiptSpec sp = { &form, 1U, reads, hdr64, 1U, 64U, moves, 1U, stores, (const uint8_t *)&base_post, 1U, 8U, adjusts, 1U };
+
+        uint8_t data[165]; memset(data, 0x5A, 64U); memset(data + 64, 0, 101U);
+        uint64_t amt = 2500ULL; memcpy(data + 64, &amt, 8U);
+        uint64_t lam = 2039280ULL;
+        const TrjittPathAccount ac[1] = { { .lamports = &lam, .data = data, .owner = owner0, .data_len = 165ULL } };
+        const uint64_t dirty[1] = { (1ULL << 16) | (1ULL << 17) }; /* amount chunks 16..17 dirty, header chunks 0..15 clean */
+        build_test_receipt(r, &sp);
+        uint32_t why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty, ac, NULL, NULL, &why) == 1, "token amount off64 in-room hit");
+        uint64_t got_amt = 0ULL; memcpy(&got_amt, data + 64, 8U);
+        CHK(got_amt == 2507ULL, "token amount off64 adjusted to 2507");
+
+        /* Out-of-room above most (overflow guard). */
+        amt = UINT64_MAX - 3ULL; memcpy(data + 64, &amt, 8U);
+        build_test_receipt(r, &sp);
+        why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty, ac, NULL, NULL, &why) == 0 && why == 0U, "token amount off64 above-room rejected");
+        memcpy(&got_amt, data + 64, 8U);
+        CHK(got_amt == UINT64_MAX - 3ULL, "rejected off64 take leaves amount untouched");
+    }
+
+    /* 5. Cross-chunk u64 at byte 60 ([60, 68) spanning chunks 15 and 16 at shift=2). */
+    {
+        TrjittPathForm form = { .data_len = 128ULL, .account = 0U, .executable = 0U };
+        memcpy(form.owner, owner0, 32U);
+        const TrjittPathMove moves[1] = { { .offset = 60ULL, .found = 500ULL, .least = 100ULL, .most = 900ULL, .account = 0U } };
+        const uint64_t base_post = 510ULL; /* +10 */
+        const TrjittPathBytes stores[1] = { { .offset = 60ULL, .account = 0U, .len = 8U, .at = 0U } };
+        const TrjittPathAdjust adjusts[1] = { { .at = 0U, .move = 0U } };
+        const TestReceiptSpec sp = { &form, 1U, NULL, NULL, 0U, 0U, moves, 1U, stores, (const uint8_t *)&base_post, 1U, 8U, adjusts, 1U };
+
+        uint8_t data[128]; memset(data, 0, sizeof(data));
+        uint64_t v = 800ULL; memcpy(data + 60, &v, 8U);
+        uint64_t lam = 1000ULL;
+        const TrjittPathAccount ac[1] = { { .lamports = &lam, .data = data, .owner = owner0, .data_len = 128ULL } };
+        const uint64_t dirty_c16[1] = { 1ULL << 16 }; /* only chunk 16 marked dirty; still overlaps [60, 68) (chunks 15..16) */
+        build_test_receipt(r, &sp);
+        uint32_t why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty_c16, ac, NULL, NULL, &why) == 1, "cross-chunk off60 in-room hit");
+        uint64_t got = 0ULL; memcpy(&got, data + 60, 8U);
+        CHK(got == 810ULL, "cross-chunk off60 adjusted to 810");
+
+        v = 950ULL; memcpy(data + 60, &v, 8U);
+        build_test_receipt(r, &sp);
+        why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, dirty_c16, ac, NULL, NULL, &why) == 0 && why == 0U, "cross-chunk off60 out-of-room rejected");
+    }
+
+    /* 6. Lamports are NEVER skipped even when dirty_chunks[a] == 0ULL. */
+    {
+        TrjittPathForm form = { .data_len = 64ULL, .account = 0U, .executable = 0U };
+        memcpy(form.owner, owner0, 32U);
+        const uint64_t want_lam = 5000ULL;
+        const TrjittPathBytes reads[1] = { { .offset = TRJITT_PATH_LAMPORTS, .account = 0U, .len = 8U, .at = 0U } };
+        const TestReceiptSpec sp_rd = { &form, 1U, reads, (const uint8_t *)&want_lam, 1U, 8U, NULL, 0U, NULL, NULL, 0U, 0U, NULL, 0U };
+        uint64_t lam = 4999ULL;
+        const TrjittPathAccount ac[1] = { { .lamports = &lam, .data = NULL, .owner = owner0, .data_len = 64ULL } };
+        const uint64_t zero_dirty[1] = { 0ULL };
+        build_test_receipt(r, &sp_rd);
+        uint32_t why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, zero_dirty, ac, NULL, NULL, &why) == 0 && why == 0U, "lamports read checked despite dirty_chunks==0");
+
+        const uint8_t rd_b = 0x33U;
+        const TrjittPathBytes data_read[1] = { { .offset = 8ULL, .account = 0U, .len = 1U, .at = 0U } };
+        const TrjittPathMove lam_move[1] = { { .offset = TRJITT_PATH_LAMPORTS, .found = 5000ULL, .least = 1000ULL, .most = 10000ULL, .account = 0U } };
+        const uint64_t lam_post = 4900ULL; /* -100 */
+        const TrjittPathBytes lam_store[1] = { { .offset = TRJITT_PATH_LAMPORTS, .account = 0U, .len = 8U, .at = 0U } };
+        const TrjittPathAdjust lam_adj[1] = { { .at = 0U, .move = 0U } };
+        const TestReceiptSpec sp_mv = { &form, 1U, data_read, &rd_b, 1U, 1U, lam_move, 1U, lam_store, (const uint8_t *)&lam_post, 1U, 8U, lam_adj, 1U };
+
+        lam = 500ULL;
+        build_test_receipt(r, &sp_mv);
+        why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, zero_dirty, ac, log_write_cb, NULL, &why) == 0 && why == 0U, "lamports move out-of-room rejected despite dirty_chunks==0");
+
+        lam = 6000ULL;
+        WriteLog wl; memset(&wl, 0, sizeof(wl));
+        build_test_receipt(r, &sp_mv);
+        why = UINT32_MAX;
+        CHK(trjitt_path_take_chunks(r, none_same, zero_dirty, ac, log_write_cb, &wl, &why) == 1, "lamports move in-room hit with dirty_chunks==0 and NULL data");
+        uint64_t got_lam = 0ULL; memcpy(&got_lam, wl.rec[0].bytes, 8U);
+        CHK(wl.n == 1U && wl.rec[0].offset == TRJITT_PATH_LAMPORTS && got_lam == 5900ULL, "lamports adjusted to 5900");
+    }
+
+    #undef CHK
+    if (fail) {
+        printf("[path_take_chunks] synthetic FAILED (%" PRIu64 " failures)\n", fail);
+        return 1;
+    }
+    printf("[path_take_chunks] synthetic PASS (disjoint 0-read hit, off36/off64/cross-chunk rooms, lamports invariance)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) { fprintf(stderr, "usage: path_take_conformance ELF_DIR ROUNDS FIXTURE.bin...\n"); return 2; }
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) return test_take_chunks_synthetic();
+    if (argc < 4) { fprintf(stderr, "usage: path_take_conformance ELF_DIR ROUNDS FIXTURE.bin... | path_take_conformance --self-test\n"); return 2; }
+    if (test_take_chunks_synthetic() != 0) return 1;
     const uint32_t rounds = (uint32_t)strtoul(argv[2], NULL, 10);
     if (getenv("TAKE_SEED")) rs = strtoull(getenv("TAKE_SEED"), NULL, 10);
     static const uint8_t CB[4] = { 3, 6, 70, 111 };
@@ -183,12 +446,20 @@ int main(int argc, char **argv) {
                 memcpy(now[a] + at, &v, 8U);
             }
             uint64_t same[2] = { 0ULL, 0ULL };
+            uint64_t dirty_chunks[MAX_AC];
+            memset(dirty_chunks, 0, sizeof(dirty_chunks));
             int changed = 0, by_move = 0;
             const int lie = rnd() % 8U == 0U;
             for (uint32_t a = 0U; a < n; a++) {
                 const int eq = memcmp(now[a], ac[a].mem, 8U + (size_t)ac[a].len) == 0;
                 changed |= !eq;
                 if (lie || (eq && (((r->whole[a >> 6] >> (a & 63U)) & 1ULL) || rnd() % 2U))) same[a >> 6] |= 1ULL << (a & 63U);
+                if (!eq && ac[a].len) {
+                    const uint32_t sh = trjitt_path_chunk_shift(ac[a].len);
+                    for (uint64_t off = 0ULL; off < ac[a].len; off++) {
+                        if (now[a][8U + off] != ac[a].mem[8U + off]) dirty_chunks[a] |= trjitt_path_chunk_range_mask(off, 1ULL, sh);
+                    }
+                }
                 memcpy(&up[a].lamports, now[a], 8U);
                 memcpy(put[a], now[a], 8U + (size_t)ac[a].len);
             }
@@ -204,8 +475,11 @@ int main(int argc, char **argv) {
             trjitt_sim_result_clear(&res);
             if (trjitt_sim_transaction(wk, &tx, &oo, &res) != 0) { printf("engine\n"); return 2; }
             uint32_t why = UINT32_MAX;
+            const int use_chunks = (q & 1U) == 0U;
             const uint64_t t1 = now_ns();
-            const int ok = trjitt_path_take(r, same, there, NULL, NULL, &why);
+            const int ok = use_chunks
+                ? trjitt_path_take_chunks(r, same, dirty_chunks, there, NULL, NULL, &why)
+                : trjitt_path_take(r, same, there, NULL, NULL, &why);
             take_ns += now_ns() - t1;
             if (kind < 4U && !lie) { by_kind[kind][0]++; by_kind[kind][1] += (uint64_t)ok; }
             if (ok) {
@@ -215,7 +489,7 @@ int main(int argc, char **argv) {
                     stood++; stood_changed += (uint64_t)changed; moved += (uint64_t)by_move;
                     if (d) { bad++; if (bad < 20ULL) printf("%s round %u: %s differs\n", argv[f], q, d); }
                 }
-                if (trjitt_path_take(r, same, there, NULL, NULL, NULL)) { bad++; printf("a receipt taken twice\n"); }
+                if (trjitt_path_take_chunks(r, same, dirty_chunks, there, NULL, NULL, NULL)) { bad++; printf("a receipt taken twice\n"); }
             } else {
                 fell++;
                 if (!changed) { bad++; printf("%s round %u: nothing changed, and account %u is not as it was\n", argv[f], q, why); }

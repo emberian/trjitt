@@ -660,6 +660,7 @@ import Trjitt.Decompile.EarlyHost
 import Trjitt.Decompile.EarlyKernel
 import Trjitt.Decompile.EarlyKernelSound
 import Trjitt.Decompile.DeltaLensExtract
+import Trjitt.Decompile.DeltaLensExport
 import Trjitt.Decompile.DeltaLensWitness
 import Trjitt.Decompile.VersionGuardMemo
 import Trjitt.Decompile.CKernel

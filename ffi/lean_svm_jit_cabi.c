@@ -4751,6 +4751,41 @@ TRJITT_CABI_API int64_t trjitt_certify_footprint(
     return rc;
 }
 
+extern lean_object *trjitt_cabi_certify_delta_lens(lean_obj_arg programs, lean_obj_arg words, lean_obj_arg run_words);
+
+TRJITT_CABI_API int64_t trjitt_certify_delta_lens(
+    TrjittCertProgram *const *programs, uint32_t n_programs,
+    const uint64_t *words, uint64_t n_words,
+    const uint64_t *run_words, uint64_t n_run_words,
+    uint64_t *out, uint64_t cap
+) {
+    if (words == NULL || n_words == 0ULL || n_words > (SIZE_MAX >> 4) ||
+        run_words == NULL || n_run_words == 0ULL || n_run_words > (SIZE_MAX >> 4) ||
+        (n_programs != 0U && programs == NULL) || (cap != 0ULL && out == NULL)) return -1;
+    for (uint32_t i = 0U; i < n_programs; i++) if (programs[i] == NULL) return -1;
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *ps = lean_alloc_array(n_programs, n_programs);
+    for (uint32_t i = 0U; i < n_programs; i++) {
+        lean_inc((lean_object *)programs[i]);
+        lean_array_set_core(ps, i, (lean_object *)programs[i]);
+    }
+    lean_object *r = trjitt_cabi_certify_delta_lens(
+        ps,
+        trjitt_mk_lean_byte_array((const uint8_t *)words, (size_t)n_words * 8U),
+        trjitt_mk_lean_byte_array((const uint8_t *)run_words, (size_t)n_run_words * 8U));
+    /* leading status word (0 refused, 1 accepted, 2 malformed), then payload words on 1 */
+    const uint64_t n = (uint64_t)lean_sarray_size(r) / 8ULL;
+    uint64_t ok = 2ULL;
+    if (n != 0ULL) memcpy(&ok, lean_sarray_cptr(r), 8U);
+    int64_t rc = (ok == 0ULL) ? 0 : -1;
+    if (ok == 1ULL && n > 1ULL) {
+        rc = (int64_t)(n - 1ULL);
+        if (n - 1ULL <= cap) memcpy(out, lean_sarray_cptr(r) + 8U, (size_t)(n - 1ULL) * 8U);
+    }
+    lean_dec_ref(r);
+    return rc;
+}
+
 extern lean_object *trjitt_cabi_keep_run(lean_obj_arg elf, lean_obj_arg job);
 
 TRJITT_CABI_API int64_t trjitt_keep_run(

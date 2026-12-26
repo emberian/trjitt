@@ -583,11 +583,37 @@ typedef struct TrjittPathReceipt {
 } TrjittPathReceipt;
 /* `r`: `room` bytes, on a multiple of 8. 0 when no path holds, or the receipt has no room. Not for calls. */
 int  trjitt_path_run_receipt(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, const TrjittSimClock *clock, TrjittPathReceipt *r, size_t room);
+/* Canonical power-of-two chunk shift mapping [0, data_len) across 64 chunks
+ * (minimum 4 bytes per chunk for data_len <= 256 B; matches WaveState's
+ * fd_wavestate_chunk_shift and Trjitt.Decompile.DeltaLens.waveStateChunkShift). */
+static inline uint32_t trjitt_path_chunk_shift(uint64_t data_len) {
+    uint32_t shift = 2U;
+    while (data_len > (64ULL << shift) && shift < 24U) shift++;
+    return shift;
+}
+/* 64-bit chunk mask covering account data bytes [off, off + len) at chunk shift `shift`
+ * (matches WaveState's fd_wavestate_chunk_range_mask and EarlyKernel.chunkMark). */
+static inline uint64_t trjitt_path_chunk_range_mask(uint64_t off, uint64_t len, uint32_t shift) {
+    if (!len) return 0ULL;
+    const uint64_t c0 = off >> (shift & 63U);
+    if (c0 >= 63ULL) return 1ULL << 63;
+    const uint64_t end = (len - 1ULL > UINT64_MAX - off) ? UINT64_MAX : (off + len - 1ULL);
+    uint64_t c1 = end >> (shift & 63U);
+    if (c1 > 63ULL) c1 = 63ULL;
+    const uint64_t cnt = c1 - c0 + 1ULL;
+    return (cnt >= 64ULL ? UINT64_MAX : ((1ULL << cnt) - 1ULL)) << c0;
+}
 /* Is it still so, and if it is, store. `same`: accounts, by position in the transaction, that are of the version the path ran on. Of these `accts` need only have `lamports` and `data`
  * for `write` to be NULL, and nothing if it is not. `write` as in `TrjittPathCall`. 1: stored, `r->out` is the outcome, and the receipt is used up. 0: nothing was changed,
  * and `why` (or NULL) is the account that is not as it was. */
 int  trjitt_path_take(TrjittPathReceipt *r, const uint64_t same[2], const TrjittPathAccount *accts,
                       void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, uint32_t *why);
+/* As `trjitt_path_take`, with per-account 64-bit `dirty_chunks` masks (indexed by transaction account position, or NULL for all chunks dirty)
+ * at canonical chunk shift `trjitt_path_chunk_shift(data_len)`. For a changed account with matching `(owner, executable, data_len)`, any non-lamports
+ * read slice or data move whose chunk range is disjoint from `dirty_chunks[account]` is proven unchanged without touching `accts[account].data`
+ * (0 cache misses, 0 `memcmp`); overlapping chunks and all lamports reads/moves still validate exactness and `[least, most]` rooms. */
+int  trjitt_path_take_chunks(TrjittPathReceipt *r, const uint64_t same[2], const uint64_t *dirty_chunks, const TrjittPathAccount *accts,
+                             void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, uint32_t *why);
 
 /* Record the path `tx` takes on `snap`, which holds `accts` as they are, their programs and the
  * clock. Returns the path's number, or the negated reason (TRJITT_FISSION_BAIL_* or

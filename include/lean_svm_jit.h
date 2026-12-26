@@ -211,6 +211,23 @@ int32_t trjitt_certify_account_roles(TrjittCertProgram *const *programs, uint32_
  * footprint. Below 0: as above. */
 int64_t trjitt_certify_footprint(TrjittCertProgram *const *programs, uint32_t n_programs, const uint64_t *words, uint64_t n_words, uint64_t *out, uint64_t cap);
 
+/* As `trjitt_certify_footprint`, running the certified tape on the initial memory slots in `run_words` and extracting
+ * proved per-account delta lenses (`extractDeltaLens`, `Trjitt/Decompile/DeltaLensExtract.lean`; flat uint64_t word codec
+ * and `decodeAcctLens_ok_hostTake_sound` / `certifyDeltaLensWords_sound`, `Trjitt/Decompile/DeltaLensExport.lean`).
+ * `run_words` is a little-endian uint64_t packet:
+ *   [1 (version), n_shifts (0 for canonical WaveState chunk shifts or n_accts), shift[0..n_shifts-1],
+ *    n_slots, (slot, byte_len, ceil(byte_len/8) data words)*].
+ * Return value:
+ *   0: certificate refused;
+ *  >0: payload word count (`out` receives them if count <= `cap`):
+ *      - single 0 word: certificate accepted, no delta lens extracted;
+ *      - [1, n_accts, (lam_lo, lam_hi, read_chunks, write_chunks, n_rooms, (byte_off, lo, hi)*)*]: proved per-account lenses;
+ *  -1: invalid argument or malformed certificate / run packet; -10: Lean runtime failed to initialize. */
+int64_t trjitt_certify_delta_lens(TrjittCertProgram *const *programs, uint32_t n_programs,
+                                  const uint64_t *words, uint64_t n_words,
+                                  const uint64_t *run_words, uint64_t n_run_words,
+                                  uint64_t *out, uint64_t cap);
+
 /* A function of a program that is proved to compute one of these on 128-bit numbers, a = r2 + 2^64 r3 and
  * b = r4 + 2^64 r5 (`Trjitt/Decompile/Udiv128Host.lean`, `intrinsics_sound` and `intrinsicAt_sound`; `words_shl` and `words_shr` for
  * the shifts): called with b not zero where it

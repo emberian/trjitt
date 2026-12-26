@@ -38,6 +38,7 @@ import Trjitt.Decompile.KindKeep
 import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.TokenKernel
 import Trjitt.Decompile.PathTake
+import Trjitt.Decompile.DeltaLensExport
 
 /-!
 # Verified Lean 4 C ABI Exports (`Trjitt.CAbiExports`)
@@ -1415,6 +1416,15 @@ def certifyAccountRolesCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog)
 @[export trjitt_cabi_certify_footprint]
 def certifyFootprintCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog) (words : ByteArray) : ByteArray :=
   Trjitt.Decompile.FissionCert.footprintWords programs words
+
+/-- `trjitt_certify_delta_lens` backing export: proved per-account `[lam_lo, lam_hi]`,
+    arbitrary-offset `u64` data rooms `[(off, lo, hi)]`, and 64-bit `(reads, writes)` chunk masks
+    (`Trjitt/Decompile/DeltaLensExtract.lean` & `DeltaLensExport.lean`:
+    `decodeAcctLens_ok_hostTake_sound`, `certifyDeltaLensWords_sound`). -/
+@[export trjitt_cabi_certify_delta_lens]
+def certifyDeltaLensCAbi (programs : Array Trjitt.Decompile.FissionCert.Prog)
+    (words : ByteArray) (runWords : ByteArray) : ByteArray :=
+  Trjitt.Decompile.DeltaLens.certifyDeltaLensWords programs words runWords
 
 /-! ## 128-bit helpers (`Trjitt.Decompile.Udiv128Host`, `Trjitt.Decompile.Udiv128Code`) -/
 

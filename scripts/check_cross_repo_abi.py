@@ -211,6 +211,39 @@ def check_host_abi(trjitt_dir: Path, ed_dir: Path, errors: list[str]) -> None:
                 errors.append(f"{k} mismatch: trjitt={tr_defs[k]}, emberdancer={ed_val}")
 
 
+def check_chunk_shift_parity(trjitt_dir: Path, ed_dir: Path, errors: list[str]) -> None:
+    """Verify canonical 64-chunk shift base parity across WaveState, pool_fission, and DeltaLensExport."""
+    ws_h = ed_dir / "src/flamenco/accdb/fd_wavestate.h"
+    pf_h = trjitt_dir / "sim/pool_fission.h"
+    dl_lean = trjitt_dir / "Trjitt/Decompile/DeltaLensExport.lean"
+
+    if not ws_h.is_file() or not pf_h.is_file():
+        return
+    m_ws = re.search(r"fd_wavestate_chunk_shift\s*\([^)]*\)\s*\{\s*uint\s+shift\s*=\s*(\d+)U\s*;", ws_h.read_text("utf-8"))
+    m_pf = re.search(r"trjitt_path_chunk_shift\s*\([^)]*\)\s*\{\s*uint32_t\s+shift\s*=\s*(\d+)U\s*;", pf_h.read_text("utf-8"))
+    if not m_ws:
+        errors.append("fd_wavestate.h: could not parse fd_wavestate_chunk_shift initial shift")
+        return
+    if not m_pf:
+        return  # trjitt_path_chunk_shift not present yet
+    ws_shift = int(m_ws.group(1))
+    pf_shift = int(m_pf.group(1))
+    if ws_shift != pf_shift:
+        errors.append(
+            f"canonical chunk_shift base mismatch: fd_wavestate_chunk_shift={ws_shift} vs trjitt_path_chunk_shift={pf_shift}"
+        )
+    if dl_lean.is_file():
+        m_dl = re.search(r"def\s+waveStateChunkShift\s*\(dlen\s*:\s*Nat\)\s*:\s*UInt64\s*:=\s*waveStateChunkShiftAux\s+dlen\s+(\d+)\s+(\d+)", dl_lean.read_text("utf-8"))
+        if not m_dl:
+            errors.append("DeltaLensExport.lean: could not parse waveStateChunkShift base shift")
+        else:
+            steps, dl_shift = int(m_dl.group(1)), int(m_dl.group(2))
+            if dl_shift != ws_shift or steps + dl_shift != 24:
+                errors.append(
+                    f"DeltaLensExport.lean waveStateChunkShift=({steps}, {dl_shift}) != WaveState ({24 - ws_shift}, {ws_shift})"
+                )
+
+
 def main() -> int:
     default_trjitt = Path(__file__).resolve().parent.parent
     default_ed = Path(os.environ.get("EMBERDANCER_DIR", str(default_trjitt.parent / "emberdancer")))
@@ -226,6 +259,7 @@ def main() -> int:
     errors: list[str] = []
     check_shared_headers(trjitt_dir, ed_dir, errors)
     check_host_abi(trjitt_dir, ed_dir, errors)
+    check_chunk_shift_parity(trjitt_dir, ed_dir, errors)
 
     if errors:
         print("FAIL: cross-repo ABI parity check failed:", file=sys.stderr)

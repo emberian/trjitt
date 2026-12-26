@@ -172,6 +172,7 @@ def poolFissionO (pkg : Package) (stem : String) : FetchM (Job FilePath) := do
   for hdr in #[pkg.dir / "sim" / "pool_fission.h", pkg.dir / "sim" / "pool_fission_internal.h", pkg.dir / "sim" / "pool_fission_asm.h",
                pkg.dir / "sim" / "pool_fission_clmm.h", pkg.dir / "sim" / "pool_fission_clmm_batch.h",
                pkg.dir / "include" / "lean_svm_jit.h",
+               pkg.dir / "include" / "trjitt_early.h",
                pkg.dir / "include" / "trjitt_sim_engine.h", pkg.dir / "include" / "trjitt_simd_batch.h",
                pkg.dir / "include" / "trjitt_host.h", pkg.dir / "ffi" / "trjitt_simd_batch.h"] do
     depJob := depJob.zipWith (fun s _ => s) (← inputTextFile hdr)

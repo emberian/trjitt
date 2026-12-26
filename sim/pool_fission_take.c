@@ -7,6 +7,7 @@
  * what the path would give now (`take_sound`, `PathTakeSound.lean`). `room_of` is `Need.room`, and what `trjitt_path_take` stores is `adjust`.
  */
 #include "pool_fission_internal.h"
+#include "../include/trjitt_early.h"
 
 static int by_place(const void *a, const void *b) {
     const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
@@ -232,51 +233,87 @@ int fx_receipt(const FxFoot *f, const FxLog *log, const uint64_t *left, const Fx
     return 1;
 }
 
-int trjitt_path_take(TrjittPathReceipt *r, const uint64_t same[2], const TrjittPathAccount *ac,
-                     void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, uint32_t *why) {
+int trjitt_path_take_chunks(TrjittPathReceipt *r, const uint64_t same[2], const uint64_t *dirty_chunks, const TrjittPathAccount *ac,
+                            void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, uint32_t *why) {
     if (!r || !r->size || !same || (!ac && !write)) return 0;
     uint8_t *const base = (uint8_t *)r;
+    uint8_t shift[TRJITT_SIM_MAX_TX_ACCOUNTS];
+    memset(shift, 0xFF, sizeof(shift));
     uint32_t a = 0U;
     #define SAME(a_) ((same[(a_) >> 6] >> ((a_) & 63U)) & 1ULL)
     #define NO(a_) do { if (why) *why = (a_); return 0; } while (0)
     const TrjittPathForm *fo = (const TrjittPathForm *)(const void *)(base + r->form);
     for (uint32_t i = 0U; i < r->n_form; i++) {
         a = fo[i].account;
+        if (a >= TRJITT_SIM_MAX_TX_ACCOUNTS) NO(a);
         if (SAME(a)) continue;
         if (!ac || ((r->whole[a >> 6] >> (a & 63U)) & 1ULL) || ac[a].program || ac[a].data_len != fo[i].data_len || !ac[a].executable != !fo[i].executable || memcmp(ac[a].owner, fo[i].owner, 32U) != 0) NO(a);
+        shift[a] = (uint8_t)trjitt_path_chunk_shift(fo[i].data_len);
     }
     const TrjittPathBytes *re = (const TrjittPathBytes *)(const void *)(base + r->read);
     for (uint32_t i = 0U; i < r->n_read; i++) {
         a = re[i].account;
+        if (a >= TRJITT_SIM_MAX_TX_ACCOUNTS) NO(a);
         if (SAME(a)) continue;
-        if (memcmp(re[i].offset == TRJITT_PATH_LAMPORTS ? (const uint8_t *)ac[a].lamports : ac[a].data + re[i].offset, base + re[i].at, re[i].len) != 0) NO(a);
+        if (re[i].offset == TRJITT_PATH_LAMPORTS) {
+            if (!ac || !ac[a].lamports || memcmp(ac[a].lamports, base + re[i].at, re[i].len) != 0) NO(a);
+        } else {
+            if (dirty_chunks && shift[a] != 0xFFU) {
+                const uint64_t dc = dirty_chunks[a];
+                if (dc != UINT64_MAX && (trjitt_path_chunk_range_mask(re[i].offset, re[i].len, shift[a]) & dc) == 0ULL) continue;
+            }
+            if (re[i].len && (!ac || !ac[a].data || memcmp(ac[a].data + re[i].offset, base + re[i].at, re[i].len) != 0)) NO(a);
+        }
     }
     const TrjittPathMove *mo = (const TrjittPathMove *)(const void *)(base + r->move);
     #define NOW(i_) __extension__ ({ uint64_t v_; memcpy(&v_, mo[i_].offset == TRJITT_PATH_LAMPORTS ? (const uint8_t *)ac[mo[i_].account].lamports : ac[mo[i_].account].data + mo[i_].offset, 8U); v_; })
     for (uint32_t i = 0U; i < r->n_move; i++) {
         a = mo[i].account;
+        if (a >= TRJITT_SIM_MAX_TX_ACCOUNTS) NO(a);
         if (SAME(a)) continue;
+        if (mo[i].offset != TRJITT_PATH_LAMPORTS && dirty_chunks && shift[a] != 0xFFU) {
+            const uint64_t dc = dirty_chunks[a];
+            if (dc != UINT64_MAX && (trjitt_path_chunk_range_mask(mo[i].offset, 8ULL, shift[a]) & dc) == 0ULL) continue;
+        }
+        if (!ac || (mo[i].offset == TRJITT_PATH_LAMPORTS ? !ac[a].lamports : !ac[a].data)) NO(a);
         const uint64_t now = NOW(i);
-        if (now != mo[i].found && (now < mo[i].least || now > mo[i].most)) NO(a);
+        if (now != mo[i].found && !trjitt_early_room_ok(mo[i].least, mo[i].most, now)) NO(a);
+    }
+    const TrjittPathAdjust *aj = (const TrjittPathAdjust *)(const void *)(base + r->adjust);
+    for (uint32_t i = 0U; i < r->n_adjust; i++) if (aj[i].move >= r->n_move) NO(0U);
+    const TrjittPathBytes *st = (const TrjittPathBytes *)(const void *)(base + r->store);
+    if (!write) {
+        for (uint32_t i = 0U; i < r->n_store; i++) {
+            const uint32_t sa = st[i].account;
+            if (!ac || sa >= TRJITT_SIM_MAX_TX_ACCOUNTS || (st[i].offset == TRJITT_PATH_LAMPORTS ? !ac[sa].lamports : (st[i].len && !ac[sa].data))) NO(sa);
+        }
     }
     /* it stands */
-    const TrjittPathAdjust *aj = (const TrjittPathAdjust *)(const void *)(base + r->adjust);
     for (uint32_t i = 0U; i < r->n_adjust; i++) {
         const uint32_t m = aj[i].move;
+        const uint32_t ma = mo[m].account;
         uint64_t put;
-        if (SAME(mo[m].account)) continue;
+        if (SAME(ma)) continue;
+        if (mo[m].offset != TRJITT_PATH_LAMPORTS && dirty_chunks && shift[ma] != 0xFFU) {
+            const uint64_t dc = dirty_chunks[ma];
+            if (dc != UINT64_MAX && (trjitt_path_chunk_range_mask(mo[m].offset, 8ULL, shift[ma]) & dc) == 0ULL) continue;
+        }
         memcpy(&put, base + aj[i].at, 8U);
-        put += NOW(m) - mo[m].found;
+        put = trjitt_early_balance(mo[m].found, put, NOW(m));
         memcpy(base + aj[i].at, &put, 8U);
     }
-    const TrjittPathBytes *st = (const TrjittPathBytes *)(const void *)(base + r->store);
     for (uint32_t i = 0U; i < r->n_store; i++) {
         if (write) write(user, st[i].account, st[i].offset, base + st[i].at, st[i].len);
-        else memcpy(st[i].offset == TRJITT_PATH_LAMPORTS ? (uint8_t *)ac[st[i].account].lamports : ac[st[i].account].data + st[i].offset, base + st[i].at, st[i].len);
+        else if (st[i].len) memcpy(st[i].offset == TRJITT_PATH_LAMPORTS ? (uint8_t *)ac[st[i].account].lamports : ac[st[i].account].data + st[i].offset, base + st[i].at, st[i].len);
     }
     r->size = 0U;
     return 1;
     #undef NOW
     #undef NO
     #undef SAME
+}
+
+int trjitt_path_take(TrjittPathReceipt *r, const uint64_t same[2], const TrjittPathAccount *ac,
+                     void (*write)(void *user, uint32_t account, uint64_t offset, const void *bytes, uint64_t len), void *user, uint32_t *why) {
+    return trjitt_path_take_chunks(r, same, NULL, ac, write, user, why);
 }

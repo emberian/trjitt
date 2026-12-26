@@ -193,9 +193,9 @@ theorem store_eq (cfg : AgaveConfig) (m : GuestMem) (w : MemWidth) (a v : UInt64
         | some o => some (Spot.flat .rodata o)
         | none => (findExtRegionIdx m.extRegions a w.bytes).map fun (p : Nat × Nat) => Spot.ext p.1 p.2).bind (putAt m w v) := by
     by_cases he : m.extRegions.isEmpty = true
-    · rw [if_pos he, hn he]
+    · rw [ite_eq_left he, hn he]
       cases m.rodata.offsetOf a w.bytes <;> rfl
-    · rw [if_neg he]
+    · rw [ite_eq_right he]
       cases m.rodata.offsetOf a w.bytes with
       | some o => rfl
       | none => exact hx.trans (by cases findExtRegionIdx m.extRegions a w.bytes <;> rfl)
@@ -399,8 +399,8 @@ theorem follow_put {m n : GuestMem} (h : SameLayout m n) {w : MemWidth} {v : UIn
   have hr := h.region q
   rw [putAt_set, putAt_set, ← hr.writable]
   by_cases hc : (q.isRodata || !(regionAt m q).writable) = true
-  · rw [if_pos hc, if_pos hc]; exact .inl ⟨rfl, rfl⟩
-  · rw [if_neg hc, if_neg hc]
+  · rw [ite_eq_left hc, ite_eq_left hc]; exact .inl ⟨rfl, rfl⟩
+  · rw [ite_eq_right hc, ite_eq_right hc]
     refine .inr ⟨_, _, rfl, rfl, follow_set h (fun o e => hc (by rw [e]; rfl)) hin (writeBytesLE_size _ _ _ _) (writeBytesLE_size _ _ _ _) fun i => ?_⟩
     exact flat_stored hr.size q.off w v i
 

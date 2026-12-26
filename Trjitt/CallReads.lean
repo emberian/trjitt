@@ -16,7 +16,7 @@ marks for its calls:
 | `sol_memset_` | | the destination |
 | `sol_memcmp_` | both operands | the result |
 | `sol_log_` | the text, for it has to be UTF-8 | |
-| `sol_log_data` | the list of slices, not what they point to | |
+| `sol_log_data` | the descriptor array and every payload slice | |
 | `sol_set_return_data` | the data | |
 | `sol_get_return_data` | | the data and the program's address |
 | `sol_sha256` | the list of slices and all that they point to | the hash |
@@ -236,12 +236,12 @@ theorem blit_pair (hl : SameLayout m n) (v l : UInt64) {b b' : ByteArray} {o : N
     (blitGuestSliceFrom cfg m v b o l = none ∧ blitGuestSliceFrom cfg n v b' o l = none) ∨
       ∃ m' n', blitGuestSliceFrom cfg m v b o l = some m' ∧ blitGuestSliceFrom cfg n v b' o l = some n' ∧ Follow (Slice cfg m v l) m n m' n' := by
   cases hz : l == 0 with
-  | true => exact .inr ⟨m, n, if_pos hz, if_pos hz, still_empty hl fun p h => by have := h.1; rw [hz] at this; cases this⟩
+  | true => exact .inr ⟨m, n, ite_eq_left hz, ite_eq_left hz, still_empty hl fun p h => by have := h.1; rw [hz] at this; cases this⟩
   | false =>
     rw [blit_eq m v l b o hz, blit_eq n v l b' o hz]
     refine set_pair hl hz (f := fun d off => blitBytesSlice d off b o l.toNat) (f' := fun d off => blitBytesSlice d off b' o l.toNat) fun d d' q hs hq => ⟨blitBytesSlice_size _ _ _ _ _, blitBytesSlice_size _ _ _ _ _, fun i => ⟨fun hi => ?_, fun hi => ?_⟩⟩
     · have hf := hb.fit hz
-      rw [blit_get! d q b o l.toNat i hf hq (by omega), blit_get! d' q b' o l.toNat i (hb.size ▸ hf) (hs ▸ hq) (by omega), if_pos hi, if_pos hi]
+      rw [blit_get! d q b o l.toNat i hf hq (by omega), blit_get! d' q b' o l.toNat i (hb.size ▸ hf) (hs ▸ hq) (by omega), ite_eq_left hi, ite_eq_left hi]
       exact hb.bytes _ (by omega)
     · exact ⟨blit_outside _ _ _ _ _ _ hi, blit_outside _ _ _ _ _ _ hi⟩
 
@@ -249,14 +249,14 @@ theorem fill_pair (hl : SameLayout m n) (v l : UInt64) (x : UInt8) :
     (fillGuestSlice cfg m v l x = none ∧ fillGuestSlice cfg n v l x = none) ∨
       ∃ m' n', fillGuestSlice cfg m v l x = some m' ∧ fillGuestSlice cfg n v l x = some n' ∧ Follow (Slice cfg m v l) m n m' n' := by
   cases hz : l == 0 with
-  | true => exact .inr ⟨m, n, if_pos hz, if_pos hz, still_empty hl fun p h => by have := h.1; rw [hz] at this; cases this⟩
+  | true => exact .inr ⟨m, n, ite_eq_left hz, ite_eq_left hz, still_empty hl fun p h => by have := h.1; rw [hz] at this; cases this⟩
   | false =>
     rw [fill_eq m v l x hz, fill_eq n v l x hz]
     refine set_pair hl hz (f := fun d off => fillBytes d off l.toNat x) (f' := fun d off => fillBytes d off l.toNat x) fun d d' q hs hq => ⟨fillBytes_size _ _ _ _, fillBytes_size _ _ _ _, fun i => ?_⟩
     rw [fill_get!, fill_get!]
     constructor
-    · intro hi; rw [if_pos (by omega), if_pos (by omega)]
-    · intro hi; rw [if_neg (by omega), if_neg (by omega)]; exact ⟨rfl, rfl⟩
+    · intro hi; rw [ite_eq_left (by omega), ite_eq_left (by omega)]
+    · intro hi; rw [ite_eq_right (by omega), ite_eq_right (by omega)]; exact ⟨rfl, rfl⟩
 
 /-- The same bytes `b` written to both. -/
 theorem write_pair (hl : SameLayout m n) (v : UInt64) (b : ByteArray) :
@@ -272,8 +272,8 @@ theorem write_pair (hl : SameLayout m n) (v : UInt64) (b : ByteArray) :
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
     by_cases hb : b.size ≥ UInt64.size
-    · rw [if_pos hb, if_pos hb]; exact .inl ⟨rfl, rfl⟩
-    · rw [if_neg hb, if_neg hb]
+    · rw [ite_eq_left hb, ite_eq_left hb]; exact .inl ⟨rfl, rfl⟩
+    · rw [ite_eq_right hb, ite_eq_right hb]
       exact blit_pair hl v _ ⟨rfl, fun _ => by rw [toNat_ofNat_size hb]; omega, fun _ _ => rfl⟩
 
 theorem canWrite_eq (m : GuestMem) (v l : UInt64) : canWriteGuestSlice cfg m v l = if l == 0 then true else
@@ -306,7 +306,7 @@ theorem setAt_layout (m : GuestMem) (q : Spot) {d : ByteArray} (h : d.size = (re
 /-- A slice is where it was after a write. -/
 theorem blit_layout {v l : UInt64} {b : ByteArray} {o : Nat} {m' : GuestMem} (h : blitGuestSliceFrom cfg m v b o l = some m') : SameLayout m m' := by
   cases hz : l == 0 with
-  | true => unfold blitGuestSliceFrom at h; rw [if_pos hz] at h; cases h; exact SameLayout.refl _
+  | true => unfold blitGuestSliceFrom at h; rw [ite_eq_left hz] at h; cases h; exact SameLayout.refl _
   | false =>
     rw [blit_eq m v l b o hz] at h
     split at h
@@ -338,8 +338,7 @@ def readsOf (c : SyscallCfg) (h : UInt32) (s : VmState) (p : Spot) : Prop :=
   if h = SYS_SOL_LOG ∨ h = SYS_SOL_SET_RETURN_DATA then S (s.getReg 1) (s.getReg 2)
   else if h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE then S (s.getReg 2) (s.getReg 3)
   else if h = SYS_SOL_MEMCMP then S (s.getReg 1) (s.getReg 3) ∨ S (s.getReg 2) (s.getReg 3)
-  else if h = SYS_SOL_LOG_DATA then S (s.getReg 1) (s.getReg 2 * 16)
-  else if h = SYS_SOL_SHA256 then S (s.getReg 1) (s.getReg 2 * 16) ∨ Pointed c.vm s.mem (s.getReg 1) (s.getReg 2) p
+  else if h = SYS_SOL_LOG_DATA ∨ h = SYS_SOL_SHA256 then S (s.getReg 1) (s.getReg 2 * 16) ∨ Pointed c.vm s.mem (s.getReg 1) (s.getReg 2) p
   else if h = SYS_SOL_CREATE_PROGRAM_ADDRESS ∨ h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then
     S (s.getReg 1) (s.getReg 2 * 16) ∨ Pointed c.vm s.mem (s.getReg 1) (s.getReg 2) p ∨ S (s.getReg 3) 32
   else if h = SYS_SOL_GET_SYSVAR then S (s.getReg 1) 32
@@ -439,8 +438,8 @@ theorem consume_pair (s : VmState) (n : GuestMem) (cost : UInt64) : (consumeCu s
     ∃ k, consumeCu s cost = some { s with cu := k } ∧ consumeCu (withMem s n) cost = some { withMem s n with cu := k } := by
   unfold consumeCu
   by_cases h : (s.cu < 0 || cost > s.cu.toUInt64) = true
-  · exact .inl ⟨if_pos h, if_pos h⟩
-  · exact .inr ⟨_, if_neg h, if_neg h⟩
+  · exact .inl ⟨ite_eq_left h, ite_eq_left h⟩
+  · exact .inr ⟨_, ite_eq_right h, ite_eq_right h⟩
 
 /-- A sysvar call that writes `b`. -/
 theorem fine_sysvar (hl : SameLayout s.mem n) {k : Int64} (v : UInt64) (b : ByteArray) (r0 : UInt64) (hB : ∀ p, B p ↔ Slice c.vm s.mem v (UInt64.ofNat b.size) p) (hH : ∀ p, ¬ H .syscallAbort p := by exact fun _ h => h) :
@@ -791,6 +790,20 @@ theorem valid_pair (hl : SameLayout s.mem n) {a b : ByteArray} {o : Nat} {k : UI
     rw [valid_pair hl hk hd j (i + 1) (by omega)]
     rcases resolve_there (cfg := c.vm) hl (readU64LE a (o + i * 16)) (readU64LE a (o + i * 16 + 8)) with ⟨g1, g2⟩ | ⟨x, y, g1, g2⟩ <;> rw [g1, g2] <;> rfl
 
+/-- Each payload selected by the descriptor array is the same on a replay that
+    agrees on the read set. This also covers empty slices and failed translations. -/
+theorem logData_payload_pair (hl : SameLayout s.mem n)
+    (hr : ∀ p, readsOf c SYS_SOL_LOG_DATA s p → byteAt s.mem p = byteAt n p)
+    {d : ByteArray} {o i : Nat}
+    (hd : resolveReadSlice c.vm s.mem (s.getReg 1) (s.getReg 2 * 16) = some (d, o))
+    (hi : i < (s.getReg 2).toNat) :
+    readGuestSlice c.vm n (readU64LE d (o + i * 16)) (readU64LE d (o + i * 16 + 8)) =
+    readGuestSlice c.vm s.mem (readU64LE d (o + i * 16)) (readU64LE d (o + i * 16 + 8)) :=
+  read_pair hl _ _ fun p hp => hr p (Or.inr (show Pointed c.vm s.mem (s.getReg 1) (s.getReg 2) p from
+    ⟨d, o, i, hd, hi, hp⟩))
+
+#trjitt_verify_axioms logData_payload_pair
+
 theorem logData_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_LOG_DATA s p → byteAt s.mem p = byteAt n p) : F SYS_SOL_LOG_DATA := by
   have e : ∀ u, solanaBuiltinSyscallHandler c SYS_SOL_LOG_DATA u =
       match consumeCu u 100 with
@@ -818,7 +831,7 @@ theorem logData_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_LO
   simp only [hmx, ↓reduceIte]
   simp only [← hl.aligned c]
   have hk := mul16_toNat (UInt64.not_lt.mp hmx) (by decide)
-  rcases resolve_pair (cfg := c.vm) hl (s.getReg 1) (s.getReg 2 * 16) hr with ⟨g1, g2⟩ | ⟨a, b, o, g1, g2, g3⟩ <;> rw [g1, g2]
+  rcases resolve_pair (cfg := c.vm) hl (s.getReg 1) (s.getReg 2 * 16) (fun p hp => hr p (Or.inl hp)) with ⟨g1, g2⟩ | ⟨a, b, o, g1, g2, g3⟩ <;> rw [g1, g2]
   · exact fine_halt hl _ _
   dsimp only
   split

@@ -270,7 +270,8 @@ def certifyBehind (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env
   let B : PackedIrProg := { P with entryPc := u.pc }
   let R : PackedIrProg := { withLandings B L with slots := ns }
   if env.template.frames.size = 0 ∧ u.frames.size = 0 ∧ u.regs.size = 11 ∧ memRegionsEq u.mem.extRegions env.template.mem.extRegions = true then
-    match skipRun c allow M R m ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ with
+    -- The host replays all skipped messages. The synthetic entry must make no system calls.
+    match skipRun c (fun _ => false) M R m ⟨u, env.marks.onlyInput u, .start u env.marks, 0⟩ with
     | none => none
     | some b => if agree a b && decide (b.k ≤ a.k) && certifyAll M B F L ns S use ⟨env.maxSteps, env.maxForks⟩ a.t a.T then some b else none
   else none
@@ -307,8 +308,7 @@ def recordSkippedCall (c : SyscallCfg) (P : PackedIrProg) (a : Trail) (out : Byt
     else log, k + 1)
   | _ => out
 
-/-- What the prefix logs, for the host to log in its place (each line with its length before it), and how many system calls it makes. The state of a program says nothing of its log, and
-neither do the theorems. -/
+/-- What the prefix logs, for the host to log in its place (each line with its length before it), and how many system calls it makes. See `SlotSpecLogObs.lean` for the replay theorem. -/
 def skippedCalls (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : PackedIrProg) : Nat → SlotSpec.Trail → ByteArray × Nat → ByteArray × Nat
   | 0, _, out => out
   | n + 1, a, out =>
@@ -318,6 +318,26 @@ def skippedCalls (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (P : 
     | some b => skippedCalls c allow M P n b out
 
 /-! ## 4. Soundness -/
+
+/-- Entry code that passed with all system calls disabled passes under any host policy. -/
+theorem skipRun_noCalls {c : SyscallCfg} {M : SysModel} {P : PackedIrProg} (allow : UInt32 → Bool)
+    {n : Nat} {a b : Trail} (h : skipRun c (fun _ => false) M P n a = some b) :
+    skipRun c allow M P n a = some b := by
+  induction n generalizing a with
+  | zero => exact h
+  | succ n ih =>
+    obtain ⟨u, hu, hb⟩ := Option.bind_eq_some_iff.mp h
+    refine Option.bind_eq_some_iff.mpr ⟨u, ?_, ih hb⟩
+    cases a
+    unfold skipStep at hu ⊢
+    dsimp only at hu ⊢
+    split at hu
+    · rename_i hlt
+      rw [ite_eq_left hlt]
+      split at hu
+      · cases hu
+      · exact hu
+    · cases hu
 
 theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {F : Finder (asProg P)} {n m : Nat} {a b : SlotSpec.Trail} {u : VmState} {L : BitSet}
     {ns : ByteArray} {S : BitSet} {use : SysUse} (ha : skipRun c allow M (openBase P) n ⟨env.template, env.marks, .start env.template env.marks, 0⟩ = some a)
@@ -344,7 +364,7 @@ theorem certifyBehind_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysM
   cases h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
   obtain ⟨⟨k1, k2⟩, k3⟩ := hk
-  obtain ⟨s, hs, r1, r2⟩ := reentry_run hM hX ha hb k1 k2 g1 (Array.eq_empty_of_size_eq_zero g2) g3 hui hro (memRegionsEq_sound g4) hm hcu hd
+  obtain ⟨s, hs, r1, r2⟩ := reentry_run hM hX ha (skipRun_noCalls allow hb) k1 k2 g1 (Array.eq_empty_of_size_eq_zero g2) g3 hui hro (memRegionsEq_sound g4) hm hcu hd
   simp only [certifyAll, Bool.and_eq_true] at k3
   obtain ⟨⟨c1, c2⟩, c3⟩ := k3
   have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := fun i hi => certifyStatic_agrees M.stops _ ns S c1 i hi

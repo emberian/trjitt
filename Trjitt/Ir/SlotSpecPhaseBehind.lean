@@ -40,7 +40,7 @@ def silent (allow : UInt32 → Bool) (h : UInt32) : Bool := allow h && h != SYS_
 theorem PhaseHost.silent {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {sys : SyscallHandler} (h : PhaseHost c allow M sys) : PhaseHost c (silent allow) M sys where
   model := h.model
   exact := fun q s s' ha => h.exact q s s' (by simp only [SlotSpecialize.silent, Bool.and_eq_true] at ha; exact ha.1)
-  poor  := fun q s v ha => h.poor q s v (by simp only [SlotSpecialize.silent, Bool.and_eq_true] at ha; exact ha.1)
+  poor  := fun q s k ha => h.poor q s k (by simp only [SlotSpecialize.silent, Bool.and_eq_true] at ha; exact ha.1)
   pcWf  := h.pcWf
   blind := h.blind
   bail  := h.bail
@@ -64,10 +64,20 @@ def checkPhased (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env :
 def Renamed (φ : Origin) (v w : VmState) : Prop :=
   w.pc = φ.at v.pc ∧ w.cu = v.cu ∧ w.frames = (φ.map v).frames ∧ w.mem = v.mem
 
+/-- `P` cannot pay for `st`: whoever does not stop it by its fuel sees it run out of units, at an instruction or inside a system call. -/
+def Spent (P : PackedIrProg) (sys : SyscallHandler) (st : VmState) : Prop :=
+  ∀ f, ∃ e w, packedSemantics.runFuel P sys f st = .halt e w ∧ (e = .outOfCompute ∨ (e = .syscallAbort ∧ w.cu.toInt ≤ 0))
+
+theorem spent_of_dies {P : PackedIrProg} {sys : SyscallHandler} {st : VmState} {s : PackedIrState} (h : Leads P sys { vm := st } s) (d : Dies P sys s) : Spent P sys st := fun f => by
+  obtain ⟨e, w, hw, hb⟩ := h.dies d f
+  exact ⟨e, w, hw, hb.imp id fun h => ⟨h.1, h.2.1⟩⟩
+
 /-- **Phases, end to end.** Let the check accept `r`, and let `st` be a call that matches the environment and can pay `r.needs` units. The host enters `r.prog` in
 `reentryState st r.state cu`, with `r.debit` units less. Then
 * what the residual ends with other than running out of compute units, the original program ends with on `st`, with the same memory, units and result, unless the residual gave up;
 * what the original ends with other than running out of compute units, the residual ends with, or it gives up;
+* where one of them ends inside a system call without the units for it, the other runs out of units too, perhaps at an instruction (`Spent`). The runtime has
+  different errors for the two, so a host whose residual ran out of units runs the original program;
 * when it gives up, it has invoked nothing. -/
 theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {P : PackedIrProg} {r : Phased} (h : checkPhased c allow M env P r = none)
     (hui : r.state.mem.input = env.template.mem.input) (hro : r.state.mem.rodata = env.template.mem.rodata) {sys : SyscallHandler} (hh : PhaseHost c allow M sys) {st : VmState}
@@ -75,9 +85,11 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
     (hland : ∀ s J, (∀ f, packedSemantics.runFuel r.prog sys (J + f) (reentryState st r.state cu) = packedSemantics.runFuel r.prog sys f s) →
       KeptLand r.prog r.cert.K r.L r.cert.φ.n sys { vm := s }) :
     (∀ f k v, packedSemantics.runFuel r.prog sys f (reentryState st r.state cu) = .halt k v → k ≠ .outOfCompute →
-      GaveUp r.prog v ∨ ∃ f' w, packedSemantics.runFuel P sys f' st = .halt k w ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)) ∧
+      GaveUp r.prog v ∨ (∃ f' w, packedSemantics.runFuel P sys f' st = .halt k w ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)) ∨
+        (k = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ Spent P sys st)) ∧
     (∀ f k w, packedSemantics.runFuel P sys f st = .halt k w → k ≠ .outOfCompute →
-      ∃ f' k' v, packedSemantics.runFuel r.prog sys f' (reentryState st r.state cu) = .halt k' v ∧ (GaveUp r.prog v ∨ (k' = k ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)))) := by
+      (∃ f' k' v, packedSemantics.runFuel r.prog sys f' (reentryState st r.state cu) = .halt k' v ∧ (GaveUp r.prog v ∨ (k' = k ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)))) ∨
+        (k = .syscallAbort ∧ w.cu.toInt ≤ 0 ∧ Spent r.prog sys (reentryState st r.state cu))) := by
   unfold checkPhased at h
   dsimp only at h
   split at h
@@ -135,6 +147,8 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
   have e1 : s1 = { vm := r.cert.φ.map s2.vm } := by rw [← e]; rw [es]; rfl
   rw [e1] at l1
   rw [es] at l2
+  have m1 := l1
+  have m2 := l2
   obtain ⟨J1, i0, i1, i2⟩ := l1
   obtain ⟨J2, j0, j1, j2⟩ := l2
   have hag : ∀ i, i < P.numSlots → DirectEntries.agrees P i = true := scan_agrees P g0
@@ -149,7 +163,22 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       rw [hw] at hr; cases hr; exact absurd rfl hk
     have hr : packedSemantics.runState r.prog sys f { vm := reentryState st r.state cu } = .halt k v := hr
     rw [show f = J2 + (f - J2) by omega, j1] at hr
-    refine (q1 _ k v hr hk).imp id fun ⟨f', h'⟩ => ⟨J1 + f', ?_⟩
+    rcases q1 _ k v hr hk with h' | ⟨f', h'⟩ | ⟨h', d⟩
+    · exact .inl h'
+    rotate_left
+    · rcases h' with h' | ⟨h1, h2, -⟩
+      · exact absurd h' hk
+      refine .inr (.inr ⟨h1, h2, fun g => ?_⟩)
+      obtain ⟨e, u, hu, hb⟩ := spent_of_dies m1 d g
+      have ho := hbase g
+      rw [hu] at ho
+      cases hP : packedSemantics.runFuel P sys g st with
+      | cont w => rw [hP] at ho; exact ho.elim
+      | halt e' w =>
+        rw [hP] at ho
+        obtain ⟨rfl, -, x2, -⟩ := ho
+        exact ⟨e, w, rfl, hb.imp id fun h => ⟨h.1, by rw [← x2]; exact h.2⟩⟩
+    refine .inr (.inl ⟨J1 + f', ?_⟩)
     have hB : packedSemantics.runFuel (openBase P) sys (J1 + f') st = .halt k (r.cert.φ.map v) := (i1 f').trans h'
     have ho := hbase (J1 + f')
     rw [hB] at ho
@@ -171,8 +200,12 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       by_cases g : f < J1
       · obtain ⟨w', hw⟩ := i2 f g; rw [hw] at hB; cases hB; exact absurd rfl hk
       rw [show f = J1 + (f - J1) by omega, i1] at hB
-      obtain ⟨f', k2, v, h1, h2⟩ := q2 _ k' u hB hk
-      refine ⟨J2 + f', k2, v, (j1 f').trans h1, h2.imp id fun ⟨h3, h4⟩ => ?_⟩
+      rcases q2 _ k' u hB hk with ⟨f', k2, v, h1, h2⟩ | ⟨h1, d⟩
+      rotate_left
+      · rcases h1 with h1 | ⟨h1, h2, -⟩
+        · exact absurd h1 hk
+        · exact .inr ⟨h1, by rw [← x2]; exact h2, spent_of_dies m2 d⟩
+      refine .inl ⟨J2 + f', k2, v, (j1 f').trans h1, h2.imp id fun ⟨h3, h4⟩ => ?_⟩
       subst h4
       exact ⟨h3, ⟨x1.symm, x2.symm, x3.symm, x4.symm⟩, fun hok => (x5 hok).symm⟩
 

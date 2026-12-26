@@ -24,11 +24,11 @@ theorem set_builtin (c : SyscallCfg) : SetOk c.vm (solanaBuiltinSyscallHandler c
   obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
   have e : solanaBuiltinSyscallHandler c SYS_SOL_SET_RETURN_DATA t =
       match consumeCu t (t.getReg 2 / 250 + 100) with
-      | none => .halt .outOfCompute { t with cu := -1 }
+      | none => .halt .syscallAbort { t with cu := 0 }
       | some st1 =>
         if t.getReg 2 > MAX_RETURN_DATA then .halt .syscallAbort st1
         else match readGuestSlice c.vm st1.mem (t.getReg 1) (t.getReg 2) with
-          | none => .halt .accessViolation st1
+          | none => .halt .syscallAbort st1
           | some payload => .cont ({ st1 with returnData := payload, returnProgramId := if st1.returnProgramId.size == 32 then st1.returnProgramId else zeroPubkey32 }.setReg 0 0) := rfl
   have hm : s1.mem = t.mem := by rw [e1]
   refine ⟨{ s1 with returnData := b, returnProgramId := if s1.returnProgramId.size == 32 then s1.returnProgramId else zeroPubkey32 }.setReg 0 0,
@@ -40,20 +40,20 @@ theorem get_builtin (c : SyscallCfg) : GetOk c.vm (solanaBuiltinSyscallHandler c
   intro t hc hsz
   have e : solanaBuiltinSyscallHandler c SYS_SOL_GET_RETURN_DATA t =
       match consumeCu t 100 with
-      | none => .halt .outOfCompute { t with cu := -1 }
+      | none => .halt .syscallAbort { t with cu := 0 }
       | some st1 =>
         let avail : UInt64 := st1.returnData.size.toUInt64
         let copyLen : UInt64 := if avail < t.getReg 2 then avail else t.getReg 2
         if copyLen == 0 then .cont (st1.setReg 0 avail)
         else match consumeCu st1 ((copyLen + 32) / 250) with
-          | none => .halt .outOfCompute { st1 with cu := -1 }
+          | none => .halt .syscallAbort { st1 with cu := 0 }
           | some st2 =>
             match blitGuestSliceFrom c.vm st2.mem (t.getReg 1) st2.returnData 0 copyLen with
-            | none => .halt .accessViolation st2
+            | none => .halt .syscallAbort st2
             | some mem1 =>
               let pid := if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32
               match writeGuestSlice c.vm mem1 (t.getReg 3) pid with
-              | none => .halt .accessViolation st2
+              | none => .halt .syscallAbort st2
               | some mem2 => .cont ({ st2 with mem := mem2 }.setReg 0 avail) := rfl
   dsimp only
   generalize hn : min t.returnData.size (t.getReg 2).toNat = n

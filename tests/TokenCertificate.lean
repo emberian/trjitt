@@ -31,10 +31,14 @@ def main (args : List String) : IO UInt32 := do
   let spl ← IO.FS.readBinFile s!"{dir}/spl_token.so"
   let file := sha spl
   check s!"spl_token.so is {file}, as in the manifest and the header" (manifest.contains file && header.contains file)
+  -- Older clusters run the program with a gap behind every stack frame (`virtual_address_space_adjustments` off).
+  match Decompile.TokenFastPath.certify spl false with
+  | .error e => check s!"certificate of SPL Token's transfers, with stack gaps: {e}" false
+  | .ok c => check "SPL Token's certificate with stack gaps" c.prog.cfg.enableStackFrameGaps
   match Decompile.TokenFastPath.certify spl with
   | .error e => check s!"certificate of SPL Token's transfers: {e}" false
   | .ok c =>
-    check "SPL Token has the twelve transfer paths of transfer_instr and checked_instr" true
+    check "SPL Token has the twelve transfer paths of transfer_instr and checked_instr, with the frames side by side as hosts run it" (!c.prog.cfg.enableStackFrameGaps)
     let relocated := sha (image c.image)
     check s!"its relocated image is {relocated}, as in the header" (header.contains relocated)
     -- A file whose first instruction differs in one bit has no certificate.

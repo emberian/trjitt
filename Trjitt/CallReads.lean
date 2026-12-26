@@ -388,11 +388,13 @@ def halfFound (c : SyscallCfg) (s : VmState) : Bool :=
   | none => false
   | some (seeds, pid) => match pdaFind c.crypto seeds pid 0 255 with
     | none => false
-    | some (_, h) => (writeGuestSlice c.vm s.mem (s.getReg 4) h).isSome
+    | some (k, h) => match consumeCu s (pdaUnits * (k.toUInt64 + 1)) with
+      | none => false
+      | some _ => pdaOutsApart c.vm s.mem (s.getReg 4) (s.getReg 5) && (writeGuestSlice c.vm s.mem (s.getReg 4) h).isSome
 
 /-- A call that ends the program stores nothing, with one exception: `sol_try_find_program_address` that can store the address and not the bump. -/
 def haltStores (c : SyscallCfg) (h : UInt32) (s : VmState) (e : ExitCode) (p : Spot) : Prop :=
-  h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS ∧ e = .accessViolation ∧ halfFound c s = true ∧ Slice c.vm s.mem (s.getReg 4) 32 p
+  h = SYS_SOL_TRY_FIND_PROGRAM_ADDRESS ∧ e = .syscallAbort ∧ halfFound c s = true ∧ Slice c.vm s.mem (s.getReg 4) 32 p
 
 /-- **What the built-in calls read and store.** -/
 def builtinView (c : SyscallCfg) : SysView where
@@ -441,7 +443,7 @@ theorem consume_pair (s : VmState) (n : GuestMem) (cost : UInt64) : (consumeCu s
   · exact .inr ⟨_, if_neg h, if_neg h⟩
 
 /-- A sysvar call that writes `b`. -/
-theorem fine_sysvar (hl : SameLayout s.mem n) {k : Int64} (v : UInt64) (b : ByteArray) (r0 : UInt64) (hB : ∀ p, B p ↔ Slice c.vm s.mem v (UInt64.ofNat b.size) p) (hH : ∀ p, ¬ H .accessViolation p := by exact fun _ h => h) :
+theorem fine_sysvar (hl : SameLayout s.mem n) {k : Int64} (v : UInt64) (b : ByteArray) (r0 : UInt64) (hB : ∀ p, B p ↔ Slice c.vm s.mem v (UInt64.ofNat b.size) p) (hH : ∀ p, ¬ H .syscallAbort p := by exact fun _ h => h) :
     Fine H B s.mem n (sysvarWrite c { s with cu := k } v b r0) (sysvarWrite c { withMem s n with cu := k } v b r0) := by
   unfold sysvarWrite
   simp only [withMem_mem]
@@ -449,7 +451,7 @@ theorem fine_sysvar (hl : SameLayout s.mem n) {k : Int64} (v : UInt64) (b : Byte
   · rw [h1, h2]; exact fine_halt hl _ _ hH
   · rw [h1, h2]; exact fine_put h3 hB
 
-theorem fine_none (hl : SameLayout s.mem n) {k : Int64} (v : UInt64) (r0 : UInt64) (hB : ∀ p, ¬ B p) (hH : ∀ p, ¬ H .accessViolation p := by exact fun _ h => h) :
+theorem fine_none (hl : SameLayout s.mem n) {k : Int64} (v : UInt64) (r0 : UInt64) (hB : ∀ p, ¬ B p) (hH : ∀ p, ¬ H .syscallAbort p := by exact fun _ h => h) :
     Fine H B s.mem n (sysvarWrite c { s with cu := k } v ByteArray.empty r0) (sysvarWrite c { withMem s n with cu := k } v ByteArray.empty r0) :=
   fine_sysvar hl v _ r0 (fun p => ⟨fun h => (hB p h).elim, fun h => by have := h.1; cases this⟩) hH
 
@@ -487,9 +489,9 @@ local notation "F" h => Fine (fun _ _ => False) (storesTo c h s) s.mem n (solana
 theorem log_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_LOG s p → byteAt s.mem p = byteAt n p) : F SYS_SOL_LOG := by
   rw [builtin_log, builtin_log]
   show Fine _ _ _ _ _ (match consumeCu (withMem s n) (if s.getReg 2 ≥ 100 then s.getReg 2 else 100) with
-    | none => .halt .outOfCompute { withMem s n with cu := -1 }
+    | none => .halt .syscallAbort { withMem s n with cu := 0 }
     | some st1 => match resolveReadSlice c.vm st1.mem (s.getReg 1) (s.getReg 2) with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some (buf, off) => if !isValidUtf8Slice buf off (s.getReg 2).toNat then .halt .syscallAbort st1 else .cont (st1.setReg 0 0))
   rcases consume_pair s n (if s.getReg 2 ≥ 100 then s.getReg 2 else 100) with ⟨h1, h2⟩ | ⟨k, h1, h2⟩
   · rw [h1, h2]; exact fine_halt hl _ _
@@ -534,7 +536,7 @@ theorem fixed_fine {h : UInt32} (hh : h = SYS_SOL_LOG_64 ∨ h = SYS_SOL_LOG_COM
 
 theorem height_fine (hl : SameLayout s.mem n) : F SYS_SOL_GET_STACK_HEIGHT := by
   have e : ∀ u, solanaBuiltinSyscallHandler c SYS_SOL_GET_STACK_HEIGHT u =
-      match consumeCu u 100 with | none => .halt .outOfCompute { u with cu := -1 } | some u1 => .cont (u1.setReg 0 c.stackHeight.toUInt64) := fun _ => rfl
+      match consumeCu u 100 with | none => .halt .syscallAbort { u with cu := 0 } | some u1 => .cont (u1.setReg 0 c.stackHeight.toUInt64) := fun _ => rfl
   rw [e, e]
   rcases consume_pair s n 100 with ⟨h1, h2⟩ | ⟨k, h1, h2⟩ <;> rw [h1, h2]
   · exact fine_halt hl _ _
@@ -621,11 +623,11 @@ theorem cmp_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_MEMCMP
 theorem setReturn_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_SET_RETURN_DATA s p → byteAt s.mem p = byteAt n p) : F SYS_SOL_SET_RETURN_DATA := by
   have e : ∀ u, solanaBuiltinSyscallHandler c SYS_SOL_SET_RETURN_DATA u =
       match consumeCu u (u.getReg 2 / 250 + 100) with
-      | none => .halt .outOfCompute { u with cu := -1 }
+      | none => .halt .syscallAbort { u with cu := 0 }
       | some st1 =>
         if u.getReg 2 > MAX_RETURN_DATA then .halt .syscallAbort st1
         else match readGuestSlice c.vm st1.mem (u.getReg 1) (u.getReg 2) with
-          | none => .halt .accessViolation st1
+          | none => .halt .syscallAbort st1
           | some payload =>
             let pid := if st1.returnProgramId.size == 32 then st1.returnProgramId else zeroPubkey32
             .cont ({ st1 with returnData := payload, returnProgramId := pid }.setReg 0 0) := fun _ => rfl
@@ -644,17 +646,17 @@ theorem setReturn_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_
 theorem getReturn_fine (hl : SameLayout s.mem n) : F SYS_SOL_GET_RETURN_DATA := by
   have e : ∀ u, solanaBuiltinSyscallHandler c SYS_SOL_GET_RETURN_DATA u =
       match consumeCu u 100 with
-      | none => .halt .outOfCompute { u with cu := -1 }
+      | none => .halt .syscallAbort { u with cu := 0 }
       | some st1 =>
         if returned { st1 with regs := u.regs } == 0 then .cont (st1.setReg 0 st1.returnData.size.toUInt64)
         else match consumeCu st1 ((returned { st1 with regs := u.regs } + 32) / 250) with
-          | none => .halt .outOfCompute { st1 with cu := -1 }
+          | none => .halt .syscallAbort { st1 with cu := 0 }
           | some st2 =>
             match blitGuestSliceFrom c.vm st2.mem (u.getReg 1) st2.returnData 0 (returned { st1 with regs := u.regs }) with
-            | none => .halt .accessViolation st2
+            | none => .halt .syscallAbort st2
             | some mem1 =>
               match writeGuestSlice c.vm mem1 (u.getReg 3) (if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32) with
-              | none => .halt .accessViolation st2
+              | none => .halt .syscallAbort st2
               | some mem2 => .cont ({ st2 with mem := mem2 }.setReg 0 st1.returnData.size.toUInt64) := fun _ => rfl
   rw [e, e]
   simp only [withMem_getReg]
@@ -792,20 +794,20 @@ theorem valid_pair (hl : SameLayout s.mem n) {a b : ByteArray} {o : Nat} {k : UI
 theorem logData_fine (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_LOG_DATA s p → byteAt s.mem p = byteAt n p) : F SYS_SOL_LOG_DATA := by
   have e : ∀ u, solanaBuiltinSyscallHandler c SYS_SOL_LOG_DATA u =
       match consumeCu u 100 with
-      | none => .halt .outOfCompute { u with cu := -1 }
+      | none => .halt .syscallAbort { u with cu := 0 }
       | some st1 =>
         if u.getReg 2 > MAX_LOG_DATA_SLICES then .halt .syscallAbort st1
         else match resolveReadSlice c.vm st1.mem (u.getReg 1) (u.getReg 2 * 16) with
-          | none => .halt .accessViolation st1
+          | none => .halt .syscallAbort st1
           | some (descs, dOff) =>
             if !hostAligned c st1.mem (u.getReg 1) (u.getReg 2 * 16) 8 then .halt .syscallAbort st1 else
             match logDataSumLengths descs dOff (u.getReg 2).toNat 0 0 with
-            | none => .halt .outOfCompute { st1 with cu := -1 }
+            | none => .halt .syscallAbort { st1 with cu := 0 }
             | some totalBytes =>
-              if totalBytes > 0xFFFFFFFFFFFFFFFF - u.getReg 2 * 100 then .halt .outOfCompute { st1 with cu := -1 }
+              if totalBytes > 0xFFFFFFFFFFFFFFFF - u.getReg 2 * 100 then .halt .syscallAbort { st1 with cu := 0 }
               else match consumeCu st1 (u.getReg 2 * 100 + totalBytes) with
-                | none => .halt .outOfCompute { st1 with cu := -1 }
-                | some st2 => if !logDataValidateSlices c.vm st2.mem descs dOff (u.getReg 2).toNat 0 then .halt .accessViolation st2 else .cont (st2.setReg 0 0) := fun _ => rfl
+                | none => .halt .syscallAbort { st1 with cu := 0 }
+                | some st2 => if !logDataValidateSlices c.vm st2.mem descs dOff (u.getReg 2).toNat 0 then .halt .syscallAbort st2 else .cont (st2.setReg 0 0) := fun _ => rfl
   rw [e, e]
   simp only [withMem_getReg]
   rcases consume_pair s n 100 with ⟨h1, h2⟩ | ⟨k, h1, h2⟩ <;> rw [h1, h2]
@@ -877,7 +879,7 @@ theorem create_fine (hcr : c.crypto.Sized) (hl : SameLayout s.mem n) (hr : ∀ p
       | none => .halt .syscallAbort u
       | some (seeds, pid) =>
         match consumeCu u pdaUnits with
-        | none => .halt .outOfCompute { u with cu := -1 }
+        | none => .halt .syscallAbort { u with cu := 0 }
         | some st1 =>
           if c.crypto.onCurve (c.crypto.sha256 (seeds ++ pid ++ pdaMarker)) then sysvarWrite c st1 (u.getReg 4) ByteArray.empty 1
           else sysvarWrite c st1 (u.getReg 4) (c.crypto.sha256 (seeds ++ pid ++ pdaMarker)) 0 := fun _ => rfl
@@ -906,7 +908,6 @@ theorem apart_pair (hl : SameLayout s.mem n) (a b : UInt64) : pdaOutsApart c.vm 
 theorem find_fine (hcr : c.crypto.Sized) (hl : SameLayout s.mem n) (hr : ∀ p, readsOf c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s p → byteAt s.mem p = byteAt n p) :
     Fine (haltStores c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s) (storesTo c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s) s.mem n (solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s)
       (solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS (withMem s n)) := by
-  have hA : ∀ e, e ≠ .accessViolation → ∀ p, ¬ haltStores c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s e p := fun e he p h => he h.2.1
   have e : ∀ u, solanaBuiltinSyscallHandler c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS u =
       match pdaInputs c u 15 with
       | none => .halt .syscallAbort u
@@ -914,21 +915,21 @@ theorem find_fine (hcr : c.crypto.Sized) (hl : SameLayout s.mem n) (hr : ∀ p, 
         match pdaFind c.crypto seeds pid 0 255 with
         | none =>
           match consumeCu u (pdaUnits * 256) with
-          | none => .halt .outOfCompute { u with cu := -1 }
+          | none => .halt .syscallAbort { u with cu := 0 }
           | some st1 => sysvarWrite c st1 (u.getReg 4) ByteArray.empty 1
         | some (k, h) =>
           match consumeCu u (pdaUnits * (k.toUInt64 + 1)) with
-          | none => .halt .outOfCompute { u with cu := -1 }
+          | none => .halt .syscallAbort { u with cu := 0 }
           | some st1 =>
             if !pdaOutsApart c.vm st1.mem (u.getReg 4) (u.getReg 5) then .halt .syscallAbort st1
             else match writeGuestSlice c.vm st1.mem (u.getReg 4) h with
-              | none => .halt .accessViolation st1
+              | none => .halt .syscallAbort st1
               | some m1 => sysvarWrite c { st1 with mem := m1 } (u.getReg 5) (ByteArray.mk #[(255 - k).toUInt8]) 0 := fun _ => rfl
   have hW : ∀ p, storesTo c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s p ↔ findsAddress c s = true ∧ (Slice c.vm s.mem (s.getReg 4) 32 p ∨ Slice c.vm s.mem (s.getReg 5) 1 p) := fun _ => Iff.rfl
   rw [e, e, inputs_pair hl (by decide) hr]
   simp only [withMem_getReg]
   cases hi : pdaInputs c s 15 with
-  | none => exact fine_halt hl _ s.cu (hA _ (by decide))
+  | none => exact fine_halt hl _ s.cu fun p hp => by have := hp.2.2.1; simp only [halfFound, hi] at this; cases this
   | some x =>
     obtain ⟨seeds, pid⟩ := x
     dsimp only
@@ -937,26 +938,28 @@ theorem find_fine (hcr : c.crypto.Sized) (hl : SameLayout s.mem n) (hr : ∀ p, 
     | none =>
       dsimp only
       rcases consume_pair s n (pdaUnits * 256) with ⟨h1, h2⟩ | ⟨k, h1, h2⟩ <;> rw [h1, h2]
-      · exact fine_halt hl _ _ (hA _ (by decide))
+      · exact fine_halt hl _ _ fun p hp => by have := hp.2.2.1; simp only [halfFound, hi, hf] at this; cases this
       · exact fine_none hl _ _ (fun p hp => by have := ((hW p).mp hp).1; rw [hc, hf] at this; cases this) fun p hp => by
           have := hp.2.2.1; simp only [halfFound, hi, hf] at this; cases this
     | some y =>
       obtain ⟨j, d⟩ := y
       dsimp only
       rcases consume_pair s n (pdaUnits * (j.toUInt64 + 1)) with ⟨h1, h2⟩ | ⟨k, h1, h2⟩ <;> rw [h1, h2]
-      · exact fine_halt hl _ _ (hA _ (by decide))
+      · exact fine_halt hl _ _ fun p hp => by have := hp.2.2.1; simp only [halfFound, hi, hf, h1] at this; cases this
       simp only [withMem_mem]
       simp only [apart_pair hl]
-      split
-      · exact fine_halt hl _ _ (hA _ (by decide))
+      cases ha : pdaOutsApart c.vm s.mem (s.getReg 4) (s.getReg 5) with
+      | false => exact fine_halt hl _ _ fun p hp => by have := hp.2.2.1; simp only [halfFound, hi, hf, h1, ha, Bool.false_and] at this; cases this
+      | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       rcases write_pair (cfg := c.vm) hl (s.getReg 4) d with ⟨g1, g2⟩ | ⟨m1, n1, g1, g2, g3⟩ <;> rw [g1, g2]
-      · exact fine_halt hl _ _ fun p hp => by have := hp.2.2.1; simp only [halfFound, hi, hf, g1] at this; cases this
+      · exact fine_halt hl _ _ fun p hp => by have := hp.2.2.1; simp only [halfFound, hi, hf, h1, ha, g1, Bool.true_and, Option.isSome_none] at this; cases this
       dsimp only
       rw [pdaFind_size hcr _ _ _ _ hf] at g3
       unfold sysvarWrite
       dsimp only
       rcases write_pair (cfg := c.vm) g3.layout (s.getReg 5) (ByteArray.mk #[(255 - j).toUInt8]) with ⟨j1, j2⟩ | ⟨m2, n2, j1, j2, j3⟩ <;> rw [j1, j2]
-      · exact ⟨rfl, rfl, g3.congr fun p => ⟨fun h => ⟨rfl, rfl, by simp only [halfFound, hi, hf, g1, Option.isSome_some], h⟩, fun h => h.2.2.2⟩⟩
+      · exact ⟨rfl, rfl, g3.congr fun p => ⟨fun h => ⟨rfl, rfl, by simp only [halfFound, hi, hf, h1, ha, g1, Bool.true_and, Option.isSome_some], h⟩, fun h => h.2.2.2⟩⟩
       · rw [Slice.moved (write_layout g1)] at j3
         exact fine_put (g3.trans j3) fun p => (hW p).trans ⟨fun h => h.2, fun h => ⟨by rw [hc, hf]; rfl, h⟩⟩
 

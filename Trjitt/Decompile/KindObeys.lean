@@ -75,24 +75,24 @@ theorem Two.consume (h : Two S W o a b) (cost : UInt64) :
 /-- Charging: both run out, or both go on. -/
 theorem Two.charge (h : Two S W o a b) (cost : UInt64) {f g : VmState → StepOutcome}
     (k : ∀ u, Two S W o { a with cu := u } { b with cu := u } → Step2 S W o (f { a with cu := u }) (g { b with cu := u })) :
-    Step2 S W o (match consumeCu a cost with | none => .halt .outOfCompute { a with cu := -1 } | some s => f s)
-      (match consumeCu b cost with | none => .halt .outOfCompute { b with cu := -1 } | some s => g s) := by
+    Step2 S W o (match consumeCu a cost with | none => .halt .syscallAbort { a with cu := 0 } | some s => f s)
+      (match consumeCu b cost with | none => .halt .syscallAbort { b with cu := 0 } | some s => g s) := by
   rcases h.consume cost with ⟨e1, e2⟩ | ⟨u, e1, e2⟩
   · rw [e1, e2]; exact (h.units _).stop (by decide)
   · rw [e1, e2]; exact k u (h.units u)
 
 theorem Two.store (h : Two S W o a b) {I : Nat → Prop} {x y : Option GuestMem} (hw : BothWrite S I a.mem x y) {f g : GuestMem → StepOutcome}
     (k : ∀ m n, MemRel S m n → Wrote I m a.mem → Step2 S W o (f m) (g n)) :
-    Step2 S W o (match (generalizing := false) x with | none => .halt .accessViolation a | some m => f m)
-      (match (generalizing := false) y with | none => .halt .accessViolation b | some m => g m) := by
+    Step2 S W o (match (generalizing := false) x with | none => .halt .syscallAbort a | some m => f m)
+      (match (generalizing := false) y with | none => .halt .syscallAbort b | some m => g m) := by
   rcases hw with ⟨rfl, rfl⟩ | ⟨m, n, rfl, rfl, hs, hw⟩
   · exact h.stop (by decide)
   · exact k m n hs hw
 
 /-- A write with which a call ends. -/
 theorem Two.finish (h : Two S W o a b) {I : Nat → Prop} {x y : Option GuestMem} (hw : BothWrite S I a.mem x y) (hI : ∀ x, I x → W x) (v : UInt64) :
-    Step2 S W o (match (generalizing := false) x with | none => .halt .accessViolation a | some m => .cont ({ a with mem := m }.setReg 0 v))
-      (match (generalizing := false) y with | none => .halt .accessViolation b | some m => .cont ({ b with mem := m }.setReg 0 v)) :=
+    Step2 S W o (match (generalizing := false) x with | none => .halt .syscallAbort a | some m => .cont ({ a with mem := m }.setReg 0 v))
+      (match (generalizing := false) y with | none => .halt .syscallAbort b | some m => .cont ({ b with mem := m }.setReg 0 v)) :=
   h.store hw fun _ _ hs hw => (h.setMem hs hw hI).ret v
 
 /-- Resolves the slice of `l` bytes at `v` in both: both fault, or both go on. `h` is the start, `k` the state at the call. -/
@@ -268,13 +268,13 @@ theorem Two.feed (hg : c.vm.enableStackFrameGaps = false) {d e : ByteArray} {i n
     simp only [sha256FeedSlices, ht.ptr j (by omega), ht.len j (by omega)]
     rcases h.consume (if readU64LE e (i + j * 16 + 8) / 2 ≥ 10 then readU64LE e (i + j * 16 + 8) / 2 else 10) with ⟨e1, e2⟩ | ⟨u, e1, e2⟩
     · simp only [e1, e2]
-      exact .inl ⟨_, .outOfCompute, -1, rfl, rfl, by decide⟩
+      exact .inl ⟨_, .syscallAbort, 0, rfl, rfl, by decide⟩
     · simp only [e1, e2]
       split
       · exact Two.feed hg ht k (j + 1) (h.units u) (by omega) sha
       · rcases resolve_two hg h.rel (readU64LE e (i + j * 16)) (readU64LE e (i + j * 16 + 8)) with ⟨g1, g2⟩ | ⟨x, y, z, g1, g2, hs⟩
         · simp only [g1, g2]
-          exact .inl ⟨_, .accessViolation, u, rfl, rfl, by decide⟩
+          exact .inl ⟨_, .syscallAbort, u, rfl, rfl, by decide⟩
         · simp only [g1, g2, update_two (hs.same (ht.out j (by omega)))]
           exact Two.feed hg ht k (j + 1) (h.units u) (by omega) _
 
@@ -366,7 +366,7 @@ theorem Two.mainnet (hash : UInt32) (hr : ArgsAre hash a b) (hS : ∀ x, S x →
     refine h.charge _ fun u h' => Step2.ite (fun _ => h'.stop (by decide)) fun _ => ?_
     simp only [← read_two hg h.rel (a.getReg 1) (a.getReg 2) fun x hx hs => hS x hs ⟨.upTo 1 2, by decide, hx⟩]
     cases readGuestSlice c.vm a.mem (a.getReg 1) (a.getReg 2) with
-    | none => exact h'.stop (d := .accessViolation) (by decide)
+    | none => exact h'.stop (d := .syscallAbort) (by decide)
     | some d => exact (h'.setReturn d (by rw [h.prog])).ret 0
   refine Step2.ite (fun g => absurd (by simpa using g) ‹¬ hash = SYS_SOL_GET_RETURN_DATA›) fun _ => ?_
   refine Step2.ite (fun g => absurd (by simpa using g) ‹¬ hash = SYS_SOL_SHA256›) fun _ => ?_

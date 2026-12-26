@@ -87,8 +87,8 @@ typedef struct TrjittExtRegion {
 
 /* Order of the blocks in the machine code: `starts[0 .. count)` are instruction numbers at which
  * blocks start. Those blocks come first, in this order, the others behind them in program order.
- * It is a hint: numbers that start no block or come twice are skipped, and the code does the same
- * whatever it holds. The library reads it during the compile call only. */
+ * It is a hint: a number inside a block stands for that block, one past the end for the last, a block
+ * named twice counts once, and the code does the same whatever it holds. The library reads it during the compile call only. */
 typedef struct TrjittBlockOrder {
     const uint32_t *starts;
     uint64_t        count;
@@ -601,7 +601,10 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
  *   - The residual may make the system call `TRJITT_SYSCALL_BAIL`. The host's handler returns an error for it, the host undoes what
  *     the call wrote to the input and logged, and runs the unspecialized program from the start. The residual does this only before its
  *     first cross-program invocation.
- *   - When the residual runs out of compute units, so does the original program, but halt pc and memory are not those of the original.
+ *   - When the residual runs out of compute units, so does the original program, but halt pc and memory are not those of the original, and
+ *     the error may be another: a left-out stretch is charged at once and ends with TRJITT_HOST_EXIT_OOC, where the original may stop
+ *     inside a system call it cannot pay for, TRJITT_HOST_EXIT_SYSCALL_ABORT (Agave: ProgramFailedToComplete against
+ *     ComputationalBudgetExceeded). A host that reports the error undoes the call and runs the unspecialized program.
  *   - `halt_pc` counts slots of the residual, which has copies of functions behind the original ones.
  * No left-out stretch behind the snapshot contains a `sol_log_`, so the log is complete with `facts->skipped_log` in front.
  * Where no such residual is found the program is as without this flag. Planning takes seconds. */

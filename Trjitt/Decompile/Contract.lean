@@ -448,9 +448,9 @@ theorem within_charge {e : Effects} {s s1 : VmState} {c : UInt64}
   exact within_cu (cu_le (by omega))
 
 theorem within_exhaust {e : Effects} {s : VmState} (hc : Clean s) :
-    Within e s { s with cu := -1 } :=
+    Within e s { s with cu := 0 } :=
   within_cu (cu_le (by have := Int64.le_iff_toInt_le.mp hc; change (0 : Int) ≤ _ at this
-                       change (-1 : Int) ≤ _; omega))
+                       change (0 : Int) ≤ _; omega))
 
 theorem within_result {e : Effects} {s s1 : VmState} {c : UInt64} (hr : e.result) (v : UInt64)
     (h : consumeCu s c = some s1) : Within e s (s1.setReg 0 v) := by
@@ -473,10 +473,10 @@ def LogOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
 
 private theorem builtin_log (c : SyscallCfg) (s : VmState) : solanaBuiltinSyscallHandler c SYS_SOL_LOG s =
     match consumeCu s (logCost s) with
-    | none => .halt .outOfCompute { s with cu := -1 }
+    | none => .halt .syscallAbort { s with cu := 0 }
     | some s1 =>
       match resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 2) with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some (buf, off) =>
         if !isValidUtf8Slice buf off (s.getReg 2).toNat then .halt .syscallAbort s1
         else .cont (s1.setReg 0 0) := rfl
@@ -631,10 +631,10 @@ def SetOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
 private theorem builtin_memset (c : SyscallCfg) (s : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_MEMSET s =
     match consumeCu s (memCost s) with
-    | none => .halt .outOfCompute { s with cu := -1 }
+    | none => .halt .syscallAbort { s with cu := 0 }
     | some s1 =>
       match fillGuestSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) (s.getReg 2).toUInt8 with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
 
 theorem memset_meets (c : SyscallCfg) : Meets (solanaBuiltinSyscallHandler c) SYS_SOL_MEMSET Clean
@@ -686,16 +686,16 @@ def MoveOk (cfg : AgaveConfig) (s t : VmState) : Prop :=
 
 private def copyTail (cfg : AgaveConfig) (s s1 : VmState) : StepOutcome :=
   match resolveReadSlice cfg s1.mem (s.getReg 2) (s.getReg 3) with
-  | none => .halt .accessViolation s1
+  | none => .halt .syscallAbort s1
   | some (srcBuf, srcOff) =>
     match blitGuestSliceFrom cfg s1.mem (s.getReg 1) srcBuf srcOff (s.getReg 3) with
-    | none => .halt .accessViolation s1
+    | none => .halt .syscallAbort s1
     | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0)
 
 private theorem builtin_memcpy (c : SyscallCfg) (s : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY s =
     match consumeCu s (memCost s) with
-    | none => .halt .outOfCompute { s with cu := -1 }
+    | none => .halt .syscallAbort { s with cu := 0 }
     | some s1 =>
       if s.getReg 3 > 0 && absDiffU64 (s.getReg 1) (s.getReg 2) < s.getReg 3 then
         .halt .syscallAbort s1
@@ -704,7 +704,7 @@ private theorem builtin_memcpy (c : SyscallCfg) (s : VmState) :
 private theorem builtin_memmove (c : SyscallCfg) (s : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE s =
     match consumeCu s (memCost s) with
-    | none => .halt .outOfCompute { s with cu := -1 }
+    | none => .halt .syscallAbort { s with cu := 0 }
     | some s1 => copyTail c.vm s s1 := rfl
 
 private theorem copyTail_within {cfg : AgaveConfig} {s s1 : VmState} (h1 : consumeCu s (memCost s) = some s1) :
@@ -808,14 +808,14 @@ def CmpOk (c : SyscallCfg) (s t : VmState) : Prop :=
 
 private def cmpTail (c : SyscallCfg) (s s1 : VmState) : StepOutcome :=
   match resolveReadSlice c.vm s1.mem (s.getReg 1) (s.getReg 3) with
-  | none => .halt .accessViolation s1
+  | none => .halt .syscallAbort s1
   | some (b1, off1) =>
     match resolveReadSlice c.vm s1.mem (s.getReg 2) (s.getReg 3) with
-    | none => .halt .accessViolation s1
+    | none => .halt .syscallAbort s1
     | some (b2, off2) =>
       let diff := compareBytesDiffAt b1 off1 b2 off2 (s.getReg 3).toNat
       match writeGuestSlice c.vm s1.mem (s.getReg 4) (le32Bytes diff.toUInt32) with
-      | none => .halt .accessViolation s1
+      | none => .halt .syscallAbort s1
       | some mem' =>
         if !hostAligned c s1.mem (s.getReg 4) 4 4 then .halt .syscallAbort s1
         else .cont ({ s1 with mem := mem' }.setReg 0 0)
@@ -823,7 +823,7 @@ private def cmpTail (c : SyscallCfg) (s s1 : VmState) : StepOutcome :=
 private theorem builtin_memcmp (c : SyscallCfg) (s : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP s =
     match consumeCu s (memCost s) with
-    | none => .halt .outOfCompute { s with cu := -1 }
+    | none => .halt .syscallAbort { s with cu := 0 }
     | some s1 => cmpTail c s s1 := rfl
 
 theorem le32Bytes_size (v : UInt32) : (le32Bytes v).size = 4 := rfl

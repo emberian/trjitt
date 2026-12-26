@@ -105,33 +105,33 @@ def memEffect (c : SyscallCfg) (h : UInt32) (r1 r2 r3 r4 : UInt64) (m : GuestMem
     Except ExitCode GuestMem :=
   if h == SYS_SOL_MEMSET then
     match fillGuestSlice c.vm m r1 r3 r2.toUInt8 with
-    | none => .error .accessViolation
+    | none => .error .syscallAbort
     | some m' => .ok m'
   else if h == SYS_SOL_MEMCMP then
     match resolveReadSlice c.vm m r1 r3 with
-    | none => .error .accessViolation
+    | none => .error .syscallAbort
     | some (b1, off1) =>
       match resolveReadSlice c.vm m r2 r3 with
-      | none => .error .accessViolation
+      | none => .error .syscallAbort
       | some (b2, off2) =>
         match writeGuestSlice c.vm m r4
             (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 r3.toNat).toUInt32) with
-        | none => .error .accessViolation
+        | none => .error .syscallAbort
         | some m' => if !hostAligned c m r4 4 4 then .error .syscallAbort else .ok m'
   else if h == SYS_SOL_MEMCPY && (r3 > 0 && absDiffU64 r1 r2 < r3) then .error .syscallAbort
   else
     match resolveReadSlice c.vm m r2 r3 with
-    | none => .error .accessViolation
+    | none => .error .syscallAbort
     | some (srcBuf, srcOff) =>
       match blitGuestSliceFrom c.vm m r1 srcBuf srcOff r3 with
-      | none => .error .accessViolation
+      | none => .error .syscallAbort
       | some m' => .ok m'
 
 /-- A memory call of the reference handler: charge `memOpCuCost r3`, then `memEffect`, then
     `r0 := 0`. -/
 def memCall (c : SyscallCfg) (h : UInt32) (st : VmState) : StepOutcome :=
   match consumeCu st (memOpCuCost (st.getReg 3)) with
-  | none => .halt .outOfCompute { st with cu := -1 }
+  | none => .halt .syscallAbort { st with cu := 0 }
   | some st1 =>
     match memEffect c h (st.getReg 1) (st.getReg 2) (st.getReg 3) (st.getReg 4) st1.mem with
     | .error e => .halt e st1
@@ -249,7 +249,7 @@ theorem memCall_frames (c : SyscallCfg) (h : UInt32) (st : VmState) (f : Array C
     memCall c h { st with frames := f } =
       mapVm (fun x => { x with frames := f }) (memCall c h st) := by
   show (match consumeCu { st with frames := f } (memOpCuCost (st.getReg 3)) with
-      | none => StepOutcome.halt .outOfCompute { ({ st with frames := f } : VmState) with cu := -1 }
+      | none => StepOutcome.halt .syscallAbort { ({ st with frames := f } : VmState) with cu := 0 }
       | some st1 =>
         match memEffect c h (st.getReg 1) (st.getReg 2) (st.getReg 3) (st.getReg 4) st1.mem with
         | .error e => .halt e st1
@@ -743,7 +743,7 @@ theorem EffRel.ok (m : GuestMem) (d : ByteArray) (mm : GuestMem) (d' : ByteArray
 
 private def optErr (o : Option GuestMem) : Except ExitCode GuestMem :=
   match o with
-  | none => .error .accessViolation
+  | none => .error .syscallAbort
   | some m' => .ok m'
 
 private theorem EffRel.ofOpt {m : GuestMem} {d : ByteArray} {o o' : Option GuestMem}
@@ -773,14 +773,14 @@ theorem memEffect_setInput (c : SyscallCfg) (h : UInt32) (r1 r2 r3 r4 : UInt64) 
     by_cases hcmp : (h == SYS_SOL_MEMCMP) = true
     · have e : ∀ mm, memEffect c h r1 r2 r3 r4 mm =
           match resolveReadSlice c.vm mm r1 r3 with
-          | none => .error .accessViolation
+          | none => .error .syscallAbort
           | some (b1, off1) =>
             match resolveReadSlice c.vm mm r2 r3 with
-            | none => .error .accessViolation
+            | none => .error .syscallAbort
             | some (b2, off2) =>
               match writeGuestSlice c.vm mm r4
                   (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 r3.toNat).toUInt32) with
-              | none => .error .accessViolation
+              | none => .error .syscallAbort
               | some m' => if !hostAligned c mm r4 4 4 then .error .syscallAbort else .ok m' :=
         fun mm => by unfold memEffect; simp only [hset', hcmp, Bool.false_eq_true, ↓reduceIte]
       have hm : memReadsOf c.vm h r1 r2 r3 m =
@@ -826,7 +826,7 @@ theorem memEffect_setInput (c : SyscallCfg) (h : UInt32) (r1 r2 r3 r4 : UInt64) 
             (decide (r3 > 0) && decide (absDiffU64 r1 r2 < r3))) = false := by simpa using hov
         have e : ∀ mm, memEffect c h r1 r2 r3 r4 mm =
             match resolveReadSlice c.vm mm r2 r3 with
-            | none => .error .accessViolation
+            | none => .error .syscallAbort
             | some (sb, so) => optErr (blitGuestSliceFrom c.vm mm r1 sb so r3) := fun mm => by
           unfold memEffect optErr
           simp only [hset', hcmp', hov', Bool.false_eq_true, ↓reduceIte]
@@ -865,7 +865,7 @@ theorem memCall_withInput (c : SyscallCfg) (h : UInt32) (st : VmState) (d : Byte
     (st.getReg 4) st.mem d hext hsz hrd
   have hL : memCall c h (withInput st d) =
       match consumeCu (withInput st d) (memOpCuCost (st.getReg 3)) with
-      | none => .halt .outOfCompute { withInput st d with cu := -1 }
+      | none => .halt .syscallAbort { withInput st d with cu := 0 }
       | some st1 =>
         match memEffect c h (st.getReg 1) (st.getReg 2) (st.getReg 3) (st.getReg 4) st1.mem with
         | .error e => .halt e st1

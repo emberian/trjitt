@@ -180,23 +180,23 @@ theorem handleMainnet_relabel (c : SyscallCfg) (h : UInt32) (s : VmState) : hand
       simp only [Option.map_some, relabel_rd, consumeCu_relabel]
       have go : ∀ n : UInt64, (if (n == 0) = true then StepOutcome.cont ((relabel f s1).setReg 0 s1.returnData.size.toUInt64) else
           match (consumeCu s1 ((n + 32) / 250)).map (relabel f) with
-          | none => .halt .outOfCompute { relabel f s1 with cu := -1 }
+          | none => .halt .syscallAbort { relabel f s1 with cu := 0 }
           | some st2 =>
             match blitGuestSliceFrom c.vm st2.mem (s.getReg 1) st2.returnData 0 n with
-            | none => .halt .accessViolation st2
+            | none => .halt .syscallAbort st2
             | some mem1 =>
               match writeGuestSlice c.vm mem1 (s.getReg 3) (if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32) with
-              | none => .halt .accessViolation st2
+              | none => .halt .syscallAbort st2
               | some mem2 => .cont ({ st2 with mem := mem2 }.setReg 0 s1.returnData.size.toUInt64)) =
           mapOut f (if (n == 0) = true then StepOutcome.cont (s1.setReg 0 s1.returnData.size.toUInt64) else
             match consumeCu s1 ((n + 32) / 250) with
-            | none => .halt .outOfCompute { s1 with cu := -1 }
+            | none => .halt .syscallAbort { s1 with cu := 0 }
             | some st2 =>
               match blitGuestSliceFrom c.vm st2.mem (s.getReg 1) st2.returnData 0 n with
-              | none => .halt .accessViolation st2
+              | none => .halt .syscallAbort st2
               | some mem1 =>
                 match writeGuestSlice c.vm mem1 (s.getReg 3) (if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32) with
-                | none => .halt .accessViolation st2
+                | none => .halt .syscallAbort st2
                 | some mem2 => .cont ({ st2 with mem := mem2 }.setReg 0 s1.returnData.size.toUInt64)) := by
         intro n
         rw [mapOut_ite]
@@ -311,7 +311,7 @@ theorem slotHandler_blind (c : SyscallCfg) : Blind (slotHandler c) := by
 theorem slotHandler_phaseHost (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (hM : M.Sound (slotHandler c)) : PhaseHost c allow M (slotHandler c) where
   model := hM
   exact := fun _ _ _ _ h => h
-  poor  := fun _ _ v _ h => ⟨v, h⟩
+  poor  := fun _ _ _ _ ⟨_, _, _, _, hr, hk⟩ h0 h1 => sysSkip_poor hr hk h0 h1
   pcWf  := slotHandler_pcWf c
   blind := slotHandler_blind c
   bail  := by

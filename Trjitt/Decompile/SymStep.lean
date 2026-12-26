@@ -4600,16 +4600,16 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t = .cont t' := by
       have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMCPY t =
           match consumeCu t (Contract.memCost t) with
-          | none => .halt .outOfCompute { t with cu := -1 }
+          | none => .halt .syscallAbort { t with cu := 0 }
           | some s1 =>
             if t.getReg 3 > 0 && absDiffU64 (t.getReg 1) (t.getReg 2) < t.getReg 3 then
               .halt .syscallAbort s1
             else
               match resolveReadSlice c.vm s1.mem (t.getReg 2) (t.getReg 3) with
-              | none => .halt .accessViolation s1
+              | none => .halt .syscallAbort s1
               | some (srcBuf, srcOff) =>
                 match blitGuestSliceFrom c.vm s1.mem (t.getReg 1) srcBuf srcOff (t.getReg 3) with
-                | none => .halt .accessViolation s1
+                | none => .halt .syscallAbort s1
                 | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
       rw [e, hs1]
       dsimp only
@@ -4630,13 +4630,13 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE t = .cont t' := by
       have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMMOVE t =
           match consumeCu t (Contract.memCost t) with
-          | none => .halt .outOfCompute { t with cu := -1 }
+          | none => .halt .syscallAbort { t with cu := 0 }
           | some s1 =>
             match resolveReadSlice c.vm s1.mem (t.getReg 2) (t.getReg 3) with
-            | none => .halt .accessViolation s1
+            | none => .halt .syscallAbort s1
             | some (srcBuf, srcOff) =>
               match blitGuestSliceFrom c.vm s1.mem (t.getReg 1) srcBuf srcOff (t.getReg 3) with
-              | none => .halt .accessViolation s1
+              | none => .halt .syscallAbort s1
               | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
       rw [e, hs1]
       dsimp only
@@ -4656,10 +4656,10 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     have hcont : ∃ t', solanaBuiltinSyscallHandler c SYS_SOL_MEMSET t = .cont t' := by
       have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMSET t =
           match consumeCu t (Contract.memCost t) with
-          | none => .halt .outOfCompute { t with cu := -1 }
+          | none => .halt .syscallAbort { t with cu := 0 }
           | some s1 =>
             match fillGuestSlice c.vm s1.mem (t.getReg 1) (t.getReg 3) (t.getReg 2).toUInt8 with
-            | none => .halt .accessViolation s1
+            | none => .halt .syscallAbort s1
             | some mem' => .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
       rw [e, hs1]
       dsimp only
@@ -4681,17 +4681,17 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     have hm : s1.mem = t.mem := by rw [(Contract.consume_some hs1).1]
     have e : solanaBuiltinSyscallHandler c SYS_SOL_MEMCMP t =
         match consumeCu t (Contract.memCost t) with
-        | none => .halt .outOfCompute { t with cu := -1 }
+        | none => .halt .syscallAbort { t with cu := 0 }
         | some s1 =>
           match resolveReadSlice c.vm s1.mem (t.getReg 1) (t.getReg 3) with
-          | none => .halt .accessViolation s1
+          | none => .halt .syscallAbort s1
           | some (b1, off1) =>
             match resolveReadSlice c.vm s1.mem (t.getReg 2) (t.getReg 3) with
-            | none => .halt .accessViolation s1
+            | none => .halt .syscallAbort s1
             | some (b2, off2) =>
               match writeGuestSlice c.vm s1.mem (t.getReg 4)
                   (le32Bytes (compareBytesDiffAt b1 off1 b2 off2 (t.getReg 3).toNat).toUInt32) with
-              | none => .halt .accessViolation s1
+              | none => .halt .syscallAbort s1
               | some mem' =>
                 if !hostAligned c s1.mem (t.getReg 4) 4 4 then .halt .syscallAbort s1
                 else .cont ({ s1 with mem := mem' }.setReg 0 0) := rfl
@@ -4718,10 +4718,10 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     obtain ⟨buf, off, hres, hval⟩ := hpre
     have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG t =
         match consumeCu t (Contract.logCost t) with
-        | none => .halt .outOfCompute { t with cu := -1 }
+        | none => .halt .syscallAbort { t with cu := 0 }
         | some s1 =>
           match resolveReadSlice c.vm s1.mem (t.getReg 1) (t.getReg 2) with
-          | none => .halt .accessViolation s1
+          | none => .halt .syscallAbort s1
           | some (buf, off) =>
             if !isValidUtf8Slice buf off (t.getReg 2).toNat then .halt .syscallAbort s1
             else .cont (s1.setReg 0 0) := rfl
@@ -4847,7 +4847,7 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     obtain ⟨e1, -, e3⟩ := Contract.consume_some hs1
     have e : solanaBuiltinSyscallHandler c SYS_SOL_GET_STACK_HEIGHT t =
         match consumeCu t 100 with
-        | none => .halt .outOfCompute { t with cu := -1 }
+        | none => .halt .syscallAbort { t with cu := 0 }
         | some s1 => .cont (s1.setReg 0 c.stackHeight.toUInt64) := rfl
     refine ⟨s1.setReg 0 c.stackHeight.toUInt64, by rw [e, hs1], ?_, ?_⟩
     · rw [e1]; rfl
@@ -4971,10 +4971,10 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     have hm : s1.mem = t.mem := by rw [e1]
     have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG_PUBKEY t =
         match consumeCu t 100 with
-        | none => .halt .outOfCompute { t with cu := -1 }
+        | none => .halt .syscallAbort { t with cu := 0 }
         | some s1 =>
           match resolveReadSlice c.vm s1.mem (t.getReg 1) 32 with
-          | none => .halt .accessViolation s1
+          | none => .halt .syscallAbort s1
           | some _ => .cont (s1.setReg 0 0) := rfl
     refine ⟨s1.setReg 0 0, by rw [e, hs1]; dsimp only; rw [hm, hr], ?_, ?_⟩
     · rw [e1]; rfl
@@ -4983,26 +4983,26 @@ theorem sys_ok_builtin_on (keys : List UInt32) (c : SyscallCfg) (hal : c.checkAl
     have hN : (t.getReg 2).toNat ≤ 10000 := UInt64.le_iff_toNat_le.mp hmax
     have e : solanaBuiltinSyscallHandler c SYS_SOL_LOG_DATA t =
         match consumeCu t 100 with
-        | none => .halt .outOfCompute { t with cu := -1 }
+        | none => .halt .syscallAbort { t with cu := 0 }
         | some st1 =>
           if t.getReg 2 > MAX_LOG_DATA_SLICES then .halt .syscallAbort st1
           else
             match resolveReadSlice c.vm st1.mem (t.getReg 1) (t.getReg 2 * 16) with
-            | none => .halt .accessViolation st1
+            | none => .halt .syscallAbort st1
             | some (descs, dOff) =>
               if !hostAligned c st1.mem (t.getReg 1) (t.getReg 2 * 16) 8 then .halt .syscallAbort st1
               else
                 match logDataSumLengths descs dOff (t.getReg 2).toNat 0 0 with
-                | none => .halt .outOfCompute { st1 with cu := -1 }
+                | none => .halt .syscallAbort { st1 with cu := 0 }
                 | some totalBytes =>
                   if totalBytes > 0xFFFFFFFFFFFFFFFF - t.getReg 2 * 100 then
-                    .halt .outOfCompute { st1 with cu := -1 }
+                    .halt .syscallAbort { st1 with cu := 0 }
                   else
                     match consumeCu st1 (t.getReg 2 * 100 + totalBytes) with
-                    | none => .halt .outOfCompute { st1 with cu := -1 }
+                    | none => .halt .syscallAbort { st1 with cu := 0 }
                     | some st2 =>
                       if !logDataValidateSlices c.vm st2.mem descs dOff (t.getReg 2).toNat 0 then
-                        .halt .accessViolation st2
+                        .halt .syscallAbort st2
                       else .cont (st2.setReg 0 0) := rfl
     obtain ⟨s1, hs1⟩ := consume_isSome (c := 100) hc (by push_cast at hcost ⊢; omega)
     obtain ⟨e1, hp1, e3⟩ := Contract.consume_some hs1

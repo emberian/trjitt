@@ -761,10 +761,10 @@ theorem logsOk_builtin (sc : SvmSyscalls.SyscallCfg) :
   have hrun : SvmSyscalls.solanaBuiltinSyscallHandler sc SvmSyscalls.SYS_SOL_LOG s =
       StepOutcome.cont ({ s with cu := Int64.ofUInt64 (s.cu.toUInt64 - Contract.logCost s) }.setReg 0 0) := by
     change (match SvmSyscalls.consumeCu s (Contract.logCost s) with
-      | none => StepOutcome.halt .outOfCompute { s with cu := -1 }
+      | none => StepOutcome.halt .syscallAbort { s with cu := 0 }
       | some s1 =>
         match SvmSyscalls.resolveReadSlice sc.vm s1.mem (s.getReg 1) (s.getReg 2) with
-        | none => StepOutcome.halt .accessViolation s1
+        | none => StepOutcome.halt .syscallAbort s1
         | some (buf, off) =>
           if !SvmSyscalls.isValidUtf8Slice buf off (s.getReg 2).toNat then StepOutcome.halt .syscallAbort s1
           else StepOutcome.cont (s1.setReg 0 0)) = _

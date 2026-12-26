@@ -50,11 +50,11 @@ theorem Pays.same {st s : VmState} (h : s.cu = st.cu) : Pays st (.cont s) := by
   show s.cu.toInt ≤ _ ∧ _
   rw [h]; exact ⟨Int.le_refl _, id⟩
 
-theorem gone {st : VmState} : Pays st (.halt .outOfCompute { st with cu := -1 }) := fun _ => by show (-1 : Int64).toInt ≤ 0; decide
+theorem gone {st : VmState} : Pays st (.halt .syscallAbort { st with cu := 0 }) := fun e => nomatch e
 
 /-- Pay, or stop. -/
 theorem Pays.charge {st : VmState} {cost : UInt64} {f : VmState → StepOutcome} (h : ∀ s, Pays s (f s)) :
-    Pays st (match consumeCu st cost with | none => .halt .outOfCompute { st with cu := -1 } | some s => f s) := by
+    Pays st (match consumeCu st cost with | none => .halt .syscallAbort { st with cu := 0 } | some s => f s) := by
   cases e : consumeCu st cost with
   | none => exact gone
   | some s => exact (h s).of_le (consumeCu_range e)
@@ -121,7 +121,7 @@ theorem feed_units (cfg : AgaveConfig) (d : ByteArray) (o : Nat) : ∀ (k i : Na
     dsimp only
     generalize (if Sbpf.readU64LE d (o + i * 16 + 8) / 2 ≥ 10 then Sbpf.readU64LE d (o + i * 16 + 8) / 2 else 10 : UInt64) = cost
     cases e : consumeCu st cost with
-    | none => exact fun _ => by show (-1 : Int64).toInt ≤ 0; decide
+    | none => exact fun _ => by show (0 : Int64).toInt ≤ 0; decide
     | some s =>
       have hs := consumeCu_range e
       have on : ∀ sha', match sha256FeedSlices cfg d o k (i + 1) s sha' with
@@ -141,7 +141,7 @@ theorem feed_units (cfg : AgaveConfig) (d : ByteArray) (o : Nat) : ∀ (k i : Na
         | some p => exact on _
 
 theorem pays_mainnet (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (handleMainnetSyscall c hash st) := by
-  have stop : ∀ {s s' : VmState}, s'.cu = -1 → Pays s (.halt .outOfCompute s') := fun e _ => by rw [e]; decide
+  have stop : ∀ {s s' : VmState}, s'.cu = 0 → Pays s (.halt .syscallAbort s') := fun _ e => nomatch e
   unfold handleMainnetSyscall
   dsimp only
   split

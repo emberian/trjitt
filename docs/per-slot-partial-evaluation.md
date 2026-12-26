@@ -145,7 +145,7 @@ to do.
   single path that cannot be followed no longer keeps the whole program, which is why Raydium CLMM and Meteora DAMM v2 gain here and gained nothing before.
 
 `checkPhased_sound` is about what the check accepts, for every budget that covers the skipped prefix: the residual ends as the original does, or gives up; if one of the two runs out of compute units, so does
-the other (or the residual gives up), but not at the same instruction and not with the same memory. `phases_sound` adds that a run that gives up is the same under every handler that differs in invocations
+the other (or the residual gives up), but not at the same instruction, not with the same memory, and perhaps with another error: the original may stop inside a system call it cannot pay for (`Spent`), and the host then runs it instead. `phases_sound` adds that a run that gives up is the same under every handler that differs in invocations
 only: it has made none. `slotHandler_phaseHost` shows that the reference handler meets what the theorems ask of a host. The same as before is not proved: that a host's context matches the environment, and where
 kept indirect calls land.
 

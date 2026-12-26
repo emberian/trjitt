@@ -135,7 +135,7 @@ theorem mainnet_hashes_match_murmur3 :
   if scaled ≥ 10 then scaled else 10
 
 /-- Overflow-proof unboxed `Int64`/`UInt64` CU deduction (`0` GMP `Int`/`Nat` allocations).
-    Returns `none` iff `st.cu < 0` or `cost > st.cu.toUInt64` (halting with `.outOfCompute`, `cu = -1`). -/
+    Returns `none` iff `st.cu < 0` or `cost > st.cu.toUInt64` (the call then ends the program with `.syscallAbort` and no units left). -/
 @[inline] def consumeCu (st : VmState) (cost : UInt64) : Option VmState :=
   if st.cu < 0 || cost > st.cu.toUInt64 then
     none
@@ -807,7 +807,7 @@ def sysvarOutOk (c : SyscallCfg) (out : UInt64) : Bool :=
 def sysvarWrite (c : SyscallCfg) (st1 : VmState) (dst : UInt64) (bytes : ByteArray) (r0 : UInt64) :
     StepOutcome :=
   match writeGuestSlice c.vm st1.mem dst bytes with
-  | none => .halt .accessViolation st1
+  | none => .halt .syscallAbort st1
   | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 r0)
 
 /-- `n` zero bytes (Svm `Bytes.zeros`). -/
@@ -821,7 +821,7 @@ def zeroBytes (n : Nat) : ByteArray := ⟨Array.replicate n 0⟩
 def typedSysvar (c : SyscallCfg) (id : ByteArray) (size n : Nat) (cost : UInt64) (st : VmState) :
     StepOutcome :=
   match consumeCu st cost with
-  | none => .halt .outOfCompute { st with cu := -1 }
+  | none => .halt .syscallAbort { st with cu := 0 }
   | some st1 =>
     if !sysvarOutOk c (st.getReg 1) || !hostAligned c st1.mem (st.getReg 1) n.toUInt64 8 then
       .halt .syscallAbort st1
@@ -842,13 +842,13 @@ def getSysvar (c : SyscallCfg) (st : VmState) : StepOutcome :=
   let r3 := st.getReg 3
   let r4 := st.getReg 4
   match consumeCu st (100 + memOpCuCost r4) with
-  | none => .halt .outOfCompute { st with cu := -1 }
+  | none => .halt .syscallAbort { st with cu := 0 }
   | some st1 =>
     if !sysvarOutOk c r2 then .halt .syscallAbort st1
-    else if !canWriteGuestSlice c.vm st1.mem r2 r4 then .halt .accessViolation st1
+    else if !canWriteGuestSlice c.vm st1.mem r2 r4 then .halt .syscallAbort st1
     else
       match readGuestSlice c.vm st1.mem r1 32 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some id =>
         if r3 + r4 < r3 then .halt .syscallAbort st1
         else
@@ -932,7 +932,7 @@ def handlePdaSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepOutco
     | none => .halt .syscallAbort st
     | some (seeds, pid) =>
       match consumeCu st pdaUnits with
-      | none => .halt .outOfCompute { st with cu := -1 }
+      | none => .halt .syscallAbort { st with cu := 0 }
       | some st1 =>
         let h := c.crypto.sha256 (seeds ++ pid ++ pdaMarker)
         if c.crypto.onCurve h then sysvarWrite c st1 (st.getReg 4) ByteArray.empty 1
@@ -944,16 +944,16 @@ def handlePdaSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepOutco
       match pdaFind c.crypto seeds pid 0 255 with
       | none =>
         match consumeCu st (pdaUnits * 256) with
-        | none => .halt .outOfCompute { st with cu := -1 }
+        | none => .halt .syscallAbort { st with cu := 0 }
         | some st1 => sysvarWrite c st1 (st.getReg 4) ByteArray.empty 1
       | some (k, h) =>
         match consumeCu st (pdaUnits * (k.toUInt64 + 1)) with
-        | none => .halt .outOfCompute { st with cu := -1 }
+        | none => .halt .syscallAbort { st with cu := 0 }
         | some st1 =>
           if !pdaOutsApart c.vm st1.mem (st.getReg 4) (st.getReg 5) then .halt .syscallAbort st1
           else
             match writeGuestSlice c.vm st1.mem (st.getReg 4) h with
-            | none => .halt .accessViolation st1
+            | none => .halt .syscallAbort st1
             | some m1 =>
               sysvarWrite c { st1 with mem := m1 } (st.getReg 5) (ByteArray.mk #[(255 - k).toUInt8]) 0
   else .halt .syscallAbort st
@@ -995,13 +995,13 @@ def sha256FeedSlices (cfg : AgaveConfig) (descs : ByteArray) (dOff : Nat) :
     let half := slen / 2
     let scost : UInt64 := if half ≥ 10 then half else 10
     match consumeCu stCur scost with
-    | none => .error (ExitCode.outOfCompute, { stCur with cu := -1 })
+    | none => .error (ExitCode.syscallAbort, { stCur with cu := 0 })
     | some stNext =>
       if slen == 0 then
         sha256FeedSlices cfg descs dOff k (idx + 1) stNext sha
       else
         match resolveReadSlice cfg stNext.mem sptr slen with
-        | none => .error (ExitCode.accessViolation, stNext)
+        | none => .error (ExitCode.syscallAbort, stNext)
         | some (sbuf, soff) =>
           sha256FeedSlices cfg descs dOff k (idx + 1) stNext (sha256UpdateSlice sha sbuf soff slen.toNat)
 
@@ -1014,56 +1014,56 @@ def handleMainnetSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepO
   let r3 := st.getReg 3
   if hash == SYS_SOL_LOG_PUBKEY then
     match consumeCu st 100 with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       match resolveReadSlice c.vm st1.mem r1 32 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some _ => .cont (st1.setReg 0 0)
   else if hash == SYS_SOL_LOG_DATA then
     match consumeCu st 100 with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       if r2 > MAX_LOG_DATA_SLICES then
         .halt .syscallAbort st1
       else
         match resolveReadSlice c.vm st1.mem r1 (r2 * 16) with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some (descs, dOff) =>
           if !hostAligned c st1.mem r1 (r2 * 16) 8 then .halt .syscallAbort st1 else
           match logDataSumLengths descs dOff r2.toNat 0 0 with
-          | none => .halt .outOfCompute { st1 with cu := -1 }
+          | none => .halt .syscallAbort { st1 with cu := 0 }
           | some totalBytes =>
             let baseSlicesCost : UInt64 := r2 * 100
             if totalBytes > 0xFFFFFFFFFFFFFFFF - baseSlicesCost then
-              .halt .outOfCompute { st1 with cu := -1 }
+              .halt .syscallAbort { st1 with cu := 0 }
             else
               match consumeCu st1 (baseSlicesCost + totalBytes) with
-              | none => .halt .outOfCompute { st1 with cu := -1 }
+              | none => .halt .syscallAbort { st1 with cu := 0 }
               | some st2 =>
                 if !logDataValidateSlices c.vm st2.mem descs dOff r2.toNat 0 then
-                  .halt .accessViolation st2
+                  .halt .syscallAbort st2
                 else
                   .cont (st2.setReg 0 0)
   else if hash == SYS_SOL_GET_STACK_HEIGHT then
     match consumeCu st 100 with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 => .cont (st1.setReg 0 c.stackHeight.toUInt64)
   else if hash == SYS_SOL_SET_RETURN_DATA then
     let cost : UInt64 := r2 / 250 + 100
     match consumeCu st cost with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       if r2 > MAX_RETURN_DATA then
         .halt .syscallAbort st1
       else
         match readGuestSlice c.vm st1.mem r1 r2 with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some payload =>
           let pid := if st1.returnProgramId.size == 32 then st1.returnProgramId else zeroPubkey32
           .cont ({ st1 with returnData := payload, returnProgramId := pid }.setReg 0 0)
   else if hash == SYS_SOL_GET_RETURN_DATA then
     match consumeCu st 100 with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       let avail : UInt64 := st1.returnData.size.toUInt64
       let copyLen : UInt64 := if avail < r2 then avail else r2
@@ -1071,27 +1071,27 @@ def handleMainnetSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepO
         .cont (st1.setReg 0 avail)
       else
         match consumeCu st1 ((copyLen + 32) / 250) with
-        | none => .halt .outOfCompute { st1 with cu := -1 }
+        | none => .halt .syscallAbort { st1 with cu := 0 }
         | some st2 =>
           match blitGuestSliceFrom c.vm st2.mem r1 st2.returnData 0 copyLen with
-          | none => .halt .accessViolation st2
+          | none => .halt .syscallAbort st2
           | some mem1 =>
             let pid := if st2.returnProgramId.size == 32 then st2.returnProgramId else zeroPubkey32
             match writeGuestSlice c.vm mem1 r3 pid with
-            | none => .halt .accessViolation st2
+            | none => .halt .syscallAbort st2
             | some mem2 => .cont ({ st2 with mem := mem2 }.setReg 0 avail)
   else if hash == SYS_SOL_SHA256 then
     if r2 > MAX_SHA256_SLICES then
       .halt .syscallAbort st
     else
       match consumeCu st 85 with
-      | none => .halt .outOfCompute { st with cu := -1 }
+      | none => .halt .syscallAbort { st with cu := 0 }
       | some st1 =>
         if !canWriteGuestSlice c.vm st1.mem r3 32 then
-          .halt .accessViolation st1
+          .halt .syscallAbort st1
         else
           match resolveReadSlice c.vm st1.mem r1 (r2 * 16) with
-          | none => .halt .accessViolation st1
+          | none => .halt .syscallAbort st1
           | some (descs, dOff) =>
             if !hostAligned c st1.mem r1 (r2 * 16) 8 then .halt .syscallAbort st1 else
             match sha256FeedSlices c.vm descs dOff r2.toNat 0 st1 sha256Init with
@@ -1099,12 +1099,17 @@ def handleMainnetSyscall (c : SyscallCfg) (hash : UInt32) (st : VmState) : StepO
             | .ok (stEnd, shaEnd) =>
               let digest := sha256Final shaEnd
               match writeGuestSlice c.vm stEnd.mem r3 digest with
-              | none => .halt .accessViolation stEnd
+              | none => .halt .syscallAbort stEnd
               | some mem' => .cont ({ stEnd with mem := mem' }.setReg 0 0)
   else
     handleSysvarSyscall c hash st
 
-/-- Pure, total Solana SVM built-in syscall handler implementing core runtime syscalls with
+/-- Every call that fails ends the program with `.syscallAbort`, whatever the reason. A call without the units for it leaves none.
+Hosts report just this (exit code 7, and 0 units when the budget was too small), and the runtime tells it apart from the program's own
+faults: `EbpfError::SyscallError` keeps the units that are left and gives the call's error, where a program that runs out of units or
+faults itself loses them all and gives `ProgramFailedToComplete`.
+
+Pure, total Solana SVM built-in syscall handler implementing core runtime syscalls with
 exact Agave 4.x CU charging, overflow-safe zero-extract slice translation, strict `sol_panic_`
 slice checks, strict RFC 3629 UTF-8 `sol_log_` checks, non-overlapping `sol_memcpy_`
 enforcement, the runtime's stack-gap translation of every slice, and its host-address alignment
@@ -1119,18 +1124,18 @@ def solanaBuiltinSyscallHandler (c : SyscallCfg) : SyscallHandler := fun hash st
     .halt .syscallAbort st
   else if hash == SYS_SOL_PANIC then
     match consumeCu st r2 with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       match resolveReadSlice c.vm st1.mem r1 r2 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some _ => .halt .syscallAbort st1
   else if hash == SYS_SOL_LOG then
     let cost : UInt64 := if r2 ≥ 100 then r2 else 100
     match consumeCu st cost with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       match resolveReadSlice c.vm st1.mem r1 r2 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some (buf, off) =>
         if !isValidUtf8Slice buf off r2.toNat then
           .halt .syscallAbort st1
@@ -1138,51 +1143,51 @@ def solanaBuiltinSyscallHandler (c : SyscallCfg) : SyscallHandler := fun hash st
           .cont (st1.setReg 0 0)
   else if hash == SYS_SOL_LOG_64 || hash == SYS_SOL_LOG_COMPUTE_UNITS then
     match consumeCu st 100 with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 => .cont (st1.setReg 0 0)
   else if hash == SYS_SOL_MEMCPY then
     match consumeCu st (memOpCuCost r3) with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       if r3 > 0 && absDiffU64 r1 r2 < r3 then
         .halt .syscallAbort st1
       else
         match resolveReadSlice c.vm st1.mem r2 r3 with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some (srcBuf, srcOff) =>
           match blitGuestSliceFrom c.vm st1.mem r1 srcBuf srcOff r3 with
-          | none => .halt .accessViolation st1
+          | none => .halt .syscallAbort st1
           | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_MEMMOVE then
     match consumeCu st (memOpCuCost r3) with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       match resolveReadSlice c.vm st1.mem r2 r3 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some (srcBuf, srcOff) =>
         match blitGuestSliceFrom c.vm st1.mem r1 srcBuf srcOff r3 with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_MEMSET then
     match consumeCu st (memOpCuCost r3) with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       match fillGuestSlice c.vm st1.mem r1 r3 r2.toUInt8 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some mem' => .cont ({ st1 with mem := mem' }.setReg 0 0)
   else if hash == SYS_SOL_MEMCMP then
     match consumeCu st (memOpCuCost r3) with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       match resolveReadSlice c.vm st1.mem r1 r3 with
-      | none => .halt .accessViolation st1
+      | none => .halt .syscallAbort st1
       | some (b1, off1) =>
         match resolveReadSlice c.vm st1.mem r2 r3 with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some (b2, off2) =>
           let diff := compareBytesDiffAt b1 off1 b2 off2 r3.toNat
           match writeGuestSlice c.vm st1.mem r4 (le32Bytes diff.toUInt32) with
-          | none => .halt .accessViolation st1
+          | none => .halt .syscallAbort st1
           | some mem' =>
             if !hostAligned c st1.mem r4 4 4 then .halt .syscallAbort st1
             else .cont ({ st1 with mem := mem' }.setReg 0 0)
@@ -2314,8 +2319,8 @@ theorem agave_conformance_witness :
 /-- Kernel-verified conformance witnesses for mainnet syscalls & duplicate-account input serializer:
     1. Strict RFC 3629 UTF-8 (`isValidUtf8Slice`): accepts ASCII & valid multi-byte, rejects
        overlong `0xC0 0xAF`, UTF-16 surrogate `0xED 0xA0 0x80`, and `> U+10FFFF` `0xF4 0x90 0x80 0x80`.
-    2. `sol_panic_` faults with `.accessViolation` on unmapped `[r1, r1 + r2)` and halts
-       `.syscallAbort` on valid readable message slices.
+    2. `sol_panic_` stops with `.syscallAbort` on unmapped `[r1, r1 + r2)` and halts
+       `.syscallAbort` on valid readable message slices too.
     3. `sol_log_` halts `.syscallAbort` on invalid UTF-8 and continues with `r0 = 0` on valid UTF-8.
     4. `sol_get_stack_height` charges 100 CU and returns `r0 = stackHeight` (1 by default).
     5. `sol_set_return_data` / `sol_get_return_data` round-trip bytes + program ID and abort when
@@ -2341,7 +2346,7 @@ theorem mainnet_syscalls_and_serializer_witness :
         regs := ((Array.replicate 11 (0 : UInt64)).set! 1 0x100000000).set! 2 4,
         pc := 0, cu := 500, frames := #[], mem := mem0 }
       (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_PANIC stBad with
-       | .halt .accessViolation _ => true
+       | .halt .syscallAbort _ => true
        | _ => false) &&
       (match solanaBuiltinSyscallHandler { vm := {} } SYS_SOL_PANIC stOk with
        | .halt .syscallAbort _ => true

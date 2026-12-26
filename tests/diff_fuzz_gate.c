@@ -506,6 +506,14 @@ static void record_transcript(ExecWorld *w, uint32_t sys_id, const uint64_t regs
     w->transcript = h;
 }
 
+static int64_t stop_with(TrjittNativeCtx *c, uint32_t code);
+
+/* What every host does with a call the units do not pay for: it fails as a call, and none are left. */
+static int64_t stop_unpaid(TrjittNativeCtx *c) {
+    c->cu = 0;
+    return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+}
+
 static int64_t stop_with(TrjittNativeCtx *c, uint32_t code) {
     c->exit_code = code;
     return (int64_t)code;
@@ -555,7 +563,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
                 c->cu = 0;
                 return stop_with(c, TRJITT_HOST_EXIT_OOC);
             }
-            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            return stop_unpaid(c);
         }
         c->cu -= (int64_t)cost;
         if (id == SYS_SOL_MEMCMP) {
@@ -611,7 +619,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
         record_transcript(w, id, c->regs, c->cu);
         uint64_t cost = 5ULL + (a & 7ULL);
         if (c->cu < 0 || (uint64_t)c->cu < cost) {
-            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            return stop_unpaid(c);
         }
         c->cu -= (int64_t)cost;
         c->regs[0] = mix64(w->transcript ^ a ^ b ^ (uint64_t)c->cu);
@@ -628,7 +636,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
 
     if (id == SYS_CALLEE_MUT) {
         record_transcript(w, id, c->regs, c->cu);
-        if (c->cu < 4) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        if (c->cu < 4) return stop_unpaid(c);
         c->cu -= 4;
         uint64_t k = mix64(c->regs[1] ^ c->regs[6] ^ c->regs[8] ^ (uint64_t)c->cu);
         c->regs[0] = k;
@@ -639,7 +647,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
 
     if (id == SYS_COND_ABORT) {
         record_transcript(w, id, c->regs, c->cu);
-        if (c->cu < 3) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+        if (c->cu < 3) return stop_unpaid(c);
         c->cu -= 3;
         if ((a & 3ULL) == 0ULL) return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
         c->regs[0] = a + 1ULL;
@@ -1484,6 +1492,20 @@ static void generate_deep_recursion_prog(FuzzProg *p, uint64_t *rng, uint32_t pr
     memcpy(p->code + (size_t)jmp_done_pc * 8U + 2U, &jmp_off, 2);
 }
 
+/* A callx operand, in bytes from the start of the text, that leads to no instruction, or to one from a crooked address. */
+static int32_t aim_badly(const FuzzProg *p, uint64_t *rng, uint32_t good) {
+    switch (prng_u32(rng, 4U)) {
+    case 0: return (int32_t)(8U * p->n_slots + prng_u32(rng, 64U));     /* behind the text, from its very end on */
+    case 1: return -(int32_t)(1U + prng_u32(rng, 64U));                 /* in front of it */
+    case 2:
+        for (uint32_t k = 0U, at = prng_u32(rng, p->n_slots); k < p->n_slots; k++, at = (at + 1U) % p->n_slots) {
+            if (p->is_lddw_hi[at]) return (int32_t)(8U * at);           /* the second slot of an lddw */
+        }
+        /* fall through */
+    default: return (int32_t)(8U * good + 1U + prng_u32(rng, 7U));      /* rounded down to a good one */
+    }
+}
+
 static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
     uint64_t rng = mix64(base_seed ^ ((uint64_t)prog_idx * UINT64_C(0x9E3779B97F4A7C15))) | 1ULL;
     const Strata st = strata_of(prog_idx);
@@ -1771,7 +1793,7 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                 }
                 break;
             }
-            default: { /* Intentional edge-case fault probe (1 in 12: RO store AV, OOB load AV, or bad callx). */
+            default: { /* Intentional edge-case fault probe (1 in 12: RO store AV or OOB load AV). */
                 uint32_t rare = prng_u32(&rng, 12U);
                 if (rare == 0U && !p->flat_input_cow) {
                     /* Store to read-only account 2 -> TRJITT_FAULT_STORE_AV */
@@ -1825,9 +1847,12 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                 if (!p->is_lddw_hi[cand] && p->code[(size_t)cand * 8U] != 0x95U) tgt = cand;
             }
             int32_t byte_off = (int32_t)(tgt * 8U);
+            if (prng_u32(&rng, 24U) == 0U) byte_off = aim_badly(p, &rng, tgt);
             memcpy(p->code + (size_t)slot * 8U + 4U, &byte_off, 4);
         } else {
             int32_t rel = (int32_t)tgt - (int32_t)slot - 1;
+            /* The v3 verifier lets a call leave the text; it fails when it runs. */
+            if (ver == 3U && prng_u32(&rng, 24U) == 0U) rel = (prng_u32(&rng, 2U) ? (int32_t)p->n_slots : -1 - (int32_t)prng_u32(&rng, 9U)) - (int32_t)slot - 1;
             memcpy(p->code + (size_t)slot * 8U + 4U, &rel, 4);
         }
     }
@@ -2036,7 +2061,8 @@ static int run_saved_register_sensitivity(void) {
 
 static int run_self_test_mutations(void) {
     static const ProbeCase cases[] = {
-        { "bad-callx-meter-refund",     MUT_BAD_CALLX_REFUND, DIFF_CU,   1, 0, PROBE_KILLED },
+        /* The transcript records the units a call saw. An unpaid call takes them all, whatever was refunded. */
+        { "bad-callx-meter-refund",     MUT_BAD_CALLX_REFUND, DIFF_CU | DIFF_TRANSCRIPT, 1, 0, PROBE_KILLED },
         { "callee-saved-r7-clobber",    MUT_CLOBBER_CALLEE,   DIFF_R0,   1, 0, PROBE_KILLED },
         { "wrong-syscall-ooc-vs-abort", MUT_WRONG_SYS_OOC,    DIFF_EXIT, 1, 0, PROBE_KILLED },
         { "stale-cow-region-view",      MUT_STALE_COW,        DIFF_ACCT, 1, 0, PROBE_KILLED },
@@ -2247,7 +2273,7 @@ static int64_t same_page_host_cb(TrjittNativeCtx *c) {
         uint64_t n = c->regs[3];
         uint64_t cost = 10ULL > (n / 250ULL) ? 10ULL : (n / 250ULL);
         if (c->cu < 0 || (uint64_t)c->cu < cost) {
-            return stop_with(c, TRJITT_HOST_EXIT_SYSCALL_ABORT);
+            return stop_unpaid(c);
         }
         c->cu -= (int64_t)cost;
         uint8_t *p1 = same_page_lookup(c, c->regs[1], n, imm == SYS_SOL_MEMCPY);
@@ -2612,8 +2638,7 @@ static int64_t wrapper_gate_host_cb(TrjittNativeCtx *c) {
     uint64_t n   = c->regs[3];
     int64_t cost = (int64_t)((n / 250ULL > 10ULL) ? (n / 250ULL) : 10ULL);
     if (c->cu < cost) {
-        c->cu = 0;
-        return stop_with(c, TRJITT_HOST_EXIT_OOC);
+        return stop_unpaid(c);
     }
     c->cu -= cost;
     if (sid == SYS_SOL_MEMCPY || sid == SYS_SOL_MEMMOVE) {
@@ -3403,7 +3428,7 @@ int main(int argc, char **argv) {
     if (only_idx < 0 && programs >= 1000U) {
         if (!sh.ver_hist[0] || !sh.ver_hist[1] || !sh.ver_hist[2] || !sh.ver_hist[3] ||
             !sh.exit_hist[TRJITT_HOST_EXIT_OK] || !sh.exit_hist[TRJITT_HOST_EXIT_OOC] ||
-            !sh.exit_hist[TRJITT_HOST_EXIT_SYSCALL_ABORT] || !sh.exit_hist[TRJITT_HOST_EXIT_CALL_DEPTH] ||
+            !sh.exit_hist[TRJITT_HOST_EXIT_SYSCALL_ABORT] || !sh.exit_hist[TRJITT_HOST_EXIT_CALL_DEPTH] || !sh.exit_hist[TRJITT_HOST_EXIT_INVALID_CALL] ||
             !sh.total_cow || !sh.total_sys || missing != 0U) {
             fprintf(stderr, "diff_fuzz_gate: insufficient coverage in exit/version/CoW/syscall/semantics histogram\n");
             return 1;

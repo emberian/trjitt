@@ -375,18 +375,18 @@ variable {t0 : VmState} {T0 : Marks} {V : Bool → PrefixState → Prop} {init :
 /-- What the residual ends with, the original ends with. -/
 theorem forth (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M sys) (hV : ∀ i v, V i v → HeadP c allow M B R C V i v.t v.T) (hland : KeptLand R C.K L C.φ.n sys init) :
     ∀ (f : Nat) (i : Bool) (s : PackedIrState) (k : ExitCode) (v : VmState), InvP B R c allow M C V sys init i s → packedSemantics.runState R sys f s = .halt k v → k ≠ .outOfCompute →
-      GaveUp R v ∨ ∃ f', packedSemantics.runState B sys f' (C.φ.up s) = .halt k (C.φ.map v) := by
+      GaveUp R v ∨ (∃ f', packedSemantics.runState B sys f' (C.φ.up s) = .halt k (C.φ.map v)) ∨ (Broke R k v ∧ Dies B sys (C.φ.up s)) := by
   intro f
   induction f using Nat.strongRecOn with
   | ind f ih =>
     intro i s k v hi hr hk
     by_cases hcu : s.vm.cu ≤ 0
-    · obtain ⟨w, hw⟩ := dies_cu (P := R) (sys := sys) hcu f
+    · obtain ⟨w, hw⟩ := stops_cu (P := R) (sys := sys) hcu f
       rw [hw] at hr; cases hr; exact absurd rfl hk
     cases f with
     | zero => rw [runState_zero] at hr; cases hr; exact absurd rfl hk
     | succ f =>
-      rcases hi.move ha (sys' := sys) (fun _ _ _ => rfl) hh.model hh.exact hh.poor hh.pcWf hh.blind hV hland hcu with ⟨-, h1, h2⟩ | ⟨j, -, -, -, -, hstep, hnext⟩ | ⟨s', hi', l1, l2⟩ | ⟨d1, -⟩
+      rcases hi.move ha (sys' := sys) (fun _ _ _ => rfl) hh.model hh.exact hh.poor hh.pcWf hh.blind hV hland hcu with ⟨-, h1, h2⟩ | ⟨j, -, -, -, -, hstep, hnext⟩ | ⟨s', hi', l1, l2⟩ | ⟨d1, d2⟩
       · obtain ⟨k', v', hs, hg⟩ := bail_step (sys := sys) hh.bail hi.plain hcu h1 h2
         simp only [PackedSemantics.runState, packedSemantics, hs] at hr
         cases hr; exact .inl hg
@@ -399,7 +399,8 @@ theorem forth (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M 
             rw [hb] at hstep
             have hstep : u = C.φ.up s' := hstep
             subst hstep
-            exact (ih f (Nat.lt_succ_self f) j s' k v (hnext s' hs) hr hk).imp id fun ⟨f', h⟩ => ⟨f' + 1, by rw [runState_succ_cont B sys f' _ _ hb]; exact h⟩
+            exact (ih f (Nat.lt_succ_self f) j s' k v (hnext s' hs) hr hk).imp id
+              (Or.imp (fun ⟨f', h⟩ => ⟨f' + 1, by rw [runState_succ_cont B sys f' _ _ hb]; exact h⟩) fun ⟨h1, h2⟩ => ⟨h1, (leads_cont hb).dies h2⟩)
           | _ => rw [hb] at hstep; exact hstep.elim
         | halt k' v' =>
           simp only [PackedSemantics.runState, packedSemantics, hs] at hr
@@ -409,34 +410,35 @@ theorem forth (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M 
           | halt k2 v2 =>
             rw [hb] at hstep
             obtain ⟨rfl, rfl⟩ : k2 = k ∧ v2 = C.φ.map v := hstep
-            exact .inr ⟨1, by simp only [PackedSemantics.runState, packedSemantics, hb]⟩
+            exact .inr (.inl ⟨1, by simp only [PackedSemantics.runState, packedSemantics, hb]⟩)
           | _ => rw [hb] at hstep; exact hstep.elim
         | _ => rw [hs] at hstep; cases stepPackedIr B sys (C.φ.up s) <;> exact hstep.elim
       · obtain ⟨J, j0, j1, j2⟩ := l1.leads
         by_cases g : f + 1 < J
         · obtain ⟨w, hw⟩ := j2 _ g; rw [hw] at hr; cases hr; exact absurd rfl hk
         rw [show f + 1 = J + (f + 1 - J) by omega, j1] at hr
+        have l3 := l2
         obtain ⟨J', -, q1, -⟩ := l2
-        exact (ih _ (by omega) i s' k v hi' hr hk).imp id fun ⟨f', h⟩ => ⟨J' + f', by rw [q1]; exact h⟩
-      · obtain ⟨w, hw⟩ := d1 (f + 1); rw [hw] at hr; cases hr; exact absurd rfl hk
+        exact (ih _ (by omega) i s' k v hi' hr hk).imp id (Or.imp (fun ⟨f', h⟩ => ⟨J' + f', by rw [q1]; exact h⟩) fun ⟨h1, h2⟩ => ⟨h1, l3.dies h2⟩)
+      · obtain ⟨e, w, hw, hb⟩ := d1 (f + 1); rw [hw] at hr; cases hr; exact .inr (.inr ⟨hb, d2⟩)
 
 /-- What the original ends with, the residual ends with, if it does not give up. -/
 theorem back (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M sys) (hV : ∀ i v, V i v → HeadP c allow M B R C V i v.t v.T) (hland : KeptLand R C.K L C.φ.n sys init) :
     ∀ (f : Nat) (i : Bool) (s : PackedIrState) (k : ExitCode) (v : VmState), InvP B R c allow M C V sys init i s → packedSemantics.runState B sys f (C.φ.up s) = .halt k v →
-      k ≠ .outOfCompute → ∃ f' k' v', packedSemantics.runState R sys f' s = .halt k' v' ∧ (GaveUp R v' ∨ (k' = k ∧ v = C.φ.map v')) := by
+      k ≠ .outOfCompute → (∃ f' k' v', packedSemantics.runState R sys f' s = .halt k' v' ∧ (GaveUp R v' ∨ (k' = k ∧ v = C.φ.map v'))) ∨ (Broke B k v ∧ Dies R sys s) := by
   intro f
   induction f using Nat.strongRecOn with
   | ind f ih =>
     intro i s k v hi hr hk
     by_cases hcu : s.vm.cu ≤ 0
-    · obtain ⟨w, hw⟩ := dies_cu (P := B) (sys := sys) (s := C.φ.up s) hcu f
+    · obtain ⟨w, hw⟩ := stops_cu (P := B) (sys := sys) (s := C.φ.up s) hcu f
       rw [hw] at hr; cases hr; exact absurd rfl hk
     cases f with
     | zero => rw [runState_zero] at hr; cases hr; exact absurd rfl hk
     | succ f =>
-      rcases hi.move ha (sys' := sys) (fun _ _ _ => rfl) hh.model hh.exact hh.poor hh.pcWf hh.blind hV hland hcu with ⟨-, h1, h2⟩ | ⟨j, -, -, -, -, hstep, hnext⟩ | ⟨s', hi', l1, l2⟩ | ⟨-, d2⟩
+      rcases hi.move ha (sys' := sys) (fun _ _ _ => rfl) hh.model hh.exact hh.poor hh.pcWf hh.blind hV hland hcu with ⟨-, h1, h2⟩ | ⟨j, -, -, -, -, hstep, hnext⟩ | ⟨s', hi', l1, l2⟩ | ⟨d1, d2⟩
       · obtain ⟨k', v', hs, hg⟩ := bail_step (sys := sys) hh.bail hi.plain hcu h1 h2
-        exact ⟨1, k', v', by simp only [PackedSemantics.runState, packedSemantics, hs], .inl hg⟩
+        exact .inl ⟨1, k', v', by simp only [PackedSemantics.runState, packedSemantics, hs], .inl hg⟩
       · cases hb : stepPackedIr B sys (C.φ.up s) with
         | cont u =>
           rw [runState_succ_cont B sys f _ u hb] at hr
@@ -446,8 +448,10 @@ theorem back (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M s
             rw [hs] at hstep
             have hstep : u = C.φ.up s' := hstep
             subst hstep
-            obtain ⟨f', k', v', h1, h2⟩ := ih f (Nat.lt_succ_self f) j s' k v (hnext s' hs) hr hk
-            exact ⟨f' + 1, k', v', by rw [runState_succ_cont R sys f' s s' hs]; exact h1, h2⟩
+            rcases ih f (Nat.lt_succ_self f) j s' k v (hnext s' hs) hr hk with ⟨f', k', v', h1, h2⟩ | ⟨h1, h2⟩
+            rotate_left
+            · exact .inr ⟨h1, (leads_cont hs).dies h2⟩
+            exact .inl ⟨f' + 1, k', v', by rw [runState_succ_cont R sys f' s s' hs]; exact h1, h2⟩
           | _ => rw [hs] at hstep; exact hstep.elim
         | halt k2 v2 =>
           simp only [PackedSemantics.runState, packedSemantics, hb] at hr
@@ -457,7 +461,7 @@ theorem back (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M s
           | halt k' v' =>
             rw [hs] at hstep
             obtain ⟨rfl, rfl⟩ : k = k' ∧ v = C.φ.map v' := hstep
-            exact ⟨1, k, v', by simp only [PackedSemantics.runState, packedSemantics, hs], .inr ⟨rfl, rfl⟩⟩
+            exact .inl ⟨1, k, v', by simp only [PackedSemantics.runState, packedSemantics, hs], .inr ⟨rfl, rfl⟩⟩
           | _ => rw [hs] at hstep; exact hstep.elim
         | _ => rw [hb] at hstep; cases hs : stepPackedIr R sys s <;> rw [hs] at hstep <;> exact hstep.elim
       · obtain ⟨J, j0, j1, j2⟩ := l2
@@ -465,9 +469,10 @@ theorem back (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M s
         · obtain ⟨w, hw⟩ := j2 _ g; rw [hw] at hr; cases hr; exact absurd rfl hk
         rw [show f + 1 = J + (f + 1 - J) by omega, j1] at hr
         obtain ⟨J', -, q1, -⟩ := l1.leads
-        obtain ⟨f', k', v', h1, h2⟩ := ih _ (by omega) i s' k v hi' hr hk
-        exact ⟨J' + f', k', v', by rw [q1]; exact h1, h2⟩
-      · obtain ⟨w, hw⟩ := d2 (f + 1); rw [hw] at hr; cases hr; exact absurd rfl hk
+        rcases ih _ (by omega) i s' k v hi' hr hk with ⟨f', k', v', h1, h2⟩ | ⟨h1, h2⟩
+        · exact .inl ⟨J' + f', k', v', by rw [q1]; exact h1, h2⟩
+        · exact .inr ⟨h1, l1.leads.dies h2⟩
+      · obtain ⟨e, w, hw, hb⟩ := d2 (f + 1); rw [hw] at hr; cases hr; exact .inr ⟨hb, d1⟩
 
 /-- After an invocation the residual does not give up. -/
 theorem never (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M sys) (hV : ∀ i v, V i v → HeadP c allow M B R C V i v.t v.T) (hland : KeptLand R C.K L C.φ.n sys init) :
@@ -477,7 +482,7 @@ theorem never (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M 
   | ind f ih =>
     intro s k v hi hr hk hg
     by_cases hcu : s.vm.cu ≤ 0
-    · obtain ⟨w, hw⟩ := dies_cu (P := R) (sys := sys) hcu f
+    · obtain ⟨w, hw⟩ := stops_cu (P := R) (sys := sys) hcu f
       rw [hw] at hr; cases hr; exact absurd rfl hk
     cases f with
     | zero => rw [runState_zero] at hr; cases hr; exact absurd rfl hk
@@ -503,7 +508,10 @@ theorem never (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M 
         · obtain ⟨w, hw⟩ := j2 _ g; rw [hw] at hr; cases hr; exact absurd rfl hk
         rw [show f + 1 = J + (f + 1 - J) by omega, j1] at hr
         exact ih _ (by omega) s' k v hi' hr hk hg
-      · obtain ⟨w, hw⟩ := d1 (f + 1); rw [hw] at hr; cases hr; exact absurd rfl hk
+      · obtain ⟨e, w, hw, hd⟩ := d1 (f + 1); rw [hw] at hr; cases hr
+        rcases hd with hd | ⟨-, -, hd⟩
+        · exact absurd hd hk
+        · exact absurd hg.2 hd
 
 /-- A run that ends in giving up is the same whatever invocations would do: it has made none. -/
 theorem untouched (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allow M sys) (hV : ∀ i v, V i v → HeadP c allow M B R C V i v.t v.T) (hland : KeptLand R C.K L C.φ.n sys init)
@@ -515,7 +523,7 @@ theorem untouched (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allo
   | ind f ih =>
     intro s k v hi hr hk hg
     by_cases hcu : s.vm.cu ≤ 0
-    · obtain ⟨w, hw⟩ := dies_cu (P := R) (sys := sys) hcu f
+    · obtain ⟨w, hw⟩ := stops_cu (P := R) (sys := sys) hcu f
       rw [hw] at hr; cases hr; exact absurd rfl hk
     cases f with
     | zero => rw [runState_zero] at hr; cases hr; exact absurd rfl hk
@@ -550,18 +558,24 @@ theorem untouched (ha : Accepted c allow M B R C L t0 T0) (hh : PhaseHost c allo
         rw [show f + 1 = J + (f + 1 - J) by omega, j1] at hr
         rw [show f + 1 = J + (f + 1 - J) by omega, j1']
         exact ih _ (by omega) s' k v hi' hr hk hg
-      · obtain ⟨w, hw⟩ := d1 (f + 1); rw [hw] at hr; cases hr; exact absurd rfl hk
+      · obtain ⟨e, w, hw, hd⟩ := d1 (f + 1); rw [hw] at hr; cases hr
+        rcases hd with hd | ⟨-, -, hd⟩
+        · exact absurd hd hk
+        · exact absurd hg.2 hd
 
 /-- **Residuals with phases, for every budget.** Let `certPhases` accept the residual `R` of `B` for the template `t` with the marks `T`, and let `st` be a call that matches it. Then
 * whatever `R` ends with other than running out of compute units, `B` ends with, in the same state up to the names of slots, unless `R` gave up;
 * whatever `B` ends with other than running out of compute units, `R` ends with too, or it gives up;
+* running out covers an end inside a system call that the units do not pay for (`Broke`): one of the two may end so where the other ends at an instruction;
 * if `R` gives up, it has invoked nothing: its run is the same under every handler that differs in invocations only.
-So the two run out of compute units at the same budgets, but not at the same instruction. -/
+So the two run out of compute units at the same budgets, but not at the same instruction, and not with the same error: the runtime tells
+`ComputationalBudgetExceeded`, from a call, from `ProgramFailedToComplete`. A host that reports the error has to run `B` then. -/
 theorem phases_sound {lim : PrefixLimits} (hc : certPhases c allow M B R C L lim t0 T0 = none) (hh : PhaseHost c allow M sys) {st : VmState} (hm : PrefixRel T0 st t0)
     (hland : KeptLand R C.K L C.φ.n sys { vm := st }) :
-    (∀ f k v, packedSemantics.runFuel R sys f st = .halt k v → k ≠ .outOfCompute → GaveUp R v ∨ ∃ f', packedSemantics.runFuel B sys f' (C.φ.map st) = .halt k (C.φ.map v)) ∧
+    (∀ f k v, packedSemantics.runFuel R sys f st = .halt k v → k ≠ .outOfCompute →
+      GaveUp R v ∨ (∃ f', packedSemantics.runFuel B sys f' (C.φ.map st) = .halt k (C.φ.map v)) ∨ (Broke R k v ∧ Dies B sys { vm := C.φ.map st })) ∧
     (∀ f k v, packedSemantics.runFuel B sys f (C.φ.map st) = .halt k v → k ≠ .outOfCompute →
-      ∃ f' k' v', packedSemantics.runFuel R sys f' st = .halt k' v' ∧ (GaveUp R v' ∨ (k' = k ∧ v = C.φ.map v'))) ∧
+      (∃ f' k' v', packedSemantics.runFuel R sys f' st = .halt k' v' ∧ (GaveUp R v' ∨ (k' = k ∧ v = C.φ.map v'))) ∨ (Broke B k v ∧ Dies R sys { vm := st })) ∧
     ∀ sys', SameOutside sys sys' → ∀ f k v, packedSemantics.runFuel R sys f st = .halt k v → k ≠ .outOfCompute → GaveUp R v → packedSemantics.runFuel R sys' f st = .halt k v := by
   have ha := certPhases_accepted hc
   obtain ⟨V, hpre, hV⟩ := ha.pre

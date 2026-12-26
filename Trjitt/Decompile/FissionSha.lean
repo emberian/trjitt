@@ -99,18 +99,18 @@ theorem sha_builtin (c : SyscallCfg) : ShaOk c.vm (solanaBuiltinSyscallHandler c
   have e : solanaBuiltinSyscallHandler c SYS_SOL_SHA256 t =
       if t.getReg 2 > MAX_SHA256_SLICES then .halt .syscallAbort t
       else match consumeCu t 85 with
-        | none => .halt .outOfCompute { t with cu := -1 }
+        | none => .halt .syscallAbort { t with cu := 0 }
         | some st1 =>
-          if !canWriteGuestSlice c.vm st1.mem (t.getReg 3) 32 then .halt .accessViolation st1
+          if !canWriteGuestSlice c.vm st1.mem (t.getReg 3) 32 then .halt .syscallAbort st1
           else match resolveReadSlice c.vm st1.mem (t.getReg 1) (t.getReg 2 * 16) with
-            | none => .halt .accessViolation st1
+            | none => .halt .syscallAbort st1
             | some (descs, dOff) =>
               if !hostAligned c st1.mem (t.getReg 1) (t.getReg 2 * 16) 8 then .halt .syscallAbort st1 else
               match sha256FeedSlices c.vm descs dOff (t.getReg 2).toNat 0 st1 sha256Init with
               | .error (reason, stErr) => .halt reason stErr
               | .ok (stEnd, shaEnd) =>
                 match writeGuestSlice c.vm stEnd.mem (t.getReg 3) (sha256Final shaEnd) with
-                | none => .halt .accessViolation stEnd
+                | none => .halt .syscallAbort stEnd
                 | some mem' => .cont ({ stEnd with mem := mem' }.setReg 0 0) := rfl
   refine ⟨{ s2 with mem := m' }.setReg 0 0, ?_, ⟨by rw [g5]; rfl, by show s2.cu.toInt = _; push_cast; omega, fun _ => ⟨d', o', by rw [hsz]; exact l', fun j hj => ?_⟩⟩, ?_⟩
   · rw [e, if_neg (UInt64.not_lt.mpr (UInt64.le_trans hn (by decide))), hs1]

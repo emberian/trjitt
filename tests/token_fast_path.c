@@ -93,11 +93,14 @@ int main(int argc, char **argv) {
     memset(&image, 0, sizeof image);
     const char *why = load_program(elf, elf_len, &image);
     if (why != NULL) FAIL("cannot load the program: %s", why);
-    const TrjittHostConfig cfg = {.text_vaddr = image.text_vaddr, .max_call_depth = 64U, .stack_frame_size = 4096U,
-                                  .enable_stack_frame_gaps = 1U};
-    TrjittHostProgram *prog = NULL;
-    const int64_t rc = trjitt_host_compile_with_config(image.text, image.text_len, image.entry_pc, image.sbpf_ver, &cfg, &prog);
-    if (rc != 0) FAIL("compile: %" PRId64, rc);
+    /* With frames side by side, as validators run it, and with a gap behind each, as before `virtual_address_space_adjustments` */
+    TrjittHostProgram *prog[2] = {NULL, NULL};
+    for (uint32_t gaps = 0; gaps < 2U; gaps++) {
+        const TrjittHostConfig cfg = {.text_vaddr = image.text_vaddr, .max_call_depth = 64U, .stack_frame_size = 4096U,
+                                      .enable_stack_frame_gaps = gaps};
+        const int64_t rc = trjitt_host_compile_with_config(image.text, image.text_len, image.entry_pc, image.sbpf_ver, &cfg, &prog[gaps]);
+        if (rc != 0) FAIL("compile: %" PRId64, rc);
+    }
 
     uint64_t taken[2][2][2][2] = {{{{0}}}}, ok = 0U, accepted = 0U;
     for (uint64_t c = 0; c < cases; c++) {
@@ -144,6 +147,7 @@ int main(int argc, char **argv) {
         const uint64_t cost = trjitt_token_transfer(t, n, ix, ix_len);
         if (trjitt_token_answer(t, n, ix, ix_len) != cost) FAIL("case %" PRIu64 ": the header and the library differ", c);
 
+        for (int gaps = 0; gaps < 2; gaps++) {
         const size_t len = serialize(a, n, ix, ix_len, input);
         memcpy(want, input, len);
         static TrjittNativeCtx ctx;
@@ -154,7 +158,7 @@ int main(int argc, char **argv) {
         ctx.stack_ptr = ctx.stack_wptr = stack; ctx.stack_len = ctx.stack_wlen = sizeof stack;
         ctx.heap_ptr = ctx.heap_wptr = heap; ctx.heap_len = ctx.heap_wlen = sizeof heap;
         ctx.input_ptr = ctx.input_wptr = input; ctx.input_len = ctx.input_wlen = len;
-        const int64_t code = trjitt_host_exec(prog, &ctx);
+        const int64_t code = trjitt_host_exec(prog[gaps], &ctx);
         const int fine = code == 0 && ctx.regs[0] == 0U;
         ok += (uint64_t)fine;
         if (cost == 0U) continue;
@@ -169,10 +173,11 @@ int main(int argc, char **argv) {
         wr(want + s.at + 152, have - amount); wr(want + d.at + 152, rd(d.data + 64) + amount);
         if (s.data[109] == 1U) { wr(want + s.at + 72, s.lamports - amount); wr(want + d.at + 72, d.lamports + amount); }
         if (memcmp(want, input, len) != 0) FAIL("case %" PRIu64 ": the program leaves other accounts", c);
+        }
     }
     for (int i = 0; i < 16; i++)
         if (taken[i >> 3][(i >> 2) & 1][(i >> 1) & 1][i & 1] == 0U) FAIL("path %d never accepted", i);
-    printf("%" PRIu64 " instructions, %" PRIu64 " succeed in the program, %" PRIu64 " answered, all as the program does\n", cases, ok, accepted);
+    printf("%" PRIu64 " instructions in two stack layouts, %" PRIu64 " succeed in the program, %" PRIu64 " answered, all as the program does\n", cases, ok, accepted);
 
     /* What an answer costs */
     Acct s, m, d, u;
@@ -203,7 +208,8 @@ int main(int argc, char **argv) {
     }
     if (sum != 7U * 1000000U * 105U) FAIL("timed calls declined");
     printf("TransferChecked: %.1f ns an answer, best of 7\n", best);
-    trjitt_host_free(prog);
+    trjitt_host_free(prog[0]);
+    trjitt_host_free(prog[1]);
     free_program(&image);
     free(elf);
     return 0;

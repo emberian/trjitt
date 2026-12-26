@@ -4,8 +4,8 @@ import Trjitt.Ir.SlotSpecSkip
 /-!
 # Calls that cannot be paid for (`Trjitt.Ir.SlotSpec`)
 
-`sysSkip_sound` says what a skipped system call does when the budget covers it. Here is the other half: a budget below its price stops the program, with the error for exceeded
-compute units (`sysSkip_poor`).
+`sysSkip_sound` says what a skipped system call does when the budget covers it. Here is the other half: a budget below its price stops the program inside the call, with no
+units left (`sysSkip_poor`). The runtime reports that as another error than a program that runs out of units by itself.
 -/
 
 namespace Trjitt.Ir.SlotSpec
@@ -32,7 +32,7 @@ theorem consumeCu_poor (s : VmState) (k : UInt64) (h0 : 0 ≤ s.cu.toInt) (h : s
 
 /-- A budget below `k` stops the call. -/
 def Poor (c : SyscallCfg) (h : UInt32) (s : VmState) (k : UInt64) : Prop :=
-  0 ≤ s.cu.toInt → s.cu.toInt < k.toNat → ∃ v, slotHandler c h s = .halt .outOfCompute v
+  0 ≤ s.cu.toInt → s.cu.toInt < k.toNat → ∃ v, slotHandler c h s = .halt .syscallAbort v ∧ v.cu.toInt ≤ 0
 
 variable {c : SyscallCfg} {s t : VmState} {T : Marks} {S S' : Prov} {k : UInt64}
 
@@ -58,7 +58,7 @@ theorem skipLog_poor (hrel : PrefixRel T s t) (h : skipLog c t T S = some (k, S'
   unfold solanaBuiltinSyscallHandler
   dsimp only
   simp only [h1, h2, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, e2, hcu1]
-  exact ⟨_, rfl⟩
+  exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
 
 theorem skipCopy_poor {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE) (hrel : PrefixRel T s t) (hk : skipCopy c h t T S = some (k, S')) : Poor c h s k := by
   intro h0 hcu
@@ -88,7 +88,7 @@ theorem skipCopy_poor {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMM
     unfold solanaBuiltinSyscallHandler
     dsimp only
     simp only [h1, h2, h3, h4, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, e1, e2, e3, hcu1]
-    exact ⟨_, rfl⟩
+    exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
   · have h1 : (SYS_SOL_MEMMOVE == SYS_ABORT) = false := by decide
     have h2 : (SYS_SOL_MEMMOVE == SYS_SOL_PANIC) = false := by decide
     have h3 : (SYS_SOL_MEMMOVE == SYS_SOL_LOG) = false := by decide
@@ -98,7 +98,7 @@ theorem skipCopy_poor {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMM
     unfold solanaBuiltinSyscallHandler
     dsimp only
     simp only [h1, h2, h3, h4, h5, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, e1, e2, e3, hcu1]
-    exact ⟨_, rfl⟩
+    exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
 
 theorem skipSet_poor (hrel : PrefixRel T s t) (hk : skipSet c t T S = some (k, S')) : Poor c SYS_SOL_MEMSET s k := by
   intro h0 hcu
@@ -127,7 +127,7 @@ theorem skipSet_poor (hrel : PrefixRel T s t) (hk : skipSet c t T S = some (k, S
   unfold solanaBuiltinSyscallHandler
   dsimp only
   simp only [h1, h2, h3, h4, h5, h6, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, e3, hcu1]
-  exact ⟨_, rfl⟩
+  exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
 
 theorem skipCmp_poor (hrel : PrefixRel T s t) (hk : skipCmp c t T S = some (k, S')) : Poor c SYS_SOL_MEMCMP s k := by
   intro h0 hcu
@@ -154,7 +154,7 @@ theorem skipCmp_poor (hrel : PrefixRel T s t) (hk : skipCmp c t T S = some (k, S
   unfold solanaBuiltinSyscallHandler
   dsimp only
   simp only [h1, h2, h3, h4, h5, h6, h7, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, e3, hcu1]
-  exact ⟨_, rfl⟩
+  exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
 
 theorem skipTyped_poor {h : UInt32} (hh : isTypedGetter h = true) (hk : skipTyped c h t T S = some (k, S')) : Poor c h s k := by
   intro h0 hcu
@@ -173,16 +173,16 @@ theorem skipTyped_poor {h : UInt32} (hh : isTypedGetter h = true) (hk : skipType
   · cases hk
   cases hk
   have hcu1 := consumeCu_poor s _ h0 hcu
-  have own : typedCost h bs.size = 100 + UInt64.ofNat bs.size → ∃ v, typedGetter c h s = .halt .outOfCompute v := fun hcost => by
+  have own : typedCost h bs.size = 100 + UInt64.ofNat bs.size → ∃ v, typedGetter c h s = .halt .syscallAbort v ∧ v.cu.toInt ≤ 0 := fun hcost => by
     rw [hcost] at hcu1
     unfold typedGetter
     simp only [hbs, hcu1]
-    exact ⟨_, rfl⟩
-  have typed : ∀ (id : ByteArray) (sz n : Nat) (cost : UInt64), consumeCu s cost = none → ∃ v, typedSysvar c id sz n cost s = .halt .outOfCompute v := by
+    exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
+  have typed : ∀ (id : ByteArray) (sz n : Nat) (cost : UInt64), consumeCu s cost = none → ∃ v, typedSysvar c id sz n cost s = .halt .syscallAbort v ∧ v.cu.toInt ≤ 0 := by
     intro id sz n cost f
     unfold typedSysvar
     simp only [f]
-    exact ⟨_, rfl⟩
+    exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
   simp only [isTypedGetter, Bool.or_eq_true, beq_iff_eq] at hh
   rcases hh with ((rfl | rfl) | rfl) | rfl
   · exact typed SYSVAR_CLOCK_ID 40 40 140 hcu1
@@ -209,10 +209,10 @@ theorem skipCreate_poor (hrel : PrefixRel T s t) (hk : skipCreate c t T S = some
   cases hk
   have hcu1 := consumeCu_poor s _ h0 hcu
   rw [slotHandler_builtin (by decide)]
-  show ∃ v, handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS s = _
+  show ∃ v, handlePdaSyscall c SYS_SOL_CREATE_PROGRAM_ADDRESS s = _ ∧ _
   unfold handlePdaSyscall
   simp only [beq_self_eq_true, ↓reduceIte, pda_inputs hrel hp hg.2, hcu1]
-  exact ⟨_, rfl⟩
+  exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
 
 theorem skipFind_poor (hrel : PrefixRel T s t) (hk : skipFind c t T S = some (k, S')) : Poor c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s k := by
   intro h0 hcu
@@ -238,10 +238,10 @@ theorem skipFind_poor (hrel : PrefixRel T s t) (hk : skipFind c t T S = some (k,
   have hcu1 := consumeCu_poor s _ h0 hcu
   have hne : (SYS_SOL_TRY_FIND_PROGRAM_ADDRESS == SYS_SOL_CREATE_PROGRAM_ADDRESS) = false := by decide
   rw [slotHandler_builtin (by decide)]
-  show ∃ v, handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s = _
+  show ∃ v, handlePdaSyscall c SYS_SOL_TRY_FIND_PROGRAM_ADDRESS s = _ ∧ _
   unfold handlePdaSyscall
   simp only [hne, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, pda_inputs hrel hp g6, hf, hcu1]
-  exact ⟨_, rfl⟩
+  exact ⟨_, rfl, by show (0 : Int64).toInt ≤ 0; decide⟩
 
 /-- **A skipped call that cannot be paid for stops the program.** -/
 theorem sysSkip_poor {h : UInt32} (hrel : PrefixRel T s t) (hk : sysSkip c h t T S = some (k, S')) : Poor c h s k := by

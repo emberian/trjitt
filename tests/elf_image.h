@@ -240,7 +240,8 @@ static const char *load_program(const uint8_t *elf, uint64_t n, LoadedProgram *o
     if (!has_text || text.size == 0U || (text.size & 7U) != 0U || text.type == 8U) {
         return "missing or invalid .text section";
     }
-    if (!has_reldyn || reldyn.type == 8U) return "no .rel.dyn section (PT_DYNAMIC fallback not implemented here)";
+    const int no_dynamic = !has_reldyn && rd_u16(elf + 56) == 0U;   /* without program headers there is nothing to relocate */
+    if (!no_dynamic && (!has_reldyn || reldyn.type == 8U)) return "no .rel.dyn section (PT_DYNAMIC fallback not implemented here)";
 
     for (size_t i = 1; i < n_ro; i++) {
         ElfSection key = ro[i];

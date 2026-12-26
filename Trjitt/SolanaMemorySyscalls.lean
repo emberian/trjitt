@@ -43,7 +43,7 @@ variable {o a b : VmState}
 
 theorem Run.reg (h : Run o a b) (r : Reg) (hr : r.toNat < 11) : b.getReg r = a.getReg r := (h.same.regs _ hr).symm
 
-theorem Run.broke (h : Run o a b) : Run o { a with cu := -1 } { b with cu := -1 } :=
+theorem Run.broke (h : Run o a b) : Run o { a with cu := 0 } { b with cu := 0 } :=
   { h with same := ⟨h.same.regs, rfl, h.same.mem⟩ }
 
 theorem Run.stop (h : Run o a b) {c : ExitCode} (hc : c ≠ .ok) : InStep o (.halt c a) (.halt c b) := ⟨rfl, hc, h⟩
@@ -290,8 +290,8 @@ theorem InStep.ite {p : Prop} [Decidable p] {x y u v : StepOutcome} (h : p → I
 
 /-- Charging: both run out, or both go on. -/
 theorem Run.charge (h : Run o a b) (cost : UInt64) {f g : VmState → StepOutcome} (k : ∀ a' b', Run o a' b' → InStep o (f a') (g b')) :
-    InStep o (match consumeCu a cost with | none => .halt .outOfCompute { a with cu := -1 } | some s => f s)
-      (match consumeCu b cost with | none => .halt .outOfCompute { b with cu := -1 } | some s => g s) := by
+    InStep o (match consumeCu a cost with | none => .halt .syscallAbort { a with cu := 0 } | some s => f s)
+      (match consumeCu b cost with | none => .halt .syscallAbort { b with cu := 0 } | some s => g s) := by
   rcases h.consume cost with ⟨e1, e2⟩ | ⟨a', b', e1, e2, r⟩
   · rw [e1, e2]; exact h.broke.stop (by decide)
   · rw [e1, e2]; exact k a' b' r
@@ -299,16 +299,16 @@ theorem Run.charge (h : Run o a b) (cost : UInt64) {f g : VmState → StepOutcom
 /-- Writing: both fault, or both go on. -/
 theorem Run.store (h : Run o a b) {x y : Option GuestMem} (hw : BothWrite a.mem x y) {f g : GuestMem → StepOutcome}
     (k : ∀ m n, SameMem m n → MemWrites a.mem m → InStep o (f m) (g n)) :
-    InStep o (match (generalizing := false) x with | none => .halt .accessViolation a | some m => f m)
-      (match (generalizing := false) y with | none => .halt .accessViolation b | some m => g m) := by
+    InStep o (match (generalizing := false) x with | none => .halt .syscallAbort a | some m => f m)
+      (match (generalizing := false) y with | none => .halt .syscallAbort b | some m => g m) := by
   rcases hw with ⟨rfl, rfl⟩ | ⟨m, n, rfl, rfl, hs, hw⟩
   · exact h.stop (by decide)
   · exact k m n hs hw
 
 /-- A write with which a call ends. -/
 theorem Run.finish (h : Run o a b) {x y : Option GuestMem} (hw : BothWrite a.mem x y) (v : UInt64) :
-    InStep o (match (generalizing := false) x with | none => .halt .accessViolation a | some m => .cont ({ a with mem := m }.setReg 0 v))
-      (match (generalizing := false) y with | none => .halt .accessViolation b | some m => .cont ({ b with mem := m }.setReg 0 v)) :=
+    InStep o (match (generalizing := false) x with | none => .halt .syscallAbort a | some m => .cont ({ a with mem := m }.setReg 0 v))
+      (match (generalizing := false) y with | none => .halt .syscallAbort b | some m => .cont ({ b with mem := m }.setReg 0 v)) :=
   h.store hw fun _ _ hs hw => (h.setMem hs hw).ret v
 
 theorem Run.sysvarWrite (h : Run o a b) (c : SyscallCfg) (v : UInt64) (d : ByteArray) (r0 : UInt64) :

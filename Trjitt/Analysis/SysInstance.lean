@@ -77,10 +77,10 @@ theorem builtin_abort (c : SyscallCfg) (st : VmState) :
 theorem builtin_panic (c : SyscallCfg) (st : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_PANIC st =
       match consumeCu st (st.getReg 2) with
-      | none => .halt .outOfCompute { st with cu := -1 }
+      | none => .halt .syscallAbort { st with cu := 0 }
       | some st1 =>
         match resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some _ => .halt .syscallAbort st1 := by
   have a1 : (SYS_SOL_PANIC == SYS_ABORT) = false := by decide
   have a2 : (SYS_SOL_PANIC == SYS_SOL_PANIC) = true := by decide
@@ -91,10 +91,10 @@ theorem builtin_panic (c : SyscallCfg) (st : VmState) :
 theorem builtin_log (c : SyscallCfg) (st : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_LOG st =
       match consumeCu st (if st.getReg 2 ≥ 100 then st.getReg 2 else 100) with
-      | none => .halt .outOfCompute { st with cu := -1 }
+      | none => .halt .syscallAbort { st with cu := 0 }
       | some st1 =>
         match resolveReadSlice c.vm st1.mem (st.getReg 1) (st.getReg 2) with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some (buf, off) =>
           if !isValidUtf8Slice buf off (st.getReg 2).toNat then .halt .syscallAbort st1
           else .cont (st1.setReg 0 0) := by
@@ -109,7 +109,7 @@ theorem builtin_logFixed (c : SyscallCfg) (h : UInt32)
     (hh : h = SYS_SOL_LOG_64 ∨ h = SYS_SOL_LOG_COMPUTE_UNITS) (st : VmState) :
     solanaBuiltinSyscallHandler c h st =
       match consumeCu st 100 with
-      | none => .halt .outOfCompute { st with cu := -1 }
+      | none => .halt .syscallAbort { st with cu := 0 }
       | some st1 => .cont (st1.setReg 0 0) := by
   rcases hh with rfl | rfl
   · have a1 : (SYS_SOL_LOG_64 == SYS_ABORT) = false := by decide
@@ -132,10 +132,10 @@ theorem builtin_logFixed (c : SyscallCfg) (h : UInt32)
 theorem builtin_logPubkey (c : SyscallCfg) (st : VmState) :
     solanaBuiltinSyscallHandler c SYS_SOL_LOG_PUBKEY st =
       match consumeCu st 100 with
-      | none => .halt .outOfCompute { st with cu := -1 }
+      | none => .halt .syscallAbort { st with cu := 0 }
       | some st1 =>
         match resolveReadSlice c.vm st1.mem (st.getReg 1) 32 with
-        | none => .halt .accessViolation st1
+        | none => .halt .syscallAbort st1
         | some _ => .cont (st1.setReg 0 0) := by
   have a1 : (SYS_SOL_LOG_PUBKEY == SYS_ABORT) = false := by decide
   have a2 : (SYS_SOL_LOG_PUBKEY == SYS_SOL_PANIC) = false := by decide
@@ -321,8 +321,8 @@ theorem solanaBuiltin_sysContract (prog : VerifiedProgram) :
   memOps := fun _ _ _ _ _ => rfl
 
 /-- `Sbpf.defaultSyscallHandler` aborts every call, the memory calls included, so it does not
-    meet the contract's `memOps` clause: the reference `sol_memset_` never stops a program with
-    `ExitCode.syscallAbort`. -/
+    meet the contract's `memOps` clause: the reference `sol_memset_` of nothing goes on when there
+    are units for it. -/
 theorem default_not_sysContract (prog : VerifiedProgram) :
     ¬ SysContract prog defaultSyscallHandler := by
   intro hc
@@ -338,23 +338,22 @@ theorem default_not_sysContract (prog : VerifiedProgram) :
     have a8 : (SYS_SOL_MEMSET == SYS_SOL_MEMSET) = true := by decide
     unfold sysKind
     simp only [a1, a2, a3, a4, a5, a6, a7, a8, Bool.false_eq_true, ↓reduceIte]
-  have h := hc.memOps SYS_SOL_MEMSET .memset default hk rfl
+  let st : VmState := { (default : VmState) with cu := 100 }
+  have h := hc.memOps SYS_SOL_MEMSET .memset st hk rfl
   rw [builtin_mem_eq _ _ (sysKind_isMem' hk rfl)] at h
-  have hd : defaultSyscallHandler SYS_SOL_MEMSET default = .halt .syscallAbort default := rfl
+  have hd : defaultSyscallHandler SYS_SOL_MEMSET st = .halt .syscallAbort st := rfl
   rw [hd] at h
   have hset : (SYS_SOL_MEMSET == SYS_SOL_MEMSET) = true := by decide
   unfold memCall memEffect at h
   simp only [hset, ↓reduceIte] at h
-  cases hcc : consumeCu (default : VmState) (memOpCuCost ((default : VmState).getReg 3)) with
-  | none => rw [hcc] at h; cases h
+  have pays : (consumeCu st (memOpCuCost (st.getReg 3))).isSome = true := by decide
+  cases hcc : consumeCu st (memOpCuCost (st.getReg 3)) with
+  | none => rw [hcc] at pays; cases pays
   | some st1 =>
     rw [hcc] at h
     dsimp only at h
-    cases hf : fillGuestSlice (SyscallCfg.ofProgram prog).vm st1.mem
-        ((default : VmState).getReg 1) ((default : VmState).getReg 3)
-        ((default : VmState).getReg 2).toUInt8 with
-    | none => rw [hf] at h; cases h
-    | some m' => rw [hf] at h; cases h
+    have hf : fillGuestSlice (SyscallCfg.ofProgram prog).vm st1.mem (st.getReg 1) (st.getReg 3) (st.getReg 2).toUInt8 = some st1.mem := rfl
+    rw [hf] at h; cases h
 
 /-- `analyze_run` for the reference handler. -/
 theorem analyze_run_builtin (prog : VerifiedProgram) (sh : EntryShape)

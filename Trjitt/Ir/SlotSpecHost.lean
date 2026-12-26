@@ -811,7 +811,7 @@ def typedGetter (c : SyscallCfg) (h : UInt32) (st : VmState) : StepOutcome :=
   | none => .halt .syscallAbort st
   | some bs =>
     match consumeCu st (100 + UInt64.ofNat bs.size) with
-    | none => .halt .outOfCompute { st with cu := -1 }
+    | none => .halt .syscallAbort { st with cu := 0 }
     | some st1 =>
       if !sysvarOutOk c (st.getReg 1) || !hostAligned c st1.mem (st.getReg 1) (UInt64.ofNat bs.size) 8 then
         .halt .syscallAbort st1

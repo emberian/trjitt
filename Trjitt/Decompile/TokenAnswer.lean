@@ -34,18 +34,21 @@ def Codes (t : ByteArray) : Prop :=
 instance (t : ByteArray) : Decidable (Codes t) := by unfold Codes; infer_instance
 
 /-- An ELF file whose relocated text has the twelve paths, verified with the configuration the
-runtime runs it with. -/
+runtime runs it with. That depends on the feature `virtual_address_space_adjustments`: with it, as on
+mainnet, frames lie side by side, without it there is a gap behind each. What is proved of a
+certificate holds for the setting it was made with. -/
 structure Certificate (elf : ByteArray) where
+  vasAdjust : Bool
   image : LoadedElf
   prog : VerifiedProgram
   loaded : parseElf elf = .ok image
   version : image.version = .v0
   start : image.entryPc = 225
   verified : verifyProgramWithConfig image.version image.text image.entryPc
-    (AgaveConfig.forElf image) = .ok prog
+    (AgaveConfig.forElf image vasAdjust) = .ok prog
   codes : Codes image.text
 
-def certify (elf : ByteArray) : Except String (Certificate elf) :=
+def certify (elf : ByteArray) (vasAdjust : Bool := true) : Except String (Certificate elf) :=
   match hl : parseElf elf with
   | .error _ => throw "ELF relocation failed"
   | .ok image =>
@@ -53,8 +56,8 @@ def certify (elf : ByteArray) : Except String (Certificate elf) :=
       if he : image.entryPc = 225 then
         if hc : Codes image.text then
           match hp : verifyProgramWithConfig image.version image.text image.entryPc
-              (AgaveConfig.forElf image) with
-          | .ok p => return ⟨image, p, hl, hv, he, hp, hc⟩
+              (AgaveConfig.forElf image vasAdjust) with
+          | .ok p => return ⟨vasAdjust, image, p, hl, hv, he, hp, hc⟩
           | .error _ => throw "sBPF verification failed"
         else throw "relocated text does not have the certified transfer paths"
       else throw "unexpected entry PC"
@@ -72,7 +75,7 @@ variable {elf : ByteArray} (c : Certificate elf) {b : ByteArray} {r2 : UInt64} {
 include c
 
 theorem Certificate.decoded : Decoded c.prog .v0 c.image.text false ∧ c.prog.entryPc = 225 ∧
-    c.prog.cfg = AgaveConfig.forElf c.image := by
+    c.prog.cfg = AgaveConfig.forElf c.image c.vasAdjust := by
   have hv := c.verified
   rw [c.version] at hv
   obtain ⟨hd, he, hc⟩ := decoded_config _ hv
@@ -108,7 +111,7 @@ theorem Certificate.ranStack {ws : List (UInt64 × UInt64)}
     rw [c.decoded.2.2]
     simp only [Slot, scenarioVm, zeroByteArray, ElfReloc.zeroByteArray_size, c.version,
       AgaveConfig.forElf]
-    split <;> decide
+    cases c.vasAdjust <;> split <;> decide
   have r := h sys _ cu (fuel - n) (c.below (b := b) (r2 := r2) cu) slot hc
   rw [Nat.sub_add_cancel hf, c.first] at r
   exact ⟨_, r, z, rfl, rfl⟩

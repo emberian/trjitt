@@ -168,8 +168,9 @@ static uint8_t *translate(TrjittNativeCtx *c, uint64_t va, uint64_t len, int wr)
     return NULL;
 }
 
+/* As the runtime does (`consume_checked`): a call without the units for it takes those that are left and fails as a call. */
 static int charge(TrjittNativeCtx *c, uint64_t cost) {
-    if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_OOC; return 0; }
+    if (c->cu < (int64_t)cost) { c->cu = 0; c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 0; }
     c->cu -= (int64_t)cost;
     return 1;
 }
@@ -1487,6 +1488,7 @@ typedef struct RecEnv {
     int note;                      /* fill in `seen` */
     int bailed;                    /* the program gave up */
     int invoked;                   /* another program has been invoked */
+    int unpaid;                    /* a call without the units for it ended the run */
     uint32_t made;                 /* system calls made */
     uint64_t next;                 /* event the next system call must be */
     int diverged;                  /* a call came out of order */
@@ -1587,7 +1589,7 @@ static int64_t recorded_cb(TrjittNativeCtx *c) {
         put_bytes(env->log, &n, 4U);
         put_bytes(env->log, m, n);
     }
-    if (!charge(c, e->cost)) return 1;
+    if (!charge(c, e->cost)) { env->unpaid = 1; return 1; }
     const uint8_t *p = e->edits;
     for (uint64_t i = 0; i < e->n_edits; i++) {
         uint64_t va = take_u64(&p), n;
@@ -1602,7 +1604,7 @@ static int64_t recorded_cb(TrjittNativeCtx *c) {
     return 0;
 }
 
-typedef struct RecOut { int64_t rc, cu; uint32_t exit_code; uint64_t r0, halt_pc; uint64_t mem; int diverged; uint64_t ns; int bailed; uint32_t made, args_wrong, left_wrong; uint64_t unmade; } RecOut;   /* ns and what follows are not compared */
+typedef struct RecOut { int64_t rc, cu; uint32_t exit_code; uint64_t r0, halt_pc; uint64_t mem; int diverged; uint64_t ns; int bailed, unpaid; uint32_t made, args_wrong, left_wrong; uint64_t unmade; } RecOut;   /* ns and what follows are not compared */
 
 /* Run call `k` from its own input: at the entry, or from a snapshot, behind its first `first` system calls. With the
  * recorded budget a generic run is noted, for the others to be compared with; the messages among its first `log_calls` system calls
@@ -1634,7 +1636,7 @@ static RecOut run_recorded_call(const LoadedProgram *lp, const TrjittHostProgram
     o.cu = ctx.cu; o.exit_code = ctx.exit_code; o.halt_pc = ctx.halt_pc;
     o.r0 = ctx.exit_code == TRJITT_HOST_EXIT_OK ? ctx.regs[0] : 0U;
     o.mem = mix(mix(mix(1, w->input, w->input_len), w->stack, w->stack_len), w->heap, w->heap_len);
-    o.diverged = env.diverged; o.bailed = env.bailed; o.made = env.made;
+    o.diverged = env.diverged; o.bailed = env.bailed; o.unpaid = env.unpaid; o.made = env.made;
     o.args_wrong = env.args_wrong; o.left_wrong = env.left_wrong;
     /* Behind the last system call: with all its units a run that did not give up has nothing left that had to be made. */
     if (budget == k->cu && !env.bailed && !env.diverged) {
@@ -1648,11 +1650,14 @@ static int same_out(const RecOut *a, const RecOut *b) {
            (a->exit_code == TRJITT_HOST_EXIT_OOC || (a->r0 == b->r0 && a->halt_pc == b->halt_pc && a->mem == b->mem));
 }
 
-/* What a residual with phases has to reproduce: running out of units as such, everything else but the pc. A call it
+/* Out of units: at an instruction, or inside a system call, which fails with none left. */
+static int broke(const RecOut *o) { return o->exit_code == TRJITT_HOST_EXIT_OOC || (o->unpaid && o->exit_code == TRJITT_HOST_EXIT_SYSCALL_ABORT && o->cu == 0); }
+
+/* What a residual with phases has to reproduce: running out of units as such, but not where, everything else but the pc. A call it
  * gives up on is run by the unspecialized program, provided that it has invoked nothing. */
 static int same_phased(const RecOut *g, const RecOut *r) {
     if (r->bailed) return r->bailed == 1;
-    if (g->exit_code == TRJITT_HOST_EXIT_OOC || r->exit_code == TRJITT_HOST_EXIT_OOC) return g->exit_code == r->exit_code;
+    if (broke(g) || broke(r)) return broke(g) && broke(r);
     return g->rc == r->rc && g->cu == r->cu && g->exit_code == r->exit_code && g->r0 == r->r0 && g->mem == r->mem && g->diverged == r->diverged;
 }
 
@@ -1772,7 +1777,7 @@ static void run_recorded_bytes(const LoadedProgram *lp, const char *name, const 
         if (info.ok && ended && !tamper) { if (phases) g_phased_runs += ended; else g_prefix_runs += ended; }
         if (same != n_calls) fail("%s: residual agrees with the generic program on %u of %u calls", name, same, n_calls);
         int64_t used = calls[0].cu - calls[0].left, step = used / 1500 + 1;
-        uint32_t budgets = 0, budgets_ok = 0;
+        uint32_t budgets = 0, budgets_ok = 0, other_error = 0;   /* out of units on both sides, one of them inside a system call */
         for (int64_t b = least; b <= used + 1; b = (b < used - 2 && b + step > used - 2) ? used - 2 : (b >= used - 2 ? b + 1 : b + step)) {
             RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, b, b, 0U, REC_GENERIC, &w, 0U, NULL);
             RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, b - skip, b, first, kind, &w, 0U, NULL);
@@ -1783,8 +1788,10 @@ static void run_recorded_bytes(const LoadedProgram *lp, const char *name, const 
             }
             budgets++;
             budgets_ok += (uint32_t)ok;
+            other_error += (uint32_t)(!r.bailed && broke(&g) && g.exit_code != r.exit_code);
         }
         if (budgets_ok != budgets) fail("%s: %u of %u budgets agree", name, budgets_ok, budgets);
+        if (other_error) printf("  %s: at %u of %u budgets the residual runs out of units with another error than the program\n", name, other_error, budgets);
         /* Control: a call outside the envelope (first instruction byte changed). */
         size_t ix = ix_data_offset(calls[0].input, w.input_len);
         int control = -1;

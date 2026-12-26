@@ -756,3 +756,5 @@ import Trjitt.Decompile.CKernelVerifiedEmit
 import Trjitt.Decompile.TokenMintBurnBytecode
 import Trjitt.Decompile.Token2022Bank
 import Trjitt.Decompile.ClmmBytecodeCert
+import Trjitt.Backend.RegionTableLinear
+import Trjitt.SharedSpaceCpi

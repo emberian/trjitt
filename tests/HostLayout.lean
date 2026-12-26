@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.RegionTableCheck
+import Trjitt.Backend.RegionTableLinear
 
 /-! Checks memory layouts that a validator recorded (`EMBERDANCER_LAYOUT_LOG`) against what the theorems on compiled programs ask of a host.
 

@@ -13,8 +13,7 @@ open Sbpf
 
 /-- The notes at the start of the code, wherever it is. -/
 def startNotes (L : Lims) (Y : Lay) : QSt :=
-  { st := { pc := 0, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k Y.fp)],
-            frames := [], units := none, cells := [], stale := [], bnds := [], n := 2, zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] },
+  { st := { pc := 0, regs := codeRegs L Y, frames := [], units := none, cells := [], stale := [], bnds := [], n := startSize L, zero := codeZero L Y },
     top := .k Y.jnl, logged := [] }
 
 /-- Notes that a node may have. -/
@@ -28,8 +27,41 @@ structure Written (ver : Version) (L : Lims) (C : CallSpec) (Y : Lay) (t : GTree
   tracks : ∀ (Q : VerifiedProgram) (E : Array QSt) (at_ : Array Nat) (mv : Bool) (p : Nat), Q.version = ver → placed Q at_ (code.link ver Y E) mv p = true →
     QTracks Q L C Y (notesAt E at_) mv (notes.on p) t
 
+theorem Midway.code_ok (E : Midway) {r : Nat} (hr : r < 12) : optOk 12 (E.code r) = true := by
+  unfold Midway.code
+  split
+  · rfl
+  · exact E.reg_ok hr
+
+theorem codeRegs_ok (L : Lims) (Y : Lay) : (codeRegs L Y).all (optOk (startSize L)) = true := by
+  unfold codeRegs startSize
+  cases L.entry with
+  | none => simp [optOk, Vl.ok]
+  | some E =>
+    simp [Midway.code_ok]
+    simp [optOk, Vl.ok]
+
+theorem codeRegs_ent (L : Lims) (Y : Lay) {r : Nat} (hr : r < 11) : entReg (startArgs L) ((codeRegs L Y).getD r none) ((codeRegs L Y).getD r none) = true := by
+  unfold codeRegs startArgs
+  cases L.entry with
+  | none =>
+    match r, hr with
+    | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ => simp [entReg, Vl.sub, Vl.plus]
+    | n + 11, h => omega
+  | some E =>
+    have key : ∀ r, r < 10 → entReg Midway.args (E.code r) (E.code r) = true := by
+      intro r hr
+      unfold Midway.code
+      split
+      · rfl
+      · exact E.reg_ent (by omega)
+    match r, hr with
+    | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => exact key _ (by omega)
+    | 10, _ => simp [entReg, Vl.sub]
+    | n + 11, h => omega
+
 theorem startNotes_fit (L : Lims) (Y : Lay) : (startNotes L Y).fit L = true := by
-  simp [QSt.fit, QSt.wf, KSt.wf, startNotes, optOk, Vl.ok]
+  simp [QSt.fit, QSt.wf, KSt.wf, startNotes, codeRegs_ok, optOk, Vl.ok]
 
 section
 variable {ver : Version} {L : Lims} {C : CallSpec} {Y : Lay}
@@ -60,12 +92,16 @@ def Script.notes (W : Script ver L C Y) : Array QSt := W.map (·.2.notes)
 def Script.lies (W : Script ver L C Y) (Q : VerifiedProgram) (at_ : Array Nat) : Prop :=
   Q.entryPc = at_.getD 0 0 ∧ ∀ (j : Nat) (w : (t : GTree) × Written ver L C Y t), W[j]? = some w → placed Q at_ (w.2.code.link ver Y W.notes) false (at_.getD j 0) = true
 
-theorem start_notes_entail (Q : VerifiedProgram) (L : Lims) : qentails Y (codeStart Q L Y) ((startNotes L Y).on Q.entryPc) #[.v 0 0, .v 1 0] = true := by
+theorem start_notes_entail (Q : VerifiedProgram) (L : Lims) : qentails Y (codeStart Q L Y) ((startNotes L Y).on Q.entryPc) (startArgs L) = true := by
   have hk : Y.jnl.toNat ≤ Y.jEnd := by unfold Lay.jEnd; omega
-  have e : entails (codeStart Q L Y).st ((startNotes L Y).on Q.entryPc).st #[.v 0 0, .v 1 0] = true := by
-    simp only [entails, codeStart, startNotes, QSt.on, KSt.on, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, List.all_cons, List.any_cons, List.any_nil, Bool.or_false, and_true, true_and]
-    refine ⟨⟨⟨⟨⟨rfl, by simp [Vl.ok]⟩, by simp⟩, by simp [List.range, List.range.loop, entReg, Vl.sub, Vl.plus]⟩, by decide⟩, ?_⟩
-    simp
+  have e : entails (codeStart Q L Y).st ((startNotes L Y).on Q.entryPc).st (startArgs L) = true := by
+    simp only [entails, codeStart, startNotes, QSt.on, KSt.on, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, and_true, true_and]
+    refine ⟨⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, rfl⟩, ?_⟩
+    · unfold startArgs startSize; cases L.entry <;> rfl
+    · unfold startArgs startSize; cases L.entry <;> simp [Midway.args, Vl.ok]
+    · unfold codeRegs; cases L.entry <;> rfl
+    · rw [List.all_eq_true]; exact fun r hr => codeRegs_ent L Y (List.mem_range.mp hr)
+    · rw [List.all_eq_true]; exact fun s hs => List.any_eq_true.mpr ⟨s, hs, by simp⟩
   unfold qentails
   rw [e]
   simp only [codeStart, startNotes, QSt.on, List.all_nil, Bool.true_and, Bool.and_true, decide_eq_true_eq]
@@ -101,7 +137,7 @@ that was made here), its code written with its notes and put into a program `Q`.
 `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
 theorem synthesized_sound {P Q : VerifiedProgram} {sys : SyscallHandler} (hS : Obeys sys C) (hv : Q.version = P.version) (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true)
     {W : Script P.version L C Y} {at_ : Array Nat} (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_) {F : Nat} (hG : Answers P sys L W.graph F) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
+    (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeBegins Q L Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) :=
   (written_follows hv hg hY h0 h).sound hS hG hp hcu hq hn hrun
 

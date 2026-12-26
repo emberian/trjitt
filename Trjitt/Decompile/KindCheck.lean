@@ -135,6 +135,16 @@ def top (w : MemWidth) : UInt64 := match w with | .b1 => 0xff | .b2 => 0xffff | 
 
 /-! ## One instruction -/
 
+/-- A place in the middle of a run where a graph may begin, and what it counts on there: some registers and some words of memory. No caller is waiting. -/
+structure Midway where
+  pc : Nat
+  /-- Registers that hold this value. -/
+  pins : Array (Option UInt64) := #[]
+  /-- Registers that the graph says nothing of: nobody reads them again. -/
+  dead : List Nat := []
+  words : List (UInt64 × MemWidth × UInt64) := []
+  deriving Repr, Inhabited
+
 /-- Limits of the memory a dropped store may be to: the stack and the heap, from their lowest address. -/
 structure Lims where
   stack : Nat
@@ -143,6 +153,8 @@ structure Lims where
   solid : Bool := false
   /-- Facts: pieces of the memory as every run finds it that the graph is for, by their address. Who starts a run answers for them (`Starts`). -/
   facts : List (Nat × ByteArray) := []
+  /-- Where the graph begins, if that is not the program's entry. Then nothing is known of the stack and the heap, and the facts are what the run finds there. -/
+  entry : Option Midway := none
 
 /-- `[c, c + w)` is stack or heap. -/
 def Lims.own (L : Lims) (c w : Nat) : Bool :=
@@ -700,13 +712,38 @@ structure KCert where
 def startRegs : Array (Option Vl) :=
   #[some (.k 0), some (.k 0x400000000), some (.v 0 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0), some (.k 0x200001000)]
 
+/-- What is known of a register in the middle of a run: variable `r` is what register `r` holds. -/
+def Midway.reg (E : Midway) (r : Nat) : Option Vl := if E.dead.contains r then none else match E.pins.getD r none with
+  | some c => some (.k c)
+  | none => some (.v r 0)
+
+/-- The arguments of the first node there: the registers and the units. -/
+def Midway.args : Array Vl := #[.v 0 0, .v 1 0, .v 2 0, .v 3 0, .v 4 0, .v 5 0, .v 6 0, .v 7 0, .v 8 0, .v 9 0, .v 10 0, .v 11 0]
+
+def Midway.bare (E : Midway) : KSt :=
+  { pc := E.pc, regs := #[E.reg 0, E.reg 1, E.reg 2, E.reg 3, E.reg 4, E.reg 5, E.reg 6, E.reg 7, E.reg 8, E.reg 9, E.reg 10], frames := [], units := some (.v 11 0), cells := [], stale := [], bnds := [],
+    n := 12, zero := [] }
+
+/-- What the graph knows there. Words that say two things of one address are left out, all of them: no run has both. -/
+def Midway.state (E : Midway) : KSt :=
+  let σ := { E.bare with cells := E.words.map fun w => ⟨.k w.1, w.2.1, .k w.2.2⟩ }
+  if σ.cells.all fun c => σ.find c.a c.w == some c.x then σ else E.bare
+
+/-- What is known where the graph begins. -/
 def startSt (P : VerifiedProgram) (L : Lims) : KSt :=
+  match L.entry with
+  | some E => { E.state with zero := L.facts.map fun f => (f.1, f.1 + f.2.size) }
+  | none =>
   { pc := P.entryPc, regs := startRegs, frames := [], units := some (.v 1 0), cells := [], stale := [], bnds := [], n := 2,
     zero := (0x200000000, 0x200000000 + L.stack) :: (0x300000000, 0x300000000 + L.heap) :: L.facts.map fun f => (f.1, f.1 + f.2.size) }
 
+/-- The first node's parameters: how many, and what they are in the variables of the start. -/
+def startSize (L : Lims) : Nat := match L.entry with | some _ => 12 | none => 2
+def startArgs (L : Lims) : Array Vl := match L.entry with | some _ => Midway.args | none => #[.v 0 0, .v 1 0]
+
 /-- **The check.** Node 0 is where the program starts. -/
 def certifyKind (P : VerifiedProgram) (L : Lims) (S : CallSpec) (C : KCert) : Bool :=
-  !P.cfg.enableStackFrameGaps && C.states.all (fun τ => τ.wf L && τ.units.isSome) && (match C.states[0]? with | some σ => entails (startSt P L) σ #[.v 0 0, .v 1 0] | none => false) &&
+  !P.cfg.enableStackFrameGaps && C.states.all (fun τ => τ.wf L && τ.units.isSome) && (match C.states[0]? with | some σ => entails (startSt P L) σ (startArgs L) | none => false) &&
   (List.range C.states.size).all fun j => match C.states[j]? with | some σ => chk P L S C.states C.fuel σ (C.graph.nodes.getD j .miss) | none => true
 
 end Trjitt.Decompile.Kind

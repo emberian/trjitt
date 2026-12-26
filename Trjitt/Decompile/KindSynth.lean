@@ -27,7 +27,7 @@ structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
   flat : code.cfg.enableStackFrameGaps = false
   /-- **What it is worth.** On the memory that the program would start on: however a run of the code ends, its journal takes the accounts back (`undo_sound`). And if it
   ends with `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
-  sound : ∀ {sys : SyscallHandler}, Obeys sys S → ∀ {p q z : VmState} {n : Nat} {c : ExitCode}, Starts P L p → 0 ≤ p.cu.toInt → CodeStarts code lay p q → (n + 1) * nodeFuel < 2 ^ 62 →
+  sound : ∀ {sys : SyscallHandler}, Obeys sys S → ∀ {p q z : VmState} {n : Nat} {c : ExitCode}, BeginsAt P L p → 0 ≤ p.cu.toInt → CodeBegins code L lay p q → (n + 1) * nodeFuel < 2 ^ 62 →
     runFuel code (metered (veiled sys S.wide lay) lay.units) n q = .halt c z →
     Undoable L lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd lay y z)
 
@@ -41,13 +41,14 @@ theorem script_lies {ver : Version} {L : Lims} {S : CallSpec} {Y : Lay} {W : Scr
 /-- One frame that is as large as `r10` reaches. The code calls no function of its own. -/
 def codeConfig (ver : Version) : AgaveConfig := { AgaveConfig.forVersion ver with stackFrameSize := 32768 }
 
-/-- **Code for what was seen.** `apart`: a function has a copy for every chain of calls that leads to it. `most`: operations of the graph at most. -/
-def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool := true) (most : Nat := 60000) : Except String (Synth P L S) :=
+/-- **Code for what was seen.** `apart`: a function has a copy for every chain of calls that leads to it. `most`: operations of the graph at most. `busy`: where on the stack
+the code should have no words of its own, though the graph does not go there. -/
+def synthesize (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool := true) (most : Nat := 60000) (busy : List (Nat × Nat) := []) : Except String (Synth P L S) :=
   if hg : P.cfg.enableStackFrameGaps = false then
     let B := build P L S seen apart 40 1000000 [] 0
     if B.ops > most then .error "too large" else
     if B.ops = 0 && B.whole.nodes.size ≤ 1 then .error s!"{B.why.toList}" else
-    match lowerKind P.version L S.wide (fun e g => B.graph e g) B.hints B.roams with
+    match lowerKind P.version L S.wide (fun e g => B.graph e g) B.hints (busy ++ B.roams) with
     | .error e => .error e
     | .ok K =>
       let W := K.code

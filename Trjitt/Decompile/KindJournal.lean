@@ -352,10 +352,10 @@ theorem Jnl.pad (h : Jnl L Y m₀ es m) (hY : Y.wf L = true) (hW : World L m) : 
       · simp only [List.mem_singleton] at he; subst he; exact fun h => absurd rfl h
     · rw [List.filter_append, show [((0 : UInt64), v)].filter (fun e => e.1 != 0) = [] by simp, List.append_nil]; exact h2.takes
 
-theorem Jnl.empty (hY : Y.wf L = true) (hW : World L m) (hz : ∀ a, OwnAddr L a → ZeroAt m a) : Jnl L Y m [] m := by
+theorem Jnl.empty (hY : Y.wf L = true) (hW : World L m) (hz : ∀ a, Y.jnl.toNat ≤ a → a < Y.jEnd → ZeroAt m a) : Jnl L Y m [] m := by
   refine ⟨Nat.zero_le _, fun j e h => by simp at h, fun j _ hj => ?_, fun e h => (nomatch h), .refl L m⟩
   obtain ⟨g1, g2⟩ := Lay.at_spec hY (i := 2 * j) (by omega)
-  exact load_blank (w := .b8) hW g2 fun i hi => hz _ (Lims.own_addr g2 (Nat.le_add_right _ _) (by have : (MemWidth.b8.bytes).toNat = 8 := rfl; omega))
+  exact load_blank (w := .b8) hW g2 fun i hi => hz _ (by omega) (by have : (MemWidth.b8.bytes).toNat = 8 := rfl; unfold Lay.jEnd; omega)
 
 end
 end Trjitt.Decompile.Kind

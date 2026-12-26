@@ -41,6 +41,41 @@ typedef struct TrjittKind TrjittKind;
  * a limit of its own. */
 int64_t trjitt_kind_build(const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job, TrjittKind **out, char *why, uint64_t n_why);
 
+/* Build a synthesized `TrjittKind` directly from relocated `(code, rodata)` and optional sBPF v0..v2
+ * `(syscall_keys, func_keys_and_pcs)` registries (matching `trjitt_host_compile_with_registries`)
+ * without requiring an ELF64 container. */
+int64_t trjitt_kind_build_with_registries(const uint8_t *code, uint64_t code_len,
+                                          const uint8_t *rodata, uint64_t rodata_len,
+                                          uint64_t rodata_vaddr,
+                                          uint64_t entry_pc, uint32_t sbpf_ver,
+                                          const TrjittHostConfig *cfg,
+                                          const uint32_t *syscall_keys, uint64_t syscall_keys_count,
+                                          const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
+                                          const uint64_t *job, uint64_t n_job,
+                                          TrjittKind **out, char *why, uint64_t n_why);
+
+/* Self-contained export view of a compiled `TrjittKind` for shared-memory placement
+ * (e.g. multi-process sandboxed executor tiles mapping a read-execute code arena). */
+typedef struct TrjittKindExport {
+    const uint8_t *code_ptr;
+    uint64_t       code_len;
+    uint64_t       ret_off;       /* stack offset of result r0 */
+    uint64_t       units_off;     /* stack offset of remaining compute units */
+    uint64_t       jnl_vaddr;     /* guest stack vaddr of 16-byte undo journal start */
+    uint64_t       jnl_end_vaddr; /* guest stack vaddr of undo journal end */
+    uint64_t       fp;            /* initial r10 frame pointer */
+    uint64_t       stack_reach;   /* checked stack store bound */
+    uint64_t       heap_reach;    /* checked heap store bound */
+    uint64_t       lines[64];     /* 4096-bit dirty 64B stack-cacheline mask */
+    const uint8_t *facts_ptr;     /* `n_facts` records of `{u64 vaddr, u64 len, u8 bytes[len]}` */
+    uint64_t       facts_bytes;
+    uint64_t       n_facts;
+    int            copy;          /* 0 = zero-copy stack-journaled kind; 1 = CPI-copying kind */
+    int            solid;         /* 1 = requires non-touching input/ext regions */
+} TrjittKindExport;
+
+int trjitt_kind_export(const TrjittKind *kind, TrjittKindExport *out);
+
 /* Runs the kind in place of the program. `ctx` is set up as for the program's own image: registers, units, regions, callback, a zeroed stack of 262144
  * bytes and a zeroed heap. The callback must answer the runtime's system calls as the runtime does.
  *   1: a hit. `regs[0]`, `cu` and the accounts are as the program leaves them.

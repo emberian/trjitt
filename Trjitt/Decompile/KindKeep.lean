@@ -4,6 +4,7 @@ import Trjitt.Decompile.KindUndoText
 import Trjitt.Decompile.KindDirty
 import Trjitt.Decompile.KindInput
 import Trjitt.ElfReloc
+import Trjitt.LegacyRegistry
 
 /-!
 # From runs of a program to code that needs no check
@@ -27,6 +28,20 @@ def loadElf (elf : ByteArray) : Except String Loaded := do
   match verifyProgramWithConfig ver rel.text rel.entryPc { textVaddr := rel.textVaddr } with
   | .error _ => throw "verifier"
   | .ok prog => return { prog, ro := rel.rodata, roAt := rel.rodataVaddr }
+
+def loadCodeWithRegistries (code ro : ByteArray) (entryPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr roAt : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) : Except String Loaded := do
+  let some ver := Version.ofFlags sbpfVer | throw "version"
+  let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+  let cfg : AgaveConfig := {
+    textVaddr
+    maxCallDepth := maxCallDepth.toNat
+    stackFrameSize := if stackFrameSize == 0 then 4096 else stackFrameSize.toNat
+    enableStackFrameGaps := enableStackFrameGaps != 0 }
+  match verifyProgramWithConfig ver resolved entryPc.toNat cfg with
+  | .error _ => throw "verifier"
+  | .ok prog => return { prog, ro, roAt }
 
 /-- No region of the input or an account ends where another one starts (`Solid`): then the code may move bytes itself that a system call moved. The host keeps to that. -/
 def Launch.gaps (l : Launch) : Bool :=
@@ -178,6 +193,20 @@ def KeptKind.words {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L W) : 
 def keepKindCAbi (elf job : ByteArray) : ByteArray :=
   let r : Except String ByteArray := do
     let P ← loadElf elf
+    let (J, _) ← rdJob.run { w := job }
+    return (← keepKind P J).kind.words
+  match r with
+  | .ok b => b
+  | .error e => pushW .empty 0 ++ e.toUTF8
+
+/-- Registry-aware `keepKind` from relocated `(code, rodata)` + v0..v2 dual registries without requiring an ELF wrapper. -/
+@[export trjitt_cabi_keep_kind_code]
+def keepKindCodeCAbi (code ro : ByteArray) (entryPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr roAt : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs job : ByteArray) : ByteArray :=
+  let r : Except String ByteArray := do
+    let P ← loadCodeWithRegistries code ro entryPc sbpfVer textVaddr roAt
+      maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs
     let (J, _) ← rdJob.run { w := job }
     return (← keepKind P J).kind.words
   match r with

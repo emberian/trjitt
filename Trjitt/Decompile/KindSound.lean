@@ -369,6 +369,8 @@ theorem grun_sound (hg : P.cfg.enableStackFrameGaps = false) {C : CallSpec} (hC 
 
 /-- How the runtime starts a program. -/
 structure Starts (P : VerifiedProgram) (L : Lims) (p : VmState) : Prop where
+  /-- The graph begins where the program does. -/
+  whole : L.entry = none := by rfl
   pc : p.pc = P.entryPc
   size : p.regs.size = 11
   regs : p.regs[0]! = 0 ∧ p.regs[1]! = 0x400000000 ∧ (∀ r, 3 ≤ r → r < 10 → p.regs[r]! = 0) ∧ p.regs[10]! = 0x200001000
@@ -403,13 +405,20 @@ theorem facts_held {m : GuestMem} (ho : ∀ f ∈ L.facts, ∀ i, i < f.2.size �
     rw [ite_eq_right (by rw [hown]; decide)]
     exact h f hm (a - f.1) (by omega) ix j hj (by rw [e]; exact he)
 
+/-- What the graph knows of the program's own start. -/
+theorem start_whole (h : L.entry = none) : startSt P L =
+    { pc := P.entryPc, regs := startRegs, frames := [], units := some (.v 1 0), cells := [], stale := [], bnds := [], n := 2,
+      zero := (0x200000000, 0x200000000 + L.stack) :: (0x300000000, 0x300000000 + L.heap) :: L.facts.map fun f => (f.1, f.1 + f.2.size) } := by
+  unfold startSt; rw [h]
+
 theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.regs[2]!, p.cu.toUInt64] p.mem p where
-  pc := h.pc
-  vars := rfl
+  pc := by rw [start_whole h.whole]; exact h.pc
+  vars := by rw [start_whole h.whole]; rfl
   psz := h.size
-  ssz := rfl
+  ssz := by rw [start_whole h.whole]; rfl
   regs := by
     obtain ⟨h0, h1, hr, h10⟩ := h.regs
+    rw [start_whole h.whole]
     intro r hr'
     have key : ∀ (c y : UInt64), y = c → Is #[p.regs[2]!, p.cu.toUInt64] (some (.k c)) y := by
       intro c y e; rw [e]; exact .const _ c
@@ -426,15 +435,16 @@ theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.r
     | 9, _ => exact key _ _ (hr 9 (by omega) (by omega))
     | 10, _ => exact key _ _ h10
     | n + 11, h => omega
-  frames := by rw [h.frames]; exact .nil
-  units := fun v hv => by cases hv; exact ⟨rfl, by simp [Vl.ev]⟩
-  cells := fun c hc => by cases hc
+  frames := by rw [h.frames, start_whole h.whole]; exact .nil
+  units := fun v hv => by rw [start_whole h.whole] at hv; cases hv; exact ⟨rfl, by simp [Vl.ev]⟩
+  cells := fun c hc => by rw [start_whole h.whole] at hc; cases hc
   mem := .refl _ _
-  bnds := fun b hb => by cases hb
+  bnds := fun b hb => by rw [start_whole h.whole] at hb; cases hb
   world := h.world
-  own := fun a ⟨s, hs, _⟩ => by cases hs
+  own := fun a ⟨s, hs, _⟩ => by rw [start_whole h.whole] at hs; cases hs
   zero := fun a ⟨s, hs, h1, h2⟩ => by
-    simp only [startSt, List.mem_cons, List.mem_map] at hs
+    rw [start_whole h.whole] at hs
+    simp only [List.mem_cons, List.mem_map] at hs
     rcases hs with rfl | rfl | ⟨f, hf, rfl⟩
     · exact .of_zero (.inl ⟨h1, h2⟩) (h.zero a (.inl ⟨h1, h2⟩))
     · exact .of_zero (.inr ⟨h1, h2⟩) (h.zero a (.inr ⟨h1, h2⟩))
@@ -442,6 +452,160 @@ theorem starts_rel {p : VmState} (h : Starts P L p) : KRel L (startSt P L) #[p.r
       unfold Lims.given
       rw [List.any_eq_true]
       exact ⟨f, hf, by rw [decide_eq_true_eq]; dsimp only at h1 h2; omega⟩
+
+/-! ### In the middle of a run -/
+
+/-- **The host's test** in the middle of a run. No caller is waiting, and what the graph counts on is so. -/
+def Midway.holds (E : Midway) (q : VmState) : Bool :=
+  decide (q.pc = E.pc) && q.frames.isEmpty && (List.range 11).all (fun r => match E.pins.getD r none with | some c => decide (q.regs[r]! = c) | none => true) &&
+    E.words.all fun w => decide (q.mem.load w.2.1 w.1 = some w.2.2)
+
+/-- The graph's variables there: the registers and the units. -/
+def Midway.vals (q : VmState) : Vals := q.regs.push q.cu.toUInt64
+
+theorem Midway.state_eq (E : Midway) : ∃ l, E.state = { E.bare with cells := l } ∧ ∀ c ∈ l, ∃ w ∈ E.words, c = ⟨.k w.1, w.2.1, .k w.2.2⟩ := by
+  unfold Midway.state
+  dsimp only
+  split
+  · exact ⟨_, rfl, fun c hc => by obtain ⟨w, hw, rfl⟩ := List.mem_map.mp hc; exact ⟨w, hw, rfl⟩⟩
+  · exact ⟨[], rfl, fun c hc => (nomatch hc)⟩
+
+/-- **Where the test holds, the program's state is what the graph takes it for.** -/
+theorem Midway.rel {E : Midway} {q : VmState} (h : E.holds q = true) (hz : q.regs.size = 11) (hW : World L q.mem) : KRel L E.state (Midway.vals q) q.mem q := by
+  unfold Midway.holds at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range, Array.isEmpty_iff] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  have hn : (Midway.vals q).size = 12 := by simp [Midway.vals, hz]
+  obtain ⟨l, e, hl⟩ := E.state_eq
+  rw [e]
+  have key : ∀ r, r < 11 → Is (Midway.vals q) (E.reg r) q.regs[r]! := by
+    intro r hr v hv
+    have h3 := h3 r hr
+    unfold Midway.reg at hv
+    split at hv
+    · cases hv
+    split at hv
+    · rename_i c hc
+      rw [hc] at h3
+      cases hv
+      exact ⟨rfl, by simpa [Vl.ev] using h3⟩
+    · cases hv
+      refine ⟨by simp only [Vl.ok, hn, decide_eq_true_eq]; omega, ?_⟩
+      simp only [Vl.ev, Midway.vals, Array.getD_eq_getD_getElem?, Array.getElem?_push]
+      rw [ite_eq_right (by omega), Array.getElem?_eq_getElem (by omega), getElem!_pos q.regs r (by omega)]
+      simp
+  exact
+    { pc := h1
+      vars := hn
+      psz := hz
+      ssz := rfl
+      regs := fun r hr => by
+        match r, hr with
+        | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ => exact key _ (by omega)
+        | n + 11, h => omega
+      frames := by rw [h2]; exact .nil
+      units := fun v hv => by
+        cases hv
+        refine ⟨by simp only [Vl.ok, hn]; decide, ?_⟩
+        simp only [Vl.ev, Midway.vals, Array.getD_eq_getD_getElem?, Array.getElem?_push, hz, ↓reduceIte, Option.getD_some, UInt64.add_zero]
+      cells := fun c hc => by
+        obtain ⟨w, hw, rfl⟩ := hl c hc
+        exact ⟨rfl, rfl, h4 w hw⟩
+      mem := .refl _ _
+      bnds := fun b hb => (nomatch hb)
+      world := hW
+      own := fun a ⟨s, hs, _⟩ => (nomatch hs)
+      zero := fun a ⟨s, hs, _⟩ => (nomatch hs) }
+
+/-- Where a graph begins: at the program's start, or in the middle of a run where the test holds. -/
+def BeginsAt (P : VerifiedProgram) (L : Lims) (p : VmState) : Prop := match L.entry with
+  | none => Starts P L p
+  | some E => E.holds p = true ∧ p.regs.size = 11 ∧ World L p.mem ∧ ∀ a, L.given a 1 = true → FirstAt L p.mem a
+
+/-- The values of the first node's parameters. -/
+def startVals (L : Lims) (p : VmState) : Vals := match L.entry with | some _ => Midway.vals p | none => #[p.regs[2]!, p.cu.toUInt64]
+
+theorem Starts.begins {p : VmState} (h : Starts P L p) : BeginsAt P L p := by unfold BeginsAt; rw [h.whole]; exact h
+theorem Starts.vals {p : VmState} (h : Starts P L p) : startVals L p = #[p.regs[2]!, p.cu.toUInt64] := by unfold startVals; rw [h.whole]
+
+theorem BeginsAt.world {p : VmState} (h : BeginsAt P L p) : World L p.mem := by
+  unfold BeginsAt at h; split at h
+  · exact Starts.world h
+  · exact h.2.2.1
+theorem BeginsAt.size {p : VmState} (h : BeginsAt P L p) : p.regs.size = 11 := by
+  unfold BeginsAt at h; split at h
+  · exact Starts.size h
+  · exact h.2.1
+
+theorem begins_rel {p : VmState} (h : BeginsAt P L p) : KRel L (startSt P L) (startVals L p) p.mem p := by
+  cases he : L.entry with
+  | none =>
+    have hs : Starts P L p := by unfold BeginsAt at h; rw [he] at h; exact h
+    rw [hs.vals]; exact starts_rel hs
+  | some E =>
+    unfold BeginsAt at h
+    unfold startSt startVals
+    rw [he] at h ⊢
+    refine { Midway.rel h.1 h.2.1 h.2.2.1 with zero := ?_ }
+    rintro a ⟨s, hs, h1, h2⟩
+    obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hs
+    refine h.2.2.2 a ?_
+    unfold Lims.given
+    rw [List.any_eq_true]
+    exact ⟨f, hf, by rw [decide_eq_true_eq]; dsimp only at h1 h2; omega⟩
+
+/-- What the graph knows of the units and the registers there. -/
+theorem start_mid {E : Midway} (he : L.entry = some E) : (startSt P L).units = some (.v 11 0) ∧ ∀ r, r < 11 → (startSt P L).regs.getD r none = E.reg r := by
+  obtain ⟨l, e, -⟩ := E.state_eq
+  unfold startSt
+  rw [he]
+  dsimp only
+  rw [e]
+  refine ⟨rfl, fun r hr => ?_⟩
+  match r, hr with
+  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ => rfl
+  | n + 11, h => omega
+
+theorem startVals_size {p : VmState} (h : BeginsAt P L p) : (startVals L p).size = startSize L := by
+  have := h.size
+  unfold startVals startSize
+  cases L.entry <;> simp [Midway.vals, this]
+
+/-- The first node's arguments are worth its parameters. -/
+theorem startArgs_ev {p : VmState} (h : BeginsAt P L p) : (startArgs L).map (·.ev (startVals L p)) = startVals L p := by
+  have hz := h.size
+  unfold startArgs startVals
+  cases L.entry with
+  | none => simp [Vl.ev]
+  | some E =>
+    have hn : (Midway.vals p).size = 12 := by simp [Midway.vals, hz]
+    apply Array.ext
+    · simp [Midway.args, hn]
+    · intro i h1 h2
+      rw [hn] at h2
+      match i, h2 with
+      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ | 11, _ => simp [Midway.args, Vl.ev, Array.getD_eq_getD_getElem?, hn]
+      | n + 12, h => omega
+
+theorem Midway.reg_ok (E : Midway) {r : Nat} (hr : r < 12) : optOk 12 (E.reg r) = true := by
+  unfold Midway.reg
+  split
+  · rfl
+  split
+  · rfl
+  · exact decide_eq_true hr
+
+theorem Midway.reg_ent (E : Midway) {r : Nat} (hr : r < 12) : entReg Midway.args (E.reg r) (E.reg r) = true := by
+  unfold Midway.reg
+  split
+  · rfl
+  split
+  · simp [entReg, Vl.sub]
+  · have : Midway.args.getD r (.k 0) = .v r 0 := by
+      match r, hr with
+      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ | 11, _ => rfl
+      | n + 12, h => omega
+    simp [entReg, Vl.sub, this, Vl.plus]
 
 /-- The accounts as the program leaves them: every region but the stack and the heap has the same bytes. -/
 def SameAccounts (p g : GuestMem) : Prop :=
@@ -468,21 +632,20 @@ see it (`certify_follows`), and a graph that was made by following the program h
 structure Follows (P : VerifiedProgram) (L : Lims) (S : CallSpec) (G : Graph) (A : Array KSt) (F : Nat) : Prop where
   gaps : P.cfg.enableStackFrameGaps = false
   wf : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true
-  start : ∃ σ, A[0]? = some σ ∧ entails (startSt P L) σ #[.v 0 0, .v 1 0] = true
+  start : ∃ σ, A[0]? = some σ ∧ entails (startSt P L) σ (startArgs L) = true
   nodes : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → Tracks P L S A F τ (G.nodes.getD j .miss)
 
 /-- **What such a graph is worth.** The program starts as the runtime starts it (`Starts`), with some units, and the host keeps its promise about
 system calls (`Obeys`). If the graph gives an answer, with units that are not negative, the program ends well with the same value, units and return data, and
 the same accounts. -/
-theorem Follows.sound {S : CallSpec} (hS : Obeys sys S) {G : Graph} {A : Array KSt} {F : Nat} (hC : Follows P L S G A F) {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F < 2 ^ 62)
-    (hcu : 0 ≤ p.cu.toInt) {out : Outcome} (h : grun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out)
+theorem Follows.sound {S : CallSpec} (hS : Obeys sys S) {G : Graph} {A : Array KSt} {F : Nat} (hC : Follows P L S G A F) {p : VmState} (hp : BeginsAt P L p) {f n : Nat} (hf : f * F < 2 ^ 62)
+    (hcu : 0 ≤ p.cu.toInt) {out : Outcome} (h : grun P.version sys G f n 0 (startVals L p) p.mem p.returnData p.returnProgramId = some out)
     (ho : out.units.toNat < 2 ^ 63) :
     ∃ k z, (∀ e, runFuel P sys (k + e) p = .halt .ok z) ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧
       z.returnProgramId = out.returnProgramId ∧ SameAccounts z.mem out.mem := by
   obtain ⟨σ, hσ, h0⟩ := hC.start
-  have hargs : (#[Vl.v 0 0, Vl.v 1 0].map (·.ev #[p.regs[2]!, p.cu.toUInt64])) = #[p.regs[2]!, p.cu.toUInt64] := by simp [Vl.ev]
-  have e := entails_sound (hC.wf 0 σ hσ).1 h0 (starts_rel hp)
-  rw [hargs] at e
+  have e := entails_sound (hC.wf 0 σ hσ).1 h0 (begins_rel hp)
+  rw [startArgs_ev hp] at e
   obtain ⟨q, z, ⟨k, s1⟩, s2, s3, s4, s5, s6, s7, s8⟩ := grun_sound hC.gaps hS hf hC.wf hC.nodes ho n 0 _ _ p σ h hσ e hcu
   refine ⟨k + 1, z, fun e => ?_, s3, s4, s5, s6, accounts_same s7 s8⟩
   rw [Nat.add_assoc, s1.run, Nat.add_comm 1 e, runFuel, s2]
@@ -508,7 +671,7 @@ theorem certifyKind_sound {S : CallSpec} (hS : Obeys sys S) {C : KCert} (hC : ce
     (ho : out.units.toNat < 2 ^ 63) :
     ∃ k z, (∀ e, runFuel P sys (k + e) p = .halt .ok z) ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧
       z.returnProgramId = out.returnProgramId ∧ SameAccounts z.mem out.mem :=
-  (certify_follows hC).sound hS hp hf hcu h ho
+  (certify_follows hC).sound hS hp.begins hf hcu (by rw [hp.vals]; exact h) ho
 
 end
 end Trjitt.Decompile.Kind

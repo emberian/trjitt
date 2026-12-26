@@ -293,23 +293,52 @@ structure CodeStarts (Q : VerifiedProgram) (Y : Lay) (p q : VmState) : Prop wher
   mem : q.mem = p.mem
   data : q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId
 
-theorem code_starts {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : Starts P L p) (h : CodeStarts Q Y p q) :
-    QRel L Y p.mem (codeStart Q L Y) #[p.regs[2]!, p.cu.toUInt64] p.mem q := by
-  obtain ⟨r1, r2, r3, r10⟩ := h.regs
-  have hown : ∀ a, InStale Y.own a → OwnAddr L a := by
-    rintro a ⟨r, hr, h1, h2⟩
-    unfold Lay.wf at hY
-    simp only [Bool.and_eq_true] at hY
-    have := (List.all_eq_true.mp hY.1.1.1) r hr
+/-- How the host starts the code where a graph begins (`BeginsAt`). In the middle of a run it gets the program's registers, and the units in one that the graph has no use for (`Midway.spare`); the host has
+looked that the code's own words are zero there, which they are where no run of the program comes. -/
+structure CodeBegins (Q : VerifiedProgram) (L : Lims) (Y : Lay) (p q : VmState) : Prop where
+  pc : q.pc = Q.entryPc
+  size : q.regs.size = 11
+  regs : match L.entry with
+    | none => q.regs[1]! = 0x400000000 ∧ q.regs[2]! = p.regs[2]! ∧ q.regs[3]! = p.cu.toUInt64
+    | some E => ∀ r, r < 10 → q.regs[r]! = if r = E.spare then p.cu.toUInt64 else p.regs[r]!
+  fp : q.regs[10]! = Y.fp
+  frames : q.frames = #[]
+  mem : q.mem = p.mem
+  data : q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId
+  zero : ∀ a, InStale ((Y.jnl.toNat, Y.jEnd) :: Y.own) a → ZeroAt p.mem a
+
+/-- The code's own words are on its stack or heap. -/
+theorem Lay.own_addr (hY : Y.wf L = true) {a : Nat} (h : InStale ((Y.jnl.toNat, Y.jEnd) :: Y.own) a) : OwnAddr L a := by
+  unfold Lay.wf at hY
+  simp only [Bool.and_eq_true] at hY
+  obtain ⟨r, hr, h1, h2⟩ := h
+  rcases List.mem_cons.mp hr with rfl | hr
+  · exact Lims.own_addr hY.1.2 h1 (by unfold Lay.jEnd at h2; exact h2)
+  · have := (List.all_eq_true.mp hY.1.1.1) r hr
     rw [decide_eq_true_eq] at this
     exact .inl ⟨by omega, by omega⟩
-  refine ⟨?_, rfl, .inr ⟨[], by rw [h.mem]; exact .empty hY hp.world hp.zero, by simp [codeStart, Vl.ev], fun b hb => (nomatch hb)⟩, fun _ a ha => hp.zero a (hown a ha)⟩
+
+theorem CodeStarts.begins {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : Starts P L p) (h : CodeStarts Q Y p q) : CodeBegins Q L Y p q where
+  pc := h.pc
+  size := h.size
+  regs := by rw [hp.whole]; exact ⟨h.regs.1, h.regs.2.1, h.regs.2.2.1⟩
+  fp := h.regs.2.2.2
+  frames := h.frames
+  mem := h.mem
+  data := h.data
+  zero a ha := hp.zero a (Lay.own_addr hY ha)
+
+theorem code_begins {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : BeginsAt P L p) (h : CodeBegins Q L Y p q) :
+    QRel L Y p.mem (codeStart Q L Y) (startVals L p) p.mem q := by
+  refine ⟨?_, rfl, .inr ⟨[], by rw [h.mem]; exact .empty hY hp.world fun a h1 h2 => h.zero a ⟨_, List.mem_cons_self .., h1, h2⟩, by simp [codeStart, Vl.ev], fun b hb => (nomatch hb)⟩,
+    fun _ a ⟨r, hr, k⟩ => h.zero a ⟨r, List.mem_cons_of_mem _ hr, k⟩⟩
+  have fp : Is (startVals L p) (some (.k Y.fp)) q.regs[10]! := by rw [h.fp]; exact .const _ _
   refine
     { pc := h.pc
-      vars := rfl
+      vars := startVals_size hp
       psz := h.size
-      ssz := rfl
-      regs := fun r hr => ?_
+      ssz := by simp only [codeStart, codeRegs]; split <;> rfl
+      regs := ?_
       frames := by rw [h.frames]; exact .nil
       units := fun _ h => nomatch h
       cells := fun c hc => (nomatch hc)
@@ -317,19 +346,58 @@ theorem code_starts {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (
       bnds := fun b hb => (nomatch hb)
       world := by rw [h.mem]; exact hp.world
       own := fun a ⟨s, hs, _⟩ => (nomatch hs)
-      zero := fun a ⟨s, hs, h1, h2⟩ => ?_ }
-  · match r, hr with
-    | 0, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => exact fun _ h => nomatch h
-    | 1, _ => rw [r1]; exact .const _ _
-    | 2, _ => intro v hv; cases hv; exact ⟨rfl, by rw [r2]; simp [Vl.ev]⟩
-    | 3, _ => intro v hv; cases hv; exact ⟨rfl, by rw [r3]; simp [Vl.ev]⟩
-    | 10, _ => rw [r10]; exact .const _ _
-    | n + 11, h => omega
-  · rw [h.mem]
-    simp only [codeStart, List.mem_cons, List.not_mem_nil, or_false] at hs
-    rcases hs with rfl | rfl
-    · exact .of_zero (.inl ⟨h1, h2⟩) (hp.zero a (.inl ⟨h1, h2⟩))
-    · exact .of_zero (.inr ⟨h1, h2⟩) (hp.zero a (.inr ⟨h1, h2⟩))
+      zero := ?_ }
+  · have hr := h.regs
+    simp only [codeStart, codeRegs]
+    cases he : L.entry with
+    | none =>
+      rw [he] at hr
+      obtain ⟨r1, r2, r3⟩ := hr
+      have hs : startVals L p = #[p.regs[2]!, p.cu.toUInt64] := by unfold startVals; rw [he]
+      rw [hs] at fp ⊢
+      intro r hr
+      match r, hr with
+      | 0, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => exact fun _ h => nomatch h
+      | 1, _ => rw [r1]; exact .const _ _
+      | 2, _ => intro v hv; cases hv; exact ⟨rfl, by rw [r2]; simp [Vl.ev]⟩
+      | 3, _ => intro v hv; cases hv; exact ⟨rfl, by rw [r3]; simp [Vl.ev]⟩
+      | 10, _ => exact fp
+      | n + 11, h => omega
+    | some E =>
+      rw [he] at hr
+      have K := begins_rel hp
+      have key : ∀ r, r < 10 → Is (startVals L p) (E.code r) q.regs[r]! := by
+        intro r h10
+        rw [hr r h10]
+        unfold Midway.code
+        by_cases hsp : r = E.spare
+        · rw [ite_eq_left hsp, ite_eq_left hsp]
+          have := K.units
+          rw [(start_mid he).1] at this
+          exact this
+        · rw [ite_eq_right hsp, ite_eq_right hsp]
+          have := K.regs r (by omega)
+          rw [(start_mid he).2 r (by omega)] at this
+          exact this
+      intro r hr
+      match r, hr with
+      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => exact key _ (by omega)
+      | 10, _ => exact fp
+      | n + 11, h => omega
+  · rintro a ⟨s, hs, h1, h2⟩
+    rw [h.mem]
+    simp only [codeStart, codeZero] at hs
+    cases he : L.entry with
+    | none =>
+      have hz : ∀ a, OwnAddr L a → ZeroAt p.mem a := by unfold BeginsAt at hp; rw [he] at hp; exact Starts.zero hp
+      rw [he] at hs
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
+      rcases hs with rfl | rfl
+      · exact .of_zero (.inl ⟨h1, h2⟩) (hz a (.inl ⟨h1, h2⟩))
+      · exact .of_zero (.inr ⟨h1, h2⟩) (hz a (.inr ⟨h1, h2⟩))
+    | some E =>
+      rw [he] at hs
+      exact .of_zero (Lay.own_addr hY ⟨s, hs, h1, h2⟩) (h.zero a ⟨s, hs, h1, h2⟩)
 
 /-- What the program's end and the code's end have in common. -/
 structure SameEnd (Y : Lay) (y z : VmState) : Prop where
@@ -338,10 +406,10 @@ structure SameEnd (Y : Lay) (y z : VmState) : Prop where
   data : z.returnData = y.returnData ∧ z.returnProgramId = y.returnProgramId
   accounts : SameAccounts y.mem z.mem
 
-/-- **A graph's answers are the program's.** Runs are as the runtime starts them (`Starts`), with some units; `F` bounds what a node costs. -/
+/-- **A graph's answers are the program's.** Runs start where the graph begins (`BeginsAt`), with some units; `F` bounds what a node costs. -/
 def Answers (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (G : Graph) (F : Nat) : Prop :=
-  ∀ {p : VmState}, Starts P L p → ∀ {f n : Nat}, f * F < 2 ^ 62 → 0 ≤ p.cu.toInt → ∀ {out : Outcome},
-    grun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out → out.units.toNat < 2 ^ 63 →
+  ∀ {p : VmState}, BeginsAt P L p → ∀ {f n : Nat}, f * F < 2 ^ 62 → 0 ≤ p.cu.toInt → ∀ {out : Outcome},
+    grun P.version sys G f n 0 (startVals L p) p.mem p.returnData p.returnProgramId = some out → out.units.toNat < 2 ^ 63 →
     ∃ k z, (∀ e, runFuel P sys (k + e) p = .halt .ok z) ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧
       z.returnProgramId = out.returnProgramId ∧ SameAccounts z.mem out.mem
 
@@ -354,18 +422,18 @@ structure QFollows (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Versio
   gaps : Q.cfg.enableStackFrameGaps = false
   lay : Y.wf L = true
   wf : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true
-  start : ∃ s, A[0]? = some s ∧ qentails Y (codeStart Q L Y) s #[.v 0 0, .v 1 0] = true
+  start : ∃ s, A[0]? = some s ∧ qentails Y (codeStart Q L Y) s (startArgs L) = true
   nodes : ∀ (j : Nat) (r : QSt), A[j]? = some r → QTracks Q L C Y A false r (G.nodes.getD j .miss)
 
 /-- **What such code is worth.** The program starts as the runtime starts it, the code on the same memory. However the run of the code ends, the journal
 takes the accounts back (`Undoable`); and if it ends with `r0 = 1`, the program ends well, and what it returns, its units, its return data and its accounts
 are the code's. -/
 theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F : Nat} (hG : Answers P sys L G F) (hN : QFollows Q L C P.version Y G A) {p q z : VmState}
-    (hp : Starts P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeStarts Q Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
+    (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeBegins Q L Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
   obtain ⟨s, hs, h0⟩ := hN.start
-  have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_starts (Q := Q) hN.lay hp hq)
-  rw [show (#[Vl.v 0 0, Vl.v 1 0].map (·.ev #[p.regs[2]!, p.cu.toUInt64])) = #[p.regs[2]!, p.cu.toUInt64] by simp [Vl.ev]] at e
+  have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_begins (Q := Q) hN.lay hp hq)
+  rw [startArgs_ev hp] at e
   obtain ⟨h1, h2⟩ := code_run hN.gaps hS hN.lay hN.wf hN.nodes n 0 s _ _ q hs e hrun
   refine ⟨h1, fun a b => ?_⟩
   obtain ⟨n', out, g1, g2⟩ := h2 a b

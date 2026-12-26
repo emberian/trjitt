@@ -276,10 +276,47 @@ def knit {n : Nat} (ws : Array (Woven P L C n)) (tgt : KSt → Nat × Array Vl) 
   (⟨ws.map (·.node A tgt)⟩, A)
 
 theorem start_fit (P : VerifiedProgram) (L : Lims) : (startSt P L).fit L = true := by
-  simp [KSt.fit, KSt.wf, startSt, startRegs, optOk, Vl.ok]
+  unfold startSt
+  split
+  · rename_i E _
+    have bare : ∀ (l : List (UInt64 × MemWidth × UInt64)) (z : List (Nat × Nat)), ({ E.bare with cells := l.map fun w => ⟨.k w.1, w.2.1, .k w.2.2⟩, zero := z } : KSt).fit L = true := by
+      intro l z
+      simp only [KSt.fit, KSt.wf, Midway.bare, List.all_nil, Bool.and_true, Bool.true_and, Option.isSome_some, Bool.and_eq_true, List.all_map, List.all_eq_true]
+      refine ⟨⟨by simp [E.reg_ok], rfl⟩, fun w _ => rfl⟩
+    unfold Midway.state
+    dsimp only
+    split
+    · exact bare E.words _
+    · exact bare [] _
+  · simp [KSt.fit, KSt.wf, startRegs, optOk, Vl.ok]
 
-theorem start_entails (P : VerifiedProgram) (L : Lims) : entails (startSt P L) (startSt P L) #[.v 0 0, .v 1 0] = true := by
-  simp only [entails, startSt, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, List.any_nil, and_true, true_and]
+theorem start_entails (P : VerifiedProgram) (L : Lims) : entails (startSt P L) (startSt P L) (startArgs L) = true := by
+  unfold startSt startArgs
+  split
+  · rename_i E _
+    have bare : ∀ (l : List Cell) (z : List (Nat × Nat)), (l.all fun c => KSt.find { E.bare with cells := l } (c.a.sub Midway.args) c.w == some (c.x.sub Midway.args)) = true →
+        entails { E.bare with cells := l, zero := z } { E.bare with cells := l, zero := z } Midway.args = true := by
+      intro l z h
+      simp only [entails, Midway.bare, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, and_true, true_and] at h ⊢
+      refine ⟨⟨⟨⟨⟨by simp [Midway.args, Vl.ok], rfl⟩, ?_⟩, by decide⟩, h⟩, List.all_eq_true.mpr fun s hs => List.any_eq_true.mpr ⟨s, hs, by simp⟩⟩
+      rw [List.all_eq_true]
+      intro r hr
+      have hr := List.mem_range.mp hr
+      match r, hr with
+      | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ => exact E.reg_ent (by omega)
+      | n + 11, h => omega
+    unfold Midway.state
+    dsimp only
+    split
+    · rename_i h
+      refine bare _ _ ?_
+      rw [List.all_eq_true] at h ⊢
+      intro c hc
+      have := h c hc
+      obtain ⟨w, -, rfl⟩ := List.mem_map.mp hc
+      exact this
+    · exact bare [] _ rfl
+  simp only [entails, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, List.any_nil, and_true, true_and]
   refine ⟨⟨⟨⟨⟨rfl, by simp [Vl.ok]⟩, by decide⟩, by decide⟩, by decide⟩, ?_⟩
   rw [List.all_eq_true]
   exact fun s hs => List.any_eq_true.mpr ⟨s, hs, by simp⟩

@@ -21,7 +21,11 @@
 #define TRJITT_KIND_API
 static int cabi_ensure_lean_thread(void) { return 0; }
 static lean_object *trjitt_mk_lean_byte_array(const uint8_t *p, size_t n) { (void)p; (void)n; return NULL; }
+/* No kind is built from registries here. */
+static lean_object *cabi_mk_u32_le_byte_array(const uint32_t *v, uint64_t n) { (void)v; (void)n; return lean_alloc_sarray(1, 0, 0); }
 #include "kind_run.h"
+/* No run here begins in the middle of the program's own (`ffi/kind_behind.h`). */
+static int kind_own_call(TrjittNativeCtx *c, KindOwn *o, uint64_t effect) { (void)c; (void)o; (void)effect; return 1; }
 lean_object *trjitt_cabi_keep_kind(lean_obj_arg elf, lean_obj_arg job) { (void)elf; (void)job; return NULL; }    /* no kind is built here */
 lean_object *trjitt_cabi_undo_text(lean_obj_arg unit) { (void)unit; return NULL; }
 

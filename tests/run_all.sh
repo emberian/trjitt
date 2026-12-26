@@ -139,6 +139,7 @@ c pool_fission_synthetic "$FISSION"
 c complected_defi_slot "$FISSION -Wextra -Werror"
 only "$corpus" "$nocorpus" add exact_division_conformance "" divisions
 add kind_memory "" kind_memory
+c kind_behind "-Wextra -Werror" 200
 only '[ -d "${TEST_ELF:-}" ] && [ -n "${TEST_POOL:-}" ]' "needs TEST_ELF and TEST_POOL" c pool_fission_conformance "$FISSION" "${TEST_ELF:-}" ${TEST_POOL:-}
 only "$captured" "$nocaptured" add path_store_conformance "" all_traces      # with fission_cert_mutations and account_roles_conformance
 only "$captured" "$nocaptured" add shared_path_store "" shared_store
@@ -146,7 +147,7 @@ only "$captured" "$nocaptured" add stamped_path_store "" stamped_paths
 only "$captured" "$nocaptured" c path_take_conformance "$FISSION" "${TEST_ELF:-}" 200 "${TEST_FIXTURES:-/none}"/*/*.bin
 only "$captured" "$nocaptured" c call_path_conformance "$FISSION" "${TEST_ELF:-}" 2 "${TEST_FIXTURES:-/none}"/*/*.bin
 only '[ -f "${TEST_CLMM:-}" ]' "needs TEST_CLMM" c clmm_batch_conformance "sim/pool_fission_clmm_batch.c sim/pool_fission_clmm.c sim/pool_fission_pda.c sim/trjitt_sim_engine.c" "${TEST_CLMM:-}" 256
-for t in keep_run_replay kind_run_replay kind_live_replay; do
+for t in keep_run_replay kind_run_replay kind_live_replay kind_behind_replay; do
   only '[ -d "${TEST_ELF:-}" ] && [ -d "${TEST_RUNS:-}" ]' "needs TEST_ELF and TEST_RUNS" c $t "" "${TEST_ELF:-}" "${TEST_RUNS:-/none}"/*
 done
 only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}

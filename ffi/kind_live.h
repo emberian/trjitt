@@ -265,21 +265,25 @@ static int64_t live_watch(TrjittNativeCtx *c) {
 
 /* The run as `rdJob` wants it. */
 static int live_copy(const TrjittLive *v, const TrjittNativeCtx *c, LiveRun *r) {
-    uint64_t need = 32ULL + c->input_len + 8ULL;
+    uint64_t need = 32ULL + c->input_len + 8ULL, n_ext = 0ULL;
     if (c->input_len > v->cfg.max_run_bytes) return 0;
     for (uint64_t i = 0; i < c->ext_regions_count; i++) {
+        if (c->ext_regions_ptr[i].vm_addr < TRJITT_KIND_INPUT_AT) continue;
         if (c->ext_regions_ptr[i].len > v->cfg.max_run_bytes) return 0;
         need += 32ULL + c->ext_regions_ptr[i].len;
         if (need > v->cfg.max_run_bytes + 64ULL) return 0;
+        n_ext++;
     }
     uint8_t *p = calloc(1U, (size_t)need);
     if (!p) return 0;
     *r = (LiveRun){ .bytes = p, .heap_len = c->heap_len };
-    const uint64_t head[4] = { c->regs[2], (uint64_t)c->cu, c->ext_regions_count, c->input_len };
+    const uint64_t head[4] = { c->regs[2], (uint64_t)c->cu, n_ext, c->input_len };
     memcpy(p, head, sizeof(head)); p += sizeof(head);
-    memcpy(p, c->input_ptr, (size_t)c->input_len); p += (c->input_len + 7ULL) & ~7ULL;
+    if (c->input_len) memcpy(p, c->input_ptr, (size_t)c->input_len);
+    p += (c->input_len + 7ULL) & ~7ULL;
     for (uint64_t i = 0; i < c->ext_regions_count; i++) {
         const TrjittExtRegion *e = &c->ext_regions_ptr[i];
+        if (e->vm_addr < TRJITT_KIND_INPUT_AT) continue;
         const uint64_t h[3] = { e->vm_addr, e->len, kind_writable(e) };
         memcpy(p, h, sizeof(h)); p += sizeof(h);
         if (e->len) memcpy(p, e->host_ptr, (size_t)e->len);

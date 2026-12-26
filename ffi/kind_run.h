@@ -52,7 +52,7 @@ struct TrjittKind {
     uint64_t lines[TRJITT_KIND_LINES / 64ULL];       /* `Dirty.lines`: of the stack, 64 bytes each */
     uint8_t *ro;                        /* the program's read-only data, relocated */
     uint8_t *facts;                     /* what every run has to start with: for each fact its address, its length and its bytes */
-    uint64_t n_facts;
+    uint64_t n_facts, facts_bytes;
     uint64_t ro_len, ro_at;
 };
 
@@ -344,8 +344,17 @@ static void kind_zero(uint8_t *p, uint64_t len, const KindDirty *d) {
 
 /* ---- running ---- */
 
+/* Bytes of the stack and the heap as they were, where a run begins in the middle of the program's own (`kind_behind.h`). */
+#define TRJITT_KIND_OWN_PARTS 512U
+typedef struct { uint64_t at, len, kept; int heap; } KindOwnPart;
+struct TrjittBehindHost;
+/* `host`: who takes back what system calls leave with the host, or NULL; `mark`: what it gave before the first such call, if `told`. */
+typedef struct { uint32_t n; int whole[2]; int told; const struct TrjittBehindHost *host; void *mark; KindOwnPart part[TRJITT_KIND_OWN_PARTS]; } KindOwn;
+static int kind_own_call(TrjittNativeCtx *c, KindOwn *o, uint64_t effect);
+
 typedef struct {
     trjitt_host_syscall_cb_t host; const TrjittKind *kind; KindBefore *before;
+    KindOwn *own;                       /* NULL: the stack and the heap were zero */
     int inner, told;                    /* the host has made calls into other programs; has something that it cannot take back by itself */
     int open;                           /* all is kept and all of the stack and the heap counts as written: the code sees what the host sees */
     KindDirty stack, heap;
@@ -450,6 +459,7 @@ static int64_t kind_call_journaled(TrjittNativeCtx *c, TrjittKindRun *run) {
     const uint64_t stack_wlen = c->stack_wlen, heap_wlen = c->heap_wlen;
     c->stack_wlen = run->stack_wlen; c->heap_wlen = run->heap_wlen;
     const uint64_t effect = trjitt_kind_call_effect(c->syscall_id);
+    if (run->own && !kind_own_call(c, run->own, effect)) { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; c->stack_wlen = stack_wlen; c->heap_wlen = heap_wlen; return 0; }
     if (!(effect & KIND_KNOWN)) run->stack.reach = run->heap.reach = UINT64_MAX;
     else for (uint64_t e = effect >> 4; e & 7ULL; e >>= 12) {
         const uint64_t len = (e >> 4) & 255ULL, a = c->regs[e & 7ULL], n = e & 8ULL ? c->regs[len] : len;
@@ -485,6 +495,7 @@ static int64_t trjitt_kind_syscall(TrjittNativeCtx *c) {
     }
     const uint64_t effect = trjitt_kind_call_effect(c->syscall_id);
     const int invokes = b && (effect & KIND_INVOKES);
+    if (run->own && !kind_own_call(c, run->own, effect)) { c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; (void)kind_show(c, run, 1); return 0; }
     const uint32_t lent = b ? b->n_lent : 0U;
     uint64_t w[4];
     const int n = kind_writes(c, effect, w);
@@ -682,16 +693,14 @@ static int64_t kind_code(TrjittKind *k, const uint8_t *text, uint64_t n, uint32_
 }
 
 extern lean_object *trjitt_cabi_keep_kind(lean_obj_arg elf, lean_obj_arg job);
+extern lean_object *trjitt_cabi_keep_kind_code(
+    lean_obj_arg code, lean_obj_arg ro, uint64_t entry_pc, uint32_t sbpf_ver,
+    uint64_t text_vaddr, uint64_t ro_at, uint32_t max_call_depth, uint32_t stack_frame_size,
+    uint8_t enable_gaps, lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs, lean_obj_arg job);
 extern lean_object *trjitt_cabi_undo_text(lean_obj_arg unit);
 
-TRJITT_KIND_API int64_t trjitt_kind_build(
-    const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job, TrjittKind **out, char *why, uint64_t n_why
-) {
-    if (!elf || !job || !out || n_job > (SIZE_MAX >> 4)) return -1;
-    *out = NULL;
-    if (why && n_why) why[0] = '\0';
-    if (!cabi_ensure_lean_thread()) return -10;
-    lean_object *r = trjitt_cabi_keep_kind(trjitt_mk_lean_byte_array(elf, (size_t)elf_len), trjitt_mk_lean_byte_array((const uint8_t *)job, (size_t)n_job * 8U));
+/* Takes `r`. `KeptKind.words`, or 0 and why there is none: then `out` is not looked at. */
+static int64_t kind_decode_built(lean_object *r, TrjittKind **out, char *why, uint64_t n_why) {
     const uint8_t *p = lean_sarray_cptr(r);
     const uint64_t bytes = (uint64_t)lean_sarray_size(r);
     /* 1; version; the result's word, the units' word; the journal and its pairs; runs, steps, nodes, operations; the size of the text; the address
@@ -740,6 +749,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
         const uint8_t *facts = text + h[10] + h[12];
         const uint64_t n_facts = (uint64_t)(p + bytes - facts) - 8ULL;
         memcpy(&k->n_facts, facts, 8U);
+        k->facts_bytes = n_facts;
         k->facts = malloc((size_t)n_facts + 1U);
         if (k->facts) memcpy(k->facts, facts + 8, (size_t)n_facts); else rc = -10;
         if (rc == 0) rc = k->ro ? kind_code(k, text, h[10], (uint32_t)h[1], lean_sarray_cptr(u), (uint64_t)lean_sarray_size(u), dirty) : -10;
@@ -749,5 +759,78 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
     lean_dec_ref(r);
     if (rc != 0) { trjitt_kind_free(k); return rc; }
     *out = k;
+    return 0;
+}
+
+TRJITT_KIND_API int64_t trjitt_kind_build(
+    const uint8_t *elf, uint64_t elf_len, const uint64_t *job, uint64_t n_job, TrjittKind **out, char *why, uint64_t n_why
+) {
+    if (!elf || !job || !out || n_job > (SIZE_MAX >> 4)) return -1;
+    *out = NULL;
+    if (why && n_why) why[0] = '\0';
+    if (!cabi_ensure_lean_thread()) return -10;
+    lean_object *r = trjitt_cabi_keep_kind(
+        trjitt_mk_lean_byte_array(elf, (size_t)elf_len),
+        trjitt_mk_lean_byte_array((const uint8_t *)job, (size_t)n_job * 8U));
+    return kind_decode_built(r, out, why, n_why);
+}
+
+TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
+    const uint8_t *code, uint64_t code_len,
+    const uint8_t *rodata, uint64_t rodata_len, uint64_t rodata_vaddr,
+    uint64_t entry_pc, uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg,
+    const uint32_t *syscall_keys, uint64_t syscall_keys_count,
+    const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
+    const uint64_t *job, uint64_t n_job,
+    TrjittKind **out, char *why, uint64_t n_why
+) {
+    if (!code || !code_len || (code_len & 7ULL) != 0ULL || sbpf_ver > 3U ||
+        (rodata_len != 0ULL && !rodata) ||
+        (syscall_keys_count != 0ULL && !syscall_keys) ||
+        (func_pairs_count != 0ULL && !func_keys_and_pcs) ||
+        !job || !out || n_job > (SIZE_MAX >> 4)) {
+        if (out) *out = NULL;
+        return -1;
+    }
+    *out = NULL;
+    if (why && n_why) why[0] = '\0';
+    if (!cabi_ensure_lean_thread()) return -10;
+    uint64_t text_vaddr = cfg ? cfg->text_vaddr : (sbpf_ver == 3U ? 0ULL : 0x100000000ULL);
+    uint32_t max_call_depth = cfg ? cfg->max_call_depth : 64U;
+    uint32_t stack_frame_size = (cfg && cfg->stack_frame_size != 0U) ? cfg->stack_frame_size : 4096U;
+    uint8_t  enable_gaps = (cfg && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;
+    lean_object *r = trjitt_cabi_keep_kind_code(
+        trjitt_mk_lean_byte_array(code, (size_t)code_len),
+        trjitt_mk_lean_byte_array(rodata, (size_t)rodata_len),
+        entry_pc, sbpf_ver, text_vaddr, rodata_vaddr,
+        max_call_depth, stack_frame_size, enable_gaps,
+        cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count),
+        cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL),
+        trjitt_mk_lean_byte_array((const uint8_t *)job, (size_t)n_job * 8U));
+    return kind_decode_built(r, out, why, n_why);
+}
+
+TRJITT_KIND_API int trjitt_kind_export(const TrjittKind *k, TrjittKindExport *out) {
+    if (!k || !out || !k->code || !k->reach) return -1;
+    const uint8_t *code_ptr = trjitt_host_code_ptr(k->code);
+    const uint64_t code_len = trjitt_host_code_len(k->code);
+    if (!code_ptr || !code_len) return -10;
+    memset(out, 0, sizeof(*out));
+    out->code_ptr      = code_ptr;
+    out->code_len      = code_len;
+    out->ret_off       = k->ret;
+    out->units_off     = k->units;
+    out->jnl_vaddr     = k->jnl;
+    out->jnl_end_vaddr = k->jnl_end;
+    out->fp            = k->fp;
+    out->stack_reach   = __atomic_load_n(&k->reach[0], __ATOMIC_RELAXED);
+    out->heap_reach    = __atomic_load_n(&k->reach[1], __ATOMIC_RELAXED);
+    memcpy(out->lines, k->lines, sizeof(out->lines));
+    out->facts_ptr     = k->facts;
+    out->facts_bytes   = k->facts_bytes;
+    out->n_facts       = k->n_facts;
+    out->copy          = k->copy;
+    out->solid         = k->solid;
     return 0;
 }

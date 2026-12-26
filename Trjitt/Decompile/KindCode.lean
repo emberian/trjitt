@@ -276,10 +276,25 @@ def QSt.wf (L : Lims) (s : QSt) : Bool := s.st.wf L && s.top.ok s.st.n && s.logg
 def Lay.wf (L : Lims) (Y : Lay) : Bool :=
   (Y.own.all fun r => decide (0x200000000 ≤ r.1 ∧ r.2 ≤ 0x200000000 + L.stack)) && L.own Y.units.toNat 8 && L.own Y.jnl.toNat (16 * Y.pairs) && decide (0 < Y.pairs ∧ Y.jEnd < 2 ^ 64)
 
-/-- How the code starts: `r1` and `r2` as the program, the units in `r3`. -/
+/-- The register that brings the units, where a graph begins in the middle of a run: one that the graph has no variable for. If there is none it is `r0`, and the code has to do without what was there. -/
+def Midway.spare (E : Midway) : Nat := ((List.range 10).find? fun r => match E.reg r with | some (.v ..) => false | _ => true).getD 0
+
+/-- What the code finds in its registers there. -/
+def Midway.code (E : Midway) (r : Nat) : Option Vl := if r = E.spare then some (.v 11 0) else E.reg r
+
+/-- What the code finds in its registers: `r1` and `r2` as the program, the units in `r3`; in the middle of a run all as the program, but for the units. -/
+def codeRegs (L : Lims) (Y : Lay) : Array (Option Vl) := match L.entry with
+  | none => #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k Y.fp)]
+  | some E => #[E.code 0, E.code 1, E.code 2, E.code 3, E.code 4, E.code 5, E.code 6, E.code 7, E.code 8, E.code 9, some (.k Y.fp)]
+
+/-- And what of its memory is zero: in the middle of a run only the words that are its own. -/
+def codeZero (L : Lims) (Y : Lay) : List (Nat × Nat) := match L.entry with
+  | none => [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)]
+  | some _ => (Y.jnl.toNat, Y.jEnd) :: Y.own
+
+/-- How the code starts. -/
 def codeStart (Q : VerifiedProgram) (L : Lims) (Y : Lay) : QSt :=
-  { st := { pc := Q.entryPc, regs := #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k Y.fp)],
-            frames := [], units := none, cells := [], stale := [], bnds := [], n := 2, zero := [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)] },
+  { st := { pc := Q.entryPc, regs := codeRegs L Y, frames := [], units := none, cells := [], stale := [], bnds := [], n := startSize L, zero := codeZero L Y },
     top := .k Y.jnl, logged := [] }
 
 /-! ## System calls -/

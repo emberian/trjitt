@@ -747,7 +747,7 @@ structure FollowsH (P : VerifiedProgram) (L : Lims) (S : CallSpec) (G : HGraph) 
     (F : Nat) : Prop where
   gaps : P.cfg.enableStackFrameGaps = false
   wf : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → τ.wf L = true ∧ τ.units.isSome = true
-  start : ∃ σ, A[0]? = some σ ∧ entails (startSt P L) σ #[.v 0 0, .v 1 0] = true
+  start : ∃ σ, A[0]? = some σ ∧ entails (startSt P L) σ (startArgs L) = true
   nodes : ∀ (j : Nat) (τ : KSt), A[j]? = some τ → TracksH P L S A F τ (G.nodes.getD j .miss)
 
 /-- **End-to-end handover soundness (`FollowsH.sound`).**
@@ -771,10 +771,8 @@ theorem FollowsH.sound {S : CallSpec} (hS : Obeys sys S) {G : HGraph} {A : Array
       ∃ k q, Steps P sys k p q ∧ hs.pc < P.numSlots ∧ MatchesHandover q hs ∧
         ∀ e, runFuel P sys (k + e) p = runFuel P sys e q := by
   obtain ⟨σ, hσ, h0⟩ := hC.start
-  have hargs : (#[Vl.v 0 0, Vl.v 1 0].map (·.ev #[p.regs[2]!, p.cu.toUInt64])) =
-      #[p.regs[2]!, p.cu.toUInt64] := by simp [Vl.ev]
-  have e := entails_sound (hC.wf 0 σ hσ).1 h0 (starts_rel hp)
-  rw [hargs] at e
+  have e := entails_sound (hC.wf 0 σ hσ).1 h0 (begins_rel hp.begins)
+  rw [startArgs_ev hp.begins, hp.vals] at e
   have hres := hrun_sound hC.gaps hS hf hC.wf hC.nodes ho n 0 _ _ p σ h hσ e hcu
   cases out with
   | done o =>

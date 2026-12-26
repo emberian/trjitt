@@ -326,16 +326,16 @@ def GTree.sift (ver : Version) (size : Nat → Nat) (A : Nat → List Bnd) : Nat
 /-- Parameters as they are. -/
 def sameRen (n : Nat) : Ren := Array.ofFn (n := n) fun i => some (.v i.1 0)
 
-/-- How many parameters a node has: the first has the program's two. -/
-def sizes (size : Nat → Nat) (j : Nat) : Nat := if j = 0 then 2 else size j
+/-- How many parameters a node has: the first has those of the start (`startSize`). -/
+def sizes (n₀ : Nat) (size : Nat → Nat) (j : Nat) : Nat := if j = 0 then n₀ else size j
 
 /-- The bounds of a node, but none for the first, and none that are not about its parameters. -/
 def bounds (size : Nat → Nat) (A : Nat → List Bnd) (j : Nat) : List Bnd := if j = 0 then [] else (A j).filter fun b => b.a.ok (size j)
 
 /-- `A`: bounds that are known at the nodes. -/
-def Graph.sift (ver : Version) (size : Nat → Nat) (A : Nat → List Bnd) (G : Graph) : Graph :=
+def Graph.sift (ver : Version) (n₀ : Nat) (size : Nat → Nat) (A : Nat → List Bnd) (G : Graph) : Graph :=
   let A' := (Array.range G.nodes.size).map (bounds size A)
-  ⟨G.nodes.mapIdx fun j t => t.sift ver (sizes size) (fun i => A'.getD i []) (24 * t.size + 16) (sizes size j) (sameRen (sizes size j)) { σ := { KSt.blankSlate with n := sizes size j, bnds := A'.getD j [] } }⟩
+  ⟨G.nodes.mapIdx fun j t => t.sift ver (sizes n₀ size) (fun i => A'.getD i []) (24 * t.size + 16) (sizes n₀ size j) (sameRen (sizes n₀ size j)) { σ := { KSt.blankSlate with n := sizes n₀ size j, bnds := A'.getD j [] } }⟩
 
 /-! ## Why -/
 
@@ -1290,7 +1290,7 @@ theorem same_ren {n : Nat} (h : ρ.size = n) : RenIs (sameRen n) ρ ρ where
     · rename_i hi; cases e; exact ⟨by simpa [Vl.ok, h] using hi, by simp [Vl.ev]⟩
     · cases e
 
-theorem bounds_ok (size : Nat → Nat) (A : Nat → List Bnd) (n j : Nat) : ∀ b ∈ ((Array.range n).map (bounds size A)).getD j [], b.a.ok (sizes size j) = true := by
+theorem bounds_ok (n₀ : Nat) (size : Nat → Nat) (A : Nat → List Bnd) (n j : Nat) : ∀ b ∈ ((Array.range n).map (bounds size A)).getD j [], b.a.ok (sizes n₀ size j) = true := by
   intro b hb
   simp only [Array.getD_eq_getD_getElem?, Array.getElem?_map] at hb
   cases h : (Array.range n)[j]? with
@@ -1304,29 +1304,29 @@ theorem bounds_ok (size : Nat → Nat) (A : Nat → List Bnd) (n j : Nat) : ∀ 
     · cases hb
     · rename_i hi; rw [List.mem_filter] at hb; simpa [sizes, hi] using hb.2
 
-variable {A : Nat → List Bnd}
+variable {A : Nat → List Bnd} {n₀ : Nat}
 
 /-- Values that a node of the new graph may start with. -/
-abbrev Graph.Fine (G : Graph) (size : Nat → Nat) (A : Nat → List Bnd) : Nat → Vals → Prop := Kind.Fine (sizes size) (fun i => ((Array.range G.nodes.size).map (bounds size A)).getD i [])
+abbrev Graph.Fine (G : Graph) (n₀ : Nat) (size : Nat → Nat) (A : Nat → List Bnd) : Nat → Vals → Prop := Kind.Fine (sizes n₀ size) (fun i => ((Array.range G.nodes.size).map (bounds size A)).getD i [])
 
-theorem sift_node (G : Graph) {j : Nat} {ρ : Vals} {m : GuestMem} {res' : Res} (hs : G.Fine size A j ρ) (e : gtree ver ((G.sift ver size A).nodes.getD j .miss) ρ m = some res') :
-    ∃ res, gtree ver (G.nodes.getD j .miss) ρ m = some res ∧ Alike (sizes size) (fun i => ((Array.range G.nodes.size).map (bounds size A)).getD i []) res res' := by
+theorem sift_node (G : Graph) {j : Nat} {ρ : Vals} {m : GuestMem} {res' : Res} (hs : G.Fine n₀ size A j ρ) (e : gtree ver ((G.sift ver n₀ size A).nodes.getD j .miss) ρ m = some res') :
+    ∃ res, gtree ver (G.nodes.getD j .miss) ρ m = some res ∧ Alike (sizes n₀ size) (fun i => ((Array.range G.nodes.size).map (bounds size A)).getD i []) res res' := by
   simp only [Graph.sift, Array.getD_eq_getD_getElem? (xs := Array.mapIdx _ _), Array.getD_eq_getD_getElem? (xs := G.nodes), Array.getElem?_mapIdx] at e ⊢
   cases hj : G.nodes[j]? with
   | none => rw [hj] at e; cases e
   | some t =>
     rw [hj] at e
-    obtain ⟨m', h, r⟩ := sift_tree (bounds_ok size A G.nodes.size) _ t _ _ _ ρ ρ m res' (same_ren hs.1)
+    obtain ⟨m', h, r⟩ := sift_tree (bounds_ok n₀ size A G.nodes.size) _ t _ _ _ ρ ρ m res' (same_ren hs.1)
       ⟨hs.1.symm, hs.2, (fun q hq => by cases hq), (fun q hq => by cases hq), (fun q hq => by cases hq), (fun q hq => by cases hq)⟩ hs.1.symm e
     cases h
     exact r
 
-theorem sift_seg (G : Graph) : ∀ (f j : Nat) (ρ : Vals) (m : GuestMem) (res' : Res), G.Fine size A j ρ → gseg ver (G.sift ver size A) f j ρ m = some res' →
-    ∃ res, gseg ver G f j ρ m = some res ∧ Alike (sizes size) (fun i => ((Array.range G.nodes.size).map (bounds size A)).getD i []) res res'
+theorem sift_seg (G : Graph) : ∀ (f j : Nat) (ρ : Vals) (m : GuestMem) (res' : Res), G.Fine n₀ size A j ρ → gseg ver (G.sift ver n₀ size A) f j ρ m = some res' →
+    ∃ res, gseg ver G f j ρ m = some res ∧ Alike (sizes n₀ size) (fun i => ((Array.range G.nodes.size).map (bounds size A)).getD i []) res res'
   | 0, _, _, _, _, _, e => by cases e
   | f + 1, j, ρ, m, res', hs, e => by
     unfold gseg at e ⊢
-    cases ht : gtree ver ((G.sift ver size A).nodes.getD j .miss) ρ m with
+    cases ht : gtree ver ((G.sift ver n₀ size A).nodes.getD j .miss) ρ m with
     | none => rw [ht] at e; cases e
     | some r' =>
       obtain ⟨r, h1, h2⟩ := sift_node G hs ht
@@ -1337,12 +1337,12 @@ theorem sift_seg (G : Graph) : ∀ (f j : Nat) (ρ : Vals) (m : GuestMem) (res' 
       | done => cases e; exact ⟨_, rfl, .done⟩
       | call a => cases e; exact ⟨_, rfl, .call a⟩
 
-theorem sift_run {sys : SyscallHandler} (G : Graph) {f : Nat} {out : Outcome} : ∀ (n j : Nat) (ρ : Vals) (m : GuestMem) (rd rp : ByteArray), G.Fine size A j ρ →
-    grun ver sys (G.sift ver size A) f n j ρ m rd rp = some out → grun ver sys G f n j ρ m rd rp = some out
+theorem sift_run {sys : SyscallHandler} (G : Graph) {f : Nat} {out : Outcome} : ∀ (n j : Nat) (ρ : Vals) (m : GuestMem) (rd rp : ByteArray), G.Fine n₀ size A j ρ →
+    grun ver sys (G.sift ver n₀ size A) f n j ρ m rd rp = some out → grun ver sys G f n j ρ m rd rp = some out
   | 0, _, _, _, _, _, _, e => by cases e
   | n + 1, j, ρ, m, rd, rp, hs, e => by
     unfold grun at e ⊢
-    cases ht : gseg ver (G.sift ver size A) f j ρ m with
+    cases ht : gseg ver (G.sift ver n₀ size A) f j ρ m with
     | none => rw [ht] at e; cases e
     | some r' =>
       obtain ⟨r, h1, h2⟩ := sift_seg G f j ρ m r' hs ht
@@ -1365,9 +1365,9 @@ theorem sift_run {sys : SyscallHandler} (G : Graph) {f : Nat} {out : Outcome} : 
 
 /-- **Whatever was asked first or not at all, the answers are the graph's.** -/
 theorem sift_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {G : Graph} {F : Nat} (h : Answers P sys L G F) (size : Nat → Nat) (A : Nat → List Bnd) :
-    Answers P sys L (G.sift P.version size A) F := by
+    Answers P sys L (G.sift P.version (startSize L) size A) F := by
   intro p hp f n hf hcu out hg ho
-  refine h hp hf hcu (sift_run (size := size) (A := A) G n 0 _ _ _ _ ⟨rfl, fun b hb => ?_⟩ hg) ho
+  refine h hp hf hcu (sift_run (size := size) (A := A) G n 0 _ _ _ _ ⟨startVals_size hp, fun b hb => ?_⟩ hg) ho
   simp only [Array.getD_eq_getD_getElem?, Array.getElem?_map] at hb
   cases h : (Array.range G.nodes.size)[0]? with
   | none => rw [h] at hb; cases hb

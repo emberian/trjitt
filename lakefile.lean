@@ -99,6 +99,8 @@ target lean_svm_jit_cabi.o pkg : FilePath := do
   let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "region_mem.h")
   let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "kind_run.h")
   let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "kind_live.h")
+  let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "ffi" / "kind_behind.h")
+  let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "include" / "trjitt_kind_behind.h")
   let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "include" / "trjitt_kind.h")
   let depJob := depJob.zipWith (fun s _ => s) (← inputTextFile <| pkg.dir / "include" / "trjitt_token.h")
   let weakArgs := #[

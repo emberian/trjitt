@@ -35,6 +35,7 @@ import Trjitt.Decompile.TapeKeep
 import Trjitt.Decompile.TapeNative
 import Trjitt.Decompile.Udiv128Code
 import Trjitt.Decompile.KindKeep
+import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.TokenKernel
 import Trjitt.Decompile.PathTake
 
@@ -1279,6 +1280,30 @@ def prepareSlotProgCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
         (0, some ⟨ir1, lazyIr, fu, sbpfVer⟩)
     | .error e, _ => ((verifyErrorToCode e).toUInt64, none)
     | _, .error e => ((verifyErrorToCode e).toUInt64, none)
+
+/-- Registry-aware variant of `prepareSlotProgCAbi` resolving sBPF v0..v2 dual registries first. -/
+@[export trjitt_cabi_prepare_slot_prog_with_registries]
+def prepareSlotProgWithRegistriesCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs : ByteArray) :
+    UInt64 × Option PreppedSlotProg :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, none)
+  | some ver =>
+    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    prepareSlotProgCAbi resolved startPc sbpfVer textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+
+/-- Compile contiguous position-independent native machine code for `resumeBase prog.ir1 resumePc`
+    (pruning unreachable prefix blocks while retaining `.pc_table` for any indirect `callx`). -/
+@[export trjitt_cabi_fast_prefix_resume_code]
+def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
+    (arch : UInt32) (quick : UInt8) : UInt64 × ByteArray :=
+  let r0 := Trjitt.Ir.SlotSpecialize.resumeBase prog.ir1 resumePc.toNat
+  let preset : OptPreset := if quick != 0 then .quick else .full
+  let rOpt := preset.pass.run r0
+  let bytes := codeFor arch #[] rOpt (buildMachPlan rOpt (FastFrontend.buildBlockBoundsCfg rOpt))
+  if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+  else (0, bytes)
 
 /-- Sub-millisecond pool- & user-general sparse prefix specializer over a pre-lifted `PreppedSlotProg`
     (supporting both flat `input` and direct-mapped `extBlob`, with zero `OptPreset.full` / `codeFor`

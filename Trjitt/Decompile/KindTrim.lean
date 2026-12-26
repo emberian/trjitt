@@ -22,13 +22,15 @@ structure Reads where
   vars : Array (Array Bool)
   /-- Nodes with one more parameter, the last. -/
   extra : Array Bool := #[]
+  /-- How many parameters the first node has. It keeps all of them. -/
+  first : Nat := 2
   deriving Inhabited
 
 /-- The start has no more than the program gives. -/
 def Reads.more (R : Reads) (j : Nat) : Bool := j != 0 && R.extra.getD j false
 
-/-- The program's start has its two parameters. -/
-def Reads.at_ (R : Reads) (j : Nat) : Array Bool := if j = 0 then #[true, true] else R.params.getD j #[]
+/-- The start has all its parameters. -/
+def Reads.at_ (R : Reads) (j : Nat) : Array Bool := if j = 0 then Array.replicate R.first true else R.params.getD j #[]
 
 /-- What an old variable is now. -/
 abbrev Ren := Array (Option Vl)
@@ -397,11 +399,17 @@ theorem trim_run {sys : SyscallHandler} (G : Graph) {f : Nat} {out : Outcome} : 
           · cases e
         · cases e
 
+theorem pick_all {α : Type} : ∀ {n : Nat} {l : List α}, l.length = n → pick (List.replicate n true) l = l
+  | 0, [], _ => rfl
+  | n + 1, x :: l, h => by simp only [List.replicate_succ, pick, ↓reduceIte]; rw [pick_all (by simpa using h)]
+
 /-- **Whatever was left out or passed on, the answers are the graph's.** -/
-theorem trim_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {G : Graph} {F : Nat} (h : Answers P sys L G F) (R : Reads) (ghost : Nat → Nat → Vl) :
+theorem trim_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {G : Graph} {F : Nat} (h : Answers P sys L G F) (R : Reads) (hR : R.first = startSize L) (ghost : Nat → Nat → Vl) :
     Answers P sys L (G.trim R ghost) F := by
   intro p hp f n hf hcu out hg ho
-  exact h hp hf hcu (trim_run (R := R) G n 0 _ _ _ _ _ ⟨by simp [Reads.at_], [], by simp [Reads.at_, pick], by simp [Reads.more]⟩ hg) ho
+  exact h hp hf hcu (trim_run (R := R) G n 0 _ _ _ _ _ ⟨by simp [Reads.at_, hR, startVals_size hp], [], by
+    simp only [Reads.at_, ↓reduceIte, Array.toList_replicate, List.append_nil]
+    rw [pick_all]; rw [Array.length_toList, startVals_size hp, hR], by simp [Reads.more]⟩ hg) ho
 
 end
 end Trjitt.Decompile.Kind

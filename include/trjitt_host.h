@@ -714,6 +714,14 @@ int64_t trjitt_slot_prog_prepare(const uint8_t *code, uint64_t code_len,
                                  uint64_t entry_pc, uint32_t sbpf_ver,
                                  const TrjittHostConfig *cfg,
                                  TrjittSlotProg **out);
+int64_t trjitt_slot_prog_prepare_with_registries(const uint8_t *code, uint64_t code_len,
+                                                 uint64_t entry_pc, uint32_t sbpf_ver,
+                                                 const TrjittHostConfig *cfg,
+                                                 const uint32_t *syscall_keys,
+                                                 uint64_t syscall_keys_count,
+                                                 const uint32_t *func_keys_and_pcs,
+                                                 uint64_t func_pairs_count,
+                                                 TrjittSlotProg **out);
 void    trjitt_slot_prog_free(TrjittSlotProg *prog);
 
 int64_t trjitt_slot_prog_fast_prefix(const TrjittSlotProg *prog,
@@ -725,6 +733,43 @@ int64_t trjitt_slot_prog_fast_prefix(const TrjittSlotProg *prog,
                                      TrjittFastPrefix **out);
 int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, TrjittNativeCtx *ctx);
 void    trjitt_fast_prefix_free(TrjittFastPrefix *fp);
+
+typedef struct TrjittFastRegPatch {
+    uint8_t  reg;
+    uint8_t  byte;
+    uint16_t pad;
+    uint32_t src_tag;  /* 0xFFFFFFFF = flat input, else ext_regions index */
+    uint64_t src_off;
+} TrjittFastRegPatch;
+
+typedef struct TrjittFastMemPatch {
+    uint8_t  kind;     /* 1 = constRun, 2 = copyRun */
+    uint8_t  pad[3];
+    uint32_t dst_tag;  /* 0xFFFFFFFD = stack, 0xFFFFFFFE = heap, 0xFFFFFFFF = input, else ext index */
+    uint64_t dst_off;
+    uint32_t src_tag;  /* 0xFFFFFFFF = flat input, else ext_regions index */
+    uint32_t len;
+    uint64_t src_or_const_off;
+} TrjittFastMemPatch;
+
+/* Compile contiguous position-independent native machine code for `resumeBase(sprog, fp->resume_pc)`
+ * (`quick != 0` => `OptPreset.quick`, `0` => `OptPreset.full`), upgrading `fp->resume_obj` to the
+ * finalized native image and returning its code bytes (`*out_code_len` bytes, valid until `fp` is freed). */
+const uint8_t *trjitt_fast_prefix_compile_resume(const TrjittSlotProg *sprog,
+                                                 TrjittFastPrefix *fp,
+                                                 uint8_t quick,
+                                                 uint64_t *out_code_len);
+
+trjitt_fn_t trjitt_fast_prefix_fn_ptr(const TrjittFastPrefix *fp);
+
+int trjitt_fast_prefix_export_patches(const TrjittFastPrefix *fp,
+                                      uint64_t out_base_regs[11],
+                                      const TrjittFastRegPatch **out_reg_patches,
+                                      uint32_t *out_n_reg_patches,
+                                      const TrjittFastMemPatch **out_mem_patches,
+                                      uint32_t *out_n_mem_patches,
+                                      const uint8_t **out_const_pool,
+                                      uint64_t *out_const_pool_len);
 
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);

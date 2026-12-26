@@ -862,9 +862,9 @@ def misfit (σ τ : KSt) (args : Array Vl) : Option String :=
 /-- The trees as a graph, and only what somebody reads of it. -/
 def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
   let tgt (σ : KSt) : Nat × Array Vl := let j := w.ids.getD (keyOf E σ) 0; (j + 1, argsOf E.L w.tmpls[j]! σ σ.index)
-  let size := fun j => if j = 0 then 2 else (w.tmpls[j - 1]!).params.size
-  let G := (knit w.trees tgt).1.sift E.P.version size fun j => (w.tmpls[j - 1]!).σ.bnds
-  let R := G.reads size
+  let size := fun j => if j = 0 then startSize E.L else (w.tmpls[j - 1]!).params.size
+  let G := (knit w.trees tgt).1.sift E.P.version (startSize E.L) size fun j => (w.tmpls[j - 1]!).σ.bnds
+  let R := { G.reads size with first := startSize E.L }
   { whole := G, reads := R, hints := (List.range G.nodes.size).toArray.map fun j => if j = 0 then startSt E.P E.L else (w.tmpls[j - 1]!).cut (R.at_ j), ops := (G.trim R fun _ _ => .k 0).nodes.foldl (fun n t => n + t.ops) 0,
     why := w.trees.foldl (init := w.why) fun y t => t.tree.edges.foldl (init := y) fun y σ =>
       let q := tgt σ
@@ -875,7 +875,7 @@ def finish (E : BEnv) (w : Work E) (rounds : Nat) : Built :=
 
 /-- A graph that says nothing. -/
 def Built.nothing (P : VerifiedProgram) (L : Lims) (why : Array String) (rounds : Nat) : Built :=
-  { whole := ⟨#[.miss]⟩, reads := default, hints := #[startSt P L], ops := 0, why, rounds, steps := 0 }
+  { whole := ⟨#[.miss]⟩, reads := { (default : Reads) with first := startSize L }, hints := #[startSt P L], ops := 0, why, rounds, steps := 0 }
 
 /-- **The graph of what was seen.** `left`: instructions to follow at most, in all rounds. -/
 def build (P : VerifiedProgram) (L : Lims) (S : CallSpec) (seen : Seen) (apart : Bool) : Nat → Nat → List (Nat × Nat) → Nat → (dues : Std.HashMap NKey (List (Nat × Nat)) := {}) → Built
@@ -903,14 +903,14 @@ theorem nothing_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} 
 /-- **Every graph that is built gives the program's answers**, whatever the runs were that it was built from. -/
 theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec} (hg : P.cfg.enableStackFrameGaps = false) (hS : Obeys sys S) (seen : Seen) (apart : Bool)
     (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat) (dues : Std.HashMap NKey (List (Nat × Nat))), Answers P sys L ((build P L S seen apart f left keep r dues).graph extra ghost) nodeFuel
-  | 0, _, _, _, _ => trim_answers (nothing_answers _ _) _ _
+  | 0, _, _, _, _ => trim_answers (nothing_answers _ _) _ rfl _
   | f + 1, left, keep, r, dues => by
     unfold build
     dsimp only
     split
-    · exact trim_answers (nothing_answers _ _) _ _
+    · exact trim_answers (nothing_answers _ _) _ rfl _
     split
-    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _) _ _
+    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _) _ rfl _
     · exact build_answers hg hS seen apart extra ghost f _ _ _ _
 
 end Trjitt.Decompile.Kind

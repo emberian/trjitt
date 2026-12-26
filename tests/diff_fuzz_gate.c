@@ -26,15 +26,20 @@
  *   - Sweeps CU budgets `0..max` verifying exact `OutOfCompute` (at instruction boundary)
  *     vs `SyscallAbort` (inside syscall) distinction, `halt_pc`, `fault_kind`, `r0`,
  *     remaining CUs, syscall transcript hash, and full writable guest memory.
- *   - `--self-test-mutations`: plants 4 synthetic faults (bad indirect-entry meter refund,
- *     callee-saved register clobber -> wrong `r0`, wrong syscall `OOC` vs `SyscallAbort`,
- *     and stale CoW store view) and asserts 100% are killed within < 1 s.
+ *   - Version, program family, reference, metering schedule and host wrapper are chosen independently
+ *     (`strata_of`); a campaign fails unless every version x {DAG, deep recursion} cell was compared with
+ *     the formal semantics and every legal opcode of every version was executed.
+ *   - `--self-test-mutations`: runs reference, unmodified candidate and mutated candidate on the same program
+ *     and budget. A mutation is killed only when the unmodified candidate agrees with the reference, the
+ *     mutation was reached, and the two candidates differ in the observable the mutation aims at. Controls
+ *     that must not count as kills, and faults planted in the generated programs' callee saves, are part of it.
  */
 
 #include "trjitt_host.h"
 
 #include <inttypes.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,9 +59,12 @@
 #define SYS_TRANSCRIPT_MIX  0x11223344U
 #define SYS_CALLEE_MUT      0x55667788U
 #define SYS_COND_ABORT      0x99aabbccU
+#define SYS_CALLX_ENTERED   0x2468ace1U   /* first instruction of a function that only callx enters */
+#define SYS_PLANT_GUESSES   0x13579bdfU   /* same-page gate: the host writes the region guesses of its regime */
+#define SYS_SEE_GUESSES     0x0fdb9753U   /* same-page gate: the host notes the guess the next access finds */
 
 enum {
-    MAX_SLOTS       = 512,
+    MAX_SLOTS       = 1024,
     MAX_FUNCS       = 8,
     FRAME_SIZE      = 4096,
     MAX_DEPTH       = 64,
@@ -66,7 +74,10 @@ enum {
     ACCT_BYTES      = 256,
     NUM_ACCTS       = 3,
     INPUT_TOTAL     = NUM_ACCTS * ACCT_BYTES,
-    MAX_EXT_REGIONS = 4
+    MAX_EXT_REGIONS = 4,
+    STACK_CANARY    = 64,
+    SAVED_REGISTER_KILLS = 90,  /* percent of the programs in which a lost callee-saved register has to show */
+    OPCODE_PROGRAMS = 5000      /* a campaign of this many executes every opcode */
 };
 
 enum {
@@ -75,8 +86,26 @@ enum {
     MUT_CLOBBER_CALLEE   = 2,
     MUT_WRONG_SYS_OOC    = 3,
     MUT_STALE_COW        = 4,
-    MUT_STALE_LAZY_READ  = 5
+    MUT_STALE_LAZY_READ  = 5,
+    /* In the reference interpreter: a return leaves r6 + k as the callee had it. */
+    MUT_LOSE_R6          = 6,
+    MUT_LOSE_R9          = 9
 };
+
+/* The observable in which two outcomes differ first, in the order of `compare_outcomes`. */
+typedef enum {
+    DIFF_NONE       = 0,
+    DIFF_HOST       = 1 << 0,
+    DIFF_EXIT       = 1 << 1,
+    DIFF_CU         = 1 << 2,
+    DIFF_HALT       = 1 << 3,
+    DIFF_R0         = 1 << 4,
+    DIFF_FAULT      = 1 << 5,
+    DIFF_TRANSCRIPT = 1 << 6,
+    DIFF_STACK      = 1 << 7,
+    DIFF_HEAP       = 1 << 8,
+    DIFF_ACCT       = 1 << 9
+} DiffKind;
 
 static uint64_t mix64(uint64_t x) {
     x ^= x >> 30;
@@ -114,7 +143,6 @@ typedef struct {
     int      heap_cow;
     int      lazy_read;
     int      use_answer_mem;
-    int      has_callx;
     uint8_t  ro_init[RO_BYTES];
     uint8_t  heap_init[HEAP_BYTES];
     uint8_t  in_init[INPUT_TOTAL];
@@ -140,7 +168,9 @@ typedef struct {
     uint32_t        cow_faults;
     uint32_t        sys_calls;
     int             mutation;
-    int             saw_callx_target;
+    uint32_t        mutation_fired;   /* times the active mutation changed something */
+    uint32_t        callx_entries;    /* SYS_CALLX_ENTERED calls: functions entered by callx */
+    uint64_t       *op_hits;          /* [256] opcodes the reference executed, or NULL */
 } ExecWorld;
 
 typedef struct {
@@ -155,7 +185,10 @@ typedef struct {
 } ExecSummary;
 
 static void emit_raw(FuzzProg *p, uint8_t opc, uint8_t dst, uint8_t src, int16_t off, int32_t imm) {
-    if (p->n_slots >= MAX_SLOTS) return;
+    if (p->n_slots >= MAX_SLOTS) {
+        fprintf(stderr, "diff_fuzz_gate: generated program exceeds %d slots\n", MAX_SLOTS);
+        abort();
+    }
     uint8_t *w = p->code + (size_t)p->n_slots * 8U;
     uint8_t regs = (uint8_t)(((src & 0x0FU) << 4) | (dst & 0x0FU));
     uint32_t uimm = (uint32_t)imm;
@@ -173,7 +206,6 @@ static void emit_lddw(FuzzProg *p, uint8_t dst, uint64_t val) {
         emit_raw(p, 0xf7U, dst, 0U, 0, (int32_t)(uint32_t)(val >> 32));
         return;
     }
-    if (p->n_slots + 2U > MAX_SLOTS) return;
     emit_raw(p, 0x18U, dst, 0U, 0, (int32_t)(uint32_t)(val & UINT64_C(0xFFFFFFFF)));
     emit_raw(p, 0x00U, 0U, 0U, 0, (int32_t)(uint32_t)(val >> 32));
     p->is_lddw_hi[p->n_slots - 1U] = 1U;
@@ -198,7 +230,6 @@ static uint8_t opc_stimm(uint32_t ver, unsigned w_idx) {
 }
 
 static void emit_callx(FuzzProg *p, uint8_t reg) {
-    p->has_callx = 1;
     if (p->sbpf_ver == 3U) {
         emit_raw(p, 0x8dU, reg, 0U, 0, 0);
     } else if (p->sbpf_ver == 2U) {
@@ -210,8 +241,11 @@ static void emit_callx(FuzzProg *p, uint8_t reg) {
 
 /* Prepare `ExecWorld` identically before running either the C reference interpreter or `trjitt_host_exec`. */
 static void init_world(ExecWorld *w, const FuzzProg *p, int64_t cu, int mutation) {
-    memset(w, 0, sizeof(*w));
+    /* Everything but the stack, of which only the advertised frames and a canary behind them are defined. */
+    memset(w, 0, offsetof(ExecWorld, stack));
+    memset((uint8_t *)w + offsetof(ExecWorld, heap_shared), 0, sizeof(*w) - offsetof(ExecWorld, heap_shared));
     w->stack_len = p->stack_len;
+    if (w->stack_len + STACK_CANARY <= MAX_STACK_BYTES) memset(w->stack + w->stack_len, 0xC3, STACK_CANARY);
     w->mutation  = mutation;
     w->transcript = UINT64_C(0xCBF29CE484222325);
 
@@ -340,7 +374,9 @@ static int upgrade_cow_entry(ExecWorld *w, TrjittNativeCtx *c, uint32_t idx) {
     if (w->mutation == MUT_STALE_COW) {
         /* Synthetic fault 4: flip flag to WRITABLE on a throwaway scratch buffer without
          * refreshing the committed private backing buffer, losing the CoW store! */
+        if ((r->flags & TRJITT_EXT_REGION_LAZY_READ) != 0U) r->len = ACCT_BYTES;
         memcpy(w->blackhole, r->host_ptr, (size_t)r->len);
+        w->mutation_fired++;
         r->host_ptr = w->blackhole;
         r->flags    = TRJITT_EXT_REGION_WRITABLE;
         trjitt_host_guess_regions(c);
@@ -383,6 +419,7 @@ static int open_lazy_read_entry(ExecWorld *w, TrjittNativeCtx *c, uint32_t idx) 
     if (w->mutation == MUT_STALE_LAZY_READ) {
         /* Synthetic fault 5: open lazy-read region pointing at zeroed scratch instead of backing bytes! */
         memset(w->blackhole + 2U * ACCT_BYTES, 0, ACCT_BYTES);
+        w->mutation_fired++;
         r->host_ptr = w->blackhole + 2U * ACCT_BYTES;
         r->len      = ACCT_BYTES;
         r->flags   &= ~TRJITT_EXT_REGION_LAZY_READ;
@@ -499,8 +536,13 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
         return 0;
     }
 
-    w->sys_calls++;
     uint32_t id = c->syscall_id;
+    if (id == SYS_CALLX_ENTERED) {
+        w->callx_entries++;
+        c->regs[0] = 0ULL;
+        return 0;
+    }
+    w->sys_calls++;
     uint64_t a = c->regs[1], b = c->regs[2], n = c->regs[3], o = c->regs[4];
 
     if (id == SYS_SOL_MEMCPY || id == SYS_SOL_MEMMOVE ||
@@ -509,6 +551,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
         if (c->cu < 0 || (uint64_t)c->cu < cost) {
             if (w->mutation == MUT_WRONG_SYS_OOC) {
                 /* Synthetic fault 3: report OOC instead of SYSCALL_ABORT on insufficient inside-syscall CU. */
+                w->mutation_fired++;
                 c->cu = 0;
                 return stop_with(c, TRJITT_HOST_EXIT_OOC);
             }
@@ -560,8 +603,9 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
     }
 
     if (id == SYS_TRANSCRIPT_MIX) {
-        if (w->mutation == MUT_BAD_CALLX_REFUND && w->saw_callx_target) {
+        if (w->mutation == MUT_BAD_CALLX_REFUND && w->callx_entries != 0U) {
             /* Synthetic fault 1: mis-account indirect-entry meter refund by +1 CU. */
+            w->mutation_fired++;
             c->cu += 1;
         }
         record_transcript(w, id, c->regs, c->cu);
@@ -576,6 +620,7 @@ static int64_t host_syscall_cb(TrjittNativeCtx *c) {
         c->regs[3] = 0ULL;
         if (w->mutation == MUT_CLOBBER_CALLEE) {
             /* Synthetic fault 2: unexpected callee-saved register clobber across call/syscall. */
+            w->mutation_fired++;
             c->regs[7] ^= UINT64_C(0xDEAD0000BEEF0001);
         }
         return 0;
@@ -723,6 +768,7 @@ static ExecSummary run_ref_interp(const FuzzProg *p, ExecWorld *w) {
         uint64_t sext_imm = (uint64_t)(int64_t)simm;
 
         c->cu -= 1;
+        if (w->op_hits != NULL) w->op_hits[opc]++;
 
         if (opc == 0x18U) {
             uint32_t hi = 0U;
@@ -919,7 +965,6 @@ static ExecSummary run_ref_interp(const FuzzProg *p, ExecWorld *w) {
                 c->halt_pc   = pc;
                 break;
             }
-            w->saw_callx_target = 1;
             frames[depth] = (RefFrame){
                 c->regs[6], c->regs[7], c->regs[8], c->regs[9], c->regs[10], next_pc
             };
@@ -931,11 +976,17 @@ static ExecSummary run_ref_interp(const FuzzProg *p, ExecWorld *w) {
         if (opc == 0x95U) {
             if (depth > 0U) {
                 depth--;
+                const int lost = (w->mutation >= MUT_LOSE_R6 && w->mutation <= MUT_LOSE_R9) ? w->mutation : 0;
+                const uint64_t left = c->regs[lost];
                 c->regs[6]  = frames[depth].r6;
                 c->regs[7]  = frames[depth].r7;
                 c->regs[8]  = frames[depth].r8;
                 c->regs[9]  = frames[depth].r9;
                 c->regs[10] = frames[depth].r10;
+                if (lost != 0 && c->regs[lost] != left) {
+                    w->mutation_fired++;
+                    c->regs[lost] = left;
+                }
                 pc = frames[depth].ret_pc;
                 continue;
             }
@@ -1136,6 +1187,14 @@ static ExecSummary run_ref_interp(const FuzzProg *p, ExecWorld *w) {
     };
 }
 
+/* `trjitt_host_exec` returns the guest's exit code, which is not negative, or an error of the host, which is.
+ * 1: the program ran to a halt, and return value and context name the same exit code. */
+static int exec_checked(const TrjittHostProgram *prog, TrjittNativeCtx *c, int64_t *rc_out) {
+    const int64_t rc = trjitt_host_exec(prog, c);
+    if (rc_out != NULL) *rc_out = rc;
+    return rc >= 0 && rc == (int64_t)c->exit_code;
+}
+
 static ExecSummary run_jit_prog(const TrjittHostProgram *prog, const FuzzProg *p, ExecWorld *w,
                                 int use_region_mem_wrap) {
     TrjittNativeCtx *c = &w->hctx.native;
@@ -1146,9 +1205,8 @@ static ExecSummary run_jit_prog(const TrjittHostProgram *prog, const FuzzProg *p
     if (p->use_answer_mem) {
         c->halt_pc = TRJITT_HOST_ANSWER_MEM;
     }
-    w->saw_callx_target = p->has_callx;
-    int64_t rc = trjitt_host_exec(prog, c);
-    if (rc < 0) {
+    int64_t rc = 0;
+    if (!exec_checked(prog, c, &rc)) {
         return (ExecSummary){ .exit_code = UINT32_MAX, .cu = rc };
     }
     return (ExecSummary){
@@ -1163,44 +1221,48 @@ static ExecSummary run_jit_prog(const TrjittHostProgram *prog, const FuzzProg *p
     };
 }
 
-static int compare_outcomes(const FuzzProg *p, const ExecSummary *ref, const ExecWorld *rw,
+static DiffKind compare_outcomes(const FuzzProg *p, const ExecSummary *ref, const ExecWorld *rw,
                             const ExecSummary *got, const ExecWorld *gw,
                             char *why, size_t why_cap) {
+    if (got->exit_code == UINT32_MAX || ref->exit_code == UINT32_MAX) {
+        snprintf(why, why_cap, "host error rc got=%" PRId64 " ref=%" PRId64, got->cu, ref->cu);
+        return DIFF_HOST;
+    }
     if (got->exit_code != ref->exit_code) {
         snprintf(why, why_cap, "exit_code got=%u ref=%u (cu got=%" PRId64 " ref=%" PRId64 ")",
                  got->exit_code, ref->exit_code, got->cu, ref->cu);
-        return 0;
+        return DIFF_EXIT;
     }
     if (got->cu != ref->cu) {
         snprintf(why, why_cap, "cu got=%" PRId64 " ref=%" PRId64 " (exit=%u)",
                  got->cu, ref->cu, got->exit_code);
-        return 0;
+        return DIFF_CU;
     }
     if (got->halt_pc != ref->halt_pc) {
         snprintf(why, why_cap, "halt_pc got=%" PRIu64 " ref=%" PRIu64 " (exit=%u)",
                  got->halt_pc, ref->halt_pc, got->exit_code);
-        return 0;
+        return DIFF_HALT;
     }
     if (ref->exit_code == TRJITT_HOST_EXIT_OK && got->r0 != ref->r0) {
         snprintf(why, why_cap, "r0 got=0x%" PRIx64 " ref=0x%" PRIx64, got->r0, ref->r0);
-        return 0;
+        return DIFF_R0;
     }
     if ((ref->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL ||
          ref->exit_code == TRJITT_HOST_EXIT_DIV_ZERO) &&
         got->fault_kind != ref->fault_kind) {
         snprintf(why, why_cap, "fault_kind got=%u ref=%u", got->fault_kind, ref->fault_kind);
-        return 0;
+        return DIFF_FAULT;
     }
     if (ref->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL &&
         (got->fault_vaddr != ref->fault_vaddr || got->fault_len != ref->fault_len)) {
         snprintf(why, why_cap, "fault_addr/len got=(0x%" PRIx64 ",%u) ref=(0x%" PRIx64 ",%u)",
                  got->fault_vaddr, got->fault_len, ref->fault_vaddr, ref->fault_len);
-        return 0;
+        return DIFF_FAULT;
     }
     if (got->transcript != ref->transcript) {
         snprintf(why, why_cap, "syscall transcript got=0x%" PRIx64 " ref=0x%" PRIx64,
                  got->transcript, ref->transcript);
-        return 0;
+        return DIFF_TRANSCRIPT;
     }
     if (memcmp(gw->stack, rw->stack, p->stack_len) != 0) {
         for (uint32_t i = 0U; i < p->stack_len; i++) {
@@ -1210,24 +1272,32 @@ static int compare_outcomes(const FuzzProg *p, const ExecSummary *ref, const Exe
                 break;
             }
         }
-        return 0;
+        return DIFF_STACK;
+    }
+    if (p->stack_len + STACK_CANARY <= MAX_STACK_BYTES) {
+        for (uint32_t i = p->stack_len; i < p->stack_len + STACK_CANARY; i++) {
+            if (gw->stack[i] != 0xC3U || rw->stack[i] != 0xC3U) {
+                snprintf(why, why_cap, "a write behind the advertised stack at 0x%x", i);
+                return DIFF_STACK;
+            }
+        }
     }
     const uint8_t *gh = active_heap_bytes(gw);
     const uint8_t *rh = active_heap_bytes(rw);
     if (memcmp(gh, rh, HEAP_BYTES) != 0) {
         snprintf(why, why_cap, "heap memory mismatch (upgraded got=%d ref=%d)",
                  gw->heap_upgraded, rw->heap_upgraded);
-        return 0;
+        return DIFF_HEAP;
     }
     for (unsigned a = 0U; a < NUM_ACCTS; a++) {
         const uint8_t *ga = active_acct_bytes(gw, p->flat_input_cow, a);
         const uint8_t *ra = active_acct_bytes(rw, p->flat_input_cow, a);
         if (memcmp(ga, ra, ACCT_BYTES) != 0) {
             snprintf(why, why_cap, "acct[%u] memory mismatch", a);
-            return 0;
+            return DIFF_ACCT;
         }
     }
-    return 1;
+    return DIFF_NONE;
 }
 
 /* ============================================================================
@@ -1278,12 +1348,74 @@ static void emit_mem_syscall_seq(FuzzProg *p, uint64_t *rng, uint32_t ver) {
     }
 }
 
+/* What a program index stands for. Four consecutive programs form a block and differ in the version only; every other choice
+ * depends on the block, with periods that share no factor, so that no choice implies another. Any 1000 programs from 0 on
+ * reach every version x family x reference cell. */
+typedef struct {
+    uint32_t ver;
+    uint32_t ordinal;     /* of the block among the blocks of its family */
+    int      recursion;
+    int      semantics;   /* compared with the formal semantics too */
+    int      dense;       /* every budget from 0 on, not a few of them */
+    int      region_mem;  /* memory system calls answered by the library's own handler, where the memory allows it */
+} Strata;
+
+static Strata strata_of(uint32_t prog_idx) {
+    const uint32_t block = prog_idx >> 2;
+    Strata st = { .ver = prog_idx & 3U, .ordinal = block, .recursion = (block % 32U) == 0U };
+    if (st.recursion) st.ordinal = block / 32U;
+    st.semantics  = st.recursion ? (st.ordinal % 3U) == 0U : (block % 61U) == 5U;
+    st.dense      = block < 16U || (block % 241U) == 7U;
+    st.region_mem = (block % 7U) == 3U;
+    return st;
+}
+
+/* Every opcode the verifier of version `ver` accepts; the second word of `lddw` is no opcode. */
+static int legal_opcode(uint32_t ver, uint32_t opc) {
+    static const uint8_t all[] = {
+        0x04U, 0x14U, 0x44U, 0x54U, 0x64U, 0x74U, 0xa4U, 0xb4U, 0xc4U, 0x0cU, 0x1cU, 0x4cU, 0x5cU, 0x6cU, 0x7cU, 0xacU, 0xbcU, 0xccU,
+        0x07U, 0x17U, 0x47U, 0x57U, 0x67U, 0x77U, 0xa7U, 0xb7U, 0xc7U, 0x0fU, 0x1fU, 0x4fU, 0x5fU, 0x6fU, 0x7fU, 0xafU, 0xbfU, 0xcfU,
+        0x05U, 0x15U, 0x25U, 0x35U, 0x45U, 0x55U, 0x65U, 0x75U, 0xa5U, 0xb5U, 0xc5U, 0xd5U,
+        0x1dU, 0x2dU, 0x3dU, 0x4dU, 0x5dU, 0x6dU, 0x7dU, 0xadU, 0xbdU, 0xcdU, 0xddU, 0xdcU, 0x85U, 0x8dU, 0x95U
+    };
+    static const uint8_t classic[] = {   /* v0, v1, v3 */
+        0x18U, 0x24U, 0x34U, 0x84U, 0x94U, 0x2cU, 0x3cU, 0x9cU, 0x27U, 0x37U, 0x87U, 0x97U, 0x2fU, 0x3fU, 0x9fU, 0xd4U,
+        0x61U, 0x69U, 0x71U, 0x79U, 0x62U, 0x6aU, 0x72U, 0x7aU, 0x63U, 0x6bU, 0x73U, 0x7bU
+    };
+    static const uint8_t v2[] = {
+        0xf7U, 0x2cU, 0x3cU, 0x8cU, 0x9cU, 0x27U, 0x37U, 0x87U, 0x97U, 0x2fU, 0x3fU, 0x8fU, 0x9fU,
+        0x36U, 0x46U, 0x56U, 0x66U, 0x76U, 0x86U, 0x96U, 0xb6U, 0xc6U, 0xd6U, 0xe6U, 0xf6U,
+        0x3eU, 0x4eU, 0x5eU, 0x6eU, 0x7eU, 0x8eU, 0x9eU, 0xbeU, 0xceU, 0xdeU, 0xeeU, 0xfeU
+    };
+    static const uint8_t v3[] = {
+        0x16U, 0x26U, 0x36U, 0x46U, 0x56U, 0x66U, 0x76U, 0xa6U, 0xb6U, 0xc6U, 0xd6U,
+        0x1eU, 0x2eU, 0x3eU, 0x4eU, 0x5eU, 0x6eU, 0x7eU, 0xaeU, 0xbeU, 0xceU, 0xdeU
+    };
+    if (memchr(all, (int)opc, sizeof(all)) != NULL) return 1;
+    if (memchr(ver == 2U ? v2 : classic, (int)opc, ver == 2U ? sizeof(v2) : sizeof(classic)) != NULL) return 1;
+    return ver == 3U && memchr(v3, (int)opc, sizeof(v3)) != NULL;
+}
+
+/* Behind a call, before the pointers are set up again: r6..r9 go into the frame, where a later write to r0 cannot hide them,
+ * and at times into r0 as well. */
+static void emit_observe_saved(FuzzProg *p, uint64_t *rng, uint32_t ver) {
+    const int16_t bank = (int16_t)(32 * (int)prng_u32(rng, 3U));
+    const int16_t at = (int16_t)((ver == 1U || ver == 2U) ? 136 + bank : -160 - bank);
+    for (uint8_t k = 0U; k < 4U; k++) emit_raw(p, opc_stx(ver, 3U), 10U, (uint8_t)(6U + k), (int16_t)(at + 8 * k), 0);
+    if (prng_u32(rng, 2U) == 0U) {
+        emit_raw(p, 0xafU, 0U, 7U, 0, 0);
+        emit_raw(p, 0x0fU, 0U, 8U, 0, 0);
+        emit_raw(p, 0xafU, 0U, 9U, 0, 0);
+    }
+}
+
 static void generate_deep_recursion_prog(FuzzProg *p, uint64_t *rng, uint32_t prog_idx) {
-    uint32_t ver = prog_idx & 3U;
+    const Strata st = strata_of(prog_idx);
+    uint32_t ver = st.ver;
     memset(p, 0, sizeof(*p));
     p->sbpf_ver      = ver;
     p->max_depth     = MAX_DEPTH;
-    p->text_vaddr    = (ver == 3U && (prog_idx & 4U)) ? 0ULL : MM_RODATA_LEGACY;
+    p->text_vaddr    = (ver == 3U && (st.ordinal & 2U)) ? 0ULL : MM_RODATA_LEGACY;
     p->rodata_vaddr  = (ver == 3U) ? 0ULL : MM_RODATA_LEGACY;
     p->stack_len     = (ver == 1U || ver == 2U) ? (32U * FRAME_SIZE) : ((MAX_DEPTH + 1U) * FRAME_SIZE);
     p->flat_input_cow = (int)(prng_u32(rng, 2U));
@@ -1295,7 +1427,7 @@ static void generate_deep_recursion_prog(FuzzProg *p, uint64_t *rng, uint32_t pr
     for (size_t i = 0; i < INPUT_TOTAL; i++) p->in_init[i] = (uint8_t)prng_next(rng);
 
     /* Target recursion depth: either 63 calls (64 active frames -> OK!) or 64 calls (65 -> CALL_DEPTH!). */
-    uint32_t target_calls = (prog_idx & 64U) ? 64U : 63U;
+    uint32_t target_calls = (st.ordinal & 1U) ? 64U : 63U;
     for (int r = 1; r < 10; r++) p->reg_init[r] = mix64((uint64_t)prog_idx * 17ULL + (uint64_t)r);
     p->reg_init[1]  = target_calls;
     p->reg_init[10] = (ver == 1U || ver == 2U)
@@ -1348,16 +1480,17 @@ static void generate_deep_recursion_prog(FuzzProg *p, uint64_t *rng, uint32_t pr
 
 static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
     uint64_t rng = mix64(base_seed ^ ((uint64_t)prog_idx * UINT64_C(0x9E3779B97F4A7C15))) | 1ULL;
-    if ((prog_idx % 31U) == 0U) {
+    const Strata st = strata_of(prog_idx);
+    if (st.recursion) {
         generate_deep_recursion_prog(p, &rng, prog_idx);
         return;
     }
 
-    uint32_t ver = prog_idx & 3U;
+    uint32_t ver = st.ver;
     memset(p, 0, sizeof(*p));
     p->sbpf_ver       = ver;
     p->max_depth      = 8U;
-    p->text_vaddr     = (ver == 3U && (prog_idx & 4U)) ? 0ULL : MM_RODATA_LEGACY;
+    p->text_vaddr     = (ver == 3U && (st.ordinal & 1U)) ? 0ULL : MM_RODATA_LEGACY;
     p->rodata_vaddr   = (ver == 3U) ? 0ULL : MM_RODATA_LEGACY;
     p->stack_len      = (ver == 1U || ver == 2U) ? (16U * FRAME_SIZE) : ((p->max_depth + 1U) * FRAME_SIZE);
     p->flat_input_cow = (int)(prng_u32(&rng, 3U) == 0U);
@@ -1428,14 +1561,17 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                                ? (MM_INPUT_START + 8ULL * (uint64_t)prng_u32(&rng, 16U))
                                : (MM_INPUT_START + (prng_u32(&rng, 2U) ? UINT64_C(0x1000) : 0ULL));
         emit_lddw(p, 8U, acct_base);
-        emit_lddw(p, 9U, p->rodata_vaddr);
+        /* Not the same in every function, or nobody would see that a call did not give r9 back. */
+        const int16_t ro_skip = (int16_t)(8 * (int)prng_u32(&rng, 8U));
+        const uint64_t ro_base = p->rodata_vaddr + (uint64_t)ro_skip;
+        emit_lddw(p, 9U, ro_base);
 
         FwdJmp jmps[16];
         memset(jmps, 0, sizeof(jmps));
         uint32_t n_jmps = 0U;
 
         uint32_t body_ops = 6U + prng_u32(&rng, 10U);
-        for (uint32_t k = 0U; k < body_ops && p->n_slots + 24U < MAX_SLOTS; k++) {
+        for (uint32_t k = 0U; k < body_ops && p->n_slots + 64U < MAX_SLOTS; k++) {
             uint32_t choice = prng_u32(&rng, 16U);
             uint8_t dst = (uint8_t)prng_u32(&rng, 7U); /* r0..r6, keeping r7..r9 mostly as pointers */
             uint8_t src = (uint8_t)prng_u32(&rng, 10U);
@@ -1466,7 +1602,7 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                 emit_raw(p, opc_ldx(ver, w_idx), dst, 9U, ro_off, 0);
                 if (prng_u32(&rng, 2U) == 0U) {
                     /* Chained rodata load via `ro_init[0..8)`! */
-                    emit_raw(p, opc_ldx(ver, 3U), 5U, 9U, 0, 0);
+                    emit_raw(p, opc_ldx(ver, 3U), 5U, 9U, (int16_t)-ro_skip, 0);
                     emit_raw(p, opc_ldx(ver, 2U), dst, 5U, 4, 0);
                 }
                 break;
@@ -1499,8 +1635,10 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                     uint8_t op = alu64_regs[prng_u32(&rng, sizeof(alu64_regs))];
                     emit_raw(p, op, dst, src, 0, 0);
                 }
-                uint8_t sh_op = (prng_u32(&rng, 3U) == 0U) ? 0x67U : (prng_u32(&rng, 2U) ? 0x77U : 0xc7U);
-                emit_raw(p, sh_op, dst, 0U, 0, (int32_t)prng_u32(&rng, 64U));
+                static const uint8_t sh64[] = {0x67U, 0x77U, 0xc7U, 0x6fU, 0x7fU, 0xcfU};
+                uint8_t sh_op = sh64[prng_u32(&rng, sizeof(sh64))];
+                if ((sh_op & 0x08U) != 0U) emit_raw(p, sh_op, dst, src, 0, 0);
+                else emit_raw(p, sh_op, dst, 0U, 0, (int32_t)prng_u32(&rng, 64U));
                 break;
             }
             case 6: { /* ALU32 sign/zero extension & shifts (`v2` vs `v0/v1/v3`). */
@@ -1513,12 +1651,17 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                     uint8_t op = alu32_regs[prng_u32(&rng, sizeof(alu32_regs))];
                     emit_raw(p, op, dst, src, 0, 0);
                 }
-                uint8_t sh_op = (prng_u32(&rng, 2U) == 0U) ? 0x64U : 0xc4U;
-                emit_raw(p, sh_op, dst, 0U, 0, (int32_t)prng_u32(&rng, 32U));
+                static const uint8_t sh32[] = {0x64U, 0x74U, 0xc4U, 0x6cU, 0x7cU, 0xccU};
+                uint8_t sh_op = sh32[prng_u32(&rng, sizeof(sh32))];
+                if ((sh_op & 0x08U) != 0U) emit_raw(p, sh_op, dst, src, 0, 0);
+                else emit_raw(p, sh_op, dst, 0U, 0, (int32_t)prng_u32(&rng, 32U));
                 break;
             }
             case 7: { /* Multiply / Divide / Modulo / v2 PQR / Endian / Neg. */
-                if (ver == 2U) {
+                static const int32_t widths[3] = {16, 32, 64};
+                if (ver == 2U && prng_u32(&rng, 6U) == 0U) {
+                    emit_raw(p, 0xdcU, dst, 0U, 0, widths[prng_u32(&rng, 3U)]);
+                } else if (ver == 2U) {
                     static const uint8_t pqr_imm[] = {0x36U, 0x46U, 0x56U, 0x66U, 0x76U, 0x86U, 0x96U, 0xb6U, 0xc6U, 0xd6U, 0xe6U, 0xf6U};
                     static const uint8_t pqr_reg[] = {0x3eU, 0x4eU, 0x5eU, 0x6eU, 0x7eU, 0x8eU, 0x9eU, 0xbeU, 0xceU, 0xdeU, 0xeeU, 0xfeU};
                     if (prng_u32(&rng, 2U) == 0U) {
@@ -1531,23 +1674,25 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                         emit_raw(p, op, dst, src, 0, 0);
                     }
                 } else {
+                    static const uint8_t imms[] = {0x24U, 0x34U, 0x94U, 0x27U, 0x37U, 0x97U};
+                    static const uint8_t regs[] = {0x2cU, 0x3cU, 0x9cU, 0x2fU, 0x3fU, 0x9fU};
                     uint32_t sub = prng_u32(&rng, 4U);
                     if (sub == 0U) {
-                        emit_raw(p, 0x2fU, dst, src, 0, 0); /* mul64 reg */
+                        emit_raw(p, regs[prng_u32(&rng, sizeof(regs))], dst, src, 0, 0);
                     } else if (sub == 1U) {
                         int32_t d = (int32_t)(1U + prng_u32(&rng, 997U));
-                        emit_raw(p, prng_u32(&rng, 2U) ? 0x37U : 0x97U, dst, 0U, 0, d);
+                        if (prng_u32(&rng, 2U) == 0U) d = -d;
+                        emit_raw(p, imms[prng_u32(&rng, sizeof(imms))], dst, 0U, 0, d);
                     } else if (sub == 2U) {
                         emit_raw(p, prng_u32(&rng, 2U) ? 0x87U : 0x84U, dst, 0U, 0, 0); /* neg64/32 */
                     } else {
-                        static const int32_t widths[3] = {16, 32, 64};
                         uint8_t eop = prng_u32(&rng, 2U) ? 0xd4U : 0xdcU;
                         emit_raw(p, eop, dst, 0U, 0, widths[prng_u32(&rng, 3U)]);
                     }
                 }
                 break;
             }
-            case 8: { /* Conditional forward branch (`JCC64`, plus `JMP32` on v3). */
+            case 8: { /* Forward branch: `JA`, `JCC64`, and `JMP32` on v3. */
                 if (n_jmps < 16U) {
                     static const uint8_t hi_conds[] = {
                         0x10U, 0x20U, 0x30U, 0x40U, 0x50U, 0x60U, 0x70U, 0xa0U, 0xb0U, 0xc0U, 0xd0U
@@ -1557,7 +1702,8 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                     int is_reg = (int)prng_u32(&rng, 2U);
                     uint8_t op = (uint8_t)(hi | (is_reg ? 0x08U : 0x00U) | cls_j);
                     jmps[n_jmps++] = (FwdJmp){ .slot = p->n_slots, .max_skip = 1U + prng_u32(&rng, 5U) };
-                    emit_raw(p, op, dst, is_reg ? src : 0U, 0, is_reg ? 0 : (int32_t)prng_u32(&rng, 256U));
+                    if (prng_u32(&rng, 6U) == 0U) emit_raw(p, 0x05U, 0U, 0U, 0, 0);
+                    else emit_raw(p, op, dst, is_reg ? src : 0U, 0, is_reg ? 0 : (int32_t)prng_u32(&rng, 256U));
                 }
                 break;
             }
@@ -1572,10 +1718,11 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                         .slot = p->n_slots, .target_fn = callee, .is_callx_addr = 0
                     };
                     emit_raw(p, 0x85U, 0U, 1U, 0, 0);
+                    emit_observe_saved(p, &rng, ver);
                     /* Re-establish `r7..r9` base pointers after callee returns & fold `r6` into `r0`. */
                     emit_lddw(p, 7U, MM_HEAP_START);
                     emit_lddw(p, 8U, acct_base);
-                    emit_lddw(p, 9U, p->rodata_vaddr);
+                    emit_lddw(p, 9U, ro_base);
                     emit_raw(p, 0xafU, 0U, 6U, 0, 0);
                 }
                 break;
@@ -1596,9 +1743,10 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                     };
                     emit_raw(p, 0x07U, call_reg, 0U, 0, 0); /* patched to `8 * target_slot` */
                     emit_callx(p, call_reg);
+                    emit_observe_saved(p, &rng, ver);
                     emit_lddw(p, 7U, MM_HEAP_START);
                     emit_lddw(p, 8U, acct_base);
-                    emit_lddw(p, 9U, p->rodata_vaddr);
+                    emit_lddw(p, 9U, ro_base);
                     emit_raw(p, 0x0fU, 0U, 6U, 0, 0);
                 }
                 break;
@@ -1613,7 +1761,7 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
                                                              : SYS_TRANSCRIPT_MIX;
                 emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)sys_id);
                 if (sys_id == SYS_CALLEE_MUT) {
-                    emit_lddw(p, 9U, p->rodata_vaddr);
+                    emit_lddw(p, 9U, ro_base);
                 }
                 break;
             }
@@ -1638,6 +1786,9 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
         uint32_t epi_slot = p->n_slots;
         /* Fold live registers & pointer-loaded data into `r0` before epilogue so every computation is observable! */
         emit_raw(p, 0xafU, 0U, 6U, 0, 0);
+        emit_raw(p, 0x0fU, 0U, 7U, 0, 0);
+        emit_raw(p, 0xafU, 0U, 8U, 0, 0);
+        emit_raw(p, 0x0fU, 0U, 9U, 0, 0);
         if (ver == 1U || ver == 2U) {
             emit_raw(p, 0x07U, 10U, 0U, 0, 256);
         }
@@ -1677,121 +1828,239 @@ static void generate_prog(FuzzProg *p, uint32_t prog_idx, uint64_t base_seed) {
 }
 
 /* ============================================================================
- * Synthetic Fault Self-Test (`--self-test-mutations`, < 1 s, 100% kill rate)
+ * Synthetic Fault Self-Test (`--self-test-mutations`): reference, unmodified and mutated candidate
  * ============================================================================ */
 
-static int run_one_mutation_probe(int mutation, const char *name) {
-    FuzzProg p;
-    memset(&p, 0, sizeof(p));
-    p.sbpf_ver       = 3U;
-    p.max_depth      = 8U;
-    p.text_vaddr     = MM_RODATA_LEGACY;
-    p.rodata_vaddr   = 0ULL;
-    p.stack_len      = 9U * FRAME_SIZE;
-    p.flat_input_cow = 0;
-    p.heap_cow       = 1;
+typedef enum {
+    PROBE_KILLED,
+    PROBE_SURVIVED,          /* the mutation was reached, or there is none, and no outcome differs */
+    PROBE_NOT_EXERCISED,     /* no budget reached the mutation */
+    PROBE_BASELINE_FAILURE,  /* the unmodified candidate differs from the reference: says nothing of the mutation */
+    PROBE_MISATTRIBUTED,     /* the outcome differs elsewhere than the mutation aims at */
+    PROBE_INVALID            /* the program does not compile, or never enters its indirect call */
+} ProbeVerdict;
+
+static const char *const PROBE_NAME[] = {
+    "KILLED", "SURVIVED", "NOT_EXERCISED", "BASELINE_FAILURE", "MISATTRIBUTED", "INVALID"
+};
+
+/* Function 0 (slot 0) stores to the pending-CoW account 0, loads from the lazily opened account 2, copies, enters function 1 and
+ * folds the callee-saved r7 and the loaded r8 into r0. Function 1 (slot PROBE_FN) reports its entry when callx goes to its first
+ * slot; with `indirect` 0 a relative call enters it behind that report. */
+enum { PROBE_FN = 20 };
+
+static void build_probe_prog(FuzzProg *p, int indirect) {
+    memset(p, 0, sizeof(*p));
+    p->sbpf_ver       = 3U;
+    p->max_depth      = 8U;
+    p->text_vaddr     = MM_RODATA_LEGACY;
+    p->rodata_vaddr   = 0ULL;
+    p->stack_len      = 9U * FRAME_SIZE;
+    p->heap_cow       = 1;
 #if defined(__x86_64__) || defined(__aarch64__)
-    p.lazy_read      = 1;
-#else
-    p.lazy_read      = 0;
+    p->lazy_read      = 1;
 #endif
-    p.use_answer_mem = 0;
-    for (size_t i = 0; i < RO_BYTES; i++) p.ro_init[i] = (uint8_t)(i + 1U);
-    for (size_t i = 0; i < HEAP_BYTES; i++) p.heap_init[i] = (uint8_t)(0x40U + (i & 63U));
-    for (size_t i = 0; i < INPUT_TOTAL; i++) p.in_init[i] = (uint8_t)(0x80U + (i & 63U));
-    for (int r = 1; r < 10; r++) p.reg_init[r] = UINT64_C(0x1000) + (uint64_t)r;
-    p.reg_init[7]  = UINT64_C(0x777788889999AAAA);
-    p.reg_init[10] = MM_STACK_START + FRAME_SIZE;
+    for (size_t i = 0; i < RO_BYTES; i++) p->ro_init[i] = (uint8_t)(i + 1U);
+    for (size_t i = 0; i < HEAP_BYTES; i++) p->heap_init[i] = (uint8_t)(0x40U + (i & 63U));
+    for (size_t i = 0; i < INPUT_TOTAL; i++) p->in_init[i] = (uint8_t)(0x80U + (i & 63U));
+    for (int r = 1; r < 10; r++) p->reg_init[r] = UINT64_C(0x1000) + (uint64_t)r;
+    p->reg_init[7]  = UINT64_C(0x777788889999AAAA);
+    p->reg_init[10] = MM_STACK_START + FRAME_SIZE;
 
-    /* Function 0 (pc=0):
-     *   store to CoW acct 0 (`0x400000000`),
-     *   load from lazy-read RO acct 2 (`0x400002000`) into `r8`,
-     *   call `sol_memcpy_` (`cost = 10`),
-     *   callx r5 -> Function 1 (v3 dst-encoded `0x8d, dst=5`),
-     *   fold callee-saved `r7` and `r8` into `r0`, exit. */
-    emit_lddw(&p, 1U, MM_INPUT_START);
-    emit_raw(&p, 0x7bU, 1U, 7U, 0, 0);              /* CoW store `[0x400000000] = r7` */
-    emit_lddw(&p, 8U, MM_INPUT_START + UINT64_C(0x2000));
-    emit_raw(&p, 0x79U, 8U, 8U, 0, 0);              /* Lazy-read load `r8 = [0x400002000]` */
-    emit_lddw(&p, 1U, MM_HEAP_START);
-    emit_lddw(&p, 2U, MM_INPUT_START);
-    emit_raw(&p, 0xb7U, 3U, 0U, 0, 16);
-    emit_raw(&p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCPY);
-    emit_lddw(&p, 5U, p.text_vaddr + 20ULL * 8ULL); /* Function 1 at slot 20 */
-    emit_callx(&p, 5U);                             /* v3 dst-encoded callx r5 */
-    emit_raw(&p, 0x0fU, 0U, 7U, 0, 0);              /* r0 += r7 (callee-saved) */
-    emit_raw(&p, 0x0fU, 0U, 8U, 0, 0);              /* r0 += r8 (lazy-read value) */
-    emit_raw(&p, 0x95U, 0U, 0U, 0, 0);
-    while (p.n_slots < 20U) emit_raw(&p, 0x07U, 0U, 0U, 0, 1);
-    /* Function 1 (slot 16): invokes SYS_TRANSCRIPT_MIX, folds callee-saved `r7`, and returns r0. */
-    emit_raw(&p, 0xb7U, 1U, 0U, 0, 3);
-    emit_raw(&p, 0x85U, 0U, 0U, 0, (int32_t)SYS_TRANSCRIPT_MIX);
-    emit_raw(&p, 0x0fU, 0U, 7U, 0, 0);
-    emit_raw(&p, 0x95U, 0U, 0U, 0, 0);
+    emit_lddw(p, 1U, MM_INPUT_START);
+    emit_raw(p, 0x7bU, 1U, 7U, 0, 0);              /* CoW store `[0x400000000] = r7` */
+    emit_lddw(p, 8U, MM_INPUT_START + UINT64_C(0x2000));
+    emit_raw(p, 0x79U, 8U, 8U, 0, 0);              /* lazy-read load `r8 = [0x400002000]` */
+    emit_lddw(p, 1U, MM_HEAP_START);
+    emit_lddw(p, 2U, MM_INPUT_START);
+    emit_raw(p, 0xb7U, 3U, 0U, 0, 16);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_SOL_MEMCPY);
+    emit_lddw(p, 5U, p->text_vaddr + (uint64_t)PROBE_FN * 8ULL);
+    if (indirect) emit_callx(p, 5U);
+    else emit_raw(p, 0x85U, 0U, 1U, 0, PROBE_FN - (int32_t)p->n_slots);   /* to PROBE_FN + 1 */
+    emit_raw(p, 0x0fU, 0U, 7U, 0, 0);
+    emit_raw(p, 0x0fU, 0U, 8U, 0, 0);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+    while (p->n_slots < PROBE_FN) emit_raw(p, 0x07U, 0U, 0U, 0, 1);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_CALLX_ENTERED);
+    emit_raw(p, 0xb7U, 1U, 0U, 0, 3);
+    emit_raw(p, 0x85U, 0U, 0U, 0, (int32_t)SYS_TRANSCRIPT_MIX);
+    emit_raw(p, 0x0fU, 0U, 7U, 0, 0);
+    emit_raw(p, 0x95U, 0U, 0U, 0, 0);
+}
 
+typedef struct {
+    const char *name;
+    int         mutation;
+    int         expect;          /* DIFF_* in which the mutation has to show first */
+    int         indirect;        /* the probe enters function 1 by callx */
+    int         baseline_skew;   /* a difference from the reference in both candidates */
+    ProbeVerdict want;
+} ProbeCase;
+
+/* Reference R, unmodified candidate B and mutated candidate M on every budget: killed when B = R, the mutation changed something,
+ * and M differs from B in an observable of `expect`. */
+static ProbeVerdict run_probe(const ProbeCase *pc, char *why, size_t why_cap) {
+    FuzzProg p;
+    build_probe_prog(&p, pc->indirect);
     TrjittHostConfig cfg = {
-        .text_vaddr      = p.text_vaddr,
-        .max_call_depth  = p.max_depth,
-        .stack_frame_size = FRAME_SIZE,
-        .flags           = 0U
+        .text_vaddr = p.text_vaddr, .max_call_depth = p.max_depth, .stack_frame_size = FRAME_SIZE, .flags = 0U
     };
     TrjittHostProgram *prog = NULL;
     if (trjitt_host_compile_with_config(p.code, (uint64_t)p.n_slots * 8ULL, 0ULL, p.sbpf_ver, &cfg, &prog) != 0) {
-        fprintf(stderr, "self-test: failed to compile probe for %s\n", name);
-        return 0;
+        snprintf(why, why_cap, "does not compile");
+        return PROBE_INVALID;
     }
+    ExecWorld *rw = (ExecWorld *)calloc(1, sizeof(*rw));
+    ExecWorld *bw = (ExecWorld *)calloc(1, sizeof(*bw));
+    ExecWorld *mw = (ExecWorld *)calloc(1, sizeof(*mw));
+    if (!rw || !bw || !mw) abort();
 
+    ProbeVerdict v = PROBE_SURVIVED;
+    uint32_t fired = 0U, finished = 0U;
+    snprintf(why, why_cap, "no outcome differs");
+    for (int64_t cu = 0; cu <= 60 && v == PROBE_SURVIVED; cu++) {
+        init_world(rw, &p, cu, MUT_NONE);
+        const ExecSummary ref = run_ref_interp(&p, rw);
+        if (ref.exit_code == TRJITT_HOST_EXIT_OK) finished++;
+
+        init_world(bw, &p, cu, MUT_NONE);
+        if (pc->baseline_skew) bw->hctx.native.regs[7] += 1ULL;
+        const ExecSummary base = run_jit_prog(prog, &p, bw, 0);
+        char diff[120] = {0};
+        if (compare_outcomes(&p, &ref, rw, &base, bw, diff, sizeof(diff)) != DIFF_NONE ||
+            bw->callx_entries != rw->callx_entries) {
+            snprintf(why, why_cap, "cu %" PRId64 ": %s", cu, diff[0] ? diff : "callx entries differ");
+            v = PROBE_BASELINE_FAILURE;
+            break;
+        }
+        if (ref.exit_code == TRJITT_HOST_EXIT_OK && (rw->callx_entries != 0U) != (pc->indirect != 0)) {
+            snprintf(why, why_cap, "%u entries by callx", rw->callx_entries);
+            v = PROBE_INVALID;
+            break;
+        }
+
+        init_world(mw, &p, cu, pc->mutation);
+        if (pc->baseline_skew) mw->hctx.native.regs[7] += 1ULL;
+        const ExecSummary got = run_jit_prog(prog, &p, mw, 0);
+        fired += mw->mutation_fired;
+        const DiffKind d = compare_outcomes(&p, &base, bw, &got, mw, diff, sizeof(diff));
+        if (d == DIFF_NONE) continue;
+        snprintf(why, why_cap, "cu %" PRId64 ": %s", cu, diff);
+        v = (mw->mutation_fired != 0U && ((int)d & pc->expect) != 0) ? PROBE_KILLED : PROBE_MISATTRIBUTED;
+    }
+    if (v == PROBE_SURVIVED && finished == 0U) {
+        snprintf(why, why_cap, "no budget lets the program finish");
+        v = PROBE_INVALID;
+    } else if (v == PROBE_SURVIVED && pc->mutation != MUT_NONE && fired == 0U) {
+        snprintf(why, why_cap, "the mutation was never reached");
+        v = PROBE_NOT_EXERCISED;
+    }
+    free(rw);
+    free(bw);
+    free(mw);
+    trjitt_host_free(prog);
+    return v;
+}
+
+/* What the generated programs show of a callee-saved register that a call does not give back: the reference with that fault
+ * against the reference without, on whole runs. The unmodified candidate, in a world whose undefined bytes hold a pattern, has to
+ * agree with the latter, or the case counts for nothing. */
+static int run_saved_register_sensitivity(void) {
+    enum { PROGRAMS = 600 };
+    uint32_t fired[4][4] = {{0}}, killed[4][4] = {{0}};   /* version, register - 6 */
+    FuzzProg  *p  = (FuzzProg *)calloc(1, sizeof(*p));
     ExecWorld *rw = (ExecWorld *)calloc(1, sizeof(*rw));
     ExecWorld *gw = (ExecWorld *)calloc(1, sizeof(*gw));
-    if (!rw || !gw) abort();
+    if (!p || !rw || !gw) abort();
+    int bad = 0;
+    for (uint32_t idx = 4U; idx < 4U + PROGRAMS && !bad; idx++) {
+        char why[160] = {0};
+        if (strata_of(idx).recursion) continue;
+        generate_prog(p, idx, UINT64_C(0x5EED0F5A7ED4E6));
+        init_world(rw, p, 2000, MUT_NONE);
+        const ExecSummary ref = run_ref_interp(p, rw);
 
-    int killed = 0;
-    char why[160] = {0};
-    for (int64_t cu = 0; cu <= 40 && !killed; cu++) {
-        init_world(rw, &p, cu, MUT_NONE);
-        ExecSummary ref = run_ref_interp(&p, rw);
-
-        init_world(gw, &p, cu, mutation);
-        ExecSummary got = run_jit_prog(prog, &p, gw, 0);
-        if (!compare_outcomes(&p, &ref, rw, &got, gw, why, sizeof(why))) {
-            killed = 1;
+        TrjittHostConfig cfg = {
+            .text_vaddr = p->text_vaddr, .max_call_depth = p->max_depth, .stack_frame_size = FRAME_SIZE, .flags = 0U
+        };
+        TrjittHostProgram *prog = NULL;
+        if (trjitt_host_compile_with_config(p->code, (uint64_t)p->n_slots * 8ULL, 0ULL, p->sbpf_ver, &cfg, &prog) != 0) {
+            fprintf(stderr, "saved-register self-test: program %u does not compile\n", idx);
+            bad = 1;
+            break;
+        }
+        memset(gw, 0xA5, sizeof(*gw));
+        init_world(gw, p, 2000, MUT_NONE);
+        const ExecSummary base = run_jit_prog(prog, p, gw, 0);
+        trjitt_host_free(prog);
+        if (compare_outcomes(p, &ref, rw, &base, gw, why, sizeof(why)) != DIFF_NONE) {
+            fprintf(stderr, "saved-register self-test: BASELINE_FAILURE program %u: %s\n", idx, why);
+            bad = 1;
+            break;
+        }
+        for (int m = MUT_LOSE_R6; m <= MUT_LOSE_R9; m++) {
+            init_world(gw, p, 2000, m);
+            const ExecSummary got = run_ref_interp(p, gw);
+            if (gw->mutation_fired == 0U) continue;
+            fired[p->sbpf_ver][m - MUT_LOSE_R6]++;
+            killed[p->sbpf_ver][m - MUT_LOSE_R6] +=
+                (uint32_t)(compare_outcomes(p, &ref, rw, &got, gw, why, sizeof(why)) != DIFF_NONE);
         }
     }
-
+    for (uint32_t v = 0U; v < 4U && !bad; v++) {
+        for (uint32_t k = 0U; k < 4U; k++) {
+            if (fired[v][k] >= 10U && killed[v][k] * 100U >= fired[v][k] * SAVED_REGISTER_KILLS) continue;
+            fprintf(stderr, "saved-register self-test: v%u r%u lost across a call: seen in %u of %u programs\n",
+                    v, 6U + k, killed[v][k], fired[v][k]);
+            bad = 1;
+        }
+    }
+    printf("[self-test] a register a call does not give back shows (r6 r7 r8 r9):");
+    for (uint32_t v = 0U; v < 4U; v++) {
+        printf(" v%u", v);
+        for (uint32_t k = 0U; k < 4U; k++) printf(" %u/%u", killed[v][k], fired[v][k]);
+    }
+    printf("\n");
+    free(p);
     free(rw);
     free(gw);
-    trjitt_host_free(prog);
-
-    if (!killed) {
-        fprintf(stderr, "SELF-TEST FAILED: mutation `%s` escaped undetected!\n", name);
-        return 0;
-    }
-    printf("[self-test] KILLED %-28s (%s)\n", name, why);
-    return 1;
+    return bad;
 }
 
 static int run_self_test_mutations(void) {
-    double t0 = monotonic_sec();
-    static const struct {
-        int         kind;
-        const char *name;
-    } cases[] = {
-        { MUT_BAD_CALLX_REFUND, "bad-callx-meter-refund"    },
-        { MUT_CLOBBER_CALLEE,   "callee-saved-r7-clobber"   },
-        { MUT_WRONG_SYS_OOC,    "wrong-syscall-ooc-vs-abort"},
-        { MUT_STALE_COW,        "stale-cow-region-view"     },
+    static const ProbeCase cases[] = {
+        { "bad-callx-meter-refund",     MUT_BAD_CALLX_REFUND, DIFF_CU,   1, 0, PROBE_KILLED },
+        { "callee-saved-r7-clobber",    MUT_CLOBBER_CALLEE,   DIFF_R0,   1, 0, PROBE_KILLED },
+        { "wrong-syscall-ooc-vs-abort", MUT_WRONG_SYS_OOC,    DIFF_EXIT, 1, 0, PROBE_KILLED },
+        { "stale-cow-region-view",      MUT_STALE_COW,        DIFF_ACCT, 1, 0, PROBE_KILLED },
 #if defined(__x86_64__) || defined(__aarch64__)
-        { MUT_STALE_LAZY_READ,  "stale-lazy-read-view"      },
+        { "stale-lazy-read-view",       MUT_STALE_LAZY_READ,  DIFF_R0,   1, 0, PROBE_KILLED },
 #endif
+        /* Controls of the harness itself. */
+        { "no mutation",                MUT_NONE,             ~0,        1, 0, PROBE_SURVIVED },
+        { "refund, but no callx runs",  MUT_BAD_CALLX_REFUND, ~0,        0, 0, PROBE_NOT_EXERCISED },
+        { "both candidates differ",     MUT_CLOBBER_CALLEE,   ~0,        1, 1, PROBE_BASELINE_FAILURE },
+        { "refund, expected in r0",     MUT_BAD_CALLX_REFUND, DIFF_R0,   1, 0, PROBE_MISATTRIBUTED },
     };
-    const int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
-    int killed = 0;
-    for (int i = 0; i < n_cases; i++) {
-        killed += run_one_mutation_probe(cases[i].kind, cases[i].name);
+    const double t0 = monotonic_sec();
+    uint32_t wrong = 0U, kills = 0U, mutations = 0U;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char why[160] = {0};
+        const ProbeVerdict v = run_probe(&cases[i], why, sizeof(why));
+        printf("[self-test] %-16s %-28s (%s)\n", PROBE_NAME[v], cases[i].name, why);
+        mutations += cases[i].want == PROBE_KILLED;
+        kills     += cases[i].want == PROBE_KILLED && v == PROBE_KILLED;
+        if (v != cases[i].want) {
+            fprintf(stderr, "SELF-TEST FAILED: `%s` is %s, not %s\n", cases[i].name, PROBE_NAME[v], PROBE_NAME[cases[i].want]);
+            wrong++;
+        }
     }
-    double dt = monotonic_sec() - t0;
-    printf("[self-test] killed %d/%d synthetic faults in %.3f s\n", killed, n_cases, dt);
-    if (killed != n_cases) return 1;
+    const double dt = monotonic_sec() - t0;
+    if (run_saved_register_sensitivity() != 0) wrong++;
+    printf("[self-test] killed %u/%u synthetic faults, %zu controls, %u wrong verdicts in %.3f s\n",
+           kills, mutations, sizeof(cases) / sizeof(cases[0]) - mutations, wrong, dt);
+    if (wrong != 0U) return 1;
     if (dt >= 1.0 && getenv("TRJITT_TEST_TIMING") != NULL) {
         fprintf(stderr, "SELF-TEST TIMING FAILED: %.3f s >= 1.0 s\n", dt);
         return 1;
@@ -1807,6 +2076,82 @@ typedef struct {
     const char *name;
     uint32_t    flag;
 } ModeSpec;
+
+static const ModeSpec ALL_MODES[] = {
+    { "ExecSem", TRJITT_HOST_FLAG_EXEC_SEMANTICS },
+    { "Quick",   TRJITT_HOST_FLAG_QUICK          },
+    { "Full",    0U                              },
+#if defined(__x86_64__)
+    { "Lazy",    TRJITT_HOST_FLAG_LAZY           },
+#endif
+};
+enum { N_ALL_MODES = sizeof(ALL_MODES) / sizeof(ALL_MODES[0]) };
+
+/* The stack premise of native entries that `trjitt_host_fn_ptr` leaves to its caller (include/trjitt_host.h). */
+static int stack_premise(const TrjittNativeCtx *c, uint32_t max_call_depth, int internal_calls) {
+    const uint64_t deeper = internal_calls ? (uint64_t)(max_call_depth - 1U) * FRAME_SIZE : 0ULL;
+    return c->regs[10] >= MM_STACK_START + FRAME_SIZE && c->regs[10] + deeper <= MM_STACK_START + c->stack_len &&
+           c->stack_wptr == c->stack_ptr;
+}
+
+/* What `trjitt_host_exec` returns: out of units is a halt of the guest, and for native code a stack too short for the call depth
+ * is an error of the host. */
+static int run_halt_contract_gate(void) {
+    static uint8_t stack[8 * FRAME_SIZE];
+    for (uint32_t ver = 0U; ver < 4U; ver++) {
+        for (size_t m = 0; m < N_ALL_MODES; m++) {
+            FuzzProg fp;
+            memset(&fp, 0, sizeof(fp));
+            emit_raw(&fp, 0x95U, 0U, 0U, 0, 0);
+            TrjittHostConfig cfg = {
+                .text_vaddr = MM_RODATA_LEGACY, .max_call_depth = 8U, .stack_frame_size = FRAME_SIZE, .flags = ALL_MODES[m].flag
+            };
+            TrjittHostProgram *prog = NULL;
+            if (trjitt_host_compile_with_config(fp.code, 8ULL, 0ULL, ver, &cfg, &prog) != 0) return 1;
+            for (int64_t cu = 0; cu <= 1; cu++) {
+                TrjittNativeCtx c;
+                memset(&c, 0, sizeof(c));
+                c.cu = cu;
+                int64_t rc = 0;
+                const uint32_t want = cu == 0 ? TRJITT_HOST_EXIT_OOC : TRJITT_HOST_EXIT_OK;
+                if (!exec_checked(prog, &c, &rc) || c.exit_code != want || c.cu != 0 || c.halt_pc != 0ULL) {
+                    fprintf(stderr, "halt-contract-gate: v%u %s cu=%" PRId64 ": rc=%" PRId64 " exit=%u rem_cu=%" PRId64
+                            " halt=%" PRIu64 "\n", ver, ALL_MODES[m].name, cu, rc, c.exit_code, c.cu, c.halt_pc);
+                    return 1;
+                }
+            }
+            trjitt_host_free(prog);
+
+            if (ver != 0U && ver != 3U) continue;
+            memset(&fp, 0, sizeof(fp));
+            emit_raw(&fp, 0x7bU, 10U, 1U, -8, 0);
+            emit_raw(&fp, 0x85U, 0U, 1U, 0, 1);
+            emit_raw(&fp, 0x95U, 0U, 0U, 0, 0);
+            emit_raw(&fp, 0x95U, 0U, 0U, 0, 0);
+            if (trjitt_host_compile_with_config(fp.code, (uint64_t)fp.n_slots * 8ULL, 0ULL, ver, &cfg, &prog) != 0) return 1;
+            for (uint32_t frames = 7U; frames <= 8U; frames++) {
+                TrjittNativeCtx c;
+                memset(&c, 0, sizeof(c));
+                c.cu = 100;
+                c.regs[10]  = MM_STACK_START + FRAME_SIZE;
+                c.stack_ptr = c.stack_wptr = stack;
+                c.stack_len = c.stack_wlen = (uint64_t)frames * FRAME_SIZE;
+                int64_t rc = 0;
+                const int ran = exec_checked(prog, &c, &rc);
+                const int native = ALL_MODES[m].flag != TRJITT_HOST_FLAG_EXEC_SEMANTICS;   /* the semantics check each access */
+                if (ran != (!native || stack_premise(&c, 8U, 1)) || (!ran && rc != -10) ||
+                    (ran && (c.exit_code != TRJITT_HOST_EXIT_OK || c.cu != 96))) {
+                    fprintf(stderr, "halt-contract-gate: v%u %s with %u of 8 frames: rc=%" PRId64 " exit=%u rem_cu=%" PRId64 "\n",
+                            ver, ALL_MODES[m].name, frames, rc, c.exit_code, c.cu);
+                    return 1;
+                }
+            }
+            trjitt_host_free(prog);
+        }
+    }
+    printf("[halt-contract-gate] v0..v3 out of units at the first instruction, and a refused short stack PASSED\n");
+    return 0;
+}
 
 /* ============================================================================
  * Dedicated Multi-Region Same-4K-Page Header+Data Ping-Pong & Bad-Guess Gate
@@ -1831,7 +2176,18 @@ typedef struct {
     _Alignas(16) uint8_t r3_data[160];
     int             r0_upgraded;
     uint32_t        cow_faults;
+    int             plant;        /* regime SYS_PLANT_GUESSES writes, or -1 */
+    uint32_t        seen;         /* region_guess[0] at SYS_SEE_GUESSES */
 } SamePageWorld;
+
+/* Regime 0 is what `trjitt_host_guess_regions` makes of the table; the others point elsewhere, or nowhere. */
+static void plant_guesses(TrjittNativeCtx *c, int regime) {
+    static const uint32_t words[6] = {
+        0U, 0xFFFFFFFFU, (0U << 16) | 1U, (2U << 16) | 3U, (0xDEADU << 16) | 2U, 0x00000000U
+    };
+    if (regime == 0) return;
+    for (size_t s = 0; s < TRJITT_REGION_GUESS_COUNT; s++) c->region_guess[s] = words[regime];
+}
 
 static uint8_t *same_page_lookup(TrjittNativeCtx *c, uint64_t va, uint64_t n, int store) {
     if ((va >> 32) == 2ULL) {
@@ -1873,6 +2229,14 @@ static int64_t same_page_host_cb(TrjittNativeCtx *c) {
     }
     uint32_t imm = c->syscall_id;
     c->exit_code = TRJITT_HOST_EXIT_OK;
+    if (imm == SYS_PLANT_GUESSES) {
+        if (w->plant >= 0) plant_guesses(c, w->plant);
+        return 0;
+    }
+    if (imm == SYS_SEE_GUESSES) {
+        w->seen = c->region_guess[0];
+        return 0;
+    }
     if (imm == SYS_SOL_MEMCPY || imm == SYS_SOL_MEMCMP) {
         uint64_t n = c->regs[3];
         uint64_t cost = 10ULL > (n / 250ULL) ? 10ULL : (n / 250ULL);
@@ -1958,20 +2322,9 @@ static void init_same_page_world(SamePageWorld *w, int guess_mode) {
                     c->region_guess[0]);
             abort();
         }
-    } else {
-        uint32_t planted = 0xFFFFFFFFU;
-        switch (guess_mode) {
-        case 1: planted = 0xFFFFFFFFU; break;
-        case 2: planted = (0U << 16) | 1U; break;
-        case 3: planted = (2U << 16) | 3U; break;
-        case 4: planted = (0xDEADU << 16) | 2U; break;
-        case 5: planted = 0x00000000U; break;
-        default: break;
-        }
-        for (size_t s = 0; s < TRJITT_REGION_GUESS_COUNT; s++) {
-            c->region_guess[s] = planted;
-        }
     }
+    plant_guesses(c, guess_mode);
+    w->plant = -1;
 }
 
 static int run_same_page_mru_and_bad_guess_gate(void) {
@@ -1981,6 +2334,8 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
     fp.max_depth  = 64U;
     fp.text_vaddr = MM_RODATA_LEGACY;
 
+    emit_raw(&fp, 0x85, 0, 0, 0, (int32_t)SYS_PLANT_GUESSES);
+    emit_raw(&fp, 0x85, 0, 0, 0, (int32_t)SYS_SEE_GUESSES);
     emit_raw(&fp, 0xbf, 6, 1, 0, 0);               /* mov64 r6, r1 */
     emit_raw(&fp, 0x79, 0, 6, 0, 0);               /* ldx64 r0, [r6 + 0]   (ext[0]) */
     emit_raw(&fp, 0x79, 2, 6, 96, 0);              /* ldx64 r2, [r6 + 96]  (ext[1]) */
@@ -2022,15 +2377,8 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
     emit_raw(&fp, 0x0f, 0, 3, 0, 0);
     emit_raw(&fp, 0x95, 0, 0, 0, 0);               /* exit */
 
-    static const ModeSpec modes[] = {
-        { "ExecSem", TRJITT_HOST_FLAG_EXEC_SEMANTICS },
-        { "Quick",   TRJITT_HOST_FLAG_QUICK          },
-        { "Full",    0U                              },
-#if defined(__x86_64__)
-        { "Lazy",    TRJITT_HOST_FLAG_LAZY           },
-#endif
-    };
-    const size_t n_modes = sizeof(modes) / sizeof(modes[0]);
+    const ModeSpec *const modes = ALL_MODES;
+    const size_t n_modes = N_ALL_MODES;
     TrjittHostProgram *progs[4] = {NULL, NULL, NULL, NULL};
 
     for (size_t m = 0; m < n_modes; m++) {
@@ -2057,18 +2405,38 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
         return 1;
     }
 
-    for (int gm = 0; gm < 6; gm++) {
+    /* `trjitt_host_exec` writes the guesses anew. So each regime is there from the native entry on where a mode has one to call, and
+     * in every mode it is planted by the program's first system call. The second notes what the first access will find. */
+    uint32_t found[6] = {0};
+    for (int gm = 0; gm < 12; gm++) {
+        const int regime = gm % 6, by_call = gm >= 6;
         for (size_t m = 1; m < n_modes; m++) {
-            init_same_page_world(got_w, gm);
-            trjitt_fn_t fn = (gm > 0) ? trjitt_host_fn_ptr(progs[m]) : NULL;
-            if (fn != NULL) {
-                got_w->hctx.native.exit_code   = 0U;
-                got_w->hctx.native.fault_vaddr = 0ULL;
-                got_w->hctx.native.fault_len   = 0U;
-                got_w->hctx.native.fault_kind  = TRJITT_FAULT_NONE;
-                fn(&got_w->hctx.native);
-            } else if (trjitt_host_exec(progs[m], &got_w->hctx.native) != 0) {
-                fprintf(stderr, "same-page-gate: exec error mode=%s guess_mode=%d\n", modes[m].name, gm);
+            TrjittNativeCtx *gc = &got_w->hctx.native;
+            const trjitt_fn_t fn = trjitt_host_fn_ptr(progs[m]);
+            init_same_page_world(got_w, by_call ? 0 : regime);
+            if (by_call) {
+                got_w->plant = regime;
+                if (!exec_checked(progs[m], gc, NULL)) {
+                    fprintf(stderr, "same-page-gate: exec error mode=%s guess_mode=%d\n", modes[m].name, gm);
+                    return 1;
+                }
+            } else if (fn != NULL) {
+                if (!stack_premise(gc, 64U, 0)) return 1;
+                gc->exit_code   = 0U;
+                gc->fault_vaddr = 0ULL;
+                gc->fault_len   = 0U;
+                gc->fault_kind  = TRJITT_FAULT_NONE;
+                fn(gc);
+            } else if (modes[m].flag == TRJITT_HOST_FLAG_LAZY) {
+                continue;
+            } else {
+                fprintf(stderr, "same-page-gate: no native entry for mode %s\n", modes[m].name);
+                return 1;
+            }
+            if (m == 1 && !by_call) found[regime] = got_w->seen;
+            if (got_w->seen != found[regime]) {
+                fprintf(stderr, "same-page-gate: mode=%s guess_mode=%d finds 0x%08x, not 0x%08x\n",
+                        modes[m].name, gm, got_w->seen, found[regime]);
                 return 1;
             }
             if (got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
@@ -2077,7 +2445,10 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
                 got_w->r0_upgraded != 1 ||
                 memcmp(got_w->r0_priv, ref_w->r0_priv, 96U) != 0 ||
                 memcmp(got_w->r1_data, ref_w->r1_data, 160U) != 0 ||
-                memcmp(got_w->r3_data, ref_w->r3_data, 160U) != 0) {
+                memcmp(got_w->r2_hdr, ref_w->r2_hdr, 96U) != 0 ||
+                memcmp(got_w->r3_data, ref_w->r3_data, 160U) != 0 ||
+                got_w->hctx.native.halt_pc != ref_w->hctx.native.halt_pc ||
+                memcmp(got_w->stack, ref_w->stack, MAX_STACK_BYTES) != 0) {
                 fprintf(stderr,
                         "same-page-gate: MISMATCH mode=%s guess_mode=%d exit=%u/%u cu=%" PRId64 "/%" PRId64
                         " r0=0x%" PRIx64 "/0x%" PRIx64 "\n",
@@ -2085,6 +2456,15 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
                         got_w->hctx.native.exit_code, ref_w->hctx.native.exit_code,
                         got_w->hctx.native.cu, ref_w->hctx.native.cu,
                         got_w->hctx.native.regs[0], ref_w->hctx.native.regs[0]);
+                return 1;
+            }
+        }
+    }
+
+    for (int a = 0; a < 6; a++) {
+        for (int b = 0; b < a; b++) {
+            if (found[a] == found[b]) {
+                fprintf(stderr, "same-page-gate: guess regimes %d and %d are alike (0x%08x)\n", b, a, found[a]);
                 return 1;
             }
         }
@@ -2108,9 +2488,10 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
             return 1;
         }
         init_same_page_world(got_w, 0);
-        (void)trjitt_host_exec(sp, &got_w->hctx.native);
+        const int ran = exec_checked(sp, &got_w->hctx.native, NULL);
         trjitt_host_free(sp);
-        if (got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_ACCESS_VIOL) {
+        if (!ran || got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_ACCESS_VIOL ||
+            got_w->hctx.native.fault_vaddr != MM_INPUT_START + 92ULL || got_w->hctx.native.cu != 499) {
             fprintf(stderr, "same-page-gate: seam load did NOT fault in %s (exit=%u)\n",
                     modes[m].name, got_w->hctx.native.exit_code);
             return 1;
@@ -2123,11 +2504,14 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
     return 0;
 }
 
+/* The frames both wrapper programs may use: their greatest call depth, and all of the stack the host advertises. */
+enum { WRAPPER_DEPTH = 8 };
+
 typedef struct {
     TrjittHostCtx   hctx;
     TrjittExtRegion ext[4];
     _Alignas(16) uint8_t ro[RO_BYTES];
-    _Alignas(16) uint8_t stack[MAX_STACK_BYTES];
+    _Alignas(16) uint8_t stack[WRAPPER_DEPTH * FRAME_SIZE];
     _Alignas(16) uint8_t heap[HEAP_BYTES];
     _Alignas(16) uint8_t r0_hdr[96];
     _Alignas(16) uint8_t r1_lazy[160];
@@ -2308,8 +2692,8 @@ static void init_wrapper_gate_world(WrapperGateWorld *w, uint32_t ver, int64_t c
     c->rodata_vaddr       = (ver == 3U) ? 0ULL : MM_RODATA_LEGACY;
     c->stack_ptr          = w->stack;
     c->stack_wptr         = w->stack;
-    c->stack_len          = 16U * FRAME_SIZE;
-    c->stack_wlen         = 16U * FRAME_SIZE;
+    c->stack_len          = sizeof(w->stack);
+    c->stack_wlen         = sizeof(w->stack);
     c->heap_ptr           = w->heap;
     c->heap_wptr          = w->heap;
     c->heap_len           = HEAP_BYTES;
@@ -2357,20 +2741,63 @@ static void emit_mem_wrappers(FuzzProg *p, uint32_t ver,
     emit_raw(p, 0x95U, 0U, 0U, 0, 0);
 }
 
+/* Every observable of a wrapper run, for every exit; r0 counts when the program ends well, the fault when it ends in one. */
+static DiffKind compare_wrapper_worlds(const WrapperGateWorld *ref, const WrapperGateWorld *got) {
+    const TrjittNativeCtx *rc = &ref->hctx.native, *gc = &got->hctx.native;
+    if (gc->exit_code != rc->exit_code) return DIFF_EXIT;
+    if (gc->cu != rc->cu) return DIFF_CU;
+    if (gc->halt_pc != rc->halt_pc) return DIFF_HALT;
+    if (rc->exit_code == TRJITT_HOST_EXIT_OK && gc->regs[0] != rc->regs[0]) return DIFF_R0;
+    if (rc->exit_code == TRJITT_HOST_EXIT_ACCESS_VIOL &&
+        (gc->fault_kind != rc->fault_kind || gc->fault_vaddr != rc->fault_vaddr || gc->fault_len != rc->fault_len)) return DIFF_FAULT;
+    if (memcmp(got->stack, ref->stack, sizeof(ref->stack)) != 0) return DIFF_STACK;
+    if (memcmp(got->heap, ref->heap, HEAP_BYTES) != 0) return DIFF_HEAP;
+    if (memcmp(got->r0_hdr, ref->r0_hdr, sizeof(ref->r0_hdr)) != 0 || memcmp(got->r1_lazy, ref->r1_lazy, sizeof(ref->r1_lazy)) != 0 ||
+        memcmp(got->r2_cow_sh, ref->r2_cow_sh, sizeof(ref->r2_cow_sh)) != 0 || got->r2_upgraded != ref->r2_upgraded ||
+        got->r1_opened != ref->r1_opened || memcmp(got->r2_cow_pr, ref->r2_cow_pr, sizeof(ref->r2_cow_pr)) != 0 ||
+        memcmp(got->r3_wr, ref->r3_wr, sizeof(ref->r3_wr)) != 0) return DIFF_ACCT;
+    return DIFF_NONE;
+}
+
+/* The comparison tells each observable from the others, on halts of both kinds. */
+static int check_wrapper_comparator(WrapperGateWorld *a, WrapperGateWorld *b) {
+    for (uint32_t code = TRJITT_HOST_EXIT_OK; code <= TRJITT_HOST_EXIT_OOC; code++) {
+        for (int field = 0; field < 9; field++) {
+            static const DiffKind want[9] = {
+                DIFF_NONE, DIFF_EXIT, DIFF_CU, DIFF_HALT, DIFF_STACK, DIFF_HEAP, DIFF_ACCT, DIFF_ACCT, DIFF_ACCT
+            };
+            init_wrapper_gate_world(a, 0U, 7, 0);
+            init_wrapper_gate_world(b, 0U, 7, 0);
+            a->hctx.native.exit_code = b->hctx.native.exit_code = code;
+            switch (field) {
+            case 1: b->hctx.native.exit_code = TRJITT_HOST_EXIT_CALL_DEPTH; break;
+            case 2: b->hctx.native.cu++; break;
+            case 3: b->hctx.native.halt_pc++; break;
+            case 4: b->stack[sizeof(b->stack) - 1U] ^= 1U; break;
+            case 5: b->heap[HEAP_BYTES - 1] ^= 1U; break;
+            case 6: b->r0_hdr[0] ^= 1U; break;
+            case 7: b->r1_opened ^= 1; break;
+            case 8: b->r3_wr[255] ^= 1U; break;
+            default: break;
+            }
+            if (compare_wrapper_worlds(a, b) != want[field]) {
+                fprintf(stderr, "wrapper-mem-call-gate: the comparison misses field %d at exit %u\n", field, code);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int run_wrapper_mem_call_gate(void) {
     static const uint32_t vers[2] = { 0U, 3U };
-    static const ModeSpec modes[] = {
-        { "ExecSem", TRJITT_HOST_FLAG_EXEC_SEMANTICS },
-        { "Quick",   TRJITT_HOST_FLAG_QUICK          },
-        { "Full",    0U                              },
-#if defined(__x86_64__)
-        { "Lazy",    TRJITT_HOST_FLAG_LAZY           },
-#endif
-    };
-    const size_t n_modes = sizeof(modes) / sizeof(modes[0]);
+    const ModeSpec *const modes = ALL_MODES;
+    const size_t n_modes = N_ALL_MODES;
     WrapperGateWorld *ref_w = (WrapperGateWorld *)calloc(1, sizeof(*ref_w));
     WrapperGateWorld *got_w = (WrapperGateWorld *)calloc(1, sizeof(*got_w));
     if (!ref_w || !got_w) abort();
+    if (check_wrapper_comparator(ref_w, got_w) != 0) return 1;
+    uint64_t halts[8] = {0};
 
     for (size_t vi = 0; vi < 2U; vi++) {
         uint32_t ver = vers[vi];
@@ -2471,39 +2898,34 @@ static int run_wrapper_mem_call_gate(void) {
                 }
             }
 
-            static const uint64_t dyn_lens[4] = { 0ULL, 19ULL, 64ULL, 120ULL };
-            for (size_t li = 0; li < 4U; li++) {
+            /* The last length runs past the end of the region it reads. */
+            static const uint64_t dyn_lens[5] = { 0ULL, 19ULL, 64ULL, 120ULL, 257ULL };
+            for (size_t li = 0; li < 5U; li++) {
                 for (int64_t cu = 0; cu <= 220; cu += (cu < 45 ? 1 : 35)) {
                     init_wrapper_gate_world(ref_w, ver, cu, 0);
                     ref_w->hctx.native.regs[3] = dyn_lens[li];
-                    int64_t rrc = trjitt_host_exec(progs[0], &ref_w->hctx.native);
-                    if (rrc < 0 || (uint64_t)rrc != ref_w->hctx.native.exit_code) return 1;
+                    int64_t rrc = 0;
+                    if (!exec_checked(progs[0], &ref_w->hctx.native, &rrc)) {
+                        fprintf(stderr, "wrapper-mem-call-gate: ver=%u cu=%" PRId64 ": ExecSem rc=%" PRId64 "\n", ver, cu, rrc);
+                        return 1;
+                    }
+                    halts[ref_w->hctx.native.exit_code & 7U]++;
 
                     for (int ans = 0; ans <= 1; ans++) {
                         for (size_t m = 1; m < n_modes; m++) {
                             init_wrapper_gate_world(got_w, ver, cu, ans);
                             got_w->hctx.native.regs[3] = dyn_lens[li];
-                            int64_t grc = trjitt_host_exec(progs[m], &got_w->hctx.native);
-                            if (grc < 0 || (uint64_t)grc != got_w->hctx.native.exit_code) return 1;
-
+                            int64_t grc = 0;
                             const TrjittNativeCtx *rc = &ref_w->hctx.native;
                             const TrjittNativeCtx *gc = &got_w->hctx.native;
-                            int ok = (gc->exit_code == rc->exit_code && gc->cu == rc->cu);
-                            if (rc->exit_code == TRJITT_HOST_EXIT_OK) {
-                                ok = ok && (gc->regs[0] == rc->regs[0]) &&
-                                     (memcmp(got_w->heap, ref_w->heap, HEAP_BYTES) == 0) &&
-                                     (memcmp(got_w->r3_wr, ref_w->r3_wr, 256U) == 0) &&
-                                     (got_w->r2_upgraded == ref_w->r2_upgraded) &&
-                                     (!got_w->r2_upgraded || memcmp(got_w->r2_cow_pr, ref_w->r2_cow_pr, 160U) == 0);
-                            } else {
-                                ok = ok && (gc->halt_pc == rc->halt_pc);
-                            }
-                            if (!ok) {
+                            const DiffKind d = exec_checked(progs[m], &got_w->hctx.native, &grc)
+                                                   ? compare_wrapper_worlds(ref_w, got_w) : DIFF_HOST;
+                            if (d != DIFF_NONE) {
                                 fprintf(stderr,
-                                        "wrapper-mem-call-gate: MISMATCH ver=%u depth=%u mode=%s ans=%d len=%" PRIu64
+                                        "wrapper-mem-call-gate: MISMATCH 0x%x rc=%" PRId64 " ver=%u depth=%u mode=%s ans=%d len=%" PRIu64
                                         " cu=%" PRId64 " exit=%u/%u rem_cu=%" PRId64 "/%" PRId64
                                         " halt=%" PRIu64 "/%" PRIu64 " r0=0x%" PRIx64 "/0x%" PRIx64 "\n",
-                                        ver, max_d, modes[m].name, ans, dyn_lens[li], cu,
+                                        (unsigned)d, grc, ver, max_d, modes[m].name, ans, dyn_lens[li], cu,
                                         gc->exit_code, rc->exit_code, gc->cu, rc->cu,
                                         gc->halt_pc, rc->halt_pc, gc->regs[0], rc->regs[0]);
                                 return 1;
@@ -2518,7 +2940,7 @@ static int run_wrapper_mem_call_gate(void) {
         FuzzProg fast_fp;
         memset(&fast_fp, 0, sizeof(fast_fp));
         fast_fp.sbpf_ver   = ver;
-        fast_fp.max_depth  = 8U;
+        fast_fp.max_depth  = WRAPPER_DEPTH;
         fast_fp.text_vaddr = MM_RODATA_LEGACY;
 
         uint32_t fp_pcs[4];
@@ -2555,40 +2977,108 @@ static int run_wrapper_mem_call_gate(void) {
         }
 
         TrjittHostConfig fcfg = {
-            .text_vaddr = fast_fp.text_vaddr, .max_call_depth = 8U,
+            .text_vaddr = fast_fp.text_vaddr, .max_call_depth = WRAPPER_DEPTH,
             .stack_frame_size = FRAME_SIZE, .flags = 0U
         };
-        TrjittHostProgram *fprog = NULL;
-        if (trjitt_host_compile_with_config(fast_fp.code, (uint64_t)fast_fp.n_slots * 8ULL, 0ULL, ver, &fcfg, &fprog) != 0) {
+        /* 19 instructions here; the wrappers of memset, memcpy, memmove and memcmp use 15, 14, 14 and 18 units. */
+        const int64_t budget = 200, spent = 19 + 15 + 14 + 14 + 18;
+        TrjittHostProgram *fsem = NULL, *fprog = NULL;
+        TrjittHostConfig scfg = fcfg;
+        scfg.flags = TRJITT_HOST_FLAG_EXEC_SEMANTICS;
+        if (trjitt_host_compile_with_config(fast_fp.code, (uint64_t)fast_fp.n_slots * 8ULL, 0ULL, ver, &scfg, &fsem) != 0 ||
+            trjitt_host_compile_with_config(fast_fp.code, (uint64_t)fast_fp.n_slots * 8ULL, 0ULL, ver, &fcfg, &fprog) != 0) {
+            fprintf(stderr, "wrapper-mem-call-gate: fast path compile failed ver=%u\n", ver);
             return 1;
         }
-        init_wrapper_gate_world(got_w, ver, 200, 1);
-        if (trjitt_host_exec(fprog, &got_w->hctx.native) != 0 ||
-            got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
-            got_w->hctx.native.regs[0] != 0ULL ||
-            got_w->sys_calls != 0U) {
-            fprintf(stderr, "wrapper-mem-call-gate: expected 0 syscalls on fast wrapper path (ver=%u exit=%u r0=%" PRIu64 " sys=%u)\n",
-                    ver, got_w->hctx.native.exit_code, got_w->hctx.native.regs[0], got_w->sys_calls);
+        init_wrapper_gate_world(ref_w, ver, budget, 0);
+        if (!exec_checked(fsem, &ref_w->hctx.native, NULL) || ref_w->sys_calls != 4U) {
+            fprintf(stderr, "wrapper-mem-call-gate: fast path reference ver=%u sys=%u\n", ver, ref_w->sys_calls);
             return 1;
         }
-        trjitt_fn_t ffn = trjitt_host_fn_ptr(fprog);
-        if (ffn != NULL) {
-            init_wrapper_gate_world(got_w, ver, 200, 1);
-            got_w->hctx.native.region_guess[0] = (3U << 16) | 0U;
-            ffn(&got_w->hctx.native);
-            if (got_w->hctx.native.exit_code != TRJITT_HOST_EXIT_OK ||
-                got_w->hctx.native.regs[0] != 0ULL ||
-                got_w->sys_calls != 0U) {
-                fprintf(stderr, "wrapper-mem-call-gate: expected 0 syscalls on direct fn_ptr fast wrapper path (ver=%u exit=%u r0=%" PRIu64 " sys=%u)\n",
-                        ver, got_w->hctx.native.exit_code, got_w->hctx.native.regs[0], got_w->sys_calls);
+        const trjitt_fn_t ffn = trjitt_host_fn_ptr(fprog);
+        for (int direct = 0; direct <= 1; direct++) {
+            TrjittNativeCtx *gc = &got_w->hctx.native;
+            init_wrapper_gate_world(got_w, ver, budget, 1);
+            int64_t rc = 0;
+            if (direct) {
+                if (ffn == NULL || !stack_premise(gc, WRAPPER_DEPTH, 1)) {
+                    fprintf(stderr, "wrapper-mem-call-gate: no native entry ver=%u\n", ver);
+                    return 1;
+                }
+                gc->region_guess[0] = (3U << 16) | 0U;
+                ffn(gc);
+                rc = (int64_t)gc->exit_code;
+            } else {
+                rc = trjitt_host_exec(fprog, gc);
+            }
+            uint8_t filled[32];
+            memset(filled, 0x5C, sizeof(filled));
+            const DiffKind d = rc == 0 ? compare_wrapper_worlds(ref_w, got_w) : DIFF_HOST;
+            if (d != DIFF_NONE || gc->exit_code != TRJITT_HOST_EXIT_OK || gc->regs[0] != 0ULL || gc->cu != budget - spent ||
+                got_w->sys_calls != 0U || got_w->lazy_faults != 0U || got_w->cow_faults != 0U ||
+                memcmp(got_w->stack + FRAME_SIZE - 64, filled, 32U) != 0 || memcmp(got_w->r3_wr, filled, 32U) != 0 ||
+                memcmp(got_w->heap + 64, filled, 32U) != 0) {
+                fprintf(stderr, "wrapper-mem-call-gate: fast path ver=%u direct=%d: rc=%" PRId64 " diff=0x%x exit=%u r0=%" PRIu64
+                        " rem_cu=%" PRId64 " (want %" PRId64 ") sys=%u\n", ver, direct, rc, (unsigned)d, gc->exit_code, gc->regs[0],
+                        gc->cu, budget - spent, got_w->sys_calls);
                 return 1;
             }
         }
+        trjitt_host_free(fsem);
         trjitt_host_free(fprog);
+
+        /* A store into the copy-on-write row while that row is the page's guess, first or second: only the host may open it. */
+        FuzzProg cow_fp;
+        memset(&cow_fp, 0, sizeof(cow_fp));
+        cow_fp.sbpf_ver = ver;
+        cow_fp.max_depth = WRAPPER_DEPTH;
+        cow_fp.text_vaddr = MM_RODATA_LEGACY;
+        emit_lddw(&cow_fp, 1U, MM_INPUT_START + 256ULL);
+        emit_raw(&cow_fp, 0xb7U, 2U, 0U, 0, 0x5CU);
+        emit_raw(&cow_fp, 0xb7U, 3U, 0U, 0, 32);
+        const uint32_t cow_pc = cow_fp.n_slots;
+        emit_raw(&cow_fp, 0x85U, 0U, 1U, 0, 0);
+        emit_raw(&cow_fp, 0x95U, 0U, 0U, 0, 0);
+        uint32_t cw_pcs[4];
+        emit_mem_wrappers(&cow_fp, ver, &cw_pcs[0], &cw_pcs[1], &cw_pcs[2], &cw_pcs[3]);
+        const uint32_t cow_rel = cw_pcs[2] - cow_pc - 1U;
+        memcpy(cow_fp.code + (size_t)cow_pc * 8U + 4U, &cow_rel, 4U);
+        TrjittHostProgram *csem = NULL, *cprog = NULL;
+        if (trjitt_host_compile_with_config(cow_fp.code, (uint64_t)cow_fp.n_slots * 8ULL, 0ULL, ver, &scfg, &csem) != 0 ||
+            trjitt_host_compile_with_config(cow_fp.code, (uint64_t)cow_fp.n_slots * 8ULL, 0ULL, ver, &fcfg, &cprog) != 0) {
+            fprintf(stderr, "wrapper-mem-call-gate: copy-on-write compile failed ver=%u\n", ver);
+            return 1;
+        }
+        init_wrapper_gate_world(ref_w, ver, budget, 0);
+        if (!exec_checked(csem, &ref_w->hctx.native, NULL) || !ref_w->r2_upgraded) {
+            fprintf(stderr, "wrapper-mem-call-gate: copy-on-write reference ver=%u\n", ver);
+            return 1;
+        }
+        static const uint32_t cow_guess[2] = { 0xFFFF0002U, 0x0002FFFFU };
+        for (size_t gi = 0; gi < 2U; gi++) {
+            TrjittNativeCtx *gc = &got_w->hctx.native;
+            init_wrapper_gate_world(got_w, ver, budget, 1);
+            const trjitt_fn_t cfn = trjitt_host_fn_ptr(cprog);
+            if (cfn == NULL || !stack_premise(gc, WRAPPER_DEPTH, 1)) return 1;
+            gc->region_guess[0] = cow_guess[gi];
+            cfn(gc);
+            const DiffKind d = compare_wrapper_worlds(ref_w, got_w);
+            if (d != DIFF_NONE) {
+                fprintf(stderr, "wrapper-mem-call-gate: MISMATCH 0x%x copy-on-write row guessed ver=%u guess=0x%08x upgraded=%d\n",
+                        (unsigned)d, ver, cow_guess[gi], got_w->r2_upgraded);
+                return 1;
+            }
+        }
+        trjitt_host_free(csem);
+        trjitt_host_free(cprog);
     }
 
     free(ref_w);
     free(got_w);
+    if (!halts[TRJITT_HOST_EXIT_OK] || !halts[TRJITT_HOST_EXIT_OOC] || !halts[TRJITT_HOST_EXIT_CALL_DEPTH]) {
+        fprintf(stderr, "wrapper-mem-call-gate: an exit was never reached\n");
+        return 1;
+    }
     printf("[wrapper-mem-call-gate] v0/v3 memcpy/memmove/memset/memcmp wrapper calls + OOC/depth/LAZY_READ/CoW + 0-syscall fast hit PASSED\n");
     return 0;
 }
@@ -2603,9 +3093,15 @@ typedef struct {
     uint64_t          total_runs;
     uint64_t          total_cow;
     uint64_t          total_sys;
-    uint64_t          sem_checks;
     uint64_t          exit_hist[8];
     uint64_t          ver_hist[4];
+    /* Completed comparisons by version. */
+    uint64_t          sem_by_ver[4];        /* of ordinary programs with the formal semantics */
+    uint64_t          rec_sem_by_ver[4];    /* of deep recursion with the formal semantics */
+    uint64_t          rec_by_ver[4];        /* of deep recursion with native code */
+    uint64_t          dense_by_ver[4];
+    uint64_t          region_mem_by_ver[4];
+    uint64_t          op_hits[4][256];      /* opcodes the reference executed */
 } FuzzShared;
 
 static void *fuzz_worker(void *arg) {
@@ -2624,7 +3120,10 @@ static void *fuzz_worker(void *arg) {
     ExecWorld *gw = (ExecWorld *)calloc(1, sizeof(*gw));
     if (!p || !rw || !gw) abort();
 
-    uint64_t loc_runs = 0ULL, loc_cow = 0ULL, loc_sys = 0ULL, loc_sem = 0ULL;
+    uint64_t loc_runs = 0ULL, loc_cow = 0ULL, loc_sys = 0ULL;
+    uint64_t loc_sem[2][4] = {{0}}, loc_rec[4] = {0}, loc_dense[4] = {0}, loc_rm[4] = {0};
+    uint64_t (*loc_ops)[256] = calloc(4, sizeof(*loc_ops));
+    if (!loc_ops) abort();
     uint64_t loc_exits[8] = {0}, loc_vers[4] = {0};
 
     for (;;) {
@@ -2634,10 +3133,12 @@ static void *fuzz_worker(void *arg) {
         if (sh->only_prog >= 0 && (int)idx != sh->only_prog) continue;
 
         generate_prog(p, idx, sh->seed);
-        loc_vers[p->sbpf_ver & 3U]++;
+        const Strata   st  = strata_of(idx);
+        const uint32_t ver = p->sbpf_ver;
+        loc_vers[ver]++;
 
         /* Probe full budget on C reference interpreter to determine `used_cu` for the 0..max CU sweep. */
-        int64_t probe_max = ((idx % 31U) == 0U) ? 1600 : 400;
+        int64_t probe_max = st.recursion ? 1600 : 400;
         init_world(rw, p, probe_max, MUT_NONE);
         ExecSummary full_ref = run_ref_interp(p, rw);
         int64_t used_cu = probe_max - full_ref.cu;
@@ -2645,7 +3146,7 @@ static void *fuzz_worker(void *arg) {
 
         int64_t budgets[64];
         size_t n_budgets = 0U;
-        if (idx < 64U || (idx % 251U) == 0U) {
+        if (st.dense) {
             /* Exhaustive unit-by-unit CU sweep `0 .. min(used_cu + 2, 62)`! */
             int64_t lim = used_cu + 2;
             if (lim > 62) lim = 62;
@@ -2685,7 +3186,7 @@ static void *fuzz_worker(void *arg) {
 
         /* Stratified 4-way check against formal Lean `TRJITT_HOST_FLAG_EXEC_SEMANTICS`. */
         TrjittHostProgram *sem_prog = NULL;
-        if (!compile_bad && (idx % 61U) == 0U) {
+        if (!compile_bad && st.semantics) {
             TrjittHostConfig scfg = {
                 .text_vaddr       = p->text_vaddr,
                 .max_call_depth   = p->max_depth,
@@ -2703,10 +3204,11 @@ static void *fuzz_worker(void *arg) {
         }
 
         if (!compile_bad) {
-            int use_rm_wrap = ((idx & 7U) == 0U) && !p->heap_cow && !p->flat_input_cow && !p->lazy_read;
+            int use_rm_wrap = st.region_mem && !p->heap_cow && !p->flat_input_cow && !p->lazy_read;
             for (size_t bi = 0U; bi < n_budgets; bi++) {
                 int64_t cu = budgets[bi];
                 init_world(rw, p, cu, MUT_NONE);
+                rw->op_hits = loc_ops[ver];
                 ExecSummary ref = run_ref_interp(p, rw);
                 if (ref.exit_code < 8U) loc_exits[ref.exit_code]++;
                 loc_cow += rw->cow_faults;
@@ -2716,8 +3218,8 @@ static void *fuzz_worker(void *arg) {
                     char why[160] = {0};
                     init_world(gw, p, cu, MUT_NONE);
                     ExecSummary sem = run_jit_prog(sem_prog, p, gw, 0);
-                    loc_sem++;
-                    if (!compare_outcomes(p, &ref, rw, &sem, gw, why, sizeof(why))) {
+                    loc_sem[st.recursion][ver]++;
+                    if (compare_outcomes(p, &ref, rw, &sem, gw, why, sizeof(why)) != DIFF_NONE) {
                         pthread_mutex_lock(&sh->io_lock);
                         if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
                             fprintf(stderr, "MISMATCH prog=%u ver=v%u mode=ExecSem cu=%" PRId64 ": %s\n",
@@ -2733,7 +3235,10 @@ static void *fuzz_worker(void *arg) {
                     init_world(gw, p, cu, MUT_NONE);
                     ExecSummary got = run_jit_prog(compiled[m], p, gw, use_rm_wrap);
                     loc_runs++;
-                    if (!compare_outcomes(p, &ref, rw, &got, gw, why, sizeof(why))) {
+                    loc_rec[ver]   += (uint64_t)st.recursion;
+                    loc_dense[ver] += (uint64_t)st.dense;
+                    loc_rm[ver]    += (uint64_t)use_rm_wrap;
+                    if (compare_outcomes(p, &ref, rw, &got, gw, why, sizeof(why)) != DIFF_NONE) {
                         pthread_mutex_lock(&sh->io_lock);
                         if (__atomic_fetch_add(&sh->failures, 1U, __ATOMIC_RELAXED) < 5U) {
                             fprintf(stderr, "MISMATCH prog=%u ver=v%u mode=%s cu=%" PRId64 ": %s\n",
@@ -2756,11 +3261,19 @@ static void *fuzz_worker(void *arg) {
     sh->total_runs += loc_runs;
     sh->total_cow  += loc_cow;
     sh->total_sys  += loc_sys;
-    sh->sem_checks += loc_sem;
     for (size_t i = 0; i < 8U; i++) sh->exit_hist[i] += loc_exits[i];
-    for (size_t i = 0; i < 4U; i++) sh->ver_hist[i]  += loc_vers[i];
+    for (size_t i = 0; i < 4U; i++) {
+        sh->ver_hist[i]          += loc_vers[i];
+        sh->sem_by_ver[i]        += loc_sem[0][i];
+        sh->rec_sem_by_ver[i]    += loc_sem[1][i];
+        sh->rec_by_ver[i]        += loc_rec[i];
+        sh->dense_by_ver[i]      += loc_dense[i];
+        sh->region_mem_by_ver[i] += loc_rm[i];
+        for (size_t o = 0; o < 256U; o++) sh->op_hits[i][o] += loc_ops[i][o];
+    }
     pthread_mutex_unlock(&sh->io_lock);
 
+    free(loc_ops);
     free(p);
     free(rw);
     free(gw);
@@ -2794,12 +3307,13 @@ int main(int argc, char **argv) {
     }
 
     if (self_mut) {
+        if (run_halt_contract_gate() != 0) return 1;
         if (run_same_page_mru_and_bad_guess_gate() != 0) return 1;
         if (run_wrapper_mem_call_gate() != 0) return 1;
         return run_self_test_mutations();
     }
     if (only_idx < 0 &&
-        (run_same_page_mru_and_bad_guess_gate() != 0 || run_wrapper_mem_call_gate() != 0)) {
+        (run_halt_contract_gate() != 0 || run_same_page_mru_and_bad_guess_gate() != 0 || run_wrapper_mem_call_gate() != 0)) {
         return 1;
     }
 
@@ -2836,12 +3350,39 @@ int main(int argc, char **argv) {
     pthread_mutex_destroy(&sh.io_lock);
     double dt = monotonic_sec() - t0;
 
+    static const char *const CELLS[] = {
+        "programs against the formal semantics", "deep recursion against the formal semantics", "deep recursion",
+        "every budget", "library memory handler"
+    };
+    const uint64_t *const cells[] = { sh.sem_by_ver, sh.rec_sem_by_ver, sh.rec_by_ver, sh.dense_by_ver, sh.region_mem_by_ver };
+    uint32_t missing = 0U;
+    uint64_t sem_checks = 0ULL;
+    printf("comparisons by version (v0 v1 v2 v3):");
+    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
+        printf("%s %s", i ? ";" : "", CELLS[i]);
+        for (size_t v = 0; v < 4U; v++) {
+            printf(" %" PRIu64, cells[i][v]);
+            missing += cells[i][v] == 0ULL;
+            if (i < 2U) sem_checks += cells[i][v];
+        }
+    }
+    printf("; opcodes executed");
+    for (uint32_t v = 0U; v < 4U; v++) {
+        uint32_t seen = 0U, legal = 0U;
+        for (uint32_t o = 0U; o < 256U; o++) {
+            if (!legal_opcode(v, o)) continue;
+            legal++;
+            seen += sh.op_hits[v][o] != 0ULL;
+        }
+        printf(" %u/%u", seen, legal);
+    }
+    printf("\n");
     printf("diff_fuzz_gate: progs=%u (v0=%" PRIu64 " v1=%" PRIu64 " v2=%" PRIu64 " v3=%" PRIu64 ") "
            "jit_runs=%" PRIu64 " exec_sem_runs=%" PRIu64 " cow_retries=%" PRIu64 " syscalls=%" PRIu64 " "
            "exits[ok=%" PRIu64 " ooc=%" PRIu64 " div0=%" PRIu64 " av=%" PRIu64 " depth=%" PRIu64 " "
            "badcall=%" PRIu64 " abort=%" PRIu64 "] failures=%u in %.2f s\n",
            programs, sh.ver_hist[0], sh.ver_hist[1], sh.ver_hist[2], sh.ver_hist[3],
-           sh.total_runs, sh.sem_checks, sh.total_cow, sh.total_sys,
+           sh.total_runs, sem_checks, sh.total_cow, sh.total_sys,
            sh.exit_hist[TRJITT_HOST_EXIT_OK],
            sh.exit_hist[TRJITT_HOST_EXIT_OOC],
            sh.exit_hist[TRJITT_HOST_EXIT_DIV_ZERO],
@@ -2856,10 +3397,18 @@ int main(int argc, char **argv) {
         if (!sh.ver_hist[0] || !sh.ver_hist[1] || !sh.ver_hist[2] || !sh.ver_hist[3] ||
             !sh.exit_hist[TRJITT_HOST_EXIT_OK] || !sh.exit_hist[TRJITT_HOST_EXIT_OOC] ||
             !sh.exit_hist[TRJITT_HOST_EXIT_SYSCALL_ABORT] || !sh.exit_hist[TRJITT_HOST_EXIT_CALL_DEPTH] ||
-            !sh.total_cow || !sh.total_sys || !sh.sem_checks) {
-            fprintf(stderr, "diff_fuzz_gate: insufficient coverage in exit/version/CoW/syscall histogram\n");
+            !sh.total_cow || !sh.total_sys || missing != 0U) {
+            fprintf(stderr, "diff_fuzz_gate: insufficient coverage in exit/version/CoW/syscall/semantics histogram\n");
             return 1;
         }
+        for (uint32_t v = 0U; v < 4U; v++) {
+            for (uint32_t o = 0U; o < 256U; o++) {
+                if (!legal_opcode(v, o) || sh.op_hits[v][o] != 0ULL) continue;
+                fprintf(stderr, "diff_fuzz_gate: v%u opcode 0x%02x was never executed\n", v, o);
+                missing++;
+            }
+        }
+        if (missing != 0U && programs >= OPCODE_PROGRAMS) return 1;
     }
     return 0;
 }

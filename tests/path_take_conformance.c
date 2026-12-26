@@ -4,6 +4,7 @@
  * Results that wait (`trjitt_path_run_receipt`, `trjitt_path_take`) against execution in full.
  *
  *   path_take_conformance ELF_DIR ROUNDS FIXTURE.bin...
+ *   path_take_conformance --self-test      (made-up receipts only; needs nothing)
  *
  * The path of each captured transaction is recorded. In every round it leaves a receipt on the captured accounts, which must not change. Then something
  * happens to the accounts: bytes of their data, lamports, token amounts, and words that the receipt says are only moved, up or down. The receipt is taken on
@@ -13,6 +14,9 @@
  * The rule has to have been of use, or the test fails: receipts that stood although an account they name had changed, some with a word that moved, and
  * some that did not stand. As a control some receipts are taken with the claim that nothing changed; if the engine never disagreed with these, the comparison could not
  * tell a wrong result from a right one.
+ *
+ * Every receipt is taken twice, each time with a copy of its own of receipt and accounts: by `trjitt_path_take`, and by
+ * `trjitt_path_take_chunks`, which is told the changed chunks. Unless the claim is a lie, both must say the same, and leave the same.
  *
  *   TAKE_SEED (1)
  */
@@ -355,7 +359,8 @@ int main(int argc, char **argv) {
     memset(&o, 0, sizeof(o));
     o.replace_recent_blockhash = 1U; o.lamports_per_signature = UINT64_MAX;
     TrjittPathStore *ps = trjitt_path_store_new(&o, 0U, 0U);
-    static uint64_t receipt[1U << 17];
+    static uint64_t receipt[1U << 17], receipt2[1U << 17];
+    uint64_t pairs = 0ULL, pairs_stood = 0ULL, pairs_fell = 0ULL;
     static TrjittSimResult res;
     uint64_t paths = 0ULL, none = 0ULL, stood = 0ULL, stood_changed = 0ULL, moved = 0ULL, fell = 0ULL, fell_same = 0ULL, bad = 0ULL, control = 0ULL, control_bad = 0ULL, take_ns = 0ULL, run_ns = 0ULL, bytes = 0ULL, moves = 0ULL, reads = 0ULL;
     uint64_t by_kind[4][3] = {{0}}, pinned = 0ULL;
@@ -378,21 +383,22 @@ int main(int argc, char **argv) {
         if (tx.cu_limit > 1400000U) tx.cu_limit = 1400000U;
         tx.host_rules = TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE;
         Acct ac[MAX_AC];
-        uint8_t *now[MAX_AC], *put[MAX_AC];
-        TrjittPathAccount here[MAX_AC], there[MAX_AC];
+        uint8_t *now[MAX_AC], *put[MAX_AC], *put2[MAX_AC];   /* put, there: for the engine that is looked at closely; put2, there2: for the other */
+        TrjittPathAccount here[MAX_AC], there[MAX_AC], there2[MAX_AC];
         TrjittSimAccountUpdate up[MAX_AC];
         for (uint32_t a = 0U; a < n; a++) {
             TrjittSimAccountView v;
             memset(&v, 0, sizeof(v)); memset(&ac[a], 0, sizeof(ac[a]));
             if (trjitt_sim_snapshot_get_account(fix.snapshot, tx.static_accounts[a], &v) == 0) memcpy(ac[a].owner, v.owner, 32U);
             ac[a].len = v.data_len; ac[a].exec = v.executable;
-            ac[a].mem = (uint8_t *)calloc(1U, 16U + (size_t)v.data_len); now[a] = (uint8_t *)malloc(16U + (size_t)v.data_len); put[a] = (uint8_t *)malloc(16U + (size_t)v.data_len);
+            ac[a].mem = (uint8_t *)calloc(1U, 16U + (size_t)v.data_len); now[a] = (uint8_t *)malloc(16U + (size_t)v.data_len); put[a] = (uint8_t *)malloc(16U + (size_t)v.data_len); put2[a] = (uint8_t *)malloc(16U + (size_t)v.data_len);
             memcpy(ac[a].mem, &v.lamports, 8U);
             if (v.data_len) memcpy(ac[a].mem + 8, v.data, (size_t)v.data_len);
             int runs = v.executable != 0U;
             for (uint32_t k = 0U; k < tx.instructions_len; k++) runs |= tx.instructions[k].program_id_index == a;
             here[a] = (TrjittPathAccount){ .lamports = (uint64_t *)(void *)ac[a].mem, .data = ac[a].mem + 8, .owner = ac[a].owner, .data_len = ac[a].len, .program = runs ? prog_of(st, argv[1], tx.static_accounts[a]) : NULL, .executable = ac[a].exec };
             there[a] = here[a]; there[a].lamports = (uint64_t *)(void *)put[a]; there[a].data = put[a] + 8;
+            there2[a] = here[a]; there2[a].lamports = (uint64_t *)(void *)put2[a]; there2[a].data = put2[a] + 8;
             up[a] = (TrjittSimAccountUpdate){ .pubkey = tx.static_accounts[a], .owner = ac[a].owner, .data = now[a] + 8, .data_len = ac[a].len, .rent_epoch = UINT64_MAX, .executable = ac[a].exec };
             memcpy(&up[a].lamports, ac[a].mem, 8U);
         }
@@ -462,6 +468,7 @@ int main(int argc, char **argv) {
                 }
                 memcpy(&up[a].lamports, now[a], 8U);
                 memcpy(put[a], now[a], 8U + (size_t)ac[a].len);
+                memcpy(put2[a], now[a], 8U + (size_t)ac[a].len);
             }
             for (uint32_t i = 0U; i < r->n_move; i++) by_move |= memcmp(now[mo[i].account] + (mo[i].offset == TRJITT_PATH_LAMPORTS ? 0ULL : 8ULL + mo[i].offset), &mo[i].found, 8U) != 0;
             snap = trjitt_sim_snapshot_derive_delta(fix.snapshot, up, n);
@@ -476,11 +483,25 @@ int main(int argc, char **argv) {
             if (trjitt_sim_transaction(wk, &tx, &oo, &res) != 0) { printf("engine\n"); return 2; }
             uint32_t why = UINT32_MAX;
             const int use_chunks = (q & 1U) == 0U;
+            TrjittPathReceipt *r2 = (TrjittPathReceipt *)(void *)receipt2;
+            memcpy(r2, r, r->size);
             const uint64_t t1 = now_ns();
             const int ok = use_chunks
                 ? trjitt_path_take_chunks(r, same, dirty_chunks, there, NULL, NULL, &why)
                 : trjitt_path_take(r, same, there, NULL, NULL, &why);
             take_ns += now_ns() - t1;
+            uint32_t why2 = UINT32_MAX;
+            const int ok2 = use_chunks
+                ? trjitt_path_take(r2, same, there2, NULL, NULL, &why2)
+                : trjitt_path_take_chunks(r2, same, dirty_chunks, there2, NULL, NULL, &why2);
+            if (!lie) {
+                const char *d = ok != ok2 ? "stands for one only" : why != why2 ? "is refused for another account" :
+                                memcmp(&r->out, &r2->out, sizeof(r->out)) != 0 || r->size != r2->size ? "is left otherwise" : NULL;
+                for (uint32_t a = 0U; a < n && !d; a++) if (memcmp(put[a], put2[a], 8U + (size_t)ac[a].len) != 0) d = "leaves other accounts";
+                pairs++; pairs_stood += (uint64_t)ok; pairs_fell += (uint64_t)!ok;
+                if (d) { bad++; if (bad < 20ULL) printf("%s round %u: the receipt %s (with chunks: %d %u, without: %d %u)\n", argv[f], q, d,
+                                                        use_chunks ? ok : ok2, use_chunks ? why : why2, use_chunks ? ok2 : ok, use_chunks ? why2 : why); }
+            }
             if (kind < 4U && !lie) { by_kind[kind][0]++; by_kind[kind][1] += (uint64_t)ok; }
             if (ok) {
                 const char *d = differs(&tx, ac, now, put, &r->out, &res);
@@ -503,7 +524,7 @@ int main(int argc, char **argv) {
             trjitt_sim_worker_free(wk);
             trjitt_sim_snapshot_free(snap);
         }
-        for (uint32_t a = 0U; a < n; a++) { free(ac[a].mem); free(now[a]); free(put[a]); }
+        for (uint32_t a = 0U; a < n; a++) { free(ac[a].mem); free(now[a]); free(put[a]); free(put2[a]); }
     }
     const double runs = (double)(stood + fell + control) + 1e-9;
     printf("%" PRIu64 " paths, %" PRIu64 " transactions without; %.0f reads, %.1f words that move, %.0f bytes a receipt; %.2f us to run and write it, %.3f us to take it\n", paths, none, (double)reads / runs, (double)moves / runs, (double)bytes / runs, (double)run_ns / 1e3 / runs, (double)take_ns / 1e3 / runs);
@@ -514,7 +535,8 @@ int main(int argc, char **argv) {
     TrjittPathStats s;
     trjitt_path_stats(ps, &s);
     printf("%.1f ms to record, %.1f of it the checker\n", (double)s.record_ns / 1e6 / (double)(s.n_recorded + s.n_given_up), (double)s.certify_ns / 1e6 / (double)(s.n_recorded + s.n_given_up));
-    if (!stood_changed || !moved || !fell || !control_bad) { bad++; printf("the rule was not put to the test\n"); }
+    printf("%" PRIu64 " receipts taken with chunks and without: %" PRIu64 " stood, %" PRIu64 " did not\n", pairs, pairs_stood, pairs_fell);
+    if (!pairs_stood || !pairs_fell || !stood_changed || !moved || !fell || !control_bad) { bad++; printf("the rule was not put to the test\n"); }
     printf("%s\n", bad ? "FAILED" : "0 differences");
     return bad != 0ULL;
 }

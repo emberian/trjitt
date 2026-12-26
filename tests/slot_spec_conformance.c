@@ -45,7 +45,10 @@
  * described in Trjitt/SlotSpecEnvelope.lean, scripts/slot-spec-envelopes writes them): system calls
  * are served from the recording, the generic program must reproduce each recorded outcome, and the
  * residual of `trjitt_host_specialize_slot` must reproduce the generic one on every call and over the
- * compute budgets of call 0.
+ * compute budgets of call 0. Every system call must be made with the recorded argument registers and, where the host reads
+ * plain memory for it, on the same bytes; every recorded one must be made, or be one that the flags let a residual leave out,
+ * and the messages left out must be those of `skipped_log`. The Token-2022 envelopes are recorded here and replayed this way
+ * in the ordinary run too, and once more with a falsified recording, which must be noticed.
  *
  * `-DSLOT_SPEC_TIMING_ITERS=<n>` changes the executions per timing round (default 20000) and
  * `-DSLOT_SPEC_MAX_PREFIX_STEPS=<n>` the ahead-of-time evaluation bound (default 16384).
@@ -82,10 +85,12 @@
 #define MM_INPUT 0x400000000ULL
 
 static int g_failures;
+static int g_quiet;             /* a falsified recording is replayed: failures are what is expected */
 
 __attribute__((format(printf, 1, 2)))
 static void fail(const char *fmt, ...) {
     va_list ap;
+    if (g_quiet) { g_failures++; return; }
     printf("  [FAIL] ");
     va_start(ap, fmt);
     vprintf(fmt, ap);
@@ -508,6 +513,97 @@ static void run_elf_handle(Fixture *fx, const LeanSvmCompiledProgram *prog,
     prepare(fx, initial_input, cu, &ctx);
     int64_t rc = trjitt_host_exec_program(prog, &ctx);
     capture(o, rc, &ctx, fx);
+}
+
+/* ============================================================================
+ * Recording calls (the format is that of Trjitt/SlotSpecEnvelope.lean)
+ * ============================================================================ */
+
+typedef struct Bytes { uint8_t *p; size_t len, cap; } Bytes;
+static void put_bytes(Bytes *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        b->cap = 2U * (b->len + n) + 4096U;
+        b->p = (uint8_t *)realloc(b->p, b->cap);
+        if (!b->p) { fprintf(stderr, "out of memory\n"); exit(2); }
+    }
+    if (n) memcpy(b->p + b->len, src, n);
+    b->len += n;
+}
+static void put_u64(Bytes *b, uint64_t v) { put_bytes(b, &v, 8U); }
+static void put_blob(Bytes *b, const void *src, uint64_t n) { put_u64(b, n); put_bytes(b, src, (size_t)n); }
+
+typedef struct Recorder { Fixture *fx; Bytes events; uint64_t n_events; } Recorder;
+
+/* `host_syscall_cb`, noting arguments, units, r0 and what it wrote. */
+static int64_t recorder_cb(TrjittNativeCtx *c) {
+    Recorder *rec = (Recorder *)c->user_data;
+    uint64_t args[5], before = (uint64_t)c->cu, at = 0, n = 0;
+    memcpy(args, &c->regs[1], sizeof(args));
+    c->user_data = &rec->fx->env;
+    const int64_t rc = host_syscall_cb(c);
+    c->user_data = rec;
+    switch (c->syscall_id) {
+        case HASH_SOL_MEMCPY: case HASH_SOL_MEMMOVE: case HASH_SOL_MEMSET: at = args[0]; n = args[2]; break;
+        case HASH_SOL_MEMCMP: at = args[3]; n = 4U; break;
+        case HASH_SOL_GET_CLOCK: at = args[0]; n = 40U; break;
+        default: break;
+    }
+    if (rc != 0) n = 0U;
+    put_u64(&rec->events, c->syscall_id);
+    put_bytes(&rec->events, args, sizeof(args));
+    put_u64(&rec->events, before); put_u64(&rec->events, (uint64_t)c->cu);
+    put_u64(&rec->events, c->regs[0]); put_u64(&rec->events, rc != 0);
+    put_u64(&rec->events, n != 0U);
+    if (n) { put_u64(&rec->events, at); put_blob(&rec->events, translate(c, at, n, 0), n); }
+    rec->n_events++;
+    return rc;
+}
+
+enum { AS_RECORDED, ARGUMENT_CHANGED, EVENT_ADDED, LOG_CHANGED };
+static void run_recorded_bytes(const LoadedProgram *lp, const char *name, const uint8_t *file, uint64_t len, uint32_t extra_flags, int tamper);
+
+/* The calls of an envelope as a recording, replayed: with each set of flags as it is, and falsified. */
+static void record_and_replay(Fixture *fx, const TrjittHostProgram *generic, const char *label,
+                              uint8_t *const *inputs, uint32_t n_calls, const uint8_t *mask) {
+    Bytes b = {0};
+    TrjittNativeCtx ctx;
+    uint8_t clock[40];
+    clock_image(clock);
+    prepare(fx, inputs[0], CU_LIMIT, &ctx);
+    put_bytes(&b, "SENV0001", 8U);
+    put_bytes(&b, ctx.regs, sizeof(ctx.regs));
+    put_u64(&b, STACK_CAP); put_u64(&b, HEAP_CAP);
+    put_blob(&b, mask, fx->input_len);
+    put_blob(&b, mask, fx->input_len);       /* an invocation may change what a call may; there are none */
+    put_u64(&b, 1U); put_blob(&b, CLOCK_ID, 32U); put_blob(&b, clock, sizeof(clock));
+    put_u64(&b, n_calls);
+    for (uint32_t i = 0; i < n_calls; i++) {
+        Recorder rec = { .fx = fx };
+        prepare(fx, inputs[i], CU_LIMIT, &ctx);
+        ctx.syscall_trampoline = recorder_cb;
+        ctx.user_data = &rec;
+        const int64_t rc = trjitt_host_exec(generic, &ctx);
+        if (rc != 0 || rec.n_events == 0U) fail("%s: recording call %u: rc=%" PRId64 ", %" PRIu64 " system calls", label, i, rc, rec.n_events);
+        put_blob(&b, inputs[i], fx->input_len); put_blob(&b, fx->input, fx->input_len);
+        put_u64(&b, CU_LIMIT); put_u64(&b, (uint64_t)ctx.cu); put_u64(&b, ctx.regs[0]); put_u64(&b, (uint64_t)rc);
+        put_u64(&b, rec.n_events); put_bytes(&b, rec.events.p, rec.events.len);
+        free(rec.events.p);
+    }
+    run_recorded_bytes(&fx->prog, label, b.p, b.len, 0U, AS_RECORDED);
+    run_recorded_bytes(&fx->prog, label, b.p, b.len, TRJITT_SLOT_SPEC_SKIP_SYSCALLS, AS_RECORDED);
+    run_recorded_bytes(&fx->prog, label, b.p, b.len, TRJITT_SLOT_SPEC_SKIP_SYSCALLS | TRJITT_SLOT_SPEC_PHASES, AS_RECORDED);
+    static const char *const WHAT[] = { "", "a changed argument", "a system call nobody makes", "another skipped message" };
+    for (int t = ARGUMENT_CHANGED; t <= LOG_CHANGED; t++) {
+        const int before = g_failures;
+        g_quiet = 1;
+        run_recorded_bytes(&fx->prog, label, b.p, b.len, t == LOG_CHANGED ? TRJITT_SLOT_SPEC_SKIP_SYSCALLS : 0U, t);
+        g_quiet = 0;
+        const int noticed = g_failures > before;
+        g_failures = before;
+        if (!noticed) fail("%s: a recording with %s passes", label, WHAT[t]);
+        else printf("%s: a recording with %s is refused\n", label, WHAT[t]);
+    }
+    free(b.p);
 }
 
 /* ============================================================================
@@ -1094,6 +1190,8 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
                as_expected ? "as expected" : "NOT as expected");
     }
 
+    if (token_2022) record_and_replay(&fx, generic, label, inputs, N_CALLS, mask);   /* SPL Token makes no system call */
+
     /* 5. Specialized program on every call. */
     {
         int same = 0;
@@ -1366,7 +1464,9 @@ cleanup:
 
 typedef struct RecEvent {
     uint32_t hash;
+    uint64_t args[5];              /* r1..r5 */
     uint64_t cost, r0, failed, n_edits;
+    uint64_t read;                 /* of the bytes the host reads for it, in the generic run */
     const uint8_t *edits;          /* n_edits x (address, length, bytes) */
     int64_t seen;                  /* units left at the call when the generic program made it with the recorded budget */
 } RecEvent;
@@ -1388,6 +1488,10 @@ typedef struct RecEnv {
     uint32_t made;                 /* system calls made */
     uint64_t next;                 /* event the next system call must be */
     int diverged;                  /* a call came out of order */
+    uint32_t args_wrong;           /* calls with other arguments, or on other bytes, than recorded */
+    uint32_t left_wrong;           /* calls left out that may not be */
+    uint32_t log_calls;            /* gather the messages of the `sol_log_` among so many first calls in `log` */
+    Bytes *log;
 } RecEnv;
 
 typedef struct RecBufs {
@@ -1403,6 +1507,58 @@ static const uint8_t *take_blob(const uint8_t **p, uint64_t *n) {
     return b;
 }
 
+/* How many of r1..r5 a system call reads. All five where it is not listed. */
+static unsigned arity(uint32_t hash) {
+    static const struct { const char *name; unsigned n; } known[] = {
+        { "sol_log_compute_units_", 0 }, { "sol_get_stack_height", 0 }, { "sol_remaining_compute_units", 0 },
+        { "sol_log_pubkey", 1 }, { "sol_get_clock_sysvar", 1 }, { "sol_get_rent_sysvar", 1 }, { "sol_get_epoch_schedule_sysvar", 1 },
+        { "sol_get_last_restart_slot", 1 }, { "sol_log_", 2 }, { "sol_log_data", 2 }, { "sol_set_return_data", 2 }, { "sol_alloc_free_", 2 },
+        { "sol_memcpy_", 3 }, { "sol_memmove_", 3 }, { "sol_memset_", 3 }, { "sol_sha256", 3 }, { "sol_keccak256", 3 }, { "sol_blake3", 3 },
+        { "sol_get_return_data", 3 }, { "sol_memcmp_", 4 }, { "sol_get_sysvar", 4 }, { "sol_create_program_address", 4 },
+    };
+    enum { N = sizeof(known) / sizeof(known[0]) };
+    static uint32_t hashes[N];
+    if (!hashes[0]) for (unsigned i = 0; i < N; i++) hashes[i] = murmur3_32((const uint8_t *)known[i].name, strlen(known[i].name));
+    for (unsigned i = 0; i < N; i++) if (hashes[i] == hash) return known[i].n;
+    return 5U;
+}
+
+/* System calls a residual may leave out (TRJITT_SLOT_SPEC_SKIP_SYSCALLS); `sol_log_` in front of the snapshot only. */
+static int may_leave_out(uint32_t hash, int behind_snapshot) {
+    static const char *const names[] = {
+        "sol_log_", "sol_memcpy_", "sol_memmove_", "sol_memset_", "sol_memcmp_", "sol_get_clock_sysvar", "sol_get_rent_sysvar",
+        "sol_get_epoch_schedule_sysvar", "sol_get_last_restart_slot", "sol_create_program_address", "sol_try_find_program_address",
+    };
+    for (size_t i = behind_snapshot ? 1U : 0U; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (murmur3_32((const uint8_t *)names[i], strlen(names[i])) == hash) return 1;
+    }
+    return 0;
+}
+
+static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
+    for (; n >= 8; p += 8, n -= 8) { h = (h ^ rd_u64(p)) * 0x9E3779B97F4A7C15ULL; h ^= h >> 29; }
+    for (; n > 0; p++, n--) h = (h ^ *p) * 0x100000001B3ULL;
+    return h;
+}
+
+/* A digest of the plain memory a copy, a comparison or a log reads. */
+static uint64_t read_digest(TrjittNativeCtx *c) {
+    const uint64_t *a = &c->regs[1];
+    uint64_t at[2] = { 0U, 0U }, n = 0U, h = 1U;
+    switch (c->syscall_id) {
+        case HASH_SOL_MEMCPY: case HASH_SOL_MEMMOVE: at[0] = a[1]; n = a[2]; break;
+        case HASH_SOL_MEMCMP: at[0] = a[0]; at[1] = a[1]; n = a[2]; break;
+        case HASH_SOL_LOG: at[0] = a[0]; n = a[1]; break;
+        case HASH_SOL_LOG_PUBKEY: at[0] = a[0]; n = 32U; break;
+        default: return 0U;
+    }
+    for (int i = 0; i < 2 && at[i] && n; i++) {
+        const uint8_t *p = translate(c, at[i], n, 0);
+        h = p ? mix(h, p, (size_t)n) : h * 31U + 7U;
+    }
+    return h;
+}
+
 static int64_t recorded_cb(TrjittNativeCtx *c) {
     RecEnv *env = (RecEnv *)c->user_data;
     if (c->syscall_id == TRJITT_SYSCALL_BAIL) { env->bailed = 1 + env->invoked; c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 1; }
@@ -1410,7 +1566,9 @@ static int64_t recorded_cb(TrjittNativeCtx *c) {
     if (c->syscall_id == HASH_SOL_INVOKE_C || c->syscall_id == HASH_SOL_INVOKE_RUST) env->invoked = 1;
     if (env->phases) {
         while (env->next < env->call->n_events && (env->call->events[env->next].hash != c->syscall_id ||
-                                                   env->call->events[env->next].seen != c->cu + env->short_by)) env->next++;
+                                                   env->call->events[env->next].seen != c->cu + env->short_by)) {
+            env->left_wrong += (uint32_t)!may_leave_out(env->call->events[env->next++].hash, 1);
+        }
     }
     if (env->next >= env->call->n_events || env->call->events[env->next].hash != c->syscall_id) {
         env->diverged = 1;
@@ -1418,7 +1576,15 @@ static int64_t recorded_cb(TrjittNativeCtx *c) {
         return 1;
     }
     RecEvent *e = &env->call->events[env->next++];
-    if (env->note) e->seen = c->cu;
+    for (unsigned i = 0, n = arity(e->hash), wrong = 0; i < n && !wrong; i++) env->args_wrong += wrong = c->regs[1 + i] != e->args[i];
+    if (env->note) { e->seen = c->cu; e->read = read_digest(c); }
+    else if (e->read != read_digest(c)) env->args_wrong++;
+    if (env->log && env->next <= env->log_calls && e->hash == HASH_SOL_LOG) {
+        const uint8_t *m = translate(c, c->regs[1], c->regs[2], 0);
+        const uint32_t n = m ? (uint32_t)c->regs[2] : 0U;
+        put_bytes(env->log, &n, 4U);
+        put_bytes(env->log, m, n);
+    }
     if (!charge(c, e->cost)) return 1;
     const uint8_t *p = e->edits;
     for (uint64_t i = 0; i < e->n_edits; i++) {
@@ -1434,20 +1600,18 @@ static int64_t recorded_cb(TrjittNativeCtx *c) {
     return 0;
 }
 
-typedef struct RecOut { int64_t rc, cu; uint32_t exit_code; uint64_t r0, halt_pc; uint64_t mem; int diverged; uint64_t ns; int bailed; uint32_t made; } RecOut;   /* ns and what follows are not compared */
+typedef struct RecOut { int64_t rc, cu; uint32_t exit_code; uint64_t r0, halt_pc; uint64_t mem; int diverged; uint64_t ns; int bailed; uint32_t made, args_wrong, left_wrong; uint64_t unmade; } RecOut;   /* ns and what follows are not compared */
 
-static uint64_t mix(uint64_t h, const uint8_t *p, size_t n) {
-    for (; n >= 8; p += 8, n -= 8) { h = (h ^ rd_u64(p)) * 0x9E3779B97F4A7C15ULL; h ^= h >> 29; }
-    for (; n > 0; p++, n--) h = (h ^ *p) * 0x100000001B3ULL;
-    return h;
-}
-
-/* Run call `k` from its own input: at the entry, or from a snapshot, behind its first `first` system calls. */
+/* Run call `k` from its own input: at the entry, or from a snapshot, behind its first `first` system calls. With the
+ * recorded budget a generic run is noted, for the others to be compared with; the messages among its first `log_calls` system calls
+ * go to `log`. A control has another input than the recording. */
+typedef enum { REC_GENERIC, REC_RESIDUAL, REC_PHASED, REC_CONTROL } RecKind;
 static RecOut run_recorded_call(const LoadedProgram *lp, const TrjittHostProgram *prog, RecCall *k,
                                 const uint8_t *input, const uint64_t regs[11], const uint8_t *stack,
-                                const uint8_t *heap, int64_t cu, int64_t budget, uint32_t first, int phases, RecBufs *w) {
+                                const uint8_t *heap, int64_t cu, int64_t budget, uint32_t first, RecKind kind, RecBufs *w,
+                                uint32_t log_calls, Bytes *log) {
     TrjittNativeCtx ctx;
-    RecEnv env = { .call = k, .next = first, .short_by = k->cu - budget, .phases = phases > 0, .note = phases == 0 && first == 0U && budget == k->cu };
+    RecEnv env = { .call = k, .next = first, .short_by = k->cu - budget, .phases = kind == REC_PHASED, .note = kind == REC_GENERIC && budget == k->cu, .log_calls = log_calls, .log = log };
     memset(&ctx, 0, sizeof(ctx));
     memcpy(w->input, input, w->input_len);
     if (stack) memcpy(w->stack, stack, w->stack_len); else memset(w->stack, 0, w->stack_len);
@@ -1469,6 +1633,11 @@ static RecOut run_recorded_call(const LoadedProgram *lp, const TrjittHostProgram
     o.r0 = ctx.exit_code == TRJITT_HOST_EXIT_OK ? ctx.regs[0] : 0U;
     o.mem = mix(mix(mix(1, w->input, w->input_len), w->stack, w->stack_len), w->heap, w->heap_len);
     o.diverged = env.diverged; o.bailed = env.bailed; o.made = env.made;
+    o.args_wrong = env.args_wrong; o.left_wrong = env.left_wrong;
+    /* Behind the last system call: with all its units a run that did not give up has nothing left that had to be made. */
+    if (budget == k->cu && !env.bailed && !env.diverged) {
+        for (uint64_t i = env.next; i < k->n_events; i++) o.unmade += (uint64_t)!(kind == REC_PHASED && may_leave_out(k->events[i].hash, 1));
+    }
     return o;
 }
 
@@ -1485,17 +1654,23 @@ static int same_phased(const RecOut *g, const RecOut *r) {
     return g->rc == r->rc && g->cu == r->cu && g->exit_code == r->exit_code && g->r0 == r->r0 && g->mem == r->mem && g->diverged == r->diverged;
 }
 
+/* The system calls were those of the recording. */
+static int same_calls(const RecOut *o) { return !o->args_wrong && !o->left_wrong && !o->unmade; }
+
+static uint32_t g_prefix_runs, g_phased_runs;     /* residuals behind a snapshot, and with phases, that ran to the end of the call */
+
 static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t extra_flags) {
+    uint64_t len = 0;
+    uint8_t *file = read_entire_file(path, &len);
+    if (!file || len < 8U || memcmp(file, "SENV0001", 8) != 0) fail("%s: not an envelope file", path);
+    else run_recorded_bytes(lp, strrchr(path, '/') ? strrchr(path, '/') + 1 : path, file, len, extra_flags, AS_RECORDED);
+    free(file);
+}
+
+static void run_recorded_bytes(const LoadedProgram *lp, const char *name, const uint8_t *file, uint64_t len, uint32_t extra_flags, int tamper) {
     int failures_before = g_failures;
     const int phases = (extra_flags & TRJITT_SLOT_SPEC_PHASES) != 0U;
     uint32_t bails = 0;
-    uint64_t len = 0;
-    uint8_t *file = read_entire_file(path, &len);
-    if (!file || len < 8U || memcmp(file, "SENV0001", 8) != 0) {
-        fail("%s: not an envelope file", path);
-        free(file);
-        return;
-    }
     const uint8_t *p = file + 8;
     uint64_t regs[11], n;
     for (int i = 0; i < 11; i++) regs[i] = take_u64(&p);
@@ -1518,18 +1693,21 @@ static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t ext
         k->final = take_blob(&p, &n);
         k->cu = (int64_t)take_u64(&p); k->left = (int64_t)take_u64(&p);
         k->r0 = take_u64(&p); k->status = take_u64(&p); k->n_events = take_u64(&p);
-        k->events = (RecEvent *)xcalloc((size_t)(k->n_events + 1U) * sizeof(*k->events));
+        k->events = (RecEvent *)xcalloc((size_t)(k->n_events + 2U) * sizeof(*k->events));
         for (uint64_t e = 0; e < k->n_events; e++) {
             RecEvent *v = &k->events[e];
             v->hash = (uint32_t)take_u64(&p);
-            p += 40;                                   /* argument registers */
+            for (int a = 0; a < 5; a++) v->args[a] = take_u64(&p);
             uint64_t before = take_u64(&p);
             v->cost = before - take_u64(&p);
             v->r0 = take_u64(&p); v->failed = take_u64(&p); v->n_edits = take_u64(&p);
             v->edits = p;
             for (uint64_t d = 0; d < v->n_edits; d++) { p += 8; (void)take_blob(&p, &n); }
         }
+        if (k->n_events && tamper == ARGUMENT_CHANGED && arity(k->events[k->n_events - 1U].hash)) k->events[k->n_events - 1U].args[0] ^= 1U;
+        if (k->n_events && tamper == EVENT_ADDED) { k->events[k->n_events] = k->events[k->n_events - 1U]; k->events[k->n_events++].n_edits = 0U; }
     }
+    if (p != file + len) fail("%s: %" PRIu64 " bytes behind the last call", name, (uint64_t)(file + len - p));
     w.input = (uint8_t *)xmalloc(w.input_len); w.stack = (uint8_t *)xmalloc(w.stack_len);
     w.heap = (uint8_t *)xmalloc(w.heap_len);
     uint8_t *ss = (uint8_t *)xcalloc(w.stack_len), *hs = (uint8_t *)xcalloc(w.heap_len);
@@ -1561,7 +1739,7 @@ static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t ext
         ms = (double)(now_ns() - t0) / 1e6;
     }
     const uint32_t sc_flags = TRJITT_SLOT_SPEC_STD_SYSCALLS | TRJITT_SLOT_SPEC_CALLS_LAND | extra_flags;
-    const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    const RecKind kind = phases ? REC_PHASED : REC_RESIDUAL;
     if (rc != 0) {
         fail("%s: compile or specialize rc=%" PRId64, name, rc);
     } else {
@@ -1570,24 +1748,33 @@ static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t ext
         int64_t skip = info.ok ? (int64_t)info.skipped_steps : 0, least = info.ok ? (int64_t)facts.min_units : 0;
         const uint32_t first = facts.n_skipped_syscalls;
         if (least < skip) fail("%s: min_units %" PRId64 " below skipped_steps", name, least);
-        uint32_t replayed = 0, same = 0;
+        uint32_t replayed = 0, same = 0, ended = 0, logs = 0;
+        if (tamper == LOG_CHANGED && facts.skipped_log_len > 4U) facts.skipped_log[facts.skipped_log_len - 1U] ^= 1U;
         for (uint32_t i = 0; i < n_calls; i++) {
             RecCall *k = &calls[i];
-            RecOut g = run_recorded_call(lp, generic, k, k->input, regs, NULL, NULL, k->cu, k->cu, 0U, 0, &w);
-            replayed += !g.diverged && g.cu == k->left && (g.exit_code == TRJITT_HOST_EXIT_OK) == (k->status == 0U) &&
+            Bytes log = {0};
+            RecOut g = run_recorded_call(lp, generic, k, k->input, regs, NULL, NULL, k->cu, k->cu, 0U, REC_GENERIC, &w, first, &log);
+            uint32_t skipped_wrong = first > k->n_events;
+            for (uint64_t e = 0; e < first && e < k->n_events; e++) skipped_wrong += (uint32_t)!may_leave_out(k->events[e].hash, 0);
+            logs += log.len == facts.skipped_log_len && (!log.len || memcmp(log.p, facts.skipped_log, log.len) == 0) && !skipped_wrong;
+            free(log.p);
+            replayed += !g.diverged && same_calls(&g) && g.cu == k->left && (g.exit_code == TRJITT_HOST_EXIT_OK) == (k->status == 0U) &&
                         (k->status != 0U || (g.r0 == k->r0 && memcmp(w.input, k->final, w.input_len) == 0));
-            RecOut r = run_recorded_call(lp, residual, k, k->input, er, es, eh, k->cu - skip, k->cu, first, phases, &w);
+            RecOut r = run_recorded_call(lp, residual, k, k->input, er, es, eh, k->cu - skip, k->cu, first, kind, &w, 0U, NULL);
             bails += (uint32_t)(r.bailed != 0);
-            same += (uint32_t)(phases ? same_phased(&g, &r) : same_out(&g, &r));
+            ended += (uint32_t)(!r.bailed && r.exit_code == TRJITT_HOST_EXIT_OK);
+            same += (uint32_t)((phases ? same_phased(&g, &r) : same_out(&g, &r)) && (r.bailed || same_calls(&r)));
         }
         if (replayed != n_calls) fail("%s: generic program reproduces %u of %u recorded calls", name, replayed, n_calls);
+        if (logs != n_calls) fail("%s: on %u of %u calls the system calls in front of the snapshot are those left out, with their messages", name, logs, n_calls);
+        if (info.ok && ended && !tamper) { if (phases) g_phased_runs += ended; else g_prefix_runs += ended; }
         if (same != n_calls) fail("%s: residual agrees with the generic program on %u of %u calls", name, same, n_calls);
         int64_t used = calls[0].cu - calls[0].left, step = used / 1500 + 1;
         uint32_t budgets = 0, budgets_ok = 0;
         for (int64_t b = least; b <= used + 1; b = (b < used - 2 && b + step > used - 2) ? used - 2 : (b >= used - 2 ? b + 1 : b + step)) {
-            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, b, b, 0U, 0, &w);
-            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, b - skip, b, first, phases, &w);
-            const int ok = phases ? same_phased(&g, &r) : same_out(&g, &r);
+            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, b, b, 0U, REC_GENERIC, &w, 0U, NULL);
+            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, b - skip, b, first, kind, &w, 0U, NULL);
+            const int ok = (phases ? same_phased(&g, &r) : same_out(&g, &r)) && same_calls(&g) && (r.bailed || same_calls(&r));
             if (!ok && budgets == budgets_ok) {
                 fprintf(stderr, "  %s: first difference at budget %" PRId64 ": exit %u/%u cu %" PRId64 "/%" PRId64 " pc %" PRIu64 "/%" PRIu64 " r0 %" PRIu64 "/%" PRIu64 " memory %s\n",
                         name, b, g.exit_code, r.exit_code, g.cu, r.cu, g.halt_pc, r.halt_pc, g.r0, r.r0, g.mem == r.mem ? "same" : "differs");
@@ -1603,17 +1790,17 @@ static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t ext
             uint8_t *bad = (uint8_t *)xmalloc(w.input_len);
             memcpy(bad, calls[0].input, w.input_len);
             bad[ix] ^= 0x40U;
-            RecOut g = run_recorded_call(lp, generic, &calls[0], bad, regs, NULL, NULL, calls[0].cu, calls[0].cu, 0U, -1, &w);
-            RecOut r = run_recorded_call(lp, residual, &calls[0], bad, er, es, eh, calls[0].cu - skip, calls[0].cu, first, phases, &w);
+            RecOut g = run_recorded_call(lp, generic, &calls[0], bad, regs, NULL, NULL, calls[0].cu, calls[0].cu, 0U, REC_CONTROL, &w, 0U, NULL);
+            RecOut r = run_recorded_call(lp, residual, &calls[0], bad, er, es, eh, calls[0].cu - skip, calls[0].cu, first, kind, &w, 0U, NULL);
             control = phases ? !same_phased(&g, &r) || r.bailed : !same_out(&g, &r);
             free(bad);
         }
         /* Time inside the program, system calls answered from the recording: best of 400, the two in turn. */
         uint64_t best_g = UINT64_MAX, best_r = UINT64_MAX;
         uint32_t made_g = 0, made_r = 0;
-        for (int i = 0; i < 400; i++) {
-            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, calls[0].cu, calls[0].cu, 0U, 0, &w);
-            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, calls[0].cu - skip, calls[0].cu, first, phases, &w);
+        for (int i = 0; i < (tamper ? 0 : 400); i++) {
+            RecOut g = run_recorded_call(lp, generic, &calls[0], calls[0].input, regs, NULL, NULL, calls[0].cu, calls[0].cu, 0U, REC_GENERIC, &w, 0U, NULL);
+            RecOut r = run_recorded_call(lp, residual, &calls[0], calls[0].input, er, es, eh, calls[0].cu - skip, calls[0].cu, first, kind, &w, 0U, NULL);
             if (g.ns < best_g) best_g = g.ns;
             made_g = g.made; made_r = r.made;
             if (r.ns < best_r) best_r = r.ns;
@@ -1622,7 +1809,7 @@ static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t ext
         uint32_t lines = 0;
         for (size_t i = 0; es && i < w.stack_len; i += 64U) for (size_t j = i; j < i + 64U && j < w.stack_len; j++) if (es[j]) { lines++; break; }
         for (size_t i = 0; eh && i < w.heap_len; i += 64U) for (size_t j = i; j < i + 64U && j < w.heap_len; j++) if (eh[j]) { lines++; break; }
-        printf("%s: flags=0x%x ok=%u calls=%u replayed=%u same=%u budgets=%u/%u control=%s cu=%" PRId64 " skipped=%u"
+        if (!tamper) printf("%s: flags=0x%x ok=%u calls=%u replayed=%u same=%u budgets=%u/%u control=%s cu=%" PRId64 " skipped=%u"
                " kept=%u of %u cpi_free=%u callees_known=%u n_callees=%u n_syscalls=%u kept_callx=%u"
                " code=%" PRIu64 "->%" PRIu64 " ms=%.0f min_units=%u skipped_syscalls=%u skipped_log=%u snapshot_lines=%u bails=%u made=%u->%u ns=%" PRIu64 "->%" PRIu64 "\n",
                name, (unsigned)sc_flags, info.ok, n_calls, replayed, same, budgets_ok, budgets,
@@ -1631,11 +1818,17 @@ static void run_recorded(const LoadedProgram *lp, const char *path, uint32_t ext
                facts.kept_indirect_calls, trjitt_host_code_len(generic), trjitt_host_code_len(residual), ms, facts.min_units,
                facts.n_skipped_syscalls, facts.skipped_log_len, lines, bails, made_g, made_r, best_g, best_r);
     }
-    if (g_failures != failures_before) printf("%s: FAIL\n", name);
+    if (g_failures != failures_before && !g_quiet) printf("%s: FAIL\n", name);
     trjitt_host_free(generic);
     trjitt_host_free(residual);
     for (uint32_t i = 0; i < n_calls; i++) free(calls[i].events);
-    free(calls); free(sv); free(ss); free(hs); free(w.input); free(w.stack); free(w.heap); free(file);
+    free(calls); free(sv); free(ss); free(hs); free(w.input); free(w.stack); free(w.heap);
+}
+
+/* Recordings prove something only when residuals get through them. */
+static void check_recorded_runs(void) {
+    printf("recorded calls ended behind a snapshot: %u; with phases: %u\n", g_prefix_runs, g_phased_runs);
+    if (!g_prefix_runs || !g_phased_runs) fail("no residual of one kind ran a recorded call to its end");
 }
 
 int main(int argc, char **argv) {
@@ -1652,6 +1845,7 @@ int main(int argc, char **argv) {
                 run_recorded(&lp, argv[i], TRJITT_SLOT_SPEC_SKIP_SYSCALLS);
                 run_recorded(&lp, argv[i], TRJITT_SLOT_SPEC_SKIP_SYSCALLS | TRJITT_SLOT_SPEC_PHASES);
             }
+            check_recorded_runs();
             free_program(&lp);
         }
         free(elf);
@@ -1673,6 +1867,8 @@ int main(int argc, char **argv) {
                  "corpus/mainnet/spl_token_2022.so", 1, 1);
     run_envelope("spl_token_2022.so/TransferChecked (plain mint)",
                  "corpus/mainnet/spl_token_2022.so", 1, 0);
+
+    check_recorded_runs();
 
     /* Direct-mapped `ext_regions` conformance: `spl_token.so/TransferChecked` with flat `input`
      * completely empty (`input_len = 0`), accounts mapped as 8 non-contiguous subregions separated

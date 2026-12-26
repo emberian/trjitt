@@ -31,14 +31,15 @@ static void sys(uint64_t r[11]) {
 }
 static int64_t callback(TrjittNativeCtx *s) { sys(s->regs); return 0; }
 
-struct end { int code; uint64_t r[11], cu; uint8_t stack[DEPTH * FRAME]; };
+struct end { int code; uint64_t r[11], cu, pc; uint8_t stack[DEPTH * FRAME]; };   /* code: a TRJITT_HOST_EXIT_*, or -1 when the run leaves the text */
 
 static int interpret(unsigned version, uint64_t cu, struct end *e) {
     struct { uint64_t r[5]; unsigned pc; } f[DEPTH]; unsigned d = 0, pc = 0; uint64_t *r = e->r;
     memset(e, 0, sizeof *e); r[10] = STACK + FRAME;
     for (int i = 1; i < 10; i++) r[i] = mix(i);
     for (;;) {
-        if (!cu) { e->code = 1; break; }
+        e->pc = pc;
+        if (!cu) { e->code = TRJITT_HOST_EXIT_OOC; break; }
         if (pc >= n) { e->code = -1; break; }
         const uint8_t *p = text + 8 * pc; const unsigned a = p[1] & 15, b = p[1] >> 4; int16_t off; int32_t imm; memcpy(&off, p + 2, 2); memcpy(&imm, p + 4, 4);
         cu--; pc++;
@@ -58,11 +59,11 @@ static int interpret(unsigned version, uint64_t cu, struct end *e) {
             if (b == 0) { sys(r); break; } /* fall through */
         case 0x8d: {
             unsigned t = pc + imm;
-            if (d + 1 >= DEPTH) { e->code = 4; goto out; }
+            if (d + 1 >= DEPTH) { e->code = TRJITT_HOST_EXIT_CALL_DEPTH; goto out; }
             if (p[0] == 0x8d) t = (unsigned)((r[version >= 3 ? a : (unsigned)imm] - TEXT) / 8);
             memcpy(f[d].r, r + 6, 40); f[d++].pc = pc; r[10] += FRAME; pc = t; break;
         }
-        case 0x95: if (!d) { e->code = 0; goto out; } d--; memcpy(r + 6, f[d].r, 40); pc = f[d].pc; break;
+        case 0x95: if (!d) { e->code = TRJITT_HOST_EXIT_OK; goto out; } d--; memcpy(r + 6, f[d].r, 40); pc = f[d].pc; break;
         default: fprintf(stderr, "opcode %02x\n", p[0]); exit(2);
         }
     }
@@ -107,7 +108,28 @@ static void generate(unsigned version, int callx) {
     }
 }
 
+/* The run ended as the interpreter's did: the same kind of end at the same place, units, stack, and r0 where it ended well. */
+static int same_end(const struct end *want, int64_t rc, const TrjittNativeCtx *s, const uint8_t *stack) {
+    return rc >= 0 && rc == (int64_t)s->exit_code && s->exit_code == (uint32_t)want->code && s->cu == (int64_t)want->cu &&
+           s->halt_pc == want->pc && (want->code != TRJITT_HOST_EXIT_OK || s->regs[0] == want->r[0]) &&
+           !memcmp(stack, want->stack, sizeof want->stack);
+}
+
+/* `same_end` tells each part of an end from the others: above all, one failure from another. */
+static int check_same_end(void) {
+    static struct end want; static uint8_t stack[DEPTH * FRAME];
+    want.code = TRJITT_HOST_EXIT_OOC; want.pc = 7;
+    TrjittNativeCtx s = {.exit_code = TRJITT_HOST_EXIT_OOC, .halt_pc = 7};
+    int ok = same_end(&want, 1, &s, stack) && !same_end(&want, -10, &s, stack) && !same_end(&want, 0, &s, stack);
+    s.exit_code = TRJITT_HOST_EXIT_CALL_DEPTH; ok = ok && !same_end(&want, 4, &s, stack); s.exit_code = TRJITT_HOST_EXIT_OOC;
+    s.halt_pc = 8; ok = ok && !same_end(&want, 1, &s, stack); s.halt_pc = 7;
+    s.cu = 1; ok = ok && !same_end(&want, 1, &s, stack); s.cu = 0;
+    stack[sizeof stack - 1] = 1; ok = ok && !same_end(&want, 1, &s, stack); stack[sizeof stack - 1] = 0;
+    want.code = 0; s.exit_code = 0; s.regs[0] = 1; return ok && !same_end(&want, 0, &s, stack);
+}
+
 int main(int argc, char **argv) {
+    if (!check_same_end()) { fprintf(stderr, "callee saves: the comparison misses a difference\n"); return 1; }
     const unsigned programs = argc > 1 ? (unsigned)atoi(argv[1]) : 400, seed = argc > 2 ? (unsigned)atoi(argv[2]) : 1;
     static const uint32_t modes[] = {0, TRJITT_HOST_FLAG_QUICK, TRJITT_HOST_FLAG_LAZY};
 #if defined(__x86_64__)
@@ -115,34 +137,40 @@ int main(int argc, char **argv) {
 #else
     const int lazy = 0;
 #endif
-    static struct end want; static uint8_t stack[DEPTH * FRAME]; unsigned refused = 0, runs = 0, ends[8] = {0}, bad = 0, wrong[3] = {0};
+    static struct end want[3]; static uint8_t stack[DEPTH * FRAME]; unsigned refused = 0, runs = 0, left = 0, ends[3][8] = {{0}}, bad = 0, wrong[3] = {0};
     for (unsigned i = 0; i < programs; i++) {
         const unsigned version = i & 1 ? 3 : 0; rng = mix(seed * 100003u + i) | 1;
         generate(version, i & 2);
+        uint64_t units[3]; for (int c = 0; c < 3; c++) { units[c] = c == 0 ? 20000 : 1 + rnd(400); interpret(version, units[c], &want[c]); }   /* the same for every mode */
         /* LAZY reads a v0 call without a registry as a syscall, the others as a relative call. */
         for (unsigned m = 0; m < (lazy && version >= 3 ? 3u : 2u); m++) {
             TrjittHostConfig cfg = {.text_vaddr = TEXT, .max_call_depth = DEPTH, .stack_frame_size = FRAME, .flags = modes[m]};
             TrjittHostProgram *p; const int64_t rc = trjitt_host_compile_with_config(text, 8 * n, 0, version, &cfg, &p);
             if (rc) { if (refused++ < 3) fprintf(stderr, "program %u version %u mode %u refused: %" PRId64 "\n", i, version, modes[m], rc); continue; }
             for (int c = 0; c < 3; c++) {
-                const uint64_t cu = c == 0 ? 20000 : 1 + rnd(400);
-                interpret(version, cu, &want);
+                const uint64_t cu = units[c]; const struct end *w = &want[c];
+                if (w->code < 0) { left++; continue; }              /* the interpreter has no answer: nothing to compare */
                 TrjittNativeCtx s = {.cu = (int64_t)cu, .syscall_trampoline = callback, .stack_ptr = stack, .stack_len = sizeof stack, .stack_wptr = stack, .stack_wlen = sizeof stack};
                 memset(stack, 0, sizeof stack); for (int k = 1; k < 10; k++) s.regs[k] = mix(k);
                 s.regs[10] = STACK + FRAME;
-                trjitt_host_exec(p, &s); runs++;
-                const int e = want.code; if (e < 0) continue;
-                ends[e]++;
-                int ok = (e == 0) == (s.exit_code == 0) && s.cu == (int64_t)want.cu && !memcmp(stack, want.stack, sizeof stack);
-                if (e == 0) ok = ok && s.regs[0] == want.r[0];
+                const int64_t ran = trjitt_host_exec(p, &s); runs++;
+                ends[m][w->code]++;
+                const int ok = same_end(w, ran, &s, stack);
                 if (!ok) wrong[m]++;
-                if (!ok && bad++ < 5) fprintf(stderr, "program %u version %u mode %u cu %" PRIu64 ": exit %d/%d cu %" PRId64 "/%" PRIu64 " r0 %" PRIx64 "/%" PRIx64 "\n",
-                    i, version, modes[m], cu, (int)s.exit_code, e, (int64_t)s.cu, want.cu, s.regs[0], want.r[0]);
+                if (!ok && bad++ < 5) fprintf(stderr, "program %u version %u mode %u cu %" PRIu64 ": returned %" PRId64 ", exit %d/%d at %" PRIu64 "/%" PRIu64 " cu %" PRId64 "/%" PRIu64 " r0 %" PRIx64 "/%" PRIx64 "\n",
+                    i, version, modes[m], cu, ran, (int)s.exit_code, w->code, s.halt_pc, w->pc, (int64_t)s.cu, w->cu, s.regs[0], w->r[0]);
             }
             trjitt_host_free(p);
         }
     }
     if (bad) fprintf(stderr, "wrong by mode: %u %u %u\n", wrong[0], wrong[1], wrong[2]);
-    printf("callee saves: %u runs, %u wrong; ended ok %u, out of units %u, too deep %u; %u images refused\n", runs, bad, ends[0], ends[1], ends[4], refused);
-    return bad || refused || !ends[0] || !ends[1];
+    unsigned sum[8] = {0}, unseen = 0;
+    static const unsigned need[] = {TRJITT_HOST_EXIT_OK, TRJITT_HOST_EXIT_OOC, TRJITT_HOST_EXIT_CALL_DEPTH};
+    for (unsigned m = 0; m < (lazy ? 3u : 2u); m++) for (unsigned k = 0; k < 3; k++) {
+        sum[need[k]] += ends[m][need[k]];
+        if (!ends[m][need[k]] && programs >= 100) { fprintf(stderr, "mode %u never ended with %u\n", modes[m], need[k]); unseen++; }
+    }
+    printf("callee saves: %u runs, %u wrong; ended ok %u, out of units %u, too deep %u; %u left the text, %u images refused\n",
+           runs, bad, sum[TRJITT_HOST_EXIT_OK], sum[TRJITT_HOST_EXIT_OOC], sum[TRJITT_HOST_EXIT_CALL_DEPTH], left, refused);
+    return bad || refused || unseen || !runs;
 }

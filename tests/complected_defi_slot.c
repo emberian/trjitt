@@ -1209,6 +1209,95 @@ static void build_u128_probe_prog(SbpfAsm *a) {
     emit_i(a, OP_EXIT, 0, 0, 0, 0);
 }
 
+/* The first difference between two results of one transaction, or NULL: error, units, and all of every requested account. */
+static const char *sim_result_differs(const TrjittSimResult *want, const TrjittSimResult *got) {
+    if (got->err.kind != want->err.kind) return "error";
+    if (want->err.kind >= 10U && got->err.ix_index != want->err.ix_index) return "instruction of the error";
+    if (want->err.kind == TRJITT_SIM_IX_ERR_CUSTOM && got->err.custom_code != want->err.custom_code) return "custom error";
+    if (got->units_consumed != want->units_consumed) return "units";
+    if (got->fee_lamports != want->fee_lamports) return "fee";
+    if (got->post_account_count != want->post_account_count) return "number of accounts";
+    for (uint32_t a = 0U; a < want->post_account_count; a++) {
+        const TrjittSimAccountPost *w = &want->post_accounts[a], *g = &got->post_accounts[a];
+        if (memcmp(g->pubkey, w->pubkey, 32U) != 0) return "account address";
+        if (g->exists != w->exists || g->executable != w->executable) return "account flags";
+        if (memcmp(g->owner, w->owner, 32U) != 0) return "account owner";
+        if (g->lamports != w->lamports) return "lamports";
+        if (g->rent_epoch != w->rent_epoch) return "rent epoch";
+        if (g->data_len != w->data_len) return "data length";
+        if (w->data_len != 0ULL && memcmp(g->data, w->data, (size_t)w->data_len) != 0) return "data";
+    }
+    return NULL;
+}
+
+/* `sim_result_differs` sees a change of any one field in any one account of `want`, which must have accounts with data. */
+static int check_sim_result_differs(const TrjittSimResult *want) {
+    static TrjittSimResult got;
+    TrjittSimAccountPost post[8];
+    uint32_t missed = 0U, with_data = 0U;
+    assert(want->post_account_count > 0U && want->post_account_count <= 8U);
+    for (uint32_t a = 0U; a < want->post_account_count; a++) {
+        for (int field = 0; field < 11; field++) {
+            memcpy(&got, want, sizeof(got));
+            memcpy(post, want->post_accounts, want->post_account_count * sizeof(*post));
+            got.post_accounts = post;
+            uint8_t *data = NULL;
+            int same = 0;
+            switch (field) {
+            case 0: same = 1; break;
+            case 1: got.err.kind++; break;
+            case 2: got.units_consumed++; break;
+            case 3: got.post_account_count--; break;
+            case 4: post[a].pubkey[31] ^= 1U; break;
+            case 5: post[a].exists ^= 1U; break;
+            case 6: post[a].executable ^= 1U; break;
+            case 7: post[a].owner[0] ^= 1U; break;
+            case 8: post[a].lamports++; break;
+            case 9: post[a].data_len++; break;
+            default:
+                same = post[a].data_len == 0ULL;
+                if (same) break;
+                with_data++;
+                data = (uint8_t *)malloc((size_t)post[a].data_len);
+                assert(data != NULL);
+                memcpy(data, post[a].data, (size_t)post[a].data_len);
+                data[post[a].data_len - 1ULL] ^= 1U;
+                post[a].data = data;
+                break;
+            }
+            missed += (uint32_t)((sim_result_differs(want, &got) == NULL) != same);
+            free(data);
+        }
+    }
+    return missed == 0U && with_data != 0U;
+}
+
+/* Stack and heap of one engine: nobody else's bytes, and the same ones at the start of every call. The programs here use few frames
+ * and no heap; `scratch_differs` looks at everything a call can have reached, `scratch_clean` behind the last call at the rest. */
+enum { SCRATCH_STACK = 262144, SCRATCH_HEAP = 32768, SCRATCH_USED = 4 * 4096 };
+typedef struct { uint8_t *stack, *heap; } Scratch;
+static Scratch scratch_new(void) {
+    Scratch s = { (uint8_t *)calloc(1U, SCRATCH_STACK), (uint8_t *)calloc(1U, SCRATCH_HEAP) };
+    assert(s.stack != NULL && s.heap != NULL);
+    return s;
+}
+static void scratch_free(Scratch *s) { free(s->stack); free(s->heap); s->stack = s->heap = NULL; }
+static void scratch_reset(Scratch *s, TrjittNativeCtx *c) {
+    memset(s->stack, 0, SCRATCH_USED);
+    c->stack_ptr = c->stack_wptr = s->stack; c->stack_len = c->stack_wlen = SCRATCH_STACK;
+    c->heap_ptr  = c->heap_wptr  = s->heap;  c->heap_len  = c->heap_wlen  = SCRATCH_HEAP;
+}
+static int scratch_differs(const Scratch *a, const Scratch *b) { return memcmp(a->stack, b->stack, SCRATCH_USED) != 0; }
+static int scratch_clean(const Scratch *s) {
+    for (size_t i = SCRATCH_USED; i < SCRATCH_STACK; i++) if (s->stack[i] != 0U) return 0;
+    for (size_t i = 0U; i < SCRATCH_HEAP; i++) if (s->heap[i] != 0U) return 0;
+    return 1;
+}
+static int stack_was_used(const Scratch *s) {
+    for (size_t i = 0U; i < SCRATCH_USED; i++) if (s->stack[i] != 0U) return 1;
+    return 0;
+}
+
 /* ============================================================================
  * Slot State Ledger & Byte-for-Byte Parity Checker
  * ============================================================================ */
@@ -2205,13 +2294,22 @@ int main(int argc, char **argv) {
             subcall_trace_ns += mono_ns() - t0;
             assert(held == 1);
 
-            if (pout.err.kind != sr_ref.err.kind || pout.units_consumed != sr_ref.units_consumed ||
-                sr_q.units_consumed != sr_ref.units_consumed || sr_f.units_consumed != sr_ref.units_consumed ||
-                memcmp(s_buf, sr_ref.post_accounts[1].data, TOKEN_BYTES) != 0 ||
-                memcmp(d_buf, sr_ref.post_accounts[2].data, TOKEN_BYTES) != 0 ||
-                memcmp(sr_q.post_accounts[1].data, sr_ref.post_accounts[1].data, TOKEN_BYTES) != 0 ||
-                memcmp(sr_f.post_accounts[2].data, sr_ref.post_accounts[2].data, TOKEN_BYTES) != 0) {
-                fprintf(stderr, "FAIL [SubCall]: call %u parity mismatch\n", c);
+            assert(sr_ref.err.kind == TRJITT_SIM_OK && sr_ref.post_account_count == 3U &&
+                   sr_ref.post_accounts[1].data_len == TOKEN_BYTES && sr_ref.post_accounts[2].data_len == TOKEN_BYTES);
+            if (c == 0U && !check_sim_result_differs(&sr_ref)) {
+                fprintf(stderr, "FAIL [SubCall]: the comparison of results misses a difference\n");
+                total_diffs++;
+            }
+            const char *const dq = sim_result_differs(&sr_ref, &sr_q), *const df = sim_result_differs(&sr_ref, &sr_f);
+            const char *dt = NULL;
+            if (pout.err.kind != sr_ref.err.kind) dt = "error";
+            else if (pout.units_consumed != sr_ref.units_consumed) dt = "units";
+            else if (lams[0] != sr_ref.post_accounts[0].lamports || lams[1] != sr_ref.post_accounts[1].lamports ||
+                     lams[2] != sr_ref.post_accounts[2].lamports) dt = "lamports";
+            else if (memcmp(s_buf, sr_ref.post_accounts[1].data, TOKEN_BYTES) != 0) dt = "source data";
+            else if (memcmp(d_buf, sr_ref.post_accounts[2].data, TOKEN_BYTES) != 0) dt = "destination data";
+            if (dq != NULL || df != NULL || dt != NULL) {
+                fprintf(stderr, "FAIL [SubCall]: call %u differs: Quick %s, Full %s, path %s\n", c, dq ? dq : "-", df ? df : "-", dt ? dt : "-");
                 total_diffs++;
             }
             trjitt_sim_result_clear(&sr_ref);
@@ -2365,9 +2463,7 @@ int main(int argc, char **argv) {
                                            dlmm_prog.pc_cut, 3U, &cfg_f, &dlmm_cut) == 0);
     uint64_t dlmm_cut_comp_ns = mono_ns() - t_dlmm_hc0;
 
-    uint8_t *d_stack = (uint8_t *)calloc(1U, 262144U);
-    uint8_t *d_heap  = (uint8_t *)calloc(1U, 32768U);
-    assert(d_stack && d_heap);
+    Scratch xr = scratch_new(), xq = scratch_new(), xf = scratch_new(), xh = scratch_new();
 
     uint8_t dlmm_init[N_DLMM_POOLS][DLMM_BYTES];
     uint8_t dlmm_ref [N_DLMM_POOLS][DLMM_BYTES];
@@ -2409,9 +2505,8 @@ int main(int argc, char **argv) {
         cr.regs[1]  = 0x400000000ULL;
         cr.regs[10] = 0x200001000ULL;
         cr.cu       = 200000LL;
-        cr.stack_ptr = cr.stack_wptr = d_stack; cr.stack_len = cr.stack_wlen = 262144U;
-        cr.heap_ptr  = cr.heap_wptr  = d_heap;  cr.heap_len  = cr.heap_wlen  = 32768U;
         cq = cf = ch = cr;
+        scratch_reset(&xr, &cr); scratch_reset(&xq, &cq); scratch_reset(&xf, &cf); scratch_reset(&xh, &ch);
 
         cr.input_ptr = cr.input_wptr = dlmm_ref [pool_id]; cr.input_len = cr.input_wlen = DLMM_BYTES;
         cq.input_ptr = cq.input_wptr = dlmm_qmem[pool_id]; cq.input_len = cq.input_wlen = DLMM_BYTES;
@@ -2442,6 +2537,7 @@ int main(int argc, char **argv) {
         if (cq.exit_code != cr.exit_code || cf.exit_code != cr.exit_code || ch.exit_code != cr.exit_code ||
             cq.regs[0] != cr.regs[0] || cf.regs[0] != cr.regs[0] || ch.regs[0] != cr.regs[0] ||
             cq.cu != cr.cu || cf.cu != cr.cu || ch.cu != cr.cu ||
+            scratch_differs(&xr, &xq) || scratch_differs(&xr, &xf) || scratch_differs(&xr, &xh) ||
             memcmp(dlmm_qmem[pool_id], dlmm_ref[pool_id], DLMM_BYTES) != 0 ||
             memcmp(dlmm_fmem[pool_id], dlmm_ref[pool_id], DLMM_BYTES) != 0 ||
             memcmp(dlmm_hmem[pool_id], dlmm_ref[pool_id], DLMM_BYTES) != 0) {
@@ -2465,6 +2561,7 @@ int main(int argc, char **argv) {
     uint64_t probe_f_comp_ns = mono_ns() - t_pfc0;
 
     uint64_t probe_interp_ns = 0ULL, probe_quick_ns = 0ULL, probe_full_ns = 0ULL;
+    uint32_t probe_stores = 0U;
     for (uint32_t i = 0U; i < W.n_probes; i++) {
         const LedgerAcct *pool_acc = ledger_find_const(&ref_ledger, W.pools[i & (N_POOLS - 1U)].b);
         assert(pool_acc != NULL);
@@ -2488,9 +2585,8 @@ int main(int argc, char **argv) {
         cr.regs[1]  = 0x400000000ULL;
         cr.regs[10] = 0x200001000ULL;
         cr.cu       = 50000LL;
-        cr.stack_ptr = cr.stack_wptr = d_stack; cr.stack_len = cr.stack_wlen = 262144U;
-        cr.heap_ptr  = cr.heap_wptr  = d_heap;  cr.heap_len  = cr.heap_wlen  = 32768U;
         cq = cf = cr;
+        scratch_reset(&xr, &cr); scratch_reset(&xq, &cq); scratch_reset(&xf, &cf);
 
         cr.input_ptr = cr.input_wptr = pr_in; cr.input_len = cr.input_wlen = PROBE_BYTES;
         cq.input_ptr = cq.input_wptr = pq_in; cq.input_len = cq.input_wlen = PROBE_BYTES;
@@ -2513,11 +2609,17 @@ int main(int argc, char **argv) {
             cq.regs[0] != cr.regs[0] || cf.regs[0] != cr.regs[0] ||
             cq.regs[1] != cr.regs[1] || cf.regs[1] != cr.regs[1] ||
             cq.cu != cr.cu || cf.cu != cr.cu ||
+            scratch_differs(&xr, &xq) || scratch_differs(&xr, &xf) ||
             memcmp(pq_in, pr_in, PROBE_BYTES) != 0 ||
             memcmp(pf_in, pr_in, PROBE_BYTES) != 0) {
             fprintf(stderr, "FAIL [u128 Probe]: probe %u r0:r1/cu/mem mismatch\n", i);
             total_diffs++;
         }
+        probe_stores += (uint32_t)stack_was_used(&xr);
+    }
+    if (probe_stores != W.n_probes || !scratch_clean(&xr) || !scratch_clean(&xq) || !scratch_clean(&xf) || !scratch_clean(&xh)) {
+        fprintf(stderr, "FAIL [scratch]: %u of %u probes stored to the stack, or something wrote behind its frames\n", probe_stores, W.n_probes);
+        total_diffs++;
     }
 
     /* Fast-Miss Pre-Guard Rejection Benchmark (`< 1 us` zero-copy miss!) */
@@ -2673,8 +2775,10 @@ int main(int argc, char **argv) {
            total_slot_calls, trace_hits + W.n_subcalls, fast_miss_ns_per_call, total_diffs);
 
     /* Cleanup */
-    free(d_heap);
-    free(d_stack);
+    scratch_free(&xh);
+    scratch_free(&xf);
+    scratch_free(&xq);
+    scratch_free(&xr);
     trjitt_host_free(probe_f);
     trjitt_host_free(probe_q);
     trjitt_host_free(dlmm_cut);

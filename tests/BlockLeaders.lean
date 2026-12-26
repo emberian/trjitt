@@ -5,7 +5,8 @@ import Trjitt.ElfReloc
 
 /-!
 Where the compiler starts blocks, for `tests/block_profile_icache.c`: `lean --run tests/BlockLeaders.lean OUT [ELF...]`.
-Small programs around every opcode in every version, with a function registry and without, and the given programs. Each that the
+Small programs around every opcode in every version, with a function registry and without, and the given programs. The byte swaps
+take 16, 32 or 64 as their immediate and are refused with any other; every other opcode is given 2. Each that the
 frontend accepts is written as 32-bit words: version, entry, functions, slots, (key, slot) of each function, text, one bit a slot.
 -/
 open Trjitt Sbpf Trjitt.Ir.FastFrontend
@@ -40,9 +41,10 @@ def main (args : List String) : IO UInt32 := do
       for regs in ([0x00, 0x10, 0x01] : List UInt8) do
         for off in ([0, 2] : List UInt16) do
           for funcs in ([[], [(2, 5), (0x71e3cf81, 0)]] : List (List (UInt32 × UInt32))) do
-            let text := nop ++ insn op.toUInt8 regs off 2 ++ (if op = 0x18 then insn 0 0 0 0 else nop) ++ nop ++ nop ++ nop ++ nop ++ insn (if ver = 3 then 0x9d else 0x95) 0 0 0
-            for last in [text, text.take 56 ++ insn 0x95 0 0 0] do
-              if let some b' := record b ver funcs ⟨last.toArray⟩ 0 0x100000000 then b := b'; n := n + 1; break
+            for imm in (if op = 0xd4 || op = 0xdc then [16, 32, 64] else [2] : List UInt32) do
+             let text := nop ++ insn op.toUInt8 regs off imm ++ (if op = 0x18 then insn 0 0 0 0 else nop) ++ nop ++ nop ++ nop ++ nop ++ insn (if ver = 3 then 0x9d else 0x95) 0 0 0
+             for last in [text, text.take 56 ++ insn 0x95 0 0 0] do
+               if let some b' := record b ver funcs ⟨last.toArray⟩ 0 0x100000000 then b := b'; n := n + 1; break
   IO.println s!"{n} small programs"
   for f in elfs do
     match Trjitt.ElfReloc.loadRelocatedElf (← IO.FS.readBinFile f) with

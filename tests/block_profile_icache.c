@@ -4,7 +4,8 @@
  * 1. The block starts of `trjitt_profile_program` are those of the compiler, for every opcode in every version and for whole programs.
  * 2. A chain of checks that are not taken, each over an error block: the way through is one stretch, and nothing of it is missing.
  * 3. Made-up runs of the programs in the file, noted as an interpreter notes them (behind every jump, call and return, taken or
- *    not): every block entered is in the order, and other runs touch no more lines than in program order. Sizes are modelled. */
+ *    not): every block entered is in the order, and other runs touch no more lines than in program order. Sizes are modelled.
+ * The file must hold a small program for every opcode the verifier accepts, by version, and every whole program must be walked. */
 #include "../ffi/block_profile.c"
 
 #include <stdio.h>
@@ -79,14 +80,15 @@ static Cost cost(const Prog *g, const uint32_t *order, uint32_t cnt, const uint3
     return (Cost){ (double)lines / RUNS, (double)jumps / RUNS };
 }
 
-static void runs_of(const Prog *g) {
+/* Returns 0 when the program has too few places where a run can begin. */
+static int runs_of(const Prog *g) {
     uint32_t *blocks = malloc(4U * MAX), *noted = malloc(4U * MAX), *order = malloc(4U * ((size_t)g->slots + 1U)), from[KINDS], k = 0, m, s = g->seed; CHECK(blocks && noted && order);
     for (uint32_t tries = 0; k < KINDS && tries < 5000U; tries++) { /* where calls go to and a run is long */
         uint32_t f = rnd(&s) % g->slots; const uint8_t *w = g->text + 8U * (size_t)f; int32_t imm; memcpy(&imm, w + 4, 4U);
         if (w[0] != 0x85U || w[1] >> 4 != 1U || !g->next[f + 1U]) continue;
         if (walk(g, f + 1U + (uint32_t)imm, g->seed, blocks, MAX, noted, &m) > 200U || tries > 4000U) from[k++] = f + 1U + (uint32_t)imm;
     }
-    if (k < KINDS) { free(blocks); free(noted); free(order); return; }
+    if (k < KINDS) { free(blocks); free(noted); free(order); return 0; }
     TrjittBlockProfile *p = trjitt_profile_new(); CHECK(p && !trjitt_profile_program(p, g->text, 8ULL * g->slots, g->ver, NULL, 0));
     uint8_t *in = calloc(g->slots, 1U); CHECK(in);
     for (uint32_t r = 1; r <= RUNS; r++) {
@@ -101,13 +103,29 @@ static void runs_of(const Prog *g) {
     printf("  %7u slots, %5ld blocks learned: %7.0f lines a run in program order, %7.0f learned (%+.0f%%); %7.0f jumps away, %7.0f\n", g->slots, (long)c, was.lines, is.lines, 100. * (is.lines / was.lines - 1.), was.jumps, is.jumps);
     CHECK(is.lines <= was.lines && is.jumps <= was.jumps);
     trjitt_profile_free(p); free(in); free(blocks); free(noted); free(order);
+    return 1;
+}
+
+/* Opcodes the verifier accepts, by version: a set bit for each. The second word of a lddw is not one. */
+static int legal(uint32_t ver, uint32_t op) {
+    static const uint8_t every[] = { 0x04, 0x14, 0x44, 0x54, 0x64, 0x74, 0xa4, 0xb4, 0xc4, 0x0c, 0x1c, 0x4c, 0x5c, 0x6c, 0x7c, 0xac, 0xbc, 0xcc,
+        0x07, 0x17, 0x47, 0x57, 0x67, 0x77, 0xa7, 0xb7, 0xc7, 0x0f, 0x1f, 0x4f, 0x5f, 0x6f, 0x7f, 0xaf, 0xbf, 0xcf, 0x05, 0x15, 0x25, 0x35, 0x45, 0x55,
+        0x65, 0x75, 0xa5, 0xb5, 0xc5, 0xd5, 0x1d, 0x2d, 0x3d, 0x4d, 0x5d, 0x6d, 0x7d, 0xad, 0xbd, 0xcd, 0xdd, 0xdc, 0x85, 0x8d, 0x95 };
+    static const uint8_t classic[] = { 0x18, 0x24, 0x34, 0x84, 0x94, 0x2c, 0x3c, 0x9c, 0x27, 0x37, 0x87, 0x97, 0x2f, 0x3f, 0x9f, 0xd4,
+        0x61, 0x69, 0x71, 0x79, 0x62, 0x6a, 0x72, 0x7a, 0x63, 0x6b, 0x73, 0x7b };                                          /* v0, v1 and v3 */
+    static const uint8_t v2[] = { 0xf7, 0x2c, 0x3c, 0x8c, 0x9c, 0x27, 0x37, 0x87, 0x97, 0x2f, 0x3f, 0x8f, 0x9f, 0x36, 0x46, 0x56, 0x66, 0x76, 0x86, 0x96,
+        0xb6, 0xc6, 0xd6, 0xe6, 0xf6, 0x3e, 0x4e, 0x5e, 0x6e, 0x7e, 0x8e, 0x9e, 0xbe, 0xce, 0xde, 0xee, 0xfe };
+    static const uint8_t v3[] = { 0x16, 0x26, 0x36, 0x46, 0x56, 0x66, 0x76, 0xa6, 0xb6, 0xc6, 0xd6, 0x1e, 0x2e, 0x3e, 0x4e, 0x5e, 0x6e, 0x7e, 0xae, 0xbe,
+        0xce, 0xde };
+    return memchr(every, (int)op, sizeof every) || (ver == 2U ? memchr(v2, (int)op, sizeof v2) : memchr(classic, (int)op, sizeof classic)) ||
+           (ver == 3U && memchr(v3, (int)op, sizeof v3));
 }
 
 int main(int argc, char **argv) {
     untaken_chain();
     CHECK(argc == 2); FILE *h = fopen(argv[1], "rb"); CHECK(h); fseek(h, 0, SEEK_END); const size_t words = (size_t)ftell(h) / 4U; rewind(h);
     uint32_t *f = malloc(4U * words); CHECK(f && fread(f, 4U, words, h) == words); fclose(h);
-    size_t at = 0; uint32_t programs = 0, by[4] = { 0 }, registry = 0;
+    size_t at = 0; uint32_t programs = 0, by[4] = { 0 }, registry = 0, whole = 0, walked = 0, named_only = 0; static uint32_t with[4][256];
     while (at < words) {
         const uint32_t ver = f[at], entry = f[at + 1], funcs = f[at + 2], slots = f[at + 3]; at += 4;
         const uint32_t *reg = f + at; at += 2U * (size_t)funcs; const uint8_t *text = (const uint8_t *)(f + at); at += 2U * (size_t)slots; const uint32_t *leader = f + at; at += (slots + 31U) / 32U; CHECK(at <= words && ver < 4U);
@@ -116,17 +134,27 @@ int main(int argc, char **argv) {
             const int ours = !!(p->at[i] & START), theirs = leader[i / 32U] >> (i % 32U) & 1U; int named = i == 0U || i == entry;
             for (uint32_t j = 0; ver < 3U && j < funcs; j++) named |= reg[2U * j + 1U] == i;
             if (ours != theirs && !named) { fprintf(stderr, "FAIL version %u, %u slots, %u functions, slot 1 is %016llx: slot %u is a start for the %s only\n", ver, slots, funcs, (unsigned long long)*(const uint64_t *)(const void *)(text + 8), i, ours ? "profile" : "compiler"); return 1; }
+            named_only += ours != theirs;
         }
         programs++; by[ver]++; registry += funcs != 0U;
-        if (slots > 1000U) {
+        if (slots <= 1000U) with[ver][text[8]]++;
+        else {
+            whole++;
             Prog g = { .text = text, .ver = ver, .slots = slots, .entry = entry, .next = calloc(slots + 1U, 4U), .at = malloc(4U * (size_t)slots), .seen = malloc(8U * (size_t)slots), .seed = slots }; CHECK(g.next && g.at && g.seen);
             for (uint32_t i = slots, e = slots; i-- > 0U;) if (i == 0U || leader[i / 32U] >> (i % 32U) & 1U) { g.next[i] = e; e = i; }
-            runs_of(&g); free(g.next); free(g.at); free(g.seen);
+            if (runs_of(&g)) walked++; else fprintf(stderr, "version %u, %u slots: too few places where a run can begin\n", ver, slots);
+            free(g.next); free(g.at); free(g.seen);
         }
         trjitt_profile_free(p);
     }
-    CHECK(by[0] && by[1] && by[2] && by[3] && registry);
-    printf("block_profile_icache: ok, starts agree for %u programs (%u, %u, %u, %u by version, %u with a registry)\n", programs, by[0], by[1], by[2], by[3], registry);
+    uint32_t missing = 0, ops = 0;
+    for (uint32_t v = 0; v < 4U; v++) for (uint32_t op = 0; op < 256U; op++) {
+        if (!legal(v, op) != !with[v][op]) { missing++; fprintf(stderr, "FAIL version %u, opcode %02x: %u small programs\n", v, op, with[v][op]); }
+        ops += with[v][op] != 0U;
+    }
+    CHECK(!missing && by[0] && by[1] && by[2] && by[3] && registry);
+    CHECK(whole && walked == whole);
+    printf("block_profile_icache: ok, starts agree for %u programs (%u, %u, %u, %u by version, %u with a registry; %u opcodes; %u starts by name only), %u of %u whole programs walked\n", programs, by[0], by[1], by[2], by[3], registry, ops, named_only, walked, whole);
     free(f);
     return 0;
 }

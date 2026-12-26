@@ -23,14 +23,21 @@ def targets : Array (String × Name × Name × List Name) :=
   let kind := [`Trjitt, `Trjitt.Sbpf, `Trjitt.SvmSyscalls, `Trjitt.Decompile, `Trjitt.Decompile.Kind]
   let slot := ir ++ [`Trjitt.Ir.SlotSpec, `Trjitt.Ir.SlotSpecialize]
   let token := [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.FastLane, `Trjitt.Decompile.SplToken]
+  let skew := [`Trjitt, `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew]
   #[("RegistriesExport", `Trjitt.ExportsProved, `Trjitt.ExportsProved.registries_export, exp),
     ("ImageX", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_x64, exp),
+    ("ImageXEnds", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_x64_ends, exp),
     ("ImageArm", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_arm64, exp),
+    ("ImageArmEnds", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_arm64_ends, exp),
     ("Covered", `Trjitt.Backend.X64PlannedCover, `Trjitt.Backend.X64PlannedCover.covered_of_planned, ir ++ [`Trjitt.Backend.X64PlannedCover]),
+    ("X64MemCallExec", `Trjitt.Backend.X64MemCallExec, `Trjitt.Backend.X64MemCall.memCall_exec, ir ++ [`Trjitt.Backend.X64MemCall]),
     ("ArrangeSpec", `Trjitt.Backend.BlockOrder, `Trjitt.Backend.BlockOrder.arrange_spec, ir ++ [`Trjitt.Backend.BlockOrder]),
     ("FrameAccess", `Trjitt.Ir.FrameBounds, `Trjitt.Ir.frameAccess_in_stack, ir),
+    ("RodataFoldSound", `Trjitt.Ir.RodataFold, `Trjitt.Ir.RodataFold.foldRodata_sound, ir ++ [`Trjitt.Ir.RodataFold]),
     ("GlueCoherent", `Trjitt.OverlapRegionLookup, `Trjitt.OverlapRegionLookup.glue_coherent, ir ++ [`Trjitt.OverlapRegionLookup]),
     ("FullPasses", `Trjitt.Ir.FusedPipeline, `Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_run_eq, ir ++ [`Trjitt.Ir.FusedPipeline]),
+    ("SkewElideTarget", `Trjitt.Ir.SkewElide, `Trjitt.Ir.SkewElide.skewElide_target_sound, exp ++ [`Trjitt.Ir.SkewElide]),
+    ("SkewMeterYield", `Trjitt.Ir.SkewMeter, `Trjitt.Ir.SkewMeter.chord_syscall_yieldObsEq_sound, exp ++ [`Trjitt.Ir.SkewMeter]),
     ("TxRuns", `Trjitt.ExportsTransaction, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text]),
     ("CpiX", `Trjitt.CpiNative, `Trjitt.CpiNative.cpi_image_x64, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative]),
     ("CpiArm", `Trjitt.CpiNative, `Trjitt.CpiNative.cpi_image_arm64, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative]),
@@ -41,12 +48,19 @@ def targets : Array (String × Name × Name × List Name) :=
     ("Shift", `Trjitt.Decompile.ShiftCert, `Trjitt.Decompile.FissionCert.certified_shift, tape),
     ("KeptSound", `Trjitt.Decompile.TapeKept, `Trjitt.Decompile.TapeCode.kept_sound, tape ++ [`Trjitt.Decompile.TapeCode]),
     ("ScriptLies", `Trjitt.Decompile.KindSynth, `Trjitt.Decompile.Kind.script_lies, kind),
+    ("SynthSound", `Trjitt.Decompile.KindSynth, `Trjitt.Decompile.Kind.Synth.sound, kind),
     ("Synthesized", `Trjitt.Decompile.KindWritten, `Trjitt.Decompile.Kind.synthesized_sound, kind),
+    ("HandoverResume", `Trjitt.Decompile.KindHandover, `Trjitt.Decompile.Kind.handover_packed_resume_sound, kind),
+    ("StitchSkew", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.stitchSkew, skew),
+    ("StitchObserves", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.stitchSkew_observesWithin, skew),
     ("KeptKind", `Trjitt.Decompile.KindKept, `Trjitt.Decompile.Kind.kept_kind_sound, kind),
     ("KindUndo", `Trjitt.Decompile.KindUndo, `Trjitt.Decompile.Kind.undo_sound, kind),
     ("KindBuiltin", `Trjitt.Decompile.KindObeys, `Trjitt.Decompile.Kind.builtin_obeys, kind),
     ("SlotSpec", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.specializeProg_sound, slot),
     ("Envelope", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.envelope_confined, slot),
+    ("SparseFastPrefix", `Trjitt.Ir.SlotSpecFast, `Trjitt.Ir.SlotSpecFast.sparseFastPrefix_sound, slot ++ [`Trjitt.Ir.SlotSpecFast]),
+    ("AccountTierTake", `Trjitt.Decompile.EarlyKernelSound, `Trjitt.Decompile.EarlyKernel.accountTier_take_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.EarlyKernel]),
+    ("WaveStateReplay", `Trjitt.Decompile.SkewWaveState, `Trjitt.Decompile.SkewWaveState.waveState_stream_replay_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.EarlyKernel, `Trjitt.Decompile.SkewWaveState]),
     ("SplitFission", `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.PoolFission.split_fission_batch_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.FastLane]),
     ("ClmmKernel", `Trjitt.PoolFissionClmm, `Trjitt.PoolFissionClmm.kernel_sound, [`Trjitt, `Trjitt.PoolFissionClmm, `Trjitt.Decompile.PoolFission]),
     ("Division", `Trjitt.Decompile.Udiv128Host, `Trjitt.Decompile.Udiv128.intrinsicAt_sound, [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.Udiv128]),
@@ -64,9 +78,10 @@ def texChar : Char → String
   | '↔' => "\\ensuremath{\\leftrightarrow}" | '∧' => "\\ensuremath{\\land}" | '∨' => "\\ensuremath{\\lor}" | '¬' => "\\ensuremath{\\neg}"
   | '≠' => "\\ensuremath{\\neq}" | '≤' => "\\ensuremath{\\le}" | '≥' => "\\ensuremath{\\ge}" | '∈' => "\\ensuremath{\\in}" | '×' => "\\ensuremath{\\times}"
   | '∘' => "\\ensuremath{\\circ}" | '⟨' => "\\ensuremath{\\langle}" | '⟩' => "\\ensuremath{\\rangle}" | '·' => "\\ensuremath{\\cdot}" | '∣' => "\\ensuremath{\\mid}"
+  | '⊕' => "\\ensuremath{\\oplus}" | '⊆' => "\\ensuremath{\\subseteq}" | '∩' => "\\ensuremath{\\cap}" | '∪' => "\\ensuremath{\\cup}" | 'ℤ' => "\\ensuremath{\\mathbb{Z}}"
   | 'α' => "\\ensuremath{\\alpha}" | 'β' => "\\ensuremath{\\beta}" | 'γ' => "\\ensuremath{\\gamma}" | 'δ' => "\\ensuremath{\\delta}" | 'Δ' => "\\ensuremath{\\Delta}" | 'τ' => "\\ensuremath{\\tau}"
   | 'ρ' => "\\ensuremath{\\rho}" | 'σ' => "\\ensuremath{\\sigma}" | 'Φ' => "\\ensuremath{\\Phi}" | 'ℕ' => "\\ensuremath{\\mathbb{N}}"
-  | '₀' => "\\ensuremath{{}_0}" | '₁' => "\\ensuremath{{}_1}" | '₂' => "\\ensuremath{{}_2}" | '✝' => ""
+  | '₀' => "\\ensuremath{{}_0}" | '₁' => "\\ensuremath{{}_1}" | '₂' => "\\ensuremath{{}_2}" | '₃' => "\\ensuremath{{}_3}" | '₄' => "\\ensuremath{{}_4}" | '✝' => ""
   | '↑' => "\\ensuremath{\\uparrow}" | '∉' => "\\ensuremath{\\notin}" | '∅' => "\\ensuremath{\\emptyset}" | 'ₓ' => "\\ensuremath{{}_x}"
   | ' ' => "\\ " | '\n' => "\\\\\n"
   | c => String.singleton c

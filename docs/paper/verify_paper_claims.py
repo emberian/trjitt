@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Check the papers against the repositories they describe.
+"""Check the paper against the repositories it describes.
 
     python3 docs/paper/verify_paper_claims.py [CLAIMS ...] [--repo NAME=PATH ...] [--deny FILE] [--no-pdf]
 
-`claims.toml` belongs to main.tex, and `trjitt-emberdancer-preprint.claims.toml` to the earlier Typst preprint; without
-arguments both are checked. Such a file pins one commit per repository and lists what the paper relies on. Everything is
-read from the pinned commits with git, so uncommitted or later work cannot change the outcome. The words of a LaTeX paper
-are compared as plain text: without commands and mathematics signs, and with ` | ` between the cells of a table. The
-script checks that (main.tex is read with its appendix and the words of its figures)
+`claims.toml` belongs to `main.tex` (checked by default when no CLAIMS file is passed). Such a file pins one commit per
+repository and lists what the paper relies on. Everything is read from the pinned commits with git, so uncommitted or later
+work cannot change the outcome. The words of a LaTeX paper are compared as plain text: without commands and mathematics signs,
+and with ` | ` between the cells of a table. The script checks that (main.tex is read with its appendix and the words of its figures)
 
 * decl      every declaration the paper names (`\\decl{...}`, `#decl("...")`) is declared in the stated file, and that its source
             contains the hypotheses and conclusions the paper mentions;

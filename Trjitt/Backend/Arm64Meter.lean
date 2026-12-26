@@ -280,6 +280,36 @@ theorem words_le {ir : PackedIrProg} (small : ir.numSlots < 2^23) (cfg : CfgSumm
   unfold words debitWords
   (repeat' split) <;> omega
 
+/-- On a tested label a positive potential may wrap an input close to
+    INT64_MAX. Remove it before the signed comparison. An untested label
+    only performs modular arithmetic and needs no such adjustment. -/
+def trim (m : At) : Int := if m.test then max m.phi 0 else 0
+
+def trimmed (m : At) : At :=
+  { m with phi := m.phi - trim m, charge := m.charge - trim m }
+
+def emitLive (b : CodeBuf) (m : At) (ooc : UInt32) : CodeBuf :=
+  emit (debit b (trim m)) (trimmed m) ooc
+
+def liveWords (m : At) : Nat := debitWords (trim m) + words (trimmed m)
+
+@[simp] theorem trimmed_paid (m : At) : (trimmed m).paid = m.paid := by
+  simp only [At.paid, trimmed]
+  omega
+
+@[simp] theorem emitLive_size (b : CodeBuf) (m : At) (ooc : UInt32) :
+    (emitLive b m ooc).bytes.size = b.bytes.size + 4 * liveWords m := by
+  simp only [emitLive, emit_size, debit_size, liveWords]
+  omega
+
+theorem live_interior (b : CodeBuf) (m : At) (ooc : UInt32) (ht : m.test = false) (hz : m.charge = 0) :
+    emitLive b m ooc = b := by
+  simp [emitLive, trim, trimmed, emit, debit, ht, hz]
+
+#trjitt_verify_axioms trimmed_paid
+#trjitt_verify_axioms emitLive_size
+#trjitt_verify_axioms live_interior
+
 #trjitt_verify_axioms adequate_built
 #trjitt_verify_axioms costs
 #trjitt_verify_axioms transfer_exact

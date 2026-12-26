@@ -256,6 +256,128 @@ theorem sim_checked {ir : PackedIrProg} {p : MachPlan} (hp : Positive p)
   · simp only [true_and, ← ok.sure_eq]
     exact sim_tested _ ht ooc β (cut_fits hp ha) (by omega) (by omega) hw hz (site ht) ext hs hat
 
+/-- Removing an overflowing positive potential is a modular subtraction.
+    The comparison sees a nonpositive potential and is valid all the way
+    through INT64_MAX. Neither a funded guest nor an ABI range premise
+    is needed at the upper endpoint. -/
+theorem sim_live {ir : PackedIrProg} {p : MachPlan} (hp : Positive p)
+    {a : Nat} (ha : a < p.blocks.size) (ooc : UInt32) (β : Int)
+    (lo : -(2^62 : Int) ≤ st.vm.cu.toInt - β) (hi : st.vm.cu.toInt - β < 2^63)
+    (hw : CodeBufFixupsWf b) (hz : b.bytes.size = 4 * i)
+    (site : let m := (plan ir p)[a]!
+            m.test = true → BranchSite (subs (debit b (trim m)) (cut (trimmed m))) cb offs ooc
+              (i + debitWords (trim m) + (loadWords (cut (trimmed m)) + 1)) j 18)
+    (ext : CodeBufExtends (emitLive b (plan ir p)[a]! ooc) cb)
+    (hs : Skew s st (β - (plan ir p)[a]!.phi))
+    (hat : AtWord base (applyArm64Fixups cb offs) i s) :
+    let m := (plan ir p)[a]!
+    let cu := st.vm.cu.toInt - β
+    ∃ t, Frame s t ∧
+      if m.test = true ∧ cu < m.paid ∧ cu < (scanOf ir (headers p)[a]!).2 then
+        StepN arm64HostMachine (debitWords (trim m) + (loadWords (cut (trimmed m)) + 2)) s t ∧
+        AtWord base (applyArm64Fixups cb offs) j t ∧ Skew t st (β + min m.paid (m.sure : Int))
+      else
+        StepN arm64HostMachine (liveWords m) s t ∧
+        AtWord base (applyArm64Fixups cb offs) (i + liveWords m) t ∧ Skew t st (β + m.paid) := by
+  let m := (plan ir p)[a]!
+  have ok := block_ok ir hp ha
+  have hp' : m.phi.natAbs ≤ 2^20 := ok.phi_bound
+  dsimp only at site ⊢
+  unfold emitLive at ext
+  have ext0 : CodeBufExtends (debit b (trim m)) cb := by
+    unfold emit at ext
+    split at ext
+    · have he := (debit_extends _ _).trans ext
+      rename_i ht
+      have fl := (site ht).fits
+      have he' := (CodeBufExtends.emitFixupWord _ (encodeBcond Cond.lt 0#19) ooc fixupBcond19 fl).trans he
+      unfold subs prepare at he'
+      split at he'
+      · exact (CodeBufExtends.emitArm64Word _ _).trans he'
+      · exact (extends_mov ..).trans ((CodeBufExtends.emitArm64Word _ _).trans he')
+    · exact (debit_extends _ _).trans ext
+  obtain ⟨u, ru, fu, au, su⟩ := sim_debit (trim m) hw hz ext0 hs hat
+  have wu : CodeBufFixupsWf (debit b (trim m)) := by
+    unfold debit
+    split
+    · exact hw
+    split
+    · exact hw.emitArm64Word _
+    · exact subs_wf hw _
+  have zu : (debit b (trim m)).bytes.size = 4 * (i + debitWords (trim m)) := by rw [debit_size, hz]; omega
+  rw [show β - (plan ir p)[a]!.phi + trim m = β - (trimmed m).phi by simp only [trimmed, m]; omega] at su
+  have same : m.sure = (scanOf ir (headers p)[a]!).2 := ok.sure_eq
+  cases ht : (plan ir p)[a]!.test
+  · obtain ⟨t, r, f, at', post⟩ := sim_untested (trimmed m) ht ooc β wu zu ext su au
+    rw [trimmed_paid] at post
+    simp only [Bool.false_eq_true, false_and, ↓reduceIte, liveWords]
+    exact ⟨t, fu.trans f, ru.trans r, by rw [← Nat.add_assoc]; exact at', post⟩
+  · have pos : -(2^20 : Int) ≤ (trimmed m).phi ∧ (trimmed m).phi ≤ 0 := by
+      have h : m.test = true := ht
+      simp only [trimmed, trim, h, ↓reduceIte]; omega
+    have fit : -(2^63 : Int) ≤ cut (trimmed m) ∧ cut (trimmed m) < 2^63 := by
+      have bd := ok.charge_bound
+      rw [header_eq ha] at bd
+      have sz := p.blocks[a]!.blockMaxCu.toNat_lt
+      dsimp only [X64Stream.header, reach] at bd
+      simp only [cut, trimmed, trim, m, ht, ↓reduceIte]
+      unfold m at hp'
+      omega
+    obtain ⟨t, f, post⟩ := sim_tested (trimmed m) ht ooc β fit (by omega) (by omega) wu zu (site ht) ext su au
+    rw [trimmed_paid] at post
+    have eq : (trimmed m).sure = (scanOf ir (headers p)[a]!).2 := same
+    rw [eq] at post
+    refine ⟨t, fu.trans f, ?_⟩
+    simp only [true_and]
+    split at post
+    · rename_i h
+      rw [ite_eq_left h]
+      refine ⟨ru.trans post.1, post.2.1, ?_⟩
+      rw [show β + min m.paid (m.sure : Int) = β - (trimmed m).phi + cut (trimmed m) by
+        simp only [At.paid, cut, trimmed]; omega]
+      exact post.2.2
+    · rename_i h
+      rw [ite_eq_right h]
+      exact ⟨ru.trans post.1, by rw [liveWords, ← Nat.add_assoc]; exact post.2.1, post.2.2⟩
+
+#trjitt_verify_axioms sim_live
+
+/-- The fault stub debits the magnitude of a negative refund. The
+    unsigned dispatch table then holds exactly the unspent positive
+    part. A fused divide uses the first slot's cost here. -/
+theorem sim_fault_adjust (m : At) (used : Nat) (β : Int)
+    (hw : CodeBufFixupsWf b) (hz : b.bytes.size = 4 * i)
+    (hat : AtWord base (applyArm64Fixups cb offs) i s) :
+    let refund := m.paid - used
+    let c := if refund < 0 then -refund else 0
+    CodeBufExtends (if refund < 0 then debit b (-refund) else b) cb →
+    Skew s st (β + m.paid - used) →
+    ∃ t, StepN arm64HostMachine (debitWords c) s t ∧ Frame s t ∧
+      AtWord base (applyArm64Fixups cb offs) (i + debitWords c) t ∧
+      Skew t st (β + refund.toNat) := by
+  intro refund c ext hs
+  have e : CodeBufExtends (debit b c) cb := by
+    unfold c
+    split <;> rename_i h
+    · rwa [ite_eq_left h] at ext
+    · simpa only [ite_eq_right h, debit, ↓reduceIte] using ext
+  obtain ⟨t, r, f, a, post⟩ := sim_debit c hw hz e hs hat
+  refine ⟨t, r, f, a, ?_⟩
+  rw [show β + (refund.toNat : Int) = β + m.paid - used + c by
+    unfold c refund; split <;> omega]
+  exact post
+
+/-- A wide signed refund's table add restores the exact effective meter
+    modulo 2^64, independently of whether the trap or OOC wins. -/
+theorem exact_after_refund {v : BitVec 64} {refund : Int} {β : Int}
+    (h : Skew s st (β + refund.toNat))
+    (add : v = r (.GPR xCu) s + BitVec.ofNat 64 refund.toNat) :
+    v = st.vm.cu.toBitVec - BitVec.ofInt 64 β := by
+  rw [add, h.2.1, BitVec.ofInt_add, BitVec.ofInt_natCast, ← BitVec.sub_sub, BitVec.sub_add_cancel]
+
+#trjitt_verify_axioms sim_fault_adjust
+#trjitt_verify_axioms exact_after_refund
+
 /-- Normalize a guard miss to the old whole-block debit. The signed
     difference stays constant through the slice, so its inverse handles
     the successful rejoin, even after a partial macro refund. -/

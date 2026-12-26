@@ -750,6 +750,8 @@ import Trjitt.Decompile.SkewWaveState
 import Trjitt.Decompile.Multi3Packed
 import Trjitt.AssuranceCapstone
 import Trjitt.ElfExportsProved
+import Trjitt.Ir.BaseOffsetFoldWf
+import Trjitt.UnifiedCapstone
 import Trjitt.Ir.SlotSpecLogObs
 import Trjitt.FfiSlabModelSound
 import Trjitt.Decompile.CKernelVerifiedEmit

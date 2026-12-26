@@ -52,8 +52,9 @@ def checked (hfit : ElfFits elf) : Text :=
     ⟨rfl, by change 0 < (64 : Nat); decide, by change 64 < (2 : Nat) ^ 31; decide,
       by change 4096 < (2 : Nat) ^ 31; decide⟩, hfit i.rel i.relocated⟩
 
-abbrev artifact : CompiledArtifact :=
-  let ir := OptPreset.full.pass.run (liftVerifiedProgramWithRaw i.prog i.loaded.text)
+/-- The image a pipeline makes of the relocated text. -/
+abbrev artifact (o : OptPreset := .full) : CompiledArtifact :=
+  let ir := o.pass.run (liftVerifiedProgramWithRaw i.prog i.loaded.text)
   compileFor arch #[] ir (planFor ir)
 
 /-- The whole result, so the bytes passed to the host are tied to the same
@@ -65,14 +66,32 @@ def Returned : Prop :=
        (FrameUse.frameUse i.ver i.loaded.text).toUInt64], i.artifact.code, i.loaded.rodata) ∧
   i.artifact.code.size ≠ 0
 
+/-- The same of `trjitt_cabi_compile_elf_preset_workers`, the export that `ffi/lean_svm_jit_cabi.c` calls for an ELF, with the
+    pipeline and the number of threads the host chose. -/
+def ReturnedBy (workers : UInt32) (o : OptPreset) : Prop :=
+  compileElfCAbiPresetWorkers workers o elf arch =
+    (#[0, versionToUInt64 i.ver, i.loaded.entryPc.toUInt64,
+       if i.ver.lowerRodataVaddr then 0 else i.loaded.rodataVaddr,
+       (FrameUse.frameUse i.ver i.loaded.text).toUInt64], (i.artifact o).code, i.loaded.rodata) ∧
+  (i.artifact o).code.size ≠ 0
+
 end ElfImage
 
 variable {elf : ByteArray} {arch : UInt32}
 
-/-- Invert every failure branch of the actual ELF export. -/
-theorem elf_export (hok : (compileElfCAbi elf arch).1[0]! = 0) :
-    ∃ i : ElfImage elf arch, i.Returned := by
-  generalize hr : compileElfCAbi elf arch = result at hok
+/-- The number of threads does not show in what the ELF export returns. -/
+theorem compileElfCAbiPresetWorkers_eq (workers : UInt32) (o : OptPreset) (elf : ByteArray) (arch : UInt32) :
+    compileElfCAbiPresetWorkers workers o elf arch = compileElfCAbiPreset o elf arch := by
+  unfold compileElfCAbiPresetWorkers compileElfParallel
+  split
+  · rfl
+  · rw [verifyAndCompilePackedWithWorkers_eq]; rfl
+
+/-- **The ELF export the host calls**, for either pipeline and any number of threads: invert every failure branch. -/
+theorem elf_export_workers {workers : UInt32} {o : OptPreset} (hok : (compileElfCAbiPresetWorkers workers o elf arch).1[0]! = 0) :
+    ∃ i : ElfImage elf arch, i.ReturnedBy workers o := by
+  rw [compileElfCAbiPresetWorkers_eq] at hok
+  generalize hr : compileElfCAbiPreset o elf arch = result at hok
   have he := hr
   -- Reduce the private compileElfUsing up to the first match.
   conv at he => lhs; whnf
@@ -110,9 +129,16 @@ theorem elf_export (hok : (compileElfCAbi elf arch).1[0]! = 0) :
         · rw [← he] at hok
           exact absurd (show (-7 : Int64).toUInt64 = 0 from hok) (by decide)
         · rename_i hn
-          refine ⟨i, hr.trans he.symm, ?_⟩
-          change ¬ i.artifact.code.isEmpty = true at hn
+          refine ⟨i, (compileElfCAbiPresetWorkers_eq workers o elf arch).trans (hr.trans he.symm), ?_⟩
+          change ¬ (i.artifact o).code.isEmpty = true at hn
           exact fun hz => hn (by simp [ByteArray.isEmpty, hz])
+
+/-- `trjitt_cabi_compile_elf` is the full pipeline on one thread. -/
+theorem elf_export (hok : (compileElfCAbi elf arch).1[0]! = 0) :
+    ∃ i : ElfImage elf arch, i.Returned := by
+  obtain ⟨i, h1, h2⟩ := elf_export_workers (workers := 1) (o := .full) (elf := elf) (arch := arch)
+    (by rw [compileElfCAbiPresetWorkers_eq]; exact hok)
+  exact ⟨i, (compileElfCAbiPresetWorkers_eq 1 .full elf arch).symm.trans h1, h2⟩
 
 /-- A successful x86-64 ELF export and its machine return under the backend host contract. -/
 theorem elf_export_x64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 2).1[0]! = 0)
@@ -155,6 +181,8 @@ theorem elf_export_arm64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 1)
   exact image_arm64_ends (i.checked hfit) .full (order := #[]) hi.2 hsys host hvm hm hrun
 
 #trjitt_verify_axioms elfFits_of_size
+#trjitt_verify_axioms compileElfCAbiPresetWorkers_eq
+#trjitt_verify_axioms elf_export_workers
 #trjitt_verify_axioms elf_export
 #trjitt_verify_axioms elf_export_x64_ends
 #trjitt_verify_axioms elf_export_arm64_ends

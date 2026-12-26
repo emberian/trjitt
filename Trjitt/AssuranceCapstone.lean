@@ -359,9 +359,8 @@ structure Takes (M : SpotAccountMap) (w : Nat → Words) (d : Nat) (op : VmOp t)
   data : ∀ m a, (op.leave m B a).lam = (B a).lam ∧ (op.leave m B a).owner = (B a).owner ∧ (op.leave m B a).len = (B a).len
   others : ∀ m a, ¬ a < M.numAccts → op.leave m B a = B a
 
-/-- **An early run that is taken is a turn of a framed course**: in order the instruction would have ended the same way, and would have left the merged bank. -/
-theorem chunk_turn (hcr : t.sys.crypto.Sized) {M : SpotAccountMap} {w : Nat → Words} {d : Nat} {op : VmOp t} {A B : Bank} {code : ExitCode} {s : VmState} (h : Takes M w d op A B code s) :
-    FramedTurn (stepBank d) op B (merged M w (op.leave s.mem A) B) (code, withMem s default) := by
+private theorem checkedChunkStep (hcr : t.sys.crypto.Sized) {M : SpotAccountMap} {w : Nat → Words} {d : Nat} {op : VmOp t} {A B : Bank} {code : ExitCode} {s : VmState} (h : Takes M w d op A B code s) :
+    stepBank d op B = some (merged M w (op.leave s.mem A) B, code, withMem s default) := by
   obtain ⟨x, y, ho⟩ := h.owes
   obtain ⟨u, g1, g2⟩ := cpiSolana_chunk_commit_sound t hcr d h.same op.fuel h.alike h.layout ho h.marks h.tiers h.ran h.left
   have run := g1.ends
@@ -379,12 +378,24 @@ theorem chunk_turn (hcr : t.sys.crypto.Sized) {M : SpotAccountMap} {w : Nat → 
       simp only [mergeAccountChunks] at e ⊢
       rw [← e]
     · rename_i ha; exact h.others _ _ ha
-  refine .rebased (snap := A) (w' := op.leave s.mem A) (merged M w (op.leave s.mem A)) ?_ ?_
-  · unfold stepBank; rw [h.ran]
-  · unfold stepBank
-    rw [run]
-    show some (op.leave u.mem B, code, withMem u _) = _
-    rw [bank, g1.rest]; rfl
+  unfold stepBank
+  rw [run]
+  show some (op.leave u.mem B, code, withMem u _) = _
+  rw [bank, g1.rest]; rfl
+
+def chunkPolicy (hcr : t.sys.crypto.Sized) (d : Nat) : RebasePolicy (stepBank (t := t) d) where
+  checked op A early B post out := ∃ M w code s, Takes M w d op A B code s ∧
+    early = op.leave s.mem A ∧ post = merged M w early B ∧ out = (code, withMem s default)
+  sound := by
+    rintro op A early B post out _ ⟨M, w, code, s, h, rfl, rfl, rfl⟩
+    exact checkedChunkStep hcr h
+
+/-- **An early run that is taken is a turn of a framed course**: in order the instruction would have ended the same way, and would have left the merged bank. -/
+theorem chunk_turn (hcr : t.sys.crypto.Sized) {M : SpotAccountMap} {w : Nat → Words} {d : Nat} {op : VmOp t} {A B : Bank} {code : ExitCode} {s : VmState} (h : Takes M w d op A B code s) :
+    FramedTurn (stepBank d) (chunkPolicy hcr d) op B (some A) (merged M w (op.leave s.mem A) B) (code, withMem s default) := by
+  refine .rebased (early := op.leave s.mem A) ?_ ⟨M, w, code, s, h, rfl, rfl, rfl⟩
+  unfold stepBank
+  rw [h.ran]
 
 /-- **A block of instructions**: each is either taken from an early run, on any bank that was there before, or runs in its turn. -/
 inductive ChunkCourse (d : Nat) : List (VmOp t) → Bank → Bank → List Ending → Prop
@@ -397,11 +408,17 @@ inductive ChunkCourse (d : Nat) : List (VmOp t) → Bank → Bank → List Endin
 /-- **Committing early runs by chunks is running the block in order**: the same bank and the same ends. -/
 theorem chunkCourse_sound (hcr : t.sys.crypto.Sized) {d : Nat} {ops : List (VmOp t)} {B C : Bank} {outs : List Ending} (h : ChunkCourse d ops B C outs) :
     replayWorld (stepBank d) ops B = some (C, outs) := by
-  refine framedReplay_sound (stepBank d) ?_
+  suffices ∃ modes, FramedCourse (stepBank d) (chunkPolicy hcr d) modes ops B C outs by
+    obtain ⟨_, course⟩ := this
+    exact framedReplay_sound (stepBank d) course
   induction h with
-  | nil B => exact .nil B
-  | early g _ ih => exact .cons (chunk_turn hcr g) ih
-  | inTurn g _ ih => exact .cons (.inTurn g) ih
+  | nil B => exact ⟨[], .nil B⟩
+  | early g _ ih =>
+    obtain ⟨_, tail⟩ := ih
+    exact ⟨_, .cons (chunk_turn hcr g) tail⟩
+  | inTurn g _ ih =>
+    obtain ⟨_, tail⟩ := ih
+    exact ⟨_, .cons (.inTurn g) tail⟩
 
 /-- A course of one early run. -/
 theorem Takes.course (hcr : t.sys.crypto.Sized) {M : SpotAccountMap} {w : Nat → Words} {d : Nat} {op : VmOp t} {A B P : Bank} {code : ExitCode} {s : VmState} (h : Takes M w d op A B code s)

@@ -2252,40 +2252,106 @@ theorem chunksIn_covers {pf : PureGuardPrefix} {base len shift : UInt64}
       · exact ih _ hm
   exact fold_covers pf.ranges 0 hmem
 
-/-- **Bridge from `VersionGuardMemo.guardMemoOk` to `PrefixHolds`**:
-    If every `(addr, w) ∈ pf.ranges` lies inside some region `(base, len, shift)` whose `guardMemoOk`
-    holds with `pf.chunksIn base len shift`, and `m₂` matches `m₁` on every un-dirtied byte of those
-    regions, then `PrefixHolds ver m₁ pf → PrefixHolds ver m₂ pf`. -/
+/-- A load is the little-endian word of the mapped account at this offset.
+Each view describes one memory independently. -/
+def PrefixView (pf : PureGuardPrefix) (base : UInt64) (m : GuestMem) (a : GAcct) : Prop :=
+  ∀ addr w, (addr, w) ∈ pf.ranges → base ≤ addr ∧
+    (addr - base).toNat + w.bytes.toNat ≤ a.len ∧
+    m.load w addr = some (leNat a.data (addr - base).toNat w.bytes.toNat).toUInt64
+
+/-- The registry names exact word guards for the saved prefix. A schema
+number alone cannot identify the contents of a prefix. -/
+def PrefixWords (pf : PureGuardPrefix) (base : UInt64) (a : GAcct)
+    (gs : Array AccountGuard) : Prop :=
+  ∀ addr w, (addr, w) ∈ pf.ranges →
+    (⟨.data (addr - base).toNat, w.bytes.toNat,
+      .eq (leNat a.data (addr - base).toNat w.bytes.toNat)⟩ : AccountGuard) ∈ gs
+
+/-- A nonempty prefix, saved image and live table lookup. The requested
+schema is supplied independently of the stamp the record carries. -/
+structure PrefixMemo (pf : PureGuardPrefix) (saved live : GuestMem)
+    (r : VersionGuardMemo.Rec) (want : UInt64) : Prop where
+  reads : pf.ranges ≠ []
+  hit : r.hit want = true
+  source : ∃ R shiftOf a v gs base,
+    VersionGuardMemo.Run R shiftOf ⟨a, v, {}⟩ r ∧ R want = some gs ∧
+    PrefixWords pf base a gs ∧ PrefixView pf base saved a ∧ PrefixView pf base live r.acct
+
+/-- The table history proves the registered word tests on the current
+account. Decode the two views separately to transfer the saved prefix. -/
 theorem prefixHolds_of_versionGuardMemo {ver : Version} {m₁ m₂ : GuestMem} {pf : PureGuardPrefix}
-    {schema stampedVer curVer dirty base len shift : UInt64} {same : Bool}
-    (hcover : ∀ addr w, (addr, w) ∈ pf.ranges → base ≤ addr ∧ (addr - base).toNat + w.bytes.toNat ≤ len.toNat)
-    (hver : curVer ≠ overlay_ → stampedVer = curVer → ∀ addr w, (addr, w) ∈ pf.ranges → m₁.load w addr = m₂.load w addr)
-    (hdisj : same = true → (pf.chunksIn base len shift &&& dirty) = 0 →
-      (∀ addr w, (addr, w) ∈ pf.ranges →
-        (∀ i, i < w.bytes.toNat → (dirty &&& chunkBit ((addr - base).toNat + i).toUInt64 shift) = 0) →
-        m₁.load w addr = m₂.load w addr))
-    (hok : guardMemoOk schema schema stampedVer curVer (pf.chunksIn base len shift) dirty same = true)
-    (h1 : PrefixHolds ver m₁ pf) : PrefixHolds ver m₂ pf := by
-  simp only [guardMemoOk, Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, beq_iff_eq] at hok
-  obtain ⟨⟨⟨_, _⟩, ho⟩, hv⟩ := hok
+    {r : VersionGuardMemo.Rec} {want : UInt64}
+    (memo : PrefixMemo pf m₁ m₂ r want) (h1 : PrefixHolds ver m₁ pf) :
+    PrefixHolds ver m₂ pf := by
+  obtain ⟨R, shiftOf, a, v, gs, base, history, lookup, words, saved, live⟩ := memo.source
+  have holds := evalGuards_iff.mp (history.hit_sound lookup memo.hit)
   refine (prefixHolds_of_memAgree fun addr w hm => ?_).mp h1
-  rcases hv with heq | ⟨hs, hd0⟩
-  · exact hver ho heq addr w hm
-  · obtain ⟨hlo, hhi⟩ := hcover addr w hm
-    refine hdisj hs hd0 addr w hm fun i hi => ?_
-    exact chunks_disjoint_at (pf.chunksIn base len shift) dirty ((addr - base).toNat + i).toUInt64 shift hd0
-      (chunksIn_covers hm hlo hhi hi)
+  have eq := holds _ (words addr w hm)
+  simp only [AccountGuard.eval, Bool.and_eq_true, AccountGuard.value, Test.run, beq_iff_eq] at eq
+  rw [(saved addr w hm).2.2, (live addr w hm).2.2, eq.2]
+
+namespace StampExample
+
+def acct (x : UInt8) : GAcct := {
+  lam := 7, owner := fun _ => 0, len := 65, exec := false
+  data := fun i => if i = 0 then 3 else if i = 64 then x else 0 }
+
+def mem (x : UInt8) : GuestMem := {
+  rodata := ⟨0, .empty, false⟩, stack := ⟨0x200000000, .empty, true⟩
+  heap := ⟨0x300000000, .empty, true⟩
+  input := ⟨inputBase, ⟨(#[(3 : UInt8)] ++ Array.replicate 63 (0 : UInt8)).push x⟩, true⟩ }
+
+def gs : Array AccountGuard := #[⟨.data 0, 1, .eq 3⟩]
+def registry : Registry := fun i => if i = 1 then some gs else none
+def saved : VersionGuardMemo.Rec := ⟨acct 5, 7, ⟨1, 7, guardChunks 6 gs, 0⟩⟩
+def live : VersionGuardMemo.Rec := ⟨acct 9, 7 + 1, saved.stamp.commit true 2⟩
+
+theorem history : VersionGuardMemo.Run registry (fun _ => 6) ⟨acct 5, 7, {}⟩ live := by
+  have first : VersionGuardMemo.Run registry (fun _ => 6) ⟨acct 5, 7, {}⟩ saved :=
+    .tail (.refl _) (.stamp (id := 1) (gs := gs) rfl (by
+      intro g hg
+      simp [gs] at hg
+      subst g
+      decide) (by decide +kernel))
+  refine .tail first (.commit (fun _ => ⟨⟨fun _ => rfl, rfl⟩, rfl⟩) (fun _ i hi => ?_) (by decide))
+  by_cases he : i = 64
+  · subst i; decide
+  · exact absurd (by simp [acct, saved, he]) hi
+
+theorem memo {pf : PureGuardPrefix} (h : pf.ranges = [(inputBase, .b1)]) :
+    PrefixMemo pf (mem 5) (mem 9) live 1 := by
+  refine ⟨by rw [h]; simp, by decide, registry, _, _, _, gs, inputBase, history, rfl, ?_, ?_, ?_⟩
+  all_goals
+    intro a w hw
+    rw [h, List.mem_singleton] at hw
+    cases hw
+  · simp [gs, acct, leNat]
+  · exact ⟨by decide, by decide, rfl⟩
+  · exact ⟨by decide, by decide, rfl⟩
+
+def guardPrefix : PureGuardPrefix :=
+  ⟨2, [.op (.load .b1 inputBase), .guard ⟨false, .eq, .v 2 0, .k 3, true⟩]⟩
+
+/-- Version 8 changed byte 64. The guard on byte 0 survives, while a
+different request misses despite identical loaded bytes. -/
+theorem memo_survives_other_chunk :
+    PrefixMemo guardPrefix (mem 5) (mem 9) live 1 ∧
+    saved.ver ≠ live.ver ∧ (mem 5).load .b1 (inputBase + 64) = some 5 ∧
+    (mem 9).load .b1 (inputBase + 64) = some 9 ∧
+    PrefixHolds .v3 (mem 5) guardPrefix ∧ PrefixHolds .v3 (mem 9) guardPrefix ∧
+    live.hit 2 = false ∧ ¬ PrefixMemo guardPrefix (mem 5) (mem 9) live 2 := by
+  have hit : PrefixMemo guardPrefix (mem 5) (mem 9) live 1 := memo rfl
+  have miss : live.hit 2 = false := by decide
+  exact ⟨hit, by decide, rfl, rfl, rfl, prefixHolds_of_versionGuardMemo hit rfl, miss,
+    fun h => by have := h.hit; rw [miss] at this; cases this⟩
+
+end StampExample
 
 /-! ## 9. End-to-end `kindStampedEntry_sound` and `kindHStampedEntry_sound` -/
 
-/-- **Main Theorem A2 (`kindStampedEntry_sound`)**:
-    Given a graph `G` satisfying `Answers P sys L G F` (e.g. from `build_answers`), its stripped
-    stamped graph `G_st = G.withEntry r` lowered to verified sBPF code `Q_st` via `QFollows`,
-    and `PrefixHolds P.version p.mem r.prefix_` (guaranteed on a stamp hit by
-    `prefixHolds_of_versionGuardMemo` + an earlier full run via `prefixHolds_of_grun`):
-    1. However `Q_st` ends, it satisfies `Undoable`. With journaling enabled, the undo image restores accounts.
-    2. Whenever `Q_st` ends `.ok` with `r0 = 1`, the original program `P` halts `.ok` from `p` with
-       the exact same return value, compute units, return data, and accounts (`SameEnd Y y z`). -/
+/-- A table hit on a saved, nonempty guard prefix justifies the
+single-entry specialization. Every exit is undoable. A success with
+r0 = 1 also yields the original program's end observations. -/
 theorem kindStampedEntry_sound {P Q_st : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {C : CallSpec}
     {Y : Lay} {G : Graph} {A : Array QSt} {F : Nat}
     {r : StrippedEntry}
@@ -2295,7 +2361,9 @@ theorem kindStampedEntry_sound {P Q_st : VerifiedProgram} {sys : SyscallHandler}
     (hN : QFollows Q_st L C P.version Y (G.withEntry r) A)
     {p q z : VmState} (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt)
     (hq : CodeBegins Q_st L Y p q)
-    (hpf : PrefixHolds P.version p.mem r.prefix_)
+    {saved : GuestMem} {rec_ : VersionGuardMemo.Rec} {want : UInt64}
+    (memo : PrefixMemo r.prefix_ saved p.mem rec_ want)
+    (held : PrefixHolds P.version saved r.prefix_)
     {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62)
     (hrun : runFuel Q_st (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧
@@ -2303,6 +2371,7 @@ theorem kindStampedEntry_sound {P Q_st : VerifiedProgram} {sys : SyscallHandler}
         ∃ k w, k ≤ 9 * Y.pairs + 3 ∧ (∀ e, runFuel undoProg sys (k + e) u = .halt .ok w) ∧
           MemRel (OwnAddr L) w.mem p.mem ∧ SameAccounts w.mem p.mem) ∧
       (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
+  have hpf := prefixHolds_of_versionGuardMemo memo held
   have hsz : (startVals L p).size = startSize L := startVals_size hp
   obtain ⟨s, hs, h0⟩ := hN.start
   have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_begins (Q := Q_st) hN.lay hp hq)
@@ -2326,7 +2395,7 @@ theorem kindStampedEntry_sound {P Q_st : VerifiedProgram} {sys : SyscallHandler}
 /-- **Main Theorem A2 for `HGraph` (`kindHStampedEntry_sound`)**:
     For any handover-enabled trace graph `G` satisfying `FollowsH P L S G A F`, its stripped
     stamped graph `G.withEntry r` produces the exact same `.done` / `.handover` outcomes
-    whenever `PrefixHolds P.version p.mem r.prefix_` holds. -/
+    on a table hit for the saved prefix of its single-entry guarded node. -/
 theorem kindHStampedEntry_sound {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec}
     {G : HGraph} {A : Array KSt} {F : Nat}
     {r : StrippedHEntry}
@@ -2334,7 +2403,9 @@ theorem kindHStampedEntry_sound {P : VerifiedProgram} {sys : SyscallHandler} {L 
     (hC : FollowsH P L S G A F)
     (hcert : stripHEntryGuards 2 G = some r)
     {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F < 2 ^ 62) (hcu : 0 ≤ p.cu.toInt)
-    (hpf : PrefixHolds P.version p.mem r.prefix_)
+    {saved : GuestMem} {rec_ : VersionGuardMemo.Rec} {want : UInt64}
+    (memo : PrefixMemo r.prefix_ saved p.mem rec_ want)
+    (held : PrefixHolds P.version saved r.prefix_)
     {out : HOutcome}
     (h : hrun P.version sys (G.withEntry r) f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out)
     (ho : out.unitsOk) :
@@ -2346,6 +2417,7 @@ theorem kindHStampedEntry_sound {P : VerifiedProgram} {sys : SyscallHandler} {L 
     | .handover hs =>
       ∃ k q, Steps P sys k p q ∧ hs.pc < P.numSlots ∧ MatchesHandover q hs ∧
         ∀ e, runFuel P sys (k + e) p = runFuel P sys e q := by
+  have hpf := prefixHolds_of_versionGuardMemo memo held
   have h' : hrun P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId = some out := by
     rw [← stripHGraph_hrun_eq (ρ := #[p.regs[2]!, p.cu.toUInt64]) hcert hpf]
     exact h
@@ -2353,6 +2425,92 @@ theorem kindHStampedEntry_sound {P : VerifiedProgram} {sys : SyscallHandler} {L 
   cases out with
   | done o => exact hres
   | handover hs => exact hres
+
+namespace StampExample
+open DefiWitness
+
+def prog : VerifiedProgram := {
+  version := .v3, entryPc := 0, numSlots := 5
+  insns := #[some (.ldx .b1 0 1 0), some (.jcc64Imm .eq 0 1 3), some .exit,
+    some (.alu64Imm .mov 0 1), some .exit]
+  isLeader := Array.replicate 5 true, blocks := #[], pcToBlock := Array.replicate 5 (some 0) }
+
+def advice (σ : KSt) (_ _ : Unit) : HAdvice × (Unit × Unit) × Unit :=
+  let a : HAdvice := match σ.pc with
+    | 0 => .ops [.load .b1 (.k inputBase)]
+    | 1 => .branch false .eq (.v 2 0) (.k 3) true false
+    | 3 => .handover 3 (σ.regs.map (·.getD (.k 0))) (σ.units.getD (.k 0))
+    | _ => .stop
+  (a, ((), ()), ())
+
+def woven := (WovenH.make prog defiLims defiCallSpec advice 4 (startSt prog defiLims) () ()).1
+def linked := knitH #[woven] (fun _ => (1, #[.v 0 0, .v 1 0]))
+
+def hargs : Array Vl := #[.v 0 0, .v 1 0]
+
+def hleaf : HTree :=
+  .handover 3 #[.k 3, .k inputBase, .v 0 0, .k 0, .k 0, .k 0,
+    .k 0, .k 0, .k 0, .k 0, .k 0x200001000] (.v 1 (0 - 2))
+
+def htested : HTree :=
+  .op (.load .b1 (.k inputBase)) (.br false .eq (.v 2 0) (.k 3) hleaf .miss)
+
+def seenInputs : Seen := { Seen.new prog with
+  flags := ⟨#[1,3,0,1,1,0]⟩, area := ⟨#[8,0,0,0,0,0]⟩ }
+
+def built : Graph := (build prog defiLims defiCallSpec seenInputs false 1 32 [] 0).graph
+
+def args : Array Vl := #[.v 1 0]
+def leaf : GTree := .done (.k 1) (.v 0 (0 - 4))
+def tested : GTree :=
+  .op (.load .b1 (.k inputBase)) (.br false .ne (.v 1 0) (.k 3) .miss leaf)
+
+set_option maxRecDepth 8192 in
+/-- The trimmed build passes just the budget to node 1. A stamp hit
+survives the write at byte 64 and removes the load and branch. -/
+theorem built_guard_hit :
+    ∃ r, stripEntryGuards 2 built = some r ∧ r.index = 1 ∧
+      r.prefix_.ranges = [(inputBase, .b1)] ∧ r.stripped = leaf ∧
+      PrefixMemo r.prefix_ (mem 5) (mem 9) live 1 ∧ PrefixHolds .v3 (mem 5) r.prefix_ ∧
+      grun .v3 defaultSyscallHandler (built.withEntry r)
+        2 1 0 #[0, 20] (mem 9) .empty .empty = some ⟨1, 16, mem 9, .empty, .empty⟩ := by
+  let r : StrippedEntry := ⟨⟨⟨1, [.op (.load .b1 inputBase),
+    .guard ⟨false, .ne, .v 1 0, .k 3, false⟩]⟩, #[none, some 3], leaf, leaf⟩, 1⟩
+  refine ⟨r, ?_, rfl, rfl, rfl, memo rfl, rfl, ?_⟩
+  · unfold r leaf
+    cbv
+  · have nodes : built.nodes = #[.jump 1 args, tested] := by unfold args tested leaf; cbv
+    unfold Graph.withEntry
+    rw [nodes]
+    cbv
+
+set_option maxRecDepth 8192 in
+/-- A knitH edge carries r2 and the budget. Removing the successor's
+guard leads to handover at pc 3 with 18 units from the initial 20. -/
+theorem knitH_guard_handover :
+    FollowsH prog defiLims defiCallSpec linked.1 linked.2 4 ∧
+    ∃ r, stripHEntryGuards 2 linked.1 = some r ∧ r.index = 1 ∧
+      r.prefix_.ranges = [(inputBase, .b1)] ∧ r.stripped = hleaf ∧
+      PrefixMemo r.prefix_ (mem 5) (mem 9) live 1 ∧ PrefixHolds .v3 (mem 5) r.prefix_ ∧
+      hrun .v3 defaultSyscallHandler (linked.1.withEntry r)
+        2 1 0 #[7, 20] (mem 9) .empty .empty =
+        some (.handover ⟨3, #[3, inputBase, 7, 0, 0, 0, 0, 0, 0, 0, 0x200001000], 18,
+          mem 9, .empty, .empty⟩) := by
+  let r : StrippedHEntry := ⟨⟨guardPrefix, #[none, none, some 3], hleaf, hleaf⟩, 1⟩
+  refine ⟨knitH_follows (P := prog) (L := defiLims) (C := defiCallSpec) (n := 4)
+    rfl #[woven] (fun _ => (1, hargs)), r, ?_, rfl, rfl, rfl, memo rfl, rfl, ?_⟩
+  · unfold r
+    decide +kernel
+  · have nodes : linked.1.nodes = #[.jump 1 hargs, htested] := by decide +kernel
+    unfold HGraph.withEntry
+    rw [nodes]
+    cbv
+
+end StampExample
+
+#trjitt_verify_axioms StampExample.memo_survives_other_chunk
+#trjitt_verify_axioms StampExample.built_guard_hit
+#trjitt_verify_axioms StampExample.knitH_guard_handover
 
 namespace StampWitness
 open DefiWitness

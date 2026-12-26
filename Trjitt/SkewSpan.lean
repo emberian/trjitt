@@ -1137,38 +1137,75 @@ def replayWorld : List Op → World → Option (World × List Out)
     (stepWorld op w).bind fun (w₁, out) =>
       (replayWorld ops w₁).map fun (w₂, outs) => (w₂, out :: outs)
 
-/-- One commit turn of an out-of-phase speculative schedule onto `World`: either a tile's selectively observed early run
-stands and rebases cleanly onto `w` (via separated footprints or commuting balance rooms), or `op` runs in-turn on `w`. -/
-inductive FramedTurn (op : Op) (w : World) : World → Out → Prop
-  | rebased {snap w' : World} {out : Out} (rebase : World → World) :
-      stepWorld op snap = some (w', out) →
-      stepWorld op w = some (rebase w, out) →
-      FramedTurn op w (rebase w) out
-  | inTurn {w' : World} {out : Out} :
-      stepWorld op w = some (w', out) →
-      FramedTurn op w w' out
+/-- A policy specifies what a tile checks. Its law is proved once for all
+admitted snapshot, early result, live world and committed result tuples. -/
+structure RebasePolicy where
+  checked : Op → World → World → World → World → Out → Prop
+  sound : ∀ {op snap early live post out}, stepWorld op snap = some (early, out) →
+    checked op snap early live post out → stepWorld op live = some (post, out)
 
-/-- A multi-step out-of-phase speculative commit course over `ops`. -/
-inductive FramedCourse : List Op → World → World → List Out → Prop
-  | nil (w : World) : FramedCourse [] w w []
-  | cons {op : Op} {ops : List Op} {w w₁ w₂ : World} {out : Out} {outs : List Out} :
-      FramedTurn stepWorld op w w₁ out →
-      FramedCourse ops w₁ w₂ outs →
-      FramedCourse (op :: ops) w w₂ (out :: outs)
+/-- The index records the actual snapshot, or `none` for an in-turn rerun. -/
+inductive FramedTurn (policy : RebasePolicy stepWorld) (op : Op) (w : World) :
+    Option World → World → Out → Prop
+  | rebased {snap early post : World} {out : Out} :
+      stepWorld op snap = some (early, out) →
+      policy.checked op snap early w post out →
+      FramedTurn policy op w (some snap) post out
+  | inTurn {post : World} {out : Out} :
+      stepWorld op w = some (post, out) →
+      FramedTurn policy op w none post out
 
-/-- **Framed speculative fold adequacy (`framedReplay_sound`).**
-Every schedule of selectively observed, footprint-framed or balance-room-commuting turns reproduces exact sequential `replayWorld`. -/
-theorem framedReplay_sound {ops : List Op} {w w' : World} {outs : List Out}
-    (h : FramedCourse stepWorld ops w w' outs) :
+/-- Every decision in the supplied schedule must be justified, in order. -/
+inductive FramedCourse (policy : RebasePolicy stepWorld) :
+    List (Option World) → List Op → World → World → List Out → Prop
+  | nil (w : World) : FramedCourse policy [] [] w w []
+  | cons {op : Op} {ops : List Op} {w w₁ w₂ : World} {out : Out} {outs : List Out}
+      {mode : Option World} {modes : List (Option World)} :
+      FramedTurn stepWorld policy op w mode w₁ out →
+      FramedCourse policy modes ops w₁ w₂ outs →
+      FramedCourse policy (mode :: modes) (op :: ops) w w₂ (out :: outs)
+
+/-- Replay for a fixed schedule, including its speculative decisions.
+Only in-turn reruns require a live execution as evidence. -/
+theorem framedReplay_sound {policy : RebasePolicy stepWorld} {modes : List (Option World)}
+    {ops : List Op} {w w' : World} {outs : List Out}
+    (h : FramedCourse stepWorld policy modes ops w w' outs) :
     replayWorld stepWorld ops w = some (w', outs) := by
   induction h with
   | nil _ => rfl
   | cons ht _ ih =>
     cases ht with
-    | rebased _ _ hcur =>
-      simp [replayWorld, hcur, ih]
-    | inTurn hcur =>
-      simp [replayWorld, hcur, ih]
+    | rebased he checked => simp [replayWorld, policy.sound he checked, ih]
+    | inTurn hcur => simp [replayWorld, hcur, ih]
+
+namespace PairFrame
+
+def step (n : Nat) (w : Nat × Nat) := some ((w.1 + n, w.2), w.1)
+
+def policy : RebasePolicy step where
+  checked _ snap early live post _ := snap.1 = live.1 ∧ post = (early.1, live.2)
+  sound := by
+    intro n snap early live post out run valid
+    cases run
+    obtain ⟨he, rfl⟩ := valid
+    simp [step, he]
+
+/-- An independent write to the second cell survives a speculative add
+to the first. A stale first cell cannot be passed off as this rebase. -/
+theorem rebase_after_disjoint_write :
+    FramedCourse step policy [some (2, 0)] [3] (2, 7) (5, 7) [2] ∧
+    replayWorld step [3] (2, 7) = some ((5, 7), [2]) ∧
+    ¬ FramedCourse step policy [some (1, 0)] [3] (2, 7) (5, 7) [2] := by
+  have h : FramedCourse step policy [some (2, 0)] [3] (2, 7) (5, 7) [2] :=
+    .cons (.rebased (early := (5, 0)) rfl ⟨rfl, rfl⟩) (.nil _)
+  refine ⟨h, framedReplay_sound step h, ?_⟩
+  intro bad
+  cases bad with
+  | cons turn _ =>
+    cases turn with
+    | rebased _ ok => exact absurd ok.1 (by decide)
+
+end PairFrame
 
 end FramedWorld
 
@@ -1424,6 +1461,7 @@ end KindHandoverStitch
 #trjitt_verify_axioms selectiveObserve
 #trjitt_verify_axioms selectiveObserveWithin
 #trjitt_verify_axioms framedReplay_sound
+#trjitt_verify_axioms PairFrame.rebase_after_disjoint_write
 #trjitt_verify_axioms KindHandoverStitch.kindHandover_stitch_sound
 #trjitt_verify_axioms KindHandoverStitch.defiSwap_stitch_sound
 

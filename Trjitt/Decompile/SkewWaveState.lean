@@ -276,19 +276,12 @@ structure WaveCommitValid (t : Tx) (q : Look (Option (Change × Receipt)))
     extends WaveCommitChecks t q snap B c m where
   early : (q.run snap fun _ => 0).val = some (c, r)
 
-/-- **Four-tier `WaveState` selective commit theorem (`tieredCommit_turn_sound`).**
-Whenever every named account of `t` passes `accountTier` (Tier 0 version/overlay `verOk`, Tier 1 unread-data severing
-`unreadDataOk`, or Tier 3 64-bit `chunksOk` + `[lamLo, lamHi]` balance rooms) and any account opting into whole-chunk
-selective merge passes `chunkMergeOk`, `commitAccount` produces the exact byte-for-byte state of running `t` directly
-on the live Frontier bank `B`, yielding a valid `FramedTurn Tx.run`. -/
-theorem tieredCommit_turn_sound {t : Tx} {q : Look (Option (Change × Receipt))}
+private theorem validatedCommit {t : Tx} {q : Look (Option (Change × Receipt))}
     {snap B : Bank} {c : Change} {r : Receipt} {m : Nat → AccountCommitMeta}
     (hv : WaveCommitValid t q snap B c r m) :
     let moved := (q.run snap fun _ => 0).moved
     let B' := commitAccount snap B c moved m
-    t.run B = some (B', r) ∧
-    FramedTurn Tx.run t B B' r ∧
-    Turn t B (B', r) := by
+    t.run B = some (B', r) := by
   intro moved B'
   have htake : t.run B = some (c.on moved B, r) :=
     accountTier_take_sound hv.runs hv.early hv.tierWit hv.tierOk
@@ -302,16 +295,37 @@ theorem tieredCommit_turn_sound {t : Tx} {q : Look (Option (Change × Receipt))}
       obtain ⟨hname, hroom, hwLam, hwLen, hwOwn, hwrCov, hfull, hmOk⟩ := hv.chunkOk g hcm
       have hw := hv.tierWit g hname
       exact chunkMergeOk_commit_sound hw.noted hroom hwLam hwLen hwOwn hwrCov hfull hw.dirty hmOk
+  rw [hEq]
+  exact htake
+
+/-- The policy retains the tier and merge checks for the particular snapshot. -/
+def wavePolicy : RebasePolicy Tx.run where
+  checked t snap early live post r := ∃ q c m, WaveCommitValid t q snap live c r m ∧
+    early = c.on (q.run snap fun _ => 0).moved snap ∧
+    post = commitAccount snap live c (q.run snap fun _ => 0).moved m
+  sound := by
+    rintro t snap early live post r _ ⟨q, c, m, hv, _, rfl⟩
+    exact validatedCommit hv
+
+/-- **Four-tier `WaveState` selective commit theorem (`tieredCommit_turn_sound`).**
+Whenever every named account of `t` passes `accountTier` (Tier 0 version/overlay `verOk`, Tier 1 unread-data severing
+`unreadDataOk`, or Tier 3 64-bit `chunksOk` + `[lamLo, lamHi]` balance rooms) and any account opting into whole-chunk
+selective merge passes `chunkMergeOk`, `commitAccount` produces the exact byte-for-byte state of running `t` directly
+on the live Frontier bank `B`, yielding a valid `FramedTurn Tx.run`. -/
+theorem tieredCommit_turn_sound {t : Tx} {q : Look (Option (Change × Receipt))}
+    {snap B : Bank} {c : Change} {r : Receipt} {m : Nat → AccountCommitMeta}
+    (hv : WaveCommitValid t q snap B c r m) :
+    let moved := (q.run snap fun _ => 0).moved
+    let B' := commitAccount snap B c moved m
+    t.run B = some (B', r) ∧
+    FramedTurn Tx.run wavePolicy t B (some snap) B' r ∧
+    Turn t B (B', r) := by
+  intro moved B'
   have hsnap : t.run snap = some (c.on moved snap, r) := by
     rw [hv.runs.run snap, hv.early]; rfl
-  have hrunB : t.run B = some (B', r) := by
-    rw [hEq]; exact htake
-  exact ⟨hrunB,
-    by
-      have hf : FramedTurn Tx.run t B (commitAccount snap B c moved m) r :=
-        FramedTurn.rebased (fun X => commitAccount snap X c moved m) hsnap hrunB
-      exact hf,
-    .runs hrunB⟩
+  have valid : wavePolicy.checked t snap (c.on moved snap) B B' r := ⟨q, c, m, hv, rfl, rfl⟩
+  have live := wavePolicy.sound hsnap valid
+  exact ⟨live, .rebased hsnap valid, .runs live⟩
 
 /-- **Tier 2 SPL-Token `u64 amount` (`offset = 64`) non-wrapping shift soundness (`splToken_room_shift_sound`).**
 Within any closed `[leastEnd, mostEnd]` balance room, shifting an account's `dataWord` at `splTokenAmountOff` (`64`)
@@ -444,12 +458,12 @@ inductive WaveTurn {n : Nat} (F : Fleet n) (t : Tx) (B : Bank) :
 
 theorem WaveTurn.toFramedTurn {n : Nat} {F F' : Fleet n} {t : Tx} {B B' : Bank}
     {kind : TurnKind n} {r : Receipt} (h : WaveTurn F t B kind B' r F') :
-    FramedTurn Tx.run t B B' r := by
+    ∃ mode, FramedTurn Tx.run wavePolicy t B mode B' r := by
   cases h with
-  | inOrder _ _ live => exact .inTurn live
+  | inOrder _ _ live => exact ⟨none, .inTurn live⟩
   | specCommit head flush checks =>
-    exact (tieredCommit_turn_sound ⟨checks, flush.answer head⟩).2.1
-  | conflictRerun _ _ _ _ live => exact .inTurn live
+    exact ⟨_, (tieredCommit_turn_sound ⟨checks, flush.answer head⟩).2.1⟩
+  | conflictRerun _ _ _ _ live => exact ⟨none, .inTurn live⟩
 
 /-- One execution, threading both the live bank and the remaining tile queues. -/
 inductive WaveSchedule (n : Nat) :
@@ -463,10 +477,13 @@ inductive WaveSchedule (n : Nat) :
 
 theorem WaveSchedule.toFramedCourse {n : Nat} {F G : Fleet n} {ts : List Tx} {B B' : Bank}
     {rs : List Receipt} {trace : List (TurnKind n)} (h : WaveSchedule n F ts B B' rs trace G) :
-    FramedCourse Tx.run ts B B' rs := by
+    ∃ modes, FramedCourse Tx.run wavePolicy modes ts B B' rs := by
   induction h with
-  | nil _ B => exact .nil B
-  | cons ht _ ih => exact .cons ht.toFramedTurn ih
+  | nil _ B => exact ⟨[], .nil B⟩
+  | cons ht _ ih =>
+    obtain ⟨_, turn⟩ := ht.toFramedTurn
+    obtain ⟨_, tail⟩ := ih
+    exact ⟨_, .cons turn tail⟩
 
 theorem WaveSchedule.append {n : Nat} {F G H : Fleet n} {xs ys : List Tx}
     {B₀ B₁ B₂ : Bank} {rs₁ rs₂ : List Receipt} {t₁ t₂ : List (TurnKind n)}
@@ -579,7 +596,8 @@ theorem waveState_stream_replay_sound {n : Nat} {F G : Fleet n} {ts : List Tx}
     replayDecisions F B₀ trace = some (B', rs) ∧ serial ts B₀ = some (B', rs) := by
   refine ⟨h.replay, ?_⟩
   rw [← replayWorld_eq_serial]
-  exact framedReplay_sound Tx.run h.toFramedCourse
+  obtain ⟨_, course⟩ := h.toFramedCourse
+  exact framedReplay_sound Tx.run course
 
 /-- Cut a single fleet execution at the block boundary. The next block inherits the
 unconsumed predictions as well as the live bank. The two receipt lists and turn
@@ -627,6 +645,11 @@ def mkWitnessAcct (lam : UInt64) (b0 b128 : UInt8) : AcctSt where
   owner _ := 0
   len := 192
   data o := if o = 0 then b0 else if o = 128 then b128 else 0
+
+private theorem witnessPadded (l : UInt64) (x y : UInt8) : Padded (mkWitnessAcct l x y) := by
+  refine ⟨fun _ _ => rfl, fun i hi => ?_⟩
+  change 192 ≤ i at hi
+  simp [mkWitnessAcct, show i ≠ 0 by omega, show i ≠ 128 by omega]
 
 def initBank : Bank
   | 0 => mkWitnessAcct 1000 0 0
@@ -841,8 +864,7 @@ theorem twoBlock_waveState_witness_sound :
         omega
       rcases hg3 with rfl | rfl | rfl
       · exact
-          { verEq := fun _ h => nomatch h
-            ovMatch := fun h => nomatch h
+          { version := .committed (.write (.start (by decide)) afterTxN0 (by decide) (by decide))
             hdr := fun _ => ⟨fun _ => rfl, rfl⟩
             unread := fun _ o v hm => by rw [hSeen1] at hm; simp at hm
             noted :=
@@ -860,8 +882,7 @@ theorem twoBlock_waveState_witness_sound :
             reads := fun h => nomatch h
             dirty := fun o hne => absurd rfl hne }
       · exact
-          { verEq := fun _ h => nomatch h
-            ovMatch := fun h => nomatch h
+          { version := .committed (.write (.start (by decide)) afterTxN0 (by decide) (by decide))
             hdr := fun _ => ⟨fun _ => rfl, rfl⟩
             unread := fun _ o v hm => by rw [hSeen1] at hm; simp at hm
             noted :=
@@ -880,8 +901,7 @@ theorem twoBlock_waveState_witness_sound :
                 rw [on_data]
                 simp [ho] }
       · exact
-          { verEq := fun _ h => nomatch h
-            ovMatch := fun h => nomatch h
+          { version := .committed (.write (.start (by decide)) afterTxN0 (by decide) (by decide))
             hdr := fun _ => ⟨fun _ => rfl, rfl⟩
             unread := fun h => nomatch h
             noted :=
@@ -981,8 +1001,8 @@ theorem twoBlock_waveState_witness_sound :
       rcases hg23 with rfl | rfl
       · have hEq := hB1_eq_2
         exact
-          { verEq := fun hne _ => absurd rfl hne
-            ovMatch := fun _ _ => hEq
+          { version := .overlay (witnessPadded _ _ _) (by rw [hEq]; exact witnessPadded _ _ _)
+              (by rw [hEq]; exact overlayCompare_refl _)
             hdr := fun _ => ⟨fun j => by rw [hEq], by rw [hEq]⟩
             unread := fun h => nomatch h
             noted :=
@@ -1002,8 +1022,8 @@ theorem twoBlock_waveState_witness_sound :
             dirty := fun o hne => by rw [hEq] at hne; exact absurd rfl hne }
       · have hEq := hB1_eq_3
         exact
-          { verEq := fun hne _ => absurd rfl hne
-            ovMatch := fun _ _ => hEq
+          { version := .overlay (witnessPadded _ _ _) (by rw [hEq]; exact witnessPadded _ _ _)
+              (by rw [hEq]; exact overlayCompare_refl _)
             hdr := fun _ => ⟨fun j => by rw [hEq], by rw [hEq]⟩
             unread := fun h => nomatch h
             noted :=

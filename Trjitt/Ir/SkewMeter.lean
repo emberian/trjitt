@@ -2191,6 +2191,51 @@ theorem chordRest_cu {blocks : Array MachBlock} {ms : Array MeterAt} {cs : Chord
     have e : cs.toColdState = .halted c v := by unfold ChordState.toColdState; rw [hph]
     rw [e]; exact hinv.2.1.symm
 
+/-- Signed meter debits, one per fast edge. A refund is negative.
+This also accounts for potential flushes and CU changed by syscalls. -/
+def ChordPath.debits {ir : PackedIrProg} {blocks : Array MachBlock} {ms : Array MeterAt}
+    {sys : SyscallHandler} :
+    ∀ {x y : ChordState}, ChordPath ir blocks ms sys x y → List Int
+  | _, _, .stay _ => []
+  | x, _, @ChordPath.cons _ _ _ _ _ z _ _ rest => (x.meterCu - z.meterCu) :: rest.debits
+
+theorem ChordPath.debits_sum {ir : PackedIrProg} {blocks : Array MachBlock} {ms : Array MeterAt}
+    {sys : SyscallHandler} {x y : ChordState} (p : ChordPath ir blocks ms sys x y) :
+    p.debits.sum = x.meterCu - y.meterCu ∧ p.debits.length = p.cost := by
+  induction p with
+  | stay => simp [debits, cost]
+  | cons _ _ ih =>
+    simp only [debits, List.sum_cons, List.length_cons, ih.1, ih.2, cost]
+    constructor <;> omega
+
+/-- Replay exactly the indicated cold ticks, recording each signed debit.
+A halted machine has no next tick. -/
+def coldDebits (ir : PackedIrProg) (sys : SyscallHandler) : Nat → ColdState → List Int
+  | 0, _ => []
+  | k + 1, x =>
+    match packedColdStep ir sys x with
+    | none => []
+    | some y => (x.cu - y.cu) :: coldDebits ir sys k y
+
+theorem coldDebits_sum {ir : PackedIrProg} {sys : SyscallHandler} {k : Nat} {x y : ColdState}
+    (h : iter (packedColdStep ir sys) k x = some y) :
+    (coldDebits ir sys k x).sum = x.cu - y.cu ∧
+    (coldDebits ir sys k x).length = k := by
+  induction k generalizing x with
+  | zero => cases h; simp [coldDebits]
+  | succ k ih =>
+    rw [iter] at h
+    cases e : packedColdStep ir sys x with
+    | none => rw [e] at h; cases h
+    | some z =>
+      rw [e] at h
+      obtain ⟨total, len⟩ := ih (x := z) h
+      rw [coldDebits, e]
+      change ((x.cu - z.cu) :: coldDebits ir sys k z).sum = _ ∧
+        ((x.cu - z.cu) :: coldDebits ir sys k z).length = _
+      rw [List.sum_cons, total, List.length_cons, len]
+      exact ⟨by omega, rfl⟩
+
 /-- **Step and compute-unit effect conservation across chord-to-cold handover (`chord_stitch_effect_conservation_sound`):**
     for a fast run `f₁` to a cut `c` and a cold run `f₂` from it to the cold state `o₂`,
     1. the abstract `packedColdStep` steps of the switched run `⟨c, f₁, f₂⟩` are the steps that `f₁` stands for plus those
@@ -2199,7 +2244,7 @@ theorem chordRest_cu {blocks : Array MachBlock} {ms : Array MeterAt} {cs : Chord
        (`ColdState.cu (H.dst c)`);
     3. the units spent (`coldCuSpent`: units at the start less units at the end) are, for the fast part, what the meter
        register lost since `vm₀`; for the cold part, the meter register at the cut less the units at the endpoint `o₂` itself;
-       and for the switched run, `vm₀`'s units less those at `o₂`, which is the sum of the two. -/
+       and for the switched run, `vm₀`'s units less those at `o₂`, which is the sum of the two. The signed debit lists record each fast edge and each cold tick and realize those same totals. -/
 theorem chord_stitch_effect_conservation_sound (ir : PackedIrProg) (blocks : Array MachBlock)
     (callee : Nat → Bool) (ms : Array MeterAt) (sys : SyscallHandler)
     (hmeter : MeterOk ir blocks callee ms)
@@ -2233,7 +2278,13 @@ theorem chord_stitch_effect_conservation_sound (ir : PackedIrProg) (blocks : Arr
         (.inl vm₀) (.inr o₂) ⟨c, f₁, f₂⟩) = vm₀.cu.toInt - ColdState.cu o₂ ∧
     eCu.of ((chord_stitch_splitInterprets ir blocks callee ms sys hmeter).read
         (.inl vm₀) (.inr o₂) ⟨c, f₁, f₂⟩) =
-      eCu.add (eCu.of (hF.read vm₀ (H.src c) f₁)) (eCu.of (hG.read (H.dst c) o₂ f₂)) := by
+      eCu.add (eCu.of (hF.read vm₀ (H.src c) f₁)) (eCu.of (hG.read (H.dst c) o₂ f₂)) ∧
+    let fast := ChordPath.debits f₁
+    let cold := coldDebits ir sys f₂.1 c.1.toColdState
+    fast.length = ChordPath.cost f₁ ∧ cold.length = f₂.1 ∧
+    fast.sum = vm₀.cu.toInt - c.1.meterCu ∧
+    cold.sum = c.1.st.vm.cu.toInt - o₂.cu ∧
+    fast.sum + cold.sum = vm₀.cu.toInt - o₂.cu := by
   have heff := Skew.stitchSkew_effect_conservation_sound
     (chordHandover ir blocks callee ms sys hmeter)
     (steps (packedColdStep ir sys))
@@ -2252,7 +2303,19 @@ theorem chord_stitch_effect_conservation_sound (ir : PackedIrProg) (blocks : Arr
     omega
   have hcut : ColdState.cu c.1.toColdState = c.1.meterCu := chordRest_cu c.2.1 c.2.2.2
   have hinit := chordInit_toColdState ir blocks ms vm₀
-  refine ⟨heff, hpot0, ?_, hcut, ?_, ?_, ?_, heffCu⟩
+  have entry : (ChordState.init ir blocks ms vm₀).meterCu = vm₀.cu.toInt := by
+    unfold ChordState.init
+    dsimp only
+    split <;> rfl
+  have cross := hcut.trans hmcu
+  have a := ChordPath.debits_sum (x := ChordState.init ir blocks ms vm₀) (y := c.1) f₁
+  have b := coldDebits_sum (ir := ir) (sys := sys) (x := c.1.toColdState) (y := o₂) (k := f₂.1) f₂.2
+  rw [entry] at a
+  rw [cross] at b
+  have total (d e : Int) (hd : d = vm₀.cu.toInt - c.1.meterCu)
+      (he : e = c.1.st.vm.cu.toInt - o₂.cu) :
+      d + e = vm₀.cu.toInt - o₂.cu := by omega
+  refine ⟨heff, hpot0, ?_, hcut, ?_, ?_, ?_, heffCu, a.2, b.2, a.1, b.1, total _ _ a.1 b.1⟩
   · rw [hmcu]
     exact int64_ofInt_toInt _
   · show ColdState.cu (ChordState.init ir blocks ms vm₀).toColdState - ColdState.cu c.1.toColdState = _
@@ -2932,7 +2995,7 @@ theorem ownStitchedHaltRun (ir : PackedIrProg) (blocks : Array MachBlock)
     Connects `Sbpf.runFuel` -> `SkewMeter` (`checkedMeter` + `chordStitchedSkew`) -> `vt.hostMachine`
     via `Skew.compose`, certifying `MeterOk`, `YieldObsEq` (exact pre-syscall `vm.cu` & OOC-vs-abort
     separation), an explicit composite `Skew.compose` `BothRun` bridge witness, and native `Reads`.
-    The middle run of the bridge is the meter's own (`chordOwnTest`): the fast machine's steps from where
+    The two projections carry the same middle run. It is the meter's own (`chordOwnTest`): the fast machine's steps from where
     `ChordState.init` enters it to the rest state it reaches, and the cold stepper from there. It is entered at a
     block head (`canonicalPlan_init_atHead`), so that run has at least one step of the fast machine.
     The image that the host runs is `vt.compile s ir plan`. It does not take `callee` or the chord meter, so the
@@ -2968,6 +3031,7 @@ theorem skewMeter_target_sound {Arch MState : Type}
         (S.down.run g).1 = kHost ∧
         chordOwnTest ir plan.blocks callee ms sys (canonicalPlan_checkedMeter_ok callee (T.wf o) (T.canon o))
           ((skewMeterToTargetSkew vt T o callee hcode hsys host).up.run g.l) ∧
+        HEq g.u.2 g.l.1 ∧
         (∃ j, (ChordState.init ir plan.blocks ms vm).phase = .atHead j) ∧
         vt.adequacy.atCleanReturn s m' ∧
         Reads (vt.adequacy.readExitCode s m') (vt.adequacy.readRemCu s m')
@@ -3020,6 +3084,7 @@ theorem skewMeter_target_sound {Arch MState : Type}
         vt.adequacy.sim_observes_halt s ir plan sys host
           (T.wf o) (T.canon o) hsys hcode code v m' hhalt
       exact .inl ⟨r0, oF, g, kHost, m', hStepN, rfl, rfl, rfl, rfl, hk1, rfl, hown,
+        heq_of_eq (rfl : fM = fM),
         canonicalPlan_init_atHead callee (T.wf o) (T.canon o) hsys.pcWf (T.entry_state o hvm), r1,
         Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
@@ -3056,6 +3121,7 @@ theorem skewMeter_x64_sound (T : Text) (o : OptPreset) (callee : Nat → Bool)
         (S.down.run g).1 = kHost ∧
         chordOwnTest ir plan.blocks callee ms sys (canonicalPlan_checkedMeter_ok callee (T.wf o) (T.canon o))
           ((skewMeterToTargetSkew X64Safe.target T o callee hcode hsys host).up.run g.l) ∧
+        HEq g.u.2 g.l.1 ∧
         (∃ j, (ChordState.init ir plan.blocks ms vm).phase = .atHead j) ∧
         X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
         Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1)
@@ -3095,6 +3161,7 @@ theorem skewMeter_arm64_sound (T : Text) (o : OptPreset) (callee : Nat → Bool)
         (S.down.run g).1 = kHost ∧
         chordOwnTest ir plan.blocks callee ms sys (canonicalPlan_checkedMeter_ok callee (T.wf o) (T.canon o))
           ((skewMeterToTargetSkew Arm64Safe.target T o callee hcode hsys host).up.run g.l) ∧
+        HEq g.u.2 g.l.1 ∧
         (∃ j, (ChordState.init ir plan.blocks ms vm).phase = .atHead j) ∧
         Arm64AdequacyBundle.atCleanReturn s m' ∧
         Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m')
@@ -3271,6 +3338,98 @@ theorem witness_skewMeter_sound :
 #trjitt_verify_axioms chord_stitch_observesWithin
 #trjitt_verify_axioms chord_stitchToBase_observesWithin
 #trjitt_verify_axioms chordRest_cu
+/-- An optional entry flush cannot witness a scheduled run, for any
+target, meter plan or budget. A handover chosen by the machine itself
+is a `.step` and remains admissible. -/
+theorem entry_flush_not_scheduled {ir : PackedIrProg} {blocks : Array MachBlock}
+    {ms : Array MeterAt} {sys : SyscallHandler} {x z : ChordState}
+    (ok : match x.phase with | .inSpan .. | .halted .. => False | _ => True)
+    (tail : ChordPath ir blocks ms sys x.flushToHandover z) :
+    ¬ (ChordPath.cons (.flush ok) tail).Own := fun h => h.1
+
+namespace ChargeExample
+
+private def vm := { witnessVm 0 0 5 with pc := 8 }
+private def bs := #[mkWitnessBlock 0 8 9 1]
+private def ms := plainMeter witnessIr bs
+private def x := ChordState.init witnessIr bs ms vm
+private def tick := chordFastStep witnessIr bs ms witnessPassSys
+private def y := (tick x).getD x
+private def z := (tick y).getD y
+private def cold := packedColdStep witnessIr witnessPassSys z.toColdState
+private def haltOk : Option ColdState → Bool
+  | some (.halted .ok _) => true
+  | _ => false
+private def finalVm : Option ColdState → VmState
+  | some (.halted _ v) => v
+  | _ => default
+private def crossed : ChordPhase → Bool
+  | .handover => true
+  | _ => false
+
+private theorem tick_eq {a : Option ChordState} {b} (h : a.isSome = true) :
+    a = some (a.getD b) := by cases a <;> first | rfl | cases h
+
+private theorem halt_eq {a : Option ColdState} (h : haltOk a = true) :
+    a = some (.halted .ok (finalVm a)) := by
+  unfold haltOk at h
+  split at h
+  · rfl
+  · cases h
+
+private theorem crossed_eq {p} (h : crossed p = true) : p = .handover := by
+  cases p <;> first | rfl | cases h
+
+end ChargeExample
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 2000000 in
+open ChargeExample in
+/-- The one-block fast image charges one unit at the syscall header.
+Returning to pc 9 leaves the image and the cold exit debits another unit. -/
+theorem charged_then_cold :
+    ∃ (hm : MeterOk witnessIr bs (fun _ => false) ms)
+      (c : (chordHandover witnessIr bs (fun _ => false) ms witnessPassSys hm).Cross)
+      (p : ChordPath witnessIr bs ms witnessPassSys x c.1)
+      (v : VmState),
+      c.1.phase = .handover ∧ p.Own ∧ p.abstractSteps = 1 ∧ p.debits = [1, 0] ∧
+      iter (packedColdStep witnessIr witnessPassSys) 1 c.1.toColdState = some (.halted .ok v) ∧
+      coldDebits witnessIr witnessPassSys 1 c.1.toColdState = [1] ∧
+      v.cu = 3 ∧ p.debits.sum + (coldDebits witnessIr witnessPassSys 1 c.1.toColdState).sum =
+        vm.cu.toInt - v.cu.toInt := by
+  have hm : MeterOk witnessIr bs (fun _ => false) ms :=
+    plainMeter_ok _ _ _ (by
+      intro i hi
+      change i < 1 at hi
+      have : i = 0 := by omega
+      subst i
+      exact Nat.zero_lt_succ 0)
+  have e₁ : tick x = some y := tick_eq (b := x) (by decide +kernel)
+  have e₂ : tick y = some z := tick_eq (b := y) (by decide +kernel)
+  let p : ChordPath witnessIr bs ms witnessPassSys x z :=
+    .cons (.step e₁) (.cons (.step e₂) (.stay _))
+  have inv := ChordPath.preserves_inv hm (chordInit_inv witnessIr bs ms vm) p
+  have rest : z.phase = .handover := crossed_eq (by decide +kernel)
+  have hpot : z.pot = 0 := by decide +kernel
+  have fast : p.debits = [1, 0] := by
+    change [x.meterCu - y.meterCu, y.meterCu - z.meterCu] = [1, 0]
+    decide +kernel
+  have slow : coldDebits witnessIr witnessPassSys 1 z.toColdState = [1] := by decide +kernel
+  have ret : cold = some (.halted .ok (finalVm cold)) := halt_eq (by decide +kernel)
+  have hc : (finalVm cold).cu = 3 := by decide +kernel
+  have ticks : p.abstractSteps = 1 := by
+    change chordStepAbstractTicks witnessIr bs ms witnessPassSys x +
+      (chordStepAbstractTicks witnessIr bs ms witnessPassSys y + 0) = 1
+    decide +kernel
+  refine ⟨hm, ⟨z, inv, hpot, .inl rest⟩, p, finalVm cold, rest, ⟨trivial, trivial, trivial⟩, ticks, fast, ?_, slow, hc, ?_⟩
+  · change iter (packedColdStep witnessIr witnessPassSys) 1 z.toColdState = _
+    rw [iter, show packedColdStep witnessIr witnessPassSys z.toColdState = _ from ret]
+    rfl
+  · change p.debits.sum + (coldDebits witnessIr witnessPassSys 1 z.toColdState).sum = _
+    rw [fast, slow, hc]
+    decide
+
+#trjitt_verify_axioms entry_flush_not_scheduled
+#trjitt_verify_axioms charged_then_cold
 #trjitt_verify_axioms chord_stitch_effect_conservation_sound
 #trjitt_verify_axioms chordFastStep_silent_rank
 #trjitt_verify_axioms canonicalPlan_init_atHead

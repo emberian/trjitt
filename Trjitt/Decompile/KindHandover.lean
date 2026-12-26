@@ -854,10 +854,73 @@ def journalMemory (sys : SyscallHandler) (result : Option HOutcome) (fuel : Nat)
     | .halt .ok z => some z.mem
     | _ => none
 
+/-- Execution to an explicit miss leaf. Failed operations and exhausted
+fuel have no constructor. The last index is memory at the leaf. -/
+inductive TreeMiss (ver : Version) : HTree → Vals → GuestMem → GuestMem → Prop
+  | leaf {ρ m} : TreeMiss ver .miss ρ m m
+  | op {o t ρ m ρ' m' z} : gop ver ρ m o = some (ρ', m') →
+      TreeMiss ver t ρ' m' z → TreeMiss ver (.op o t) ρ m z
+  | branch {w c a b y n ρ m z} :
+      TreeMiss ver (if jccV w c (a.ev ρ) (b.ev ρ) then y else n) ρ m z →
+      TreeMiss ver (.br w c a b y n) ρ m z
+
+theorem TreeMiss.none {v t ρ m z} (h : TreeMiss v t ρ m z) : htree v t ρ m = none := by
+  induction h with
+  | leaf => rfl
+  | op e _ ih => simp only [htree, e, Option.bind_some, ih]
+  | branch _ ih =>
+    rw [htree]
+    split at ih <;> rename_i e <;> simpa only [e, Bool.false_eq_true, ↓reduceIte] using ih
+
+/-- The actual jump chain to a miss within a positive-fuel segment. -/
+inductive SegmentMiss (v : Version) (G : HGraph) :
+    Nat → Nat → Vals → GuestMem → GuestMem → Prop
+  | here {f j ρ m z} : j < G.nodes.size → TreeMiss v (G.nodes.getD j .miss) ρ m z →
+      SegmentMiss v G (f + 1) j ρ m z
+  | jump {f j ρ m i σ m' z} :
+      htree v (G.nodes.getD j .miss) ρ m = some (.jump i σ m') →
+      SegmentMiss v G f i σ m' z → SegmentMiss v G (f + 1) j ρ m z
+
+theorem SegmentMiss.none {v G f j ρ m z} (h : SegmentMiss v G f j ρ m z) :
+    hseg v G f j ρ m = none := by
+  induction h with
+  | here _ h => rw [hseg, h.none]
+  | jump e _ ih => rw [hseg, e]; exact ih
+
+/-- A miss in this segment or after a sequence of continuing syscalls. -/
+inductive RunMiss (v : Version) (sys : SyscallHandler) (G : HGraph) (f : Nat) :
+    Nat → Nat → Vals → GuestMem → ByteArray → ByteArray → GuestMem → Prop
+  | here {n j ρ m rd rp z} : SegmentMiss v G f j ρ m z →
+      RunMiss v sys G f (n + 1) j ρ m rd rp z
+  | call {n j ρ m rd rp z h regs u i args σ m' q} :
+      hseg v G f j ρ m = some (.call h regs u i args σ m') → u.toNat < 2 ^ 63 →
+      sys h (seen regs u m' rd rp) = .cont q →
+      RunMiss v sys G f n i (args.map (·.ev ((σ.push q.regs[0]!).push q.cu.toUInt64)))
+        q.mem q.returnData q.returnProgramId z →
+      RunMiss v sys G f (n + 1) j ρ m rd rp z
+
+theorem RunMiss.none {v G f n j ρ m rd rp z} (h : RunMiss v sys G f n j ρ m rd rp z) :
+    hrun v sys G f n j ρ m rd rp = none := by
+  induction h with
+  | here e => rw [hrun, e.none]
+  | call e hu hc _ ih => simp only [hrun, e, hu, ↓reduceIte, hc, ih]
+
+/-- Undo consumes the pairs held in the memory reached at this miss. -/
+theorem RunMiss.rollback {v G f n j ρ m rd rp z} (h : RunMiss v sys G f n j ρ m rd rp z)
+    {Y : Lay} {ps : List (UInt64 × UInt64)} {u : VmState}
+    (hw : World L m) (hy : Y.wf L = true) (_hf : Y.free = false)
+    (log : Jnl L Y m ps z) (start : UndoStarts Y z u) :
+    hrun v sys G f n j ρ m rd rp = Option.none ∧
+    ∃ k w, (∀ e, runFuel undoProg sys (k + e) u = .halt .ok w) ∧ SameAccounts w.mem m := by
+  obtain ⟨k, w, _, halted, _, accounts⟩ := rollback_journal (sys := sys) hy hw log start
+  exact ⟨h.none, k, w, halted, accounts⟩
+
 /-- Commit a handover in place or run the undo image on a miss. Both clauses concern
     the same invocation. The graph interpreter returns `none` on a miss (including
     exhaustion) and erases the dirty memory. The host supplies that memory and the
-    physical journal `Jnl`, which includes `Takes` for exactly its live entries. -/
+    physical journal `Jnl`, which includes `Takes` for exactly its live entries.
+    For an explicit miss the last clause tracks the leaf memory through
+    jumps and calls, ruling out a mere exhaustion report. -/
 theorem handover_journal_commit_sound {S : CallSpec} (hS : Obeys sys S)
     {G : HGraph} {A : Array KSt} {F : Nat} (hC : FollowsH P L S G A F)
     {p : VmState} (hp : Starts P L p) {f n : Nat} (hf : f * F < 2 ^ 62) (hcu : 0 ≤ p.cu.toInt) :
@@ -872,9 +935,13 @@ theorem handover_journal_commit_sound {S : CallSpec} (hS : Obeys sys S)
       UndoStarts Y m_dirty u →
       ∃ k z, k ≤ 9 * Y.pairs + 3 ∧ (∀ e, runFuel undoProg sys (k + e) u = .halt .ok z) ∧
         (∀ e, journalMemory sys result (k + e) u = some z.mem) ∧
-        MemRel (OwnAddr L) z.mem p.mem ∧ SameAccounts z.mem p.mem) := by
+        MemRel (OwnAddr L) z.mem p.mem ∧ SameAccounts z.mem p.mem) ∧
+    (∀ (m : GuestMem) (Y : Lay) ps u,
+      RunMiss P.version sys G f n 0 #[p.regs[2]!, p.cu.toUInt64] p.mem p.returnData p.returnProgramId m →
+      Y.wf L = true → Y.free = false → Jnl L Y p.mem ps m → UndoStarts Y m u →
+      result = none ∧ ∃ k w, (∀ e, runFuel undoProg sys (k + e) u = .halt .ok w) ∧ SameAccounts w.mem p.mem) := by
   intro result
-  refine ⟨?_, ?_⟩
+  refine ⟨?_, ?_, fun _ _ _ _ miss hy hn log start => miss.rollback hp.world hy hn log start⟩
   rotate_left
   · intro missed Y m_dirty ps u hY hJ hu
     obtain ⟨k, z, bound, run, restored⟩ := rollback_journal (sys := sys) hY hp.world hJ hu
@@ -885,6 +952,89 @@ theorem handover_journal_commit_sound {S : CallSpec} (hS : Obeys sys S)
     fun _ _ => by rw [h, journalMemory, hmatch.mem],
     by rw [hmatch.mem]; exact hjnl.lay,
     by rw [hmatch.mem]; exact hjnl.fixed, hcont⟩
+
+namespace MissExample
+
+def limits : Lims := { stack := 24, heap := 0 }
+def layout : Lay := { ret := 0, units := 0x200000010, jnl := 0x200000000, pairs := 1 }
+
+/-- One prelogged word at the base of input. -/
+def mem (b : UInt8) : GuestMem where
+  rodata := ⟨0, .empty, false⟩
+  stack := ⟨0x200000000, ⟨#[0,0,0,0,4,0,0,0, 5,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0]⟩, true⟩
+  heap := ⟨0x300000000, .empty, true⟩
+  input := ⟨0x400000000, ⟨#[b,0,0,0,0,0,0,0]⟩, true⟩
+
+def graph : HGraph := ⟨#[.op (.store .b1 (.k 0x400000000) (.k 9)) .miss]⟩
+def undo : VmState := {
+  regs := #[0,0x200000010,0x200000000,0,0,0,0,0,0,0,0]
+  pc := 0, cu := 12, frames := #[], mem := mem 9 }
+
+private theorem ext_empty (i : Nat) : regionAt (mem 5) (.ext i) = default := by
+  rw [regionAt, getElem!_neg _ i (by change ¬ i < 0; omega)]
+
+private theorem world : World limits (mem 5) := by
+  have active (ix : RIx) (i : Nat) (h : i < (regionAt (mem 5) ix).data.size) :
+      ix = .flat .stack ∨ ix = .flat .input := by
+    cases ix with
+    | ext j => rw [ext_empty] at h; exact absurd h (Nat.not_lt_zero _)
+    | flat r => cases r <;> first | exact .inl rfl | exact .inr rfl | exact absurd h (Nat.not_lt_zero _)
+  refine ⟨?_, ?_, ⟨rfl, Nat.le_refl _, rfl⟩, ⟨rfl, Nat.le_refl _, rfl⟩, rfl,
+    (fun _ _ h => nomatch h), (fun h => nomatch h)⟩
+  · intro ix jx i j ne hi hj
+    rcases active ix i hi with rfl | rfl <;> rcases active jx j hj with rfl | rfl
+    · exact absurd rfl ne
+    · change i < 24 at hi
+      change 0x200000000 + i ≠ 0x400000000 + j
+      omega
+    · change j < 24 at hj
+      change 0x400000000 + i ≠ 0x200000000 + j
+      omega
+    · exact absurd rfl ne
+  · intro ix
+    cases ix with
+    | ext j => rw [ext_empty]; decide
+    | flat r => cases r <;> decide
+
+private theorem prelogged : Jnl limits layout (mem 5) [(0x400000000,5)] (mem 5) := by
+  refine ⟨by decide, ?_, ?_, ?_, ?_⟩
+  · rintro (_ | j) e h
+    · cases h; exact ⟨rfl, rfl⟩
+    · simp at h
+  · intro j lo hi
+    change 1 ≤ j at lo
+    change j < 1 at hi
+    omega
+  · intro e he _
+    obtain rfl := List.mem_singleton.mp he
+    exact .inr (by decide)
+  · exact (Takes.refl limits (mem 5)).push world.apart (a := 0x400000000) (v := 5) rfl
+
+/-- A store changes input byte 5 to 9 before a miss. The one-pair undo
+program starts on byte 9, halts successfully and restores byte 5. -/
+theorem miss_after_one_write :
+    RunMiss .v0 defaultSyscallHandler graph 1 1 0 #[0, 12] (mem 5) .empty .empty (mem 9) ∧
+    Jnl limits layout (mem 5) [(0x400000000,5)] (mem 9) ∧
+    UndoStarts layout (mem 9) undo ∧ undo.mem.input.data.get! 0 = 9 ∧
+    ∃ k z, (∀ e, runFuel undoProg defaultSyscallHandler (k + e) undo = .halt .ok z) ∧
+      SameAccounts z.mem (mem 5) ∧ z.mem.input.data.get! 0 = 5 := by
+  have miss : RunMiss .v0 defaultSyscallHandler graph 1 1 0 #[0, 12] (mem 5) .empty .empty (mem 9) :=
+    .here (.here (by decide) (.op (ρ' := #[0, 12]) (m' := mem 9) rfl .leaf))
+  have start : UndoStarts layout (mem 9) undo :=
+    ⟨rfl, rfl, ⟨rfl, rfl⟩, rfl, rfl, by decide⟩
+  have hy : layout.wf limits = true := by decide
+  have store : (mem 5).store .b1 0x400000000 9 = some (mem 9) := rfl
+  have log := prelogged.change hy (store_rel store) (by
+    intro x hx
+    change 0x400000000 ≤ x ∧ x < 0x400000000 + 1 at hx
+    refine ⟨.inr (by change 0x200000010 ≤ x; omega), .inr ⟨_, List.mem_cons_self .., by decide, ?_⟩⟩
+    change 0x400000000 ≤ x ∧ x < 0x400000000 + 8
+    omega) (fun _ h => store_fixed store h)
+  obtain ⟨_, k, z, run, same⟩ := miss.rollback world hy rfl log start
+  refine ⟨miss, log, start, rfl, k, z, run, same, ?_⟩
+  exact same.2 (.flat .input) (by decide) (by decide) 0 (by rw [(same.1.reg _).2.1]; decide)
+
+end MissExample
 
 end
 
@@ -1308,6 +1458,7 @@ end Trjitt.Decompile.Kind
 #trjitt_verify_axioms Trjitt.Decompile.Kind.handover_packed_resume_sound
 #trjitt_verify_axioms Trjitt.Decompile.Kind.rollback_journal
 #trjitt_verify_axioms Trjitt.Decompile.Kind.handover_journal_commit_sound
+#trjitt_verify_axioms Trjitt.Decompile.Kind.MissExample.miss_after_one_write
 #trjitt_verify_axioms Trjitt.Decompile.Kind.weaveH_tracks
 #trjitt_verify_axioms Trjitt.Decompile.Kind.knitH_follows
 #trjitt_verify_axioms Trjitt.Decompile.Kind.DefiWitness.defiSwap_follows

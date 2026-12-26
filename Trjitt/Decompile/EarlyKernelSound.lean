@@ -441,18 +441,103 @@ def DataUnread {α : Type} (q : Look α) (A : Bank) (g : Nat) : Prop :=
 theorem verOk_acctOk (name now ovEq : ByteArray) (i : UInt64) :
     acctOk name now ovEq i = verOk (word name i) (word now i) (word ovEq i != 0) := rfl
 
-/-- Tier 0 (`verOk`): version equality or overlay content witness yields exact account equality. -/
+/-- A version names a snapshot of one account. A write to that account
+advances its counter without wrapping. Other accounts can change freely. -/
+inductive VersionTrail (g : Nat) (A : Bank) (s : UInt64) : Bank → UInt64 → Prop
+  | start : s < overlay_ → VersionTrail g A s A s
+  | other {B : Bank} {v : UInt64} (t : VersionTrail g A s B v)
+      (k : Nat) (a : AcctSt) (h : k ≠ g) :
+      VersionTrail g A s (fun i => if i = k then a else B i) v
+  | write {B : Bank} {v : UInt64} (t : VersionTrail g A s B v) (C : Bank)
+      {u : UInt64} (inc : v < u) (bound : u < overlay_) : VersionTrail g A s C u
+
+theorem VersionTrail.valid {A B : Bank} {g : Nat} {s v : UInt64}
+    (t : VersionTrail g A s B v) :
+    s < overlay_ ∧ s.toNat ≤ v.toNat ∧ (s = v → B g = A g) := by
+  induction t with
+  | start hs => exact ⟨hs, Nat.le_refl _, fun _ => rfl⟩
+  | other _ k a h ih =>
+    exact ⟨ih.1, ih.2.1, fun e => by simpa only [ite_eq_right (Ne.symm h)] using ih.2.2 e⟩
+  | write _ _ h _ ih =>
+    have lt := Nat.lt_of_le_of_lt ih.2.1 (UInt64.lt_iff_toNat_lt.mp h)
+    exact ⟨ih.1, Nat.le_of_lt lt, fun e => absurd (congrArg UInt64.toNat e) (Nat.ne_of_lt lt)⟩
+
+/-- The zero padding convention of `AcctSt` makes a finite byte comparison complete. -/
+def Padded (a : AcctSt) : Prop :=
+  (∀ j, 32 ≤ j → a.owner j = 0) ∧ (∀ i, a.len ≤ i → a.data i = 0)
+
+def overlayCompare (a b : AcctSt) : Bool :=
+  a.lam == b.lam && a.len == b.len &&
+    (List.range 32).all (fun j => a.owner j == b.owner j) &&
+    (List.range a.len).all (fun i => a.data i == b.data i)
+
+theorem overlayCompare_refl (a : AcctSt) : overlayCompare a a = true := by
+  simp [overlayCompare, List.all_eq_true]
+
+theorem overlayCompare_sound {a b : AcctSt} (ha : Padded a) (hb : Padded b)
+    (h : overlayCompare a b = true) : a = b := by
+  simp only [overlayCompare, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at h
+  obtain ⟨⟨⟨hl, hn⟩, ho⟩, hd⟩ := h
+  refine acct_ext fun p => ?_
+  cases p with
+  | lam => exact congrArg UInt64.toNat hl
+  | len => exact hn
+  | owner j =>
+    apply congrArg UInt8.toNat
+    by_cases hj : j < 32
+    · exact ho j hj
+    · exact (ha.1 j (Nat.le_of_not_lt hj)).trans (hb.1 j (Nat.le_of_not_lt hj)).symm
+  | data i =>
+    apply congrArg UInt8.toNat
+    by_cases hi : i < a.len
+    · exact hd i hi
+    · exact (ha.2 i (by omega)).trans (hb.2 i (by omega)).symm
+
+/-- Source of the version fields at the validation boundary. -/
+inductive VersionEvidence (A B : Bank) (g : Nat) : UInt64 → UInt64 → Bool → Prop
+  | committed {s v : UInt64} {b : Bool} (t : VersionTrail g A s B v) :
+      VersionEvidence A B g s v b
+  | overlay {v : UInt64} {b : Bool} (ha : Padded (A g)) (hb : Padded (B g))
+      (checked : overlayCompare (B g) (A g) = b) : VersionEvidence A B g overlay_ v b
+
+/-- A passing tier-zero check identifies the account by a nonwrapping
+write history or by comparing the live and predicted images. -/
 theorem verOk_sound {A B : Bank} {g : Nat} {seenVer ver : UInt64} {ovEq : Bool}
-    (hver : seenVer ≠ overlay_ → seenVer = ver → B g = A g)
-    (hov : seenVer = overlay_ → ovEq = true → B g = A g)
-    (hok : verOk seenVer ver ovEq = true) :
-    B g = A g := by
-  unfold verOk at hok
-  by_cases h : seenVer = overlay_
-  · rw [ite_eq_left (by simpa using h)] at hok
-    exact hov h hok
-  · rw [ite_eq_right (by simpa using h)] at hok
-    exact hver h (by simpa using hok)
+    (ev : VersionEvidence A B g seenVer ver ovEq)
+    (hok : verOk seenVer ver ovEq = true) : B g = A g := by
+  cases ev with
+  | committed t =>
+    have ne : seenVer ≠ overlay_ := fun h => Nat.ne_of_lt (UInt64.lt_iff_toNat_lt.mp t.valid.1) (congrArg UInt64.toNat h)
+    exact t.valid.2.2 (by simpa [verOk, ne] using hok)
+  | overlay ha hb checked =>
+    exact overlayCompare_sound hb ha (checked.trans (by simpa [verOk] using hok))
+
+/-- Account zero survives a write at one. The prediction hits too, but
+changing byte zero of the prediction rejects it. -/
+theorem verOk_both_routes :
+    ∃ A B C : Bank, (B 1).lam ≠ (A 1).lam ∧
+      VersionEvidence A B 0 7 7 false ∧ verOk 7 7 false = true ∧
+      VersionEvidence A B 0 overlay_ 7 true ∧ verOk overlay_ 7 true = true ∧
+      (C 0).data 0 ≠ (A 0).data 0 ∧
+      verOk overlay_ 7 (overlayCompare (B 0) (C 0)) = false := by
+  let acct (x : UInt8) : AcctSt := ⟨1, fun _ => 0, 1, fun i => if i = 0 then x else 0⟩
+  let A : Bank := fun _ => acct 2
+  let B : Bank := fun i => if i = 1 then .gone else A i
+  have hp : Padded (A 0) :=
+    ⟨fun _ _ => rfl, fun i hi => by change 1 ≤ i at hi; simp [A, acct, show i ≠ 0 by omega]⟩
+  refine ⟨A, B, fun _ => acct 3, ?_, .committed (.other (.start (by decide)) 1 .gone (by decide)),
+    rfl, .overlay hp hp (overlayCompare_refl _), rfl, ?_, rfl⟩
+  · change (0 : UInt64) ≠ 1
+    decide
+  · change (3 : UInt8) ≠ 2
+    decide
+
+/-- Account equality alone cannot certify the reserved non-version. -/
+theorem no_reserved_version (A : Bank) (g : Nat) :
+    ¬ VersionEvidence A A g none_ none_ false := by
+  intro h
+  cases h with
+  | committed t => exact absurd t.valid.1 (by decide)
 
 /-- Tier 2 (`roomOk`): generalized `[lo, hi]` room characterization for any `u64` balance or accumulator word. -/
 theorem roomOk_iff (seen : UInt64) (cs : List Check) (cur : UInt64) :
@@ -1033,8 +1118,7 @@ theorem chunkMergeOk_commit_sound {α : Type} {q : Look α} {A B : Bank} {c : Ch
 structure TierWitness {α : Type} (q : Look α) (A B : Bank) (g : Nat)
     (seenVer ver : UInt64) (ovEq hdrSame dataReadTouched : Bool)
     (left lamLo lamHi readChunks dirtyChunksSince shift : UInt64) (cs : List Check) : Prop where
-  verEq : seenVer ≠ overlay_ → seenVer = ver → B g = A g
-  ovMatch : seenVer = overlay_ → ovEq = true → B g = A g
+  version : VersionEvidence A B g seenVer ver ovEq
   hdr : hdrSame = true → HdrSame (B g) (A g)
   unread : dataReadTouched = false → DataUnread q A g
   noted : Noted q A g left cs lamLo lamHi
@@ -1053,7 +1137,7 @@ theorem accountTier_stands_sound {α : Type} {q : Look α} {A B : Bank} {g : Nat
       (match a with | .place h _ _ | .least h _ _ => h = g) → a.holds B := by
   unfold accountTier at hok
   by_cases hv : verOk seenVer ver ovEq = true
-  · have hEq := verOk_sound hw.verEq hw.ovMatch hv
+  · have hEq := verOk_sound hw.version hv
     intro a ha hg
     have self := q.stands_self A _ a ha
     cases a with
@@ -1147,6 +1231,8 @@ end Witness
 #trjitt_verify_axioms all_take_ov
 #trjitt_verify_axioms first_take_ov
 #trjitt_verify_axioms verOk_sound
+#trjitt_verify_axioms verOk_both_routes
+#trjitt_verify_axioms no_reserved_version
 #trjitt_verify_axioms roomOk_iff
 #trjitt_verify_axioms balance_no_wrap_sound
 #trjitt_verify_axioms dataWord_writeDataWord_self

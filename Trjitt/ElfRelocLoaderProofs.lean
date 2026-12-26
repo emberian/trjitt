@@ -195,7 +195,7 @@ theorem relocateSections_step {elf : ByteArray} {symOff? : Option Nat}
       (rodata' = rodata ∨
         ∃ p : RelocPatch, p.off = (Rel.read elf (d + i * 16)).rOffset - a ∧
           rodata' = applyReloc rodata p) := by
-  unfold loadRelocatedElf.relocateSections at h
+  unfold loadRelocatedElf.relocateSections loadRelocatedElf.relocateSections.go at h
   rcases ite_eq_cases h with ⟨hc, h⟩ | ⟨hc0, h⟩
   · have ht : (Rel.read elf (d + i * 16)).rType = R_BPF_NONE := beq_iff_eq.mp hc
     exact ⟨.inl ht, fun h8 => absurd (ht.symm.trans h8) (by decide), _, _, h, .inl rfl⟩
@@ -262,7 +262,7 @@ theorem relocateSections_size (elf : ByteArray) (symOff? : Option Nat)
   induction fuel with
   | zero =>
     intro i rodata cnt out cnt' h
-    unfold loadRelocatedElf.relocateSections at h
+    unfold loadRelocatedElf.relocateSections loadRelocatedElf.relocateSections.go at h
     rw [← (Prod.mk.inj (ok_inj h)).1]
   | succ k ih =>
     intro i rodata cnt out cnt' h
@@ -288,7 +288,7 @@ theorem relocateSections_frame (elf : ByteArray) (symOff? : Option Nat)
   induction fuel with
   | zero =>
     intro i rodata cnt out cnt' h j hj
-    unfold loadRelocatedElf.relocateSections at h
+    unfold loadRelocatedElf.relocateSections loadRelocatedElf.relocateSections.go at h
     rw [← (Prod.mk.inj (ok_inj h)).1]
   | succ k ih =>
     intro i rodata cnt out cnt' h j hj
@@ -896,13 +896,13 @@ theorem relocateSegments_sizes (elf : ByteArray) (tvaddr : UInt64) (dynTbl : Dyn
     induction fuel with
     | zero =>
       intro i text rodata rr cnt res h
-      unfold loadRelocatedElf.relocateSegments at h
+      unfold loadRelocatedElf.relocateSegments loadRelocatedElf.relocateSegments.go at h
       have := ok_inj h
       subst this
       exact ⟨rfl, rfl⟩
     | succ k ih =>
       intro i text rodata rr cnt res h
-      unfold loadRelocatedElf.relocateSegments at h
+      unfold loadRelocatedElf.relocateSegments loadRelocatedElf.relocateSegments.go at h
       reloc_seg_ih
 
 theorem section_sizes (rodata : ByteArray) (tb lo hi ts n : Nat)
@@ -1135,7 +1135,7 @@ theorem relocateSegments_relative_va_zero (elf : ByteArray) (tvaddr : UInt64) (d
     ∃ e, loadRelocatedElf.relocateSegments elf tvaddr dynTbl tb rb strRange? d (k + 1) i text rodata
       rr cnt = .error e :=
   error_of_not_ok fun _ h => by
-    unfold loadRelocatedElf.relocateSegments at h
+    unfold loadRelocatedElf.relocateSegments loadRelocatedElf.relocateSegments.go at h
     rcases ite_eq_cases h with ⟨hc, h⟩ | ⟨-, h⟩
     · exact absurd ((beq_iff_eq.mp hc).symm.trans ht) (by decide)
     rcases ite_eq_cases h with ⟨-, h⟩ | ⟨hc, h⟩
@@ -1167,7 +1167,7 @@ theorem relocateSegments_function_outside_text (elf : ByteArray) (tvaddr : UInt6
     obtain ⟨dtRel, dtRelSz, dtSymtab, dtStrtab, dtStrsz⟩ := dynTbl
     have hsym : dtSymtab = some symBase := hsym
     subst hsym
-    unfold loadRelocatedElf.relocateSegments at h
+    unfold loadRelocatedElf.relocateSegments loadRelocatedElf.relocateSegments.go at h
     rcases ite_eq_cases h with ⟨hc, h⟩ | ⟨-, h⟩
     · exact absurd ((beq_iff_eq.mp hc).symm.trans ht) (by decide)
     rcases ite_eq_cases h with ⟨-, h⟩ | ⟨-, h⟩

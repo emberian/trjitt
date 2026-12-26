@@ -24,6 +24,102 @@ def rest : Nat → Nat → Array Bool × Array Nat → Array Bool × Array Nat
 def blockOrder (n : Nat) (want : Array Nat) : Array Nat :=
   (rest n 0 (want.foldl take (Array.replicate n false, Array.emptyWithCapacity n))).2
 
+/-! The compiler stores marks as bytes. Decoding is only used in the proof. -/
+
+private def zeros : Nat → ByteArray → ByteArray
+  | 0, b => b
+  | n + 1, b => zeros n (b.push 0)
+
+private abbrev OrderState := ByteArray × Array Nat
+
+@[inline] private def takeByte (s : OrderState) (i : Nat) : OrderState :=
+  if h : i < s.1.size then
+    if s.1[i] == 1 then s else (s.1.set i 1 h, s.2.push i)
+  else s
+
+-- In the suffix pass each candidate occurs just once. No later read can
+-- observe a mark written here, so borrow the table and only append to out.
+private def restBytes (marks : ByteArray) : Nat → Nat → Array Nat → Array Nat
+  | 0, _, out => out
+  | n + 1, i, out =>
+    let out := if h : i < marks.size then
+        if marks[i] == 1 then out else out.push i
+      else out
+    restBytes marks n (i + 1) out
+
+private def blockOrderBytes (n : Nat) (want : Array Nat) : Array Nat :=
+  let init := (zeros n (ByteArray.emptyWithCapacity n), Array.emptyWithCapacity n)
+  let (marks, out) := want.foldl takeByte init
+  restBytes marks n 0 out
+
+private def decodeMarks (s : OrderState) : Array Bool × Array Nat :=
+  (s.1.data.map (· == 1), s.2)
+
+private theorem zeros_data (n : Nat) (b : ByteArray) :
+    (zeros n b).data = b.data ++ Array.replicate n 0 := by
+  induction n generalizing b with
+  | zero => simp [zeros]
+  | succ n ih =>
+    rw [zeros, ih]
+    change b.data.push 0 ++ _ = _
+    apply Array.toList_inj.mp
+    simp [List.replicate_succ, List.append_assoc]
+
+private theorem decode_take (s : OrderState) (i : Nat) :
+    decodeMarks (takeByte s i) = take (decodeMarks s) i := by
+  by_cases h : i < s.1.size
+  · have hm : i < (decodeMarks s).1.size := by simpa [decodeMarks] using h
+    rw [takeByte, dite_eq_left h, take, dite_eq_left hm]
+    simp only [decodeMarks, Array.getElem_map, ByteArray.getElem_eq_getElem_data]
+    split
+    · rfl
+    · simp [ByteArray.set, Array.map_set]
+  · have hm : ¬ i < (decodeMarks s).1.size := by simpa [decodeMarks] using h
+    rw [takeByte, dite_eq_right h, take, dite_eq_right hm]
+
+private theorem decode_rest (marks : ByteArray) (n i : Nat) (seen : Array Bool) (out : Array Nat)
+    (sz : seen.size = marks.size)
+    (same : ∀ j, i ≤ j → ∀ hj : j < marks.size, seen[j]'(by omega) = (marks[j] == 1)) :
+    (rest n i (seen, out)).2 = restBytes marks n i out := by
+  induction n generalizing i seen out with
+  | zero => rfl
+  | succ n ih =>
+    rw [rest, restBytes, take]
+    dsimp only
+    by_cases hi : i < marks.size
+    · rw [dite_eq_left hi, dite_eq_left (show i < seen.size by omega), same i (Nat.le_refl _) hi]
+      split
+      · apply ih _ _ _ sz
+        exact fun j h => same j (by omega)
+      · refine ih _ _ _ (by simp [sz]) ?_
+        intro j h hj
+        rw [Array.getElem_set_ne, same j (by omega) hj] <;> omega
+    · rw [dite_eq_right hi, dite_eq_right (show ¬ i < seen.size by omega)]
+      apply ih _ _ _ sz
+      exact fun j h => same j (by omega)
+
+@[csimp] private theorem blockOrder_eq_bytes : blockOrder = blockOrderBytes := by
+  funext n want
+  have fold (l : List Nat) (s : OrderState) :
+      decodeMarks (l.foldl takeByte s) = l.foldl take (decodeMarks s) := by
+    induction l generalizing s with
+    | nil => rfl
+    | cons i l ih => rw [List.foldl_cons, ih, decode_take, List.foldl_cons]
+  let init : OrderState := (zeros n (ByteArray.emptyWithCapacity n), Array.emptyWithCapacity n)
+  have h : decodeMarks init = (Array.replicate n false, Array.emptyWithCapacity n) := by
+    simp [init, decodeMarks, zeros_data, ByteArray.emptyWithCapacity, Array.map_replicate]
+    rfl
+  unfold blockOrder blockOrderBytes
+  dsimp only
+  rw [← h, ← Array.foldl_toList, ← Array.foldl_toList, ← fold]
+  generalize List.foldl takeByte _ _ = st
+  obtain ⟨marks, out⟩ := st
+  refine decode_rest _ _ _ _ _ (by simp [decodeMarks]) ?_
+  intro j _ hj
+  simp [decodeMarks, ByteArray.getElem_eq_getElem_data]
+
+#trjitt_verify_axioms blockOrder_eq_bytes
+
 /-- The marks and the list agree. -/
 structure Inv (n : Nat) (s : Array Bool × Array Nat) : Prop where
   size  : s.1.size = n
@@ -149,7 +245,32 @@ def startIndex (starts : Array UInt32) (pc : UInt32) : Nat → Nat → Nat → N
     let mid := (lo + hi) / 2
     if starts[mid]! ≤ pc then startIndex starts pc fuel mid hi else startIndex starts pc fuel lo mid
 
-/-- Put the blocks with the starts `order` first, in that order, and leave the others as they are. -/
+/-- With strictly increasing leaders, the containing block is the last leader at
+    or below the hinted PC. The threshold premise states that property for block
+    `k`. The search needs at most 32 bisections for up to 2^32 blocks. -/
+theorem startIndex_of_cut (starts : Array UInt32) (pc : UInt32) (k : Nat)
+    (cut : ∀ j, j < starts.size → (starts[j]! ≤ pc ↔ j ≤ k))
+    (fuel lo hi : Nat) (hl : lo ≤ k) (hk : k < hi) (hh : hi ≤ starts.size)
+    (width : hi - lo ≤ 2 ^ fuel) : startIndex starts pc fuel lo hi = k := by
+  induction fuel generalizing lo hi with
+  | zero => simp only [Nat.pow_zero] at width; rw [startIndex]; omega
+  | succ fuel ih =>
+    rw [Nat.pow_succ] at width
+    rw [startIndex]
+    split
+    · omega
+    · dsimp only
+      have hmid := cut ((lo + hi) / 2) (by omega)
+      split
+      · rename_i h; exact ih _ _ (hmid.mp h) hk hh (by omega)
+      · rename_i h
+        have := mt hmid.mpr h
+        exact ih _ _ hl (by omega) (by omega) (by omega)
+
+/-- CAbiExports.orderOf passes arbitrary slot PCs. A profile can name an interior
+    slot, and direct emission can merge blocks. Take each containing block once,
+    at its first hint. Out-of-range hints clamp to the first or last block,
+    and an empty table ignores every hint. -/
 def arrange (order starts ends : Array UInt32) : Array UInt32 × Array UInt32 :=
   if order.isEmpty then (starts, ends) else
   let ids := blockOrder starts.size (order.map fun pc => startIndex starts pc 32 0 starts.size)
@@ -194,6 +315,12 @@ example : blockOrder 5 #[3, 1, 9, 3] = #[3, 1, 0, 2, 4] := by decide
 
 /-- Blocks at 0, 4, 9; the hint names the last one, a slot inside the second and one behind the end. -/
 example : arrange #[9, 5, 99] #[0, 4, 9] #[4, 9, 12] = (#[9, 4, 0], #[12, 9, 4]) := by decide +kernel
+
+-- A non-leader names its predecessor even when the hint list has no exact leaders.
+example : arrange #[8, 5, 12, 1] #[0, 4, 9] #[4, 9, 12] = (#[4, 9, 0], #[9, 12, 4]) := by decide +kernel
+example : arrange #[1] #[] #[] = (#[], #[]) := by decide +kernel
+
+#trjitt_verify_axioms startIndex_of_cut
 
 -- Only `arrange_spec` and `arrange_empty` are used from here on.
 attribute [irreducible] arrange

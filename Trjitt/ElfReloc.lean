@@ -702,7 +702,7 @@ def runtimeCallEncoding (text orig img : ByteArray) (textOff : Nat) (origOff : O
       `strictOob = false` (section-less `PT_LOAD` ELF without `PT_DYNAMIC`), an out-of-bounds
       immediate is left as a pre-hashed `src = 0` syscall.
     Returns `(patchedBuf, modifiedAny)`. -/
-def tagLegacyInternalCallsGo (textRoOff numSlots : Nat) (isRel32Slot : Array Bool)
+@[specialize] private def tagCallsWhere (textRoOff numSlots : Nat) (isRel32Slot : Nat → Bool)
     (strictOob : Bool) : Nat → Nat → ByteArray → Bool → Except String (ByteArray × Bool)
   | 0, _, buf, modified => .ok (buf, modified)
   | rem + 1, pc, buf, modified =>
@@ -716,29 +716,32 @@ def tagLegacyInternalCallsGo (textRoOff numSlots : Nat) (isRel32Slot : Array Boo
           -- 16-byte LDDW: skip the 2nd immediate slot completely (`pc + 2`).
           match rem with
           | 0 => .ok (buf, modified)
-          | rem' + 1 => tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem' (pc + 2) buf modified
+          | rem' + 1 => tagCallsWhere textRoOff numSlots isRel32Slot strictOob rem' (pc + 2) buf modified
         else
-          let regs := buf.get! (pos + 1)
-          let src := (regs >>> 4) &&& 0x0F
-          if opc == 0x85 && src == 0 then
+          if opc == 0x85 && ((buf.get! (pos + 1) >>> 4) &&& 0x0F) == 0 then
+            let regs := buf.get! (pos + 1)
             let imm := readU32LE buf (pos + 4)
-            if imm != 0xFFFFFFFF && !isRel32Slot.getD pc false then
+            if imm != 0xFFFFFFFF && !isRel32Slot pc then
               let immS : Int32 := Int32.ofUInt32 imm
               let tgt : Int := (pc : Int) + 1 + immS.toInt
               if tgt < 0 || tgt ≥ numSlots then
                 if strictOob then
                   .error s!"internal call out of bounds at pc={pc} -> target={tgt}"
                 else
-                  tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
+                  tagCallsWhere textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
               else
                 let out := buf.set! (pos + 1) (regs ||| 0x10)
-                tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem (pc + 1) out true
+                tagCallsWhere textRoOff numSlots isRel32Slot strictOob rem (pc + 1) out true
             else
-              tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
+              tagCallsWhere textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
           else
-            tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
+            tagCallsWhere textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
       else
-        tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
+        tagCallsWhere textRoOff numSlots isRel32Slot strictOob rem (pc + 1) buf modified
+
+def tagLegacyInternalCallsGo (textRoOff numSlots : Nat) (isRel32Slot : Array Bool)
+    (strictOob : Bool) : Nat → Nat → ByteArray → Bool → Except String (ByteArray × Bool) :=
+  tagCallsWhere textRoOff numSlots (fun pc => isRel32Slot.getD pc false) strictOob
 
 /-- Tag legacy v0..v2 non-relocated internal PC-relative calls (`opc = 0x85, src = 0, imm ≠ -1`)
     with `src = 1`, skipping 16-byte `LDDW` (`0x18`) second slots (`pc + 2`). -/
@@ -766,10 +769,10 @@ theorem tagLegacyInternalCallsGo_preserves_size (textRoOff numSlots : Nat)
     intro pc buf modified out mod' hok
     cases rem with
     | zero =>
-      simp only [tagLegacyInternalCallsGo] at hok
+      simp only [tagLegacyInternalCallsGo, tagCallsWhere] at hok
       injection hok with h; cases h; rfl
     | succ r =>
-      unfold tagLegacyInternalCallsGo at hok
+      unfold tagLegacyInternalCallsGo tagCallsWhere at hok
       dsimp only at hok
       by_cases hge : pc ≥ numSlots
       · simp only [hge, ↓reduceIte] at hok
@@ -820,7 +823,7 @@ theorem tagLegacyInternalCallsGo_skips_lddw (textRoOff numSlots rem' pc : Nat)
     tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob (rem' + 2) pc buf modified =
       tagLegacyInternalCallsGo textRoOff numSlots isRel32Slot strictOob rem' (pc + 2) buf modified := by
   have hnge : ¬ (pc ≥ numSlots) := by omega
-  simp only [tagLegacyInternalCallsGo, hnge, hb, hlddw, ↓reduceIte]
+  simp only [tagLegacyInternalCallsGo, tagCallsWhere, hnge, hb, hlddw, ↓reduceIte]
 
 def copyBytesInto (dst : ByteArray) (dstOff : Nat) (src : ByteArray) (srcOff len : Nat) : ByteArray := Id.run do
   let mut out := dst
@@ -860,21 +863,266 @@ def touchesMapped (sections : Array ElfShdr) (addr len : Nat) : Bool :=
     let base := shRelBase sh
     addr < base + sh.shSize && base < addr + len
 
+private def rel32Marks (elf : ByteArray) (rOffBase nRel textRelBase textRelEnd numSlots : Nat) :
+    ByteArray := Id.run do
+  let mut marks := zeroByteArray numSlots
+  for i in [0:nRel] do
+    let p := rOffBase + i * 16
+    if readU32LE elf (p + 8) == R_BPF_64_32 then
+      let rOff := (readU64LE elf p).toNat
+      if rOff ≥ textRelBase && rOff < textRelEnd && (rOff - textRelBase) % 8 == 0 then
+        let pc := (rOff - textRelBase) / 8
+        if h : pc < marks.size then marks := marks.set pc 1 h
+  return marks
+
+private def markView (marks : ByteArray) : Array Bool := marks.data.map (· == 1)
+
 /-- The `.text` slots that an `R_BPF_64_32` entry of the relocation table at `rOffBase`
     (`nRel` entries of 16 bytes) targets, for a text mapped at `[textRelBase, textRelEnd)`.
     Legacy PC-relative call tagging skips these slots. -/
 def rel32Slots (elf : ByteArray) (rOffBase nRel textRelBase textRelEnd numSlots : Nat) :
-    Array Bool := Id.run do
-  let mut isRel32Slot : Array Bool := Array.replicate numSlots false
-  for i in [0:nRel] do
-    let p := rOffBase + i * 16
-    let rInfo := readU64LE elf (p + 8)
-    if (rInfo &&& 0xFFFFFFFF).toUInt32 == R_BPF_64_32 then
-      let rOff := (readU64LE elf p).toNat
-      if rOff ≥ textRelBase && rOff < textRelEnd then
-        if (rOff - textRelBase) % 8 == 0 then
-          isRel32Slot := isRel32Slot.set! ((rOff - textRelBase) / 8) true
-  return isRel32Slot
+    Array Bool :=
+  markView (rel32Marks elf rOffBase nRel textRelBase textRelEnd numSlots)
+
+private def tagMarked (buf : ByteArray) (off size : Nat) (marks : ByteArray) (strict : Bool) :=
+  tagLegacyInternalCallsWithFlag buf off size (markView marks) strict
+
+private def tagMarkedBytes (buf : ByteArray) (off size : Nat) (marks : ByteArray) (strict : Bool) :=
+  tagCallsWhere off (size / 8) (fun pc => if h : pc < marks.size then marks[pc] == 1 else false)
+    strict (size / 8) 0 buf false
+
+@[csimp] private theorem tagMarked_eq : tagMarked = tagMarkedBytes := by
+  funext buf off size marks strict
+  have h : (fun pc => (markView marks).getD pc false) =
+      (fun pc => if h : pc < marks.size then marks[pc] == 1 else false) := by
+    funext pc
+    by_cases hi : pc < marks.size
+    · have hm : pc < (markView marks).size := by simpa [markView] using hi
+      rw [Array.getD, dite_eq_left hm, dite_eq_left hi]
+      simp [markView, ByteArray.getElem_eq_getElem_data]
+    · have hm : ¬ pc < (markView marks).size := by simpa [markView] using hi
+      rw [Array.getD, dite_eq_right hm, dite_eq_right hi]
+  unfold tagMarked tagLegacyInternalCallsWithFlag tagLegacyInternalCallsGo tagMarkedBytes
+  rw [h]
+
+private def tagMarkedText (buf marks : ByteArray) (strict : Bool) : Except String ByteArray := do
+  let (out, _) ← tagMarked buf 0 buf.size marks strict
+  return out
+
+/-- Index by symbol, never by hash. The first 32 entries cover the common
+    case. Higher indices force a directory of 64-entry pages, bounded by
+    the number of complete Elf64_Sym entries that can fit in the file.
+    Only referenced names are scanned. All UInt32 values are cacheable. -/
+private structure SymbolHashes where
+  first : Thunk (Array (Thunk UInt32))
+  rest : Thunk (Array (Thunk (Array (Thunk UInt32))))
+
+private def symbolHashes (n : Nat) (f : Nat → UInt32) : SymbolHashes :=
+  let first := Thunk.mk fun _ =>
+    Array.ofFn fun slot : Fin 32 => Thunk.mk fun _ => f slot.val
+  let rest := Thunk.mk fun _ =>
+    Array.ofFn fun page : Fin ((n - 32 + 63) / 64) =>
+      Thunk.mk fun _ => Array.ofFn fun slot : Fin 64 =>
+        Thunk.mk fun _ => f (32 + page.val * 64 + slot.val)
+  ⟨first, rest⟩
+
+/-- Both relocation loops check the complete 24-byte symbol before lookup.
+    No indirect function call on a hit. -/
+private def SymbolHashes.get (s : SymbolHashes) (i : Nat) : UInt32 :=
+  if hi : i < s.first.get.size then s.first.get[i].get else
+  let j := i - 32
+  if hp : j / 64 < s.rest.get.size then
+    let page := s.rest.get[j / 64].get
+    if hs : j % 64 < page.size then page[j % 64].get else 0
+  else 0
+
+private theorem symbolHashes_get (n : Nat) (f : Nat → UInt32) (i : Nat) (hi : i < n) :
+    (symbolHashes n f).get i = f i := by
+  simp only [symbolHashes, SymbolHashes.get, Thunk.get, Array.getElem_ofFn]
+  split
+  · rfl
+  · rename_i h
+    simp only [Array.size_ofFn] at h
+    split
+    · split
+      · apply congrArg f
+        omega
+      · rename_i hs
+        simp only [Array.size_ofFn] at hs
+        omega
+    · rename_i hp
+      simp only [Array.size_ofFn] at hp
+      omega
+
+private def syscallHashes (elf : ByteArray) (symOff? : Option Nat) (strRange? : Option (Nat × Nat)) :
+    SymbolHashes :=
+  let symBase := symOff?.getD 0
+  let (strBase, strEnd) := strRange?.getD (0, 0)
+  symbolHashes ((elf.size - symBase) / 24) fun i =>
+    murmur3_32_cstr_slice elf strBase strEnd (readU32LE elf (symBase + i * 24)).toNat
+
+/-- The exact guard used before both cache accesses implies agreement with
+    the original slice hash, including a zero or all-ones result. -/
+private theorem syscallHashes_get (elf : ByteArray) (symBase strBase strEnd i : Nat)
+    (hi : symBase + i * 24 + 24 ≤ elf.size) :
+    (syscallHashes elf (some symBase) (some (strBase, strEnd))).get i =
+      murmur3_32_cstr_slice elf strBase strEnd (readU32LE elf (symBase + i * 24)).toNat := by
+  unfold syscallHashes
+  apply symbolHashes_get
+  simp only [Option.getD_some]
+  omega
+
+def loadRelocatedElf.relocateSections (elf : ByteArray) (symOff? : Option Nat)
+    (strRange? : Option (Nat × Nat)) (textSh : ElfShdr) (sortedRo : Array ElfShdr)
+    (lowestAddr textRelBase textRelEnd rOffBase : Nat) (fuel i : Nat)
+    (rodata : ByteArray) (appliedCount : Nat) : Except String (ByteArray × Nat) :=
+  let hashes := syscallHashes elf symOff? strRange?
+  let rec go (fuel i : Nat)
+      (rodata : ByteArray) (appliedCount : Nat) :
+      Except String (ByteArray × Nat) := do
+    match fuel with
+    | 0 => return (rodata, appliedCount)
+    | k + 1 =>
+      let mut rodata := rodata
+      let mut appliedCount := appliedCount
+      let p := rOffBase + i * 16
+      let rOffset := (readU64LE elf p).toNat
+      let roOff := rOffset - lowestAddr
+      let rInfo := readU64LE elf (p + 8)
+      let rSym := (rInfo >>> 32).toNat
+      let rType := (rInfo &&& 0xFFFFFFFF).toUInt32
+      if rType == R_BPF_NONE then
+        pure ()
+      else if rType == R_BPF_64_64 then
+        let some symBase := symOff? | throw "R_BPF_64_64 without .dynsym"
+        let symPos := symBase + rSym * 24
+        if symPos + 24 > elf.size then
+          throw "R_BPF_64_64 symbol out of bounds"
+        if !mappedRange sortedRo textRelBase textRelEnd rOffset 16 then throw "R_BPF_64_64 relocation target outside mapped sections"
+        let stValue := readU64LE elf (symPos + 8)
+        rodata := applyReloc rodata (.bpf64_64 roOff stValue)
+        appliedCount := appliedCount + 1
+      else if rType == R_BPF_64_RELATIVE then
+        if rOffset ≥ textRelBase && rOffset < textRelEnd then
+          if !mappedRange sortedRo textRelBase textRelEnd rOffset 16 then throw "R_BPF_64_RELATIVE .text out of bounds"
+          if lddwImm rodata roOff == 0 then
+            throw "R_BPF_64_RELATIVE invalid virtual address 0"
+          rodata := applyReloc rodata (.bpf64_relativeText roOff)
+          appliedCount := appliedCount + 1
+        else
+          if mappedRange sortedRo textRelBase textRelEnd rOffset 8 then
+            rodata := applyReloc rodata (.bpf64_relativeData roOff)
+            appliedCount := appliedCount + 1
+          else
+            -- The runtime relocates the ELF bytes before it copies the mapped sections out
+            -- of them, so a target inside the file that meets no mapped section changes
+            -- nothing the program sees (mainnet programdata 81093afaaee1cbe2… has such
+            -- targets). One that is past the file or straddles a section is refused.
+            if rOffset + 8 > elf.size || touchesMapped sortedRo rOffset 8 then
+              throw "R_BPF_64_RELATIVE data target outside mapped sections"
+      else if rType == R_BPF_64_32 then
+        let some symBase := symOff? | throw "R_BPF_64_32 without .dynsym"
+        let some _ := strRange? | throw "R_BPF_64_32 without .dynstr"
+        let symPos := symBase + rSym * 24
+        if symPos + 24 > elf.size then
+          throw "R_BPF_64_32 symbol out of bounds"
+        if !mappedRange sortedRo textRelBase textRelEnd rOffset 8 then throw "R_BPF_64_32 relocation target outside mapped sections"
+        let textBaseU64 := textRelBase.toUInt64
+        if symIsFunction elf symPos then
+          let stValue := readU64LE elf (symPos + 8)
+          if stValue < textBaseU64 || stValue ≥ satAddU64 textBaseU64 textSh.shSize.toUInt64 then
+            throw "R_BPF_64_32 function target out of .text bounds"
+          if rOffset < textRelBase || rOffset ≥ textRelEnd then
+            throw "R_BPF_64_32 internal call outside .text"
+          let callPc : Int := ((rOffset - textRelBase) / 8 : Nat)
+          let targetPc : Int := ((stValue - textBaseU64).toNat / 8 : Nat)
+          if targetPc - (callPc + 1) < -2147483648 || targetPc - (callPc + 1) > 2147483647 then
+            throw "R_BPF_64_32 internal call displacement exceeds 32 bits"
+          let relImm : Int32 := Int32.ofInt (targetPc - (callPc + 1))
+          rodata := applyReloc rodata (.bpf64_32_internal roOff relImm.toUInt32)
+        else
+          let hash := hashes.get rSym
+          rodata := applyReloc rodata (.bpf64_32_syscall roOff hash)
+        appliedCount := appliedCount + 1
+      else
+        throw s!"unsupported BPF relocation type {rType}"
+      go k (i + 1) rodata appliedCount
+  go fuel i rodata appliedCount
+
+def loadRelocatedElf.relocateSegments (elf : ByteArray) (textVaddr : UInt64) (dynTbl : DynTable)
+    (textRelBase rodataRelBase : Nat) (strRange? : Option (Nat × Nat)) (rOffBase fuel i : Nat)
+    (text rodata : ByteArray) (rodataRelocated : Bool) (appliedCount : Nat) :
+    Except String (ByteArray × ByteArray × Bool × Nat) :=
+  let hashes := syscallHashes elf dynTbl.dtSymtab strRange?
+  let rec go (fuel i : Nat)
+      (text : ByteArray) (rodata : ByteArray) (rodataRelocated : Bool) (appliedCount : Nat) :
+      Except String (ByteArray × ByteArray × Bool × Nat) := do
+    match fuel with
+    | 0 => return (text, rodata, rodataRelocated, appliedCount)
+    | k + 1 =>
+      let mut text := text
+      let mut rodata := rodata
+      let mut rodataRelocated := rodataRelocated
+      let mut appliedCount := appliedCount
+      let p := rOffBase + i * 16
+      let rOffset := (readU64LE elf p).toNat
+      let rInfo := readU64LE elf (p + 8)
+      let rSym := (rInfo >>> 32).toNat
+      let rType := (rInfo &&& 0xFFFFFFFF).toUInt32
+      if rType == R_BPF_NONE then
+        pure ()
+      else if rOffset ≥ textRelBase && rOffset < textRelBase + text.size then
+        let tOff := rOffset - textRelBase
+        if rType == R_BPF_64_64 then
+          match dynTbl.dtSymtab with
+          | some symBase =>
+            let symPos := symBase + rSym * 24
+            if symPos + 24 > elf.size then
+              throw "R_BPF_64_64 symbol out of bounds"
+            text := applyReloc text (.bpf64_64 tOff (readU64LE elf (symPos + 8)))
+            appliedCount := appliedCount + 1
+          | none => throw "R_BPF_64_64 without DT_SYMTAB"
+        else if rType == R_BPF_64_RELATIVE then
+          if tOff + 16 > text.size then throw "R_BPF_64_RELATIVE .text out of bounds"
+          if lddwImm text tOff == 0 then
+            throw "R_BPF_64_RELATIVE invalid virtual address 0"
+          text := applyReloc text (.bpf64_relativeText tOff)
+          appliedCount := appliedCount + 1
+        else if rType == R_BPF_64_32 then
+          match dynTbl.dtSymtab, strRange? with
+          | some symBase, some _ =>
+            let symPos := symBase + rSym * 24
+            if symPos + 24 > elf.size then
+              throw "R_BPF_64_32 symbol out of bounds"
+            let textBaseRaw := if textVaddr ≥ 0x100000000 then textVaddr - 0x100000000 else textVaddr
+            if symIsFunction elf symPos then
+              let stValue := readU64LE elf (symPos + 8)
+              if !((stValue ≥ textVaddr && stValue < satAddU64 textVaddr text.size.toUInt64) ||
+                   (stValue ≥ textBaseRaw && stValue < satAddU64 textBaseRaw text.size.toUInt64)) then
+                throw "R_BPF_64_32 function target out of .text bounds"
+              let baseV := if stValue ≥ textVaddr then textVaddr else textBaseRaw
+              let callPc : Int := (tOff / 8 : Nat)
+              let targetPc : Int := ((stValue - baseV).toNat / 8 : Nat)
+              if targetPc - (callPc + 1) < -2147483648 || targetPc - (callPc + 1) > 2147483647 then
+                throw "R_BPF_64_32 internal call displacement exceeds 32 bits"
+              let relImm : Int32 := Int32.ofInt (targetPc - (callPc + 1))
+              text := applyReloc text (.bpf64_32_internal tOff relImm.toUInt32)
+            else
+              let hash := hashes.get rSym
+              text := applyReloc text (.bpf64_32_syscall tOff hash)
+            appliedCount := appliedCount + 1
+          | _, _ => throw "R_BPF_64_32 without DT_SYMTAB/DT_STRTAB"
+        else
+          throw s!"unsupported BPF relocation type {rType}"
+      else if rType == R_BPF_64_RELATIVE && rOffset ≥ rodataRelBase && rOffset + 8 ≤ rodataRelBase + rodata.size then
+        let rOff := rOffset - rodataRelBase
+        rodata := applyReloc rodata (.bpf64_relativeData rOff)
+        rodataRelocated := true
+        appliedCount := appliedCount + 1
+      else
+        throw s!"PT_DYNAMIC relocation (type={rType}) outside mapped segments"
+      go k (i + 1) text rodata rodataRelocated appliedCount
+  go fuel i text rodata rodataRelocated appliedCount
 
 /-- Parse and dynamically relocate an sBPF `v0..v3` ELF64 little-endian `.so` binary.
 Handles both:
@@ -1039,91 +1287,21 @@ def loadRelocatedElf (elf : @& ByteArray) : Except String RelocatedElf := do
       else img) (zeroByteArray roLen)
 
     -- Collect `.text` slots targeted by `R_BPF_64_32` so legacy PC-relative call tagging skips them
-    let isRel32Slot : Array Bool :=
+    let marks :=
       match relSlice? with
       | some (rOffBase, rSize) =>
-        rel32Slots elf rOffBase (rSize / 16) textRelBase textRelEnd (textSh.shSize / 8)
-      | none => Array.replicate (textSh.shSize / 8) false
+        rel32Marks elf rOffBase (rSize / 16) textRelBase textRelEnd (textSh.shSize / 8)
+      | none => ByteArray.empty
 
     let (source, sourceOff) := callSource elf orig sortedRo textSh textRoOff
-    let (rodataTagged, taggedAny) ← tagLegacyInternalCallsWithFlag orig textRoOff textSh.shSize isRel32Slot true
+    let (rodataTagged, taggedAny) ← tagMarked orig textRoOff textSh.shSize marks true
 
     -- Resolve and apply all `.rel.dyn` dynamic relocations via our proved `applyReloc` kernel
     let (rodata, appliedCount) ← (match relSlice? with
     | some (rOffBase, rSize) => do
       let nRel := rSize / 16
-      let rec relocateSections (fuel i : Nat)
-          (rodata : ByteArray) (appliedCount : Nat) :
-          Except String (ByteArray × Nat) := do
-        match fuel with
-        | 0 => return (rodata, appliedCount)
-        | k + 1 =>
-          let mut rodata := rodata
-          let mut appliedCount := appliedCount
-          let p := rOffBase + i * 16
-          let rOffset := (readU64LE elf p).toNat
-          let roOff := rOffset - lowestAddr
-          let rInfo := readU64LE elf (p + 8)
-          let rSym := (rInfo >>> 32).toNat
-          let rType := (rInfo &&& 0xFFFFFFFF).toUInt32
-          if rType == R_BPF_NONE then
-            pure ()
-          else if rType == R_BPF_64_64 then
-            let some symBase := symOff? | throw "R_BPF_64_64 without .dynsym"
-            let symPos := symBase + rSym * 24
-            if symPos + 24 > elf.size then
-              throw "R_BPF_64_64 symbol out of bounds"
-            if !mappedRange sortedRo textRelBase textRelEnd rOffset 16 then throw "R_BPF_64_64 relocation target outside mapped sections"
-            let stValue := readU64LE elf (symPos + 8)
-            rodata := applyReloc rodata (.bpf64_64 roOff stValue)
-            appliedCount := appliedCount + 1
-          else if rType == R_BPF_64_RELATIVE then
-            if rOffset ≥ textRelBase && rOffset < textRelEnd then
-              if !mappedRange sortedRo textRelBase textRelEnd rOffset 16 then throw "R_BPF_64_RELATIVE .text out of bounds"
-              if lddwImm rodata roOff == 0 then
-                throw "R_BPF_64_RELATIVE invalid virtual address 0"
-              rodata := applyReloc rodata (.bpf64_relativeText roOff)
-              appliedCount := appliedCount + 1
-            else
-              if mappedRange sortedRo textRelBase textRelEnd rOffset 8 then
-                rodata := applyReloc rodata (.bpf64_relativeData roOff)
-                appliedCount := appliedCount + 1
-              else
-                -- The runtime relocates the ELF bytes before it copies the mapped sections out
-                -- of them, so a target inside the file that meets no mapped section changes
-                -- nothing the program sees (mainnet programdata 81093afaaee1cbe2… has such
-                -- targets). One that is past the file or straddles a section is refused.
-                if rOffset + 8 > elf.size || touchesMapped sortedRo rOffset 8 then
-                  throw "R_BPF_64_RELATIVE data target outside mapped sections"
-          else if rType == R_BPF_64_32 then
-            let some symBase := symOff? | throw "R_BPF_64_32 without .dynsym"
-            let some (strBase, strEnd) := strRange? | throw "R_BPF_64_32 without .dynstr"
-            let symPos := symBase + rSym * 24
-            if symPos + 24 > elf.size then
-              throw "R_BPF_64_32 symbol out of bounds"
-            let stName := (readU32LE elf symPos).toNat
-            let stValue := readU64LE elf (symPos + 8)
-            if !mappedRange sortedRo textRelBase textRelEnd rOffset 8 then throw "R_BPF_64_32 relocation target outside mapped sections"
-            let textBaseU64 := textRelBase.toUInt64
-            if symIsFunction elf symPos then
-              if stValue < textBaseU64 || stValue ≥ satAddU64 textBaseU64 textSh.shSize.toUInt64 then
-                throw "R_BPF_64_32 function target out of .text bounds"
-              if rOffset < textRelBase || rOffset ≥ textRelEnd then
-                throw "R_BPF_64_32 internal call outside .text"
-              let callPc : Int := ((rOffset - textRelBase) / 8 : Nat)
-              let targetPc : Int := ((stValue - textBaseU64).toNat / 8 : Nat)
-              if targetPc - (callPc + 1) < -2147483648 || targetPc - (callPc + 1) > 2147483647 then
-                throw "R_BPF_64_32 internal call displacement exceeds 32 bits"
-              let relImm : Int32 := Int32.ofInt (targetPc - (callPc + 1))
-              rodata := applyReloc rodata (.bpf64_32_internal roOff relImm.toUInt32)
-            else
-              let hash := murmur3_32_cstr_slice elf strBase strEnd stName
-              rodata := applyReloc rodata (.bpf64_32_syscall roOff hash)
-            appliedCount := appliedCount + 1
-          else
-            throw s!"unsupported BPF relocation type {rType}"
-          relocateSections k (i + 1) rodata appliedCount
-      relocateSections nRel 0 rodataTagged 0
+      loadRelocatedElf.relocateSections elf symOff? strRange? textSh sortedRo lowestAddr textRelBase textRelEnd rOffBase
+        nRel 0 rodataTagged 0
     | none => pure (rodataTagged, 0))
 
     let rodataVaddr : UInt64 :=
@@ -1230,14 +1408,14 @@ def loadRelocatedElf (elf : @& ByteArray) : Except String RelocatedElf := do
         | none => none
       let nRel := dynTbl.dtRelSz / 16
       -- Mark `.text` slots targeted by `R_BPF_64_32` before tagging legacy PC-relative internal calls
-      let isRel32Slot : Array Bool :=
+      let marks :=
         match relTable? with
         | some rOffBase =>
-          rel32Slots elf rOffBase nRel textRelBase (textRelBase + text.size) (text.size / 8)
-        | none => Array.replicate (text.size / 8) false
+          rel32Marks elf rOffBase nRel textRelBase (textRelBase + text.size) (text.size / 8)
+        | none => ByteArray.empty
 
       -- Tag legacy v0..v2 PC-relative internal calls in stripped PT_LOAD binaries (LDDW-safe!).
-      let text ← tagLegacyInternalCalls text 0 text.size isRel32Slot relTable?.isSome
+      let text ← tagMarkedText text marks relTable?.isSome
 
       -- Hoist `.dynstr` bounds check OUTSIDE the relocation loop (zero per-reloc `.extract` copies).
       let strRange? : Option (Nat × Nat) :=
@@ -1248,76 +1426,8 @@ def loadRelocatedElf (elf : @& ByteArray) : Except String RelocatedElf := do
         | none => none
       match relTable? with
       | some rOffBase =>
-        let rec relocateSegments (fuel i : Nat)
-            (text : ByteArray) (rodata : ByteArray) (rodataRelocated : Bool) (appliedCount : Nat) :
-            Except String (ByteArray × ByteArray × Bool × Nat) := do
-          match fuel with
-          | 0 => return (text, rodata, rodataRelocated, appliedCount)
-          | k + 1 =>
-            let mut text := text
-            let mut rodata := rodata
-            let mut rodataRelocated := rodataRelocated
-            let mut appliedCount := appliedCount
-            let p := rOffBase + i * 16
-            let rOffset := (readU64LE elf p).toNat
-            let rInfo := readU64LE elf (p + 8)
-            let rSym := (rInfo >>> 32).toNat
-            let rType := (rInfo &&& 0xFFFFFFFF).toUInt32
-            if rType == R_BPF_NONE then
-              pure ()
-            else if rOffset ≥ textRelBase && rOffset < textRelBase + text.size then
-              let tOff := rOffset - textRelBase
-              if rType == R_BPF_64_64 then
-                match dynTbl.dtSymtab with
-                | some symBase =>
-                  let symPos := symBase + rSym * 24
-                  if symPos + 24 > elf.size then
-                    throw "R_BPF_64_64 symbol out of bounds"
-                  text := applyReloc text (.bpf64_64 tOff (readU64LE elf (symPos + 8)))
-                  appliedCount := appliedCount + 1
-                | none => throw "R_BPF_64_64 without DT_SYMTAB"
-              else if rType == R_BPF_64_RELATIVE then
-                if tOff + 16 > text.size then throw "R_BPF_64_RELATIVE .text out of bounds"
-                if lddwImm text tOff == 0 then
-                  throw "R_BPF_64_RELATIVE invalid virtual address 0"
-                text := applyReloc text (.bpf64_relativeText tOff)
-                appliedCount := appliedCount + 1
-              else if rType == R_BPF_64_32 then
-                match dynTbl.dtSymtab, strRange? with
-                | some symBase, some (strBase, strEnd) =>
-                  let symPos := symBase + rSym * 24
-                  if symPos + 24 > elf.size then
-                    throw "R_BPF_64_32 symbol out of bounds"
-                  let stName := (readU32LE elf symPos).toNat
-                  let stValue := readU64LE elf (symPos + 8)
-                  let textBaseRaw := if textVaddr ≥ 0x100000000 then textVaddr - 0x100000000 else textVaddr
-                  if symIsFunction elf symPos then
-                    if !((stValue ≥ textVaddr && stValue < satAddU64 textVaddr text.size.toUInt64) ||
-                         (stValue ≥ textBaseRaw && stValue < satAddU64 textBaseRaw text.size.toUInt64)) then
-                      throw "R_BPF_64_32 function target out of .text bounds"
-                    let baseV := if stValue ≥ textVaddr then textVaddr else textBaseRaw
-                    let callPc : Int := (tOff / 8 : Nat)
-                    let targetPc : Int := ((stValue - baseV).toNat / 8 : Nat)
-                    if targetPc - (callPc + 1) < -2147483648 || targetPc - (callPc + 1) > 2147483647 then
-                      throw "R_BPF_64_32 internal call displacement exceeds 32 bits"
-                    let relImm : Int32 := Int32.ofInt (targetPc - (callPc + 1))
-                    text := applyReloc text (.bpf64_32_internal tOff relImm.toUInt32)
-                  else
-                    let hash := murmur3_32_cstr_slice elf strBase strEnd stName
-                    text := applyReloc text (.bpf64_32_syscall tOff hash)
-                  appliedCount := appliedCount + 1
-                | _, _ => throw "R_BPF_64_32 without DT_SYMTAB/DT_STRTAB"
-              else
-                throw s!"unsupported BPF relocation type {rType}"
-            else if rType == R_BPF_64_RELATIVE && rOffset ≥ rodataRelBase && rOffset + 8 ≤ rodataRelBase + rodata.size then
-              let rOff := rOffset - rodataRelBase
-              rodata := applyReloc rodata (.bpf64_relativeData rOff)
-              rodataRelocated := true
-              appliedCount := appliedCount + 1
-            else
-              throw s!"PT_DYNAMIC relocation (type={rType}) outside mapped segments"
-            relocateSegments k (i + 1) text rodata rodataRelocated appliedCount
-        relocateSegments nRel 0 text rodata false 0
+        loadRelocatedElf.relocateSegments elf textVaddr dynTbl textRelBase rodataRelBase strRange? rOffBase
+          nRel 0 text rodata false 0
       | none => pure (text, rodata, false, 0))
 
   let hex (n : Nat) : String := "0x" ++ String.ofList (Nat.toDigits 16 n)

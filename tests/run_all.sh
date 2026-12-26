@@ -70,6 +70,14 @@ roles() { local k f; mapfile -t k < <(certificates); mapfile -t f < <(fixtures);
 all_traces() { traces && mutations && roles; }
 divisions() { run_c exact_division_conformance "$FISSION" corpus/mainnet/raydium_cpmm.so 83839 && "$OUT/bin/exact_division_conformance" corpus/mainnet/jupiter_v6.so 263082; }  # where IntrinsicScan.lean finds them
 clmm_vectors() { run_c pool_fission_clmm "" --emit "$OUT/clmm.txt" 1000 24 5 && $LEAN --run tests/ClmmVectors.lean "$OUT/clmm.txt"; }
+avx512_bytes() {
+  local t
+  t=$("${LEANC[@]}" --print-prefix) || return 1
+  tests/run_lean.sh tests/Avx512ByteParity.lean "$OUT/simd8.bin" &&
+    "${CC:-cc}" $FLAGS -I"$t/include" -ffunction-sections -fdata-sections -Wl,--gc-sections \
+      tests/avx512_byte_parity.c ffi/trjitt_ffi.c -o "$OUT/bin/avx512_byte_parity" &&
+    "$OUT/bin/avx512_byte_parity" "$OUT/simd8.bin"
+}
 arm64_words() { $LEAN --run tests/Arm64ImageMem.lean "$OUT/plain.bin" "$OUT/fixed.bin" && run_c arm64_image_mem "" "$OUT/plain.bin" && "$OUT/bin/arm64_image_mem" "$OUT/fixed.bin" fixed; }
 arm64_keys() { tests/run_lean.sh tests/Arm64Pubkey.lean "$OUT/pubkey.bin" && run_c arm64_pubkey "" "$OUT/pubkey.bin"; }
 kind_memory() { local t; t=$("${LEANC[@]}" --print-prefix); run_c kind_memory "-DTRJITT_KIND_CHECK -I$t/include -L$t/lib/lean -lleanshared -lInit_shared -Wl,-rpath,$t/lib/lean"; }
@@ -135,6 +143,8 @@ c sim_deep_frames "$ENGINE"
 c sim_engine_limits "$ENGINE"
 c sim_program_store "$ENGINE"
 only "$corpus && $x86" "$nocorpus, or not x86-64" c simd_batch_conformance ""
+only "$x86 && [ $OS = Linux ] && [ -f \"$LIB/lean/Trjitt/Avx512WholeRunSound.olean\" ]" \
+  "needs Linux x86-64 and Trjitt.Avx512WholeRunSound" add avx512_byte_parity "" avx512_bytes
 only "$corpus && $avx512" "$nocorpus, or no AVX-512" c simd8_conformance ""
 only "command -v llvm-mc-19 llvm-mc > /dev/null && $oleans" "no llvm-mc, or $nooleans" add avx512_encoder_llvm_mc "" python3 tests/avx512_encoder_llvm_mc.py --llvm-mc "$(command -v llvm-mc-19 || command -v llvm-mc)"
 # Split execution, traces and kinds.
@@ -168,7 +178,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
- Arm64ImageMem Arm64Pubkey Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
+ Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
  mainnet_run_bench simd_batch kind_handover_bench "   # the last line: benchmarks, not tests
 missing=0
 for f in tests/*; do

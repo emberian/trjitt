@@ -760,3 +760,4 @@ import Trjitt.Backend.RegionTableLinear
 import Trjitt.SharedSpaceCpi
 import Trjitt.FaultObsProved
 import Trjitt.Backend.X64LazyWholeRun
+import Trjitt.Avx512WholeRunSound

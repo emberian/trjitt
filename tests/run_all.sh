@@ -164,6 +164,7 @@ for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLay
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
+only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \

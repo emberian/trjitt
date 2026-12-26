@@ -1,0 +1,1877 @@
+import Trjitt.Decompile.VerifiedTokenFastPath
+
+/-!
+# Minting and burning against the deployed SPL Token program
+
+The certificate checks the instructions fetched from the verified, relocated program.
+The paths include the general three-record parser, the authority checks, and the call
+at 4118 for MintToChecked. Each edge spends one unit of the interpreter's budget.
+-/
+
+namespace Trjitt.Decompile.TokenFastPath
+open Sbpf SvmSyscalls Analysis FastLane Layout RoundTrip MainnetBench
+
+set_option maxRecDepth 48000
+set_option maxHeartbeats 3000000
+set_option synthInstance.maxSize 2048
+
+namespace Supply
+
+/-- Check the shared Lean and C guard against the bytes of the incinerator public key. -/
+theorem incinerator_word : TokenKernel.incineratorWord = readU64LE (ByteArray.mk #[
+    0x00, 0x33, 0x90, 0x72, 0x8d, 0x34, 0x11, 0x60, 0x79, 0xbd, 0xc9, 0x11, 0xbf, 0xff, 0x00, 0xdb,
+    0xd4, 0x4d, 0x2e, 0xcd, 0xcc, 0xf7, 0x9c, 0xa6, 0xe1, 0x00, 0x38, 0xe1, 0x00, 0x00, 0x00, 0x00]) 0 :=
+  by decide +kernel
+
+abbrev fp : UInt64 := 0x200001000
+abbrev Writes := List (UInt64 × UInt64)
+
+/-- The parser's three pointers and the temporary spills of the two Burn handlers. -/
+def slots : List UInt64 := [-2072, -2064, -2056, -2096, -2088, -2104, -2080]
+
+def Flat (p : VerifiedProgram) : Prop :=
+  callFrameBump p.version p.cfg = 4096 ∧ 1 < p.cfg.maxCallDepth
+
+def machine (f : VmState) (cu : Int64) (s : Snap) (ws : Writes) (fs : Array CallFrame) : VmState :=
+  { s.vm (pokes f fp ws) cu with frames := fs }
+
+def Step (p : VerifiedProgram) (s : Snap) (ws : Writes) (fs : Array CallFrame)
+    (t : Snap) (vs : Writes) (gs : Array CallFrame) : Prop :=
+  ∀ (sys : SyscallHandler) (f : VmState) (cu : Int64), StackBelow f →
+    (∀ k ∈ slots, Slot p.cfg f (fp + k)) → 0 < cu →
+    stepInsn p sys (machine f cu s ws fs) = .cont (machine f (cu - 1) t vs gs)
+
+def Finish (p : VerifiedProgram) (s : Snap) (ws : Writes) (fs : Array CallFrame)
+    (n : Nat) (out : ByteArray) : Prop :=
+  ∀ (sys : SyscallHandler) (f : VmState) (cu : Int64) (fuel : Nat), StackBelow f →
+    (∀ k ∈ slots, Slot p.cfg f (fp + k)) → (n : Int) ≤ cu.toInt →
+    ∃ st, runFuel p sys (fuel + n) (machine f cu s ws fs) = .halt .ok st ∧
+      st.getReg 0 = 0 ∧ st.mem.input.data = out ∧ st.cu = cu - Int64.ofInt n
+
+section
+variable {p : VerifiedProgram} {s t : Snap} {ws vs : Writes} {fs gs : Array CallFrame}
+  {n : Nat} {out : ByteArray}
+
+theorem cons (h : Step p s ws fs t vs gs) (rest : Finish p t vs gs n out) :
+    Finish p s ws fs (n + 1) out := by
+  intro sys f cu fuel hf hs hc
+  have hl := cu.toInt_lt
+  have hp : 0 < cu := Int64.lt_iff_toInt_lt.mpr (by change (0 : Int) < _; omega)
+  have hn : (n : Int) ≤ (cu - 1).toInt := by
+    rw [Int64.toInt_sub, show (1 : Int64).toInt = 1 from rfl, Int.bmod_eq_of_le (by omega) (by omega)]
+    omega
+  rw [← Nat.add_assoc, runFuel, h sys f cu hf hs hp]
+  obtain ⟨z, hr, hz, hd, hu⟩ := rest sys f (cu - 1) fuel hf hs hn
+  refine ⟨z, hr, hz, hd, ?_⟩
+  rw [hu, Int64.sub_sub, Int64.add_comm, Int.natCast_add, Int64.ofInt_add]
+  rfl
+
+theorem done (h : Fetch p s.pc .exit) (hz : s.get 0 = 0) : Finish p s ws #[] 1 s.data := by
+  intro sys f cu fuel hf hs hc
+  have r := Path.exit (Path.done p s) h sys (pokes f fp ws) cu fuel (hf.pokes fp ws) hc
+  exact ⟨_, r, hz, rfl, rfl⟩
+
+def ordinary : Insn → Bool
+  | .exit | .callImm _ | .callReg _ | .callSyscall _ => false
+  | _ => true
+
+/-- A non-call edge of the callee leaves its saved caller intact. -/
+theorem keep {i : Insn} {v w : VmState} {sys : SyscallHandler}
+    (h : Fetch p v.pc i) (ho : ordinary i) (e : stepInsn p sys v = .cont w) :
+    stepInsn p sys { v with frames := fs } = .cont { w with frames := fs } := by
+  simp only [stepInsn, Nat.not_le.mpr h.1, h.2, ↓reduceIte] at e ⊢
+  split at e
+  · contradiction
+  rename_i hc
+  rw [ite_eq_right hc]
+  cases i <;> try contradiction
+  all_goals
+    first
+    | cases e; rfl
+    | simp only [VmState.getReg] at e ⊢
+      split at e <;> first | contradiction | (cases e; rfl)
+
+theorem ordinaryStep {i : Insn} (h : Fetch p s.pc i) (ho : ordinary i)
+    (e : StackStep p fp slots s ws t vs) : Step p s ws fs t vs fs := by
+  intro sys f cu hf hs hc
+  exact keep h ho (e sys f cu hf hs hc)
+
+def saved (s : Snap) : CallFrame :=
+  ⟨s.get 6, s.get 7, s.get 8, s.get 9, s.get 10, s.pc + 1⟩
+
+def push (s : Snap) : Snap := { s.put 10 (s.get 10 + 4096) with pc := 7511 }
+
+theorem enter {i : Insn} (h : Fetch p s.pc (.callImm 7511)) (target : Fetch p 7511 i) (flat : Flat p) :
+    Step p s ws #[] (push s) ws #[saved s] := by
+  intro sys f cu _ _ hc
+  have pos : ¬cu ≤ 0 := Int.not_le_of_gt (Int64.lt_iff_toInt_lt.mp hc) ∘ Int64.le_iff_toInt_le.mp
+  have ok : (decide (7511 ≥ p.numSlots) || p.insns[7511]!.isNone) = false := by
+    simp [target.2, Nat.not_le.mpr target.1]
+  dsimp only [machine, Snap.vm]
+  rw [stepInsn, ite_eq_right pos, ite_eq_right (Nat.not_le.mpr h.1), h.2]
+  simp only [ok, Bool.false_eq_true, ↓reduceIte, Array.size_empty, Nat.zero_add,
+    Nat.not_le.mpr flat.2, flat.1]
+  rfl
+
+def pop (s : Snap) (c : CallFrame) : Snap :=
+  ⟨c.returnPc, ((((s.regs.set! 6 c.savedR6).set! 7 c.savedR7).set! 8 c.savedR8).set! 9 c.savedR9).set! 10 c.savedR10,
+    s.data⟩
+
+theorem leave (c : CallFrame) (h : Fetch p s.pc .exit) :
+    Step p s ws #[c] (pop s c) ws #[] := by
+  intro sys f cu _ _ hc
+  have pos : ¬cu ≤ 0 := Int.not_le_of_gt (Int64.lt_iff_toInt_lt.mp hc) ∘ Int64.le_iff_toInt_le.mp
+  dsimp only [machine, Snap.vm]
+  rw [stepInsn, ite_eq_right pos, ite_eq_right (Nat.not_le.mpr h.1), h.2]
+  simp only [VmState.setReg, pop, show (#[c] : Array CallFrame).back! = c from rfl,
+    show (#[c] : Array CallFrame).pop = #[] from rfl,
+    show (#[c] : Array CallFrame).size = 1 from rfl, show 1 > 0 from by decide, ↓reduceIte]
+  rfl
+
+end
+
+def has (p : VerifiedProgram) (pc : Nat) (i : Insn) := Fetch p pc i
+
+instance (p : VerifiedProgram) (pc : Nat) (i : Insn) : Decidable (has p pc i) := by
+  unfold has Fetch
+  infer_instance
+
+#trjitt_verify_axioms incinerator_word
+#trjitt_verify_axioms enter
+#trjitt_verify_axioms leave
+
+theorem flatStep {p : VerifiedProgram} {s t : Snap} {ws vs : Writes}
+    (e : StackStep p fp slots s ws t vs) : Step p s ws #[] t vs #[] := e
+
+open Lean Elab Command
+
+private def instructionTerm (i : Insn) : CommandElabM Term := do
+  let signed (n : Int) : CommandElabM Term :=
+    if n < 0 then `(-$(lit n.natAbs)) else pure (lit n.toNat)
+  let reg (r : Reg) := lit r.toNat
+  let opTerm (op : AluOp) : CommandElabM Term := do
+    match op with
+    | .mov => `(AluOp.mov)
+    | .add => `(AluOp.add)
+    | .sub => `(AluOp.sub)
+    | .and => `(AluOp.and)
+    | .lsh => `(AluOp.lsh)
+    | .rsh => `(AluOp.rsh)
+    | _ => throwError "unexpected ALU"
+  let ccTerm (c : JmpCond) : CommandElabM Term := do
+    match c with
+    | .eq => `(JmpCond.eq)
+    | .ne => `(JmpCond.ne)
+    | .sgt => `(JmpCond.sgt)
+    | .sle => `(JmpCond.sle)
+    | .lt => `(JmpCond.lt)
+    | .gt => `(JmpCond.gt)
+    | _ => throwError "unexpected branch"
+  match i with
+  | .alu64Imm op d v => `(Insn.alu64Imm $(← opTerm op) $(reg d) $(← signed v.toInt))
+  | .alu64Reg op d r => `(Insn.alu64Reg $(← opTerm op) $(reg d) $(reg r))
+  | .jcc64Imm c d off v => `(Insn.jcc64Imm $(← ccTerm c) $(reg d) $(← signed off.toInt) $(← signed v.toInt))
+  | .jcc64Reg c d r off => `(Insn.jcc64Reg $(← ccTerm c) $(reg d) $(reg r) $(← signed off.toInt))
+  | .ldx w d r off => `(Insn.ldx $(← width w) $(reg d) $(reg r) $(← signed off.toInt))
+  | .stx w d r off => `(Insn.stx $(← width w) $(reg d) $(reg r) $(← signed off.toInt))
+  | .lddw d v => `(Insn.lddw $(reg d) $(lit v.toNat))
+  | .ja off => `(Insn.ja $(← signed off.toInt))
+  | .callImm target => `(Insn.callImm $(lit target))
+  | .exit => `(Insn.exit)
+  | _ => throwError "unexpected instruction"
+
+/-- Check a block of fetched instructions, keeping the individual projections short. -/
+private def groups (xs : Array Term) : CommandElabM Term := do
+  let mut g := #[]
+  for i in [:xs.size:12] do
+    g := g.push (← conjunction (xs.extract i (i + 12)))
+  conjunction g
+
+private def index (h : Term) (k : Nat) : CommandElabM Term := do
+  project (← project h (k / 12)) (k % 12)
+
+/-! A path command in the style of `#decompile`. Fold constant pointer arithmetic, recording
+every substituted record length as a guard. In particular an indirect access through the
+table at fp-2072 must hit a previously written slot. Calls save r6 through r10. -/
+private def foldAlu (op : AluOp) (x y : Term) : CommandElabM Term := do
+  if op == .mov then return y
+  if let (some a, some b) := (x.raw.isNatLit?, y.raw.isNatLit?) then
+    if let some c := evalAlu64 .v0 op true a.toUInt64 b.toUInt64 then return lit c.toNat
+  alu op x y
+
+private def condition (op : JmpCond) (x y : Term) : CommandElabM Term := do
+  match op with
+  | .sgt => `(decide (Int64.ofUInt64 $x > Int64.ofUInt64 $y))
+  | .sle => `(decide (Int64.ofUInt64 $x ≤ Int64.ofUInt64 $y))
+  | _ => test op x y
+
+elab "#supply_path " name:ident tag:num " from " "[" spans:(num str),* "]" : command => do
+  let burn := tag.getNat == 8 || tag.getNat == 15
+  let mut insns : Array (Nat × ByteArray) := #[]
+  for span in spans.getElems do
+    let pc := span.raw[0].isNatLit?.get!
+    let b ← fromHex span.raw[1].isStrLit?.get!
+    let mut k := 0
+    while k < b.size / 8 do
+      let n := if b.get! (8*k) == 0x18 then 2 else 1
+      insns := insns.push (pc + k, b.extract (8*k) (8*(k+n)))
+      k := k + n
+  let codeName := mkIdent (name.getId.appendAfter "Code")
+  let guardName := mkIdent (name.getId.appendAfter "Guard")
+  let certName := mkIdent (name.getId.appendAfter "_returns")
+  let mut buf ← `(b)
+  let mut regs := Array.replicate 11 (lit 0)
+  regs := ((regs.set! 1 (lit base.toNat)).set! 2 (← `(r2))).set! 10 (lit fp.toNat)
+  let mut facts : Array Term := #[]
+  let mut guards : Array Term := #[]
+  let mut edges : Array Term := #[]
+  let mut spills : List (UInt64 × Term) := []
+  let mut caller : Option (Term × Array Term) := none
+  let mut frames ← `(#[])
+  let mut size := 0
+  let mut path ← `(True)
+  for k in [:insns.size] do
+    let (pc, bytes) := insns[k]!
+    -- The sole relative call needs the real PC. The certificate checks the verifier's
+    -- resolved call and its target, just as it checks each other decoded instruction.
+    let call := pc == 4118
+    let insn := if call then Insn.callImm 7511 else single bytes
+    let inst ← instructionTerm insn
+    let s ← snapshot pc regs buf
+    let w0 ← spillList spills
+    let f0 := frames
+    let hw ← index (← `(hc)) facts.size
+    facts := facts.push (← `(has p $(lit pc) $inst))
+    let fetch ← `((show Fetch p $(lit pc) $inst from $hw))
+    let last := k + 1 == insns.size
+    let next := if last then pc else insns[k+1]!.1
+    let mut edge ← `(True)
+    let mut stack := false
+    let mut special := false
+    match insn with
+    | .exit =>
+      if last then
+        path ← `(done (s := $s) (ws := $w0) $fetch rfl)
+        continue
+      let some (fr, old) := caller | throwError "return outside subroutine"
+      edge ← `(leave (s := $s) (ws := $w0) $fr $fetch)
+      for j in [6:11] do regs := regs.set! j old[j]!
+      frames ← `(#[])
+      caller := none
+      special := true
+    | .callImm _ =>
+      let target ← index (← `(hc)) facts.size
+      let fr ← `(saved $s)
+      edge ← `(enter (s := $s) (ws := $w0) $fetch $target flat)
+      caller := some (fr, regs)
+      frames ← `(#[$fr])
+      regs := regs.set! 10 (lit (fp.toNat + 4096))
+      special := true
+    | .alu64Imm op d imm =>
+      let x := regs[d.toNat]!
+      let arg := lit (sext32To64 imm).toNat
+      let y ← foldAlu op x arg
+      let mut proof ← `(rfl)
+      if x.raw.isNatLit?.isSome && (op == .add || op == .and || op == .lsh || op == .rsh) then
+        let expr ← match op with
+          | .add => `(($x : UInt64) + $arg)
+          | .and => `(($x : UInt64) &&& $arg)
+          | .lsh => `(($x : UInt64) <<< ($arg &&& 63))
+          | _ => `(($x : UInt64) >>> ($arg &&& 63))
+        proof ← `((show some ($expr : UInt64) = some $y by decide +kernel))
+      regs := regs.set! d.toNat y
+      edge ← `(aluI (s := $s) (v := $y) $fetch $proof)
+    | .alu64Reg op d r =>
+      let y ← foldAlu op regs[d.toNat]! regs[r.toNat]!
+      regs := regs.set! d.toNat y
+      edge ← `(aluR (s := $s) (v := $y) $fetch rfl)
+    | .lddw d v =>
+      regs := regs.set! d.toNat (lit v.toNat)
+      edge ← `(wide (s := $s) $fetch)
+    | .ja _ => edge ← `(jump (s := $s) $fetch)
+    | .ldx width' d _ off | .stx width' d _ off =>
+      let ptr := match insn with
+        | .ldx _ _ r _ | .stx _ r .. => regs[r.toNat]!
+        | _ => unreachable!
+      let address := ptr.raw.isNatLit?.map (fun a => a.toUInt64 + (Int64.ofInt off.toInt).toUInt64)
+      if let some a := address.filter (· < base) then
+        let slot := a - fp
+        stack := true
+        let addrProof ← `((show ($ptr : UInt64) + $(lit (Int64.ofInt off.toInt).toUInt64.toNat) =
+          fp + $(lit slot.toNat) by decide +kernel))
+        match insn with
+        | .stx _ _ r _ =>
+          spills := (slot, regs[r.toNat]!) :: spills
+          edge ← `(spillStep (s := $s) (sp := fp) (ks := slots) (ws := $w0)
+            (k := $(← slotKey slot)) (v := $(regs[r.toNat]!)) $fetch $addrProof rfl (by decide +kernel))
+        | .ldx _ d _ _ =>
+          let some v := spilled slot spills | throwError "unwritten stack slot at {pc}"
+          regs := regs.set! d.toNat v
+          edge ← `(reloadStep (s := $s) (sp := fp) (ks := slots) (ws := $w0)
+            (k := $(← slotKey slot)) (v := $v) $fetch $addrProof (by decide +kernel) rfl)
+        | _ => unreachable!
+      else
+        let wi ← width width'
+        let i := off.toInt.toNat
+        let mut pos ← `(offset $ptr $(lit i))
+        let mut ha ← `(offset_addr $ptr $(lit i))
+        let mut bound ← `(by decide +kernel)
+        let mut fit ← `(by
+          dsimp only
+          try simp only [writeBytesLE_size]
+          exact Nat.le_trans (by decide +kernel) hsize)
+        if let some a := address then
+          let j := (a - base).toNat
+          pos := lit j
+          ha ← `((show ($ptr : UInt64) + $(lit i) = base + UInt64.ofNat $(lit j) by decide +kernel))
+          size := max size (j + width'.bytes.toNat)
+        else
+          let h ← index (← `(hg)) guards.size
+          guards := guards.push (← `(base.toNat + $pos < UInt64.size ∧ $pos + $(lit width'.bytes.toNat) ≤ b.size))
+          bound ← `(($h).1)
+          fit ← `(($h).2)
+        match insn with
+        | .ldx .. =>
+          let mut val ← if width' == .b8 then `(readU64LE b $pos) else `((ByteArray.get! b $pos).toUInt64)
+          let mut eqProof ← `(rfl)
+          if pc == 349 || pc == 3844 then
+            let v := lit (if (pc == 349) == burn then 165 else 82)
+            eqProof ← index (← `(hg)) guards.size
+            guards := guards.push (← `($val = ($v : UInt64)))
+            val := v
+          else if buf.raw != (← `(b)).raw then
+            eqProof ← `(by
+              dsimp only [readInput]
+              rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by decide +kernel)])
+          regs := regs.set! d.toNat val
+          edge ← `(loadAs (s := $s) (v := $val) (i := $pos) $fetch $ha $bound $fit $eqProof)
+        | .stx _ _ r _ =>
+          buf ← `(writeBytesLE $buf $pos $wi $(regs[r.toNat]!))
+          edge ← `(store (s := $s) (i := $pos) $fetch $ha $bound $fit)
+        | _ => unreachable!
+    | .jcc64Imm c d off _ | .jcc64Reg c d _ off =>
+      let y := match insn with
+        | .jcc64Imm _ _ _ x => lit (sext32To64 x).toNat
+        | .jcc64Reg _ _ r _ => regs[r.toNat]!
+        | _ => unreachable!
+      let cond ← condition c regs[d.toNat]! y
+      let taken ← if next == jumpTargetPc pc off then `(true) else `(false)
+      let proof ← index (← `(hg)) guards.size
+      guards := guards.push (← `($cond = $taken))
+      match insn with
+      | .jcc64Imm .. => edge ← `(branchI (s := $s) (taken := $taken) $fetch $proof)
+      | _ => edge ← `(branchR (s := $s) (taken := $taken) $fetch $proof)
+    | _ => throwError "unsupported instruction at {pc}"
+    let t ← snapshot next regs buf
+    let w1 ← spillList spills
+    if !special then
+      if !stack then edge ← `(Edge.step (let e := $edge; show Edge p $s $t from e))
+      else edge ← `((let a := $edge; show StackStep p fp slots $s $w0 $t $w1 from a))
+      if caller.isSome then edge ← `(ordinaryStep (ws := $w0) (vs := $w1) (fs := $frames) $fetch rfl $edge)
+      else edge ← `(flatStep (ws := $w0) (vs := $w1) $edge)
+    else edge ← `((let a := $edge; show Step p $s $w0 $f0 $t $w1 $frames from a))
+    edges := edges.push edge
+  let code ← groups facts
+  let cond ← groups guards
+  elabCommand (← `(def $codeName (p : VerifiedProgram) : Prop := $code))
+  elabCommand (← `(def $guardName (b : ByteArray) : Prop := $(lit size) ≤ b.size ∧ $cond))
+  elabCommand (← `(instance (p : VerifiedProgram) : Decidable ($codeName p) := by
+    unfold $codeName:ident
+    infer_instance))
+  for e in edges.reverse do path ← `(cons $e $path)
+  elabCommand (← `(theorem $certName {p : VerifiedProgram} {b : ByteArray} {r2 : UInt64}
+      (flat : Flat p) (hc : $codeName p) (h : $guardName b) :
+      Finish p (entry 225 b fp r2) [] #[] $(lit insns.size) $buf := by
+    have hsize := h.1
+    have hg := h.2
+    exact $path))
+
+#supply_path path7 7 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000 6505620d06000000",
+  3799 "15056e0007000000",
+  3910 "a5093c0108000000 a5073e0103000000 b706000003000000 b709000000000000 79a3f0f700000000
+        7931500000000000 550183ffa5000000 7131c40000000000 250181ff02000000 1501570102000000
+        1501550500000000 b706000000000000 7131c50000000000 1501420701000000 b709000003000000
+        7931580000000000 7942080000000000 5d1278ff00000000 7931600000000000 7942100000000000
+        5d1275ff00000000 bf70000000000000 7931680000000000 7942180000000000 5d1271ff00000000
+        7931700000000000 bf47000000000000 7942200000000000 5d126dff00000000 b709000000000000
+        bf74000000000000 7941500000000000 5501c30452000000 7141850000000000 5501c00401000000
+        7141580000000000 5501360501000000 b709000004000000 79a5f8f700000000 7951080000000000
+        79425c0000000000 5d1260ff00000000 7951100000000000 7942640000000000 5d125dff00000000
+        7951180000000000 79426c0000000000 5d125aff00000000 7951200000000000 7942740000000000
+        5d1257ff00000000 7984000000000000 7951500000000000 55016f0463010000",
+  5099 "7151010000000000 1501a80600000000 15040e0000000000 79757c0000000000 bf51000000000000
+        0f41000000000000 b702000001000000 ad51010000000000 b702000000000000 5702000001000000
+        5502140000000000 7b177c0000000000 7931980000000000 0f41000000000000 7b13980000000000
+        b700000000000000 0500dafa00000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path7Zero 7 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000 6505620d06000000",
+  3799 "15056e0007000000",
+  3910 "a5093c0108000000 a5073e0103000000 b706000003000000 b709000000000000 79a3f0f700000000
+        7931500000000000 550183ffa5000000 7131c40000000000 250181ff02000000 1501570102000000
+        1501550500000000 b706000000000000 7131c50000000000 1501420701000000 b709000003000000
+        7931580000000000 7942080000000000 5d1278ff00000000 7931600000000000 7942100000000000
+        5d1275ff00000000 bf70000000000000 7931680000000000 7942180000000000 5d1271ff00000000
+        7931700000000000 bf47000000000000 7942200000000000 5d126dff00000000 b709000000000000
+        bf74000000000000 7941500000000000 5501c30452000000 7141850000000000 5501c00401000000
+        7141580000000000 5501360501000000 b709000004000000 79a5f8f700000000 7951080000000000
+        79425c0000000000 5d1260ff00000000 7951100000000000 7942640000000000 5d125dff00000000
+        7951180000000000 79426c0000000000 5d125aff00000000 7951200000000000 7942740000000000
+        5d1257ff00000000 7984000000000000 7951500000000000 55016f0463010000",
+  5099 "7151010000000000 1501a80600000000 15040e0000000000",
+  5116 "7971280000000000 1802000006ddf6e100000000d765a193 5d21bd0100000000 7971300000000000 18020000d9cbe14600000000ceeb79ac
+        5d21b90100000000 7971380000000000 180200001cb485ed000000005f5b3791 5d21b50100000000 7971400000000000
+        05009f0100000000",
+  5545 "180200003a8cf585000000007eff00a9 5d21110000000000 7931280000000000 1802000006ddf6e100000000d765a193 5d210d0000000000
+        7931300000000000 18020000d9cbe14600000000ceeb79ac 5d21090000000000 7931380000000000 180200001cb485ed000000005f5b3791
+        5d21050000000000 b700000000000000 7931400000000000 180200003a8cf585000000007eff00a9 1d2119f900000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path14 14 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000",
+  3723 "6505600011000000 15059e000c000000 15053a010f000000 5505820111000000",
+  4113 "bfa1000000000000 07010000e8f7ffff bf72000000000000 bf83000000000000 bf94000000000000
+        85100000400d0000",
+  7511 "bf16000000000000 b700000000000000 b70100000c000000 57050000ff000000 d5052a000d000000
+        6505760016000000 6505000112000000 1505ab010e000000",
+  7946 "a504b80709000000 a502000103000000 b700000003000000 b701000000000000 7964080000000000
+        7945500000000000 5505b207a5000000 7145c40000000000 2505b00702000000 1505ff0002000000
+        b700000009000000 1505ad0700000000 b700000000000000 7141c50000000000 1501580801000000
+        b701000003000000 7947580000000000 7965000000000000 7958080000000000 5d78a50700000000
+        7947600000000000 7958100000000000 5d78a20700000000 7947680000000000 7958180000000000
+        5d789f0700000000 7947700000000000 7958200000000000 5d789c0700000000 b701000000000000
+        7950500000000000 5500090252000000 7150850000000000 1500120401000000",
+  9022 "7137080000000000 b700000000000000 b701000012000000 7158840000000000 5d87800300000000
+        b701000005000000 7157580000000000 55077d0301000000 b701000004000000 79585c0000000000
+        7967100000000000 7979080000000000 5d98780300000000 7978100000000000 7959640000000000
+        5d89750300000000 7978180000000000 79596c0000000000 5d89720300000000 7978200000000000
+        7959740000000000 5d896f0300000000 7933000000000000 7971500000000000 5501cc0263010000",
+  9763 "7171010000000000 1501e10200000000 15030f0000000000 79517c0000000000 bf12000000000000
+        0f32000000000000 b700000000000000 b706000001000000 ad12010000000000 b706000000000000
+        b70100000e000000 5706000001000000 5506930000000000 7b257c0000000000 7941980000000000
+        0f31000000000000 7b14980000000000 0500210000000000",
+  9814 "b70000001a000000 05006b0000000000",
+  9923 "9500000000000000",
+  4119 "bf08000000000000 bf19000000000000 0500ea0000000000",
+  4356 "b700000000000000 bf81000000000000 6701000020000000 7701000020000000 1501cdfd1a000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path14Zero 14 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000",
+  3723 "6505600011000000 15059e000c000000 15053a010f000000 5505820111000000",
+  4113 "bfa1000000000000 07010000e8f7ffff bf72000000000000 bf83000000000000 bf94000000000000
+        85100000400d0000",
+  7511 "bf16000000000000 b700000000000000 b70100000c000000 57050000ff000000 d5052a000d000000
+        6505760016000000 6505000112000000 1505ab010e000000",
+  7946 "a504b80709000000 a502000103000000 b700000003000000 b701000000000000 7964080000000000
+        7945500000000000 5505b207a5000000 7145c40000000000 2505b00702000000 1505ff0002000000
+        b700000009000000 1505ad0700000000 b700000000000000 7141c50000000000 1501580801000000
+        b701000003000000 7947580000000000 7965000000000000 7958080000000000 5d78a50700000000
+        7947600000000000 7958100000000000 5d78a20700000000 7947680000000000 7958180000000000
+        5d789f0700000000 7947700000000000 7958200000000000 5d789c0700000000 b701000000000000
+        7950500000000000 5500090252000000 7150850000000000 1500120401000000",
+  9022 "7137080000000000 b700000000000000 b701000012000000 7158840000000000 5d87800300000000
+        b701000005000000 7157580000000000 55077d0301000000 b701000004000000 79585c0000000000
+        7967100000000000 7979080000000000 5d98780300000000 7978100000000000 7959640000000000
+        5d89750300000000 7978180000000000 79596c0000000000 5d89720300000000 7978200000000000
+        7959740000000000 5d896f0300000000 7933000000000000 7971500000000000 5501cc0263010000",
+  9763 "7171010000000000 1501e10200000000 15030f0000000000",
+  9781 "b700000006000000 7951280000000000 1802000006ddf6e100000000d765a193 5d21890000000000 7951300000000000
+        18020000d9cbe14600000000ceeb79ac 5d21850000000000 7951380000000000 180200001cb485ed000000005f5b3791 5d21810000000000
+        7951400000000000 180200003a8cf585000000007eff00a9 5d217d0000000000 7941280000000000 1802000006ddf6e100000000d765a193
+        5d21790000000000 7941300000000000 18020000d9cbe14600000000ceeb79ac 5d21750000000000 7941380000000000
+        180200001cb485ed000000005f5b3791 5d21710000000000 7941400000000000 180200003a8cf585000000007eff00a9 5d216d0000000000
+        b70000001a000000 05006b0000000000",
+  9923 "9500000000000000",
+  4119 "bf08000000000000 bf19000000000000 0500ea0000000000",
+  4356 "b700000000000000 bf81000000000000 6701000020000000 7701000020000000 1501cdfd1a000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path8 8 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000 6505620d06000000",
+  3799 "15056e0007000000 1505000108000000",
+  4057 "a509a90008000000 a507ab0003000000 b706000003000000 b709000000000000 7941500000000000
+        5501f1fea5000000 7141c40000000000 2501effe02000000 1501c40400000000 79a3f0f700000000
+        7932500000000000 5502ebfe52000000 7132850000000000 55029a0301000000 b706000000000000
+        b709000011000000 1501e6fe02000000 7141c50000000000 bf40000000000000 1501a90601000000
+        7985000000000000 b709000001000000 7904980000000000 ad54dffe00000000 7901580000000000
+        7932080000000000 5d12980600000000 7901600000000000 7932100000000000 5d12950600000000
+        7901680000000000 7932180000000000 5d12920600000000 7b4ad0f700000000 7901700000000000
+        7932200000000000 5d128e0600000000 bf04000000000000 7901780000000000 1802000000339072000000008d341160
+        1d211d0300000000 5501280300000000",
+  4908 "7b5ad8f700000000 bfa2000000000000 0702000000f8ffff 7b2ac8f700000000 79a0f8f700000000
+        bf45000000000000 7152a00000000000 5502240001000000",
+  4952 "7902080000000000 b709000004000000 5d2175fb00000000 7901100000000000 bf45000000000000
+        7952800000000000 5d1271fb00000000 7901180000000000 7952880000000000 5d126efb00000000
+        7901200000000000 7952900000000000 5d126bfb00000000 7901500000000000 79a5d8f700000000
+        5501b10063010000",
+  5145 "7101010000000000 15017a0600000000 1505a20200000000 79a1d0f700000000 1f51000000000000
+        7b14980000000000 79317c0000000000 1f51000000000000 7b137c0000000000 b700000000000000
+        0500b2fa00000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path8Del 8 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000 6505620d06000000",
+  3799 "15056e0007000000 1505000108000000",
+  4057 "a509a90008000000 a507ab0003000000 b706000003000000 b709000000000000 7941500000000000
+        5501f1fea5000000 7141c40000000000 2501effe02000000 1501c40400000000 79a3f0f700000000
+        7932500000000000 5502ebfe52000000 7132850000000000 55029a0301000000 b706000000000000
+        b709000011000000 1501e6fe02000000 7141c50000000000 bf40000000000000 1501a90601000000
+        7985000000000000 b709000001000000 7904980000000000 ad54dffe00000000 7901580000000000
+        7932080000000000 5d12980600000000 7901600000000000 7932100000000000 5d12950600000000
+        7901680000000000 7932180000000000 5d12920600000000 7b4ad0f700000000 7901700000000000
+        7932200000000000 5d128e0600000000 bf04000000000000 7901780000000000 1802000000339072000000008d341160
+        1d211d0300000000 5501280300000000",
+  4908 "7b5ad8f700000000 bfa2000000000000 0702000000f8ffff 7b2ac8f700000000 79a0f8f700000000
+        bf45000000000000 7152a00000000000 5502240001000000 7902080000000000 7958a40000000000
+        5d82220000000000",
+  4953 "b709000004000000 5d2175fb00000000 7901100000000000 bf45000000000000 7952800000000000
+        5d1271fb00000000 7901180000000000 7952880000000000 5d126efb00000000 7901200000000000
+        7952900000000000 5d126bfb00000000 7901500000000000 79a5d8f700000000 5501b10063010000",
+  5145 "7101010000000000 15017a0600000000 1505a20200000000 79a1d0f700000000 1f51000000000000
+        7b14980000000000 79317c0000000000 1f51000000000000 7b137c0000000000 b700000000000000
+        0500b2fa00000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path8Zero 8 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000 6505620d06000000",
+  3799 "15056e0007000000 1505000108000000",
+  4057 "a509a90008000000 a507ab0003000000 b706000003000000 b709000000000000 7941500000000000
+        5501f1fea5000000 7141c40000000000 2501effe02000000 1501c40400000000 79a3f0f700000000
+        7932500000000000 5502ebfe52000000 7132850000000000 55029a0301000000 b706000000000000
+        b709000011000000 1501e6fe02000000 7141c50000000000 bf40000000000000 1501a90601000000
+        7985000000000000 b709000001000000 7904980000000000 ad54dffe00000000 7901580000000000
+        7932080000000000 5d12980600000000 7901600000000000 7932100000000000 5d12950600000000
+        7901680000000000 7932180000000000 5d12920600000000 7b4ad0f700000000 7901700000000000
+        7932200000000000 5d128e0600000000 bf04000000000000 7901780000000000 1802000000339072000000008d341160
+        1d211d0300000000 5501280300000000",
+  4908 "7b5ad8f700000000 bfa2000000000000 0702000000f8ffff 7b2ac8f700000000 79a0f8f700000000
+        bf45000000000000 7152a00000000000 5502240001000000",
+  4952 "7902080000000000 b709000004000000 5d2175fb00000000 7901100000000000 bf45000000000000
+        7952800000000000 5d1271fb00000000 7901180000000000 7952880000000000 5d126efb00000000
+        7901200000000000 7952900000000000 5d126bfb00000000 7901500000000000 79a5d8f700000000
+        5501b10063010000",
+  5145 "7101010000000000 15017a0600000000 1505a20200000000",
+  5822 "b706000006000000 7941280000000000 1802000006ddf6e100000000d765a193 5d211d0000000000 7941300000000000
+        18020000d9cbe14600000000ceeb79ac 5d21190000000000 7941380000000000 180200001cb485ed000000005f5b3791 5d21150000000000
+        7941400000000000 180200003a8cf585000000007eff00a9 5d21110000000000 7931280000000000 1802000006ddf6e100000000d765a193
+        5d210d0000000000 7931300000000000 18020000d9cbe14600000000ceeb79ac 5d21090000000000 7931380000000000
+        180200001cb485ed000000005f5b3791 5d21050000000000 b700000000000000 7931400000000000 180200003a8cf585000000007eff00a9
+        1d21f6f700000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path8ZeroDel 8 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000 6505620d06000000",
+  3799 "15056e0007000000 1505000108000000",
+  4057 "a509a90008000000 a507ab0003000000 b706000003000000 b709000000000000 7941500000000000
+        5501f1fea5000000 7141c40000000000 2501effe02000000 1501c40400000000 79a3f0f700000000
+        7932500000000000 5502ebfe52000000 7132850000000000 55029a0301000000 b706000000000000
+        b709000011000000 1501e6fe02000000 7141c50000000000 bf40000000000000 1501a90601000000
+        7985000000000000 b709000001000000 7904980000000000 ad54dffe00000000 7901580000000000
+        7932080000000000 5d12980600000000 7901600000000000 7932100000000000 5d12950600000000
+        7901680000000000 7932180000000000 5d12920600000000 7b4ad0f700000000 7901700000000000
+        7932200000000000 5d128e0600000000 bf04000000000000 7901780000000000 1802000000339072000000008d341160
+        1d211d0300000000 5501280300000000",
+  4908 "7b5ad8f700000000 bfa2000000000000 0702000000f8ffff 7b2ac8f700000000 79a0f8f700000000
+        bf45000000000000 7152a00000000000 5502240001000000 7902080000000000 7958a40000000000
+        5d82220000000000",
+  4953 "b709000004000000 5d2175fb00000000 7901100000000000 bf45000000000000 7952800000000000
+        5d1271fb00000000 7901180000000000 7952880000000000 5d126efb00000000 7901200000000000
+        7952900000000000 5d126bfb00000000 7901500000000000 79a5d8f700000000 5501b10063010000",
+  5145 "7101010000000000 15017a0600000000 1505a20200000000",
+  5822 "b706000006000000 7941280000000000 1802000006ddf6e100000000d765a193 5d211d0000000000 7941300000000000
+        18020000d9cbe14600000000ceeb79ac 5d21190000000000 7941380000000000 180200001cb485ed000000005f5b3791 5d21150000000000
+        7941400000000000 180200003a8cf585000000007eff00a9 5d21110000000000 7931280000000000 1802000006ddf6e100000000d765a193
+        5d210d0000000000 7931300000000000 18020000d9cbe14600000000ceeb79ac 5d21090000000000 7931380000000000
+        180200001cb485ed000000005f5b3791 5d21050000000000 b700000000000000 7931400000000000 180200003a8cf585000000007eff00a9
+        1d21f6f700000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path15 15 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000",
+  3723 "6505600011000000 15059e000c000000 15053a010f000000",
+  4040 "a509680609000000 a507750003000000 b708000003000000 b709000000000000 7941500000000000
+        55013601a5000000 7141c40000000000 2501340102000000 1501060000000000 79a3f0f700000000
+        7932500000000000 5502300152000000 7132850000000000 1502d50301000000",
+  5035 "b708000000000000 b709000011000000 150156fd02000000 7141c50000000000 bf46000000000000
+        1501510501000000 7904090000000000 b709000001000000 7965980000000000 ad454ffd00000000
+        7961580000000000 7932080000000000 5d12460500000000 7961600000000000 7932100000000000
+        5d12430500000000 7961680000000000 7932180000000000 5d12400500000000 7b6ae0f700000000
+        7961700000000000 7932200000000000 5d123c0500000000 7101110000000000 7132840000000000
+        5d216d0500000000 79a1e0f700000000 7911780000000000 1802000000339072000000008d341160 1d21090100000000
+        5501170100000000",
+  5346 "bfa2000000000000 0702000000f8ffff 7b2ad8f700000000 79a0f8f700000000 79a6e0f700000000
+        7162a00000000000 5502240001000000",
+  5389 "7902080000000000 b709000004000000 5d214a0400000000 7901100000000000 79a6e0f700000000
+        7962800000000000 b708000000000000 5d12effb00000000 7901180000000000 7962880000000000
+        5d12ecfb00000000 7901200000000000 7962900000000000 5d12e9fb00000000 7901500000000000
+        5501580063010000",
+  5493 "7101010000000000 1501ca0400000000 1504bc0300000000 1f45000000000000 79a1e0f700000000
+        7b51980000000000 79317c0000000000 1f41000000000000 7b137c0000000000 b70800001a000000
+        050084fb00000000",
+  4356 "b700000000000000 bf81000000000000 6701000020000000 7701000020000000 1501cdfd1a000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path15Del 15 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000",
+  3723 "6505600011000000 15059e000c000000 15053a010f000000",
+  4040 "a509680609000000 a507750003000000 b708000003000000 b709000000000000 7941500000000000
+        55013601a5000000 7141c40000000000 2501340102000000 1501060000000000 79a3f0f700000000
+        7932500000000000 5502300152000000 7132850000000000 1502d50301000000",
+  5035 "b708000000000000 b709000011000000 150156fd02000000 7141c50000000000 bf46000000000000
+        1501510501000000 7904090000000000 b709000001000000 7965980000000000 ad454ffd00000000
+        7961580000000000 7932080000000000 5d12460500000000 7961600000000000 7932100000000000
+        5d12430500000000 7961680000000000 7932180000000000 5d12400500000000 7b6ae0f700000000
+        7961700000000000 7932200000000000 5d123c0500000000 7101110000000000 7132840000000000
+        5d216d0500000000 79a1e0f700000000 7911780000000000 1802000000339072000000008d341160 1d21090100000000
+        5501170100000000",
+  5346 "bfa2000000000000 0702000000f8ffff 7b2ad8f700000000 79a0f8f700000000 79a6e0f700000000
+        7162a00000000000 5502240001000000 7902080000000000 7968a40000000000 5d82220000000000",
+  5390 "b709000004000000 5d214a0400000000 7901100000000000 79a6e0f700000000 7962800000000000
+        b708000000000000 5d12effb00000000 7901180000000000 7962880000000000 5d12ecfb00000000
+        7901200000000000 7962900000000000 5d12e9fb00000000 7901500000000000 5501580063010000",
+  5493 "7101010000000000 1501ca0400000000 1504bc0300000000 1f45000000000000 79a1e0f700000000
+        7b51980000000000 79317c0000000000 1f41000000000000 7b137c0000000000 b70800001a000000
+        050084fb00000000",
+  4356 "b700000000000000 bf81000000000000 6701000020000000 7701000020000000 1501cdfd1a000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path15Zero 15 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000",
+  3723 "6505600011000000 15059e000c000000 15053a010f000000",
+  4040 "a509680609000000 a507750003000000 b708000003000000 b709000000000000 7941500000000000
+        55013601a5000000 7141c40000000000 2501340102000000 1501060000000000 79a3f0f700000000
+        7932500000000000 5502300152000000 7132850000000000 1502d50301000000",
+  5035 "b708000000000000 b709000011000000 150156fd02000000 7141c50000000000 bf46000000000000
+        1501510501000000 7904090000000000 b709000001000000 7965980000000000 ad454ffd00000000
+        7961580000000000 7932080000000000 5d12460500000000 7961600000000000 7932100000000000
+        5d12430500000000 7961680000000000 7932180000000000 5d12400500000000 7b6ae0f700000000
+        7961700000000000 7932200000000000 5d123c0500000000 7101110000000000 7132840000000000
+        5d216d0500000000 79a1e0f700000000 7911780000000000 1802000000339072000000008d341160 1d21090100000000
+        5501170100000000",
+  5346 "bfa2000000000000 0702000000f8ffff 7b2ad8f700000000 79a0f8f700000000 79a6e0f700000000
+        7162a00000000000 5502240001000000",
+  5389 "7902080000000000 b709000004000000 5d214a0400000000 7901100000000000 79a6e0f700000000
+        7962800000000000 b708000000000000 5d12effb00000000 7901180000000000 7962880000000000
+        5d12ecfb00000000 7901200000000000 7962900000000000 5d12e9fb00000000 7901500000000000
+        5501580063010000",
+  5493 "7101010000000000 1501ca0400000000 1504bc0300000000",
+  6452 "79a1e0f700000000 7911280000000000 1802000006ddf6e100000000d765a193 5d211f0000000000 79a1e0f700000000
+        7911300000000000 18020000d9cbe14600000000ceeb79ac 5d211a0000000000 79a1e0f700000000 7911380000000000
+        180200001cb485ed000000005f5b3791 5d21150000000000 79a1e0f700000000 7911400000000000 180200003a8cf585000000007eff00a9
+        5d21100000000000 7931280000000000 1802000006ddf6e100000000d765a193 5d210c0000000000 7931300000000000
+        18020000d9cbe14600000000ceeb79ac 5d21080000000000 7931380000000000 180200001cb485ed000000005f5b3791 5d21040000000000
+        7931400000000000 180200003a8cf585000000007eff00a9 1d2126fc00000000",
+  5502 "b70800001a000000 050084fb00000000",
+  4356 "b700000000000000 bf81000000000000 6701000020000000 7701000020000000 1501cdfd1a000000",
+  3798 "9500000000000000"
+]
+
+#supply_path path15ZeroDel 15 from [
+  225 "7112000000000000 15026d0003000000",
+  336 "7912580000000000 55020600a5000000 7112102900000000 55020400ff000000 7912602900000000
+        55020200a5000000",
+  344 "bf10000000000000 0700000008000000 7917000000000000 15076b0000000000 7b0ae8f700000000
+        7912580000000000 0f21000000000000 070100006f280000 57010000f8ffffff 1507080001000000
+        5507b70c02000000",
+  3610 "bfa2000000000000 07020000e8f7ffff bf73000000000000 a507580006000000",
+  3702 "d503830002000000 1503890003000000",
+  3841 "7113000000000000 55033307ff000000 7b12080000000000 7913500000000000 0f31000000000000
+        0701000067280000 57010000f8ffffff 7113000000000000 55033507ff000000 7b12100000000000
+        05005af200000000",
+  358 "7912500000000000 0f21000000000000 0701000067280000 57010000f8ffffff bf04000000000000
+        bf10000000000000 7909000000000000 15095b0000000000 7105080000000000 15055c00ff000000
+        07090000ffffffff bf08000000000000 0708000009000000 6505170d0b000000",
+  3723 "6505600011000000 15059e000c000000 15053a010f000000",
+  4040 "a509680609000000 a507750003000000 b708000003000000 b709000000000000 7941500000000000
+        55013601a5000000 7141c40000000000 2501340102000000 1501060000000000 79a3f0f700000000
+        7932500000000000 5502300152000000 7132850000000000 1502d50301000000",
+  5035 "b708000000000000 b709000011000000 150156fd02000000 7141c50000000000 bf46000000000000
+        1501510501000000 7904090000000000 b709000001000000 7965980000000000 ad454ffd00000000
+        7961580000000000 7932080000000000 5d12460500000000 7961600000000000 7932100000000000
+        5d12430500000000 7961680000000000 7932180000000000 5d12400500000000 7b6ae0f700000000
+        7961700000000000 7932200000000000 5d123c0500000000 7101110000000000 7132840000000000
+        5d216d0500000000 79a1e0f700000000 7911780000000000 1802000000339072000000008d341160 1d21090100000000
+        5501170100000000",
+  5346 "bfa2000000000000 0702000000f8ffff 7b2ad8f700000000 79a0f8f700000000 79a6e0f700000000
+        7162a00000000000 5502240001000000 7902080000000000 7968a40000000000 5d82220000000000",
+  5390 "b709000004000000 5d214a0400000000 7901100000000000 79a6e0f700000000 7962800000000000
+        b708000000000000 5d12effb00000000 7901180000000000 7962880000000000 5d12ecfb00000000
+        7901200000000000 7962900000000000 5d12e9fb00000000 7901500000000000 5501580063010000",
+  5493 "7101010000000000 1501ca0400000000 1504bc0300000000",
+  6452 "79a1e0f700000000 7911280000000000 1802000006ddf6e100000000d765a193 5d211f0000000000 79a1e0f700000000
+        7911300000000000 18020000d9cbe14600000000ceeb79ac 5d211a0000000000 79a1e0f700000000 7911380000000000
+        180200001cb485ed000000005f5b3791 5d21150000000000 79a1e0f700000000 7911400000000000 180200003a8cf585000000007eff00a9
+        5d21100000000000 7931280000000000 1802000006ddf6e100000000d765a193 5d210c0000000000 7931300000000000
+        18020000d9cbe14600000000ceeb79ac 5d21080000000000 7931380000000000 180200001cb485ed000000005f5b3791 5d21040000000000
+        7931400000000000 180200003a8cf585000000007eff00a9 1d2126fc00000000",
+  5502 "b70800001a000000 050084fb00000000",
+  4356 "b700000000000000 bf81000000000000 6701000020000000 7701000020000000 1501cdfd1a000000",
+  3798 "9500000000000000"
+]
+
+/-! ## Checking the relocated and verified program -/
+
+def SupplyCode (p : VerifiedProgram) : Prop :=
+  (path7Code p ∧ path7ZeroCode p ∧ path14Code p ∧ path14ZeroCode p) ∧
+  path8Code p ∧ path8DelCode p ∧ path8ZeroCode p ∧ path8ZeroDelCode p ∧
+  path15Code p ∧ path15DelCode p ∧ path15ZeroCode p ∧ path15ZeroDelCode p
+
+instance (p : VerifiedProgram) : Decidable (SupplyCode p) := by unfold SupplyCode; infer_instance
+
+structure Cert (elf : ByteArray) where
+  baseCert : Certificate elf
+  adjusted : baseCert.vasAdjust = true
+  paths : SupplyCode baseCert.prog
+
+def certifySupply (elf : ByteArray) : Except String (Cert elf) := do
+  let c ← certify elf true
+  if ha : c.vasAdjust = true then
+    if h : SupplyCode c.prog then return ⟨c, ha, h⟩
+    else throw "SPL Token mint or burn code mismatch"
+  else throw "expected contiguous frames"
+
+section
+variable {elf : ByteArray} (c : Cert elf)
+
+theorem Cert.flat : Flat c.baseCert.prog := by
+  unfold Flat
+  rw [c.baseCert.decoded.1.version, c.baseCert.decoded.2.2, c.adjusted]
+  exact ⟨rfl, by change 1 < 64; decide⟩
+
+theorem Cert.contiguous : c.baseCert.prog.cfg.enableStackFrameGaps = false := by
+  rw [c.baseCert.decoded.2.2, c.adjusted]
+  rfl
+
+theorem Cert.ran {n : Nat} {b out : ByteArray} {r2 : UInt64}
+    (h : Finish c.baseCert.prog (entry 225 b fp r2) [] #[] n out) :
+    Ran c.baseCert.image c.baseCert.prog b r2 n out := by
+  intro sys fuel cu hf hc
+  have slot : ∀ k ∈ slots, Slot c.baseCert.prog.cfg
+      (scenarioVm c.baseCert.image c.baseCert.prog b cu r2) (fp + k) := by
+    intro k hk
+    rw [c.baseCert.decoded.2.2, c.adjusted]
+    simp only [Slot, scenarioVm, zeroByteArray, ElfReloc.zeroByteArray_size, c.baseCert.version, AgaveConfig.forElf]
+    simp only [slots, List.mem_cons, List.not_mem_nil, or_false] at hk
+    rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> split <;> decide +kernel
+  have r := h sys _ cu (fuel - n) (c.baseCert.below (b := b) (r2 := r2) cu) slot hc
+  have start : machine (scenarioVm c.baseCert.image c.baseCert.prog b cu r2) cu
+      (entry 225 b fp r2) [] #[] = scenarioVm c.baseCert.image c.baseCert.prog b cu r2 :=
+    c.baseCert.first cu
+  rw [Nat.sub_add_cancel hf, start] at r
+  exact r
+
+end
+
+/-! ## The answer and its guards -/
+
+abbrev Pair := Pubkey × AccountState
+
+section
+variable {tx : Tx} {M T A : Pair} {ix : ByteArray}
+
+structure MintOK (tx : Tx) (M T A : Pair) (ix : ByteArray) (checked : Bool) : Prop where
+  signer : A.1 ∈ tx.signers
+  firstW : tx.isWritable M.1 = true
+  secondW : tx.isWritable T.1 = true
+  firstLen : M.2.data.size = 82
+  secondLen : T.2.data.size = 165
+  authLen : A.2.data.size.toUInt64 ≠ 355
+  small : A.2.data.size ≤ 10485760
+  init : M.2.data.get! 45 = 1
+  authSome : M.2.data.get! 0 = 1
+  state : T.2.data.get! 108 = 1
+  native : T.2.data.get! 109 ≠ 1
+  room : readU64LE M.2.data 36 ≤ 18446744073709551615 - readU64LE ix 1
+  m0 : readU64LE T.2.data 0 = readU64LE M.1 0
+  m1 : readU64LE T.2.data 8 = readU64LE M.1 8
+  m2 : readU64LE T.2.data 16 = readU64LE M.1 16
+  m3 : readU64LE T.2.data 24 = readU64LE M.1 24
+  a0 : readU64LE M.2.data 4 = readU64LE A.1 0
+  a1 : readU64LE M.2.data 12 = readU64LE A.1 8
+  a2 : readU64LE M.2.data 20 = readU64LE A.1 16
+  a3 : readU64LE M.2.data 28 = readU64LE A.1 24
+  tag : ix.get! 0 = if checked then 14 else 7
+  lower : (if checked then 10 else 9) ≤ ix.size
+  upper : ix.size ≤ 10485760
+  decimals : checked = true → ix.get! 9 = M.2.data.get! 44
+
+def mintToAnswer (tx : Tx) (M T A : Pair) (ix : ByteArray) : UInt64 :=
+  let m := M.2.data
+  let t := T.2.data
+  TokenKernel.mintTo (decide (A.1 ∈ tx.signers))
+    (tx.isWritable M.1) (tx.isWritable T.1) m.size.toUInt64 t.size.toUInt64 A.2.data.size.toUInt64
+    (readU64LE M.1 0) (readU64LE M.1 8) (readU64LE M.1 16) (readU64LE M.1 24)
+    (m.get! 0) (readU64LE m 4) (readU64LE m 12) (readU64LE m 20) (readU64LE m 28)
+    (readU64LE m 36) (m.get! 45)
+    (readU64LE t 0) (readU64LE t 8) (readU64LE t 16) (readU64LE t 24) (t.get! 108) (t.get! 109)
+    (readU64LE A.1 0) (readU64LE A.1 8) (readU64LE A.1 16) (readU64LE A.1 24)
+    (ix.get! 0) ix.size.toUInt64 (readU64LE ix 1)
+
+theorem mintTo_accepts (R : Real [M,T,A]) (hi : ix.size < 2 ^ 64)
+    (h : mintToAnswer tx M T A ix ≠ 0) :
+    MintOK tx M T A ix false ∧
+    mintToAnswer tx M T A ix = TokenKernel.mintToCost false (readU64LE ix 1) := by
+  unfold mintToAnswer TokenKernel.mintTo at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · rename_i hg
+    rw [ite_eq_left hg]
+    simp only [TokenKernel.mintable, Bool.and_eq_true, decide_eq_true_eq,
+      beq_iff_eq, bne_iff_ne, and_assoc] at hg
+    obtain ⟨signer, firstW, secondW, firstLen, secondLen, authLen, small, init, authSome, state, native, room,
+      m0, m1, m2, m3, a0, a1, a2, a3, tag, lower, upper⟩ := hg
+    have a := R.sizes A (by simp)
+    have x := R.sizes M (by simp)
+    have y := R.sizes T (by simp)
+    rw [UInt64.le_iff_toNat_le, size_eq a] at small
+    rw [UInt64.le_iff_toNat_le, size_eq hi] at lower upper
+    exact ⟨⟨signer, firstW, secondW, by rw [← size_eq x, firstLen]; rfl, by rw [← size_eq y, secondLen]; rfl,
+      authLen, small, init, authSome, state, native, room, m0, m1, m2, m3,
+      a0, a1, a2, a3, tag, lower, upper, by simp⟩, rfl⟩
+  · exact absurd rfl h
+
+def mintToCheckedAnswer (tx : Tx) (M T A : Pair) (ix : ByteArray) : UInt64 :=
+  let m := M.2.data
+  let t := T.2.data
+  TokenKernel.mintToChecked (decide (A.1 ∈ tx.signers))
+    (tx.isWritable M.1) (tx.isWritable T.1) m.size.toUInt64 t.size.toUInt64 A.2.data.size.toUInt64
+    (readU64LE M.1 0) (readU64LE M.1 8) (readU64LE M.1 16) (readU64LE M.1 24)
+    (m.get! 0) (readU64LE m 4) (readU64LE m 12) (readU64LE m 20) (readU64LE m 28)
+    (readU64LE m 36) (m.get! 45)
+    (readU64LE t 0) (readU64LE t 8) (readU64LE t 16) (readU64LE t 24) (t.get! 108) (t.get! 109)
+    (readU64LE A.1 0) (readU64LE A.1 8) (readU64LE A.1 16) (readU64LE A.1 24)
+    (ix.get! 0) ix.size.toUInt64 (readU64LE ix 1) (m.get! 44) (ix.get! 9)
+
+theorem mintToChecked_accepts (R : Real [M,T,A]) (hi : ix.size < 2 ^ 64)
+    (h : mintToCheckedAnswer tx M T A ix ≠ 0) :
+    MintOK tx M T A ix true ∧
+    mintToCheckedAnswer tx M T A ix = TokenKernel.mintToCost true (readU64LE ix 1) := by
+  unfold mintToCheckedAnswer TokenKernel.mintToChecked at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · rename_i hg
+    rw [ite_eq_left hg]
+    simp only [TokenKernel.mintable, Bool.and_eq_true, decide_eq_true_eq,
+      beq_iff_eq, bne_iff_ne, and_assoc] at hg
+    obtain ⟨signer, firstW, secondW, firstLen, secondLen, authLen, small, init, authSome, state, native, room,
+      m0, m1, m2, m3, a0, a1, a2, a3, tag, lower, upper, dec⟩ := hg
+    have a := R.sizes A (by simp)
+    have x := R.sizes M (by simp)
+    have y := R.sizes T (by simp)
+    rw [UInt64.le_iff_toNat_le, size_eq a] at small
+    rw [UInt64.le_iff_toNat_le, size_eq hi] at lower upper
+    exact ⟨⟨signer, firstW, secondW, by rw [← size_eq x, firstLen]; rfl, by rw [← size_eq y, secondLen]; rfl,
+      authLen, small, init, authSome, state, native, room, m0, m1, m2, m3,
+      a0, a1, a2, a3, tag, lower, upper, fun _ => dec⟩, rfl⟩
+  · exact absurd rfl h
+
+structure BurnOK (tx : Tx) (T M A : Pair) (ix : ByteArray) (checked : Bool) : Prop where
+  signer : A.1 ∈ tx.signers
+  firstW : tx.isWritable T.1 = true
+  secondW : tx.isWritable M.1 = true
+  firstLen : T.2.data.size = 165
+  secondLen : M.2.data.size = 82
+  authLen : A.2.data.size.toUInt64 ≠ 355
+  small : A.2.data.size ≤ 10485760
+  state : T.2.data.get! 108 = 1
+  native : T.2.data.get! 109 ≠ 1
+  init : M.2.data.get! 45 = 1
+  funds : readU64LE ix 1 ≤ readU64LE T.2.data 64
+  supply : readU64LE ix 1 ≤ readU64LE M.2.data 36
+  m0 : readU64LE T.2.data 0 = readU64LE M.1 0
+  m1 : readU64LE T.2.data 8 = readU64LE M.1 8
+  m2 : readU64LE T.2.data 16 = readU64LE M.1 16
+  m3 : readU64LE T.2.data 24 = readU64LE M.1 24
+  a0 : readU64LE T.2.data 32 = readU64LE A.1 0
+  a1 : readU64LE T.2.data 40 = readU64LE A.1 8
+  a2 : readU64LE T.2.data 48 = readU64LE A.1 16
+  a3 : readU64LE T.2.data 56 = readU64LE A.1 24
+  nonzero : readU64LE T.2.data 32 ≠ 0
+  notInc : readU64LE T.2.data 32 ≠ TokenKernel.incineratorWord
+  delegate : T.2.data.get! 72 ≠ 1 ∨ readU64LE T.2.data 76 ≠ readU64LE A.1 0
+  tag : ix.get! 0 = if checked then 15 else 8
+  lower : (if checked then 10 else 9) ≤ ix.size
+  upper : ix.size ≤ 10485760
+  decimals : checked = true → ix.get! 9 = M.2.data.get! 44
+
+def burnAnswer (tx : Tx) (T M A : Pair) (ix : ByteArray) : UInt64 :=
+  let m := M.2.data
+  let t := T.2.data
+  TokenKernel.burn (decide (A.1 ∈ tx.signers))
+    (tx.isWritable T.1) (tx.isWritable M.1) t.size.toUInt64 m.size.toUInt64 A.2.data.size.toUInt64
+    (readU64LE t 0) (readU64LE t 8) (readU64LE t 16) (readU64LE t 24)
+    (readU64LE t 32) (readU64LE t 40) (readU64LE t 48) (readU64LE t 56)
+    (readU64LE t 64) (readU64LE t 76) (t.get! 72) (t.get! 108) (t.get! 109)
+    (readU64LE M.1 0) (readU64LE M.1 8) (readU64LE M.1 16) (readU64LE M.1 24)
+    (readU64LE m 36) (m.get! 45)
+    (readU64LE A.1 0) (readU64LE A.1 8) (readU64LE A.1 16) (readU64LE A.1 24)
+    (ix.get! 0) ix.size.toUInt64 (readU64LE ix 1)
+
+theorem burn_accepts (R : Real [T,M,A]) (hi : ix.size < 2 ^ 64)
+    (h : burnAnswer tx T M A ix ≠ 0) :
+    BurnOK tx T M A ix false ∧
+    burnAnswer tx T M A ix = TokenKernel.burnCost false (T.2.data.get! 72 == 1) (readU64LE ix 1) := by
+  unfold burnAnswer TokenKernel.burn at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · rename_i hg
+    rw [ite_eq_left hg]
+    simp only [TokenKernel.burnable, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+      beq_iff_eq, bne_iff_ne, and_assoc] at hg
+    obtain ⟨signer, firstW, secondW, firstLen, secondLen, authLen, small, state, native, init, funds, supply,
+      m0, m1, m2, m3, a0, a1, a2, a3, nonzero, notInc, delegate, tag, lower, upper⟩ := hg
+    have a := R.sizes A (by simp)
+    have x := R.sizes T (by simp)
+    have y := R.sizes M (by simp)
+    rw [UInt64.le_iff_toNat_le, size_eq a] at small
+    rw [UInt64.le_iff_toNat_le, size_eq hi] at lower upper
+    exact ⟨⟨signer, firstW, secondW, by rw [← size_eq x, firstLen]; rfl, by rw [← size_eq y, secondLen]; rfl,
+      authLen, small, state, native, init, funds, supply, m0, m1, m2, m3,
+      a0, a1, a2, a3, nonzero, notInc, delegate, tag, lower, upper, by simp⟩, rfl⟩
+  · exact absurd rfl h
+
+def burnCheckedAnswer (tx : Tx) (T M A : Pair) (ix : ByteArray) : UInt64 :=
+  let m := M.2.data
+  let t := T.2.data
+  TokenKernel.burnChecked (decide (A.1 ∈ tx.signers))
+    (tx.isWritable T.1) (tx.isWritable M.1) t.size.toUInt64 m.size.toUInt64 A.2.data.size.toUInt64
+    (readU64LE t 0) (readU64LE t 8) (readU64LE t 16) (readU64LE t 24)
+    (readU64LE t 32) (readU64LE t 40) (readU64LE t 48) (readU64LE t 56)
+    (readU64LE t 64) (readU64LE t 76) (t.get! 72) (t.get! 108) (t.get! 109)
+    (readU64LE M.1 0) (readU64LE M.1 8) (readU64LE M.1 16) (readU64LE M.1 24)
+    (readU64LE m 36) (m.get! 45)
+    (readU64LE A.1 0) (readU64LE A.1 8) (readU64LE A.1 16) (readU64LE A.1 24)
+    (ix.get! 0) ix.size.toUInt64 (readU64LE ix 1) (m.get! 44) (ix.get! 9)
+
+theorem burnChecked_accepts (R : Real [T,M,A]) (hi : ix.size < 2 ^ 64)
+    (h : burnCheckedAnswer tx T M A ix ≠ 0) :
+    BurnOK tx T M A ix true ∧
+    burnCheckedAnswer tx T M A ix = TokenKernel.burnCost true (T.2.data.get! 72 == 1) (readU64LE ix 1) := by
+  unfold burnCheckedAnswer TokenKernel.burnChecked at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · rename_i hg
+    rw [ite_eq_left hg]
+    simp only [TokenKernel.burnable, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+      beq_iff_eq, bne_iff_ne, and_assoc] at hg
+    obtain ⟨signer, firstW, secondW, firstLen, secondLen, authLen, small, state, native, init, funds, supply,
+      m0, m1, m2, m3, a0, a1, a2, a3, nonzero, notInc, delegate, tag, lower, upper, dec⟩ := hg
+    have a := R.sizes A (by simp)
+    have x := R.sizes T (by simp)
+    have y := R.sizes M (by simp)
+    rw [UInt64.le_iff_toNat_le, size_eq a] at small
+    rw [UInt64.le_iff_toNat_le, size_eq hi] at lower upper
+    exact ⟨⟨signer, firstW, secondW, by rw [← size_eq x, firstLen]; rfl, by rw [← size_eq y, secondLen]; rfl,
+      authLen, small, state, native, init, funds, supply, m0, m1, m2, m3,
+      a0, a1, a2, a3, nonzero, notInc, delegate, tag, lower, upper, fun _ => dec⟩, rfl⟩
+  · exact absurd rfl h
+
+end
+
+/-! ## The parser applied to records of lengths 82 and 165, in either order -/
+
+structure Layout3 (tx : Tx) (X Y A : Pair) (ix b : ByteArray) (d : Nat) : Prop where
+  first : Rec b 8 (toInput tx X)
+  second : Rec b d (toInput tx Y)
+  auth : Rec b 20936 (toInput tx A)
+  fs : firsts [X,Y,A] [] 8 = [(X.1,X.2,8), (Y.1,Y.2,d), (A.1,A.2,20936)]
+  count : readU64LE b 0 = 3
+  low : b.get! 0 = 3
+  len : readU64LE b (aligned A.2.data.size + 31272) = ix.size.toUInt64
+  byte : ∀ i, i < ix.size → b.get! (aligned A.2.data.size + 31272 + 8 + i) = ix.get! i
+  size : b.size = aligned A.2.data.size + 31272 + 8 + ix.size + 32
+
+section
+variable {tx : Tx} {X Y A : Pair} {ix b : ByteArray} {d : Nat}
+
+theorem layout3 (R : Real [X,Y,A]) (dx : rentOffset 8 X.2.data.size 10240 + 8 = d)
+    (dy : rentOffset d Y.2.data.size 10240 + 8 = 20936) :
+    Layout3 tx X Y A ix (input3 tx X Y A ix).1 d := by
+  let accs := [X,Y,A].toArray.map (toInput tx)
+  have nd := R.noDups tx
+  have n : accs.size = 3 := by simp [accs]
+  have e0 : accs[0]!.data.size = X.2.data.size := by rw [inputs_at tx _ (by simp)]; rfl
+  have e1 : accs[1]!.data.size = Y.2.data.size := by rw [inputs_at tx _ (by simp)]; rfl
+  have e2 : accs[2]!.data.size = A.2.data.size := by rw [inputs_at tx _ (by simp)]; rfl
+  have a0 : acctOff 10240 accs 0 = 8 := rfl
+  have a1 : acctOff 10240 accs 1 = d := by
+    rw [acctOff_succ, recSize_of_none (nd 0 (by rw [n]; decide)), rentOffset_def, e0]
+    unfold rentOffset at dx
+    omega
+  have a2 : acctOff 10240 accs 2 = 20936 := by
+    rw [acctOff_succ, recSize_of_none (nd 1 (by rw [n]; decide)), rentOffset_def, e1, a1]
+    unfold rentOffset at dy
+    omega
+  have a3 : ixLenOff 10240 accs = aligned A.2.data.size + 31272 := by
+    unfold ixLenOff
+    rw [n, acctOff_succ, recSize_of_none (nd 2 (by rw [n]; decide)), rentOffset_def, e2, a2, aligned_pad]
+    omega
+  have r := fun i h => record splTokenProgramId accs ix nd (i := i) h
+  have r0 := r 0 (by simp [accs])
+  have r1 := r 1 (by simp [accs])
+  have r2 := r 2 (by simp [accs])
+  rw [a0, inputs_at tx _ (by simp)] at r0
+  rw [a1, inputs_at tx _ (by simp)] at r1
+  rw [a2, inputs_at tx _ (by simp)] at r2
+  refine ⟨r0, r1, r2, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have ds := R.distinct
+    simp only [List.map_cons, List.map_nil, List.nodup_cons, List.mem_cons, List.not_mem_nil, or_false,
+      not_or, not_false_eq_true, List.nodup_nil, and_true] at ds
+    obtain ⟨⟨n1,n2⟩,n3⟩ := ds
+    simp [firsts, dx, dy, Ne.symm n1, Ne.symm n2, Ne.symm n3]
+  · have h := serialize_count 10240 splTokenProgramId accs ix
+    rw [n] at h
+    exact h
+  · have h := serialize_count_get! 10240 splTokenProgramId accs ix (k := 0) (by decide)
+    rw [n] at h
+    exact h
+  · have h := serialize_ixLen 10240 splTokenProgramId accs ix
+    rw [a3] at h
+    exact h
+  · intro i hi
+    have h := serialize_ix_get! 10240 splTokenProgramId accs ix hi
+    unfold ixOff at h
+    rw [a3] at h
+    exact h
+  · have h := serialize_size 10240 splTokenProgramId accs ix
+    unfold specSize pidOff ixOff at h
+    rw [a3] at h
+    exact h
+
+end
+
+def tailPtr (b : ByteArray) : UInt64 :=
+  (17179890120 + readU64LE b 21016 + 10343) &&& 18446744073709551608
+
+theorem tailPos {b : ByteArray} {n : Nat} (h : n ≤ 10485760)
+    (len : readU64LE b 21016 = n.toUInt64) :
+    offset (tailPtr b) 0 = aligned n + 31272 := by
+  let m : UInt64 := 17179900456 + n.toUInt64
+  have hn : m.toNat = 17179900456 + n := by
+    unfold m
+    rw [UInt64.toNat_add, size_eq (by omega), show (17179900456 : UInt64).toNat = 17179900456 from rfl,
+      Nat.mod_eq_of_lt (by omega)]
+  have eq : (17179890120 : UInt64) + n.toUInt64 + 10343 = m + 7 := by
+    unfold m
+    rw [UInt64.add_comm _ n.toUInt64, UInt64.add_comm 17179900456 n.toUInt64, UInt64.add_assoc, UInt64.add_assoc]
+    rfl
+  have hp := mask_align m (by omega)
+  have hb : base.toNat = 17179869184 := rfl
+  rw [hn] at hp
+  rw [offset, tailPtr, len, eq, uint64_sub_toNat_of_le (by
+    rw [UInt64.le_iff_toNat_le, hp, hb]
+    unfold aligned
+    omega), hp, hb]
+  unfold aligned
+  omega
+
+theorem off9 {b : ByteArray} {n : Nat} (h : n ≤ 10485760)
+    (len : readU64LE b 21016 = n.toUInt64) (k : Nat) :
+    offset (tailPtr b + 9) k = aligned n + 31272 + 9 + k := by
+  have hp := tailPos h len
+  unfold offset at *
+  rw [show tailPtr b + 9 - base = tailPtr b - base + 9 by
+    rw [UInt64.sub_eq_add_neg, UInt64.sub_eq_add_neg, UInt64.add_assoc, UInt64.add_comm 9, UInt64.add_assoc],
+    UInt64.toNat_add, Nat.mod_eq_of_lt]
+  · rw [show (9 : UInt64).toNat = 9 from rfl]
+    omega
+  · rw [show (9 : UInt64).toNat = 9 from rfl]
+    unfold aligned at *
+    omega
+
+structure Tail (b ix : ByteArray) (minLen : Nat) : Prop where
+  size : 21024 ≤ b.size
+  count : readU64LE b 0 = 3
+  low : b.get! 0 = 3
+  marker : b.get! 20936 = 255
+  signer : b.get! 20937 = 1
+  authLen : (readU64LE b 21016 != 355) = true
+  fit0 : base.toNat + offset (tailPtr b) 0 < UInt64.size ∧ offset (tailPtr b) 0 + 8 ≤ b.size
+  fit8 : base.toNat + offset (tailPtr b) 8 < UInt64.size ∧ offset (tailPtr b) 8 + 1 ≤ b.size
+  fit9 : base.toNat + offset (tailPtr b) 9 < UInt64.size ∧ offset (tailPtr b) 9 + 8 ≤ b.size
+  fit17 : base.toNat + offset (tailPtr b) 17 < UInt64.size ∧ offset (tailPtr b) 17 + 1 ≤ b.size
+  notEmpty : (readU64LE b (offset (tailPtr b) 0) == 0) = false
+  enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < minLen.toUInt64) = false
+  tag : b.get! (offset (tailPtr b) 8) = ix.get! 0
+  amount : readU64LE b (offset (tailPtr b) 9) = readU64LE ix 1
+  decimals : 10 ≤ ix.size → b.get! (offset (tailPtr b) 17) = ix.get! 9
+  more : ∀ k, offset (tailPtr b + 9) k = offset (tailPtr b) (9 + k)
+
+theorem tailFields {tx : Tx} {X Y A : Pair} {ix b : ByteArray} {d m : Nat}
+    (L : Layout3 tx X Y A ix b d) (sign : A.1 ∈ tx.signers)
+    (small : A.2.data.size ≤ 10485760) (authLen : A.2.data.size.toUInt64 ≠ 355)
+    (hm : 8 ≤ m) (hi : m + 1 ≤ ix.size) (hj : ix.size ≤ 10485760) :
+    Tail b ix m := by
+  have len : readU64LE b 21016 = A.2.data.size.toUInt64 := L.auth.len
+  have pos : ∀ k, offset (tailPtr b) k = aligned A.2.data.size + 31272 + k := by
+    have h := tailPos small len
+    intro k
+    unfold offset at *
+    omega
+  have sz := L.size
+  have al : aligned A.2.data.size ≤ 10485768 := by unfold aligned; omega
+  have bd : ∀ i n, i + n ≤ 18 →
+      base.toNat + offset (tailPtr b) i < UInt64.size ∧ offset (tailPtr b) i + n ≤ b.size := by
+    intro i n hn
+    rw [pos, show base.toNat = 17179869184 from rfl, show UInt64.size = 18446744073709551616 from rfl]
+    omega
+  have nat := size_eq (n := ix.size) (by omega)
+  refine ⟨by omega, L.count, L.low, L.auth.marker, L.auth.signer.trans ?_, by rw [len, bne_iff_ne]; exact authLen,
+    bd _ _ (by decide), bd _ _ (by decide), bd _ _ (by decide), bd _ _ (by decide), ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · show flagByte (decide (A.1 ∈ tx.signers)) = 1
+    rw [decide_eq_true sign]; rfl
+  · rw [pos, Nat.add_zero, L.len, beq_eq_false_iff_ne]
+    intro e
+    rw [e, show (0 : UInt64).toNat = 0 from rfl] at nat
+    omega
+  · rw [pos, Nat.add_zero, L.len, decide_eq_false_iff_not, UInt64.not_lt, UInt64.le_iff_toNat_le,
+      UInt64.toNat_add, nat, size_eq (by omega),
+      show (18446744073709551615 : UInt64).toNat = 18446744073709551615 from rfl]
+    omega
+  · rw [pos]
+    exact L.byte 0 (by omega)
+  · rw [pos]
+    exact read64_congr fun k hk => by
+      have := L.byte (1 + k) (by omega)
+      rw [← this]; congr 1; omega
+  · intro ht
+    rw [pos]
+    exact L.byte 9 (by omega)
+  · intro k
+    rw [off9 small len, pos, Nat.add_assoc]
+
+/-! ## Discharging every branch from the decision and the serialized fields -/
+
+section
+variable {tx : Tx} {M T A : Pair} {ix b : ByteArray} {checked : Bool}
+
+theorem noOverflow {s a : UInt64} (h : s ≤ 18446744073709551615 - a) :
+    decide (s + a < s) = false := by
+  rw [decide_eq_false_iff_not, UInt64.not_lt, UInt64.le_iff_toNat_le, UInt64.toNat_add]
+  rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub, show (18446744073709551615 : UInt64).toNat =
+    18446744073709551615 from rfl] at h
+  have := a.toNat_lt
+  omega
+
+theorem mintGuards (L : Layout3 tx M T A ix b 10432) (V : MintOK tx M T A ix checked)
+    (hM : M.2.owner = splTokenProgramId) (hT : T.2.owner = splTokenProgramId) :
+    (checked = false → readU64LE ix 1 ≠ 0 → path7Guard b) ∧
+    (checked = false → readU64LE ix 1 = 0 → path7ZeroGuard b) ∧
+    (checked = true → readU64LE ix 1 ≠ 0 → path14Guard b) ∧
+    (checked = true → readU64LE ix 1 = 0 → path14ZeroGuard b) := by
+  have zm : (toInput tx M).data.size = 82 := V.firstLen
+  have zt : (toInput tx T).data.size = 165 := V.secondLen
+  obtain ⟨q0,q1,q2,q3⟩ := program_words
+  have lenM : readU64LE b 88 = 82 := L.first.len.trans (by rw [zm]; rfl)
+  have pM0 : readU64LE b 48 = 10637895772709248262 :=
+    (L.first.ownerWord 0 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q0)
+  have pM1 : readU64LE b 56 = 12428223917890587609 :=
+    (L.first.ownerWord 8 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q1)
+  have pM2 : readU64LE b 64 = 10463932726783620124 :=
+    (L.first.ownerWord 16 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q2)
+  have pM3 : readU64LE b 72 = 12178014311288245306 :=
+    (L.first.ownerWord 24 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q3)
+  have lenT : readU64LE b 10512 = 165 := L.second.len.trans (by rw [zt]; rfl)
+  have pT0 : readU64LE b 10472 = 10637895772709248262 :=
+    (L.second.ownerWord 0 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q0)
+  have pT1 : readU64LE b 10480 = 12428223917890587609 :=
+    (L.second.ownerWord 8 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q1)
+  have pT2 : readU64LE b 10488 = 10463932726783620124 :=
+    (L.second.ownerWord 16 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q2)
+  have pT3 : readU64LE b 10496 = 12178014311288245306 :=
+    (L.second.ownerWord 24 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q3)
+  have mk0 : readU64LE b 16 = readU64LE M.1 0 := L.first.key 0 (by decide)
+  have tm0 : readU64LE b 10520 = readU64LE M.1 0 := (L.second.word 0 (by omega)).trans V.m0
+  have ak0 : readU64LE b 20944 = readU64LE A.1 0 := L.auth.key 0 (by decide)
+  have auth0 : readU64LE b 100 = readU64LE A.1 0 := (L.first.word 4 (by omega)).trans V.a0
+  have mk1 : readU64LE b 24 = readU64LE M.1 8 := L.first.key 8 (by decide)
+  have tm1 : readU64LE b 10528 = readU64LE M.1 8 := (L.second.word 8 (by omega)).trans V.m1
+  have ak1 : readU64LE b 20952 = readU64LE A.1 8 := L.auth.key 8 (by decide)
+  have auth1 : readU64LE b 108 = readU64LE A.1 8 := (L.first.word 12 (by omega)).trans V.a1
+  have mk2 : readU64LE b 32 = readU64LE M.1 16 := L.first.key 16 (by decide)
+  have tm2 : readU64LE b 10536 = readU64LE M.1 16 := (L.second.word 16 (by omega)).trans V.m2
+  have ak2 : readU64LE b 20960 = readU64LE A.1 16 := L.auth.key 16 (by decide)
+  have auth2 : readU64LE b 116 = readU64LE A.1 16 := (L.first.word 20 (by omega)).trans V.a2
+  have mk3 : readU64LE b 40 = readU64LE M.1 24 := L.first.key 24 (by decide)
+  have tm3 : readU64LE b 10544 = readU64LE M.1 24 := (L.second.word 24 (by omega)).trans V.m3
+  have ak3 : readU64LE b 20968 = readU64LE A.1 24 := L.auth.key 24 (by decide)
+  have auth3 : readU64LE b 124 = readU64LE A.1 24 := (L.first.word 28 (by omega)).trans V.a3
+  have init : b.get! 141 = 1 := (L.first.data 45 (by omega)).trans V.init
+  have dec : b.get! 140 = M.2.data.get! 44 := L.first.data 44 (by omega)
+  have state : b.get! 10628 = 1 := (L.second.data 108 (by omega)).trans V.state
+  have nat : b.get! 10629 = T.2.data.get! 109 := L.second.data 109 (by omega)
+  have native : ((T.2.data.get! 109).toUInt64 == 1) = false := by
+    have h := byte_ne V.native
+    exact beq_eq_false_iff_ne.mpr (bne_iff_ne.mp h)
+  have ma : b.get! 96 = 1 := (L.first.data 0 (by omega)).trans V.authSome
+  have supply : readU64LE b 132 = readU64LE M.2.data 36 := L.first.word 36 (by omega)
+  have ptr := (tailPtr.eq_def b).symm
+  have tag := V.tag
+  have lower := V.lower
+  refine ⟨fun hc hz => ?_, fun hc hz => ?_, fun hc hz => ?_, fun hc hz => ?_⟩
+  · subst checked
+    unfold path7Guard
+    simp only [Bool.false_eq_true, ↓reduceIte] at tag lower
+    have F := tailFields (m := 8) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 8) = false := F.enough
+    have nz := beq_eq_false_iff_ne.mpr hz
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, ma, supply, noOverflow V.room, nz]
+    decide +kernel
+  · subst checked
+    unfold path7ZeroGuard
+    simp only [Bool.false_eq_true, ↓reduceIte] at tag lower
+    have F := tailFields (m := 8) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 8) = false := F.enough
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, ma, supply, noOverflow V.room, hz]
+    decide +kernel
+  · subst checked
+    unfold path14Guard
+    simp only [↓reduceIte] at tag lower
+    have F := tailFields (m := 9) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 9) = false := F.enough
+    have nz := beq_eq_false_iff_ne.mpr hz
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, ma, supply, noOverflow V.room, F.decimals lower, V.decimals rfl,
+      nz]
+    decide +kernel
+  · subst checked
+    unfold path14ZeroGuard
+    simp only [↓reduceIte] at tag lower
+    have F := tailFields (m := 9) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 9) = false := F.enough
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, ma, supply, noOverflow V.room, F.decimals lower, V.decimals rfl,
+      hz]
+    decide +kernel
+
+theorem burnGuards (L : Layout3 tx T M A ix b 10512) (V : BurnOK tx T M A ix checked)
+    (hM : M.2.owner = splTokenProgramId) (hT : T.2.owner = splTokenProgramId) :
+    (checked = false → readU64LE ix 1 ≠ 0 → T.2.data.get! 72 ≠ 1 → path8Guard b) ∧
+    (checked = false → readU64LE ix 1 ≠ 0 → T.2.data.get! 72 = 1 → path8DelGuard b) ∧
+    (checked = false → readU64LE ix 1 = 0 → T.2.data.get! 72 ≠ 1 → path8ZeroGuard b) ∧
+    (checked = false → readU64LE ix 1 = 0 → T.2.data.get! 72 = 1 → path8ZeroDelGuard b) ∧
+    (checked = true → readU64LE ix 1 ≠ 0 → T.2.data.get! 72 ≠ 1 → path15Guard b) ∧
+    (checked = true → readU64LE ix 1 ≠ 0 → T.2.data.get! 72 = 1 → path15DelGuard b) ∧
+    (checked = true → readU64LE ix 1 = 0 → T.2.data.get! 72 ≠ 1 → path15ZeroGuard b) ∧
+    (checked = true → readU64LE ix 1 = 0 → T.2.data.get! 72 = 1 → path15ZeroDelGuard b) := by
+  have zm : (toInput tx M).data.size = 82 := V.secondLen
+  have zt : (toInput tx T).data.size = 165 := V.firstLen
+  obtain ⟨q0,q1,q2,q3⟩ := program_words
+  have lenM : readU64LE b 10592 = 82 := L.second.len.trans (by rw [zm]; rfl)
+  have pM0 : readU64LE b 10552 = 10637895772709248262 :=
+    (L.second.ownerWord 0 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q0)
+  have pM1 : readU64LE b 10560 = 12428223917890587609 :=
+    (L.second.ownerWord 8 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q1)
+  have pM2 : readU64LE b 10568 = 10463932726783620124 :=
+    (L.second.ownerWord 16 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q2)
+  have pM3 : readU64LE b 10576 = 12178014311288245306 :=
+    (L.second.ownerWord 24 (by decide)).trans (by change readU64LE M.2.owner _ = _; rw [hM]; exact q3)
+  have lenT : readU64LE b 88 = 165 := L.first.len.trans (by rw [zt]; rfl)
+  have pT0 : readU64LE b 48 = 10637895772709248262 :=
+    (L.first.ownerWord 0 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q0)
+  have pT1 : readU64LE b 56 = 12428223917890587609 :=
+    (L.first.ownerWord 8 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q1)
+  have pT2 : readU64LE b 64 = 10463932726783620124 :=
+    (L.first.ownerWord 16 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q2)
+  have pT3 : readU64LE b 72 = 12178014311288245306 :=
+    (L.first.ownerWord 24 (by decide)).trans (by change readU64LE T.2.owner _ = _; rw [hT]; exact q3)
+  have mk0 : readU64LE b 10520 = readU64LE M.1 0 := L.second.key 0 (by decide)
+  have tm0 : readU64LE b 96 = readU64LE M.1 0 := (L.first.word 0 (by omega)).trans V.m0
+  have ak0 : readU64LE b 20944 = readU64LE A.1 0 := L.auth.key 0 (by decide)
+  have auth0 : readU64LE b 128 = readU64LE A.1 0 := (L.first.word 32 (by omega)).trans V.a0
+  have mk1 : readU64LE b 10528 = readU64LE M.1 8 := L.second.key 8 (by decide)
+  have tm1 : readU64LE b 104 = readU64LE M.1 8 := (L.first.word 8 (by omega)).trans V.m1
+  have ak1 : readU64LE b 20952 = readU64LE A.1 8 := L.auth.key 8 (by decide)
+  have auth1 : readU64LE b 136 = readU64LE A.1 8 := (L.first.word 40 (by omega)).trans V.a1
+  have mk2 : readU64LE b 10536 = readU64LE M.1 16 := L.second.key 16 (by decide)
+  have tm2 : readU64LE b 112 = readU64LE M.1 16 := (L.first.word 16 (by omega)).trans V.m2
+  have ak2 : readU64LE b 20960 = readU64LE A.1 16 := L.auth.key 16 (by decide)
+  have auth2 : readU64LE b 144 = readU64LE A.1 16 := (L.first.word 48 (by omega)).trans V.a2
+  have mk3 : readU64LE b 10544 = readU64LE M.1 24 := L.second.key 24 (by decide)
+  have tm3 : readU64LE b 120 = readU64LE M.1 24 := (L.first.word 24 (by omega)).trans V.m3
+  have ak3 : readU64LE b 20968 = readU64LE A.1 24 := L.auth.key 24 (by decide)
+  have auth3 : readU64LE b 152 = readU64LE A.1 24 := (L.first.word 56 (by omega)).trans V.a3
+  have init : b.get! 10645 = 1 := (L.second.data 45 (by omega)).trans V.init
+  have dec : b.get! 10644 = M.2.data.get! 44 := L.second.data 44 (by omega)
+  have state : b.get! 204 = 1 := (L.first.data 108 (by omega)).trans V.state
+  have nat : b.get! 205 = T.2.data.get! 109 := L.first.data 109 (by omega)
+  have native : ((T.2.data.get! 109).toUInt64 == 1) = false := by
+    have h := byte_ne V.native
+    exact beq_eq_false_iff_ne.mpr (bne_iff_ne.mp h)
+  have bal : readU64LE b 160 = readU64LE T.2.data 64 := L.first.word 64 (by omega)
+  have funds : decide (readU64LE T.2.data 64 < readU64LE ix 1) = false := decide_eq_false_iff_not.mpr (UInt64.not_lt.mpr V.funds)
+  have del : readU64LE b 172 = readU64LE T.2.data 76 := L.first.word 76 (by omega)
+  have delTag : b.get! 168 = T.2.data.get! 72 := L.first.data 72 (by omega)
+  have nonzero : (readU64LE A.1 0 != 0) = true := bne_iff_ne.mpr (V.a0 ▸ V.nonzero)
+  have notInc : (readU64LE A.1 0 == 6922371884362248960) = false :=
+    beq_eq_false_iff_ne.mpr (V.a0 ▸ V.notInc)
+  have ptr := (tailPtr.eq_def b).symm
+  have tag := V.tag
+  have lower := V.lower
+  refine ⟨fun hc hz hd => ?_, fun hc hz hd => ?_, fun hc hz hd => ?_, fun hc hz hd => ?_, fun hc hz hd => ?_, fun hc hz hd => ?_, fun hc hz hd => ?_, fun hc hz hd => ?_⟩
+  · subst checked
+    unfold path8Guard
+    simp only [Bool.false_eq_true, ↓reduceIte] at tag lower
+    have F := tailFields (m := 8) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 8) = false := F.enough
+    have nz := beq_eq_false_iff_ne.mpr hz
+    have dd : ((T.2.data.get! 72).toUInt64 != 1) = true := byte_ne hd
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, nz, dd]
+    decide +kernel
+  · subst checked
+    unfold path8DelGuard
+    simp only [Bool.false_eq_true, ↓reduceIte] at tag lower
+    have F := tailFields (m := 8) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 8) = false := F.enough
+    have nz := beq_eq_false_iff_ne.mpr hz
+    have dd := bne_iff_ne.mpr (Ne.symm (V.delegate.resolve_left (fun n => n hd)))
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, nz, dd, hd]
+    decide +kernel
+  · subst checked
+    unfold path8ZeroGuard
+    simp only [Bool.false_eq_true, ↓reduceIte] at tag lower
+    have F := tailFields (m := 8) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 8) = false := F.enough
+    rw [hz] at funds
+    have dd : ((T.2.data.get! 72).toUInt64 != 1) = true := byte_ne hd
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, hz, dd]
+    decide +kernel
+  · subst checked
+    unfold path8ZeroDelGuard
+    simp only [Bool.false_eq_true, ↓reduceIte] at tag lower
+    have F := tailFields (m := 8) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 8) = false := F.enough
+    rw [hz] at funds
+    have dd := bne_iff_ne.mpr (Ne.symm (V.delegate.resolve_left (fun n => n hd)))
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, hz, dd, hd]
+    decide +kernel
+  · subst checked
+    unfold path15Guard
+    simp only [↓reduceIte] at tag lower
+    have F := tailFields (m := 9) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 9) = false := F.enough
+    have nz := beq_eq_false_iff_ne.mpr hz
+    have dd : ((T.2.data.get! 72).toUInt64 != 1) = true := byte_ne hd
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, F.decimals lower, V.decimals rfl, nz, dd]
+    decide +kernel
+  · subst checked
+    unfold path15DelGuard
+    simp only [↓reduceIte] at tag lower
+    have F := tailFields (m := 9) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 9) = false := F.enough
+    have nz := beq_eq_false_iff_ne.mpr hz
+    have dd := bne_iff_ne.mpr (Ne.symm (V.delegate.resolve_left (fun n => n hd)))
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, F.decimals lower, V.decimals rfl, nz, dd, hd]
+    decide +kernel
+  · subst checked
+    unfold path15ZeroGuard
+    simp only [↓reduceIte] at tag lower
+    have F := tailFields (m := 9) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 9) = false := F.enough
+    rw [hz] at funds
+    have dd : ((T.2.data.get! 72).toUInt64 != 1) = true := byte_ne hd
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, F.decimals lower, V.decimals rfl, hz, dd]
+    decide +kernel
+  · subst checked
+    unfold path15ZeroDelGuard
+    simp only [↓reduceIte] at tag lower
+    have F := tailFields (m := 9) L V.signer V.small V.authLen (by decide) lower V.upper
+    have enough : decide (readU64LE b (offset (tailPtr b) 0) + 18446744073709551615 < 9) = false := F.enough
+    rw [hz] at funds
+    have dd := bne_iff_ne.mpr (Ne.symm (V.delegate.resolve_left (fun n => n hd)))
+    simp only [F.size, F.count, F.low, F.marker, F.signer, F.authLen, F.fit0, F.fit8,
+      F.fit9, F.fit17, F.notEmpty, F.tag, F.amount, F.more, Nat.reduceAdd, enough,
+      tag, L.second.marker, bne_self_eq_false, ptr, lenM, pM0, pM1, pM2,
+      pM3, lenT, pT0, pT1, pT2, pT3, mk0, tm0,
+      ak0, auth0, mk1, tm1, ak1, auth1, mk2, tm2,
+      ak2, auth2, mk3, tm3, ak3, auth3, init, dec,
+      state, nat, native, bal, funds, del, delTag, nonzero,
+      notInc, F.decimals lower, V.decimals rfl, hz, dd, hd]
+    decide +kernel
+
+end
+
+/-! ## Two disjoint stores and the readback performed by the bank -/
+
+def change (x : AccountState) (i : Nat) (f : UInt64 → UInt64) : AccountState :=
+  { x with data := write64 x.data i (f (readU64LE x.data i)) }
+
+def changed (b : ByteArray) (i j : Nat) (f : UInt64 → UInt64) : ByteArray :=
+  write64 (write64 b i (f (readU64LE b i))) j (f (readU64LE b j))
+
+theorem identity (b : ByteArray) (i j : Nat) (f : UInt64 → UInt64) (h : ∀ x, f x = x) :
+    changed b i j f = b := by
+  unfold changed
+  rw [h, h, write64_same rfl, write64_same rfl]
+
+section
+variable {tx : Tx} {X Y A : Pubkey × AccountState} {b out : ByteArray} {h i j : Nat} {f : UInt64 → UInt64}
+
+theorem readChange (R : Rec b h (toInput tx X)) (small : X.2.data.size < 2 ^ 64)
+    (own : X.2.owner.size = 32) (hi : i + 8 ≤ X.2.data.size) (sz : out.size = b.size)
+    (same : ∀ k, 40 ≤ k → k < 88 + X.2.data.size →
+      out.get! (h + k) = (write64 b (h + 88 + i) (f (readU64LE b (h + 88 + i)))).get! (h + k)) :
+    readAccount out h X.2 = some (change X.2 i f) := by
+  have fits : h + 88 + X.2.data.size + 10240 ≤ b.size := R.fits
+  have w : ∀ k, 40 ≤ k → k + 8 ≤ 88 → readU64LE out (h + k) = readU64LE b (h + k) := by
+    intro k hk hk'
+    refine read64_congr fun l hl => ?_
+    rw [Nat.add_assoc, same _ (by omega) (by omega), write64_get!, ite_eq_right (by omega)]
+  refine readAccount_eq small own (write64_size ..) (by omega) ((w 72 (by decide) (by decide)).trans R.lamports)
+    ((w 80 (by decide) (by decide)).trans R.len) ?_ ?_
+  · intro k hk
+    rw [Nat.add_assoc, same _ (by omega) (by omega), write64_get!, ite_eq_right (by omega), ← Nat.add_assoc]
+    exact R.owner k hk
+  · intro k hk
+    have rd : readU64LE b (h + 88 + i) = readU64LE X.2.data i := R.word i hi
+    rw [Nat.add_assoc, same _ (by omega) (by omega), ← Nat.add_assoc, write64_get!, write64_get!, rd]
+    split
+    · rw [ite_eq_left (by omega), Nat.add_sub_add_left]
+    · rw [ite_eq_right (by omega)]
+      exact R.data k hk
+
+theorem collectChange {d : Nat}
+    (R : Real [X,Y,A]) (hX : X.2.owner = splTokenProgramId) (hY : Y.2.owner = splTokenProgramId)
+    (wx : tx.isWritable X.1 = true) (wy : tx.isWritable Y.1 = true)
+    (rx : Rec b 8 (toInput tx X)) (ry : Rec b d (toInput tx Y)) (ra : Rec b 20936 (toInput tx A))
+    (s : firsts [X,Y,A] [] 8 = [(X.1,X.2,8), (Y.1,Y.2,d), (A.1,A.2,20936)])
+    (ixb : i + 8 ≤ X.2.data.size) (jyb : j + 8 ≤ Y.2.data.size)
+    (sep : 8 + 88 + X.2.data.size ≤ d) (fin : d + 88 + Y.2.data.size ≤ 20936) (f : UInt64 → UInt64) :
+    collect tx splTokenProgramId (changed b (8 + 88 + i) (d + 88 + j) f) (firsts [X,Y,A] [] 8) =
+      .ok [(X.1,change X.2 i f), (Y.1,change Y.2 j f), A] := by
+  have x : readAccount (changed b (8 + 88 + i) (d + 88 + j) f) 8 X.2 = some (change X.2 i f) := by
+    refine readChange rx (R.sizes X (by simp)) (R.owners X (by simp)) ixb (by simp [changed]) ?_
+    intro k hk h1
+    rw [changed, write64_get!, ite_eq_right (by omega)]
+  have y : readAccount (changed b (8 + 88 + i) (d + 88 + j) f) d Y.2 = some (change Y.2 j f) := by
+    refine readChange ry (R.sizes Y (by simp)) (R.owners Y (by simp)) jyb (by simp [changed]) ?_
+    intro k hk h1
+    simp only [changed, write64_get!, write64_size]
+    rw [ite_eq_right (c := 8 + 88 + i ≤ d + k ∧ _) (by omega)]
+  have a : readAccount (changed b (8 + 88 + i) (d + 88 + j) f) 20936 A.2 = some A.2 := by
+    refine ra.unchanged (R.sizes A (by simp)) (R.owners A (by simp)) (by simp [changed]) ?_
+    intro k hk h1
+    rw [changed, write64_get!, ite_eq_right (by omega), write64_get!, ite_eq_right (by omega)]
+  rw [s]
+  simp only [collect, x, y, a, wx, wy, checkAccount_owned hX, checkAccount_owned hY, checkAccount_same]
+
+end
+
+section
+variable {elf : ByteArray} (c : Cert elf) {tx : Tx} {M T A : Pair} {ix b : ByteArray} {checked : Bool}
+
+theorem Layout3.amounts {X Y : Pair} {d : Nat} (L : Layout3 tx X Y A ix b d)
+    (sign : A.1 ∈ tx.signers) (sm : A.2.data.size ≤ 10485760) (au : A.2.data.size.toUInt64 ≠ 355)
+    (hi : 9 ≤ ix.size) (hj : ix.size ≤ 10485760) :
+    readU64LE b (offset (tailPtr b) 9) = readU64LE ix 1 ∧
+    readU64LE b (offset (tailPtr b + 9) 0) = readU64LE ix 1 := by
+  have t := tailFields (m := 8) L sign sm au (by decide) hi hj
+  exact ⟨t.amount, by rw [t.more]; exact t.amount⟩
+
+theorem mintRan (L : Layout3 tx M T A ix b 10432) (V : MintOK tx M T A ix checked)
+    (hM : M.2.owner = splTokenProgramId) (hT : T.2.owner = splTokenProgramId) (r2 : UInt64) :
+    Ran c.baseCert.image c.baseCert.prog b r2 (TokenKernel.mintToCost checked (readU64LE ix 1)).toNat
+      (changed b 132 10584 (· + readU64LE ix 1)) := by
+  obtain ⟨c1,c2,c3,c4⟩ := c.paths.1
+  obtain ⟨g1,g2,g3,g4⟩ := mintGuards L V hM hT
+  have lo := V.lower
+  have a := (L.amounts V.signer V.small V.authLen (by split at lo <;> omega) V.upper).2
+  apply c.ran
+  unfold TokenKernel.mintToCost
+  by_cases z : readU64LE ix 1 = 0
+  · rw [z, identity _ _ _ _ UInt64.add_zero]
+    cases checked
+    · exact path7Zero_returns c.flat c2 (g2 rfl z)
+    · exact path14Zero_returns c.flat c4 (g4 rfl z)
+  · rw [beq_eq_false_iff_ne.mpr z, ← a]
+    cases checked
+    · exact path7_returns c.flat c1 (g1 rfl z)
+    · exact path14_returns c.flat c3 (g3 rfl z)
+
+theorem burnRan (L : Layout3 tx T M A ix b 10512) (V : BurnOK tx T M A ix checked)
+    (hM : M.2.owner = splTokenProgramId) (hT : T.2.owner = splTokenProgramId) (r2 : UInt64) :
+    Ran c.baseCert.image c.baseCert.prog b r2
+      (TokenKernel.burnCost checked (T.2.data.get! 72 == 1) (readU64LE ix 1)).toNat
+      (changed b 160 10636 (· - readU64LE ix 1)) := by
+  obtain ⟨c1,c2,c3,c4,c5,c6,c7,c8⟩ := c.paths.2
+  obtain ⟨g1,g2,g3,g4,g5,g6,g7,g8⟩ := burnGuards L V hM hT
+  have lo := V.lower
+  obtain ⟨a,a'⟩ := L.amounts V.signer V.small V.authLen (by split at lo <;> omega) V.upper
+  apply c.ran
+  unfold TokenKernel.burnCost
+  by_cases z : readU64LE ix 1 = 0
+  · rw [z, identity _ _ _ _ UInt64.sub_zero]
+    by_cases d : T.2.data.get! 72 = 1
+    · rw [d]
+      cases checked
+      · exact path8ZeroDel_returns c.flat c4 (g4 rfl z d)
+      · exact path15ZeroDel_returns c.flat c8 (g8 rfl z d)
+    · rw [beq_eq_false_iff_ne.mpr d]
+      cases checked
+      · exact path8Zero_returns c.flat c3 (g3 rfl z d)
+      · exact path15Zero_returns c.flat c7 (g7 rfl z d)
+  · rw [beq_eq_false_iff_ne.mpr z]
+    by_cases d : T.2.data.get! 72 = 1
+    · rw [d]
+      cases checked
+      · rw [← a']; exact path8Del_returns c.flat c2 (g2 rfl z d)
+      · rw [← a]; exact path15Del_returns c.flat c6 (g6 rfl z d)
+    · rw [beq_eq_false_iff_ne.mpr d]
+      cases checked
+      · rw [← a']; exact path8_returns c.flat c1 (g1 rfl z d)
+      · rw [← a]; exact path15_returns c.flat c5 (g5 rfl z d)
+
+end
+
+/-! ## The bank instruction -/
+
+theorem supplyInstr {elf : ByteArray} (c : Cert elf) {env : Env} {P : Program}
+    {tx : Tx} {X Y A : Pair} {ix : ByteArray} {d i j : Nat}
+    (dep : Deployed c.baseCert env P) (R : Real [X,Y,A])
+    (hX : X.2.owner = splTokenProgramId) (hY : Y.2.owner = splTokenProgramId)
+    (wx : tx.isWritable X.1 = true) (wy : tx.isWritable Y.1 = true)
+    (L : Layout3 tx X Y A ix (input3 tx X Y A ix).1 d)
+    (ixb : i + 8 ≤ X.2.data.size) (jyb : j + 8 ≤ Y.2.data.size)
+    (sep : 8 + 88 + X.2.data.size ≤ d) (fin : d + 88 + Y.2.data.size ≤ 20936)
+    {f : UInt64 → UInt64} {units : UInt64} {cu : Int64} {keys : List Pubkey}
+    (r : Ran c.baseCert.image c.baseCert.prog (input3 tx X Y A ix).1 (input3 tx X Y A ix).2 units.toNat
+      (changed (input3 tx X Y A ix).1 (8 + 88 + i) (d + 88 + j) f))
+    (fuel : units.toNat ≤ env.fuel) (budget : (units.toNat : Int) ≤ cu.toInt) :
+    runInstr env tx cu ⟨splTokenProgramId, keys, ix⟩ [X,Y,A] =
+      .ok ([(X.1,change X.2 i f), (Y.1,change Y.2 j f), A], cu - Int64.ofInt units.toNat) := by
+  obtain ⟨st, run, z, out, spent⟩ := r P.sys env.fuel cu fuel budget
+  have collectOK := collectChange R hX hY wx wy L.first L.second L.auth L.fs ixb jyb sep fin f
+  unfold runInstr
+  dsimp only
+  rw [dep.known]
+  dsimp only
+  rw [dep.image, dep.prog, run]
+  dsimp only
+  rw [ite_eq_left rfl, ite_eq_left z, out, collectOK]
+  dsimp only
+  rw [L.fs, ite_eq_left, spent]
+  simp only [lamportSum, List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil, change]
+
+#trjitt_verify_axioms certifySupply
+#trjitt_verify_axioms Cert.contiguous
+#trjitt_verify_axioms mintRan
+#trjitt_verify_axioms burnRan
+#trjitt_verify_axioms supplyInstr
+
+end Supply
+
+open Supply
+
+section
+variable {tx : Tx} {M T A : Pair} {ix : ByteArray}
+
+/-- SPL Token `MintTo`. The nonzero decision is the exact CU charge, with both
+    account words updated modulo 2^64 and the authority unchanged. -/
+theorem mintTo_instr {elf : ByteArray} (c : Cert elf) {env : Env} {P : Program}
+    (dep : Deployed c.baseCert env P) (R : Real [M, T, A])
+    (hM : M.2.owner = splTokenProgramId) (hT : T.2.owner = splTokenProgramId)
+    (hi : ix.size < 2 ^ 64) {cu : Int64} {keys : List Pubkey}
+    (h : mintToAnswer tx M T A ix ≠ 0) (fuel : (mintToAnswer tx M T A ix).toNat ≤ env.fuel)
+    (budget : ((mintToAnswer tx M T A ix).toNat : Int) ≤ cu.toInt) :
+    runInstr env tx cu ⟨splTokenProgramId, keys, ix⟩ [M, T, A] =
+      .ok ([(M.1, change M.2 36 (· + readU64LE ix 1)), (T.1, change T.2 64 (· + readU64LE ix 1)), A],
+        cu - Int64.ofInt (mintToAnswer tx M T A ix).toNat) := by
+  obtain ⟨V, cost⟩ := mintTo_accepts R hi h
+  have L := layout3 (tx := tx) (ix := ix) (d := 10432) R
+    (by rw [V.firstLen]; rfl) (by rw [V.secondLen]; rfl)
+  refine supplyInstr c dep R hM hT V.firstW V.secondW L (by rw [V.firstLen]; decide)
+    (by rw [V.secondLen]; decide) (by rw [V.firstLen]; decide) (by rw [V.secondLen]; decide) ?_ fuel budget
+  rw [cost]
+  exact mintRan c L V hM hT _
+
+
+/-- SPL Token `Burn`. The nonzero decision is the exact CU charge, with both
+    account words updated modulo 2^64 and the authority unchanged. -/
+theorem burn_instr {elf : ByteArray} (c : Cert elf) {env : Env} {P : Program}
+    (dep : Deployed c.baseCert env P) (R : Real [T, M, A])
+    (hT : T.2.owner = splTokenProgramId) (hM : M.2.owner = splTokenProgramId)
+    (hi : ix.size < 2 ^ 64) {cu : Int64} {keys : List Pubkey}
+    (h : burnAnswer tx T M A ix ≠ 0) (fuel : (burnAnswer tx T M A ix).toNat ≤ env.fuel)
+    (budget : ((burnAnswer tx T M A ix).toNat : Int) ≤ cu.toInt) :
+    runInstr env tx cu ⟨splTokenProgramId, keys, ix⟩ [T, M, A] =
+      .ok ([(T.1, change T.2 64 (· - readU64LE ix 1)), (M.1, change M.2 36 (· - readU64LE ix 1)), A],
+        cu - Int64.ofInt (burnAnswer tx T M A ix).toNat) := by
+  obtain ⟨V, cost⟩ := burn_accepts R hi h
+  have L := layout3 (tx := tx) (ix := ix) (d := 10512) R
+    (by rw [V.firstLen]; rfl) (by rw [V.secondLen]; rfl)
+  refine supplyInstr c dep R hT hM V.firstW V.secondW L (by rw [V.firstLen]; decide)
+    (by rw [V.secondLen]; decide) (by rw [V.firstLen]; decide) (by rw [V.secondLen]; decide) ?_ fuel budget
+  rw [cost]
+  exact burnRan c L V hM hT _
+
+
+/-- SPL Token `MintToChecked`. The nonzero decision is the exact CU charge, with both
+    account words updated modulo 2^64 and the authority unchanged. -/
+theorem mintToChecked_instr {elf : ByteArray} (c : Cert elf) {env : Env} {P : Program}
+    (dep : Deployed c.baseCert env P) (R : Real [M, T, A])
+    (hM : M.2.owner = splTokenProgramId) (hT : T.2.owner = splTokenProgramId)
+    (hi : ix.size < 2 ^ 64) {cu : Int64} {keys : List Pubkey}
+    (h : mintToCheckedAnswer tx M T A ix ≠ 0) (fuel : (mintToCheckedAnswer tx M T A ix).toNat ≤ env.fuel)
+    (budget : ((mintToCheckedAnswer tx M T A ix).toNat : Int) ≤ cu.toInt) :
+    runInstr env tx cu ⟨splTokenProgramId, keys, ix⟩ [M, T, A] =
+      .ok ([(M.1, change M.2 36 (· + readU64LE ix 1)), (T.1, change T.2 64 (· + readU64LE ix 1)), A],
+        cu - Int64.ofInt (mintToCheckedAnswer tx M T A ix).toNat) := by
+  obtain ⟨V, cost⟩ := mintToChecked_accepts R hi h
+  have L := layout3 (tx := tx) (ix := ix) (d := 10432) R
+    (by rw [V.firstLen]; rfl) (by rw [V.secondLen]; rfl)
+  refine supplyInstr c dep R hM hT V.firstW V.secondW L (by rw [V.firstLen]; decide)
+    (by rw [V.secondLen]; decide) (by rw [V.firstLen]; decide) (by rw [V.secondLen]; decide) ?_ fuel budget
+  rw [cost]
+  exact mintRan c L V hM hT _
+
+
+/-- SPL Token `BurnChecked`. The nonzero decision is the exact CU charge, with both
+    account words updated modulo 2^64 and the authority unchanged. -/
+theorem burnChecked_instr {elf : ByteArray} (c : Cert elf) {env : Env} {P : Program}
+    (dep : Deployed c.baseCert env P) (R : Real [T, M, A])
+    (hT : T.2.owner = splTokenProgramId) (hM : M.2.owner = splTokenProgramId)
+    (hi : ix.size < 2 ^ 64) {cu : Int64} {keys : List Pubkey}
+    (h : burnCheckedAnswer tx T M A ix ≠ 0) (fuel : (burnCheckedAnswer tx T M A ix).toNat ≤ env.fuel)
+    (budget : ((burnCheckedAnswer tx T M A ix).toNat : Int) ≤ cu.toInt) :
+    runInstr env tx cu ⟨splTokenProgramId, keys, ix⟩ [T, M, A] =
+      .ok ([(T.1, change T.2 64 (· - readU64LE ix 1)), (M.1, change M.2 36 (· - readU64LE ix 1)), A],
+        cu - Int64.ofInt (burnCheckedAnswer tx T M A ix).toNat) := by
+  obtain ⟨V, cost⟩ := burnChecked_accepts R hi h
+  have L := layout3 (tx := tx) (ix := ix) (d := 10512) R
+    (by rw [V.firstLen]; rfl) (by rw [V.secondLen]; rfl)
+  refine supplyInstr c dep R hT hM V.firstW V.secondW L (by rw [V.firstLen]; decide)
+    (by rw [V.secondLen]; decide) (by rw [V.firstLen]; decide) (by rw [V.secondLen]; decide) ?_ fuel budget
+  rw [cost]
+  exact burnRan c L V hM hT _
+
+end
+
+#trjitt_verify_axioms mintTo_instr
+#trjitt_verify_axioms burn_instr
+#trjitt_verify_axioms mintToChecked_instr
+#trjitt_verify_axioms burnChecked_instr
+
+end Trjitt.Decompile.TokenFastPath

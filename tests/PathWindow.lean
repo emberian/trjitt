@@ -41,7 +41,7 @@ def codeOf (m : Member) : Except String (Code (fun _ => True) m) :=
     | .error _ => .error "verifier"
     | .ok q =>
       if h2 : L.text.size / 8 < 2 ^ 23 ∧ codeOk m.Ps q p.dag p.paths L.code = true ∧ (p.paths.size = 1 ∧ p.paths[0]!.t = m.cert.tape) ∧ L.code.acts.derives = false ∧ Placed L.code then
-        .ok (.make ⟨h, h2.1, h2.2.1⟩ h2.2.2.1 h2.2.2.2.1 trivial h2.2.2.2.2 100000) else .error "code"
+        .ok (.make ⟨h, h2.1, h2.2.1⟩ h2.2.2.1 h2.2.2.2.1 trivial h2.2.2.2.2 100000 (by decide)) else .error "code"
 
 def job (m : Member) (path code : Bool) : Except String (Job fun _ => True) :=
   if path then

@@ -200,6 +200,17 @@ def verifySbpfCAbi (code : ByteArray) (sbpfVer : UInt32) : UInt64 :=
 @[inline] def rejectImage (arch : UInt32) (bytes : ByteArray) : Bool :=
   bytes.isEmpty || (arch == 2 && decide (2 ^ 31 ≤ 3 * bytes.size))
 
+/-- What `rejectImage` lets through: some bytes, and on x86-64 room for every displacement. -/
+theorem rejectImage_false {arch : UInt32} {b : ByteArray} (h : rejectImage arch b = false) :
+    b.size ≠ 0 ∧ (arch = 2 → 3 * b.size < 2 ^ 31) := by
+  refine ⟨fun hz => ?_, fun ha => ?_⟩
+  · have he : b.isEmpty = true := by simp [ByteArray.isEmpty, hz]
+    simp [rejectImage, he] at h
+  · subst ha
+    have key : rejectImage 2 b = false ↔ b.size ≠ 0 ∧ 3 * b.size < 2 ^ 31 := by
+      simp [rejectImage, ByteArray.isEmpty, Nat.not_le]
+    exact (key.mp h).2
+
 /-- `lean_svm_jit_compile_code()` backing export.
     `arch = 1` → ARMv8-A, `arch = 2` → SysV x86-64 (`compileFor`).
     Returns `(status_u64, machine_code_bytes)`. -/
@@ -320,7 +331,7 @@ private def compileElfUsing
       | .error e =>
         (#[(verifyErrorToCode e).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
       | .ok bytes =>
-        if bytes.isEmpty then
+        if rejectImage arch bytes then
           (#[((-7 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty))
         else
           let roVaddr := if ver.lowerRodataVaddr then 0 else rel.rodataVaddr
@@ -481,6 +492,7 @@ theorem compileCodeWithConfigCAbiPresetWorkers_image {workers : UInt32} {preset 
       · rename_i he; rw [ite_eq_left he] at hOk; exact absurd hOk (by decide)
       · rename_i he; exact ⟨rfl, fun h => he (by simp [rejectImage, ByteArray.isEmpty, h])⟩
 
+#trjitt_verify_axioms rejectImage_false
 #trjitt_verify_axioms compileCodeCAbiPresetWorkers_eq
 #trjitt_verify_axioms compileCodeWithConfigCAbiPresetWorkers_eq
 #trjitt_verify_axioms compileCodeWithRegistriesCAbiPresetWorkers_eq
@@ -980,8 +992,8 @@ theorem compileElfCAbiPreset_ok_preserves_semantics (preset : OptPreset)
         exact absurd hOk (verifyErrorToCode_ne_zero e)
       | ok bytes =>
         simp only [hc] at hOk ⊢
-        have hne : bytes.isEmpty = false := by
-          cases hem : bytes.isEmpty with
+        have hne : rejectImage arch bytes = false := by
+          cases hem : rejectImage arch bytes with
           | false => rfl
           | true =>
             simp only [hem, ↓reduceIte] at hOk
@@ -993,6 +1005,15 @@ theorem compileElfCAbiPreset_ok_preserves_semantics (preset : OptPreset)
         refine ⟨rel, ver, prog, rfl, hv, hp, hwfOpt, hplanWf, ?_, hsound⟩
         simp only [hne, Bool.false_eq_true, ↓reduceIte]
         exact hbytes
+
+/-- An x86-64 image without room for every displacement is refused, whatever the ELF: status -7 and no bytes. -/
+theorem compileElfCAbiPreset_x64_oversize {preset : OptPreset} {elf : ByteArray} {rel : Trjitt.ElfReloc.RelocatedElf}
+    {ver : Version} {b : ByteArray} (hl : Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel)
+    (hv : Version.ofFlags rel.eFlags = some ver)
+    (hb : verifyAndCompilePackedWithPreset preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc 2 = .ok b)
+    (h : 2 ^ 31 ≤ 3 * b.size) :
+    compileElfCAbiPreset preset elf 2 = (#[((-7 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty)) := by
+  simp [compileElfCAbiPreset, compileElfUsing, hl, hv, hb, rejectImage, h]
 
 theorem compileElfCAbi_ok_preserves_semantics
     (elf : ByteArray) (arch : UInt32)
@@ -1388,7 +1409,7 @@ def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
   let preset : OptPreset := if quick != 0 then .quick else .full
   let rOpt := preset.pass.run r0
   let bytes := codeFor arch #[] rOpt (buildMachPlan rOpt (FastFrontend.buildBlockBoundsCfg rOpt))
-  if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+  if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
   else (0, bytes)
 
 /-- A bounded alternative to a mid-block residual. A slot count is
@@ -1551,6 +1572,7 @@ def certifyIntrinsicCAbi (program : Trjitt.Decompile.FissionCert.Prog) (entry : 
 #trjitt_verify_axioms compileCodeWithConfigCAbiPreset_ok_preserves_semantics
 #trjitt_verify_axioms compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics
 #trjitt_verify_axioms compileElfCAbiPreset_ok_preserves_semantics
+#trjitt_verify_axioms compileElfCAbiPreset_x64_oversize
 #trjitt_verify_axioms abiVersion_exact
 #trjitt_verify_axioms verifyErrorToCode_ne_zero
 #trjitt_verify_axioms verifyErrorToCode_lt_zero

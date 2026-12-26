@@ -87,9 +87,10 @@ theorem compileElfCAbiPresetWorkers_eq (workers : UInt32) (o : OptPreset) (elf :
   · rfl
   · rw [verifyAndCompilePackedWithWorkers_eq]; rfl
 
-/-- **The ELF export the host calls**, for either pipeline and any number of threads: invert every failure branch. -/
-theorem elf_export_workers {workers : UInt32} {o : OptPreset} (hok : (compileElfCAbiPresetWorkers workers o elf arch).1[0]! = 0) :
-    ∃ i : ElfImage elf arch, i.ReturnedBy workers o := by
+/-- **The ELF export the host calls**, for either pipeline and any number of threads: invert every failure branch. The last
+    one is the test of the image itself, so status 0 says that `rejectImage` let the bytes through. -/
+theorem elf_export_tested {workers : UInt32} {o : OptPreset} (hok : (compileElfCAbiPresetWorkers workers o elf arch).1[0]! = 0) :
+    ∃ i : ElfImage elf arch, i.ReturnedBy workers o ∧ rejectImage arch (i.artifact o).code = false := by
   rw [compileElfCAbiPresetWorkers_eq] at hok
   generalize hr : compileElfCAbiPreset o elf arch = result at hok
   have he := hr
@@ -129,9 +130,35 @@ theorem elf_export_workers {workers : UInt32} {o : OptPreset} (hok : (compileElf
         · rw [← he] at hok
           exact absurd (show (-7 : Int64).toUInt64 = 0 from hok) (by decide)
         · rename_i hn
-          refine ⟨i, (compileElfCAbiPresetWorkers_eq workers o elf arch).trans (hr.trans he.symm), ?_⟩
-          change ¬ (i.artifact o).code.isEmpty = true at hn
-          exact fun hz => hn (by simp [ByteArray.isEmpty, hz])
+          change ¬ rejectImage arch (i.artifact o).code = true at hn
+          have ht : rejectImage arch (i.artifact o).code = false := Bool.eq_false_iff.mpr hn
+          exact ⟨i, ⟨(compileElfCAbiPresetWorkers_eq workers o elf arch).trans (hr.trans he.symm), (rejectImage_false ht).1⟩, ht⟩
+
+/-- The same without the test. -/
+theorem elf_export_workers {workers : UInt32} {o : OptPreset} (hok : (compileElfCAbiPresetWorkers workers o elf arch).1[0]! = 0) :
+    ∃ i : ElfImage elf arch, i.ReturnedBy workers o := by
+  obtain ⟨i, hi, -⟩ := elf_export_tested hok
+  exact ⟨i, hi⟩
+
+/-- **An x86-64 image the ELF export returns has room for every displacement.** No premise but status 0: the caller owes no
+    size test of its own. -/
+theorem elf_export_workers_x64_size {workers : UInt32} {o : OptPreset}
+    (hok : (compileElfCAbiPresetWorkers workers o elf 2).1[0]! = 0) :
+    let b := (compileElfCAbiPresetWorkers workers o elf 2).2.1
+    b.size ≠ 0 ∧ 3 * b.size < 2 ^ 31 := by
+  obtain ⟨i, hi, ht⟩ := elf_export_tested hok
+  dsimp only
+  rw [hi.1]
+  exact ⟨hi.2, (rejectImage_false ht).2 rfl⟩
+
+/-- The same of `trjitt_cabi_compile_elf`. -/
+theorem elf_export_x64_size (hok : (compileElfCAbi elf 2).1[0]! = 0) :
+    let b := (compileElfCAbi elf 2).2.1
+    b.size ≠ 0 ∧ 3 * b.size < 2 ^ 31 := by
+  have h := elf_export_workers_x64_size (workers := 1) (o := .full) (elf := elf)
+    (by rw [compileElfCAbiPresetWorkers_eq]; exact hok)
+  rw [compileElfCAbiPresetWorkers_eq] at h
+  exact h
 
 /-- `trjitt_cabi_compile_elf` is the full pipeline on one thread. -/
 theorem elf_export (hok : (compileElfCAbi elf arch).1[0]! = 0) :
@@ -140,9 +167,9 @@ theorem elf_export (hok : (compileElfCAbi elf arch).1[0]! = 0) :
     (by rw [compileElfCAbiPresetWorkers_eq]; exact hok)
   exact ⟨i, (compileElfCAbiPresetWorkers_eq 1 .full elf arch).symm.trans h1, h2⟩
 
-/-- A successful x86-64 ELF export and its machine return under the backend host contract. -/
+/-- A successful x86-64 ELF export and its machine return under the backend host contract. The export tested the size of
+    the image (`elf_export_x64_size`). -/
 theorem elf_export_x64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 2).1[0]! = 0)
-    (hcode : 3 * (compileElfCAbi elf 2).2.1.size < 2 ^ 31)
     : ∃ i : ElfImage elf 2, i.Returned ∧
     ∀ {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (_ : TargetSyscallWf sys)
     (host : X64AdequacyBundle.Host s i.artifact i.ver (i.checked hfit).cfg sys)
@@ -160,6 +187,7 @@ theorem elf_export_x64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 2).1
   obtain ⟨i, hi⟩ := elf_export hok
   refine ⟨i, hi, ?_⟩
   intro s sys hsys host fuel vm vmF code m hvm hm hrun
+  have hcode := (elf_export_x64_size hok).2
   rw [hi.1] at hcode
   exact image_x64_ends (i.checked hfit) .full (order := #[]) hcode hsys host hvm hm hrun
 
@@ -184,7 +212,10 @@ theorem elf_export_arm64_ends (hfit : ElfFits elf) (hok : (compileElfCAbi elf 1)
 
 #trjitt_verify_axioms elfFits_of_size
 #trjitt_verify_axioms compileElfCAbiPresetWorkers_eq
+#trjitt_verify_axioms elf_export_tested
 #trjitt_verify_axioms elf_export_workers
+#trjitt_verify_axioms elf_export_workers_x64_size
+#trjitt_verify_axioms elf_export_x64_size
 #trjitt_verify_axioms elf_export
 #trjitt_verify_axioms elf_export_x64_ends
 #trjitt_verify_axioms elf_export_arm64_ends

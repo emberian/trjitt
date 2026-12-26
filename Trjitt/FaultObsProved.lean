@@ -366,9 +366,11 @@ def audit (i : Site) (g : Reg → UInt64) (f : Fields) : Option Bool :=
   | .unsupported => some (decide (f.kind = FAULT_UNSUPPORTED_INSN.toUInt32))
   | _ => none
 
-/-- At a direct fault both outcomes of the check are exact. Its inputs
-    include the guest operands. No equality of registers on failure is
-    required of the native image or inferred from `Reads`. -/
+/-- What a host can do with fault fields `f` it was handed, whatever they are:
+    at a direct fault both outcomes of the check are exact. Its inputs include
+    the guest operands. No equality of registers on failure is required of the
+    native image or inferred from `Reads`. This is about the check and not about
+    `f`: `Located.report` gives it for every `f`. -/
 structure Report (T : Text) (o : OptPreset) (sys : SyscallHandler) (fuel : Nat) (s : VmState)
     (pc : UInt64) (c : ExitCode) (v : VmState) (f : Fields) : Prop extends Located T o sys fuel s pc c v where
   checked : ∀ b, audit (site T.prog.insns[pc.toNat]!) v.getReg f = some b → (b = true ↔ Matches f c v)
@@ -376,6 +378,7 @@ structure Report (T : Text) (o : OptPreset) (sys : SyscallHandler) (fuel : Nat) 
     (site T.prog.insns[pc.toNat]! = .indirect ∧ c = .invalidCallTarget) ∨
     (Callback sys c v (site T.prog.insns[pc.toNat]!) ∧ packedSemantics.runFuel (T.ir o) sys fuel s = .halt c v)
 
+/-- The check judges any fields rightly. Nothing here says which fields a machine wrote. -/
 theorem Located.report {T : Text} {o : OptPreset} {sys : SyscallHandler} {fuel : Nat} {s v : VmState}
     {pc : UInt64} {c : ExitCode} (h : Located T o sys fuel s pc c v) (f : Fields) :
     Report T o sys fuel s pc c v f := by
@@ -437,7 +440,10 @@ theorem abort_reads (v : VmState) (e : UInt32) (r : UInt64) :
 end Fault
 
 /-- x86-64 fault returns are never the fuel-cut alternative of `image_x64`.
-    The returned PC identifies the fault in the original verified text. -/
+    The halt PC the machine wrote identifies the fault in the original verified
+    text. Of the fault address, width and kind at `+0xF8` to `+0x108` this says
+    nothing: `X64Adequacy.HaltRel`, through which every exit of the image is
+    proved, does not carry them. -/
 theorem image_x64_faults (T : Text) (o : OptPreset) {order : Array UInt32}
     (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
     {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
@@ -448,12 +454,13 @@ theorem image_x64_faults (T : Text) (o : OptPreset) {order : Array UInt32}
     ∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ X64Adequacy.atCleanReturn s.abi m'.1.1 ∧
       Reads (X64Adequacy.readExitCode s.abi m'.1.1) (X64Adequacy.readRemCu s.abi m'.1.1)
         (X64Adequacy.readHaltPc s.abi m'.1.1) (X64Adequacy.readRetR0 s.abi m'.1.1) code vmF ∧
-      Fault.Report T o sys fuel vm (X64Adequacy.readHaltPc s.abi m'.1.1) code vmF (Fault.readX64 s.abi m'.1.1) := by
+      Fault.Located T o sys fuel vm (X64Adequacy.readHaltPc s.abi m'.1.1) code vmF := by
   rcases image_x64 T o hcode hsys host hvm hm hrun with ⟨k, t, hk, run, ret, r⟩ | ⟨e, _⟩
-  · exact ⟨k, t, hk, run, ret, r, by rw [r.haltPc hc.ne_ooc]; exact (Fault.locate T o hsys hvm hc hrun).report _⟩
+  · exact ⟨k, t, hk, run, ret, r, by rw [r.haltPc hc.ne_ooc]; exact Fault.locate T o hsys hvm hc hrun⟩
   · exact (hc.ne_ooc e).elim
 
-/-- ARM64 gives the same fault location and classification. -/
+/-- ARM64 gives the same fault location, by the halt PC the machine wrote. The fault fields are as on x86-64: not in
+    `Arm64Live.Observed`, so not here. -/
 theorem image_arm64_faults (T : Text) (o : OptPreset) {order : Array UInt32}
     (hcode : (compileFor 1 order (T.ir o) (planFor (T.ir o))).code.size ≠ 0)
     {s : Arm64AdequacyBundle.Arm64Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
@@ -464,9 +471,9 @@ theorem image_arm64_faults (T : Text) (o : OptPreset) {order : Array UInt32}
     ∃ k m', 1 ≤ k ∧ StepN host.machine k m m' ∧ Arm64AdequacyBundle.atCleanReturn s m' ∧
       Reads (Arm64AdequacyBundle.readExitCode s m') (Arm64AdequacyBundle.readRemCu s m')
         (Arm64AdequacyBundle.readHaltPc s m') (Arm64AdequacyBundle.readRetR0 s m') code vmF ∧
-      Fault.Report T o sys fuel vm (Arm64AdequacyBundle.readHaltPc s m') code vmF (Fault.readArm64 s.ctx m'.1) := by
+      Fault.Located T o sys fuel vm (Arm64AdequacyBundle.readHaltPc s m') code vmF := by
   rcases image_arm64 T o hcode hsys host hvm hm hrun with ⟨k, t, hk, run, ret, r⟩ | ⟨e, _⟩
-  · exact ⟨k, t, hk, run, ret, r, by rw [r.haltPc hc.ne_ooc]; exact (Fault.locate T o hsys hvm hc hrun).report _⟩
+  · exact ⟨k, t, hk, run, ret, r, by rw [r.haltPc hc.ne_ooc]; exact Fault.locate T o hsys hvm hc hrun⟩
   · exact (hc.ne_ooc e).elim
 
 open X64AdequacyBundle in
@@ -491,7 +498,7 @@ theorem registries_x64_ends {workers : UInt32} {o : OptPreset} {code : ByteArray
         (∃ k t, 1 ≤ k ∧ StepN host.machine k m t ∧ X64Adequacy.atCleanReturn s.abi t.1.1 ∧
           Reads (X64Adequacy.readExitCode s.abi t.1.1) (X64Adequacy.readRemCu s.abi t.1.1)
             (X64Adequacy.readHaltPc s.abi t.1.1) (X64Adequacy.readRetR0 s.abi t.1.1) ec vmF ∧
-          (Fault.Asked ec → Fault.Report T o sys fuel vm (X64Adequacy.readHaltPc s.abi t.1.1) ec vmF (Fault.readX64 s.abi t.1.1)) ∧
+          (Fault.Asked ec → Fault.Located T o sys fuel vm (X64Adequacy.readHaltPc s.abi t.1.1) ec vmF) ∧
           (ec = .ok → SyscallsMetered sys → X64ProgramMem.HostReads s.abi vmF.mem t.1.1 ∧ t.2 = .of vmF) ∧
           (ec = .outOfCompute → SyscallsMetered sys → t.2 = .of vmF ∨ ∃ v,
         packedSemantics.runFuel (T.ir o) sys fuel vm = .halt .outOfCompute v ∧
@@ -505,11 +512,12 @@ theorem registries_x64_ends {workers : UInt32} {o : OptPreset} {code : ByteArray
   have hm := entered_of_guard (m := m) host call side stack guard
   apply (image_x64_ends T o fit hsys host hvm hm hr).imp_left
   rintro ⟨k, t, hk, run, ret, r, ends⟩
-  exact ⟨k, t, hk, run, ret, r, fun hc => by rw [r.haltPc hc.ne_ooc]; exact (Fault.locate T o hsys hvm hc hr).report _, ends⟩
+  exact ⟨k, t, hk, run, ret, r, fun hc => by rw [r.haltPc hc.ne_ooc]; exact Fault.locate T o hsys hvm hc hr, ends⟩
 
 #trjitt_verify_axioms registries_x64_ends
 
 #trjitt_verify_axioms Fault.Located.abort
+#trjitt_verify_axioms Fault.Located.report
 #trjitt_verify_axioms Fault.Report.replay_spec
 #trjitt_verify_axioms Fault.projections
 #trjitt_verify_axioms Fault.abort_reads

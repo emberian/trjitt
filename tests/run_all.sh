@@ -186,7 +186,7 @@ done
 only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}
 # Lean tests, in Lean's interpreter.
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
-for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend CfgGvnConstProp KnownBitsElide LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64FundedUdiv128 X64Xmm; do only "$oleans" "$nooleans" l $t; done
+for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend CfgGvnConstProp KnownBitsElide LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$oleans" "$nooleans" l SlotSpecFastIntrinsics
 only "[ -f \"\${TEST_RACE:-}/meteora_dlmm.so\" ] && $oleans" "needs TEST_RACE, or $nooleans" l X64FundedDivModRemShift "${TEST_RACE:-}"
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
@@ -195,6 +195,8 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainne
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenLifecycle
+only "$corpus && $oleans" "$nocorpus, or $nooleans" l ClmmBytecodeCert
+only "$corpus && $oleans" "$nocorpus, or $nooleans" l X64FundedUdiv128   # no argument: the divisions of raydium_cpmm.so and jupiter_v6.so
 only "$oleans" "$nooleans" l MultiTargetCompiler
 rv64='command -v "${QEMU_RISCV64:-qemu-riscv64-static}" > /dev/null && command -v "${CLANG:-clang-19}" > /dev/null && command -v ld.lld > /dev/null'
 only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $nooleans" add rv64_multitarget "" python3 tests/rv64_multitarget.py

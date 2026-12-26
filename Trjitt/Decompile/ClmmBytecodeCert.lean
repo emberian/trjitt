@@ -12,16 +12,24 @@ instruction table covers the caller's arithmetic through the price join, with
 the call site and both helper entries. The pinned Whirlpool digest is
 `c422b22f3eefe86dd55878a4f505b9c68c26e241dc96af1573ca032b24b8ee3f`.
 The proof applies to every image accepted by the checks. The manifest
-identifies the deployed instance separately.
+identifies the deployed instance separately: `tests/ClmmBytecodeCert.lean`
+compares the file with the manifest, runs `certify` on it, and runs the step
+itself in the interpreter from machines built as `Entry` asks.
 
 * `deployed_price_join` proves the exact `stepPrice` at PC 41681 for a
   positive-liquidity step with a higher target. It covers both arms.
 * `deployed_nextB` and `deployed_target` give the arm-specific registers.
-* `kernel_price` and `kernel_limit` connect the VM price to the model's
-  `finish` and `kernel_sound` for full input and limit fills inside a tick.
+* `kernel_price` and `kernel_limit` are about the words the program leaves at
+  the join, for full input and limit fills inside a tick: the model's `finish`
+  of that price is the kernel's answer and the answer of the whole `swap`.
+  Every conjunct names the machine `t` the run ends in. That `kernel` and
+  `swap` agree with each other is `PoolFissionClmm.kernel_sound`, a fact of
+  the model that holds for any program, and is not restated here.
 
 The proofs start at the step ABI. The caller's choice of target and fee,
-the A-input direction and code after the price join remain outside them.
+the A-input direction and code after the price join remain outside them: the
+token amounts, the fee, the pool's books and the settlement that `finish`
+computes are the model's, from the program's price.
 -/
 
 namespace Trjitt.Decompile.ClmmBytecodeCert
@@ -1600,10 +1608,12 @@ theorem deployed_stepPrice {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p
   simp only [stepPrice, hm.direction, Bool.false_eq_true, ↓reduceIte, Nat.not_le.mpr hneed]
   exact run
 
-/-- Feeding the VM's register pair to the model's `finish` yields the
-kernel answer and therefore the walk answer. This identifies the price
-operand. The remaining instructions for token deltas and settlement, the
-caller, crossings and the opposite direction are outside this certificate. -/
+/-- The register pair the program leaves at the join is the price operand of
+the model: `finish` of it is the kernel's answer, and it is the answer of the
+whole walk. Both equations are about the machine `t`: they are not facts of
+the model alone, and need not hold of another pair in r1 and r7. The remaining
+instructions for token deltas and settlement, the caller, crossings and the
+opposite direction are outside this certificate. -/
 theorem kernel_price {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p a)
     (hpc : s.st.pc = 41292) (hr : s.st.regs = s.R.arr) (hb : Budget s.st 2860)
     (hf : c.feeRate ≤ M) (hp : 0 < p.liq.toNat) (ha : a.amount ≠ 0)
@@ -1612,7 +1622,7 @@ theorem kernel_price {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p a)
     Runs e.prog sys s.st fun n t =>
       PricePost e.prog sys s.st (stepPrice c p a.aToB a.limit a.amount) n t ∧
       kernel c p a = Trjitt.PoolFissionClmm.finish c p a (nat2 (t.getReg 1) (t.getReg 7)) false ∧
-      kernel c p a = answer (swap c p a) := by
+      answer (swap c p a) = Trjitt.PoolFissionClmm.finish c p a (nat2 (t.getReg 1) (t.getReg 7)) false := by
   obtain ⟨n, t, run, post⟩ := deployed_stepPrice hm hpc hr hb hf hp hq
   have hneed := (boundaryB (cur := p.sqrtP.toNat) (amt := c.net' a.amount)
     (t := target c p false a.limit) hp).mp hq
@@ -1628,7 +1638,8 @@ theorem kernel_price {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p a)
     simp only [kernel, ha, hl, behind, hm.direction, Bool.false_eq_true, ↓reduceIte,
       Nat.not_lt.mpr (Nat.le_of_lt hcur), decide_false, Nat.ne_of_lt hcur, Nat.ne_of_gt hp,
       or_self, hlt, true_and]
-  exact ⟨n, t, run, post, he, kernel_sound c p a (by rw [he]; exact finish_ne_fallback c p a _ false)⟩
+  exact ⟨n, t, run, post, he,
+    (kernel_sound c p a (by rw [he]; exact finish_ne_fallback c p a _ false)).symm.trans he⟩
 
 /-! ## The other arm of the price join
 
@@ -1729,8 +1740,10 @@ theorem deployed_price_join {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c 
   exact ⟨n, t, run, post⟩
 
 /-- A price limit strictly before the next tick. In the partial-fill case
-the step's stack word and r7 give the limit to `finish`.
-The output amount and settlement still come from the model. -/
+the step's stack word and r7 give the limit to `finish`, whose result is the
+kernel's answer and the answer of the whole walk: both about the word the
+program stored and its r7. The output amount and settlement still come from
+the model. -/
 theorem kernel_limit {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p a)
     (hpc : s.st.pc = 41292) (hr : s.st.regs = s.R.arr) (hb : Budget s.st 2860)
     (hf : c.feeRate ≤ M) (hp : 0 < p.liq.toNat) (ha : a.amount ≠ 0)
@@ -1740,9 +1753,9 @@ theorem kernel_limit {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p a)
     Runs e.prog sys s.st fun n t =>
       JoinPost e.prog sys s.st a.limit n t ∧
       (t.getReg 1).toNat = stepIn p false a.limit ∧
-      (∃ lo, t.mem.loadWithCfg e.prog.cfg .b8 (t.getReg 10 - 400) = some lo ∧
-        kernel c p a = Trjitt.PoolFissionClmm.finish c p a (nat2 lo (t.getReg 7)) true) ∧
-      kernel c p a = answer (swap c p a) := by
+      ∃ lo, t.mem.loadWithCfg e.prog.cfg .b8 (t.getReg 10 - 400) = some lo ∧
+        kernel c p a = Trjitt.PoolFissionClmm.finish c p a (nat2 lo (t.getReg 7)) true ∧
+        answer (swap c p a) = Trjitt.PoolFissionClmm.finish c p a (nat2 lo (t.getReg 7)) true := by
   have hgoal : x.goal = a.limit := by
     rw [hm.goal]
     simp only [target, Bool.false_eq_true, ↓reduceIte, Nat.min_eq_right (Nat.le_of_lt ht)]
@@ -1763,8 +1776,8 @@ theorem kernel_limit {c : Cfg} {p : Pool} {a : Args} (hm : Matches s x c p a)
     simp only [kernel, ha, hl, behind, hm.direction, Bool.false_eq_true, ↓reduceIte,
       Nat.not_lt.mpr (Nat.le_of_lt hcur), decide_false, Nat.ne_of_lt hcur, Nat.ne_of_gt hp,
       or_self, Nat.not_lt.mpr hq, and_false, ht]
-  exact ⟨n, t, run, post, amt.trans en, ⟨lo, load, he⟩,
-    kernel_sound c p a (by rw [he]; exact finish_ne_fallback c p a _ true)⟩
+  exact ⟨n, t, run, post, amt.trans en, lo, load, he,
+    (kernel_sound c p a (by rw [he]; exact finish_ne_fallback c p a _ true)).symm.trans he⟩
 
 #trjitt_verify_axioms certify
 #trjitt_verify_axioms code_of_check

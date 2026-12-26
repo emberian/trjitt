@@ -20,7 +20,8 @@ code, the units, the place and `r0` of the source run, and after `ok` with its m
   and the target are free: `Pipeline.house` puts the base-offset fold and value numbering before a pipeline and known bits and
   the loop pass behind it.
 * `preset_x64`, `preset_arm64`, `elf_x64`, `elf_arm64`: with a pipeline for the middle end the image is the one the C interface
-  returns, for a text and for a relocated ELF.
+  returns, for a text and for a relocated ELF. The ELF export tests the size of an x86-64 image itself, so `elf_x64` asks for
+  status 0 and nothing about the bytes.
 * `Returns`, `tiered_x64`, `tiered_arm64`, `tiered_with_lazy`: a program whose code is replaced while it is in use, with the
   memory and the return data, and with no premise on the size of an image.
 * `kind_image`, `exported_kind_x64`, `exported_kind_arm64`: synthesized code on any target behind any middle end.
@@ -29,8 +30,9 @@ code, the units, the place and `r0` of the source run, and after `ok` with its m
 
 What is not here, because the parts do not meet yet. A run of `Lazy` or `Compact` code: `X64LazyWholeRun` composes block
 simulations that only a three-instruction program has. The spanning-tree meter on ARM64: `Arm64Meter.emit` is proved and no
-compiler calls it. The fault fields a host reads: `FaultObsProved` proves the place of a fault and that `Fault.audit` judges the
-fields rightly, not that the machine wrote the right ones. Token-2022 and Whirlpool: their bytecode theorems are in
+compiler calls it. The fault fields a host reads: `FaultObsProved` proves the place of a fault from the halt PC the machine
+wrote, and that `Fault.audit` judges any fields rightly, not that the machine wrote the right ones: `X64Adequacy.HaltRel` and
+`Arm64Live.Observed`, through which every exit is proved, do not carry them. Token-2022 and Whirlpool: their bytecode theorems are in
 configurations of the VM that differ from each other and from the token program's.
 -/
 
@@ -372,21 +374,22 @@ theorem tiered_with_lazy {I : Tiered.Source} {X : ExportsProved.Text} (hX : I.Te
 threads of the handle. `ExportsProved.elf_export_workers` is about that export. -/
 
 section Elf
-open ExportsProved (ElfFits ElfImage elf_export_workers)
+open ExportsProved (ElfFits ElfImage elf_export_workers elf_export_workers_x64_size)
 open CAbiExports (compileElfCAbiPresetWorkers)
 
 variable {elf : ByteArray} {workers : UInt32} {o : OptPreset}
 
-/-- **x86-64.** The export returned status 0 and the host tested the size. Then the bytes are the image of the text the
-    loader relocated, and a call of them returns what the interpreter computes on that text. -/
-theorem elf_x64 (hfit : ElfFits elf) (hok : (compileElfCAbiPresetWorkers workers o elf 2).1[0]! = 0)
-    (hcode : 3 * (compileElfCAbiPresetWorkers workers o elf 2).2.1.size < 2 ^ 31) :
+/-- **x86-64.** The export returned status 0, which it does only for an image it has tested for size
+    (`elf_export_workers_x64_size`). Then the bytes are the image of the text the loader relocated, and a call of them returns
+    what the interpreter computes on that text. -/
+theorem elf_x64 (hfit : ElfFits elf) (hok : (compileElfCAbiPresetWorkers workers o elf 2).1[0]! = 0) :
     ∃ i : ElfImage elf 2, i.ReturnedBy workers o ∧
       ∀ {s : x64Native.Site} {sys : SyscallHandler}, TargetSyscallWf sys → ∀ (host : x64Native.Host s (i.artifact o) i.ver (i.checked hfit).cfg sys)
         {fuel : Nat} {vm vmF : VmState} {code : ExitCode} {m : x64Native.State}, (i.checked hfit).Starts vm → x64Native.Entered host vm m →
         Sbpf.runFuel i.prog sys fuel vm = .halt code vmF → x64Native.Ends host m code vmF := by
   obtain ⟨i, hi⟩ := elf_export_workers hok
   refine ⟨i, hi, fun hsys host => fun hvm hm hrun => ?_⟩
+  have hcode := (elf_export_workers_x64_size hok).2
   rw [hi.1] at hcode
   exact sbpf_ends (.preset o) x64 (.preset o) (i.checked hfit) (preset_x64 o #[] 1 (i.checked hfit)) hcode hsys host hvm hm hrun
 

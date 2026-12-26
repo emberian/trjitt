@@ -97,19 +97,21 @@ theorem resume_on {Arch MState : Type} (vt : VerifiedTarget Arch MState packedSe
     exact .inl ⟨k, m', hk, hs, r1, Reads.of_obs ⟨r2, r3, r4, r5, r6⟩ obs⟩
   · exact .inr ⟨hc, by rw [← obs.2.1]; exact hn⟩
 
-/-- What the export returns with status 0 is the image of `resumeIr`. -/
+/-- What the export returns with status 0 is the image of `resumeIr`, and on x86-64 an image with room for every displacement
+    (`X64AdequacyBundle.codeFits`, what `resume_on` asks for there): the export tested it. -/
 theorem resume_export {T : Text} {prog : PreppedSlotProg} (hp : prog.ir1 = ir1 T) {pc : UInt64} {arch : UInt32} {quick : UInt8}
     (h : (fastPrefixResumeCodeCAbi prog pc arch quick).1 = 0) :
     let o : OptPreset := if quick != 0 then .quick else .full
     pc.toNat < (ir1 T).numSlots ∧ (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code.size ≠ 0 ∧
-      (fastPrefixResumeCodeCAbi prog pc arch quick).2 = (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code := by
+      (fastPrefixResumeCodeCAbi prog pc arch quick).2 = (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code ∧
+      (arch = 2 → 3 * (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code.size < 2 ^ 31) := by
   intro o
   by_cases hlt : pc.toNat ≥ (ir1 T).numSlots
   · unfold fastPrefixResumeCodeCAbi at h
     rw [hp, ite_eq_left hlt] at h
     exact absurd h (by decide)
   have e : fastPrefixResumeCodeCAbi prog pc arch quick =
-      if (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      if rejectImage arch (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code) := by
     unfold fastPrefixResumeCodeCAbi
     rw [hp, ite_eq_right hlt]
@@ -117,11 +119,12 @@ theorem resume_export {T : Text} {prog : PreppedSlotProg} (hp : prog.ir1 = ir1 T
   rw [e] at h ⊢
   clear e
   generalize (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code = b at h ⊢
-  by_cases hb : b.isEmpty = true
+  by_cases hb : rejectImage arch b = true
   · rw [ite_eq_left hb] at h
     exact absurd h (by decide)
   · rw [ite_eq_right hb]
-    exact ⟨Nat.lt_of_not_ge hlt, fun h0 => hb (by simpa [ByteArray.isEmpty] using h0), rfl⟩
+    have ht := rejectImage_false (Bool.eq_false_iff.mpr hb)
+    exact ⟨Nat.lt_of_not_ge hlt, ht.1, rfl, ht.2⟩
 
 #trjitt_verify_axioms resumeIr_wf
 #trjitt_verify_axioms resume_on

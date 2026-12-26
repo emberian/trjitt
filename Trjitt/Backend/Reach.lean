@@ -195,9 +195,133 @@ private theorem starts_callImm_fold (p : PackedIrProg) (pc : Nat) (tgt : UInt32)
 
 #trjitt_verify_axioms markDirect_eq_fast
 
+/-! The marks on the bytes alone: a set as a record is made anew at every mark. -/
+
+@[inline] def setBit (bytes : ByteArray) (idx : Nat) : ByteArray :=
+  let byteIdx := idx / 8
+  if byteIdx < bytes.size then bytes.set! byteIdx (bytes.get! byteIdx ||| ((1 : UInt8) <<< (idx % 8).toUInt8)) else bytes
+
+theorem set_eq (bs : BitSet) (idx : Nat) : bs.set idx = ⟨bs.numBits, setBit bs.bytes idx⟩ := by
+  unfold BitSet.set setBit
+  dsimp only
+  split <;> rfl
+
+private def markBytes (p : PackedIrProg) : Nat → Nat → ByteArray → ByteArray
+  | 0, _, bs => bs
+  | n + 1, pc, bs =>
+    if pc ≥ p.numSlots then bs
+    else
+      let base := 16 * pc
+      if base + 16 ≤ p.slots.size then
+        let lo := FastByteSlab.baReadU64LE p.slots base
+        match IrOpView.byte0 lo with
+        | 0  => markBytes p n (pc + 1) bs
+        | 1  => markBytes p n (pc + 1) bs
+        | 2  => markBytes p n (pc + 1) bs
+        | 3  => markBytes p n (pc + 1) bs
+        | 4  => markBytes p n (pc + 1) bs
+        | 5  => markBytes p n (pc + 1) bs
+        | 6  => markBytes p n (pc + 2) bs
+        | 7  => markBytes p n (pc + 1) bs
+        | 8  => markBytes p n (pc + 1) bs
+        | 9  => markBytes p n (pc + 1) bs
+        | 10 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markBytes p n next (setBit (setBit bs next) (jumpTargetPc pc off))
+        | 11 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markBytes p n next (setBit (setBit (setBit bs next) (jumpTargetPc pc off)) (pc + 1))
+        | 12 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markBytes p n next (setBit (setBit (setBit bs next) (jumpTargetPc pc off)) (pc + 1))
+        | 13 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markBytes p n next (setBit (setBit (setBit bs next) (jumpTargetPc pc off)) (pc + 1))
+        | 14 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 1
+          markBytes p n next (setBit (setBit (setBit bs next) (jumpTargetPc pc off)) (pc + 1))
+        | 15 =>
+          let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+          let tgt := (IrOpView.word0 hi).toNat
+          let next := pc + 1
+          let bs := setBit bs next
+          markBytes p n next (setBit (if emptySlotFast p tgt then bs else setBit bs tgt) (pc + 1))
+        | 16 =>
+          let next := pc + 1
+          markBytes p n next (setBit (setBit bs next) (pc + 1))
+        | 17 =>
+          let next := pc + 1
+          markBytes p n next (setBit bs next)
+        | 18 =>
+          let next := pc + 1
+          markBytes p n next (setBit bs next)
+        | 19 => markBytes p n (pc + 1) bs
+        | 20 => markBytes p n (pc + 1) bs
+        | 21 => markBytes p n (pc + 1) bs
+        | 22 => markBytes p n (pc + 1) bs
+        | 23 => markBytes p n (pc + 1) bs
+        | 24 => markBytes p n (pc + 1) bs
+        | 25 => markBytes p n (pc + 1) bs
+        | 26 => markBytes p n (pc + 1) bs
+        | 27 => markBytes p n (pc + 1) bs
+        | 28 =>
+          let off := Int16.ofUInt16 (IrOpView.half2 lo)
+          let next := pc + 2
+          markBytes p n next (setBit (setBit (setBit bs next) (jumpTargetPc (pc + 1) off)) (pc + 2))
+        | _ =>
+          let span := IrOpView.byte2 lo
+          let stride0 := if span.toNat == 0 then 1 else span.toNat
+          let next := pc + stride0
+          match MacroKind.ofU8 (IrOpView.byte1 lo) with
+          | .pubkeyEqBranch =>
+            let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+            let stride := if span == 0 then 1 else span.toNat
+            let off := Int16.ofUInt16 (IrOpView.word1 hi).toUInt16
+            let tgt := ((pc : Int) + (stride : Int) + off.toInt).toNat
+            markBytes p n next (setBit (setBit (setBit bs next) tgt) (pc + stride))
+          | _ =>
+            markBytes p n next bs
+      else
+        markBytes p n (pc + 1) bs
+
+private theorem markBytes_eq (p : PackedIrProg) : ∀ n pc (bs : BitSet), markDirectFast p n pc bs = ⟨bs.numBits, markBytes p n pc bs.bytes⟩
+  | 0, _, _ => rfl
+  | n + 1, pc, bs => by
+    have ih := markBytes_eq p n
+    unfold markDirectFast markBytes
+    split
+    · rfl
+    · dsimp only
+      split
+      · split
+        all_goals try (rw [ih]; simp only [set_eq]; done)
+        all_goals first
+          | exact ih _ _
+          | (rw [ih]; simp only [set_eq]; split <;> rfl)
+          | (generalize MacroKind.ofU8 (IrOpView.byte1 (FastByteSlab.baReadU64LE p.slots (16 * pc))) = kind
+             cases kind <;> first | exact ih _ _ | (rw [ih]; simp only [set_eq]))
+      · exact ih _ _
+
 /-- Direct code layout, retaining every canonical rejoin in the source map. -/
 def directView (p : PackedIrProg) : PackedIrProg :=
   { p with leaders := markDirect p p.numSlots 0 (p.leaders.set p.entryPc) }
+
+def directViewFast (p : PackedIrProg) : PackedIrProg :=
+  let b := p.leaders.bytes
+  { p with leaders := ⟨p.leaders.numBits, markBytes p p.numSlots 0 (setBit (b.extract 0 b.size) p.entryPc)⟩ }
+
+@[csimp] theorem directView_eq_fast : @directView = @directViewFast := by
+  funext p
+  unfold directView directViewFast
+  dsimp only
+  rw [markDirect_eq_fast, markBytes_eq, set_eq, ByteArray.extract_zero_size]
+
+#trjitt_verify_axioms directView_eq_fast
 
 theorem directView_keeps (p : PackedIrProg) (i : Nat) (h : p.isLeader i = true) :
     (directView p).isLeader i = true := by

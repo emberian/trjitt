@@ -255,6 +255,35 @@ theorem bitSet_test_empty (n idx : Nat) : (BitSet.empty n).test idx = false := b
 
 /-! ## 2. Zero-Boxing Exact Verifier (`verifyRawToPackedExact`) & `@[csimp]` Frontend Bridge -/
 
+/-! Eight bytes at once. The definitions go byte by byte, which is what the proofs read. -/
+
+@[inline] def readU64LEFast (b : ByteArray) (i : Nat) : UInt64 := if i + 8 ≤ b.size then FastByteSlab.baReadU64LE b i else readU64LE b i
+
+@[csimp] theorem readU64LE_eq_fast : @readU64LE = @readU64LEFast := by
+  funext b i
+  unfold readU64LEFast
+  split
+  · rename_i h
+    simp only [FastByteSlab.baReadU64LE, FastByteSlab.baReadU32LE, h, show i + 4 ≤ b.size by omega, show i + 4 + 4 ≤ b.size by omega, ↓reduceIte]
+    rfl
+  · rfl
+
+@[inline] def writeU64LEFast (b : ByteArray) (i : Nat) (v : UInt64) : ByteArray :=
+  if i + 8 ≤ b.size then FastByteSlab.baWriteU64LE b i v else writeU64LE b i v
+
+@[csimp] theorem writeU64LE_eq_fast : @writeU64LE = @writeU64LEFast := by
+  funext b i v
+  unfold writeU64LEFast
+  split
+  · rename_i h
+    unfold writeU64LE writeBytesLE FastByteSlab.baWriteU64LE
+    simp only [h, ↓reduceIte]
+    try rfl
+  · rfl
+
+#trjitt_verify_axioms readU64LE_eq_fast
+#trjitt_verify_axioms writeU64LE_eq_fast
+
 /-- Authoritative single-source frontend: verifies raw `.text` with `verifyProgramWithConfig`
     and lifts directly to `PackedIrProg` via `liftVerifiedProgramWithRaw`. -/
 def verifyAndLiftPacked (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
@@ -346,64 +375,453 @@ def verifyRawMarkLeadersLoopExact (numSlots : Nat) (slots : ByteArray) (permissi
     | .error e => .error e
     | .ok bs'  => verifyRawMarkLeadersLoopExact numSlots slots permissive rem (i + 1) bs'
 
+/-- Slot `i` holds no control transfer. -/
+@[inline] private def goesOn (slots : ByteArray) (i : Nat) : Bool :=
+  let tag := IrOpView.byte0 (if 16 * i + 16 ≤ slots.size then readU64LE slots (16 * i) else 0)
+  tag < 10 || 18 < tag
+
+/-- The same, which passes over everything that is no control transfer. -/
+def markLeadersFast (numSlots : Nat) (slots : ByteArray) (permissive : Bool) : Nat → Nat → BitSet → Except VerifyError BitSet
+  | 0, _, bs => .ok bs
+  | rem + 1, i, bs =>
+    if goesOn slots i then markLeadersFast numSlots slots permissive rem (i + 1) bs else
+    match verifyRawMarkLeadersStepExact numSlots slots permissive i bs with
+    | .error e => .error e
+    | .ok bs'  => markLeadersFast numSlots slots permissive rem (i + 1) bs'
+
+private theorem markStep_plain (n : Nat) (slots : ByteArray) (perm : Bool) (i : Nat) (bs : BitSet)
+    (h : goesOn slots i = true) : verifyRawMarkLeadersStepExact n slots perm i bs = .ok bs := by
+  unfold goesOn at h
+  rw [markControl_eq]
+  unfold markControl
+  by_cases hz : 16 * i + 16 ≤ slots.size
+  · simp only [hz, ↓reduceIte] at h ⊢
+    generalize IrOpView.byte0 (readU64LE slots (16 * i)) = tag at h ⊢
+    split <;> first | rfl | exact absurd h (by decide)
+  · simp only [hz, ↓reduceIte]
+
+@[csimp] theorem markLeaders_eq_fast : @verifyRawMarkLeadersLoopExact = @markLeadersFast := by
+  funext n slots perm rem i bs
+  induction rem generalizing i bs with
+  | zero => rfl
+  | succ rem ih =>
+    unfold verifyRawMarkLeadersLoopExact markLeadersFast
+    by_cases h : goesOn slots i = true
+    · rw [ite_eq_left h, markStep_plain n slots perm i bs h]
+      exact ih _ _
+    · rw [ite_eq_right h]
+      cases verifyRawMarkLeadersStepExact n slots perm i bs with
+      | error => rfl
+      | ok => exact ih _ _
+
+#trjitt_verify_axioms markLeaders_eq_fast
+
 -- Native compilation only. The decoder is also used by interpreted commands.
 attribute [csimp] readRawWord_eq_fast decodeSlotsFast_eq
 
-/-- Read the first word before decoding so the inlined decoder and raw
-    register check share one bounds check and one machine load. -/
-private def decodeInto (ver : Version) (text : ByteArray) (n pc : Nat)
-    (slots : ByteArray) (perm : Bool) : Except VerifyError ByteArray :=
+/-! ### The common instructions without the decoder
+
+The decoder allocates an instruction, and its slot is then written from it. For the instructions below the slot's words come from the instruction's
+own, and what the checks ask of them is asked of the fields. -/
+
+/-- How the slot of an instruction with this opcode is written: the class, the slot's tag, and its second byte, from the lowest byte on.
+    Classes: 1 arithmetic with a constant, 2 with a register, 3 load, 4 store, 5 store of a constant, 6 branch on a constant, 7 on a register, 8 and 9
+    shift by a constant of 64 and of 32 bits, 10 jump, 11 exit. 0: by the decoder. -/
+private def wordClass (ver : Version) (opc : UInt8) : UInt32 :=
+  match opc with
+  | 0x07 => 0x000101
+  | 0x17 => 0x010101
+  | 0x47 => 0x040101
+  | 0x57 => 0x050101
+  | 0xa7 => 0x0a0101
+  | 0xb7 => 0x0b0101
+  | 0x04 => 0x000301
+  | 0x14 => 0x010301
+  | 0x44 => 0x040301
+  | 0x54 => 0x050301
+  | 0xa4 => 0x0a0301
+  | 0xb4 => 0x0b0301
+  | 0x27 => if ver.moveMemClasses then 0 else 0x020101
+  | 0x24 => if ver.enablePqr then 0 else 0x020301
+  | 0x67 => 0x060108
+  | 0x77 => 0x070108
+  | 0xc7 => 0x0c0108
+  | 0x64 => 0x060309
+  | 0x74 => 0x070309
+  | 0xc4 => 0x0c0309
+  | 0x0f => 0x000202
+  | 0x1f => 0x010202
+  | 0x4f => 0x040202
+  | 0x5f => 0x050202
+  | 0x6f => 0x060202
+  | 0x7f => 0x070202
+  | 0xaf => 0x0a0202
+  | 0xbf => 0x0b0202
+  | 0xcf => 0x0c0202
+  | 0x0c => 0x000402
+  | 0x1c => 0x010402
+  | 0x4c => 0x040402
+  | 0x5c => 0x050402
+  | 0x6c => 0x060402
+  | 0x7c => 0x070402
+  | 0xac => 0x0a0402
+  | 0xbc => 0x0b0402
+  | 0xcc => 0x0c0402
+  | 0x2f => if ver.moveMemClasses then 0 else 0x020202
+  | 0x3f => if ver.moveMemClasses then 0 else 0x030202
+  | 0x9f => if ver.moveMemClasses then 0 else 0x090202
+  | 0x2c => if ver.moveMemClasses then 0 else 0x020402
+  | 0x3c => if ver.moveMemClasses then 0 else 0x030402
+  | 0x9c => if ver.moveMemClasses then 0 else 0x090402
+  | 0x71 => if ver.moveMemClasses then 0 else 0x000703
+  | 0x69 => if ver.moveMemClasses then 0 else 0x010703
+  | 0x61 => if ver.moveMemClasses then 0 else 0x020703
+  | 0x79 => if ver.moveMemClasses then 0 else 0x030703
+  | 0x73 => if ver.moveMemClasses then 0 else 0x000804
+  | 0x6b => if ver.moveMemClasses then 0 else 0x010804
+  | 0x63 => if ver.moveMemClasses then 0 else 0x020804
+  | 0x7b => if ver.moveMemClasses then 0 else 0x030804
+  | 0x72 => if ver.moveMemClasses then 0 else 0x000905
+  | 0x6a => if ver.moveMemClasses then 0 else 0x010905
+  | 0x62 => if ver.moveMemClasses then 0 else 0x020905
+  | 0x7a => if ver.moveMemClasses then 0 else 0x030905
+  | 0x05 => 0x000a0a
+  | 0x95 => 0x00120b
+  | 0x15 => 0x000b06
+  | 0x25 => 0x010b06
+  | 0x35 => 0x020b06
+  | 0x45 => 0x030b06
+  | 0x55 => 0x040b06
+  | 0x65 => 0x050b06
+  | 0x75 => 0x060b06
+  | 0xa5 => 0x070b06
+  | 0xb5 => 0x080b06
+  | 0xc5 => 0x090b06
+  | 0xd5 => 0x0a0b06
+  | 0x1d => 0x000c07
+  | 0x2d => 0x010c07
+  | 0x3d => 0x020c07
+  | 0x4d => 0x030c07
+  | 0x5d => 0x040c07
+  | 0x6d => 0x050c07
+  | 0x7d => 0x060c07
+  | 0xad => 0x070c07
+  | 0xbd => 0x080c07
+  | 0xcd => 0x090c07
+  | 0xdd => 0x0a0c07
+  | _ => 0
+
+/-- What the checks ask of an instruction of class `c` at `pc`. -/
+@[inline] private def wordOk (c : UInt8) (n pc : Nat) (dst src : UInt8) (off : Int16) (imm : UInt32) : Bool :=
+  src ≤ 10 && (dst ≤ 9 || (dst == 10 && (c == 4 || c == 5))) && (c != 8 || imm < 64) && (c != 9 || imm < 32) &&
+    ((c != 6 && c != 7 && c != 10) || (let t : Int := (pc : Int) + 1 + off.toInt; !(t < 0 || t ≥ n)))
+
+/-- Whether class `c` is in the set `m`, a bit for each class. A chain of `||` allocates a closure for its last member here. -/
+@[inline] private def oneOf (m : UInt16) (c : UInt8) : Bool := (m >>> c.toUInt16) &&& 1 == 1
+
+@[inline] private def wordLo (k : UInt32) (dst src : UInt8) (off : Int16) : UInt64 :=
+  let c := k.toUInt8
+  -- 2, 3, 4, 7 name a source; 3 to 7 and 10 an offset; 10 and 11 no destination
+  IrOpView.packLo (k >>> 8).toUInt8 (k >>> 16).toUInt8 (if oneOf 0xC00 c then 0 else dst) (if oneOf 0x9C c then src else 0)
+    (if oneOf 0x4F8 c then off.toUInt16 else 0) 0
+
+@[inline] private def wordHi (k imm : UInt32) : UInt64 :=
+  if oneOf 0xC9C k.toUInt8 then 0 else IrOpView.packHi imm 0
+
+private theorem regs_ok (ver : Version) (pc : Nat) (w : RawWord) (i : Insn) (hs : w.src ≤ 10) (hd : w.dst ≤ 9) : checkRegistersRaw ver pc w i = .ok () := by
+  unfold checkRegistersRaw
+  rw [ite_eq_right (UInt8.not_lt.mpr hs)]
+  simp [hd, bind, Except.bind, pure, Except.pure]
+
+private theorem u8_ne10 {d : UInt8} (h : d ≤ 9) : ¬ d > 10 ∧ (d == 10) = false := by
+  constructor
+  · intro h2; have := UInt8.lt_iff_toNat_lt.mp h2; have := UInt8.le_iff_toNat_le.mp h
+    have e1 : (10 : UInt8).toNat = 10 := rfl; have e2 : (9 : UInt8).toNat = 9 := rfl; omega
+  · rw [beq_eq_false_iff_ne]; intro e; subst e; revert h; decide
+
+private theorem le10 {d : UInt8} (h : d ≤ 9 ∨ d = 10) : ¬ d > 10 := by
+  rcases h with h | rfl
+  · exact (u8_ne10 h).1
+  · decide
+
+private theorem regs_store (ver : Version) (pc : Nat) (w : RawWord) (i : Insn) (hs : w.src ≤ 10) (hd : w.dst ≤ 9 ∨ w.dst = 10)
+    (hi : (match i with | .stx _ _ _ _ | .stImm _ _ _ _ => true | _ => false) = true) : checkRegistersRaw ver pc w i = .ok () := by
+  unfold checkRegistersRaw
+  rw [ite_eq_right (UInt8.not_lt.mpr hs)]
+  cases i <;> first
+    | (rcases hd with hd | hd <;> simp [hd, bind, Except.bind, pure, Except.pure] <;> done)
+    | exact Bool.noConfusion hi
+
+private theorem word_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : Bool) (opc dst src : UInt8) (off : Int16) (imm : UInt32)
+    (hr : readRawWord text pc = some ⟨opc, dst, src, off, imm⟩) (h0 : wordClass ver opc ≠ 0)
+    (hk : wordOk (wordClass ver opc).toUInt8 n pc dst src off imm = true) :
+    ∃ i, decodeAtWithMode ver text pc perm = .ok i ∧ i.slots = 1 ∧ checkRegistersRaw ver pc ⟨opc, dst, src, off, imm⟩ i = .ok () ∧
+      checkInsnStaticWithMode ver pc n i perm = .ok () ∧
+      (IrOpView.ofInsn i).encodeSlot = (wordLo (wordClass ver opc) dst src off, wordHi (wordClass ver opc) imm) := by
+  unfold wordOk at hk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
+  obtain ⟨⟨⟨⟨hs, hd⟩, h8⟩, h9⟩, hj⟩ := hk
+  have hs' : ¬ src > 10 := UInt8.not_lt.mpr hs
+  have shift : ∀ b : UInt32, b ≤ 64 → imm < b → ((Int32.ofUInt32 imm).toInt < 0 || (Int32.ofUInt32 imm).toInt ≥ (b.toNat : Int)) = false := by
+    intro b hb hi
+    have h1 := UInt32.lt_iff_toNat_lt.mp hi
+    have h2 := UInt32.le_iff_toNat_le.mp hb
+    have e : (64 : UInt32).toNat = 64 := rfl
+    have h3 : (Int32.ofUInt32 imm).toInt = imm.toNat := by
+      change imm.toBitVec.toInt = _
+      rw [BitVec.toInt_eq_toNat_of_lt (by change 2 * imm.toNat < 2 ^ 32; omega)]
+      rfl
+    rw [h3]
+    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]
+    omega
+  generalize hc : wordClass ver opc = c at h0 hd h8 h9 hj ⊢
+  unfold wordClass at hc
+  split at hc
+  all_goals (try split at hc)
+  all_goals (try exact absurd hc.symm h0)
+  all_goals subst hc
+  all_goals (try rename_i hv)
+  all_goals (try rw [Bool.not_eq_true] at hv)
+  -- loads, arithmetic and branches write no `r10`; stores may go through it
+  all_goals
+    refine ⟨_, by
+      unfold decodeAtWithMode
+      rw [hr]
+      first
+        | rfl
+        | (dsimp only; rw [hv]; rfl), rfl, ?_, ?_, rfl⟩
+  all_goals first
+    | exact regs_ok ver pc _ _ hs (by simpa using hd)
+    | exact regs_store ver pc _ _ hs (by simpa using hd) rfl
+    | (have hd' : dst ≤ 9 := by simpa using hd
+       obtain ⟨n1, n2⟩ := u8_ne10 hd'
+       unfold checkInsnStaticWithMode
+       simp only [n1, n2, hs', Bool.false_and, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+       done)
+    | (have hd' : dst ≤ 9 := by simpa using hd
+       obtain ⟨n1, n2⟩ := u8_ne10 hd'
+       have hj' : (decide ((pc : Int) + 1 + off.toInt < 0) || decide ((pc : Int) + 1 + off.toInt ≥ n)) = false := by simpa using hj
+       unfold checkInsnStaticWithMode
+       simp only [n1, n2, hs', hj', Bool.false_and, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+       done)
+    | (have hd' : dst ≤ 9 := by simpa using hd
+       obtain ⟨n1, n2⟩ := u8_ne10 hd'
+       have hb := shift 64 (by decide) (by simpa using h8)
+       unfold checkInsnStaticWithMode
+       simp only [n1, n2, Bool.false_and, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+       exact ite_eq_right (by rw [show ((64 : Int)) = ((64 : UInt32).toNat : Int) from rfl, hb]; decide))
+    | (have hd' : dst ≤ 9 := by simpa using hd
+       obtain ⟨n1, n2⟩ := u8_ne10 hd'
+       have hb := shift 32 (by decide) (by simpa using h9)
+       unfold checkInsnStaticWithMode
+       simp only [n1, n2, Bool.false_and, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+       exact ite_eq_right (by rw [show ((32 : Int)) = ((32 : UInt32).toNat : Int) from rfl, hb]; decide))
+    | (have hn : ¬ dst > 10 := le10 (by simpa using hd)
+       unfold checkInsnStaticWithMode
+       simp only [hn, hs', ↓reduceIte, bind, Except.bind, pure, Except.pure]
+       done)
+
+@[inline] private def wordAt (text : ByteArray) (pc : Nat) : UInt64 := if pc * 8 + 8 ≤ text.size then FastByteSlab.baReadU64LE text (pc * 8) else 0
+@[inline] private def wDst (w : UInt64) : UInt8 := (w.toUInt32 >>> 8).toUInt8 &&& 15
+@[inline] private def wSrc (w : UInt64) : UInt8 := ((w.toUInt32 >>> 8).toUInt8 >>> 4) &&& 15
+@[inline] private def wOff (w : UInt64) : Int16 := Int16.ofUInt16 (w.toUInt32 >>> 16).toUInt16
+@[inline] private def wImm (w : UInt64) : UInt32 := (w >>> 32).toUInt32
+
+/-- Where the internal call `w` at `pc` goes. -/
+@[inline] private def callTo (pc : Nat) (w : UInt64) : Int := (pc : Int) + 1 + (Int32.ofUInt32 (wImm w)).toInt
+
+/-- `w` is a call by version 0 to 2 that the checks let pass. -/
+@[inline] private def callOk (ver : Version) (text : ByteArray) (n pc : Nat) (w : UInt64) : Bool :=
+  w.toUInt32.toUInt8 == 0x85 && !ver.staticSyscalls && wSrc w ≤ 10 && wDst w ≤ 9 &&
+    (wSrc w != 1 || (!(callTo pc w < 0 || callTo pc w ≥ (text.size / 8 : Nat)) && decide ((callTo pc w).toNat < n)))
+
+/-- `w` is an `lddw` that the checks let pass, and `v` its second word. -/
+@[inline] private def wideOk (ver : Version) (text : ByteArray) (pc : Nat) (w v : UInt64) : Bool :=
+  w.toUInt32.toUInt8 == 0x18 && !ver.disableLddw && wSrc w ≤ 10 && wDst w ≤ 9 && decide ((pc + 1) * 8 + 8 ≤ text.size) && v.toUInt32.toUInt8 == 0
+
+private theorem read_words {text : ByteArray} {pc : Nat} (hz : pc * 8 + 8 ≤ text.size) :
+    readRawWord text pc = some ⟨(wordAt text pc).toUInt32.toUInt8, wDst (wordAt text pc), wSrc (wordAt text pc), wOff (wordAt text pc), wImm (wordAt text pc)⟩ := by
+  rw [readRawWord_eq_fast]; unfold readRawWordFast wordAt; dsimp only; rw [ite_eq_left hz, ite_eq_left hz]; rfl
+
+private theorem call_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : Bool) (hz : pc * 8 + 8 ≤ text.size)
+    (h : callOk ver text n pc (wordAt text pc) = true) :
+    ∃ i, decodeAtWithMode ver text pc perm = .ok i ∧ i.slots = 1 ∧
+      checkRegistersRaw ver pc ⟨(wordAt text pc).toUInt32.toUInt8, wDst (wordAt text pc), wSrc (wordAt text pc), wOff (wordAt text pc), wImm (wordAt text pc)⟩ i = .ok () ∧
+      checkInsnStaticWithMode ver pc n i perm = .ok () ∧
+      (IrOpView.ofInsn i).encodeSlot = (IrOpView.packLo (if wSrc (wordAt text pc) == 1 then 15 else 16) 0 0 0 0 0,
+        IrOpView.packHi (if wSrc (wordAt text pc) == 1 then (callTo pc (wordAt text pc)).toNat.toUInt32 else wImm (wordAt text pc)) 0) := by
+  have hr := read_words hz
+  unfold callOk callTo at h
+  unfold callTo
+  generalize wordAt text pc = w at h hr ⊢
+  simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', decide_eq_true_eq, Bool.or_eq_true, bne_iff_ne, ne_eq] at h
+  obtain ⟨⟨⟨⟨ho, hv⟩, hs⟩, hd⟩, ht⟩ := h
+  rw [ho] at hr ⊢
+  by_cases h1 : wSrc w = 1
+  · obtain ⟨t1, t2⟩ := ht.resolve_left (fun h => h h1)
+    refine ⟨.callImm ((pc : Int) + 1 + (Int32.ofUInt32 (wImm w)).toInt).toNat, ?_, rfl, regs_ok ver pc _ _ hs hd, ?_, ?_⟩
+    · unfold decodeAtWithMode
+      rw [hr]
+      dsimp only
+      simp only [hv, h1, t1, bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+    · unfold checkInsnStaticWithMode
+      simp only [show ¬ ((pc : Int) + 1 + (Int32.ofUInt32 (wImm w)).toInt).toNat ≥ n by omega, decide_false, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+        pure, Except.pure]
+    · simp only [h1, beq_self_eq_true, ↓reduceIte]; rfl
+  · have h1' : (wSrc w == 1) = false := beq_eq_false_iff_ne.mpr h1
+    refine ⟨.callSyscall (wImm w), ?_, rfl, regs_ok ver pc _ _ hs hd, rfl, ?_⟩
+    · unfold decodeAtWithMode
+      rw [hr]
+      dsimp only
+      simp only [hv, h1', bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
+    · simp only [h1', Bool.false_eq_true, ↓reduceIte]; rfl
+
+private theorem wide_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : Bool) (hz : pc * 8 + 8 ≤ text.size)
+    (h : wideOk ver text pc (wordAt text pc) (wordAt text (pc + 1)) = true) :
+    ∃ i, decodeAtWithMode ver text pc perm = .ok i ∧ i.slots = 2 ∧
+      checkRegistersRaw ver pc ⟨(wordAt text pc).toUInt32.toUInt8, wDst (wordAt text pc), wSrc (wordAt text pc), wOff (wordAt text pc), wImm (wordAt text pc)⟩ i = .ok () ∧
+      checkInsnStaticWithMode ver pc n i perm = .ok () ∧
+      (IrOpView.ofInsn i).encodeSlot = (IrOpView.packLo 6 0 (wDst (wordAt text pc)) 0 0 0,
+        (wImm (wordAt text pc)).toUInt64 ||| ((wImm (wordAt text (pc + 1))).toUInt64 <<< 32)) := by
+  have hr := read_words hz
+  unfold wideOk at h
+  simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true', decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨ho, hv⟩, hs⟩, hd⟩, hz2⟩, h2⟩ := h
+  have hr2 := read_words hz2
+  generalize wordAt text pc = w at *
+  generalize wordAt text (pc + 1) = v at *
+  rw [ho] at hr ⊢
+  rw [h2] at hr2
+  obtain ⟨n1, n2⟩ := u8_ne10 hd
+  refine ⟨.lddw (wDst w) ((wImm w).toUInt64 ||| ((wImm v).toUInt64 <<< 32)), ?_, rfl, regs_ok ver pc _ _ hs hd, ?_, rfl⟩
+  · unfold decodeAtWithMode
+    rw [hr]
+    dsimp only
+    rw [hr2]
+    simp only [hv, bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte, bne_self_eq_false]
+  · unfold checkInsnStaticWithMode
+    simp only [n1, n2, Bool.false_eq_true, ↓reduceIte, pure, Except.pure]
+
+/-- `decodeInto`, with the common instructions by their words. -/
+private def decodeWords (ver : Version) (text : ByteArray) (n pc : Nat) (slots : ByteArray) (perm : Bool) : Except VerifyError ByteArray :=
   if h : pc < n then
-    match readRawWord text pc with
-    | none => .error (.invalidOpcode pc 0)
-    | some w =>
-      match decodeAtWithMode ver text pc perm with
-      | .error e => .error e
-      | .ok insn =>
-        match checkRegistersRaw ver pc w insn with
+    let w := wordAt text pc
+    let k := wordClass ver w.toUInt32.toUInt8
+    if k != 0 && wordOk k.toUInt8 n pc (wDst w) (wSrc w) (wOff w) (wImm w) then
+      decodeWords ver text n (pc + 1) (writeU64LE (writeU64LE slots (16 * pc) (wordLo k (wDst w) (wSrc w) (wOff w))) (16 * pc + 8) (wordHi k (wImm w))) perm
+    else if callOk ver text n pc w && decide (pc * 8 + 8 ≤ text.size) then
+      let near := wSrc w == 1
+      decodeWords ver text n (pc + 1) (writeU64LE (writeU64LE slots (16 * pc) (IrOpView.packLo (if near then 15 else 16) 0 0 0 0 0)) (16 * pc + 8)
+        (IrOpView.packHi (if near then (callTo pc w).toNat.toUInt32 else wImm w) 0)) perm
+    else if wideOk ver text pc w (wordAt text (pc + 1)) && decide (pc * 8 + 8 ≤ text.size) then
+      decodeWords ver text n (pc + 2) (writeU64LE (writeU64LE slots (16 * pc) (IrOpView.packLo 6 0 (wDst w) 0 0 0)) (16 * pc + 8)
+        ((wImm w).toUInt64 ||| ((wImm (wordAt text (pc + 1))).toUInt64 <<< 32))) perm
+    else
+      match readRawWord text pc with
+      | none => .error (.invalidOpcode pc 0)
+      | some w =>
+        match decodeAtWithMode ver text pc perm with
         | .error e => .error e
-        | .ok () =>
-          match checkInsnStaticWithMode ver pc n insn perm with
+        | .ok insn =>
+          match checkRegistersRaw ver pc w insn with
           | .error e => .error e
           | .ok () =>
-            let (lo, hi) := (IrOpView.ofInsn insn).encodeSlot
-            let base := 16 * pc
-            have : n - (pc + insn.slots) < n - pc := by
-              have := insn.slots_pos; omega
-            decodeInto ver text n (pc + insn.slots)
-              (writeU64LE (writeU64LE slots base lo) (base + 8) hi) perm
+            match checkInsnStaticWithMode ver pc n insn perm with
+            | .error e => .error e
+            | .ok () =>
+              let (lo, hi) := (IrOpView.ofInsn insn).encodeSlot
+              let base := 16 * pc
+              have : n - (pc + insn.slots) < n - pc := by
+                have := insn.slots_pos; omega
+              decodeWords ver text n (pc + insn.slots) (writeU64LE (writeU64LE slots base lo) (base + 8) hi) perm
   else .ok slots
 termination_by n - pc
 
-@[csimp] private theorem decodeInto_eq : @verifyRawDecodeLoop = @decodeInto := by
+private theorem wordClass_zero (ver : Version) : wordClass ver 0 = 0 := rfl
+
+@[csimp] private theorem decodeInto_eq : @verifyRawDecodeLoop = @decodeWords := by
   funext ver text n pc slots perm
   suffices ∀ k pc slots, n - pc = k →
-      verifyRawDecodeLoop ver text n pc slots perm = decodeInto ver text n pc slots perm from
+      verifyRawDecodeLoop ver text n pc slots perm = decodeWords ver text n pc slots perm from
     this _ pc slots rfl
   intro k
   induction k using Nat.strongRecOn with
   | ind k ih =>
     intro pc slots hk
-    rw [verifyRawDecodeLoop, decodeInto]
+    rw [verifyRawDecodeLoop, decodeWords]
     by_cases h : pc < n
     · simp only [h, ↓reduceDIte, ↓reduceIte]
-      cases hr : readRawWord text pc with
-      | none => unfold decodeAtWithMode; rw [hr]; rfl
-      | some w =>
-        cases decodeAtWithMode ver text pc perm with
-        | error => rfl
-        | ok insn =>
+      by_cases hc : (wordClass ver (wordAt text pc).toUInt32.toUInt8 != 0 && wordOk (wordClass ver (wordAt text pc).toUInt32.toUInt8).toUInt8 n pc
+          (wDst (wordAt text pc)) (wSrc (wordAt text pc)) (wOff (wordAt text pc)) (wImm (wordAt text pc))) = true
+      · rw [ite_eq_left hc]
+        simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hc
+        by_cases hz : pc * 8 + 8 ≤ text.size
+        · have hr : readRawWord text pc = some ⟨(wordAt text pc).toUInt32.toUInt8, wDst (wordAt text pc), wSrc (wordAt text pc), wOff (wordAt text pc),
+              wImm (wordAt text pc)⟩ := by
+            rw [readRawWord_eq_fast]; unfold readRawWordFast wordAt; dsimp only; rw [ite_eq_left hz, ite_eq_left hz]; rfl
+          obtain ⟨i, h1, h2, h3, h4, h5⟩ := word_ok ver text n pc perm _ _ _ _ _ hr hc.1 hc.2
+          rw [h1]
           dsimp only
-          cases checkRegistersRaw ver pc w insn with
-          | error => rfl
-          | ok u =>
-            cases u
+          rw [h4]
+          dsimp only
+          rw [hr]
+          dsimp only
+          rw [h3]
+          dsimp only
+          rw [h5, h2]
+          exact ih (n - (pc + 1)) (by omega) _ _ rfl
+        · unfold wordAt at hc
+          rw [ite_eq_right hz] at hc
+          exact absurd (wordClass_zero ver) hc.1
+      · rw [ite_eq_right hc]
+        by_cases hK : (callOk ver text n pc (wordAt text pc) && decide (pc * 8 + 8 ≤ text.size)) = true
+        · rw [ite_eq_left hK]
+          have hz := of_decide_eq_true (Bool.and_eq_true_iff.mp hK).2
+          obtain ⟨i, h1, h2, h3, h4, h5⟩ := call_ok ver text n pc perm hz (Bool.and_eq_true_iff.mp hK).1
+          rw [h1]
+          dsimp only
+          rw [h4]
+          dsimp only
+          rw [read_words hz]
+          dsimp only
+          rw [h3]
+          dsimp only
+          rw [h5, h2]
+          exact ih (n - (pc + 1)) (by omega) _ _ rfl
+        · rw [ite_eq_right hK]
+          clear hK
+          by_cases hK : (wideOk ver text pc (wordAt text pc) (wordAt text (pc + 1)) && decide (pc * 8 + 8 ≤ text.size)) = true
+          · rw [ite_eq_left hK]
+            have hz := of_decide_eq_true (Bool.and_eq_true_iff.mp hK).2
+            obtain ⟨i, h1, h2, h3, h4, h5⟩ := wide_ok ver text n pc perm hz (Bool.and_eq_true_iff.mp hK).1
+            rw [h1]
             dsimp only
-            cases checkInsnStaticWithMode ver pc n insn perm with
-            | error => rfl
-            | ok u =>
-              cases u
-              exact ih (n - (pc + insn.slots)) (by have := insn.slots_pos; omega) _ _ rfl
+            rw [h4]
+            dsimp only
+            rw [read_words hz]
+            dsimp only
+            rw [h3]
+            dsimp only
+            rw [h5, h2]
+            exact ih (n - (pc + 2)) (by omega) _ _ rfl
+          · rw [ite_eq_right hK]
+            cases hr : readRawWord text pc with
+            | none => unfold decodeAtWithMode; rw [hr]; rfl
+            | some w =>
+              cases decodeAtWithMode ver text pc perm with
+              | error => rfl
+              | ok insn =>
+                dsimp only
+                cases checkRegistersRaw ver pc w insn with
+                | error => rfl
+                | ok u =>
+                  cases u
+                  dsimp only
+                  cases checkInsnStaticWithMode ver pc n insn perm with
+                  | error => rfl
+                  | ok u =>
+                    cases u
+                    exact ih (n - (pc + insn.slots)) (by have := insn.slots_pos; omega) _ _ rfl
     · simp only [h, ↓reduceDIte, ↓reduceIte]
 
 #trjitt_verify_axioms decodeInto_eq
@@ -1024,6 +1442,56 @@ def buildBlockBoundsCfg (p : PackedIrProg) : CfgSummary :=
     hasInternalCalls := hInt
     hasSyscalls      := hSys
     hasCallReg       := hCReg }
+
+/-- The three flags of `partitionBlocksAndFlagsLoop` alone. It stops when it has seen all, which is soon in most programs. -/
+def callFlagsLoop (p : PackedIrProg) : Nat → Nat → Bool → Bool → Bool → Bool × Bool × Bool
+  | 0, _, hInt, hSys, hCReg => (hInt, hSys, hCReg)
+  | rem + 1, pc, hInt, hSys, hCReg =>
+    if hInt && hSys && hCReg then (hInt, hSys, hCReg) else
+    let tag := slotTag p pc
+    let indirect := tag == 17
+    callFlagsLoop p rem (pc + 1) (hInt || (tag == 15) || indirect) (hSys || (tag == 16)) (hCReg || indirect)
+
+/-- A summary with the flags and no blocks, for a planner that cuts the blocks itself. -/
+def buildCallFlagsCfg (p : PackedIrProg) : CfgSummary :=
+  let (hInt, hSys, hCReg) := callFlagsLoop p p.numSlots 0 false false false
+  { numBlocks := 0, blockStart := #[], blockEnd := #[], pcToBlock := ByteArray.empty, rpoOrder := #[], predCount := ByteArray.empty,
+    singlePred := ByteArray.empty, liveIn := ByteArray.empty, liveOut := ByteArray.empty,
+    hasInternalCalls := hInt, hasSyscalls := hSys, hasCallReg := hCReg }
+
+private theorem flags_true (p : PackedIrProg) : ∀ rem pc starts ends,
+    (partitionBlocksAndFlagsLoop p rem pc starts ends true true true).2.2 = (true, true, true)
+  | 0, _, _, _ => rfl
+  | rem + 1, pc, starts, ends => by
+    unfold partitionBlocksAndFlagsLoop
+    simp only [Bool.true_or]
+    split <;> exact flags_true p rem _ _ _
+
+private theorem callFlagsLoop_eq (p : PackedIrProg) : ∀ rem pc starts ends hInt hSys hCReg,
+    (partitionBlocksAndFlagsLoop p rem pc starts ends hInt hSys hCReg).2.2 = callFlagsLoop p rem pc hInt hSys hCReg
+  | 0, _, _, _, _, _, _ => rfl
+  | rem + 1, pc, starts, ends, hInt, hSys, hCReg => by
+    unfold callFlagsLoop
+    split
+    · rename_i h
+      simp only [Bool.and_eq_true] at h
+      obtain ⟨⟨rfl, rfl⟩, rfl⟩ := h
+      exact flags_true p _ _ _ _
+    · unfold partitionBlocksAndFlagsLoop
+      dsimp only
+      split <;> exact callFlagsLoop_eq p rem _ _ _ _ _ _
+
+theorem buildCallFlagsCfg_flags (p : PackedIrProg) :
+    (buildCallFlagsCfg p).hasInternalCalls = (buildBlockBoundsCfg p).hasInternalCalls ∧
+    (buildCallFlagsCfg p).hasSyscalls = (buildBlockBoundsCfg p).hasSyscalls ∧
+    (buildCallFlagsCfg p).hasCallReg = (buildBlockBoundsCfg p).hasCallReg := by
+  have h := callFlagsLoop_eq p p.numSlots 0 #[] #[] false false false
+  unfold buildCallFlagsCfg buildBlockBoundsCfg
+  dsimp only
+  rw [← h]
+  exact ⟨rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms buildCallFlagsCfg_flags
 
 private theorem partitionBlocksAndFlagsLoop_bounds_eq (p : PackedIrProg) :
     ∀ rem pc starts ends p2b hInt hSys hCReg,

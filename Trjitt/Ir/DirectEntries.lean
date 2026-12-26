@@ -953,22 +953,6 @@ theorem splitLong_short (p q : PackedIrProg) (base : BitSet) (hq : ∀ i, base.t
           rw [this, Bool.false_and, ite_eq_right Bool.false_ne_true]
           exact splitLong_short p q base hq n _ _ _ _ _ (by omega) h
 
-/-- `splitSet`, which first asks whether the starts it is given leave a long block at all. -/
-def splitSetFast (p : PackedIrProg) (base : BitSet) : BitSet :=
-  if allShort base p.numSlots 0 0 then base else
-  let (bs, any) := splitLong p (Backend.Reach.directView { p with leaders := base }) p.numSlots 0 0 base false
-  if any && (scan p p.numSlots 0 (BitSet.empty p.numSlots)).isSome && bs.test p.entryPc then bs else base
-
-@[csimp] theorem splitSet_eq_fast : @splitSet = @splitSetFast := by
-  funext p base
-  unfold splitSetFast
-  split
-  · rename_i h
-    unfold splitSet
-    rw [splitLong_short p _ base (fun i hi => Backend.Reach.directView_keeps { p with leaders := base } i hi) _ _ _ _ _ _ (Nat.le_refl _) h]
-    rfl
-  · rfl
-
 theorem splitSet_lead (p : PackedIrProg) (base : BitSet) (h : base.test p.entryPc = true) : (splitSet p base).test p.entryPc = true := by
   unfold splitSet
   dsimp only
@@ -997,6 +981,68 @@ theorem splitLong_spec (p q : PackedIrProg) : ∀ (n pc len : Nat) (bs : BitSet)
         · exact .inr (e ▸ he)
         · exact (h3 i h).imp_left fun h => by rwa [BitSet.test_set_ne _ _ _ e] at h
       · exact splitLong_spec p q n (pc + 1) (len + 1) bs any
+
+/-- There are at most a few extra block starts per thousand slots. Save their
+    indices until validation has finished so that a possible fallback to
+    `base` does not keep its bitmap shared during the writes. -/
+private def splitPoints (p q : PackedIrProg) : Nat → Nat → Nat → Array Nat → Array Nat
+  | 0, _, _, xs => xs
+  | n+1, pc, len, xs =>
+    if q.isLeader pc then splitPoints p q n (pc+1) 1 xs
+    else if len ≥ maxBlock - 1 && !Backend.Reach.emptySlotFast p pc then
+      splitPoints p q n (pc+1) 1 (xs.push pc)
+    else splitPoints p q n (pc+1) (len+1) xs
+
+private theorem splitPoints_eq (p q : PackedIrProg) (base : BitSet) :
+    ∀ n pc len xs,
+      let cuts := splitPoints p q n pc len xs
+      (cuts.foldl BitSet.set base, !cuts.isEmpty) =
+        splitLong p q n pc len (xs.foldl BitSet.set base) (!xs.isEmpty)
+  | 0, _, _, _ => rfl
+  | n+1, pc, len, xs => by
+    rw [splitPoints, splitLong]
+    split
+    · exact splitPoints_eq p q base n _ _ _
+    · split
+      · simpa only [Array.foldl_push, Array.isEmpty_push, Bool.not_false] using
+          splitPoints_eq p q base n (pc+1) 1 (xs.push pc)
+      · exact splitPoints_eq p q base n _ _ _
+
+/-- Check for a long block first, then commit all validated starts together. -/
+def splitSetFast (p : PackedIrProg) (base : BitSet) : BitSet :=
+  if allShort base p.numSlots 0 0 then base else
+  let q := Backend.Reach.directView { p with leaders := base }
+  if base.test p.entryPc then
+    let cuts := splitPoints p q p.numSlots 0 0 #[]
+    if !cuts.isEmpty && (scan p p.numSlots 0 (BitSet.empty p.numSlots)).isSome then
+      cuts.foldl BitSet.set base
+    else base
+  else
+    let (bs, any) := splitLong p q p.numSlots 0 0 base false
+    if any && (scan p p.numSlots 0 (BitSet.empty p.numSlots)).isSome && bs.test p.entryPc then bs else base
+
+@[csimp] theorem splitSet_eq_fast : @splitSet = @splitSetFast := by
+  funext p base
+  unfold splitSetFast
+  split
+  · rename_i h
+    unfold splitSet
+    rw [splitLong_short p _ base (fun i hi => Backend.Reach.directView_keeps { p with leaders := base } i hi) _ _ _ _ _ _ (Nat.le_refl _) h]
+    rfl
+  · dsimp only
+    split
+    · rename_i h
+      unfold splitSet
+      dsimp only
+      let q := Backend.Reach.directView { p with leaders := base }
+      have he := (splitLong_spec p q p.numSlots 0 0 base false).2.1 _ h
+      have eq := splitPoints_eq p q base p.numSlots 0 0 #[]
+      simp only [Array.foldl_empty, Array.isEmpty_empty, Bool.not_true] at eq
+      simp only [q] at he eq
+      rw [he, Bool.and_true, ← eq]
+    · rfl
+
+#trjitt_verify_axioms splitSet_eq_fast
 
 theorem splitSet_size (p : PackedIrProg) (base : BitSet) : (splitSet p base).bytes.size = base.bytes.size := by
   unfold splitSet

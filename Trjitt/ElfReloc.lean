@@ -665,8 +665,9 @@ def pcHash (pc : Nat) : UInt32 :=
     call and writes `imm = pcHash target` for an internal one (Agave `elf.rs` relocation of
     `R_BPF_64_32` and `fixup_relative_calls`; `Svm.Elf`). Given the
     image before relocation `orig` and after `img`, with the text at `textOff`, return `img`
-    with each internal call slot restored to the runtime's encoding. -/
-def runtimeCallEncoding (text orig img : ByteArray) (textOff : Nat) : ByteArray :=
+    with each internal call slot restored to the runtime's encoding. `origOff` locates
+    the source text. With `none`, `orig` holds just one register byte per slot. -/
+def runtimeCallEncoding (text orig img : ByteArray) (textOff : Nat) (origOff : Option Nat := some textOff) : ByteArray :=
   let rec go : Nat → Nat → ByteArray → ByteArray
     | 0, _, out => out
     | rem + 1, pc, out =>
@@ -678,7 +679,10 @@ def runtimeCallEncoding (text orig img : ByteArray) (textOff : Nat) : ByteArray 
         | k + 1 => go k (pc + 2) out
       else if opc == 0x85 then
         -- The runtime restores the input register byte even on syscalls.
-        let out := out.set! (textOff + pos + 1) (orig.get! (textOff + pos + 1))
+        let idx := match origOff with
+          | some off => off + pos + 1
+          | none => pc
+        let out := out.set! (textOff + pos + 1) (orig.get! idx)
         let out :=
           if (text.get! (pos + 1)) >>> 4 == 1 then
             let tgt := (pc : Int) + 1 + (Int32.ofUInt32 (readU32LE text (pos + 4))).toInt
@@ -827,6 +831,23 @@ def copyBytesInto (dst : ByteArray) (dstOff : Nat) (src : ByteArray) (srcOff len
 @[inline] def shRelBase (sh : ElfShdr) : Nat :=
   if sh.shAddr != 0 then sh.shAddr.toNat else sh.shOffset
 
+/-- Keep the original register bytes available without retaining the whole mapped
+    image across relocation. If another section overlaps the text, the loader's
+    copy order matters. Save only byte 1 of each mapped slot in that case. -/
+@[noinline] private def callSource (elf orig : @& ByteArray) (sections : Array ElfShdr)
+    (text : ElfShdr) (textOff : Nat) : ByteArray × Option Nat := Id.run do
+  let start := shRelBase text
+  if sections.any (fun sh =>
+      let base := shRelBase sh
+      base < start + text.shSize && start < base + sh.shSize &&
+        (base != start || sh.shOffset != text.shOffset)) then
+    let slots := text.shSize / 8
+    let mut regs := ByteArray.emptyWithCapacity slots
+    for pc in [:slots] do
+      regs := regs.push (orig.get! (textOff + pc * 8 + 1))
+    return (regs, none)
+  return (elf, some text.shOffset)
+
 /-- The mapped image is contiguous from the lowest section address. Check
     containment before subtracting that base, including for overlapping sections. -/
 @[inline] def mappedRange (sections : Array ElfShdr) (start stop addr len : Nat) : Bool :=
@@ -860,7 +881,7 @@ Handles both:
 - Section-based `v0..v2` Solana ELFs (`.text`, `.rodata`, `.data.rel.ro`, `.eh_frame`,
   `.rel.dyn`, `.dynsym`, `.dynstr` with `PT_DYNAMIC` fallback), and
 - Strict SIMD-0189 `v3` (and section-less) `PT_LOAD` ELFs. -/
-def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
+def loadRelocatedElf (elf : @& ByteArray) : Except String RelocatedElf := do
   if elf.size < 64 then throw "ELF header < 64 bytes"
   if elf.get! 0 != 0x7f || elf.get! 1 != 0x45 || elf.get! 2 != 0x4c || elf.get! 3 != 0x46 then
     throw "bad ELF magic"
@@ -1024,6 +1045,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         rel32Slots elf rOffBase (rSize / 16) textRelBase textRelEnd (textSh.shSize / 8)
       | none => Array.replicate (textSh.shSize / 8) false
 
+    let (source, sourceOff) := callSource elf orig sortedRo textSh textRoOff
     let (rodataTagged, taggedAny) ← tagLegacyInternalCallsWithFlag orig textRoOff textSh.shSize isRel32Slot true
 
     -- Resolve and apply all `.rel.dyn` dynamic relocations via our proved `applyReloc` kernel
@@ -1127,7 +1149,7 @@ def loadRelocatedElf (elf : ByteArray) : Except String RelocatedElf := do
         none
     return {
       eFlags
-      rodata := runtimeCallEncoding text orig rodata textRoOff
+      rodata := runtimeCallEncoding text source rodata textRoOff sourceOff
       rodataVaddr
       text
       textVaddr

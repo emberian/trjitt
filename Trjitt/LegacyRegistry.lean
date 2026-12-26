@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.FastByteSlab
 import Trjitt.Sbpf
+import Std.Data.HashMap
 
 /-!
 # Verified `v0..v2` Dual-Registry `CALL_IMM` Resolver (`Trjitt.LegacyRegistry`)
@@ -270,6 +271,155 @@ def resolveLegacyCalls (ver : Version) (syscallKeys : ByteArray) (funcKeysAndPcs
     let funcSorted := isSortedFuncPairs funcKeysAndPcs
     resolveLegacyCallsGo ver.disableLddw syscallKeys sysSorted funcKeysAndPcs funcSorted
       slots slots 0 text
+
+/-! ## 2b. An unsorted table is read once
+
+A host that lists its functions as it meets them hands over an unsorted table, and a scan of it for every call takes calls times functions. The table goes
+into a hash map, from its last entry to its first, so that the first of several entries with one key wins, as in the scan. -/
+
+private def funcMap (pairs : ByteArray) : Nat → Std.HashMap UInt32 UInt32 → Std.HashMap UInt32 UInt32
+  | 0, m => m
+  | i + 1, m => funcMap pairs i (m.insert (baReadU32LE pairs (8 * i)) (baReadU32LE pairs (8 * i + 4)))
+
+private def keyMap (keys : ByteArray) : Nat → Std.HashMap UInt32 Unit → Std.HashMap UInt32 Unit
+  | 0, m => m
+  | i + 1, m => keyMap keys i (m.insert (baReadU32LE keys (4 * i)) ())
+
+private theorem linearFunc_last (pairs : ByteArray) (key : UInt32) : ∀ rem i,
+    linearFuncTargetGo pairs key (rem + 1) i =
+      (linearFuncTargetGo pairs key rem i).or
+        (if baReadU32LE pairs (8 * (i + rem)) == key then some (baReadU32LE pairs (8 * (i + rem) + 4)) else none)
+  | 0, i => by simp [linearFuncTargetGo]
+  | rem + 1, i => by
+    rw [linearFuncTargetGo, linearFunc_last pairs key rem (i + 1), linearFuncTargetGo, show i + 1 + rem = i + (rem + 1) by omega]
+    split <;> rfl
+
+private theorem linearKeys_last (keys : ByteArray) (key : UInt32) : ∀ rem i,
+    linearSyscallKeysGo keys key (rem + 1) i = (linearSyscallKeysGo keys key rem i || baReadU32LE keys (4 * (i + rem)) == key)
+  | 0, i => by
+    simp only [linearSyscallKeysGo, Nat.add_zero, Bool.false_or]
+    cases baReadU32LE keys (4 * i) == key <;> rfl
+  | rem + 1, i => by
+    rw [linearSyscallKeysGo, linearKeys_last keys key rem (i + 1), linearSyscallKeysGo, show i + 1 + rem = i + (rem + 1) by omega]
+    split <;> simp
+
+private theorem funcMap_get (pairs : ByteArray) (key : UInt32) : ∀ n (m : Std.HashMap UInt32 UInt32),
+    (funcMap pairs n m)[key]? = (linearFuncTargetGo pairs key n 0).or m[key]?
+  | 0, m => rfl
+  | n + 1, m => by
+    rw [funcMap, funcMap_get pairs key n, linearFunc_last, Std.HashMap.getElem?_insert, Nat.zero_add, Option.or_assoc]
+    congr 1
+    split <;> rfl
+
+private theorem keyMap_get (keys : ByteArray) (key : UInt32) : ∀ n (m : Std.HashMap UInt32 Unit),
+    (keyMap keys n m).contains key = (linearSyscallKeysGo keys key n 0 || m.contains key)
+  | 0, m => by simp [keyMap, linearSyscallKeysGo]
+  | n + 1, m => by
+    rw [keyMap, keyMap_get keys key n, linearKeys_last, Std.HashMap.contains_insert, Nat.zero_add, Bool.or_assoc]
+
+/-- `patchLegacyCallSlot` by what the two tables answer. -/
+@[inline] private def patchBy (isSyscall : UInt32 → Bool) (target : UInt32 → Option UInt32) (pc : Nat) (buf : ByteArray) : ByteArray :=
+  let off := pc * 8
+  let regs := buf.get! (off + 1)
+  let key := baReadU32LE buf (off + 4)
+  if isSyscall key then
+    let cleared := regs &&& 0x0F
+    if cleared == regs then buf else buf.set! (off + 1) cleared
+  else
+    match target key with
+    | some targetPc =>
+      match computeCallRelImm pc targetPc.toNat with
+      | some rel =>
+        let b1 := buf.set! (off + 1) ((regs &&& 0x0F) ||| 0x10)
+        baWriteU32LE b1 (off + 4) rel
+      | none =>
+        let cleared := regs &&& 0x0F
+        if cleared == regs then buf else buf.set! (off + 1) cleared
+    | none =>
+      let cleared := regs &&& 0x0F
+      if cleared == regs then buf else buf.set! (off + 1) cleared
+
+private def resolveBy (disableLddw : Bool) (isSyscall : UInt32 → Bool) (target : UInt32 → Option UInt32) (slots : Nat) :
+    Nat → Nat → ByteArray → ByteArray
+  | 0, _, buf => buf
+  | rem + 1, pc, buf =>
+    if pc ≥ slots then buf
+    else
+      let off := pc * 8
+      if off + 8 ≤ buf.size then
+        let opc := buf.get! off
+        if opc == 0x18 && !disableLddw then
+          match rem with
+          | 0 => buf
+          | rem' + 1 => resolveBy disableLddw isSyscall target slots rem' (pc + 2) buf
+        else if opc == 0x85 then resolveBy disableLddw isSyscall target slots rem (pc + 1) (patchBy isSyscall target pc buf)
+        else resolveBy disableLddw isSyscall target slots rem (pc + 1) buf
+      else resolveBy disableLddw isSyscall target slots rem (pc + 1) buf
+
+private theorem resolveBy_eq (disableLddw : Bool) (keys : ByteArray) (ks : Bool) (pairs : ByteArray) (ps : Bool) (slots : Nat) :
+    ∀ rem pc buf, resolveLegacyCallsGo disableLddw keys ks pairs ps slots rem pc buf =
+      resolveBy disableLddw (hasSyscallKey keys ks) (lookupFuncTarget pairs ps) slots rem pc buf
+  | 0, _, _ => rfl
+  | 1, pc, buf => by
+    unfold resolveLegacyCallsGo resolveBy
+    simp only [resolveBy_eq disableLddw keys ks pairs ps slots 0]
+    rfl
+  | rem + 2, pc, buf => by
+    unfold resolveLegacyCallsGo resolveBy
+    simp only [resolveBy_eq disableLddw keys ks pairs ps slots (rem + 1), resolveBy_eq disableLddw keys ks pairs ps slots rem]
+    rfl
+
+/-- A table ready for lookups. It is a value and no function: a function made behind a `let` is expanded to make its map again at every call. -/
+private inductive Keys where
+  | sorted (keys : ByteArray)
+  | map (m : Std.HashMap UInt32 Unit)
+
+private inductive Funcs where
+  | sorted (pairs : ByteArray)
+  | map (m : Std.HashMap UInt32 UInt32)
+
+private def Keys.has : Keys → UInt32 → Bool
+  | .sorted keys, key => bsearchSyscallKeys keys key
+  | .map m, key => m.contains key
+
+private def Funcs.target : Funcs → UInt32 → Option UInt32
+  | .sorted pairs, key => bsearchFuncTarget pairs key
+  | .map m, key => m[key]?
+
+private def Keys.of (keys : ByteArray) : Keys := if isSortedSyscallKeys keys then .sorted keys else .map (keyMap keys (keys.size / 4) {})
+private def Funcs.of (pairs : ByteArray) : Funcs := if isSortedFuncPairs pairs then .sorted pairs else .map (funcMap pairs (pairs.size / 8) {})
+
+private theorem Keys.has_of (keys : ByteArray) (key : UInt32) : (Keys.of keys).has key = hasSyscallKey keys (isSortedSyscallKeys keys) key := by
+  unfold Keys.of hasSyscallKey
+  split
+  · rfl
+  · exact (keyMap_get keys key _ {}).trans (by simp)
+
+private theorem Funcs.target_of (pairs : ByteArray) (key : UInt32) :
+    (Funcs.of pairs).target key = lookupFuncTarget pairs (isSortedFuncPairs pairs) key := by
+  unfold Funcs.of lookupFuncTarget
+  split
+  · rfl
+  · exact (funcMap_get pairs key _ {}).trans (by simp)
+
+@[noinline] private def resolveWith (disableLddw : Bool) (keys : Keys) (funcs : Funcs) (slots : Nat) (text : ByteArray) : ByteArray :=
+  resolveBy disableLddw keys.has funcs.target slots slots 0 text
+
+/-- `resolveLegacyCalls`, which scans no table twice. -/
+def resolveLegacyCallsFast (ver : Version) (syscallKeys : ByteArray) (funcKeysAndPcs : ByteArray) (text : ByteArray) : ByteArray :=
+  if ver.staticSyscalls then text else
+  resolveWith ver.disableLddw (Keys.of syscallKeys) (Funcs.of funcKeysAndPcs) (text.size / 8) text
+
+@[csimp] theorem resolveLegacyCalls_eq_fast : @resolveLegacyCalls = @resolveLegacyCallsFast := by
+  funext ver keys pairs text
+  unfold resolveLegacyCalls resolveLegacyCallsFast resolveWith
+  split
+  · rfl
+  · dsimp only
+    rw [resolveBy_eq, show (Keys.of keys).has = hasSyscallKey keys (isSortedSyscallKeys keys) from funext (Keys.has_of keys),
+      show (Funcs.of pairs).target = lookupFuncTarget pairs (isSortedFuncPairs pairs) from funext (Funcs.target_of pairs)]
+
+#trjitt_verify_axioms resolveLegacyCalls_eq_fast
 
 /-! ## 3. Kernel-Verified Invariance & Precedence Proofs -/
 

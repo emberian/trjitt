@@ -454,6 +454,30 @@ def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (b
   if apart edges i then ({ r.1 with wins := [], copies := [] }, r.2) else
     (slicesOf blk).foldl (walkSlice ir blk) (r.1.door (r.1.falls ir e blk.startPc hasPro), .door blk.startPc.toNat :: r.2)
 
+/-- `walkBlock`, which makes no list of slices for a plain block. -/
+def walkBlockFast (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark)
+    (hasPro : Nat → Bool := fun _ => false) : Live × List Mark :=
+  if apart edges i then ({ r.1 with wins := [], copies := [] }, r.2) else
+  let L := r.1.door (r.1.falls ir e blk.startPc hasPro)
+  let ms := .door blk.startPc.toNat :: r.2
+  if blk.slices.isEmpty then
+    let r := walkSlots ir blk.endPc.toNat (blk.endPc.toNat - blk.startPc.toNat) blk.startPc.toNat L ms
+    ({ r.1 with slice := r.1.slice + 1 }, r.2)
+  else blk.slices.foldl (walkSlice ir blk) (L, ms)
+
+@[csimp] theorem walkBlock_eq_fast : @walkBlock = @walkBlockFast := by
+  funext ir edges i blk e r hasPro
+  unfold walkBlock walkBlockFast
+  split
+  · rfl
+  · dsimp only
+    unfold slicesOf
+    split
+    · rfl
+    · exact Array.foldl_toList _
+
+#trjitt_verify_axioms walkBlock_eq_fast
+
 def walk (ir : PackedIrProg) (getBlock : Nat → MachBlock) (edges : Array WindowEdges.Entry)
     (hasPro : Nat → Bool := fun _ => false) : Nat → Nat → UInt32 → Live × List Mark → Live × List Mark
   | 0, _, _, r => r

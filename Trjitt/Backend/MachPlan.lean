@@ -1107,6 +1107,7 @@ private abbrev MachBlocksChunk :=
     `workers > 1 ∧ nCand ≥ 128`, falling back to zero-task-overhead `buildMachPlan` otherwise,
     and producing the exact same `MachPlan` value (`buildMachPlanWithWorkers_eq`). -/
 def buildMachPlanWithWorkers (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
+  if workers ≤ 1 then buildMachPlan ir cfg else
   let hot := Reach.directView ir
   let bounds := directBounds hot cfg
   let nCand := min bounds.blockStart.size bounds.blockEnd.size
@@ -1697,6 +1698,8 @@ private theorem partition_machBlocks_fold (ir : PackedIrProg) (cfg : CfgSummary)
 @[simp] theorem buildMachPlanWithWorkers_eq (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) :
     buildMachPlanWithWorkers workers ir cfg = buildMachPlan ir cfg := by
   unfold buildMachPlanWithWorkers
+  split
+  · rfl
   simp only []
   by_cases hw : (decide (workers ≤ 1) ||
       decide (min (directBounds (Reach.directView ir) cfg).blockStart.size

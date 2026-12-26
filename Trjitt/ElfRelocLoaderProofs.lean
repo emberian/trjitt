@@ -800,9 +800,9 @@ theorem loadRelocatedElf_writable_section (elf : ByteArray) (hpath : SectionPath
 
 /-! ## Resource bound: the mapped image is never longer than the file -/
 
-theorem runtimeCallEncoding_go_size (text orig : ByteArray) (textOff : Nat) :
+theorem runtimeCallEncoding_go_size (text orig : ByteArray) (textOff : Nat) (origOff : Option Nat) :
     ∀ (rem pc : Nat) (out : ByteArray),
-      (runtimeCallEncoding.go text orig textOff rem pc out).size = out.size := by
+      (runtimeCallEncoding.go text orig textOff origOff rem pc out).size = out.size := by
   intro rem
   induction rem using Nat.strongRecOn with
   | ind rem ih =>
@@ -825,9 +825,9 @@ theorem runtimeCallEncoding_go_size (text orig : ByteArray) (textOff : Nat) :
           · rw [ByteArray.size_set!]
         · exact ih r (by omega) _ _
 
-theorem runtimeCallEncoding_size (text orig img : ByteArray) (textOff : Nat) :
-    (runtimeCallEncoding text orig img textOff).size = img.size :=
-  runtimeCallEncoding_go_size text orig textOff _ _ _
+theorem runtimeCallEncoding_size (text orig img : ByteArray) (textOff : Nat) (origOff : Option Nat := some textOff) :
+    (runtimeCallEncoding text orig img textOff origOff).size = img.size :=
+  runtimeCallEncoding_go_size text orig textOff origOff _ _ _
 
 theorem tagLegacyInternalCalls_size {buf : ByteArray} {textRoOff textSize : Nat}
     {isRel32Slot : Array Bool} {strictOob : Bool} {out : ByteArray}
@@ -950,8 +950,8 @@ theorem loadRelocatedElf_sizes {elf : ByteArray} {rel : RelocatedElf}
       have hs := section_sizes rodata (shRelBase textSh) _ _ textSh.shSize elf.size
         (by rw [hrsz, htagsz]; exact him.1) hro
       refine ⟨hs.1, ?_⟩
-      show (runtimeCallEncoding _ _ _ _).size ≤ elf.size
-      rw [runtimeCallEncoding_size]
+      show (runtimeCallEncoding _ _ _ _ _).size ≤ elf.size
+      rw [@runtimeCallEncoding_size]
       exact hs.2
   · obtain ⟨hph, h⟩ := peel_guard h
     obtain ⟨segs, hsegs, h⟩ := bind_eq_ok h

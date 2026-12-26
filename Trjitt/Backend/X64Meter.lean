@@ -342,10 +342,15 @@ def top (up : Array Nat) (m : Nat) : Nat → Nat → Nat
     let p := up[x]!
     if p < m then top up m fuel p else x
 
+/-- `top` of `x` by the first two steps: most nodes are next to their root. -/
+@[inline] def topOf (up : Array Nat) (m x : Nat) : Nat :=
+  let p := up[x]!
+  if p < m then (if up[p]! < m then top up m 62 p else p) else x
+
 /-- `x` and `y` have the same constant. -/
 def tie (m : Nat) (up : Array Nat) (x y : Nat) : Array Nat :=
-  let a := top up m 64 x
-  let b := top up m 64 y
+  let a := topOf up m x
+  let b := topOf up m y
   if a == b then up else
   let ra := up[a]!
   let rb := up[b]!
@@ -388,6 +393,11 @@ def off (up : Array Nat) (d : Array Int) (m : Nat) : Nat → Nat → Int → Int
     let p := up[x]!
     if p < m then off up d m fuel p (s + d[x]!) else s
 
+/-- `off` of `x`, likewise. -/
+@[inline] def offOf (up : Array Nat) (d : Array Int) (m x : Nat) : Int :=
+  let p := up[x]!
+  if p < m then (if up[p]! < m then off up d m 64 x 0 else d[x]!) else 0
+
 /-- Lets the blocks of `sorted` from `k` on run free, each unless its two ends are already known to differ otherwise or the constants around it
     would lie further apart than `room`. `lo` and `hi` are the range of a class against its root. -/
 def release (cost : Array Nat) (n m : Nat) (sorted : Array Nat) :
@@ -396,10 +406,10 @@ def release (cost : Array Nat) (n m : Nat) (sorted : Array Nat) :
   | t + 1, k, up, d, lo, hi, free =>
     let i := sorted[k]!
     let c := Int.ofNat cost[i]!
-    let a := top up m 64 (n + i)
-    let b := top up m 64 i
-    let sa := off up d m 64 (n + i) 0
-    let sb := off up d m 64 i 0
+    let a := topOf up m (n + i)
+    let b := topOf up m i
+    let sa := offOf up d m (n + i)
+    let sb := offOf up d m i
     if a == b then release cost n m sorted t (k + 1) up d lo hi (if sa - sb == c then free.set! i true else free) else
     let o := sb + c - sa
     let l := min lo[b]! (lo[a]! + o)
@@ -414,53 +424,55 @@ def release (cost : Array Nat) (n m : Nat) (sorted : Array Nat) :
     else release cost n m sorted t (k + 1) (up.set! b a) (d.set! b (-o)) (lo.set! a (l - o)) (hi.set! a (h - o)) free
 
 /-- The `n` numbers of `xs` from `i` on go to `out`, each to the place that `at_` has for its digit, and in the order they come. -/
-def scatter (weight xs : Array Nat) (shift : Nat) : Nat → Nat → Array Nat → Array Nat → Array Nat
+def scatter (weight xs : Array Nat) (base shift : Nat) : Nat → Nat → Array Nat → Array Nat → Array Nat
   | 0, _, _, out => out
   | n + 1, i, at_, out =>
     let x := xs[i]!
-    let b := (weight[x]! >>> shift) % 256
+    let b := (weight[x]! >>> shift) % base
     let k := at_[b]!
-    scatter weight xs shift n (i + 1) (at_.set! b (k + 1)) (out.set! k x)
+    scatter weight xs base shift n (i + 1) (at_.set! b (k + 1)) (out.set! k x)
 
 /-- How many of `xs` have each digit. -/
-def digits (weight xs : Array Nat) (shift : Nat) : Nat → Nat → Array Nat → Array Nat
+def digits (weight xs : Array Nat) (base shift : Nat) : Nat → Nat → Array Nat → Array Nat
   | 0, _, count => count
   | n + 1, i, count =>
-    let b := (weight[xs[i]!]! >>> shift) % 256
-    digits weight xs shift n (i + 1) (count.set! b (count[b]! + 1))
+    let b := (weight[xs[i]!]! >>> shift) % base
+    digits weight xs base shift n (i + 1) (count.set! b (count[b]! + 1))
 
 /-- Where the numbers of each digit below `b` begin when those of the larger digits come first. -/
 def places : Nat → Nat → Array Nat → Array Nat
   | 0, _, count => count
   | b + 1, sum, count => places b (sum + count[b]!) (count.set! b sum)
 
-/-- Sorted by the digits of the weight from the last on, the largest first; those of one weight stay in order. `most` is what is left of the
+/-- Sorted by the `bits`-bit digits of the weight from the last on, the largest first; those of one weight stay in order. `most` is what is left of the
     largest weight. -/
-def radix (weight : Array Nat) : Nat → Nat → Nat → Array Nat → Array Nat
+def radix (weight : Array Nat) (bits : Nat) : Nat → Nat → Nat → Array Nat → Array Nat
   | 0, _, _, xs => xs
   | fuel + 1, most, shift, xs =>
     if most == 0 then xs else
     let n := xs.size
-    radix weight fuel (most / 256) (shift + 8)
-      (scatter weight xs shift n 0 (places 256 0 (digits weight xs shift n 0 (Array.replicate 256 0))) (Array.replicate n 0))
+    let base := 1 <<< bits
+    radix weight bits fuel (most >>> bits) (shift + bits)
+      (scatter weight xs base shift n 0 (places base 0 (digits weight xs base shift n 0 (Array.replicate base 0))) (Array.replicate n 0))
 
-/-- The blocks, the heaviest first and those of one weight by position. Many weights are 0, and those blocks are in order already. -/
+/-- The blocks, the heaviest first and those of one weight by position. Many weights are 0, and those blocks are in order already. The table of
+    digits is as large as the program allows; the kernel computes the plans of small ones. -/
 def heaviest (weight : Array Nat) (n : Nat) : Array Nat :=
   let some := Nat.fold n (fun i _ xs => if weight[i]! == 0 then xs else xs.push i) (Array.mkEmpty n)
   let most := weight.foldl (fun a b => if a < b then b else a) 0
-  Nat.fold n (fun i _ xs => if weight[i]! == 0 then xs.push i else xs) (radix weight most.log2.succ most 0 some)
+  Nat.fold n (fun i _ xs => if weight[i]! == 0 then xs.push i else xs) (radix weight (if n < 512 then 4 else 11) most.log2.succ most 0 some)
 
 /-- The plan of the blocks from `i` on. -/
 def collect (cost : Array Nat) (ends : Array (End × Nat)) (n m zr : Nat) (zs : Int) (up : Array Nat) (d : Array Int)
     (free test calls : Array Bool) (run fn size : Array Nat) : Nat → Nat → Array At → Array At
   | 0, _, out => out
   | k + 1, i, out =>
-    let sa := off up d m 64 i 0
-    let a := if top up m 64 i == zr then sa - zs else sa
+    let sa := offOf up d m i
+    let a := if topOf up m i == zr then sa - zs else sa
     -- a - charge + cost = the constant of the end
     let charge := if free[i]! then 0 else
-      let sb := off up d m 64 (n + i) 0
-      a + Int.ofNat cost[i]! - if top up m 64 (n + i) == zr then sb - zs else sb
+      let sb := offOf up d m (n + i)
+      a + Int.ofNat cost[i]! - if topOf up m (n + i) == zr then sb - zs else sb
     let f := fn[i]!
     collect cost ends n m zr zs up d free test calls run fn size k (i + 1)
       (out.push { phi := a, charge := charge, test := test[i]!, sure := ends[i]!.2, run := run[i]!, out := size[f]!, leaf := !calls[f]! })

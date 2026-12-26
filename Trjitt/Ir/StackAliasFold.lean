@@ -138,7 +138,7 @@ namespace AliasEnv
 
 def empty : AliasEnv := {}
 
-@[inline] private def regBit10 : UInt8 → UInt16
+@[inline] def regBit10 : UInt8 → UInt16
   | 0 => 1 | 1 => 2 | 2 => 4 | 3 => 8 | 4 => 16
   | 5 => 32 | 6 => 64 | 7 => 128 | 8 => 256 | 9 => 512
   | _ => 0
@@ -195,7 +195,7 @@ def HoldsSaved (e : AliasEnv) (fr : CallFrame) : Prop :=
   (∀ d, e.get? 8 = some d → fr.savedR8 = fr.savedR10 + sextInt64 d.toInt) ∧
   (∀ d, e.get? 9 = some d → fr.savedR9 = fr.savedR10 + sextInt64 d.toInt)
 
-private theorem u16_and_zero_left (x : UInt16) : ((0 : UInt16) &&& x) = 0 := by
+theorem u16_and_zero_left (x : UInt16) : ((0 : UInt16) &&& x) = 0 := by
   apply UInt16.eq_of_toBitVec_eq; simp
 
 private theorem u16_and_zero_right (x : UInt16) : (x &&& (0 : UInt16)) = 0 := by
@@ -616,6 +616,198 @@ def runStackAliasFold (p : PackedIrProg) : PackedIrProg :=
     if hasMacro then p
     else foldStackAliasLoop p barr hasCallReg p.numSlots 0 AliasEnv.empty AliasEnv.empty p
   else p
+
+/-! ### The same without an operation taken apart where nothing is an alias
+
+While no register is an alias, a slot matters only when it copies `r10`. And a slot is read before it is written, so the program that is being
+written is the only one there is: a second reference would copy all slots at the first write. -/
+
+@[inline] private def loAt (p : PackedIrProg) (pc : Nat) : UInt64 := if 16 * pc + 16 ≤ p.slots.size then FastByteSlab.baReadU64LE p.slots (16 * pc) else 0
+@[inline] private def hiAt (p : PackedIrProg) (pc : Nat) : UInt64 := if 16 * pc + 16 ≤ p.slots.size then FastByteSlab.baReadU64LE p.slots (16 * pc + 8) else 0
+
+private theorem slot_words (p : PackedIrProg) (pc : Nat) : p.getSlot pc = IrOpView.decodeSlot (loAt p pc) (hiAt p pc) := by
+  unfold PackedIrProg.getSlot loAt hiAt
+  rw [PackedIrProg.getSlotRaw_eq_fast]
+  unfold PackedIrProg.getSlotRawFast
+  by_cases h : 16 * pc + 16 ≤ p.slots.size
+  · simp only [h, ↓reduceIte]
+  · simp only [h, ↓reduceIte]
+
+/-- The slot is `mov r, r10`. -/
+@[inline] private def copiesFrame (lo : UInt64) : Bool := IrOpView.byte0 lo == 2 && IrOpView.byte1 lo == 11 && IrOpView.byte3 lo == 10
+
+private theorem step_idle (ver : Version) (acs : Bool) (lo hi : UInt64) (h : copiesFrame lo = false) :
+    (stepAliasOp ver acs AliasEnv.empty (IrOpView.decodeSlot lo hi)).1 = none ∧
+    (stepAliasOp ver acs AliasEnv.empty (IrOpView.decodeSlot lo hi)).2.2 = AliasEnv.empty := by
+  have hk : ∀ d, AliasEnv.empty.kill d = AliasEnv.empty := fun d => by
+    unfold AliasEnv.kill
+    split
+    · rfl
+    · split <;> rfl
+  have hg : ∀ d, AliasEnv.empty.get? d = none := fun d => by
+    unfold AliasEnv.get?
+    have : (AliasEnv.empty.mask &&& AliasEnv.regBit10 d) = 0 := AliasEnv.u16_and_zero_left _
+    rw [this]; simp
+  have hf : ∀ b o, foldBaseOff AliasEnv.empty b o = none := fun b o => by
+    unfold foldBaseOff
+    split
+    · rfl
+    · rw [hg]
+  have hc : AliasEnv.empty.killCallerSaved = AliasEnv.empty := rfl
+  cases hop : IrOpView.decodeSlot lo hi with
+  | alu64Reg aop dst src =>
+    cases aop with
+    | mov =>
+      have hs : src ≠ 10 := by
+        intro e
+        subst e
+        unfold copiesFrame at h
+        unfold IrOpView.decodeSlot at hop
+        split at hop <;> first | cases hop | skip
+        rename_i ht
+        injection hop with h1 h2 h3
+        rw [ht, h3] at h
+        have : IrOpView.byte1 lo = 11 := by
+          revert h1
+          generalize IrOpView.byte1 lo = b
+          unfold aluOpOfU8
+          split <;> intro h1 <;> first | rfl | cases h1
+        rw [this] at h
+        exact absurd h (by decide)
+      unfold stepAliasOp
+      dsimp only
+      rw [beq_eq_false_iff_ne.mpr hs]
+      split
+      · exact ⟨rfl, rfl⟩
+      · exact ⟨rfl, rfl⟩
+    | _ => exact ⟨rfl, hk _⟩
+  | alu64Imm aop dst imm =>
+    cases aop with
+    | add | sub =>
+      unfold stepAliasOp
+      dsimp only
+      split
+      · exact ⟨rfl, rfl⟩
+      · exact ⟨rfl, rfl⟩
+    | _ => exact ⟨rfl, hk _⟩
+  | ldx w dst base off => unfold stepAliasOp; dsimp only; rw [hf]; exact ⟨rfl, hk _⟩
+  | stx w base src off => unfold stepAliasOp; dsimp only; rw [hf]; exact ⟨rfl, rfl⟩
+  | stImm w base off imm => unfold stepAliasOp; dsimp only; rw [hf]; exact ⟨rfl, rfl⟩
+  | callImm t => unfold stepAliasOp; dsimp only; split <;> exact ⟨rfl, rfl⟩
+  | alu32Imm | alu32Reg | endian | fastFrameLoad | fastWinLoad | lddw => exact ⟨rfl, hk _⟩
+  | _ => exact ⟨rfl, rfl⟩
+
+/-- `foldStackAliasLoop` on the one program `acc`. `idle`: both environments are empty. `one`: the second is. -/
+private def foldLoop (barr : BitSet) (hasCallReg : Bool) : Nat → Nat → Bool → Bool → AliasEnv → AliasEnv → PackedIrProg → PackedIrProg
+  | 0, _, _, _, _, _, acc => acc
+  | rem + 1, pc, idle, one, e0, e1, acc =>
+    let entry := !idle && isEntryBarrier acc barr hasCallReg pc
+    if (idle || (one && entry)) && !copiesFrame (loAt acc pc) then
+      foldLoop barr hasCallReg rem (pc + 1) true true AliasEnv.empty AliasEnv.empty acc
+    else
+      let (rew?, kind, outEnv) := stepAliasOp acc.version (!hasCallReg) (if entry then AliasEnv.empty else e0) (acc.getSlot pc)
+      let e0' := if kind == 1 then outEnv else e1
+      let e1' := if kind == 2 then outEnv else AliasEnv.empty
+      match rew? with
+      | some op' => foldLoop barr hasCallReg rem (pc + 1) false (kind != 2) e0' e1' (acc.setSlot pc op')
+      | none => foldLoop barr hasCallReg rem (pc + 1) false (kind != 2) e0' e1' acc
+
+private theorem entry_eq {q p : PackedIrProg} (h : ProgHeaderEq q p) (barr : BitSet) (hcr : Bool) (pc : Nat) :
+    isEntryBarrier q barr hcr pc = isEntryBarrier p barr hcr pc := by
+  unfold isEntryBarrier PackedIrProg.isLeader rawTextIsCallOpcode
+  rw [h.leaders_eq, h.rawText_eq]
+
+private theorem foldLoop_eq (p : PackedIrProg) (barr : BitSet) (hcr : Bool) :
+    ∀ rem pc idle one e0 e1 acc, ProgHeaderEq acc p → (∀ q, pc ≤ q → acc.getSlot q = p.getSlot q) →
+      (idle = true → e0 = AliasEnv.empty ∧ e1 = AliasEnv.empty) → (one = true → e1 = AliasEnv.empty) →
+      foldLoop barr hcr rem pc idle one e0 e1 acc = foldStackAliasLoop p barr hcr rem pc e0 e1 acc
+  | 0, _, _, _, _, _, _, _, _, _, _ => rfl
+  | rem + 1, pc, idle, one, e0, e1, acc, hh, hs, hi, ho => by
+    unfold foldLoop foldStackAliasLoop
+    dsimp only
+    rw [entry_eq hh]
+    split
+    · rename_i hc
+      simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hc
+      have hcur : (if isEntryBarrier p barr hcr pc = true then AliasEnv.empty else e0) = AliasEnv.empty := by
+        rcases hc.1 with h | h
+        · rw [(hi h).1]; split <;> rfl
+        · rw [ite_eq_left h.2.2]
+      have he1 : e1 = AliasEnv.empty := hc.1.elim (fun h => (hi h).2) fun h => ho h.1
+      obtain ⟨s1, s2⟩ := step_idle p.version (!hcr) (loAt acc pc) (hiAt acc pc) hc.2
+      rw [← slot_words, hs pc (Nat.le_refl _)] at s1 s2
+      rw [hcur, he1, s1, s2]
+      unfold nextAliasPair
+      simp only [ite_self]
+      exact foldLoop_eq p barr hcr rem (pc + 1) true true _ _ acc hh (fun q h => hs q (by omega)) (fun _ => ⟨rfl, rfl⟩) fun _ => rfl
+    · have hcur : (if (!idle && isEntryBarrier p barr hcr pc) = true then AliasEnv.empty else e0) =
+          (if isEntryBarrier p barr hcr pc = true then AliasEnv.empty else e0) := by
+        cases idle with
+        | false => rfl
+        | true => rw [(hi rfl).1]; simp
+      rw [hcur, hh.version_eq, hs pc (Nat.le_refl _)]
+      generalize hst : stepAliasOp p.version (!hcr) (if isEntryBarrier p barr hcr pc = true then AliasEnv.empty else e0) (p.getSlot pc) = st
+      obtain ⟨rew, kind, out⟩ := st
+      have ho' : (kind != 2) = true → (if (kind == 2) = true then out else AliasEnv.empty) = AliasEnv.empty := fun h =>
+        ite_eq_right (by simpa using h)
+      cases rew with
+      | none => exact foldLoop_eq p barr hcr rem (pc + 1) false _ _ _ acc hh (fun q h => hs q (by omega)) (fun h => by cases h) ho'
+      | some op' =>
+        exact foldLoop_eq p barr hcr rem (pc + 1) false _ _ _ _ (hh.setSlot pc op')
+          (fun q h => by rw [PackedIrProg.getSlot_setSlot_ne _ _ _ _ (by omega)]; exact hs q (by omega)) (fun h => by cases h) ho'
+
+/-- `scanBarriersLoop` by the slots' first words. -/
+private def scanBarriersW (p : PackedIrProg) : Nat → Nat → BitSet → Bool → Bool → BitSet × Bool × Bool
+  | 0, _, bs, hcr, hmac => (bs, hcr, hmac)
+  | rem + 1, q, bs, hcr, hmac =>
+    let lo := loAt p q
+    match IrOpView.byte0 lo with
+    | 0 | 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => scanBarriersW p rem (q + 1) bs hcr hmac
+    | 10 | 11 | 12 | 13 | 14 => scanBarriersW p rem (q + 1) (bs.set (jumpTargetPc q (Int16.ofUInt16 (IrOpView.half2 lo)))) hcr hmac
+    | 15 => scanBarriersW p rem (q + 1) (bs.set (IrOpView.word0 (hiAt p q)).toNat) hcr hmac
+    | 16 => scanBarriersW p rem (q + 1) (bs.set (q + 1)) hcr hmac
+    | 17 => scanBarriersW p rem (q + 1) (bs.set (q + 1)) true hmac
+    | 6 => scanBarriersW p rem (q + 1) (if p.getSlot (q + 1) == .empty then bs else bs.set (q + 2)) hcr hmac
+    | 28 => scanBarriersW p rem (q + 1) ((bs.set (jumpTargetPc (q + 1) (Int16.ofUInt16 (IrOpView.half2 lo)))).set (q + 2)) hcr hmac
+    | _ => scanBarriersW p rem (q + 1) bs hcr true
+
+private theorem scanBarriersW_eq (p : PackedIrProg) : ∀ rem q bs hcr hmac, scanBarriersLoop p rem q bs hcr hmac = scanBarriersW p rem q bs hcr hmac
+  | 0, _, _, _, _ => rfl
+  | rem + 1, q, bs, hcr, hmac => by
+    unfold scanBarriersLoop scanBarriersW
+    rw [slot_words p q]
+    generalize hiAt p q = hi
+    unfold IrOpView.decodeSlot
+    dsimp only
+    generalize IrOpView.byte0 (loAt p q) = tag
+    have ih := fun bs hcr hmac => scanBarriersW_eq p rem (q + 1) bs hcr hmac
+    symm
+    split <;> first
+      | exact (ih _ _ _).symm
+      | (split <;> first
+          | exact (ih _ _ _).symm
+          | contradiction
+          | (rename_i he; split at he <;> first | exact absurd rfl (by assumption) | cases he | contradiction)
+          | (rename_i hx; split at hx <;> first | exact absurd rfl (by assumption) | exact (hx _ _ _ _ _ _ _ _ _ _ rfl).elim | contradiction))
+
+def runStackAliasFoldFast (p : PackedIrProg) : PackedIrProg :=
+  if p.slots.size == 16 * p.numSlots then
+    let (barr, hasCallReg, hasMacro) := scanBarriersW p p.numSlots 0 (((BitSet.empty p.numSlots).set 0).set p.entryPc) false false
+    if hasMacro then p else foldLoop barr hasCallReg p.numSlots 0 true true AliasEnv.empty AliasEnv.empty p
+  else p
+
+@[csimp] theorem runStackAliasFold_eq_fast : @runStackAliasFold = @runStackAliasFoldFast := by
+  funext p
+  unfold runStackAliasFold runStackAliasFoldFast buildBarriers
+  rw [scanBarriersW_eq]
+  split
+  · dsimp only
+    split
+    · rfl
+    · exact (foldLoop_eq p _ _ _ _ _ _ _ _ p (ProgHeaderEq.refl p) (fun _ _ => rfl) (fun _ => ⟨rfl, rfl⟩) fun _ => rfl).symm
+  · rfl
+
+#trjitt_verify_axioms runStackAliasFold_eq_fast
 
 /-! ## 4. Per-Slot Relation, Header, `OperandWf`, `FrameOpOk`, & `Fresh` Preservation -/
 

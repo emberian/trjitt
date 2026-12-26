@@ -772,7 +772,7 @@ private theorem appendRun_go_eq (ir : PackedIrProg) (endPc maxCu : Nat) :
 
 /-- Only an indirect entry may read pre-optimization text. Invalid entries
     (including the second half of LDDW) share a single trap instruction. -/
-@[specialize mid] def addMidEntriesBy (pool : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) :
+@[inline] def addMidEntriesBy (pool : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) :
     ColdPool × UInt32 × Array UInt32 :=
   let (p, empty) := pool.intern (packColdWord coldOpcEmpty 0 0 0 0) none
   let isEmpty (pc : Nat) := pc < ir.numSlots && ir.getSlot pc == .empty
@@ -781,7 +781,7 @@ private theorem appendRun_go_eq (ir : PackedIrProg) (endPc maxCu : Nat) :
   -- Each 12-byte cache entry stores the full raw word and its dictionary
   -- index. A zero key means unused. Collisions only cause another decode.
   let buckets := (ir.numSlots / 4 + 1).toUInt64
-  let rec go (pc fuel : Nat) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray) :
+  let rec @[specialize] go (pc fuel : Nat) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray) :
       ColdPool × Array UInt32 :=
     match fuel with
     | 0 => (p, offs)

@@ -142,6 +142,7 @@ structure Acc where
   joins  : Nat
   /-- Targets of the indirect calls the prefix followed. -/
   targets : Array Nat := #[]
+  targetSet : Std.HashSet Nat := {}
   /-- Paths that end at a system call that stops the program, or at a division by zero. -/
   stops  : Nat := 0
   /-- Paths that end in a state a recorded loop head covers. -/
@@ -149,6 +150,7 @@ structure Acc where
   use    : SysUse := {}
   /-- Functions whose calls were taken in one step (`SlotSpec.sumUp`). -/
   whole  : Array Nat := #[]
+  wholeSet : Std.HashSet Nat := {}
   heads  : Heads
   deriving Inhabited
 
@@ -157,7 +159,8 @@ structure Acc where
   match op with
   | .callReg r =>
     let tgt := callxTarget B (t.getReg r)
-    if acc.targets.contains tgt then acc else { acc with targets := acc.targets.push tgt }
+    if acc.targetSet.contains tgt then acc
+    else { acc with targets := acc.targets.push tgt, targetSet := acc.targetSet.insert tgt }
   | .callSyscall h => { acc with use := acc.use.note B.cfg h t T }
   | _ => acc
 
@@ -191,9 +194,10 @@ def exploreStep (M : SysModel) (B : PackedIrProg) (C : CallTable M.stops B) (x :
       | none =>
         match C.step t T with
         | some (f, y, z) =>
+          let acc := if acc.wholeSet.contains f then acc
+            else { acc with whole := acc.whole.push f, wholeSet := acc.wholeSet.insert f }
           .ok (match z with | none => .one y | some x => .two y x,
-            { acc with path := acc.path.set pc, budget := acc.budget - 1, steps := acc.steps + 1, heads := acc.heads.behind (pc + 1) z,
-                       whole := if acc.whole.contains f then acc.whole else acc.whole.push f })
+            { acc with path := acc.path.set pc, budget := acc.budget - 1, steps := acc.steps + 1, heads := acc.heads.behind (pc + 1) z })
         | none =>
         if trapsAt op t T then .ok (.done, { acc with path := acc.path.set pc, stops := acc.stops + 1 }) else
         let o := branchOutcome op t
@@ -630,18 +634,45 @@ theorem resumeBase_run (P : PackedIrProg) (pc : Nat)
       (fun a b h => by subst h; exact stepOutcomeRel_eq_refl _) fuel st rfl
   exact OutcomeObsEq.trans h1 (DirectEntries.run_eq P sys _ hag fuel st)
 
-/-- Length, end state and end marks of the longest clean template run of at most `fuel` steps
-    that ends with an empty call stack. -/
-def cleanTrace (M : SysModel) (P : PackedIrProg) :
-    Nat → VmState → Marks → Nat → (Nat × VmState × Marks) → (Nat × VmState × Marks)
+/-- At each empty call stack remember the latest clean prefix. The resume
+search needs just its length. Callers that want a snapshot can keep it as well. -/
+@[specialize] private def cleanTraceWith {α : Type} (save : Nat → VmState → Marks → α)
+    (M : SysModel) (P : PackedIrProg) : Nat → VmState → Marks → Nat → α → α
   | 0, _, _, _, best => best
   | fuel + 1, t, T, k, best =>
-    if t.pc < P.numSlots ∧ cleanStep P (P.getSlot t.pc) t T = true then
-      match cstepOp M P (P.getSlot t.pc) t T with
+    let op := P.getSlot t.pc
+    if t.pc < P.numSlots ∧ cleanStep P op t T = true then
+      match cstepOp M P op t T with
       | none => best
       | some (t', T') =>
-        cleanTrace M P fuel t' T' (k + 1) (if t'.frames.isEmpty then (k + 1, t', T') else best)
+        cleanTraceWith save M P fuel t' T' (k + 1) (if t'.frames.isEmpty then save (k + 1) t' T' else best)
     else best
+
+/-- Length, end state and end marks of the longest clean template run of at most
+    `fuel` steps that ends with an empty call stack. -/
+def cleanTrace (M : SysModel) (P : PackedIrProg) :=
+  cleanTraceWith (fun k t T => (k, t, T)) M P
+
+/-- Keeping an earlier state alive here would force the next step to copy its arrays. -/
+def cleanTraceLen (M : SysModel) (P : PackedIrProg) :=
+  cleanTraceWith (fun k _ _ => k) M P
+
+theorem cleanTraceLen_eq (M : SysModel) (P : PackedIrProg) (fuel : Nat) (t : VmState) (T : Marks)
+    (k : Nat) (best : Nat × VmState × Marks) :
+    cleanTraceLen M P fuel t T k best.1 = (cleanTrace M P fuel t T k best).1 := by
+  unfold cleanTraceLen cleanTrace
+  induction fuel generalizing t T k best with
+  | zero => rfl
+  | succ fuel ih =>
+    rw [cleanTraceWith, cleanTraceWith]
+    dsimp only
+    split
+    · split
+      · rfl
+      · split
+        · exact ih _ _ _ (k + 1, _, _)
+        · exact ih _ _ _ best
+    · rfl
 
 /-- A snapshot-resume specialization: skip `steps` clean prefix steps, enter the residual
     `spec.prog` in `state` (with the call's own input and compute budget, see `resumeState`). -/
@@ -658,7 +689,7 @@ def resumeEnv (env : SlotEnv) (tj : VmState) (Tj : Marks) : SlotEnv :=
   { env with template := tj, marks := Tj }
 
 def specializeResume (M : SysModel) (env : SlotEnv) (P : PackedIrProg) : ResumeSpec :=
-  let (j, _, _) := cleanTrace M P env.maxSteps env.template env.marks 0 (0, env.template, env.marks)
+  let j := cleanTraceLen M P env.maxSteps env.template env.marks 0 0
   match cleanRun M P j env.template env.marks with
   | none => ⟨false, 0, env.template, env.marks, default⟩
   | some (tj, Tj) =>
@@ -722,8 +753,7 @@ theorem specializeResume_sound (M : SysModel) (env : SlotEnv) (P : PackedIrProg)
       (packedSemantics.runFuel P sys ((specializeResume M env P).steps + n) st) := by
   revert hok hcu hland
   unfold specializeResume
-  generalize cleanTrace M P env.maxSteps env.template env.marks 0 (0, env.template, env.marks) = tr
-  obtain ⟨j, tb, Tb⟩ := tr
+  generalize cleanTraceLen M P env.maxSteps env.template env.marks 0 0 = j
   dsimp only
   cases hrun : cleanRun M P j env.template env.marks with
   | none => intro hok; exact absurd hok (by simp)

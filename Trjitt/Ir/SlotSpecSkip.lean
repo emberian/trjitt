@@ -154,32 +154,49 @@ def skipLog (c : SyscallCfg) (t : VmState) (T : Marks) (S : Prov) : Option (UInt
     | none => none
   else none
 
+/-- An empty slice does not translate either pointer. For a nonempty one, record
+the write location and the source of each byte (unknown for a fill). -/
+private def memWrite (c : SyscallCfg) (t : VmState) (S : Prov) (copy : Bool) :
+    Option (Bool × (Unit → Prov)) :=
+  let n := t.getReg 3
+  if n == 0 then some (true, fun _ => S)
+  else
+    (locateWrite c.vm t.mem (t.getReg 1) n).bind fun (d, od) =>
+      let writable := (d.region t.mem).writable
+      if copy then
+        (locRAll c.vm t.mem (t.getReg 2) n).bind fun (rs, os) =>
+          let a := S.loc rs
+          some (writable, fun _ => S.putDst t.mem d od n.toNat fun k => a.getD (os + k) 0)
+      else
+        some (writable, fun _ => S.putDst t.mem d od n.toNat fun _ => 0)
+
 /-- `sol_memcpy_` and `sol_memmove_`. -/
 def skipCopy (c : SyscallCfg) (h : UInt32) (t : VmState) (T : Marks) (S : Prov) : Option (UInt64 × Prov) :=
-  if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ (h = SYS_SOL_MEMCPY → absDiffU64 (t.getReg 1) (t.getReg 2) ≥ t.getReg 3) ∧ (t.getReg 3 == 0) = false then
-    match locRAll c.vm t.mem (t.getReg 2) (t.getReg 3), locateWrite c.vm t.mem (t.getReg 1) (t.getReg 3) with
-    | some (rs, os), some (d, od) =>
-      if (d.region t.mem).writable then
-        let a := S.loc rs
-        some (memOpCuCost (t.getReg 3), (S.putDst t.mem d od (t.getReg 3).toNat fun k => a.getD (os + k) 0).setReg 0 #[])
-      else none
-    | _, _ => none
+  if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ 11 ≤ t.regs.size ∧
+      (h = SYS_SOL_MEMCPY → absDiffU64 (t.getReg 1) (t.getReg 2) ≥ t.getReg 3) then
+    match memWrite c t S true with
+    | some (ok, put) => if ok then some (memOpCuCost (t.getReg 3), (put ()).setReg 0 #[]) else none
+    | none => none
   else none
 
 /-- `sol_memset_`. -/
 def skipSet (c : SyscallCfg) (t : VmState) (T : Marks) (S : Prov) : Option (UInt64 × Prov) :=
-  if T.reg 1 = false ∧ T.reg 3 = false ∧ (t.getReg 3 == 0) = false then
-    match locateWrite c.vm t.mem (t.getReg 1) (t.getReg 3) with
-    | some (d, od) => if (d.region t.mem).writable then some (memOpCuCost (t.getReg 3), (S.putDst t.mem d od (t.getReg 3).toNat fun _ => 0).setReg 0 #[]) else none
+  if T.reg 1 = false ∧ T.reg 3 = false ∧ 11 ≤ t.regs.size then
+    match memWrite c t S false with
+    | some (ok, put) => if ok then some (memOpCuCost (t.getReg 3), (put ()).setReg 0 #[]) else none
     | none => none
   else none
 
-/-- `sol_memcmp_`. -/
+/-- `sol_memcmp_` writes four bytes even when both input slices are empty. -/
 def skipCmp (c : SyscallCfg) (t : VmState) (T : Marks) (S : Prov) : Option (UInt64 × Prov) :=
-  if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ T.reg 4 = false ∧ (t.getReg 3 == 0) = false ∧ hostAligned c t.mem (t.getReg 4) 4 4 = true then
-    match locRAll c.vm t.mem (t.getReg 1) (t.getReg 3), locRAll c.vm t.mem (t.getReg 2) (t.getReg 3), writeSpot c.vm t.mem (t.getReg 4) 4 with
-    | some _, some _, some (d, od) => some (memOpCuCost (t.getReg 3), (S.putDst t.mem d od 4 fun _ => 0).setReg 0 #[])
-    | _, _, _ => none
+  if T.reg 1 = false ∧ T.reg 2 = false ∧ T.reg 3 = false ∧ T.reg 4 = false ∧
+      ((t.getReg 3 == 0) || ((locRAll c.vm t.mem (t.getReg 1) (t.getReg 3)).isSome &&
+        (locRAll c.vm t.mem (t.getReg 2) (t.getReg 3)).isSome)) = true ∧ hostAligned c t.mem (t.getReg 4) 4 4 = true then
+    match writeSpot c.vm t.mem (t.getReg 4) 4 with
+    | some (d, od) =>
+      let src := if t.getReg 3 == 0 then 1 else 0
+      some (memOpCuCost (t.getReg 3), (S.putDst t.mem d od 4 fun _ => src).setReg 0 #[])
+    | none => none
   else none
 
 /-- What the typed getters charge. -/
@@ -309,25 +326,48 @@ theorem skips_of_all {h : UInt32} {S1 : Prov} (hsz : 11 ≤ s.regs.size) (cu : I
   ⟨_, hrun, (hc.congr (s' := { s with cu := cu, mem := s.mem.setSlice d da }) rfl rfl rfl).setReg hsz (r := 0) (by decide) RegOk.none,
    hcu, quiet_slice_all hd _ _ hdasz _⟩
 
+/-- Empty copies and fills still pay the memory syscall charge and return zero. -/
+private theorem skip_empty {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE ∨ h = SYS_SOL_MEMSET)
+    (hsz : 11 ≤ s.regs.size) (hc : Copy S I s) (hz : s.getReg 3 = 0) :
+    Skips c h I s (memOpCuCost 0) (S.setReg 0 #[]) := by
+  intro hcu
+  obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
+  refine ⟨({ s with cu := cu } : VmState).setReg 0 0, ?_,
+    (hc.congr (s' := { s with cu := cu }) rfl rfl rfl).setReg hsz (r := 0) (by decide) RegOk.none,
+    hcu2, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+  rcases hh with rfl | rfl | rfl <;> rw [slotHandler_builtin (by decide)] <;>
+    unfold solanaBuiltinSyscallHandler <;> dsimp only <;>
+    simp (config := { decide := true }) only [hz, hcu1, resolveReadSlice, blitGuestSliceFrom, fillGuestSlice,
+      decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+
 theorem skipCopy_sound {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEMMOVE) (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCopy c h t T S = some (k, S')) :
     Skips c h I s k S' := by
   intro hcu
-  have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   unfold skipCopy at hk
   split at hk
   rotate_left
   · cases hk
   rename_i hg
-  obtain ⟨g1, g2, g3, g4, g5⟩ := hg
+  obtain ⟨g1, g2, g3, sz, g4⟩ := hg
+  have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact sz
   split at hk
   rotate_left
   · cases hk
-  rename_i rs os d od hr hw
+  rename_i ok put hp
   split at hk
   rotate_left
   · cases hk
   rename_i hwr
   cases hk
+  by_cases hz : t.getReg 3 = 0
+  · simp only [memWrite, hz, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hp
+    rw [hz] at hcu ⊢
+    rw [← hp.2]
+    exact skip_empty (hh.imp_right Or.inl) hsz hc ((hrel.regs.vals 3 g3).trans hz) hcu
+  have g5 : (t.getReg 3 == 0) = false := by simpa using hz
+  simp only [memWrite, g5, Bool.false_eq_true, ↓reduceIte, Option.bind_eq_some_iff, Option.pure_def] at hp
+  obtain ⟨⟨d, od⟩, hw, ⟨rs, os⟩, hr, he⟩ := hp
+  cases he
   have e1 : s.getReg 1 = t.getReg 1 := hrel.regs.vals 1 g1
   have e2 : s.getReg 2 = t.getReg 2 := hrel.regs.vals 2 g2
   have e3 : s.getReg 3 = t.getReg 3 := hrel.regs.vals 3 g3
@@ -371,22 +411,31 @@ theorem skipCopy_sound {h : UInt32} (hh : h = SYS_SOL_MEMCPY ∨ h = SYS_SOL_MEM
 
 theorem skipSet_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipSet c t T S = some (k, S')) : Skips c SYS_SOL_MEMSET I s k S' := by
   intro hcu
-  have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact hrel.regs.wf
   unfold skipSet at hk
   split at hk
   rotate_left
   · cases hk
   rename_i hg
-  obtain ⟨g1, g3, g5⟩ := hg
+  obtain ⟨g1, g3, sz⟩ := hg
+  have hsz : 11 ≤ s.regs.size := by rw [hrel.regs.size]; exact sz
   split at hk
   rotate_left
   · cases hk
-  rename_i d od hw
+  rename_i ok put hp
   split at hk
   rotate_left
   · cases hk
   rename_i hwr
   cases hk
+  by_cases hz : t.getReg 3 = 0
+  · simp only [memWrite, hz, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hp
+    rw [hz] at hcu ⊢
+    rw [← hp.2]
+    exact skip_empty (.inr (.inr rfl)) hsz hc ((hrel.regs.vals 3 g3).trans hz) hcu
+  have g5 : (t.getReg 3 == 0) = false := by simpa using hz
+  simp only [memWrite, g5, Bool.false_eq_true, ↓reduceIte, Option.bind_eq_some_iff, Option.pure_def] at hp
+  obtain ⟨⟨d, od⟩, hw, he⟩ := hp
+  cases he
   have e1 : s.getReg 1 = t.getReg 1 := hrel.regs.vals 1 g1
   have e3 : s.getReg 3 = t.getReg 3 := hrel.regs.vals 3 g3
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
@@ -415,17 +464,26 @@ theorem skipSet_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipSet c
     (hc.fillAll hdS htsz od (t.getReg 3).toNat (s.getReg 2).toUInt8)
 
 /-- A write of known length: where it lands, and that the bytes there lose their sources. -/
-theorem write_spot_all {S : Prov} {T : Marks} {a t : GuestMem} (hm : MemRel T a t)
+theorem write_spot_src {S : Prov} {T : Marks} {a t : GuestMem} (hm : MemRel T a t)
     {vaddr : UInt64} {n : Nat} {d : SliceDst} {od : Nat} (hw : writeSpot c.vm t vaddr n = some (d, od))
     {s : VmState} (hs : s.mem = a) (hc : Copy S I s) (bs : ByteArray) (hbs : bs.size = n) :
+    ∀ f : Nat → Nat, (∀ j, j < n → SrcOk I (f j) (bs.get! j)) →
     d.Valid a ∧ writeGuestSlice c.vm a vaddr bs = some (a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n)) ∧
-      Copy (S.putDst t d od n fun _ => 0) I { s with mem := a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n) } := by
+      Copy (S.putDst t d od n f) I { s with mem := a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n) } := by
+  intro f hf
   subst hs
   obtain ⟨hd, hb, H⟩ := writeSpot_spec hm hw
   have hdA : d.Valid s.mem := hd.of_memRel hm
   have htsz : ∀ i, d = .ext i → (t.extRegions[i]!).data.size = (s.mem.extRegions[i]!).data.size := fun i he => by
     subst he; exact (hm.ext i hd).size.symm
-  exact ⟨hdA, H bs hbs, hc.blitAll hdA htsz (by omega) (by rw [(hm.dstRel_all d hd).size]; exact hb) fun _ _ => SrcOk.none⟩
+  exact ⟨hdA, H bs hbs, hc.blitAll hdA htsz (by omega) (by rw [(hm.dstRel_all d hd).size]; exact hb) fun j hj => by simpa using hf j hj⟩
+
+theorem write_spot_all {S : Prov} {T : Marks} {a t : GuestMem} (hm : MemRel T a t)
+    {vaddr : UInt64} {n : Nat} {d : SliceDst} {od : Nat} (hw : writeSpot c.vm t vaddr n = some (d, od))
+    {s : VmState} (hs : s.mem = a) (hc : Copy S I s) (bs : ByteArray) (hbs : bs.size = n) :
+    d.Valid a ∧ writeGuestSlice c.vm a vaddr bs = some (a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n)) ∧
+      Copy (S.putDst t d od n fun _ => 0) I { s with mem := a.setSlice d (blitBytesSlice (d.region a).data od bs 0 n) } :=
+  write_spot_src hm hw hs hc bs hbs _ fun _ _ => SrcOk.none
 
 theorem skipCmp_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCmp c t T S = some (k, S')) : Skips c SYS_SOL_MEMCMP I s k S' := by
   intro hcu
@@ -439,19 +497,38 @@ theorem skipCmp_sound (hrel : PrefixRel T s t) (hc : Copy S I s) (hk : skipCmp c
   split at hk
   rotate_left
   · cases hk
-  rename_i p1 p2 d od hr1 hr2 hw
+  rename_i d od hw
+  dsimp only at hk
   cases hk
   have e1 : s.getReg 1 = t.getReg 1 := hrel.regs.vals 1 g1
   have e2 : s.getReg 2 = t.getReg 2 := hrel.regs.vals 2 g2
   have e3 : s.getReg 3 = t.getReg 3 := hrel.regs.vals 3 g3
   have e4 : s.getReg 4 = t.getReg 4 := hrel.regs.vals 4 g4
   obtain ⟨cu, hcu1, hcu2⟩ := consumeCu_ok s _ hcu
-  have res : ∀ v p, locRAll c.vm t.mem v (t.getReg 3) = some p → resolveReadSlice c.vm s.mem v (t.getReg 3) = some ((getLoc s.mem p.1).data, p.2) := fun v p hp => by
-    rw [resolveReadSlice_eq_all c.vm s.mem _ _ g5, hrel.mem.locRAll_eq, hp]; rfl
-  have r1 := res _ _ hr1
-  have r2 := res _ _ hr2
-  obtain ⟨hd, hwr, hcp⟩ := write_spot_all hrel.mem hw rfl hc
-    (le32Bytes (compareBytesDiffAt (getLoc s.mem p1.1).data p1.2 (getLoc s.mem p2.1).data p2.2 (t.getReg 3).toNat).toUInt32) rfl
+  have res : ∃ b1 o1 b2 o2,
+      resolveReadSlice c.vm s.mem (t.getReg 1) (t.getReg 3) = some (b1, o1) ∧
+      resolveReadSlice c.vm s.mem (t.getReg 2) (t.getReg 3) = some (b2, o2) := by
+    by_cases hz : (t.getReg 3 == 0) = true
+    · exact ⟨.empty, 0, .empty, 0, by simp [resolveReadSlice, hz]⟩
+    have hn := Bool.eq_false_iff.mpr hz
+    simp only [hn, Bool.false_or, Bool.and_eq_true, Option.isSome_iff_exists] at g5
+    obtain ⟨⟨p1, hr1⟩, ⟨p2, hr2⟩⟩ := g5
+    simp only [resolveReadSlice_eq_all _ _ _ _ hn, hrel.mem.locRAll_eq, hr1, hr2, Option.map_some]
+    exact ⟨_, _, _, _, rfl, rfl⟩
+  obtain ⟨b1, o1, b2, o2, r1, r2⟩ := res
+  obtain ⟨hd, hwr, hcp⟩ := write_spot_src hrel.mem hw rfl hc
+    (le32Bytes (compareBytesDiffAt b1 o1 b2 o2 (t.getReg 3).toNat).toUInt32) rfl
+    (fun _ => if t.getReg 3 == 0 then 1 else 0) (by
+      intro j hj
+      split
+      · rename_i hz
+        rw [beq_iff_eq.mp hz]
+        have hj : j < 4 := hj
+        have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+        rw [show compareBytesDiffAt b1 o1 b2 o2 (UInt64.toNat 0) = 0 from rfl]
+        refine .inr (.inl ⟨by decide, by decide, ?_⟩)
+        rcases this with rfl | rfl | rfl | rfl <;> decide
+      · exact SrcOk.none)
   have g6 : hostAligned c s.mem (t.getReg 4) 4 4 = true := by rw [hrel.mem.hostAligned_eq]; exact g6
   refine skips_of_all hsz cu d hd _ (blitBytesSlice_size _ _ _ _ _) ?_ hcu2 hcp
   have h1 : (SYS_SOL_MEMCMP == SYS_ABORT) = false := by decide

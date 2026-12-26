@@ -16,24 +16,31 @@ open Trjitt.Decompile.FissionCert (byteOf)
 
 /-! ## 1. How far a phase goes -/
 
+/-- Extra conditions for a step of the marked evaluator to be skippable.
+Keep these separate so the own run can use the very same evaluator result for
+the scan, the next marks and the record of refused steps. -/
+private def scanAllows (c : SyscallCfg) (allow : UInt32 → Bool) (B : PackedIrProg)
+    (op : IrOpView) (t : VmState) (T : Marks) : Bool :=
+  match op with
+  | .callSyscall h =>
+    if !allow h || isCpiHash h || stopsRun h then false
+    else if h == SYS_SOL_MEMCPY || h == SYS_SOL_MEMMOVE then !(T.reg 1 || T.reg 2 || T.reg 3)
+    else if h == SYS_SOL_MEMSET then !(T.reg 1 || T.reg 3)
+    else if h == SYS_SOL_LOG then
+      !T.reg 1 && !T.reg 2 && (readKnown c.vm t.mem T (t.getReg 1) (t.getReg 2)).isSome
+    else if h == SYS_SOL_MEMCMP then
+      !(T.reg 1 || T.reg 2 || T.reg 3 || T.reg 4) &&
+        (readKnown c.vm t.mem T (t.getReg 1) (t.getReg 3)).isSome &&
+        (readKnown c.vm t.mem T (t.getReg 2) (t.getReg 3)).isSome
+    else if h == SYS_SOL_CREATE_PROGRAM_ADDRESS || h == SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then
+      !T.reg 4 && (pdaKnown c.vm { t with pc := t.pc + 1 } T (if h == SYS_SOL_CREATE_PROGRAM_ADDRESS then 16 else 15)).isSome
+    else isTypedGetter h
+  | _ => t.pc < B.numSlots && !mayStop T op
+
 /-- A step of the scan: what `skipStep` allows, as far as the marks tell. -/
 def scanStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (B : PackedIrProg) (t : VmState) (T : Marks) : Option (VmState × Marks) :=
-  match B.getSlot t.pc with
-  | .callSyscall h =>
-    if !allow h || isCpiHash h || stopsRun h then none
-    else if h == SYS_SOL_MEMCPY || h == SYS_SOL_MEMMOVE then
-      if T.reg 1 || T.reg 2 || T.reg 3 || t.getReg 3 == 0 then none else M h { t with pc := t.pc + 1 } T
-    else if h == SYS_SOL_MEMSET then if T.reg 1 || T.reg 3 || t.getReg 3 == 0 then none else M h { t with pc := t.pc + 1 } T
-    else if h == SYS_SOL_LOG then
-      if T.reg 1 || T.reg 2 || (readKnown c.vm t.mem T (t.getReg 1) (t.getReg 2)).isNone then none else M h { t with pc := t.pc + 1 } T
-    else if h == SYS_SOL_MEMCMP then
-      if T.reg 1 || T.reg 2 || T.reg 3 || T.reg 4 || (readKnown c.vm t.mem T (t.getReg 1) (t.getReg 3)).isNone || (readKnown c.vm t.mem T (t.getReg 2) (t.getReg 3)).isNone then none
-      else M h { t with pc := t.pc + 1 } T
-    else if h == SYS_SOL_CREATE_PROGRAM_ADDRESS || h == SYS_SOL_TRY_FIND_PROGRAM_ADDRESS then
-      if T.reg 4 || (pdaKnown c.vm { t with pc := t.pc + 1 } T (if h == SYS_SOL_CREATE_PROGRAM_ADDRESS then 16 else 15)).isNone then none else M h { t with pc := t.pc + 1 } T
-    else if isTypedGetter h then M h { t with pc := t.pc + 1 } T
-    else none
-  | op => if t.pc < B.numSlots && !mayStop T op then cstepOp M B op t T else none
+  let op := B.getSlot t.pc
+  if scanAllows c allow B op t T then cstepOp M B op t T else none
 
 /-- Steps from `t` until something depends on a per-call value or the function returns; the last place at the call depth `d` of the start. -/
 def reach (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (B : PackedIrProg) (d : Nat) : Nat → Nat → VmState → Marks → Array Nat → Array Nat
@@ -41,7 +48,8 @@ def reach (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (B : PackedI
   | n + 1, i, t, T, out =>
     let op := B.getSlot t.pc
     if t.frames.size == d && (match op with | .exit => true | _ => false) then out else
-    match scanStep c allow M B t T with
+    if !scanAllows c allow B op t T then out else
+    match cstepOp M B op t T with
     | none => out
     | some (t, T) =>
       let bad := match op with
@@ -85,16 +93,17 @@ def regionActs (cfg : AgaveConfig) (l : Layout) (rid : MemRegionId) (base : Nat)
   let mut out := #[]
   -- copies are written up to here
   let mut done := 0
-  let mut q := 0
-  while q < n / 8 do
-    let i := 8 * q
-    q := q + 1
-    if readU64LE k0 i == 0 && readU64LE k1 i == 0 && readU64LE d0 i == readU64LE d1 i then continue
-    let ks := (Array.range 8).map fun j => kind (i + j)
+  let mut next := 0
+  while next < n do
+    let i := next
+    let chunk := min 8 (n - i)
+    next := i + chunk
+    if chunk == 8 && readU64LE k0 i == 0 && readU64LE k1 i == 0 && readU64LE d0 i == readU64LE d1 i then continue
+    let ks := (Array.range chunk).map fun j => kind (i + j)
     if !ks.any fun k => k == 1 || k == 2 then continue
     let val (j w : Nat) : UInt64 := (List.range w).foldl (init := 0) fun v b => v ||| (((known (i + j + b)).getD 0).toUInt64 <<< (8 * b).toUInt64)
     let a := addrOf cfg m1 rid i
-    if ks.all (· < 2) then
+    if chunk == 8 && ks.all (· < 2) then
       let v := val 0 8
       if sext32To64 (Int32.ofUInt32 v.toUInt32) == v then out := out.push (.imm .b8 a v)
       else
@@ -102,18 +111,18 @@ def regionActs (cfg : AgaveConfig) (l : Layout) (rid : MemRegionId) (base : Nat)
         if ks.any (· == 1) (start := 4) then out := out.push (.imm .b4 (a + 4) (v >>> 32))
     else
       let mut j := 0
-      while j < 8 do
+      while j < chunk do
         if ks[j]! == 1 then
           let mut w := 1
           for x in [4, 2] do
-            if w == 1 && j % x == 0 && (List.range x).all fun b => ks[j + b]! < 2 then w := x
+            if w == 1 && j + x ≤ chunk && j % x == 0 && (List.range x).all fun b => ks[j + b]! < 2 then w := x
           out := out.push (.imm (widthOf w) (a + j.toUInt64) (val j w)); j := j + w
         else j := j + 1
       if ks.any (· == 2) then
         -- copies: runs of sources that follow each other, from any byte on
         j := if i < done then done - i else 0
-        while j < 8 do
-          if kind (i + j) == 2 then
+        while j < chunk do
+          if ks[j]! == 2 then
             let x := src.getD (i + j) 0
             if x < 257 then return none
             let mut run := 1
@@ -265,6 +274,19 @@ def stubOps (cfg : AgaveConfig) (t0 : VmState) (T0 : Marks) (a : Trail) : Except
 
 /-! ## 3. Writing it down -/
 
+/-- Search for two adjacent unused slots. Skip a whole byte of the
+bitmaps at a time over copied code and over previously written stubs. -/
+private def seekStub (p : Pen) (count start : Nat) : Option Nat := Id.run do
+  let capacity := min p.R.numSlots (min p.free.numBits p.used.numBits)
+  let stop := min (start + count) (capacity - 1)
+  let mut i := start
+  while i < stop do
+    let b := i / 8
+    if (p.free.bytes.get! b &&& ~~~p.used.bytes.get! b) == 0 then i := 8 * (b + 1)
+    else if p.good i then return some i
+    else i := i + 1
+  return none
+
 /-- Jump from the pen to `to`, in hops if it is far. -/
 def hops : Nat → Pen → Nat → Option Pen
   | 0, _, _ => none
@@ -273,7 +295,7 @@ def hops : Nat → Pen → Nat → Option Pen
     | some q => some q
     | none =>
       let mid := if to > p.pos then p.pos + 16000 else p.pos - 31000
-      (p.seek 16000 mid).bind fun q => (p.jump q).bind fun p => hops n { p with pos := q } to
+      (seekStub p 16000 mid).bind fun q => (p.jump q).bind fun p => hops n { p with pos := q } to
 
 /-- How many jumps `hops` takes from `pos`. -/
 def hopLen (p : Pen) (to : Nat) : Nat → Nat → Option Nat
@@ -281,16 +303,22 @@ def hopLen (p : Pen) (to : Nat) : Nat → Nat → Option Nat
   | n + 1, pos =>
     let off : Int := (to : Int) - (pos + 1)
     if -32768 ≤ off && off < 32768 then some 1
-    else (p.seek 16000 (if to > pos then pos + 16000 else pos - 31000)).bind fun q => (hopLen p to n q).map (· + 1)
+    else (seekStub p 16000 (if to > pos then pos + 16000 else pos - 31000)).bind fun q => (hopLen p to n q).map (· + 1)
 
 /-- No-ops of one unit until the stub that began at the count `n0` has taken `k` units, the way to `to` included. -/
 def pay (to k n0 : Nat) : Nat → Pen → Option Pen
   | 0, _ => none
   | n + 1, p =>
-    match hopLen p to 7 p.pos with
+    let spent := p.n - n0 + 1
+    -- At most seven jumps can be left. Away from the end and from a
+    -- possible landing gap, the next instruction is a nop regardless of
+    -- the distance back. Do not search the same 16000 slots at every nop.
+    if spent + 7 < k && spent % 12000 + 7 < 11999 then
+      (p.write (.nop 1)).bind (pay to k n0 n)
+    else match hopLen p to 7 p.pos with
     | none => none
     | some h =>
-      let used := p.n - n0 + 1 + h
+      let used := spent + h
       if used = k then some p else if used > k then none
       -- a long row leaves two slots free now and then, for the jump back to land on
       else if used % 12000 == 11999 && p.good (p.pos + 3) then (p.jump (p.pos + 3)).bind fun q => pay to k n0 n { q with pos := p.pos + 3 }
@@ -302,7 +330,7 @@ def writeStub (p : Pen) (pc to k : Nat) (ops : Array IrOpView) : Option (Pen × 
   if k > 60000 then none
   let n0 := p.n
   -- the stubs of a copy lie behind it, as far away as a jump goes
-  let at' ← p.seek 32500 (pc + 1)
+  let at' ← seekStub p 32500 (pc + 1)
   let q := { p with pos := at' }
   let entry := q.pos
   let q ← q.writes ops
@@ -324,6 +352,9 @@ structure Own where
   dead  : Array Bool := #[]
   /-- Compute units, without those of invocations. -/
   cost  : Array Nat := #[]
+  /-- Bytes written before the first stop, for estimating reentry code. -/
+  writes : Nat := 0
+  stopped : Bool := false
 
 def markRange (T : Marks) (m : GuestMem) (a n : UInt64) : Marks :=
   let go (r : MemRegion) (mk : ByteArray) : ByteArray :=
@@ -343,21 +374,34 @@ def ownRun (host : SyscallHandler) (c : SyscallCfg) (allow : UInt32 → Bool) (M
         | .alu64Reg .mov _ _ => false
         | .alu64Imm _ x _ | .alu64Reg _ x _ | .alu32Imm _ x _ | .alu32Reg _ x _ | .endian _ x => T.reg x
         | _ => false
-      let easy := (scanStep c allow M B s T).isSome && !comp
-      let T' := match forkOff T op with
-        | some _ => T
+      -- The concrete host chooses the path, including forks and invocations.
+      -- On a fork cstepOp would refuse the marked branch and the marks stay put.
+      let fork := (forkOff T op).isSome
+      let step := if fork then none else cstepOp M B op s T
+      let easy := step.isSome && !comp && scanAllows c allow B op s T
+      let dead := !fork && step.isNone
+      let T' := match step with
+        | some (_, T') => T'
         | none =>
-          match cstepOp M B op s T with
-          | some (_, T') => T'
-          | none =>
-            match op with
-            | .stx w r _ f | .stImm w r f _ => markRange T s.mem (s.getReg r + sextInt64 f.toInt) w.bytes
-            | .callSyscall _ => (markRange T s.mem (s.getReg 1) (s.getReg 3)).setReg 0 true
-            | .callImm _ | .callReg _ => T.call
-            | _ => T
-      let dead := (forkOff T op).isNone && (cstepOp M B op s T).isNone
-      ownRun host c allow M B n v T' { pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push (!easy), taken := o.taken.push (v.pc != s.pc + 1), dead := o.dead.push dead, cost := o.cost.push (match op with | .callSyscall h => if isCpiHash h then 1 else (s.cu - v.cu).toInt.toNat | _ => 1) }
-    | _ => { pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push false, taken := o.taken.push false, dead := o.dead.push false, cost := o.cost.push 1 }
+          match op with
+          | .stx w r _ f | .stImm w r f _ => markRange T s.mem (s.getReg r + sextInt64 f.toInt) w.bytes
+          | .callSyscall _ => (markRange T s.mem (s.getReg 1) (s.getReg 3)).setReg 0 true
+          | .callImm _ | .callReg _ => T.call
+          | _ => T
+      let writes := if o.stopped || !easy then o.writes else o.writes + match op with
+        | .stx w .. | .stImm w .. => w.bytes.toNat
+        | .callSyscall h =>
+          if h == SYS_SOL_MEMCPY || h == SYS_SOL_MEMMOVE || h == SYS_SOL_MEMSET then (s.getReg 3).toNat
+          else if h == SYS_SOL_MEMCMP then 4 else 0
+        | _ => 0
+      let cost := match op with
+        | .callSyscall h => if isCpiHash h then 1 else (s.cu - v.cu).toInt.toNat
+        | _ => 1
+      ownRun host c allow M B n v T' {
+        writes, stopped := o.stopped || !easy, pcs := o.pcs.push s.pc, depth := o.depth.push d
+        stop := o.stop.push (!easy), taken := o.taken.push (v.pc != s.pc + 1)
+        dead := o.dead.push dead, cost := o.cost.push cost }
+    | _ => { o with pcs := o.pcs.push s.pc, depth := o.depth.push d, stop := o.stop.push false, taken := o.taken.push false, dead := o.dead.push false, cost := o.cost.push 1 }
 
 /-- First and last slot of the function at `f`, without what it calls. -/
 def extent (P : PackedIrProg) (f : Nat) : Nat × Nat := Id.run do
@@ -409,14 +453,12 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
   -- for each step that enters a function: whether something stops before it returns
   let mut pre := #[0]
   for b in o.stop do pre := pre.push (pre.back! + if b then 1 else 0)
-  let mut insts : Array Inst := #[]
   let mut keys : Std.HashMap (Nat × Nat) (Option Nat) := {}
-  let mut size := 0
   -- the copy a call runs in, or `none'`
   let none' := 0xffffffff
-  let mut stack : Array Nat := #[]
   let mut owner : Array Nat := #[]
-  let mut calls : Array (Nat × Nat × Nat) := #[]
+  let mut calls : Array (Nat × Nat × Nat × Nat) := #[]
+  let mut depth := 0
   -- where a call at step i returns
   let mut ret := Array.replicate len len
   let mut open_ : Array Nat := #[]
@@ -424,36 +466,46 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
     let d := o.depth[i]!
     while open_.size > d do ret := ret.set! open_.back! i; open_ := open_.pop
     if i + 1 < len && o.depth[i + 1]! > d then open_ := open_.push i
-  let mk (f : Nat) (insts : Array Inst) : Array Inst := let (lo, hi) := extent P f; insts.push { lo, hi, at' := 0 }
-  insts := mk o.pcs[0]! insts
-  size := insts[0]!.hi - insts[0]!.lo
-  stack := #[0]
+  let root := o.pcs[0]!
+  let (lo, hi) := extent P root
+  let mut extents : Std.HashMap Nat (Nat × Nat) := ({} : Std.HashMap Nat (Nat × Nat)).insert root (lo, hi)
+  let mut insts : Array Inst := #[{ lo, hi, at' := 0 }]
+  let mut size := hi - lo
+  -- Each frame carries the copy paying for it, even under an uncopied call.
+  let mut stack : Array (Nat × Nat) := #[(0, 0)]
   for i in [0:len] do
     let d := o.depth[i]!
+    depth := max depth d
     while stack.size > d + 1 do stack := stack.pop
-    let me := stack.back!
+    let (me, payer) := stack.back!
     owner := owner.push me
-    -- the steps of a clean call count for the copy it is called from
-    if let some m := stack.findRev? (· != none') then insts := insts.modify m fun x => { x with work := x.work + o.cost[i]! }
+    insts := insts.modify payer fun x => { x with work := x.work + o.cost[i]! }
     if i + 1 < len && o.depth[i + 1]! > d then
-      let f := o.pcs[i + 1]!
-      if me == none' then stack := stack.push none'
-      else
-        let clean := pre[ret[i]!]! == pre[i]!
-        let k := (me, o.pcs[i]!)
-        match keys[k]? with
-        | some (some j) => stack := stack.push j
-        | known =>
-          if clean then stack := stack.push none'
-          else if known.isSome then stack := stack.push none'
+      let site := o.pcs[i]!
+      let k := (me, site)
+      if me == none' then stack := stack.push (none', payer)
+      else match keys[k]? with
+      | some (some j) => stack := stack.push (j, j)
+      | known =>
+        if known.isSome || pre[ret[i]!]! == pre[i]! then stack := stack.push (none', payer)
+        else
+          let f := o.pcs[i + 1]!
+          let (lo, hi) := match extents[f]? with
+            | some bounds => bounds
+            | none => extent P f
+          extents := extents.insert f (lo, hi)
+          let sz := hi - lo
+          if size + sz > limit || sz > 30000 then
+            keys := keys.insert k none
+            stack := stack.push (none', payer)
           else
-            let next := mk f insts
-            let sz := next.back!.hi - next.back!.lo
-            if size + sz > limit || sz > 30000 then keys := keys.insert k none; stack := stack.push none'
-            else
-              insts := next; size := size + sz
-              keys := keys.insert k (some (insts.size - 1)); stack := stack.push (insts.size - 1)
-              calls := calls.push (me, o.pcs[i]!, insts.size - 1)
+            let j := insts.size
+            insts := insts.push { lo, hi, at' := 0 }
+            size := size + sz
+            keys := keys.insert k (some j)
+            stack := stack.push (j, j)
+            -- Record the actual target of this invocation, including callx and pc 0.
+            calls := calls.push (me, site, j, f)
   -- lay them out, each with room for its stubs behind it
   let mut pos := n
   let mut tab : Array Nat := #[]
@@ -461,8 +513,18 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
   for j in [0:insts.size] do
     let x := insts[j]!
     insts := insts.set! j { x with at' := pos }
-    for p in [x.lo:x.hi] do tab := tab.push p
-    let room := 3 * x.work + (if x.work > 2000 then 12000 else 1000)
+    let mut branches := 0
+    for p in [x.lo:x.hi] do
+      tab := tab.push p
+      if (condOff (P.getSlot p)).isSome then branches := branches + 1
+    -- One slot per unit (pay leaves two holes per 12000), one bail-out per
+    -- conditional. Reentry can load ten registers (up to four ops each),
+    -- four saved registers and jump/call per frame, and replay memory writes.
+    -- This is a planning estimate. No entry can start farther than seek's
+    -- window, and writeStub refuses phases above 60000 units.
+    let entry := 4 * 10 + 2 + (if j == 0 then 18 * depth + o.writes else 0)
+    let room := min (32500 + 60000 + 2 * (60000 / 12000))
+      (x.work + 2 * (x.work / 12000) + branches + entry)
     for _ in [0:room] do tab := tab.push n
     pens := pens.push (pos + (x.hi - x.lo), room)
     pos := pos + (x.hi - x.lo) + room
@@ -473,16 +535,9 @@ def makeCopies (P : PackedIrProg) (o : Own) (limit : Nat) : Copies := Id.run do
     let x := insts[j]!
     G := { G with slots := P.slots.copySlice (16 * x.lo) G.slots (16 * x.at') (16 * (x.hi - x.lo)) }
     for p in [pens[j]!.1 : pens[j]!.1 + pens[j]!.2] do free := free.set p; G := G.setSlot p .exit
-  for (m, site, j) in calls do
+  for (m, site, j, f) in calls do
     let x := insts[m]!
     let y := insts[j]!
-    let f := match P.getSlot site with
-      | .callImm g => g.toNat
-      | _ => 0
-    let f := if f != 0 then f else (Id.run do
-      -- an indirect call: the function its copy was made for
-      for i in [0:len] do if o.pcs[i]! == site && owner[i]! == m then return o.pcs[i + 1]!
-      return 0)
     G := G.setSlot (x.at' + (site - x.lo)) (.callImm (y.at' + (f - y.lo)).toUInt32)
   let mut own := BitSet.empty pos
   let mut taken := BitSet.empty pos
@@ -535,7 +590,7 @@ structure PlanAcc where
   forks  : Nat := 0
   joins  : Nat := 0
   saved  : Nat := 0
-  targets : Array Nat := #[]
+  targets : Std.HashSet Nat := {}
   notes  : Array String := #[]
 
 /-- Put a phase of `n` steps at `x`. -/
@@ -603,7 +658,7 @@ def planStep (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (φ : Ori
           else
             let acc := { acc with heads := acc.heads.note G op t true, headsI := acc.headsI.note G op t true }
             let acc := match op with
-              | .callReg r => let g := callxTarget B (t.getReg r); if T.reg r || acc.targets.contains g then acc else { acc with targets := acc.targets.push g }
+              | .callReg r => let g := callxTarget B (t.getReg r); if T.reg r then acc else { acc with targets := acc.targets.insert g }
               | _ => acc
             match cstepOp M G op t T with
             | none => leaf acc
@@ -644,6 +699,30 @@ structure PhasePlan where
 
 def both (a b : BitSet) (n : Nat) : BitSet := n.fold (fun i _ s => if b.test i then s.set i else s) a
 
+/-- The end of the room behind the copy containing `pc`. Copies are in
+slot order. A slot outside the copied code is not a cut site. -/
+private def Copies.cutLimit (K : Copies) (pc : Nat) : Nat := Id.run do
+  let mut lo := 0
+  let mut hi := K.insts.size
+  while lo < hi do
+    let j := (lo + hi) / 2
+    let x := K.insts[j]!
+    if pc < x.at' then hi := j
+    else if x.at' + (x.hi - x.lo) ≤ pc then lo := j + 1
+    else return if j + 1 < K.insts.size then K.insts[j + 1]!.at' else K.G.numSlots
+  return 0
+
+/-- Keep the same reverse preference and 4000-slot search window without
+building a list or testing each occupied slot. -/
+private def cutSlot (free : BitSet) (hi : Nat) : Option Nat := Id.run do
+  let mut i := min hi free.numBits
+  let lo := max 1 (hi - 4000)
+  while lo < i do
+    i := i - 1
+    if free.test i then return some i
+    if free.bytes.get! (i / 8) == 0 then i := (i / 8) * 8
+  return none
+
 /-- Plan in rounds: what clashed in one round is not tried in the next, and paths that lead nowhere bail out where they left the template's run. -/
 def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : SlotEnv) (P : PackedIrProg) (K0 : Copies) (start : VmState) (T0 : Marks) (rounds least : Nat) : Option PhasePlan := Id.run do
   let B := openBase P
@@ -671,12 +750,28 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
     | .error _ => return last
     | .ok acc =>
       let able (e : Nat) : Bool := if e % 2 == 1 then !never.test (e / 2) else !never.test (e / 2 - 1)
-      let new := acc.ends.foldl (fun (a : Array Nat) (e : Nat × Bool × List Nat) =>
-        if e.2.1 || K0.dead.test e.1 then a else (((if i < 3 then e.2.2.take 1 else e.2.2).filter able).foldl (fun a e => if a.contains e then a else a.push e) a)) #[]
-      let stuck := acc.ends.filter fun (p, inv, l) => inv || K0.dead.test p || !l.any able || i + 3 > rounds
-      let new := if i + 3 > rounds then #[] else new
-      let kinds := stuck.foldl (fun (a : Array (Nat × Bool)) (e : Nat × Bool × List Nat) => let p := K0.φ.at e.1; if a.contains (p, e.2.1) then a else a.push (p, e.2.1)) #[]
-      log := log.push s!"round {i}: steps {env.maxSteps - acc.budget} forks {acc.forks} joins {acc.joins} phases {acc.H.size} saved {acc.saved} clashes {(acc.clash.toList.take 3).map K0.φ.at}/{acc.clash.size} ends {acc.ends.size} cold {(new.toList.take 4).map fun e => (K0.φ.at (if e % 2 == 1 then e / 2 else e / 2 - 1), e % 2 == 0)}/{new.size} stuck {stuck.size} at {kinds.toList.take 12}"
+      -- Keep exploration order for cuts. Remember stuck indices directly:
+      -- seeds and ends are appended together by leaf.
+      let mut new := #[]
+      let mut seen : Std.HashSet Nat := {}
+      let mut stuck := #[]
+      let mut kinds := #[]
+      let mut shown : Std.HashSet (Nat × Bool) := {}
+      for k in [0:acc.ends.size] do
+        let (p, inv, l) := acc.ends[k]!
+        if i + 3 > rounds || inv || K0.dead.test p || !l.any able then
+          stuck := stuck.push k
+          if kinds.size < 12 then
+            let kind := (K0.φ.at p, inv)
+            if !shown.contains kind then
+              shown := shown.insert kind
+              kinds := kinds.push kind
+        else
+          for e in (if i < 3 then l.take 1 else l) do
+            if able e && !seen.contains e then
+              seen := seen.insert e
+              new := new.push e
+      log := log.push s!"round {i}: steps {env.maxSteps - acc.budget} forks {acc.forks} joins {acc.joins} phases {acc.H.size} saved {acc.saved} clashes {(acc.clash.toList.take 3).map K0.φ.at}/{acc.clash.size} ends {acc.ends.size} cold {(new.toList.take 4).map fun e => (K0.φ.at (if e % 2 == 1 then e / 2 else e / 2 - 1), e % 2 == 0)}/{new.size} stuck {stuck.size} at {kinds.toList}"
       if i == 0 then log := log.push s!"   no phase at {acc.notes.toList.take 14}"
       let L := (if n.fold (fun p _ b => b || (kept.test p && (match G.getSlot p with | .callReg _ => true | _ => false))) false then both (BitSet.empty n) taken P.numSlots else BitSet.empty n)
       let quiet := acc.clash.isEmpty && acc.ends.isEmpty
@@ -688,22 +783,23 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
         | some to =>
           let R := R.setSlot to (.callSyscall SYS_BAIL)
           R.setSlot p (redirect p to (R.getSlot p))) R
-      last := some ⟨{ R with leaders := acc.targets.foldl BitSet.set L }, ⟨G, φ, kept, acc.H⟩, L, start, acc, free, cuts.fold (init := cold) (fun s p to => if coldT.test p then s.set to else s), log, quiet⟩
+      last := some ⟨{ R with leaders := acc.targets.fold (init := L) BitSet.set }, ⟨G, φ, kept, acc.H⟩, L, start, acc, free, cuts.fold (init := cold) (fun s p to => if coldT.test p then s.set to else s), log, quiet⟩
       if quiet then return last
       bad := acc.bad
       for pc in acc.clash do bad := bad.set pc; if cold.test pc then never := never.set pc
       -- a cut branch met after an invocation is whole again
-      let hit := acc.clash
-      for (p, to) in cuts do if hit.contains to then never := never.set p
+      if !cuts.isEmpty && !acc.clash.isEmpty then
+        let hit := acc.clash.foldl (fun (s : Std.HashSet Nat) p => s.insert p) {}
+        for (p, to) in cuts do if hit.contains to then never := never.set p
       if new.isEmpty then
-        for k in [0:acc.ends.size] do
-          if stuck.contains acc.ends[k]! then seeds := seeds ++ acc.seeds[k]!
+        for k in stuck do seeds := seeds ++ acc.seeds[k]!
         for _ in [0:4] do
           let S0 := closureLoop M.stops G (2 * n + seeds.size + 1) seeds none'
           let indirect (S : BitSet) (G : PackedIrProg) : Bool := n.fold (fun p _ b => b || (S.test p && (match G.getSlot p with | .callReg _ => true | _ => false))) false
           let G1 := G
-          let more := if indirect S0 G then P.numSlots.fold (fun x _ a => if taken.test x then a.push x else a) seeds else seeds
-          kept := if indirect S0 G then closureLoop M.stops G1 (3 * n + more.size + 1) more none' else S0
+          let hasIndirect := indirect S0 G
+          let more := if hasIndirect then P.numSlots.fold (fun x _ a => if taken.test x then a.push x else a) seeds else seeds
+          kept := if hasIndirect then closureLoop M.stops G1 (3 * n + more.size + 1) more none' else S0
           -- an indirect call that is kept may go anywhere, so it stays one
           let S := kept
           let wrong := n.fold (fun p _ (a : Array Nat) => if p ≥ P.numSlots && S.test p then (match G1.getSlot p, P.getSlot (K0.φ.at p) with | .callImm _, .callReg _ => a.push p | _, _ => a) else a) #[]
@@ -718,15 +814,10 @@ def planPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env : 
           if cuts.contains p then coldT := coldT.set p; cold := cold.set (cuts.getD p 0)
           else
             -- a free slot within reach of the branch, from the end of the room behind the copy
-            let hi := match K0.insts.findIdx? fun x => x.at' ≤ p && p < x.at' + (x.hi - x.lo) with
-              | some j => if j + 1 < K0.insts.size then K0.insts[j + 1]!.at' else n
-              | none => 0
-            let hi := min hi (p + 32000)
-            let f := free
-            match (List.range 4000).find? fun k => k + 1 < hi && f.test (hi - 1 - k) with
+            let hi := min (K0.cutLimit p) (p + 32000)
+            match cutSlot free hi with
             | none => never := never.set p
-            | some k =>
-              let to := hi - 1 - k
+            | some to =>
               let target := match condOff (G'.getSlot p) with | some o => jumpTargetPc (φ.at p) o | none => 0
               free := free.clear to
               φ := { φ with tab := φ.tab.set! (to - φ.n) target }

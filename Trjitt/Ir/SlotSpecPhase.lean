@@ -81,7 +81,7 @@ def agreeBy (φ : Origin) (a b : Trail) : Bool :=
   decide (a.t.pc = φ.at b.t.pc) && decide (a.t.regs.size = 11) && decide (b.t.regs.size = 11) &&
   allBelow (fun r => sameWord (a.T.regs.get! r != 0) (a.S.regs.getD r #[]) a.t.regs[r]! (b.T.regs.get! r != 0) (b.S.regs.getD r #[]) b.t.regs[r]!) 11 &&
   decide (a.t.frames.size = b.t.frames.size) &&
-  allBelow (fun k => sameFrame a { b with t := φ.map b.t } k) a.t.frames.size &&
+  (let mapped := { b with t := φ.map b.t }; allBelow (sameFrame a mapped) a.t.frames.size) &&
   sameBytes a.T.stack a.S.stack a.t.mem.stack b.T.stack b.S.stack b.t.mem.stack &&
   sameBytes a.T.heap a.S.heap a.t.mem.heap b.T.heap b.S.heap b.t.mem.heap &&
   sameBytes a.T.input a.S.input a.t.mem.input b.T.input b.S.input b.t.mem.input &&

@@ -1,6 +1,7 @@
 import Trjitt.Backend.FrameSaves
 import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.X64DirectPro
+import Trjitt.Backend.X64FundedMulti3Core
 import Trjitt.Backend.X64MemCall
 import Trjitt.Backend.WindowEdges
 import Trjitt.Backend.X64Xmm
@@ -110,6 +111,8 @@ structure FixedTargets where
   directProMap        : Array UInt32 := #[]
   /-- What frames hold, slot by slot (`FrameSaves`). Empty: everything. -/
   frameCodes          : ByteArray := .empty
+  /-- Raw targets whose optimized bodies also pass the four path checks. -/
+  multi3              : List (Nat × X64FundedMulti3.Shape) := []
   deriving Inhabited
 
 /-- Direct-call inline prologue target ID for guest PC `tgtPc`, or `0xFFFFFFFF` if none. -/
@@ -1149,7 +1152,11 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
         let (st, tid) := st.stubFor (.mem key deepest)
         st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) tid
       | none =>
-        st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) pro
+        -- Keep the original direct prologue and rel32 edge. Only a hot block
+        -- with no refund can skip over this MOV/CALL, after all guards pass.
+        st.withCb fun b =>
+          let bs := X64FundedMulti3.Native.siteBytes ir targets.multi3 targets.frameBias memStart pc tgtPc.toNat
+          emitCallFixup (emitMov32ri (emitX64List b bs) rcx pcU32) pro
     else
       st.withCb fun b =>
         let b := emitMov32ri b rcx pcU32
@@ -1883,7 +1890,8 @@ def layout (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invert
   let proBase := numSlots + 21
   let (directProMap, numPros) := X64DirectPro.buildDirectProMap ir headers proBase
   let targets := { mkFixedTargets numSlots with
-    frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap, frameCodes := FrameSaves.frameSaves ir }
+    frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap, frameCodes := FrameSaves.frameSaves ir,
+    multi3 := X64FundedMulti3.Native.targets ir }
   let doorBase := proBase + numPros
   let initTargetsCount := doorBase + n
   let meter := Meter.checked ir headers (fun pc => targets.directProFor pc != 0xFFFFFFFF)

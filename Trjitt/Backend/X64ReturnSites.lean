@@ -9,6 +9,7 @@ import Trjitt.Backend.X64ColdMidCalls
 import Trjitt.Backend.X64FrontImage
 import Trjitt.Backend.X64ColdMidCompiled
 import Trjitt.Backend.X64MemCallSim
+import Trjitt.Backend.X64FundedMulti3Sim
 import Trjitt.Backend.X64WinStubs
 
 /-!
@@ -192,7 +193,7 @@ theorem directProFor_valid (h : DriverFits ir plan) (hs : StartsWf ir (drvInp pl
   have hdp : (drvTargets ir (drvInp plan)).directProFor t.toNat = p := by
     unfold FixedTargets.directProFor drvTargets
     dsimp only
-    rw [dif_pos (by rw [hsz]; exact htn), ← getElem!_pos _ _ (by rw [hsz]; exact htn)]
+    rw [dite_eq_left (by rw [hsz]; exact htn), ← getElem!_pos _ _ (by rw [hsz]; exact htn)]
     exact h2
   have hpne : p ≠ 0xFFFFFFFF := (proIdAt_some ir (drvInp plan) h1).2.1
   refine ⟨by rw [hdp]; exact beq_eq_false_iff_ne.mpr hpne, i, hi', by rw [ofPlan_block plan i hi]; exact hst, ?_⟩
@@ -234,6 +235,7 @@ theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp
       s.withCb fun b => emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32) (s.targets.directProFor t.toNat) := by
     unfold slotOut; rw [hop]; unfold emitX64Op
     simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Option.bind_none]
+    rfl
   rw [eS] at ext hret
   rw [offAt, X64LayoutProofs.withCb_cb] at hret
   rw [X64LayoutProofs.withCb_cb] at ext
@@ -294,6 +296,44 @@ private theorem callAt_callee {ir : PackedIrProg} {start pc : Nat} {t : UInt32} 
               | const c => rw [hv2] at hca; dsimp only at hca; split at hca <;> (cases hca; rfl)
             · cases hca; rfl
       exact ⟨hk, by omega, by omega⟩
+
+/-- Appending a fixed prefix leaves the MOV/CALL in the image at the
+    next byte. Neither part has a relaxable edge. -/
+private theorem prefix_layout (h : DriverFits ir plan) (bs : List Byte) (pc pid : UInt32)
+    (hw : CodeBufFixupsWf s.cb)
+    (ext : X64Ext (emitCallFixup (emitMov32ri (emitX64List s.cb bs) rcx pc) pid)
+      (compileX64CodeBuf ir plan).1) :
+    let mid := s.withCb (fun b => emitX64List b bs)
+    let last := mid.withCb (fun b => emitCallFixup (emitMov32ri b rcx pc) pid)
+    CodeBufFixupsWf mid.cb ∧
+    CodeBuf.SliceAt (compileX64 ir plan).code (offAt ir plan s) (bs.map byteToU8) ∧
+    offAt ir plan s + bs.length = offAt ir plan mid ∧
+    offAt ir plan last = offAt ir plan mid + 10 := by
+  intro mid last
+  let b := emitX64List s.cb bs
+  let c := emitCallFixup (emitMov32ri b rcx pc) pid
+  have hp : CodeBuf.IsPrefix s.cb.bytes b.bytes := by
+    unfold b; rw [emitX64List_bytes]; exact CodeBuf.isPrefix_pushBytes _ _
+  have hw' : CodeBufFixupsWf b := hw.of_appendBytes rfl hp.1
+  have gr : Grew b c := by unfold c; infer_instance
+  have hc : c.bytes.size < 2^32 := by
+    have e : c.bytes.size ≤ (compileX64CodeBuf ir plan).1.bytes.size := ext.bytes.1
+    have := h.bytes; omega
+  have ext' := (gr.ext hc hw').1.trans ext
+  have E : Emits s.cb b [.ins bs] :=
+    (Emits.refl _).ins (emitX64List_bytes s.cb bs) rfl
+  obtain ⟨I, eO⟩ := X64WinProbeLayout.seg (offs := (compileX64CodeBuf ir plan).2)
+    (ptid := (mkFixedTargets ir.numSlots).pcTable) E hw (wf_compiled h) ext'
+    (fun _ _ h => by simp at h)
+  have F : Emits b c (callSiteItems pc 0 pid) := callSite_emits b pc pid 0
+  have ef := X64OpSimTrap.fixedSpan_rigid (compileX64CodeBuf ir plan).2 hw' (F.fixedSpan hc)
+    ext (wf_compiled h) gr.le (Nat.le_refl _)
+  have len : c.bytes.size = b.bytes.size + 10 := F.size
+  rw [show c.bytes.size - b.bytes.size = 10 by omega] at ef
+  refine ⟨hw',I.1,?_,ef⟩
+  simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len,
+    Nat.add_zero] at eO
+  exact eO.symm
 
 /-- **A direct call at the end of its block**, with optional memory-wrapper specialization
     (`memStart = some start` in hot blocks, `none` in cold OOC copies). -/
@@ -356,17 +396,39 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
   | some start =>
     cases hca : X64MemCall.callAt ir start st.vm.pc with
     | none =>
-      have eEq : slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s (some start) =
-          slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s none := by
+      let bs := X64FundedMulti3.Native.siteBytes ir (X64FundedMulti3.Native.targets ir)
+        (x64FrameBias ir plan.cfg) (some start) st.vm.pc t.toNat
+      let mid := s.withCb (fun b => emitX64List b bs)
+      let pid := s.targets.directProFor t.toNat
+      let last := mid.withCb (fun b => emitCallFixup (emitMov32ri b rcx st.vm.pc.toUInt32) pid)
+      have hT' : mid.targets = drvTargets ir (drvInp plan) := hT
+      have eEq : slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s (some start) = last := by
         unfold slotOut; rw [hop]; unfold emitX64Op
         rw [hT]
         simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
-          Option.bind_some, Option.bind_none, hca]
-      rw [eEq] at ext htk hret
-      rcases call_run h hs hpro0 hblk hcfg hir hwf hroom himg hlast hv hcu2 hop hok hcu hpc hcold hT hw ext htk hret hL with
-        ⟨g1, g2⟩ | ⟨g1, g2⟩
-      · exact g2.mono fun _ h => .inl ⟨g1, by split at h <;> rename_i h0 <;> simp only [h0, ↓reduceIte] <;> exact h⟩
-      · exact g2.mono fun _ h => .inr (.inl ⟨g1, h⟩)
+          Option.bind_some, hca]
+        unfold last pid; rw [hT]; rfl
+      have eCall : slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu mid = last := by
+        unfold slotOut; rw [hop]; unfold emitX64Op
+        rw [hT']
+        simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
+          Option.bind_none]
+        unfold last pid; rw [hT]; rfl
+      rw [eEq] at ext htk hret hin ⊢
+      obtain ⟨hw',hc,he,hlen⟩ := prefix_layout h bs st.vm.pc.toUInt32 pid hw ext
+      change offAt ir plan last = offAt ir plan mid + 10 at hlen
+      rw [hlen] at hin ⊢
+      have run := X64FundedMulti3.Native.site_run (sys := sys) (first := start) hop hok hcu hpc hcold
+        hfund hir.operands himg (fun hb => (hcov hb).1) hFInv hstk.1 hFpos h.image hc he hin hL
+      refine run.trans ?_
+      intro v hv'
+      rcases hv' with hmid | done
+      · rw [← eCall] at ext htk hret
+        rcases call_run (ms := (v,ms.2)) h hs hpro0 hblk hcfg hir hwf hroom himg hlast hv hcu2
+            hop hok hcu hpc hcold hT' hw' ext htk hret hmid with ⟨g1, g2⟩ | ⟨g1, g2⟩
+        · exact g2.mono fun _ h => .inl ⟨g1, by split at h <;> rename_i h0 <;> simp only [h0, ↓reduceIte] <;> exact h⟩
+        · exact g2.mono fun _ h => .inr (.inl ⟨g1, h⟩)
+      · exact .refl (.inr (.inr done))
     | some k =>
       obtain ⟨hcallee, hmd1, hmd2⟩ := callAt_callee hop hca
       have hcfgHot : (hotPlan (drvInp plan)).cfg = ir.cfg := hcfg

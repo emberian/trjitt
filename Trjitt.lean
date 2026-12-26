@@ -771,3 +771,4 @@ import Trjitt.Backend.LoopWindowHoist
 import Trjitt.Backend.Arm64IsaAuditSound
 import Trjitt.Backend.SkewGrowthView
 import Trjitt.Backend.SkewNative
+import Trjitt.Backend.X64FundedMulti3

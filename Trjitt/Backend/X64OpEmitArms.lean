@@ -91,6 +91,7 @@ theorem callImm_emits {t : UInt32}
       else _) = _
     simp only [hvalid, Option.bind_none, Bool.false_eq_true, ↓reduceIte]
     split <;> (rename_i h; simp only [R, refundOf, site, h, Bool.false_eq_true, ↓reduceIte])
+    rfl
   rw [e, withCb_cb]
   exact (callSite_emits st.cb pc.toUInt32 _ R).trans (callBack_emits _ R)
 

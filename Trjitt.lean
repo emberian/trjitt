@@ -774,3 +774,4 @@ import Trjitt.Backend.SkewNative
 import Trjitt.Backend.X64FundedMulti3
 import Trjitt.Ir.CfgGvnConstProp
 import Trjitt.Ir.KnownBitsElide
+import Trjitt.Backend.Rv64Target

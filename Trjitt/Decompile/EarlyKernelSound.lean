@@ -878,7 +878,7 @@ theorem chunkSelect_spec (writtenChunks chunkMask postWord curWord : UInt64) :
     chunkSelect writtenChunks chunkMask postWord curWord =
       if (writtenChunks &&& chunkMask) != 0 then postWord else curWord := rfl
 
-private theorem chunks_disjoint_at (r d off shift : UInt64)
+theorem chunks_disjoint_at (r d off shift : UInt64)
     (hdj : (r &&& d) = 0)
     (hr : (r &&& chunkBit off shift) ≠ 0) :
     (d &&& chunkBit off shift) = 0 := by

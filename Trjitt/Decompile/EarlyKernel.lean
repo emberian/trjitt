@@ -150,4 +150,14 @@ def accountTier
   else if chunksOk hdrSame lamLo lamHi curLam readChunks dirtyChunksSince then 3
   else 0
 
+/-! ## Guards that held at a stamped version -/
+
+/-- Whether the guards of schema `wantSchema` still hold for an account on which they held at version `stampedVer`: they are the guards
+that were stamped, the account is a committed one, and either its version is that one, or its owner, flags and length are
+(`sameOwnerLen`) and no chunk that the guards read (`guardChunks`) was written since. Schema 0 stands for no guards. -/
+@[export trjitt_early_guard_memo_ok]
+def guardMemoOk (stampedSchema wantSchema stampedVer curVer guardChunks dirtyChunksSince : UInt64) (sameOwnerLen : Bool) : Bool :=
+  wantSchema != 0 && stampedSchema == wantSchema && curVer != overlay_ &&
+    (stampedVer == curVer || sameOwnerLen && (guardChunks &&& dirtyChunksSince) == 0)
+
 end Trjitt.Decompile.EarlyKernel

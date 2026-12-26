@@ -562,7 +562,10 @@ uint64_t  *fx_lower_paths(FxProver *v, const FxTapeX *const *x, const uint8_t (*
 const FxProved *fx_proved_load(FxCode *code, uint64_t *w, uint64_t n, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t *joined, void *(*take)(void *user, size_t n), void *user);
 void       fx_proved_warm(void);
 /* 1 when a path held. `left[0]`: its units, `left[1]`: which one; behind them its log, as `x->log` of its tape says. `say`: how it ended, if none did. */
-int        fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say);
+/* `stamps`: as in `trjitt_path_run_memo`, or NULL; `from[a]`: where account `a` of the path stands there, or NULL when that is `a`. */
+int        fx_proved_run(const FxProved *p, const FxSlots *slots, const TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left, int say);
+/* Of this thread's runs with stamps: how many there were of code whose prologue can use them, and how many of these found all versions known. */
+void       fx_pre_counts(uint64_t *asked, uint64_t *known);
 
 /* ---- results that wait (`pool_fission_take.c`) ------------------------------------------------ */
 

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.EarlyRun
+import Trjitt.Decompile.VersionGuardMemo
 
 /-!
 Random runs, and what is to become of their results, by the definitions of `EarlyRun.lean`: `Look.run`, `Stands`, `Change.on`. `tests/early_kernel.c` makes the same decisions with
@@ -8,6 +9,7 @@ Random runs, and what is to become of their results, by the definitions of `Earl
     lake env lean --run tests/EarlyKernel.lean cases.txt [runs] [seed]
 
 A line `R start n (kind value)* read same k (balance taken stored)*` is a run on a balance: kind 0 asks whether there is `value`, 1 adds it, 2 takes it. A line `N n name* now* answer` is two tables.
+A line `G stamped want ver now chunks dirty same answer` asks a stamp, by `guardMemoOk` of `EarlyKernel.lean`.
 -/
 
 open Trjitt.Decompile.EarlyRun Trjitt.Decompile.PathWindow
@@ -182,6 +184,17 @@ def multiTier : G String := do
   out := out ++ s!" {seenTok} {postTok % 2 ^ 64} {curTok}"
   return out
 
+def stamps : G String := do
+  let schema := (← below 3).toUInt64
+  let want := (← below 3).toUInt64
+  let versions : List UInt64 := [0, 4, 8, 4, 8, Trjitt.Decompile.EarlyKernel.overlay_]
+  let ver := versions.getD (← below 6) 0
+  let now := versions.getD (← below 6) 0
+  let chunks := 1 <<< (← below 64).toUInt64 ||| 1 <<< (← below 4).toUInt64
+  let dirty := 1 <<< (← below 64).toUInt64 ||| 1 <<< (← below 4).toUInt64
+  let same := (← below 4) != 0
+  return s!"G {schema} {want} {ver} {now} {chunks} {dirty} {same.toNat} {(Trjitt.Decompile.EarlyKernel.guardMemoOk schema want ver now chunks dirty same).toNat}"
+
 def main (args : List String) : IO Unit := do
   let n := (args[1]?.bind String.toNat?).getD 20000
   let seed := ((args[2]?.bind String.toNat?).getD 1).toUInt64
@@ -189,9 +202,10 @@ def main (args : List String) : IO Unit := do
     let mut s := seed
     for i in List.range n do
       let gen :=
-        if i % 6 == 3 then tables
-        else if i % 6 == 4 then tablesOv
-        else if i % 6 == 5 then multiTier
+        if i % 7 == 3 then tables
+        else if i % 7 == 4 then tablesOv
+        else if i % 7 == 5 then multiTier
+        else if i % 7 == 6 then stamps
         else run
       let (l, s') := gen.run s
       s := s'

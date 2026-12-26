@@ -18,7 +18,7 @@ static uint64_t number(void) {
 int main(int argc, char **argv) {
     if (argc != 2 || !(in = fopen(argv[1], "r"))) return fprintf(stderr, "usage: early_kernel CASES\n"), 1;
     uint64_t taken = 0, refused = 0, no_most = 0, no_least = 0, old_balance = 0, tables = 0, answers[3] = {0}, wrong = 0;
-    uint64_t tiers[4] = {0}, merges = 0, tok_ok = 0, tok_refused = 0;
+    uint64_t tiers[4] = {0}, merges = 0, tok_ok = 0, tok_refused = 0, memo[2] = {0};
     char kind;
     while (fscanf(in, " %c", &kind) == 1) {
         if (kind == 'N') {
@@ -35,6 +35,13 @@ int main(int argc, char **argv) {
             for (int t = 0; t < 3; t++) for (uint64_t i = 0; i < n; i++) a[t][i] = number();
             const uint64_t want = number(), got = trjitt_early_changed_ov(a[0], a[1], a[2], n);
             tables++, answers[want == UINT64_MAX ? 0 : want == 0 ? 1 : 2]++, wrong += got != want;
+            continue;
+        }
+        if (kind == 'G') {
+            uint64_t a[7];
+            for (int i = 0; i < 7; i++) a[i] = number();
+            const uint64_t want = number(), got = trjitt_early_guard_memo_ok(a[0], a[1], a[2], a[3], a[4], a[5], (uint8_t)a[6]);
+            memo[want != 0]++, wrong += got != want;
             continue;
         }
         if (kind == 'M') {
@@ -124,7 +131,8 @@ int main(int argc, char **argv) {
            answers[0], answers[1], answers[2]);
     printf("multi-tier: tier0=%" PRIu64 " tier1_unread=%" PRIu64 " tier3_chunks=%" PRIu64 " stale=%" PRIu64 " chunk_merges=%" PRIu64 " tok_shift_ok=%" PRIu64 " tok_overflow_refused=%" PRIu64 "\n",
            tiers[1], tiers[2], tiers[3], tiers[0], merges, tok_ok, tok_refused);
+    printf("stamped guards: %" PRIu64 " still hold, %" PRIu64 " to evaluate\n", memo[1], memo[0]);
     printf("wrong: %" PRIu64 "; without the most %" PRIu64 ", without the least %" PRIu64 ", with the balance that the run left %" PRIu64 "\n", wrong, no_most, no_least, old_balance);
     return wrong || !taken || !refused || !answers[0] || !answers[1] || !answers[2] || !no_most || !no_least || !old_balance ||
-           !tiers[0] || !tiers[1] || !tiers[2] || !tiers[3] || !merges || !tok_ok || !tok_refused;
+           !tiers[0] || !tiers[1] || !tiers[2] || !tiers[3] || !merges || !tok_ok || !tok_refused || !memo[0] || !memo[1];
 }

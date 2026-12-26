@@ -59,6 +59,10 @@ traces() {
 shared_store() { # the store of a validator's tiles, with the memory they give it: paths of one structure must be joined there too
   PATHS_SHARED=1 PATHS_CODE_MIB=32 PATHS_JOINED=1 run_c path_store_conformance "$FISSION" "$TEST_ELF" 8 "$TEST_FIXTURES"/pumpswap/*.bin
 }
+stamped_paths() { # a host's versions of its accounts, in a store of its own and in one of several processes; and each answer of a stamp is checked
+  local s OUT=$OUT/stamps FLAGS="$FLAGS -DFX_PRE_CHECK"; mkdir -p "$OUT/bin" "$OUT/obj"
+  for s in 0 1; do PATHS_MEMO=4 PATHS_SHARED=$s PATHS_CODE_MIB=32 run_c path_store_conformance "$FISSION" "$TEST_ELF" 8 "$TEST_FIXTURES"/pumpswap/*.bin || return 1; done
+}
 certificates() { find "$OUT/certs" -name '*.cert' ! -name '*refused*' 2>/dev/null | sort; }
 mutations() { local k; mapfile -t k < <(certificates); [ ${#k[@]} -gt 0 ] || { echo "no certificate was written"; return 1; }; run_c fission_cert_mutations "" 45 "${k[@]:0:40}"; }
 roles() { local k f; mapfile -t k < <(certificates); mapfile -t f < <(fixtures); [ ${#k[@]} -gt 0 ] || { echo "no certificate was written"; return 1; }
@@ -138,6 +142,7 @@ add kind_memory "" kind_memory
 only '[ -d "${TEST_ELF:-}" ] && [ -n "${TEST_POOL:-}" ]' "needs TEST_ELF and TEST_POOL" c pool_fission_conformance "$FISSION" "${TEST_ELF:-}" ${TEST_POOL:-}
 only "$captured" "$nocaptured" add path_store_conformance "" all_traces      # with fission_cert_mutations and account_roles_conformance
 only "$captured" "$nocaptured" add shared_path_store "" shared_store
+only "$captured" "$nocaptured" add stamped_path_store "" stamped_paths
 only "$captured" "$nocaptured" c path_take_conformance "$FISSION" "${TEST_ELF:-}" 200 "${TEST_FIXTURES:-/none}"/*/*.bin
 only "$captured" "$nocaptured" c call_path_conformance "$FISSION" "${TEST_ELF:-}" 2 "${TEST_FIXTURES:-/none}"/*/*.bin
 only '[ -f "${TEST_CLMM:-}" ]' "needs TEST_CLMM" c clmm_batch_conformance "sim/pool_fission_clmm_batch.c sim/pool_fission_clmm.c sim/pool_fission_pda.c sim/trjitt_sim_engine.c" "${TEST_CLMM:-}" 256

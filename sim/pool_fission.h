@@ -504,7 +504,9 @@ void             trjitt_path_memo_stats(const TrjittPathMemo *m, TrjittPathMemoS
  * `pool_fission_jit.c`, for x86-64 only. So a memo is used, and paths are compiled a second time for it, only in a store that was told so before it recorded
  * anything; in any other it makes no difference. */
 void             trjitt_path_store_unproved_memos(TrjittPathStore *s);
-/* `trjitt_path_run` with a memo, and with a stamp for each account or NULL. Without a memo it is `trjitt_path_run`. */
+/* `trjitt_path_run` with a memo, and with a stamp for each account or NULL. Without a memo it is `trjitt_path_run`, with one difference: proved code has
+ * a prologue that turns most transactions away that it is not for, and with stamps the prologue does not ask again what it found at the same versions.
+ * The proved code asks everything itself, so what a path leaves does not depend on the stamps. */
 int  trjitt_path_run_memo(TrjittPathStore *s, const TrjittSimTx *tx, const TrjittPathAccount *accts, TrjittPathStamp *stamps,
                           const TrjittSimClock *clock, TrjittPathMemo *memo, TrjittPathOutcome *out);
 /* `trjitt_path_run_memo` for a host whose accounts are read in place and copied only when a path holds (`write` as in `TrjittPathCall`). */

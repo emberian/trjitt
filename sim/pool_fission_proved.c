@@ -47,6 +47,13 @@ typedef struct FxPreOp {
     uint32_t imm;       /* LOAD: FX_AT(slot, off); GUARD: bitmask of joined leaves requiring this guard */
     uint64_t c;         /* CONST: literal */
 } FxPreOp;
+/* The same guards once more, in two parts for a host that gives stamps: those that read only addresses and data of accounts (`pure`), whose
+ * answer stands for as long as the versions do and none of the words they read is written, and the rest (`dyn`). A guard on a word that the
+ * paths write themselves, a reserve or a balance, is of the rest: it would end the stamp with every run. So is one on an account
+ * that a guard ties to the fee payer, whose next one brings other accounts. `partition_eval` and
+ * `chunkScopedVersionGuard_sound`, `Trjitt/Decompile/VersionGuardMemo.lean`. An account's words are bits as in `TrjittPathStamp.dirty`. */
+#define FX_PRE_ACCTS 8U
+typedef struct FxPreAcct { uint64_t words; uint32_t acct; } FxPreAcct;
 
 struct FxProved {
     trjitt_fn_t     fn;
@@ -54,6 +61,10 @@ struct FxProved {
     uint32_t        n_in, n_leaf, n_map;
     uint32_t        joined_mask, n_pre;
     const FxPreOp  *pre;
+    uint32_t        n_pure, n_dyn, n_acct;  /* no accounts: not split */
+    const FxPreOp  *pure, *dyn;
+    FxPreAcct       acct[FX_PRE_ACCTS];
+    uint64_t        serial;                 /* another path may come to lie where this one was */
     const FxIn     *in;
     const FxLeafOut *leaf;
     const TrjittExtRegion *map;             /* `region_index`: the slot, for an account; the host's pointer is filled in for each run */
@@ -106,6 +117,9 @@ typedef struct FxProvedTls {
     TrjittNativeCtx ctx;
     TrjittExtRegion map[TRJITT_SIM_MAX_TX_ACCOUNTS + 8U];
     const FxProved *last_map;
+    /* The versions at which the pure guards of a path held, and for which of its leaves. Found by both: the pools of one path take turns. */
+    struct FxPreSeen { const FxProved *p; uint64_t serial, version[FX_PRE_ACCTS]; uint32_t live; } seen[128];
+    uint64_t        n_asked, n_known;
 } FxProvedTls;
 
 static _Thread_local FxProvedTls fx_proved_tls;
@@ -117,13 +131,9 @@ void fx_proved_warm(void) {
     t->stack[0] = 0U;
 }
 
-static inline int fx_pre_holds(const FxProved *p, const FxSlots *slots) {
-    uint32_t live = p->joined_mask;
-    if (!live) return 0;
-    const uint32_t n = p->n_pre;
-    if (!n) return 1;
+/* Which of the leaves `live` are left after the guards of `ops`. */
+static inline uint32_t fx_pre_live(const FxPreOp *ops, uint32_t n, uint32_t live, const FxSlots *slots) {
     uint64_t v[FX_PRE_MAX_OPS];
-    const FxPreOp *const ops = p->pre;
     for (uint32_t i = 0U; i < n; i++) {
         const FxPreOp *o = &ops[i];
         switch (o->kind) {
@@ -151,11 +161,46 @@ static inline int fx_pre_holds(const FxProved *p, const FxSlots *slots) {
                 break;
         }
     }
-    return 1;
+    return live;
 }
 
-int fx_proved_run(const FxProved *p, const FxSlots *slots, uint64_t *left, int say) {
-    if (!say && !fx_pre_holds(p, slots)) return 0;
+void fx_pre_counts(uint64_t *asked, uint64_t *known) { *asked = fx_proved_tls.n_asked; *known = fx_proved_tls.n_known; }
+
+/* May the code hold? What this says yes to, the code asks again. */
+static inline int fx_pre_holds(const FxProved *p, const FxSlots *slots, const TrjittPathStamp *stamps, const uint8_t *from) {
+    if (!p->joined_mask) return 0;
+    if (!stamps || !p->n_acct) return fx_pre_live(p->pre, p->n_pre, p->joined_mask, slots) != 0U;
+    const uint32_t live = fx_pre_live(p->dyn, p->n_dyn, p->joined_mask, slots);
+    if (!live) return 0;
+    int known = 1;
+    uint64_t version[FX_PRE_ACCTS], h = p->serial;
+    for (uint32_t i = 0U; i < p->n_acct; i++) {
+        const TrjittPathStamp *s = &stamps[from ? from[p->acct[i].acct] : p->acct[i].acct];
+        version[i] = s->version;
+        known &= s->version != 0ULL && !(s->dirty & p->acct[i].words);
+        h = (h ^ s->version) * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+    }
+    struct FxPreSeen *e = &fx_proved_tls.seen[h % 128U];
+    const int same = e->p == p && e->serial == p->serial && memcmp(e->version, version, p->n_acct * sizeof(*version)) == 0;
+    fx_proved_tls.n_asked++;
+    if (same && known) {
+        fx_proved_tls.n_known++;
+#ifdef FX_PRE_CHECK
+        if (fx_pre_live(p->pure, p->n_pure, p->joined_mask, slots) != e->live) { fprintf(stderr, "fission: a stamp spoke for guards that have another answer now\n"); abort(); }
+#endif
+        return (live & e->live) != 0U;
+    }
+    const uint32_t pure = fx_pre_live(p->pure, p->n_pure, p->joined_mask, slots);
+    if (pure && known) {
+        e->p = p; e->serial = p->serial; e->live = pure;
+        memcpy(e->version, version, p->n_acct * sizeof(*version));
+    }
+    return (live & pure) != 0U;
+}
+
+int fx_proved_run(const FxProved *p, const FxSlots *slots, const TrjittPathStamp *stamps, const uint8_t *from, uint64_t *left, int say) {
+    if (!say && !fx_pre_holds(p, slots, stamps, from)) return 0;
     FxProvedTls *const t = &fx_proved_tls;
     uint8_t *const f = t->stack + p->base;
     for (uint32_t i = 0U; i < p->n_in; i++) {
@@ -270,12 +315,95 @@ static uint16_t fx_pre_intern(const FxTapeX *t, uint32_t v, FxPreOp *buf, uint32
     return UINT16_MAX;
 }
 
+/* The operations that guard `g` of `ops` needs, itself among them, as bits of `need`. */
+static void fx_pre_needs(const FxPreOp *ops, uint32_t g, uint8_t need[FX_PRE_MAX_OPS]) {
+    memset(need, 0, FX_PRE_MAX_OPS);
+    need[g] = 1U;
+    for (uint32_t i = g + 1U; i-- > 0U;) {
+        if (!need[i]) continue;
+        if (ops[i].kind == FX_PRE_GUARD) need[ops[i].a] = 1U;
+        else if (ops[i].kind == FX_PRE_OP) { need[ops[i].a] = 1U; if (fx_op_is_binary(ops[i].op)) need[ops[i].b] = 1U; }
+    }
+}
+static inline uint64_t fx_words(uint32_t off, uint32_t w) {
+    uint64_t m = 0ULL;
+    for (uint32_t i = off / 8U; i <= (off + w - 1U) / 8U; i++) m |= 1ULL << (i % 64U);
+    return m;
+}
+/* Adds to `acct` what load `o` reads. 0 when no version speaks for it, one of the words is in `hot`, or there is no room. */
+static int fx_pre_reads(const FxPreOp *o, const uint64_t hot[FX_SLOT_KEYS], FxPreAcct acct[FX_PRE_ACCTS], uint32_t *n) {
+    const uint32_t slot = o->imm >> 24, off = o->imm & 0xFFFFFFU, last = off + o->op - 1U;
+    uint32_t a = slot;
+    uint64_t words = 0ULL;
+    if (slot == FX_SLOT_KEYS) {
+        if (off / 32U != last / 32U) return 0;
+        a = off / 32U;
+    } else if (slot < FX_SLOT_KEYS && off >= 8U) {
+        words = fx_words(off, o->op);
+        if (words & hot[slot]) return 0;
+    } else return 0;
+    uint32_t i = 0U;
+    while (i < *n && acct[i].acct != a) i++;
+    if (i == *n) { if (*n == FX_PRE_ACCTS) return 0; acct[(*n)++] = (FxPreAcct){ 0ULL, a }; }
+    acct[i].words |= words;
+    return 1;
+}
+/* Those of `ops` in `keep`, side by side. */
+static const FxPreOp *fx_pre_part(const FxPreOp *ops, uint32_t n, const uint8_t *keep, uint32_t *n_out, void *(*take)(void *user, size_t n), void *user) {
+    uint16_t to[FX_PRE_MAX_OPS];
+    FxPreOp *out = (FxPreOp *)take(user, ((size_t)n + 1U) * sizeof(*out));
+    uint32_t k = 0U;
+    if (!out) return NULL;
+    for (uint32_t i = 0U; i < n; i++) {
+        if (!keep[i]) continue;
+        to[i] = (uint16_t)k;
+        out[k] = ops[i];
+        if (ops[i].kind == FX_PRE_GUARD || ops[i].kind == FX_PRE_OP) out[k].a = to[ops[i].a];
+        if (ops[i].kind == FX_PRE_OP && fx_op_is_binary(ops[i].op)) out[k].b = to[ops[i].b];
+        k++;
+    }
+    *n_out = k;
+    return out;
+}
+static void fx_pre_split(FxProved *p, const FxTapeX *const *x, uint32_t n_x, void *(*take)(void *user, size_t n), void *user) {
+    static uint64_t serial;
+    uint8_t need[FX_PRE_MAX_OPS], pure[FX_PRE_MAX_OPS] = { 0 }, dyn[FX_PRE_MAX_OPS] = { 0 };
+    uint32_t n_acct = 0U;
+    uint64_t hot[FX_SLOT_KEYS] = { 0 };
+    for (uint32_t l = 0U; l < n_x; l++) for (uint32_t i = 0U; x[l] && i < x[l]->n_ops; i++) {
+        const TrjittFissionOp *o = &x[l]->ops[i];
+        if (fx_is_logged(o)) hot[o->imm >> 24] |= o->op == TRJITT_FX_STOREX ? UINT64_MAX : fx_words(o->imm & 0xFFFFFFU, o->aux);
+    }
+    p->serial = __atomic_add_fetch(&serial, 1ULL, __ATOMIC_RELAXED);
+    /* Whose accounts come with the fee payer: another one brings others. */
+    uint8_t payers[FX_SLOT_KEYS] = { 1U };
+    for (uint32_t pass = 0U; pass < 2U; pass++) for (uint32_t g = 0U; g < p->n_pre; g++) {
+        if (p->pre[g].kind != FX_PRE_GUARD) continue;
+        FxPreAcct own[FX_PRE_ACCTS], acct[FX_PRE_ACCTS];
+        uint32_t n_own = 0U, n = n_acct;
+        int ok = 1, payer = 0;
+        memcpy(acct, p->acct, sizeof(acct));
+        fx_pre_needs(p->pre, g, need);
+        for (uint32_t i = 0U; i < g && ok; i++) if (need[i] && p->pre[i].kind == FX_PRE_LOAD) ok = fx_pre_reads(&p->pre[i], hot, own, &n_own) && (pass == 0U || fx_pre_reads(&p->pre[i], hot, acct, &n));
+        for (uint32_t i = 0U; i < n_own; i++) payer |= pass == 0U ? own[i].acct == 0U : payers[own[i].acct];
+        if (pass == 0U) { for (uint32_t i = 0U; payer && i < n_own; i++) payers[own[i].acct] = 1U; continue; }
+        ok &= !payer;
+        if (ok) { memcpy(p->acct, acct, sizeof(acct)); n_acct = n; }
+        for (uint32_t i = 0U; i <= g; i++) (ok ? pure : dyn)[i] |= need[i];
+    }
+    if (!n_acct) return;
+    p->pure = fx_pre_part(p->pre, p->n_pre, pure, &p->n_pure, take, user);
+    p->dyn  = fx_pre_part(p->pre, p->n_pre, dyn,  &p->n_dyn,  take, user);
+    if (p->pure && p->dyn) p->n_acct = n_acct;
+}
+
 typedef struct FxPreCand { uint32_t op_idx; uint8_t leaf, prio; } FxPreCand;
 
 static void fx_build_pre(FxProved *p, const FxTapeX *const *x, uint32_t n_x, const uint64_t len[FX_SLOTS], uint32_t joined, void *(*take)(void *user, size_t n), void *user) {
     p->joined_mask = joined;
-    p->n_pre = 0U;
-    p->pre = NULL;
+    p->n_pre = p->n_pure = p->n_dyn = p->n_acct = 0U;
+    p->pre = p->pure = p->dyn = NULL;
+    memset(p->acct, 0, sizeof(p->acct));
     if (!joined) return;
     FxPreCand cand[512];
     uint32_t n_cand = 0U;
@@ -355,6 +483,7 @@ static void fx_build_pre(FxProved *p, const FxTapeX *const *x, uint32_t n_x, con
     memcpy(pre, buf, (size_t)n_buf * sizeof(*pre));
     p->pre = pre;
     p->n_pre = n_buf;
+    fx_pre_split(p, x, n_x, take, user);
 }
 
 /* What `w[0 .. n)` says, where the runs of all threads and processes find it. `x[0 .. n_x)`: the tapes it was made of. `len[s]`: how long the memory of

@@ -4721,7 +4721,7 @@ static int fx_kept_run(const TrjittPathStore *s, uint32_t pi, const FxNorm *z, F
     const int by_memo = fx_with_memo(p->memo, with, z, slots, left);
     if (by_memo == 0) return 0;
     if (by_memo > 0) { fx_store(p->memo->log, 0U, left, z, with); fx_kept_outcome(s, pi, z, left[0], out); fx_returned(p, env, with); return 1; }
-    if (!fx_proved_run(p->code, slots, left, s->b.debug != 0)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; }
+    if (!fx_proved_run(p->code, slots, with->stamps, z->tx == &z->own ? z->from : NULL, left, s->b.debug != 0)) { if (s->b.debug) fx_kept_where(p, pi, slots); return 0; }
     if (!fx_leave(p, left, slots, z, with)) return 0;
     fx_kept_outcome(s, pi, z, left[0], out);
     fx_returned(p, env, with);
@@ -4755,7 +4755,7 @@ static int fx_proved_tree_run(const TrjittPathStore *s, uint32_t kin, const FxTr
     if (limit < budget) return 0;
     env->cu_limit = limit - budget;
     uint64_t left[t->words];
-    if (!fx_proved_run(t->code, slots, left, 0)) return 0;
+    if (!fx_proved_run(t->code, slots, with->stamps, z->tx == &z->own ? z->from : NULL, left, 0)) return 0;
     const FxKept *p = &s->kept[t->path[left[1]]];
     if (!fx_leave(p, left, slots, z, with)) return 0;
     fx_kept_outcome(s, t->path[left[1]], z, left[0], out);
@@ -5339,7 +5339,7 @@ static int fx_code_holds(const TrjittPathStore *s, const FxKept *p, const FxNorm
     env.cu_limit = FX_CU_MAX;
     fx_slots(z, &env, &slots);
     uint64_t left[p->x.log->words];
-    const int held = fx_proved_run(p->code, &slots, left, s->b.debug != 0);
+    const int held = fx_proved_run(p->code, &slots, NULL, NULL, left, s->b.debug != 0);
     if (!held && s->b.debug) fprintf(stderr, "fission: the code does not hold for the transaction it was recorded from\n");
     return held;
 }

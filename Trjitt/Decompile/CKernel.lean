@@ -813,15 +813,31 @@ def accountTierFn : CFn where
           (.ret (.litU8 3))
           (.ret (.litU8 0))))
 
+def guardMemoOkFn : CFn where
+  name := "trjitt_early_guard_memo_ok"
+  doc := "/* Do the guards of schema `want_schema` still hold for an account on which those of `stamped_schema` held at `stamped_ver`? A committed\n * account (`cur_ver` != UINT64_MAX - 1) of that version, or of any other if its owner, flags and length are the same (`same_owner_len`) and\n * none of the chunks that the guards read (`guard_chunks`) is in `dirty_chunks_since`. No byte of the account is read. Schema 0: no guards. */"
+  params :=
+    [ ("stamped_schema", .u64), ("want_schema", .u64), ("stamped_ver", .u64), ("cur_ver", .u64),
+      ("guard_chunks", .u64), ("dirty_chunks_since", .u64), ("same_owner_len", .bool) ]
+  retTy := .bool
+  body :=
+    .ret (andChain
+      [ .bin .neU64 (.var 1) (.litU64 0),
+        .bin .eqU64 (.var 0) (.var 1),
+        .bin .neU64 (.var 3) (.litU64 EarlyKernel.overlay_),
+        .bin .orB (.bin .eqU64 (.var 2) (.var 3))
+          (.bin .andB (.var 6) (.bin .eqU64 (.bin .andU64 (.var 4) (.var 5)) (.litU64 0))) ])
+
 def earlyHeader : CHeader where
   guard := "TRJITT_EARLY_H"
-  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * Multi-tier per-account validation (`trjitt_early_account_tier`, `accountTier_take_sound` in EarlyKernelSound.lean):\n *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);\n *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;\n *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):\n *     generalized `[least, most]` overflow/underflow-safe balance room & shift (`cur + (post - seen)`);\n *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit\n *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.\n *\n * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in\n * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
+  about := "/* Written by scripts/kernel_c.py from Trjitt/Decompile/CKernel.lean. Do not edit.\n *\n * A transaction ran before its turn, on copies of its accounts. May its result be taken at the turn?\n *\n *   i = trjitt_early_changed(names of the copies, names now, n);\n *   if (i == UINT64_MAX) store the accounts as the run left them;\n *   else if (i == 0 && trjitt_early_payer(same, least, most, balance now))\n *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;\n *   else run the transaction.\n *\n * Multi-tier per-account validation (`trjitt_early_account_tier`, `accountTier_take_sound` in EarlyKernelSound.lean):\n *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);\n *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;\n *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):\n *     generalized `[least, most]` overflow/underflow-safe balance room & shift (`cur + (post - seen)`);\n *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit\n *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.\n *\n * Guards of an account that held once (`trjitt_early_guard_memo_ok`, `Run.hit_sound` in VersionGuardMemo.lean): they hold until one of the\n * chunks that they read is written, or owner, flags or length change.\n *\n * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in\n * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.\n * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */"
   fns :=
     [ differFn, changedFn, differOvFn, changedOvFn,
       leastFn, mostFn, payerFn, balanceFn,
       verOkFn, roomOkFn, leastEndFn, mostEndFn,
       unreadDataOkFn, chunkIdxFn, chunkBitFn, chunkMarkFn,
-      chunksOkFn, chunkMergeOkFn, chunkSelectFn, accountTierFn ]
+      chunksOkFn, chunkMergeOkFn, chunkSelectFn, accountTierFn,
+      guardMemoOkFn ]
 
 theorem earlyHeader_wf : earlyHeader.wf = true := rfl
 
@@ -1205,6 +1221,12 @@ theorem accountTierFn_sound
     · rfl
   · rfl
 
+theorem guardMemoOkFn_sound (stampedSchema wantSchema stampedVer curVer guardChunks dirtyChunksSince : UInt64) (sameOwnerLen : Bool) :
+    guardMemoOkFn.eval []
+      [ .u64 stampedSchema, .u64 wantSchema, .u64 stampedVer, .u64 curVer,
+        .u64 guardChunks, .u64 dirtyChunksSince, .bool sameOwnerLen ] =
+      some (.bool (EarlyKernel.guardMemoOk stampedSchema wantSchema stampedVer curVer guardChunks dirtyChunksSince sameOwnerLen)) := rfl
+
 end Early
 
 /-! ## CLI entry point for `scripts/kernel_c.py` -/
@@ -1256,5 +1278,6 @@ def cli (args : List String) : IO UInt32 := do
 #trjitt_verify_axioms chunkMergeOkFn_sound
 #trjitt_verify_axioms chunkSelectFn_sound
 #trjitt_verify_axioms accountTierFn_sound
+#trjitt_verify_axioms guardMemoOkFn_sound
 
 end Trjitt.Decompile.CKernel

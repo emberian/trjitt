@@ -33,7 +33,7 @@
 #include "sim_test_util.h"
 #undef now_ns
 
-#include "../sim/pool_fission.h"
+#include "../sim/pool_fission_internal.h"
 #include "lean_svm_jit.h"
 #include "trjitt_host.h"
 
@@ -1224,6 +1224,7 @@ typedef struct LedgerAcct {
     uint64_t len;
     uint8_t *data;
     TrjittSimProgram *prog;
+    TrjittPathStamp stamp;      /* of the pass with stamps */
 } LedgerAcct;
 
 typedef struct Ledger {
@@ -1832,6 +1833,15 @@ static void lazy_ledger_write_cb(void *user, uint32_t account, uint64_t offset,
     memcpy(r->data + offset, bytes, (size_t)len);
 }
 
+/* The same, and what the stamp of the account has to know of it. */
+static void stamped_ledger_write_cb(void *user, uint32_t account, uint64_t offset,
+                                    const void *bytes, uint64_t len) {
+    LedgerAcct *r = ((LazyWriteCtx *)user)->recs[account];
+    const uint64_t at = offset == TRJITT_PATH_LAMPORTS ? 0ULL : 8ULL + offset;
+    for (uint64_t w = at / 8ULL; len && w <= (at + len - 1ULL) / 8ULL; w++) r->stamp.dirty |= 1ULL << (w % 64ULL);
+    lazy_ledger_write_cb(user, account, offset, bytes, len);
+}
+
 static void poison_write_cb(void *user, uint32_t account, uint64_t offset,
                             const void *bytes, uint64_t len) {
     (void)account; (void)offset; (void)bytes; (void)len;
@@ -2267,6 +2277,67 @@ int main(int argc, char **argv) {
     uint64_t trace_amm_warm_ns = mono_ns() - t_trace_w0;
     total_diffs += ledger_verify_parity("Proved Whole-Tx Trace (`trjitt_path_run_write`)", &ref_ledger, &trace_ledger);
 
+    /* Once more, by a host that keeps a version and the words written since for each account: a swap writes the reserves and leaves the
+     * version, so the guards on the rest of the pool, the mints and the vaults need not be asked again. */
+    Ledger stamp_ledger;
+    ledger_clone(&stamp_ledger, &W.init_ledger);
+    {
+        LedgerAcct *pa = ledger_find(&stamp_ledger, W.prog_t22.b);  pa->prog = full_progs[0];
+        LedgerAcct *pb = ledger_find(&stamp_ledger, W.prog_1hop.b); pb->prog = full_progs[1];
+        LedgerAcct *pc = ledger_find(&stamp_ledger, W.prog_2hop.b); pc->prog = full_progs[2];
+    }
+    for (uint32_t a = 0U; a < LEDGER_CAP; a++) stamp_ledger.entries[a].stamp = (TrjittPathStamp){ 1ULL + a, 0ULL };
+    uint64_t t_stamp_w0 = mono_ns();
+    for (uint32_t i = 0U; i < W.n_amm_txs; i++) {
+        TrjittSimTx htx = W.txs[i];
+        htx.host_rules = TRJITT_SIM_HOST_LIMITS | TRJITT_SIM_HOST_FEE;
+        htx.cu_limit   = 400000U;
+        htx.heap_bytes = 32768U;
+
+        TrjittPathAccount pac[16];
+        LedgerAcct *precs[16];
+        TrjittPathStamp stamps[16];
+        for (uint32_t a = 0U; a < htx.static_accounts_len; a++) {
+            LedgerAcct *r = ledger_find(&stamp_ledger, htx.static_accounts[a]);
+            assert(r != NULL);
+            precs[a] = r;
+            stamps[a] = r->stamp;
+            pac[a] = (TrjittPathAccount){
+                .lamports   = &r->lamports,
+                .data       = r->data,
+                .owner      = r->owner,
+                .data_len   = r->len,
+                .program    = r->prog,
+                .executable = r->executable
+            };
+        }
+        /* Fee is taken prior to `HOST_FEE` path run */
+        precs[0]->lamports -= 5000ULL;
+        precs[0]->stamp.dirty |= 1ULL;
+        stamps[0] = precs[0]->stamp;
+        LazyWriteCtx wctx = { precs, pac, 0ULL };
+        TrjittPathOutcome pout;
+        int held = trjitt_path_run_write(pstore, &htx, pac, stamps, &slot_clock, NULL,
+                                         stamped_ledger_write_cb, &wctx, &pout);
+        assert(held == 1);
+        if (memcmp(&pout.err, &ref_out[i].err, sizeof(TrjittSimErr)) != 0 ||
+            pout.units_consumed != ref_out[i].units) {
+            fprintf(stderr, "FAIL [ProvedTrace, stamps]: tx %u err/cu mismatch (got %u/%u/%" PRIu64 ", ref %u/%u/%" PRIu64 ")\n",
+                    i, pout.err.kind, pout.err.custom_code, pout.units_consumed,
+                    ref_out[i].err.kind, ref_out[i].err.custom_code, ref_out[i].units);
+            total_diffs++;
+        }
+    }
+    uint64_t stamp_amm_warm_ns = mono_ns() - t_stamp_w0;
+    total_diffs += ledger_verify_parity("Proved Whole-Tx Trace with version stamps", &ref_ledger, &stamp_ledger);
+    {
+        uint64_t asked = 0ULL, known = 0ULL;
+        fx_pre_counts(&asked, &known);
+        printf("  version stamps: %" PRIu64 " runs asked the stamps, %" PRIu64 " knew the answer; %.0f ns a transaction, %.0f without\n",
+               asked, known, (double)stamp_amm_warm_ns / W.n_amm_txs, (double)trace_amm_warm_ns / W.n_amm_txs);
+        if (!known) { fprintf(stderr, "FAIL [ProvedTrace, stamps]: no guard was known from a stamp\n"); total_diffs++; }
+    }
+
     /* ========================================================================
      * 4. Section C: Multi-Branch DLMM Router (~35% Cold) — `KindHandover`
      * ======================================================================== */
@@ -2614,6 +2685,7 @@ int main(int argc, char **argv) {
     trjitt_sim_snapshot_free(snap_full);
     trjitt_sim_program_store_free(full_store);
     ledger_free(&rec_state);
+    ledger_free(&stamp_ledger);
     ledger_free(&trace_ledger);
     ledger_free(&fis_ledger);
     ledger_free(&full_ledger);

@@ -35,7 +35,9 @@
  *                 PATHS_ORDER=1 leaves the messages as they are but for the addresses)
  *   PATHS_MEMO (0; 1: every run is made twice, on a copy without and then with a memo (`trjitt_path_run_memo`), which has to
  *                 make no difference; 2: with stamps for the accounts too, some of which are only marked dirty where they changed; 3: with stamps
- *                 that do not say when an account has changed, which the test has to notice)
+ *                 that do not say when an account has changed, which the test has to notice; 4: stamps as with 2 that go on after a path
+ *                 wrote, and no memo: for the prologue of the proved code, which has to have used them. With FX_PRE_CHECK defined it evaluates
+ *                 what a stamp answered as well)
  *   PATHS_NONCE (0; 1, with PATHS_HOST: every run is made once more as a message with a durable nonce, which begins with an instruction that the
  *                 host has done (TRJITT_SIM_HOST_NONCE). It has to come out the same, one instruction later and 150 units dearer; and without that instruction not at all)
  *   PATHS_ENTRIES (4; how many entries the memo has)
@@ -253,7 +255,7 @@ static int path_run_memo(TrjittPathStore *ps, const TrjittSimTx *tx, const Trjit
         Named *q = named_at(tx->static_accounts[a]);
         const int same_form = q->mem && q->len == ac[a].data_len && memcmp(q->owner, ac[a].owner, 32U) == 0;
         const uint64_t d = same_form ? differing(q->mem, MEM(ac[a]), 8U + q->len) : UINT64_MAX;
-        if (memo_mode < 3U || !q->s.version) {
+        if (memo_mode != 3U || !q->s.version) {
             if (!same_form || !q->s.version || (d && (next_version & 1U))) q->s = (TrjittPathStamp){ next_version++, 0ULL };
             else { q->s.dirty |= d; next_version += d != 0ULL; }
         }
@@ -269,7 +271,8 @@ static int path_run_memo(TrjittPathStore *ps, const TrjittSimTx *tx, const Trjit
         if (memcmp(MEM(cp[a]), MEM(ac[a]), 8U + (size_t)ac[a].data_len) != 0) differs = 1;
         /* what the stamps say of what the path wrote */
         if (memo_mode > 1U && st[a].version && (st[a].version != q->s.version || (differing(q->mem, MEM(ac[a]), 8U + q->len) & ~st[a].dirty))) differs = 1;
-        q->s = st[a];
+        if (memo_mode == 4U) q->s.dirty |= differing(q->mem, MEM(ac[a]), 8U + q->len);
+        else q->s = st[a];
         named_keep(q, tx->static_accounts[a], &ac[a]);
         free(MEM(cp[a]));
     }
@@ -281,6 +284,12 @@ static uint64_t memo_verdict(void) {
     if (nonce_runs) printf("with a nonce: %" PRIu64 " runs, %" PRIu64 " on a path; %" PRIu64 " differ\n", nonce_runs, nonce_held, nonce_bad);
     if (nonce_bad || (env_u("PATHS_NONCE", 0U) && !nonce_held)) return 1ULL;
     if (!memo_mode) return 0ULL;
+    if (memo_mode == 4U) {
+        uint64_t asked, known;
+        fx_pre_counts(&asked, &known);
+        printf("stamps: %" PRIu64 " runs asked them, %" PRIu64 " knew the answer; %" PRIu64 " differ from a run without\n", asked, known, memo_bad);
+        return memo_bad + (asked && !known);
+    }
     TrjittPathMemoStats m;
     trjitt_path_memo_stats(memo, &m);
     printf("memo: %" PRIu64 " runs, %" PRIu64 " with all words as before, %" PRIu64 " with some; %" PRIu64 " differ from a run without\n", m.n_run, m.n_known, m.n_part, memo_bad);
@@ -569,7 +578,7 @@ int main(int argc, char **argv) {
             o.default_cu_limit = cu_limit = fix.default_cu_limit;       /* an option: fixed for the life of a store */
             if (ps) { add_stats(&s, ps); trjitt_path_store_free(ps); }
             ps = shared ? shared_store(&o) : trjitt_path_store_new(&o, 0U, 0U);
-            if (env_u("PATHS_MEMO", 0U) || spin) trjitt_path_store_unproved_memos(ps);
+            if ((env_u("PATHS_MEMO", 0U) && env_u("PATHS_MEMO", 0U) != 4U) || spin) trjitt_path_store_unproved_memos(ps);
             if (!ps) { printf("no store\n"); return 2; }
         }
         const uint32_t n = fix.tx.static_accounts_len;

@@ -13,7 +13,7 @@ namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64Emit.pushFaultTableEntry Trjitt.Backend.Arm64Emit.pushTableU32LE from Trjitt.Backend.Arm64Emit
 open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Arm64ColdStepper.emitArm64ReloadGuestRegs
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
@@ -98,6 +98,17 @@ theorem allocFaults_keeps (X : Nat) (l : List (TrapSite × ExitCode × UInt32 ×
   | nil => intro t o q; exact .refl _ _
   | cons x l ih => intro t o q; exact KeepsO.trans (KeepsO.push (h := .refl _ _) _) (ih _ _ _)
 
+theorem allocMemCall_keeps (X : Nat) (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+    KeepsO X o (allocMemCall k? o q).2.1 := by
+  unfold allocMemCall
+  cases k? with
+  | none => exact .refl _ _
+  | some k =>
+    dsimp only
+    cases findMemCall q k with
+    | none => dsimp only; exact .push (h := .refl _ _) _
+    | some _ => exact .refl _ _
+
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
@@ -105,7 +116,8 @@ theorem keeps_slot (X : Nat) (isl : UInt32) (bi stop k : Nat) (t : SlotSt) :
     Keeps X (t.buf, t.offs) ((slotNext ir plan isl bi stop k t).buf, (slotNext ir plan isl bi stop k t).offs) := by
   unfold slotNext
   split
-  · split <;> exact ⟨inferInstance, allocFaults_keeps _ _ _ _ _ _ _⟩
+  · dsimp only
+    split <;> exact ⟨inferInstance, (allocFaults_keeps _ _ _ _ _ _ _).trans (allocMemCall_keeps _ _ _ _)⟩
   · exact .refl _ _
 
 theorem keeps_slots (X : Nat) (isl : UInt32) (bi stop n k : Nat) (t : SlotSt) :
@@ -159,6 +171,10 @@ theorem edge_rest (isl : UInt32) (bi k : Nat) (t : SlotSt) : Grew t.buf (sliceEd
   · exact ⟨inferInstance, rfl, rfl, rfl, rfl, rfl, rfl⟩
   · exact ⟨.refl _, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+theorem edge_memCalls (isl : UInt32) (bi k : Nat) (t : SlotSt) : (sliceEdge ir plan isl bi k t).memCalls = t.memCalls := by
+  unfold sliceEdge
+  split <;> rfl
+
 omit ir in
 theorem bindBody_size (bi k : Nat) (v : UInt32) (o : Array UInt32) : (bindBody plan bi k v o).size = o.size := by
   unfold bindBody; split
@@ -193,11 +209,13 @@ theorem last_slot (isl : UInt32) (bi stop k : Nat) {a : Nat} (t : SlotSt) (h : L
   obtain ⟨m, h1, h2, h3, h4⟩ := h
   unfold slotNext
   split
-  · split
+  · dsimp only
+    split
     · rename_i pair _
       have g : Grew t.buf (t.buf.emitArm64Word pair.word) := inferInstance
       exact ⟨_, rfl, Nat.le_trans h2 h3, g.le, fun ha => ⟨(h4 ha).2, g.al (h4 ha).2⟩⟩
-    · have g : Grew t.buf (emitOpToBuf t.buf (slotEnv ir plan isl bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).1) t.pc (ir.getSlot t.pc)) := inferInstance
+    · have g : Grew t.buf (emitOpToBuf t.buf (slotEnv ir plan isl bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).1
+          (slotMemCall ir plan bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1 t).1) t.pc (ir.getSlot t.pc)) := inferInstance
       exact ⟨_, rfl, Nat.le_trans h2 h3, g.le, fun ha => ⟨(h4 ha).2, g.al (h4 ha).2⟩⟩
   · exact ⟨m, h1, h2, h3, h4⟩
 
@@ -417,12 +435,13 @@ include g
 instance (v : Version) (c : AgaveConfig) : Grew a (emitArm64MidCallPush b v c) := by unfold emitArm64MidCallPush; grow
 end
 
+set_option linter.tactic.unusedName false in
 attribute [local irreducible] emitArm64ColdJccDispatch emitArm64ColdCase in
 theorem keeps_mid {X : Nat} {x p : Cur} (h : Keeps X x p) (mc : Arm64ColdMidConfig) (l1 l2 l3 l4 l5 l6 l7 l8 l9 : UInt32) :
     Keeps X x (emitArm64ColdMidCases p mc l1 l2 l3 l4 l5 l6 l7 l8 l9) := by
   unfold emitArm64ColdMidCases
   dsimp (config := {zeta := false}) only
-  extract_lets md dc s1 s2 q1 n1 o1 b1 b2 s3 b3 o3 o4 n2 o5 b5 b6 s4 b7 o7 o8 s5 s6 s7 s8 b9 o9 n3 o10
+  extract_lets md dc s1 s2 q1 n1 o1 b1 b2 s3 b3 o3 o4 n2 o5 b5 b6 s4 b7 o7 o8 s5 s6 s7 s8 b9 _ _ _
   haveI hdc : ∀ (a b : CodeBuf) [Grew a b], Grew a (dc b) := fun a b _ => by dsimp only [dc]; infer_instance
   have k2 : Keeps X x s2 := keeps_case (keeps_case h _ _ _) _ _ _
   clear_value dc

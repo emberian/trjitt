@@ -51,6 +51,7 @@ theorem div_halt (R : relocOk cb offs = true) (hwf : OperandWf ir) (hver : emv.v
 
 /-- The two relocated words of a call. -/
 theorem call_links (R : relocOk cb offs = true) {tgt : UInt32} (hinv : emv.isInvalidCallImm tgt = false)
+    (hmc : emv.memCallStubOf st.vm.pc = none)
     (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (emitOpToBuf b emv st.vm.pc (.callImm tgt)) cb)
     (hlen : measureCallPushWords ir.version ir.cfg ≤ slack) :
@@ -58,7 +59,7 @@ theorem call_links (R : relocOk cb offs = true) {tgt : UInt32} (hinv : emv.isInv
         (wordOf offs (emv.callDepthStubOf st.vm.pc)) 18 ∧
       Link cb offs (emv.pcToBlockId tgt.toNat) (i + measureCallPushWords ir.version ir.cfg) 1
         (wordOf offs (emv.pcToBlockId tgt.toNat)) 25 := by
-  simp only [emitOpToBuf, hinv, Bool.false_eq_true, ↓reduceIte, hver, hcfg] at ext
+  simp only [emitOpToBuf, hinv, hmc, Bool.false_eq_true, ↓reduceIte, hver, hcfg] at ext
   have e2 : CodeBufExtends (emitFixupWord (emitCallPushToBuf b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc))
       (encodeBl 0#26) (emv.pcToBlockId tgt.toNat) fixupBl26) cb := (CodeBufExtends.emitArm64Word _ _).trans ext
   have sz1 : (emitCallPushToBuf b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc)).bytes.size =
@@ -96,7 +97,8 @@ theorem call_links (R : relocOk cb offs = true) {tgt : UInt32} (hinv : emv.isInv
 theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {ret : Arm64Rel.Stk} {tgt : UInt32}
     (R : relocOk cb offs = true) (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hvalid : (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false)
-    (hinv : emv.isInvalidCallImm tgt = false) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
+    (hinv : emv.isInvalidCallImm tgt = false) (hmc : emv.memCallStubOf st.vm.pc = none)
+    (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64) (hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64)
     (hlen : measureCallPushWords ir.version ir.cfg ≤ slack)
     (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
@@ -112,8 +114,8 @@ theorem call_slot_linked {arena : NativeArena} {env : HostEnv} {fixed : Bool} {r
         MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧ ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
       TrapStep base (applyArm64Fixups cb offs) ir sys st s .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } n
         (wordOf offs (emv.callDepthStubOf st.vm.pc)) := by
-  obtain ⟨Ld, Lt⟩ := call_links (st := st) R hinv hver hcfg hsz ext hlen
-  exact call_slot hop hvalid hinv hver hcfg hmax hbump hsize hcu hpc hcold hrel hw hsz ext hat Ld Lt I ho deep hret
+  obtain ⟨Ld, Lt⟩ := call_links (st := st) R hinv hmc hver hcfg hsz ext hlen
+  exact call_slot hop hvalid hinv hmc hver hcfg hmax hbump hsize hcu hpc hcold hrel hw hsz ext hat Ld Lt I ho deep hret
 
 /-- The length hypothesis holds for the runtime's configurations. -/
 theorem push_short : ∀ v ∈ ([.v0, .v1, .v2, .v3] : List Version), ∀ gaps : Bool,

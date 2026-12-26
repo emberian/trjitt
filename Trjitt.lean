@@ -414,6 +414,9 @@ import Trjitt.Backend.Arm64ImageData
 import Trjitt.Backend.Arm64OracleHost
 import Trjitt.Backend.Arm64TxHost
 import Trjitt.Backend.Arm64DriverLayout
+import Trjitt.Backend.Arm64MemCall
+import Trjitt.Backend.Arm64MemCallExec
+import Trjitt.Backend.Arm64MemCallSim
 import Trjitt.Backend.Arm64PayNext
 import Trjitt.Backend.Arm64SharedEdge
 import Trjitt.Backend.Arm64ProgramSim
@@ -723,13 +726,14 @@ import Trjitt.CallReadsWitness
 import Trjitt.CpiSolanaReads
 import Trjitt.CpiSolanaReadsWitness
 import Trjitt.Decompile.KindHandover
+import Trjitt.Decompile.KindStamped
 import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.KindLoopSandwich
 import Trjitt.Ir.SkewMeter
 import Trjitt.Backend.X64SkewMeterPlan
 import Trjitt.Ir.SkewElide
-import Trjitt.Decompile.SkewWaveState
 import Trjitt.Ir.StackAliasFold
 import Trjitt.Ir.LeafInlineCore
 import Trjitt.Ir.LeafInline
 import Trjitt.Ir.IntrinsicCollapseCore
+import Trjitt.Decompile.SkewWaveState

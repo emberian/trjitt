@@ -211,23 +211,35 @@ static void layout(TrjittNativeCtx *c, int v3) {
     fill_tables(c, t, v3);
 }
 
-/* Deterministic check of packed 2 x u16 (row0, row1) region_guess LRU shift & row1 hit without binary search. */
+/* Deterministic check of packed 2 x u16 (row0, row1) region_guess LRU shift & row1 hit MRU rotation. */
 static int check_two_way_lru(TrjittNativeCtx *c, void *fn, int v3) {
     memset(c, 0, sizeof *c);
     c->stack_ptr = c->stack_wptr = host + 8192;
     c->stack_len = c->stack_wlen = 8192;
-    table[0] = (TrjittExtRegion){4ULL << 32,          256, host + 32768,       0, 0};
-    table[1] = (TrjittExtRegion){(4ULL << 32) + 1024, 256, host + 32768 + 256, 0, 1};
-    table[2] = (TrjittExtRegion){(4ULL << 32) + 2048, 256, host + 32768 + 512, 0, 2};
+    table[0] = (TrjittExtRegion){4ULL << 32,          256, host + 32768,       TRJITT_EXT_REGION_WRITABLE, 0};
+    table[1] = (TrjittExtRegion){(4ULL << 32) + 1024, 256, host + 32768 + 256, TRJITT_EXT_REGION_WRITABLE, 1};
+    table[2] = (TrjittExtRegion){(4ULL << 32) + 2048, 256, host + 32768 + 512, TRJITT_EXT_REGION_WRITABLE, 2};
     c->ext_regions_ptr   = table;
     c->ext_regions_count = 3;
     fill_tables(c, frame + FRAME, v3);
     c->region_guess[0] = 0xFFFFFFFFU;
 
     uint64_t r[30];
-    uint64_t src_vas[3] = {(4ULL << 32) + 1024, (4ULL << 32) + 2048, (4ULL << 32) + 1024};
-    uint32_t expect_guess[3] = {(0xFFFFU << 16) | 1U, (1U << 16) | 2U, (1U << 16) | 2U};
-    for (int step = 0; step < 3; step++) {
+    /* Load path (MEMCPY from ext -> stack):
+     *   step 0: miss -> search installs (0xFFFF << 16) | 1
+     *   step 1: miss -> search shifts row0->row1 and installs (1 << 16) | 2
+     *   step 2: row1 hit (1) -> MRU rotates (1 << 16) | 2 to (2 << 16) | 1
+     *   step 3: row0 hit (1) -> inline hit keeps (2 << 16) | 1
+     *   step 4: row1 hit (2) -> MRU rotates (2 << 16) | 1 back to (1 << 16) | 2 */
+    uint64_t src_vas[5] = {
+        (4ULL << 32) + 1024, (4ULL << 32) + 2048, (4ULL << 32) + 1024,
+        (4ULL << 32) + 1024, (4ULL << 32) + 2048
+    };
+    uint32_t expect_guess[5] = {
+        (0xFFFFU << 16) | 1U, (1U << 16) | 2U, (2U << 16) | 1U,
+        (2U << 16) | 1U, (1U << 16) | 2U
+    };
+    for (int step = 0; step < 5; step++) {
         memset(r, 0, sizeof r);
         c->halt_pc = LEAVE;
         r[0]  = (uint64_t)(uintptr_t)c;
@@ -240,8 +252,30 @@ static int check_two_way_lru(TrjittNativeCtx *c, void *fn, int v3) {
         r[29] = (uint64_t)(uintptr_t)(frame + FRAME);
         enter(r, fn);
         if (r[27] != 0 || c->region_guess[0] != expect_guess[step]) {
-            printf("FAIL 2-way region_guess LRU step %d: refused=%" PRIu64 " guess=0x%08" PRIx32 " want=0x%08" PRIx32 "\n",
+            printf("FAIL 2-way region_guess LRU load step %d: refused=%" PRIu64 " guess=0x%08" PRIx32 " want=0x%08" PRIx32 "\n",
                    step, r[27], c->region_guess[0], expect_guess[step]);
+            return 1;
+        }
+    }
+    /* Store path (MEMSET into writable ext): verify row1 hit MRU rotation for writable=true too. */
+    c->region_guess[0] = (1U << 16) | 2U;
+    uint64_t dst_vas[2] = {(4ULL << 32) + 1024, (4ULL << 32) + 2048};
+    uint32_t expect_wr[2] = {(2U << 16) | 1U, (1U << 16) | 2U};
+    for (int step = 0; step < 2; step++) {
+        memset(r, 0, sizeof r);
+        c->halt_pc = LEAVE;
+        r[0]  = (uint64_t)(uintptr_t)c;
+        r[2]  = dst_vas[step];
+        r[3]  = 0x5AU;
+        r[4]  = 32;
+        r[11] = (2ULL << 32) + 4096;
+        r[12] = 100;
+        r[13] = MEMSET;
+        r[29] = (uint64_t)(uintptr_t)(frame + FRAME);
+        enter(r, fn);
+        if (r[27] != 0 || c->region_guess[0] != expect_wr[step]) {
+            printf("FAIL 2-way region_guess LRU store step %d: refused=%" PRIu64 " guess=0x%08" PRIx32 " want=0x%08" PRIx32 "\n",
+                   step, r[27], c->region_guess[0], expect_wr[step]);
             return 1;
         }
     }

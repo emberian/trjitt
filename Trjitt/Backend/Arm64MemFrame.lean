@@ -140,7 +140,7 @@ theorem findTo_run {k n missLbl : Nat} (wr : Bool) {rv : BitVec 5} (o : At base 
     (h1 : Sub k [(movR 13#5 rv ⟨by decide, hrv⟩).op])
     (h2 : Sub (k + 1) [encodeBl (dist 26 (k + 1) (lk wr))])
     (h3 : Sub (k + 2) [encodeCbz64 13#5 (dist 19 (k + 2) missLbl)])
-    (hk : k + 2 < 484 ∧ missLbl ≤ 484)
+    (hk : k + 2 < 498 ∧ missLbl ≤ 498)
     {va : UInt64} (hv : z0.G rv = va.toBitVec) (hn : (z0.G 4#5).toNat = n) (h0 : 0 < n) (hlt : n < 4096)
     (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     Go t (fun u => ∃ z', In ver env L0 L m F z0 z' u ∧
@@ -194,7 +194,7 @@ theorem find_run {k n : Nat} (wr : Bool) {rv : BitVec 5} (o : At base k z t)
     (h1 : Sub k [(movR 13#5 rv ⟨by decide, hrv⟩).op])
     (h2 : Sub (k + 1) [encodeBl (dist 26 (k + 1) (lk wr))])
     (h3 : Sub (k + 2) [encodeCbz64 13#5 (dist 19 (k + 2) 238)])
-    (hk : k + 2 < 484)
+    (hk : k + 2 < 498)
     {va : UInt64} (hv : z0.G rv = va.toBitVec) (hn : (z0.G 4#5).toNat = n) (h0 : 0 < n) (hlt : n < 4096)
     (cfg : AgaveConfig) (hg : cfg.enableStackFrameGaps = false) :
     Go t (fun u => ∃ z', In ver env L0 L m F z0 z' u ∧
@@ -202,15 +202,15 @@ theorem find_run {k n : Nat} (wr : Bool) {rv : BitVec 5} (o : At base k z t)
       (At base 238 z' u ∨ (At base (k + 3) z' u ∧ WinPtr L m va.toNat n wr (z'.G 13#5) ∧ z'.G 16#5 = z.G 16#5))) :=
   findTo_run wr o I hrv hrv' h1 h2 h3 ⟨hk, by decide⟩ hv hn h0 hlt cfg hg
 
-/-- **Cold `TRJITT_EXT_REGION_LAZY_READ` slice lookup via `lLoadSlow` (`484`).** -/
+/-- **Cold `TRJITT_EXT_REGION_LAZY_READ` slice lookup via `lLoadSlow` (`498`).** -/
 theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.ver = ver)
     {k n : Nat} {rv : BitVec 5} (o : At base k z t) (I : In ver env L0 L m F z0 z t)
     (hrv : rv ≠ 31#5) (hrv' : rv ∉ inClob)
     (h1 : Sub k [(pop' 16#5 17#5 2#7).op, (movR 13#5 rv ⟨by decide, hrv⟩).op, (movR 14#5 4#5).op])
-    (h2 : Sub (k + 3) [encodeBl (dist 26 (k + 3) 484)])
+    (h2 : Sub (k + 3) [encodeBl (dist 26 (k + 3) 498)])
     (h3 : Sub (k + 4) [(push' 16#5 17#5 (BitVec.ofInt 7 (-2))).op])
     (h4 : Sub (k + 5) [encodeCbz64 13#5 (dist 19 (k + 5) 238)])
-    (hk : k + 5 < 484)
+    (hk : k + 5 < 498)
     {va : UInt64} (hv : z0.G rv = va.toBitVec) (hn : z0.G 4#5 = BitVec.ofNat 64 n) (h0 : 1 ≤ n) (hlt : n < 4096) :
     OGo H g t (fun u => ∃ L' z', In ver env L0 L' m F z0 z' u ∧
       (At base 238 z' u ∨ (At base (k + 6) z' u ∧ WinPtr L' m va.toNat n false (z'.G 13#5)))) := by
@@ -226,8 +226,8 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
   -- 1..3: pop (x16, x17); mov x13, rv; mov x14, x4
   refine OGo.trans (o.code [pop' 16#5 17#5 2#7, movR 13#5 rv ⟨by decide, hrv⟩, movR 14#5 4#5] h1
     ⟨I.ready.align, trivial, trivial, trivial⟩).liftM fun t1 o1 => ?_
-  -- 4: bl 484
-  refine OGo.trans (At.bl o1 (j := 484) h2 ⟨by simp; omega, by decide⟩).liftM fun t2 o2 => ?_
+  -- 4: bl 498
+  refine OGo.trans (At.bl o1 (j := 498) h2 ⟨by simp; omega, by decide⟩).liftM fun t2 o2 => ?_
   generalize hz2 : (⟨up (exec [pop' 16#5 17#5 2#7, movR 13#5 rv ⟨by decide, hrv⟩, movR 14#5 4#5] z).G
     30#5 (base.at (k + 4)),
     (exec [pop' 16#5 17#5 2#7, movR 13#5 rv ⟨by decide, hrv⟩, movR 14#5 4#5] z).F,
@@ -274,7 +274,7 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
       rw [I.sp, show BitVec.ofInt 64 (16 * 1) = 16#64 by decide, BitVec.sub_add_cancel]]
     exact aligned4_add_mul16 _ 1 I.ready.align
   have hsp2 : CheckSPAlignment t2 := align_of o2 (by rw [g31]; exact al0)
-  have hslow : HasWords base.B (base.J + 484) t2 (lazyLoadHelperWords ver) := by
+  have hslow : HasWords base.B (base.J + 498) t2 (lazyLoadHelperWords ver) := by
     rw [← hver]; exact base.slowWords o2.at'.1
   have hm_t2 : GuestMapped ver env L m t2 :=
     I.ready.mapped.frame (fun _ _ _ _ _ => congrFun hm2 _) (fun _ _ => congrFun hm2 _)
@@ -289,7 +289,7 @@ theorem lazyCall_run (H : HostCallContract ver env sys) (g : HostSide) (hver : b
     exact Nat.mod_eq_of_lt (by omega)
   have r31_t2 : r (.GPR 31#5) t2 = z0.G 31#5 := (o2.gpr 31#5).trans g31
   -- 5: run `lazyLoadHelper` on `oracleMachine H`
-  obtain ⟨kh, t3, r3, out⟩ := lazyLoadHelper H base.B (base.J + 484) F t2 g o2.at'.2 o2.err hsp2 hslow
+  obtain ⟨kh, t3, r3, out⟩ := lazyLoadHelper H base.B (base.J + 498) F t2 g o2.at'.2 o2.err hsp2 hslow
     I.ready.wf hm_t2 htr_t2 htab_t2 hx_t2 hF_t2 (by rw [r31_t2]; exact hroom) (by rw [r31_t2]; exact hbel) hr.2.2
     va h0 (by omega) ((o2.gpr 13#5).trans g13) ((o2.gpr 14#5).trans g14)
   obtain ⟨ret, htr3, _, L', hflat', hm3, htab3, hout3⟩ := out
@@ -406,7 +406,7 @@ structure Refused (ver : Version) (env : HostEnv) (L0 : HostLayout) (m : GuestMe
 theorem miss_run (hver : base.ver = ver) (o : At base 238 z t) (I : In ver env L0 L m F z0 z t) :
     Go t (Refused ver env L0 m F base z0) := by
   refine Go.trans (pop_run o (by decide +kernel) I.ready.align I.sp I.saved) fun t1 ⟨z1, o1, hM, h30, h13, h31, s1⟩ => ?_
-  refine Go.trans (At.b o1 (j := 483) (by decide +kernel)) fun t2 o2 => ?_
+  refine Go.trans (At.b o1 (j := 497) (by decide +kernel)) fun t2 o2 => ?_
   refine Go.mono (At.out o2) fun u o3 => ?_
   rw [hver] at o3
   have hMu : u.mem = t.mem := o3.mem.trans (hM.trans o.mem.symm)

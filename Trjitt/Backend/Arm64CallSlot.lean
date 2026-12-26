@@ -355,7 +355,8 @@ theorem guest_call {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     the callee are where their targets resolve to. -/
 theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hvalid : (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false)
-    (hinv : emv.isInvalidCallImm tgt = false) (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
+    (hinv : emv.isInvalidCallImm tgt = false) (hmc : emv.memCallStubOf st.vm.pc = none)
+    (hver : emv.ver = ir.version) (hcfg : emv.cfg = ir.cfg)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64) (hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64)
     (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st (n + 1)) (hw : CodeBufFixupsWf b)
@@ -378,7 +379,7 @@ theorem call_slot {tgt : UInt32} (hop : ir.getSlot st.vm.pc = .callImm tgt)
   have hdep := I.inv.depth rfl
   have hoff := (ret.off_bound (st.vm.frames.size + 1)).2
   have hoffl := (ret.off_bound st.vm.frames.size).1
-  simp only [emitOpToBuf, hinv, Bool.false_eq_true, ↓reduceIte, hver, hcfg] at ext
+  simp only [emitOpToBuf, hinv, hmc, Bool.false_eq_true, ↓reduceIte, hver, hcfg] at ext
   have e2 := (CodeBufExtends.emitArm64Word _ _).trans ext
   have sz1 : (emitCallPushToBuf b ir.version ir.cfg (emv.callDepthStubOf st.vm.pc)).bytes.size =
       4 * (i + measureCallPushWords ir.version ir.cfg) := by rw [emitCallPushToBuf_size, hsz]; omega

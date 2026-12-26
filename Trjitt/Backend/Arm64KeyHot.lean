@@ -65,7 +65,7 @@ theorem At.key (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
   have ext := H'.ext
   have hnext := H'.next
   rw [hop] at ext hnext
-  generalize hE : slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 = E at ext hnext
+  generalize hE : slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 (slotMc ir plan i u).1 = E at ext hnext
   have eT : ∀ q, E.pcToBlockId q = pcToBlk ir plan q := fun q => by rw [← hE]; rfl
   generalize hnear : E.isNearBlock (E.pcToBlockId (pubkeyTargetPcOf u.pc 16 a1)) = near at *
   have ext : CodeBufExtends (emitMacroToBuf u.buf .pubkeyEqBranch 0 0 g0.winSlot g1.winSlot r2 r3 a0 a1 (pcToBlk ir plan (pkTarget u.pc 16 a1)) near) (fin ir plan).1 := by

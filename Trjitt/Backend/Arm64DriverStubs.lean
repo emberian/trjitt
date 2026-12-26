@@ -15,7 +15,7 @@ namespace Trjitt.Backend.Arm64Driver
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder
 open Trjitt.Backend.Arm64IsaLemmas (xTmp1)
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64Emit.pushFaultTableEntry Trjitt.Backend.Arm64Emit.pushTableU32LE from Trjitt.Backend.Arm64Emit
 
 /-! ## Tables -/
@@ -178,6 +178,35 @@ theorem allocFaults_spec (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (
     · show (allocFaults l _ _ _ _ _).2.2.toList = _
       rw [h2, Array.toList_push, List.append_assoc]; rfl
     · rw [List.map_cons, h3, List.length_cons, List.range'_succ]; rfl
+
+/-- `allocMemCall` either reuses an existing entry or appends one fresh target ID. -/
+theorem allocMemCall_spec (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+    ((allocMemCall k? o q).2.1 = o ∧ (allocMemCall k? o q).2.2 = q ∧
+        ∀ tid, (allocMemCall k? o q).1 = some tid → ∃ k, k? = some k ∧ ∃ x ∈ q.toList, x.targetId = tid ∧ x.key = k) ∨
+    (∃ k, k? = some k ∧ (allocMemCall k? o q).1 = some o.size.toUInt32 ∧
+        (allocMemCall k? o q).2.1 = o.push 0 ∧
+        (allocMemCall k? o q).2.2 = q.push ⟨o.size.toUInt32, k⟩) := by
+  unfold allocMemCall
+  cases k? with
+  | none => exact .inl ⟨rfl, rfl, fun _ h => by cases h⟩
+  | some k =>
+    dsimp only
+    cases hf : findMemCall q k with
+    | some tid =>
+      dsimp only
+      refine .inl ⟨rfl, rfl, fun t ht => ?_⟩
+      cases ht
+      unfold findMemCall at hf
+      cases hq : q.find? (fun e => e.key == k) with
+      | none => rw [hq] at hf; cases hf
+      | some x =>
+        rw [hq] at hf
+        cases hf
+        exact ⟨k, rfl, x, Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hq), rfl,
+          by have e := Array.find?_some hq; exact beq_iff_eq.mp e⟩
+    | none =>
+      dsimp only
+      exact .inr ⟨k, rfl, rfl, rfl, rfl⟩
 
 /-- The ids of a queue lie in `[lo, hi)`, once each. -/
 structure Ids (lo hi : Nat) (l : List UInt32) : Prop where
@@ -426,6 +455,12 @@ theorem goes_deopt (isl : UInt32) (X : Nat) (t : ColdSt) (x : QueuedDeoptSlice) 
   · show u.table.size = 12 * u.count.toNat
     omega
 
+theorem goes_memCall (X : Nat) (t : ColdSt) (x : QueuedMemCall) (hX : x.targetId.toNat ≠ X) :
+    Goes X t (memCallNext ir plan t x) := by
+  have g1 : Grew t.buf (memCallNext ir plan t x).buf := by unfold memCallNext; dsimp only; infer_instance
+  exact ⟨⟨id, id⟩, ⟨g1, (KeepsO.refl _ _).set _ hX⟩, .refl _, .refl _, .refl _, .refl _, .refl _,
+    fun hs g => ⟨g1.wf hs g.wf, g1.al g.al, g.table, g.pure, Nat.le_trans g.room g1.le, g.steps, g.replays, g.dict⟩⟩
+
 end Phases
 
 /-! ## The queues of an island -/
@@ -436,40 +471,44 @@ variable (ir : PackedIrProg) (plan : MachPlan)
 /-- The ids an emitter has queued stubs for, and the labels those stubs go back to. -/
 def SlotSt.ids (t : SlotSt) : List UInt32 :=
   t.faults.toList.map (·.targetId) ++ (t.misses.toList.map (·.targetId) ++ (t.misses.toList.map (·.resumeAfterGuard) ++
-    (t.deopts.toList.map (·.targetId) ++ t.deopts.toList.map (·.resumeTarget))))
+    (t.deopts.toList.map (·.targetId) ++ (t.deopts.toList.map (·.resumeTarget) ++ t.memCalls.toList.map (·.targetId)))))
 
 def HotSt.ids (t : HotSt) : List UInt32 :=
   t.faults.toList.map (·.targetId) ++ (t.misses.toList.map (·.targetId) ++ (t.misses.toList.map (·.resumeAfterGuard) ++
-    (t.deopts.toList.map (·.targetId) ++ t.deopts.toList.map (·.resumeTarget)))) ++ t.ooc.toList.map (·.1)
+    (t.deopts.toList.map (·.targetId) ++ (t.deopts.toList.map (·.resumeTarget) ++ t.memCalls.toList.map (·.targetId))))) ++ t.ooc.toList.map (·.1)
 
 /-- They occur once each, all from `lo` on. -/
 def Queued (lo : Nat) (t : HotSt) : Prop := lo ≤ t.offs.size ∧ (t.offs.size < 2 ^ 32 → Ids lo t.offs.size t.ids)
 
 /-- `u` was reached from `t` by queueing fresh ids. -/
 structure Queues (t u : SlotSt) : Prop where
-  size   : t.offs.size ≤ u.offs.size
-  faults : ∀ x ∈ t.faults.toList, x ∈ u.faults.toList
-  misses : ∀ x ∈ t.misses.toList, x ∈ u.misses.toList
-  deopts : ∀ x ∈ t.deopts.toList, x ∈ u.deopts.toList
-  ids    : ∀ L lo, lo ≤ t.offs.size → u.offs.size < 2 ^ 32 → Ids lo t.offs.size (t.ids ++ L) → Ids lo u.offs.size (u.ids ++ L)
+  size     : t.offs.size ≤ u.offs.size
+  faults   : ∀ x ∈ t.faults.toList, x ∈ u.faults.toList
+  misses   : ∀ x ∈ t.misses.toList, x ∈ u.misses.toList
+  deopts   : ∀ x ∈ t.deopts.toList, x ∈ u.deopts.toList
+  memCalls : ∀ x ∈ t.memCalls.toList, x ∈ u.memCalls.toList
+  ids      : ∀ L lo, lo ≤ t.offs.size → u.offs.size < 2 ^ 32 → Ids lo t.offs.size (t.ids ++ L) → Ids lo u.offs.size (u.ids ++ L)
 
-theorem Queues.refl (t : SlotSt) : Queues t t := ⟨Nat.le_refl _, fun _ h => h, fun _ h => h, fun _ h => h, fun _ _ _ _ h => h⟩
+theorem Queues.refl (t : SlotSt) : Queues t t := ⟨Nat.le_refl _, fun _ h => h, fun _ h => h, fun _ h => h, fun _ h => h, fun _ _ _ _ h => h⟩
 
 theorem Queues.trans {t u v : SlotSt} (h1 : Queues t u) (h2 : Queues u v) : Queues t v where
   size := Nat.le_trans h1.size h2.size
   faults x h := h2.faults x (h1.faults x h)
   misses x h := h2.misses x (h1.misses x h)
   deopts x h := h2.deopts x (h1.deopts x h)
+  memCalls x h := h2.memCalls x (h1.memCalls x h)
   ids L lo hlo hs h := h2.ids L lo (Nat.le_trans hlo h1.size) hs (h1.ids L lo hlo (Nat.lt_of_le_of_lt h2.size hs) h)
 
 /-- Queueing `new` fresh ids, in any order. -/
 theorem Queues.of_perm {t u : SlotSt} {n : Nat} (hz : u.offs.size = t.offs.size + n) (h1 : ∀ x ∈ t.faults.toList, x ∈ u.faults.toList)
     (h2 : ∀ x ∈ t.misses.toList, x ∈ u.misses.toList) (h3 : ∀ x ∈ t.deopts.toList, x ∈ u.deopts.toList)
+    (h4 : ∀ x ∈ t.memCalls.toList, x ∈ u.memCalls.toList)
     (h : ∀ a, u.ids.count a = t.ids.count a + ((List.range' t.offs.size n).map (·.toUInt32)).count a) : Queues t u where
   size := by omega
   faults := h1
   misses := h2
   deopts := h3
+  memCalls := h4
   ids L lo hlo hs hi := by
     rw [hz] at hs ⊢
     refine (hi.append (fresh_ids _ _ hs) hlo (Nat.le_add_right _ _)).perm (List.perm_iff_count.mpr fun a => ?_)
@@ -480,25 +519,52 @@ theorem loop_queues {g : Nat → SlotSt → SlotSt} (h : ∀ k t, Queues t (g k 
   | 0, _, _ => .refl _
   | n + 1, k, t => (h k t).trans (loop_queues h n (k + 1) _)
 
+theorem slotMemCall_spec (bi : Nat) (o : Array UInt32) (t : SlotSt) :
+    ((slotMemCall ir plan bi o t).2.1 = o ∧ (slotMemCall ir plan bi o t).2.2 = t.memCalls) ∨
+    ((slotMemCall ir plan bi o t).2.1 = o.push 0 ∧
+      ∃ k, (slotMemCall ir plan bi o t).2.2 = t.memCalls.push ⟨o.size.toUInt32, k⟩) := by
+  unfold slotMemCall
+  rcases allocMemCall_spec _ o t.memCalls with ⟨m1, m2, _⟩ | ⟨k, _, _, m1, m2⟩
+  · exact .inl ⟨m1, m2⟩
+  · exact .inr ⟨m1, k, m2⟩
+
 theorem queues_slot (isl : UInt32) (bi stop k : Nat) (t : SlotSt) : Queues t (slotNext ir plan isl bi stop k t) := by
   unfold slotNext
   split
   · obtain ⟨s1, new, s2, s3⟩ := allocFaults_spec (slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot t.pc)) t.pc
       (if plan.blocks[bi]!.blockMaxCu.toNat ≥ trapUsed (ir.getSlot t.pc) t.cu then plan.blocks[bi]!.blockMaxCu.toNat - trapUsed (ir.getSlot t.pc) t.cu else 0)
       (baseEnv ir plan).sharedTraps t.offs t.faults
-    split <;>
-      exact .of_perm s1 (fun x hx => by dsimp only [slotTraps]; rw [s2]; exact List.mem_append_left _ hx) (fun _ h => h) (fun _ h => h) (fun a => by
-        dsimp only [SlotSt.ids, slotTraps]
-        rw [s2, List.map_append, s3]
-        simp only [List.count_append]
-        omega)
+    rcases slotMemCall_spec ir plan bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1 t with
+      ⟨m1, m2⟩ | ⟨m1, k0, m2⟩
+    · dsimp only
+      split <;>
+        exact .of_perm (by rw [m1]; dsimp only [slotTraps]; exact s1)
+          (fun x hx => by dsimp only [slotTraps]; rw [s2]; exact List.mem_append_left _ hx) (fun _ h => h) (fun _ h => h)
+          (fun x hx => by rw [m2]; exact hx) (fun a => by
+            dsimp only [SlotSt.ids]
+            rw [m2]; dsimp only [slotTraps]
+            rw [s2, List.map_append, s3]
+            simp only [List.count_append]
+            omega)
+    · dsimp only
+      split <;>
+        exact .of_perm (n := (slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot t.pc)).length + 1)
+          (by rw [m1, Array.size_push]; dsimp only [slotTraps]; rw [s1]; omega)
+          (fun x hx => by dsimp only [slotTraps]; rw [s2]; exact List.mem_append_left _ hx) (fun _ h => h) (fun _ h => h)
+          (fun x hx => by rw [m2, Array.toList_push]; exact List.mem_append_left _ hx) (fun a => by
+            dsimp only [SlotSt.ids]
+            rw [m2]; dsimp only [slotTraps]
+            rw [s2, Array.toList_push, List.map_append, List.map_append, List.map_cons, List.map_nil, s3, s1,
+              List.range'_1_concat, List.map_append, List.map_cons, List.map_nil]
+            simp only [List.count_append]
+            omega)
   · exact .refl _
 
 omit ir plan in
 theorem queues_guard (tbl : Nat) (d : UInt32) (t : SlotSt) (g : WindowGuardPlan) : Queues t (guardAt tbl d t g) := by
   have e : (List.range' t.offs.size 2).map (·.toUInt32) = [t.offs.size.toUInt32, (t.offs.size + 1).toUInt32] := rfl
   refine .of_perm (n := 2) (by unfold guardAt; dsimp only; rw [set_size, Array.size_push, Array.size_push]) (fun _ h => h)
-    (fun x h => by unfold guardAt; dsimp only; rw [Array.toList_push]; exact List.mem_append_left _ h) (fun _ h => h) (fun a => ?_)
+    (fun x h => by unfold guardAt; dsimp only; rw [Array.toList_push]; exact List.mem_append_left _ h) (fun _ h => h) (fun _ h => h) (fun a => ?_)
   rw [e]
   dsimp only [SlotSt.ids, guardAt]
   simp only [Array.toList_push, List.map_append, List.map_cons, List.map_nil, List.count_append, List.count_cons, List.count_nil, Array.size_push]
@@ -516,7 +582,7 @@ theorem queues_slice (isl : UInt32) (bi k : Nat) (t : SlotSt) : Queues t (sliceN
     cases h : (guardsOf (sliceAt ir plan bi k).kind).isEmpty
     · rw [sliceHead_checks rfl h]
       refine Queues.trans (.of_perm (n := 2) (u := checksFrom plan bi (sliceAt ir plan bi k) t) (by unfold checksFrom; dsimp only; rw [Array.size_push, Array.size_push]) (fun _ h => h) (fun _ h => h)
-        (fun x h => by unfold checksFrom; dsimp only; rw [Array.toList_push]; exact List.mem_append_left _ h) (fun a => ?_)) (queues_guards _ _ _)
+        (fun x h => by unfold checksFrom; dsimp only; rw [Array.toList_push]; exact List.mem_append_left _ h) (fun _ h => h) (fun a => ?_)) (queues_guards _ _ _)
       rw [show (List.range' t.offs.size 2).map (·.toUInt32) = [t.offs.size.toUInt32, (t.offs.size + 1).toUInt32] from rfl]
       dsimp only [SlotSt.ids, checksFrom]
       simp only [Array.toList_push, List.map_append, List.map_cons, List.map_nil, List.count_append, List.count_cons, List.count_nil, Array.size_push]
@@ -524,16 +590,19 @@ theorem queues_slice (isl : UInt32) (bi k : Nat) (t : SlotSt) : Queues t (sliceN
     · unfold sliceHead
       dsimp only
       rw [ite_eq_left h]
-      exact ⟨by rw [Array.size_push]; omega, fun _ h => h, fun _ h => h, fun _ h => h, fun L lo hlo hs hi => hi.mono (by dsimp only; rw [Array.size_push]; omega)⟩
+      exact ⟨by rw [Array.size_push]; omega, fun _ h => h, fun _ h => h, fun _ h => h, fun _ h => h, fun L lo hlo hs hi => hi.mono (by dsimp only; rw [Array.size_push]; omega)⟩
   have h2 := h1.trans (loop_queues (queues_slot ir plan isl bi (sliceAt ir plan bi k).endPc.toNat) ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 _)
   have e : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := (bindBody_size _ _ _ _ _).trans (set_size _ _ _)
   obtain ⟨-, -, r1, r2, r3, -, -⟩ := edge_rest ir plan isl bi k (sliceSlots ir plan isl bi k t)
+  have r4 := edge_memCalls ir plan isl bi k (sliceSlots ir plan isl bi k t)
   have ei : (sliceNext ir plan isl bi k t).ids = (sliceSlots ir plan isl bi k t).ids := by
-    show (_ ++ (_ ++ (_ ++ (_ ++ _))) : List UInt32) = _
-    rw [show (sliceNext ir plan isl bi k t).faults = _ from r1, show (sliceNext ir plan isl bi k t).misses = _ from r2, show (sliceNext ir plan isl bi k t).deopts = _ from r3]; rfl
+    show (_ ++ (_ ++ (_ ++ (_ ++ (_ ++ _)))) : List UInt32) = _
+    rw [show (sliceNext ir plan isl bi k t).faults = _ from r1, show (sliceNext ir plan isl bi k t).misses = _ from r2,
+      show (sliceNext ir plan isl bi k t).deopts = _ from r3, show (sliceNext ir plan isl bi k t).memCalls = _ from r4]; rfl
   exact ⟨by rw [e]; exact h2.size, fun x hx => by rw [show (sliceNext ir plan isl bi k t).faults = _ from r1]; exact h2.faults x hx,
     fun x hx => by rw [show (sliceNext ir plan isl bi k t).misses = _ from r2]; exact h2.misses x hx,
     fun x hx => by rw [show (sliceNext ir plan isl bi k t).deopts = _ from r3]; exact h2.deopts x hx,
+    fun x hx => by rw [show (sliceNext ir plan isl bi k t).memCalls = _ from r4]; exact h2.memCalls x hx,
     fun L lo hlo hs hi => by rw [e] at hs ⊢; rw [ei]; exact h2.ids L lo hlo hs hi⟩
 
 theorem queues_block (isl : UInt32) (bi : Nat) (t : HotSt) : Queues (blockHead plan bi t) (blockSlots ir plan isl bi t) :=

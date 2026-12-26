@@ -74,9 +74,9 @@ theorem Entry.move {t' : ArmState} {z' : Sy} (E : Entry ver env L c vm F n z t) 
     r3 := (hs _ (by decide)).trans E.r3
     r4 := (hs _ (by decide)).trans E.r4 }
 
-/-- Nothing was touched yet: jump from `lOut` (`483`) over `lLoadSlow` to `memEnd ver`. -/
+/-- Nothing was touched yet: jump from `lOut` (`497`) over `lLoadSlow` to `memEnd ver`. -/
 theorem refuse_now {m : GuestMem} (hver : base.ver = ver) (R : Ready ver env L m F z0 t) (ht : t.mem = z0.M)
-    {z' : Sy} {u : ArmState} (o : At base 483 z' u) (hs : Same [14#5, 15#5, 16#5, 17#5, 18#5] z0.G z'.G) (hM : z'.M = z0.M) :
+    {z' : Sy} {u : ArmState} (o : At base 497 z' u) (hs : Same [14#5, 15#5, 16#5, 17#5, 18#5] z0.G z'.G) (hM : z'.M = z0.M) :
     Go u (Refused ver env L m F base z0) := by
   refine Go.mono (At.out o) fun w ow => ?_
   rw [hver] at ow
@@ -116,15 +116,15 @@ theorem copy_op (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
   refine OGo.trans (o2.code [movR 16#5 13#5] (by decide +kernel) ⟨trivial, trivial⟩).liftM fun t3 o3 => ?_
   have I3 : In ver env L L vm.mem F z (exec [movR 16#5 13#5] z2) t3 :=
     I2.regs (o3.mem.trans o2.mem.symm) rfl ((Same.refl _ _).up (rd := 16#5) (by decide) _)
-  refine OGo.trans (findTo_run (k := 35) (missLbl := 438) false o3 I3 (by decide) (by decide)
+  refine OGo.trans (findTo_run (k := 35) (missLbl := 452) false o3 I3 (by decide) (by decide)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide) E.r2 E.n4 E.pos hlt c.vm E.gaps).liftM fun t3' ⟨z3', I3', _, h3'⟩ => ?_
-  -- Both fast hit (`38`) and cold lazy fallback (`438..451 -> 38`) establish `w1` in `x16` and `w2` in `x13` under some `L1`:
+  -- Both fast hit (`38`) and cold lazy fallback (`452..465 -> 38`) establish `w1` in `x16` and `w2` in `x13` under some `L1`:
   have joined : OGo H g t3' (fun u => Refused ver env L vm.mem F base z u ∨
       ∃ L1 z4, In ver env L L1 vm.mem F z z4 u ∧ At base 38 z4 u ∧
         WinPtr L1 vm.mem (vm.getReg 1).toNat n true (z4.G 16#5) ∧
         WinPtr L1 vm.mem (vm.getReg 2).toNat n false (z4.G 13#5)) := by
     rcases h3' with oLazy | ⟨oHit, w2, h16⟩
-    · refine OGo.trans (lazyCall_run H g hver (k := 438) oLazy I3' (by decide) (by decide)
+    · refine OGo.trans (lazyCall_run H g hver (k := 452) oLazy I3' (by decide) (by decide)
         (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide)
         E.r2 E.g4 E.pos hlt) fun tl1 ⟨L1, zl1, Il1, hl1⟩ => ?_
       rcases hl1 with oMiss | ⟨ol1, w2'⟩
@@ -132,14 +132,14 @@ theorem copy_op (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
       refine OGo.trans (ol1.code [movR 16#5 13#5] (by decide +kernel) ⟨trivial, trivial⟩).liftM fun tl2 ol2 => ?_
       have Il2 : In ver env L L1 vm.mem F z (exec [movR 16#5 13#5] zl1) tl2 :=
         Il1.regs (ol2.mem.trans ol1.mem.symm) rfl ((Same.refl _ _).up (rd := 16#5) (by decide) _)
-      refine OGo.trans (find_run (k := 445) true ol2 Il2 (by decide) (by decide)
+      refine OGo.trans (find_run (k := 459) true ol2 Il2 (by decide) (by decide)
         (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide) E.r1 E.n4 E.pos hlt c.vm E.gaps).liftM
         fun tl3 ⟨zl3, Il3, _, hl3⟩ => ?_
       rcases hl3 with oMiss | ⟨ol3, w1', h16'⟩
       · exact ((miss_run hver oMiss Il3).mono fun _ => .inl).liftM
       have h16' : zl3.G 16#5 = zl1.G 13#5 := h16'.trans (up_self zl1.G 16#5 (zl1.G 13#5))
       rw [← h16'] at w2'
-      refine OGo.trans (swapWin_run (k := 448) ol3 Il3 (by decide +kernel)).liftM fun tl4 ⟨zl4, ol4, Il4, _, e16, e13⟩ => ?_
+      refine OGo.trans (swapWin_run (k := 462) ol3 Il3 (by decide +kernel)).liftM fun tl4 ⟨zl4, ol4, Il4, _, e16, e13⟩ => ?_
       refine ((At.b ol4 (j := 38) (by decide +kernel)).mono fun tl5 ol5 =>
         .inr ⟨L1, zl4, Il4.regs (ol5.mem.trans ol4.mem.symm) rfl (Same.refl _ _), ol5, ?_, ?_⟩).liftM
       · rw [e16]; exact w1'

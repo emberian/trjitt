@@ -12,7 +12,7 @@ block behind its checks takes at most 16), so blocks `lo` to `hi` of one island 
 namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64Emit.IdxRange.mk Trjitt.Backend.Arm64Emit.IdxRange from Trjitt.Backend.Arm64Emit
 open_private Trjitt.Backend.WindowEdges.fill from Trjitt.Backend.WindowEdges
 open Trjitt.Backend.WindowEdges (candidate eligible small widen)
@@ -38,13 +38,26 @@ section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
 /-- A slot is longest when its branch is far. -/
-theorem slot_far (isl : UInt32) (bi : Nat) (t : TrapTargets) (pc : Nat) (op : IrOpView) :
-    measureOpWords (slotEnv ir plan isl bi t) pc op ≤ measureOpWords (baseEnv ir plan) pc op := by
+theorem slot_far (isl : UInt32) (bi : Nat) (t : TrapTargets) (mc? : Option UInt32 := none) (pc : Nat) (op : IrOpView) :
+    measureOpWords (slotEnv ir plan isl bi t mc?) pc op ≤ measureOpWords (baseEnv ir plan) pc op := by
   cases op
   case jcc64Imm => exact immJcc_far _ _ _ _
   case jcc32Imm => exact immJcc_far _ _ _ _
   case jcc64Reg => exact Nat.add_le_add_left (bcond_far _) _
   case jcc32Reg => exact Nat.add_le_add_left (bcond_far _) _
+  case callImm targetPc =>
+    unfold measureOpWords
+    dsimp only [slotEnv, baseEnv]
+    rcases Bool.eq_false_or_eq_true (decide (targetPc.toNat ≥ ir.numSlots) || ir.getSlot targetPc.toNat == IrOpView.empty) with hv | hv
+    · simp only [hv, ↓reduceIte, Nat.le_refl]
+    · simp only [hv, Bool.false_eq_true, ↓reduceIte]
+      cases mc? with
+      | none => exact Nat.le_refl _
+      | some _ =>
+        show measureCallDepthCheckWords plan.cfg + 3 ≤ measureCallPushWords plan.version plan.cfg + 2
+        unfold measureCallDepthCheckWords measureCallPushWords
+        dsimp only
+        omega
   case fusedCmpBranch =>
     unfold measureOpWords
     dsimp only
@@ -77,7 +90,8 @@ theorem slots_words (isl : UInt32) (bi stop : Nat) : ∀ (n k : Nat) (t : SlotSt
       | some p => dsimp only; rw [emitArm64Word_size]; omega
       | none =>
         dsimp only
-        have := slot_far ir plan isl bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).1 t.pc (ir.getSlot t.pc)
+        have := slot_far ir plan isl bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).1
+          (slotMemCall ir plan bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1 t).1 t.pc (ir.getSlot t.pc)
         rw [emitOpToBuf_size]; omega
     · exact Nat.le_refl _
 

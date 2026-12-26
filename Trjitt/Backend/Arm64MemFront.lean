@@ -90,7 +90,7 @@ theorem stackRecheck_run (hver : base.ver = ver) {k : Nat} (o : At base k z t)
     (I : In ver env L0 L vm.mem F z0 z t) (hr4 : z0.G 5#5 = (vm.getReg 4).toBitVec)
     (h1 : Sub k ([ubfx 14#5 5#5 0 32, addI 14#5 14#5 4#12, ldr 15#5 29#5 .b8 15#12, cmpR 15#5 14#5].map Arm64Cold.I.op))
     (h2 : Sub (k + 4) [encodeBcond Cond.cc (dist 19 (k + 4) 238)])
-    (hk : k + 4 < 484) :
+    (hk : k + 4 < 498) :
     Go t (fun u => Refused ver env L0 vm.mem F base z0 u ∨
       ∃ z', At base (k + 5) z' u ∧ In ver env L0 L vm.mem F z0 z' u ∧ z'.G 13#5 = z.G 13#5 ∧
         (vm.getReg 4).toNat % 2 ^ 32 + 4 ≤ (Memory.read_bytes 8 (z'.G 29#5 + BitVec.ofNat 64 120) z'.M).toNat) := by
@@ -132,7 +132,7 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
   refine OGo.trans (o.code [ubfx 14#5 5#5 32 32, cmpI 14#5 2#12] (by decide +kernel) ⟨trivial, trivial, trivial⟩).liftM fun t1 o1 => ?_
   have f1 : (exec [ubfx 14#5 5#5 32 32, cmpI 14#5 2#12] z).F Cond.ne = some (BitVec.ofNat 64 ((vm.getReg 4).toNat / 2 ^ 32) != zeroExtend 64 2#12) := by
     rw [← h4, ← high32]; rfl
-  refine OGo.trans (At.bc o1 (j := 483) (by decide +kernel) f1).liftM fun t2 o2 => ?_
+  refine OGo.trans (At.bc o1 (j := 497) (by decide +kernel) f1).liftM fun t2 o2 => ?_
   have s1 : Same [14#5, 15#5] z.G (exec [ubfx 14#5 5#5 32 32, cmpI 14#5 2#12] z).G := (Same.refl _ _).up (rd := 14#5) (by decide) _
   by_cases hb : BitVec.ofNat 64 ((vm.getReg 4).toNat / 2 ^ 32) = zeroExtend 64 2#12
   rotate_left
@@ -146,7 +146,7 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
   have M1 : z1.M = z.M := by rw [← hz1]; rfl
   refine OGo.trans (o2.code [ubfx 14#5 5#5 0 2] (by decide +kernel) ⟨trivial, trivial⟩).liftM fun t3 o3 => ?_
   have s2 : Same [14#5, 15#5] z.G (exec [ubfx 14#5 5#5 0 2] z1).G := s1.up (rd := 14#5) (by decide) _
-  refine OGo.trans (At.bnz o3 (d := 14#5) (j := 483) (by decide +kernel)).liftM fun t4 o4 => ?_
+  refine OGo.trans (At.bnz o3 (d := 14#5) (j := 497) (by decide +kernel)).liftM fun t4 o4 => ?_
   have g14 : (exec [ubfx 14#5 5#5 0 2] z1).G 14#5 = BitVec.ofNat 64 ((vm.getReg 4).toNat % 4) := by
     rw [← h4, ← s1 5#5 (by decide)]; exact (up_self z1.G 14#5 _).trans (low2 _)
   by_cases ha : BitVec.ofNat 64 ((vm.getReg 4).toNat % 4) = 0#64
@@ -173,7 +173,7 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
   have f3 : z3.F Cond.cc = some (decide (word0.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4)) := by
     have : z3.F Cond.cc = some (decide ((z3.G 15#5).toNat < (z3.G 14#5).toNat)) := by rw [← hz3]; exact cc_of _ _
     rw [this, g14', g15]
-  refine OGo.trans (At.bc o5 (j := 483) (by decide +kernel) f3).liftM fun t6 o6 => ?_
+  refine OGo.trans (At.bc o5 (j := 497) (by decide +kernel) f3).liftM fun t6 o6 => ?_
   by_cases hl : word0.toNat < (vm.getReg 4).toNat % 2 ^ 32 + 4
   · rw [decide_eq_true hl] at o6
     exact ((refuse_now hver E.ready E.mem o6 (s3.mono (by decide)) M3).mono (fun _ => .inl)).liftM
@@ -186,21 +186,21 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
   refine OGo.trans (push_run o6 (by decide +kernel) E'.ready E'.room).liftM fun p1 ⟨y1, q1, I1, htab1⟩ => ?_
   have hfit1 : (vm.getReg 4).toNat % 2 ^ 32 + 4 ≤ (Memory.read_bytes 8 (y1.G 29#5 + BitVec.ofNat 64 120) y1.M).toNat := by
     rwa [stackWord_congr (I1.same 29#5 (by decide)) E'.ready.fp hfitF htab1]
-  refine OGo.trans (findTo_run (k := 149) (missLbl := 452) false q1 I1 (by decide) (by decide)
+  refine OGo.trans (findTo_run (k := 149) (missLbl := 466) false q1 I1 (by decide) (by decide)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide) E'.r1 E'.n4 E.pos hlt c.vm E.gaps).liftM
     fun p1' ⟨y1', I1', htab1', h2⟩ => ?_
-  -- Merge operand 1 fast hit (`152`) and `lLazyCmp1` (`452..463 -> 152`):
+  -- Merge operand 1 fast hit (`152`) and `lLazyCmp1` (`466..477 -> 152`):
   have join1 : OGo H g p1' (fun u => Refused ver env L vm.mem F base z3 u ∨
       ∃ L1 y2, In ver env L L1 vm.mem F z3 y2 u ∧ At base 152 y2 u ∧
         WinPtr L1 vm.mem (vm.getReg 1).toNat n false (y2.G 13#5) ∧
         (vm.getReg 4).toNat % 2 ^ 32 + 4 ≤ (Memory.read_bytes 8 (y2.G 29#5 + BitVec.ofNat 64 120) y2.M).toNat) := by
     rcases h2 with qLazy | ⟨qHit, w1, -⟩
-    · refine OGo.trans (lazyCall_run H g hver (k := 452) qLazy I1' (by decide) (by decide)
+    · refine OGo.trans (lazyCall_run H g hver (k := 466) qLazy I1' (by decide) (by decide)
         (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide)
         E'.r1 E'.g4 E.pos hlt) fun pl1 ⟨L1, yl1, Il1, hl1⟩ => ?_
       rcases hl1 with qMiss | ⟨ql1, w1'⟩
       · exact ((miss_run hver qMiss Il1).mono (fun _ => .inl)).liftM
-      refine OGo.trans (stackRecheck_run hver (k := 458) ql1 Il1 E'.r4 (by decide +kernel) (by decide +kernel) (by decide)).liftM
+      refine OGo.trans (stackRecheck_run hver (k := 472) ql1 Il1 E'.r4 (by decide +kernel) (by decide +kernel) (by decide)).liftM
         fun pl2 hl2 => ?_
       rcases hl2 with hRef | ⟨yl2, ql2, Il2, e13, hfitL1⟩
       · exact (Go.refl (.inl hRef)).liftM
@@ -215,22 +215,22 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
   refine OGo.trans (q2.code [movR 16#5 13#5] (by decide +kernel) ⟨trivial, trivial⟩).liftM fun p3 q3 => ?_
   have I3 : In ver env L L1 vm.mem F z3 (exec [movR 16#5 13#5] y2) p3 :=
     I2.regs (q3.mem.trans q2.mem.symm) rfl ((Same.refl _ _).up (rd := 16#5) (by decide) _)
-  refine OGo.trans (findTo_run (k := 153) (missLbl := 464) false q3 I3 (by decide) (by decide)
+  refine OGo.trans (findTo_run (k := 153) (missLbl := 478) false q3 I3 (by decide) (by decide)
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide) E'.r2 E'.n4 E.pos hlt c.vm E.gaps).liftM
     fun p3' ⟨y3', I3', htab3', h4'⟩ => ?_
-  -- Merge operand 2 fast hit (`156`) and `lLazyCmp2` (`464..482 -> 156`):
+  -- Merge operand 2 fast hit (`156`) and `lLazyCmp2` (`478..496 -> 156`):
   have join2 : OGo H g p3' (fun u => Refused ver env L vm.mem F base z3 u ∨
       ∃ L2 y4, In ver env L L2 vm.mem F z3 y4 u ∧ At base 156 y4 u ∧
         WinPtr L2 vm.mem (vm.getReg 1).toNat n false (y4.G 16#5) ∧
         WinPtr L2 vm.mem (vm.getReg 2).toNat n false (y4.G 13#5) ∧
         (vm.getReg 4).toNat % 2 ^ 32 + 4 ≤ (Memory.read_bytes 8 (y4.G 29#5 + BitVec.ofNat 64 120) y4.M).toNat) := by
     rcases h4' with qLazy | ⟨qHit, w2, h16⟩
-    · refine OGo.trans (lazyCall_run H g hver (k := 464) qLazy I3' (by decide) (by decide)
+    · refine OGo.trans (lazyCall_run H g hver (k := 478) qLazy I3' (by decide) (by decide)
         (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide)
         E'.r2 E'.g4 E.pos hlt) fun pl1 ⟨L2, yl1, Il1, hl1⟩ => ?_
       rcases hl1 with qMiss | ⟨ql1, w2'⟩
       · exact ((miss_run hver qMiss Il1).mono (fun _ => .inl)).liftM
-      refine OGo.trans (stackRecheck_run hver (k := 470) ql1 Il1 E'.r4 (by decide +kernel) (by decide +kernel) (by decide)).liftM
+      refine OGo.trans (stackRecheck_run hver (k := 484) ql1 Il1 E'.r4 (by decide +kernel) (by decide +kernel) (by decide)).liftM
         fun pl2 hl2 => ?_
       rcases hl2 with hRef | ⟨yl2, ql2, Il2, e13, hfitL2⟩
       · exact (Go.refl (.inl hRef)).liftM
@@ -238,7 +238,7 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
       refine OGo.trans (ql2.code [movR 16#5 13#5] (by decide +kernel) ⟨trivial, trivial⟩).liftM fun pl3 ql3 => ?_
       have Il3 : In ver env L L2 vm.mem F z3 (exec [movR 16#5 13#5] yl2) pl3 :=
         Il2.regs (ql3.mem.trans ql2.mem.symm) rfl ((Same.refl _ _).up (rd := 16#5) (by decide) _)
-      refine OGo.trans (find_run (k := 476) false ql3 Il3 (by decide) (by decide)
+      refine OGo.trans (find_run (k := 490) false ql3 Il3 (by decide) (by decide)
         (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide) E'.r1 E'.n4 E.pos hlt c.vm E.gaps).liftM
         fun pl4 ⟨yl4, Il4, htabL4, hl4⟩ => ?_
       rcases hl4 with qMiss | ⟨ql4, w1', h16'⟩
@@ -247,7 +247,7 @@ theorem compare_op (H : HostCallContract ver env sys) (g : HostSide) (hver : bas
       rw [← h16'] at w2'
       have hfitL4 : (vm.getReg 4).toNat % 2 ^ 32 + 4 ≤ (Memory.read_bytes 8 (yl4.G 29#5 + BitVec.ofNat 64 120) yl4.M).toNat := by
         rwa [stackWord_congr ((Il4.same 29#5 (by decide)).trans (Il2.same 29#5 (by decide)).symm) Il2.ready.fp hfitF htabL4]
-      refine OGo.trans (swapWin_run (k := 479) ql4 Il4 (by decide +kernel)).liftM fun pl5 ⟨yl5, ql5, Il5, hM5, s16, s13⟩ => ?_
+      refine OGo.trans (swapWin_run (k := 493) ql4 Il4 (by decide +kernel)).liftM fun pl5 ⟨yl5, ql5, Il5, hM5, s16, s13⟩ => ?_
       refine ((At.b ql5 (j := 156) (by decide +kernel)).mono fun pl6 ql6 =>
         .inr ⟨L2, yl5, Il5.regs (ql6.mem.trans ql5.mem.symm) rfl (Same.refl _ _), ql6,
           by rw [s16]; exact w1', by rw [s13]; exact w2',
@@ -352,7 +352,7 @@ theorem mem_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
     show some (!decide (setWidth 64 (Memory.read_bytes 8 (z.G 0#5 + BitVec.ofNat 64 0xC0) z.M) = 0xFFFFFFFFFFFFFFFE#64)) = _
     rw [BitVec.setWidth_eq, R.ctx]
   have s1 : Same [14#5, 15#5] z.G (exec [ldr 14#5 0#5 .b8 24#12, cmn2 14#5] z).G := (Same.refl _ _).up (rd := 14#5) (by decide) _
-  refine OGo.trans (At.bc o1 (j := 483) (by decide +kernel) f1).liftM fun t2 o2 => ?_
+  refine OGo.trans (At.bc o1 (j := 497) (by decide +kernel) f1).liftM fun t2 o2 => ?_
   by_cases hl : Memory.read_bytes 8 (env.ctx + BitVec.ofNat 64 0xC0) z.M = memLeaveWord
   rotate_left
   · rw [decide_eq_false hl] at o2
@@ -365,7 +365,7 @@ theorem mem_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
   have f3 : (exec [cmpI 12#5 10#12] z1).F Cond.cc = some (decide (vm.cu.toUInt64.toNat < 10)) := by
     refine (cc_of _ _).trans ?_
     rw [s1 12#5 (by decide), h12, imm_toNat]; rfl
-  refine OGo.trans (At.bc o3 (j := 483) (by decide +kernel) f3).liftM fun t4 o4 => ?_
+  refine OGo.trans (At.bc o3 (j := 497) (by decide +kernel) f3).liftM fun t4 o4 => ?_
   by_cases hc : vm.cu.toUInt64.toNat < 10
   · rw [decide_eq_true hc] at o4
     exact ((refuse_now hver R hM o4 (s1.mono (by decide)) M1).mono (fun _ => .inl)).liftM
@@ -378,7 +378,7 @@ theorem mem_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
   have f5 : z2.F Cond.cs = some (decide (2749 ≤ ((vm.getReg 3).toBitVec - 1#64).toNat)) := by
     have : z2.F Cond.cs = some (decide ((zeroExtend 64 2749#12).toNat ≤ (z1.G 4#5 - zeroExtend 64 1#12).toNat)) := by rw [← hz2]; exact cs_of _ _
     rw [this, s1 4#5 (by decide), h3, imm_toNat]; rfl
-  refine OGo.trans (At.bc o5 (j := 483) (by decide +kernel) f5).liftM fun t6 o6 => ?_
+  refine OGo.trans (At.bc o5 (j := 497) (by decide +kernel) f5).liftM fun t6 o6 => ?_
   by_cases hn : 2749 ≤ ((vm.getReg 3).toBitVec - 1#64).toNat
   · rw [decide_eq_true hn] at o6
     exact ((refuse_now hver R hM o6 (s2.mono (by decide)) M2).mono (fun _ => .inl)).liftM
@@ -423,7 +423,7 @@ theorem mem_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
   have s6' := s5'.trans (s6.mono (by decide))
   have M6' : z6.M = z.M := M6.trans M5'
   rw [s5' 13#5 (by decide)] at e6
-  refine OGo.trans (At.bc o13 (j := 483) (by decide +kernel) e6).liftM fun t14 o14 => ?_
+  refine OGo.trans (At.bc o13 (j := 497) (by decide +kernel) e6).liftM fun t14 o14 => ?_
   by_cases c4 : z.G 13#5 = SYS_SOL_MEMCPY.toBitVec.setWidth 64
   rotate_left
   · rw [bne_iff_ne.mpr c4] at o14
@@ -432,8 +432,8 @@ theorem mem_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
   -- `sol_memcpy_` may not overlap
   have half : ∀ {k : Nat} {a b : BitVec 5} {x y : UInt64} {z' : Sy} {t' : ArmState} (ha : R2 14#5 a b),
       Sub k ([subR 14#5 a b ha, cmpR 14#5 4#5].map I.op) →
-      Sub (k + 2) [encodeBcond Cond.cc (dist 19 (k + 2) 483)] →
-      k + 2 < 484 → At base k z' t' → Same [14#5, 15#5] z.G z'.G → z'.M = z.M →
+      Sub (k + 2) [encodeBcond Cond.cc (dist 19 (k + 2) 497)] →
+      k + 2 < 498 → At base k z' t' → Same [14#5, 15#5] z.G z'.G → z'.M = z.M →
       a ∉ ([14#5, 15#5] : List (BitVec 5)) → b ∉ ([14#5, 15#5] : List (BitVec 5)) →
       z.G a = x.toBitVec → z.G b = y.toBitVec →
       Go t' (fun u => Refused ver env L vm.mem F base z u ∨ ∃ z'', At base (k + 3) z'' u ∧ Same [14#5, 15#5] z.G z''.G ∧ z''.M = z.M ∧ (vm.getReg 3).toNat ≤ (x - y).toNat) := by
@@ -444,7 +444,7 @@ theorem mem_run (H : HostCallContract ver env sys) (g : HostSide) (hver : base.v
       show some (decide ((up z'.G 14#5 (z'.G a - z'.G b) 14#5).toNat < (z'.G 4#5).toNat)) = _
       rw [up_self, s a na, s b nb, hx, hy, s 4#5 (by decide), n3]; rfl
     have s' : Same [14#5, 15#5] z.G (exec [subR 14#5 a b ha, cmpR 14#5 4#5] z').G := s.up (rd := 14#5) (by decide) _
-    refine Go.trans (At.bc q1 (j := 483) w2 f ⟨hk, by decide⟩) fun v2 q2 => ?_
+    refine Go.trans (At.bc q1 (j := 497) w2 f ⟨hk, by decide⟩) fun v2 q2 => ?_
     by_cases hlt : (x - y).toNat < (vm.getReg 3).toNat
     · rw [decide_eq_true hlt] at q2
       exact (refuse_now hver R hM q2 (s'.mono (by decide)) M).mono (fun _ => .inl)

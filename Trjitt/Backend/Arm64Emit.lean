@@ -14,6 +14,7 @@ import Trjitt.Backend.MacroStop
 import Trjitt.Backend.X64Replay
 import Trjitt.Backend.Arm64ColdStepper
 import Trjitt.Backend.Arm64MemRoutine
+import Trjitt.Backend.Arm64MemCall
 
 /-!
 # Single-Pass Closed-Form `CodeBuf` ARMv8-A Compiler (`Trjitt.Backend.Arm64Emit`)
@@ -46,6 +47,7 @@ open Trjitt.Backend
 open Trjitt.Backend.Arm64IsaLemmas
 open Trjitt.Backend.ColdOp
 open Trjitt.Backend.Arm64ColdStepper
+open Trjitt.Backend.Arm64MemCall
 open Trjitt.Emit.Arm64Encoder
 open Trjitt.Emit.ConstDiv
 open Trjitt.Tactics.FrameSpec
@@ -99,6 +101,7 @@ structure EmitEnv where
   useWinExt         : Bool := false
   useIndexedWin     : Bool := false
   isInvalidCallImm  : UInt32 → Bool := fun _ => false
+  memCallStubOf     : Nat → Option UInt32 := fun _ => none
 
 /-- Compute `pubkeyEqBranch` target PC `((pc : Int) + spanSlots + branchOff.toInt).toNat`
     (pinned ABI: `= pc_last + 1 + branchOff`). -/
@@ -388,7 +391,9 @@ def measureOpWords (env : EmitEnv) (pc : Nat) (op : IrOpView) : Nat :=
     measureCmp32FlagsWords cond false 0 + measureBcondWords near
   | .callImm targetPc =>
     if env.isInvalidCallImm targetPc then 1
-    else measureCallPushWords env.ver env.cfg + 2  -- `BL target` + `LDP x30, xzr, [SP], #16`
+    else match env.memCallStubOf pc with
+      | some _ => measureCallDepthCheckWords env.cfg + 3
+      | none => measureCallPushWords env.ver env.cfg + 2  -- `BL target` + `LDP x30, xzr, [SP], #16`
   | .callSyscall shash =>
     -- `STP x30, xzr, [SP, #-16]!` + `movImm xTmp1, shash` + `BL helperSyscall` + `LDP x30, xzr` + `CBNZ`
     measureMovImm64Words shash.toUInt64 + 4
@@ -482,10 +487,16 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
   | .callImm targetPc =>
     if env.isInvalidCallImm targetPc then
       emitBToTarget b (env.invalidCallOf pc)
-    else
-      let b1 := emitCallPushToBuf b env.ver env.cfg (env.callDepthStubOf pc)
-      let b2 := emitBlToTarget b1 (env.pcToBlockId targetPc.toNat)
-      b2.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+    else match env.memCallStubOf pc with
+      | some stubId =>
+        let b1 := emitCallDepthCheckToBuf b env.cfg (env.callDepthStubOf pc)
+        let b2 := b1.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
+        let b3 := emitBlToTarget b2 stubId
+        b3.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
+      | none =>
+        let b1 := emitCallPushToBuf b env.ver env.cfg (env.callDepthStubOf pc)
+        let b2 := emitBlToTarget b1 (env.pcToBlockId targetPc.toNat)
+        b2.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
   | .callSyscall shash =>
     let b1 := b.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
     let b2 := emitMovImm64ToBuf b1 xTmp1 shash.toUInt64
@@ -577,7 +588,10 @@ def emitOpToBuf (b : CodeBuf) (env : EmitEnv) (pc : Nat) (op : IrOpView) : CodeB
   · simp
   · simp; omega
   · rename_i targetPc
-    cases env.isInvalidCallImm targetPc <;> simp <;> omega
+    cases env.isInvalidCallImm targetPc
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      cases env.memCallStubOf pc <;> simp <;> omega
+    · simp
   · simp [measureBcondWords]; omega
   · by_cases hmd : (if env.cfg.maxCallDepth == 0 then 0 else env.cfg.maxCallDepth - 1) < 4096
     · simp only [hmd, ↓reduceIte]; simp [measureBcondWords]; omega
@@ -1594,6 +1608,7 @@ private structure IslandHot where
   faults : Array QueuedFaultStub := #[]
   misses : Array QueuedWinMiss := #[]
   deopts : Array QueuedDeoptSlice := #[]
+  memCalls : Array QueuedMemCall := #[]
   loads : Bool := false
   stores : Bool := false
 
@@ -1602,17 +1617,29 @@ the fixed helper table, the entries behind the checks (from `bodies` on) and tho
 private def linkHot (bodies lasts fixed : Nat) (dst : IslandHot) (base : Nat)
     (part : ParallelEmit.Span × IslandHot) : IslandHot := Id.run do
   let (r, src) := part
-  let ⟨cb, offsets, ooc, faults, misses, deopts, loads, stores⟩ := dst
-  let delta := (offsets.size - fixed).toUInt32
-  let rename (id : UInt32) := if id.toNat < fixed then id else id + delta
+  let ⟨cb, offsets, ooc, faults, misses, deopts, memCalls, loads, stores⟩ := dst
   let mut offsets := offsets
   for i in [r.lo:r.hi] do
     offsets := offsets.set! i (src.offsets[i]! + base.toUInt32)
     offsets := offsets.set! (bodies + i) (src.offsets[bodies + i]! + base.toUInt32)
     offsets := offsets.set! (lasts + i) (src.offsets[lasts + i]! + base.toUInt32)
+  let mut memCalls := memCalls
+  let mut j := 0
+  let mut ids := Array.emptyWithCapacity (src.offsets.size - fixed)
   for i in [fixed:src.offsets.size] do
-    let off := src.offsets[i]!
-    offsets := offsets.push (if off == 0 then 0 else off + base.toUInt32)
+    let fresh := offsets.size.toUInt32
+    let mut id := fresh
+    if j < src.memCalls.size && src.memCalls[j]!.targetId.toNat == i then
+      let key := src.memCalls[j]!.key
+      j := j + 1
+      match findMemCall memCalls key with
+      | some existing => id := existing
+      | none => memCalls := memCalls.push ⟨fresh, key⟩
+    if id == fresh then
+      let off := src.offsets[i]!
+      offsets := offsets.push (if off == 0 then 0 else off + base.toUInt32)
+    ids := ids.push id
+  let rename (id : UInt32) := if id.toNat < fixed then id else ids[id.toNat - fixed]!
   let fs := ParallelEmit.relocate cb.fixupData src.buf.fixupData base.toUInt32 rename
   let mut ooc := ooc
   for (id,d) in src.ooc do ooc := ooc.push (rename id,d)
@@ -1625,7 +1652,7 @@ private def linkHot (bodies lasts fixed : Nat) (dst : IslandHot) (base : Nat)
   let mut deopts := deopts
   for t in src.deopts do
     deopts := deopts.push { t with targetId := rename t.targetId, resumeTarget := rename t.resumeTarget }
-  return ⟨{ cb with fixupData := fs }, offsets, ooc, faults, misses, deopts,
+  return ⟨{ cb with fixupData := fs }, offsets, ooc, faults, misses, deopts, memCalls,
     loads || src.loads, stores || src.stores⟩
 
 private def parallelIsland (bodies lasts fixed width : Nat) (isl : Arm64Island)
@@ -1641,7 +1668,7 @@ private def parallelIsland (bodies lasts fixed width : Nat) (isl : Arm64Island)
   let (out,h) := ParallelEmit.concatChunksWithPrefixSum
     (fun (c : ParallelEmit.Span × IslandHot) => c.2.buf.bytes) (linkHot bodies lasts fixed)
     (bytes, { buf := ⟨ByteArray.empty,pcs,fs⟩, offsets }) chunks
-  ⟨⟨out,h.buf.pcOffs,h.buf.fixupData⟩, h.offsets, h.ooc, h.faults, h.misses, h.deopts, h.loads, h.stores⟩
+  ⟨⟨out,h.buf.pcOffs,h.buf.fixupData⟩, h.offsets, h.ooc, h.faults, h.misses, h.deopts, h.memCalls, h.loads, h.stores⟩
 
 /-- Emit code and fixups. The first targets already contain the block offsets. -/
 def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
@@ -1764,6 +1791,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       let mut islandFaultStubs : Array QueuedFaultStub := #[]
       let mut islandWinMisses  : Array QueuedWinMiss := #[]
       let mut islandDeopts     : Array QueuedDeoptSlice := #[]
+      let mut islandMemCalls   : Array QueuedMemCall := #[]
       let isNearInIsland (tgtId : UInt32) : Bool :=
         tgtId.toNat < blkToIsland.size && blkToIsland[tgtId.toNat]! == isl.islandId
       for bi in IdxRange.mk r.lo r.hi do
@@ -1856,8 +1884,12 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
               -- Allocate stubs only for ops that can trap
               let (traps, offs', faults') := allocFaults (slotFaults baseEnv.isInvalidCallImm false op)
                 curPc cuRefund baseEnv.sharedTraps targetOffs islandFaultStubs
-              targetOffs := offs'
+              let (mc?, offs'', mcs') := allocMemCall
+                (match op with | .callImm t => callKeyAt ir blk.startPc.toNat curPc t | _ => none)
+                offs' islandMemCalls
+              targetOffs := offs''
               islandFaultStubs := faults'
+              islandMemCalls := mcs'
               let opEnv : EmitEnv := {
                 baseEnv with
                 isNearBlock := isNearInIsland
@@ -1871,6 +1903,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
                 callDepthStubOf := fun _ => traps.callDepth, invalidCallOf := fun _ => traps.invalidCall
                 syscallAbortOf := fun _ => traps.sysAbort
                 coldDeoptOf := fun _ => deoptTgt0
+                memCallStubOf := fun _ => mc?
               }
               match selectPair64 ir (fixedFrame4K plan.version plan.cfg) curPc endPc op with
               | some pair =>
@@ -1897,11 +1930,11 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
           else
             buf := emitBToTarget buf (pcToBlk fallPc)
       return ⟨buf, targetOffs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts,
-        hasGuardedLoad, hasGuardedStore⟩
+        islandMemCalls, hasGuardedLoad, hasGuardedStore⟩
     for isl in islands do
       let width := if workers ≤ 1 || nBlks < 512 then 0 else
         max 256 ((isl.endBlk - isl.startBlk + workers - 1) / workers)
-      let ⟨out, offs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts, ld, wr⟩ :=
+      let ⟨out, offs, islandOocTargets, islandFaultStubs, islandWinMisses, islandDeopts, islandMemCalls, ld, wr⟩ :=
         parallelIsland (nBlks + 29) lastBase dynBase width isl (emitHot isl) buf targetOffs
       buf := out
       targetOffs := offs
@@ -1965,6 +1998,9 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         coldRawPool := t.pool
         deoptStepBytes := t.table
         deoptStepCount := t.count
+      for mc in islandMemCalls do
+        targetOffs := targetOffs.set! mc.targetId.toNat buf.bytes.size.toUInt32
+        buf := emitArm64MemCallStub buf (pcToBlk mc.key.callee.toNat) mc.key
     -- 3. Encode cold mid-block `callReg` (`callx`) runs & shared `.empty` descriptor into `coldRawPool`
     --    (ZERO interior native machine code, ZERO per-slot OOC stubs, ZERO interior fixups!)
     let mut emptyWordOff : UInt32 := 0

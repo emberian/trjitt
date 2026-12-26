@@ -26,18 +26,18 @@ set_option maxRecDepth 20000
 
 /-! ## The image -/
 
-/-- Version-independent prefix (`0..482`) of the routine. -/
+/-- Version-independent prefix (`0..496`) of the routine. -/
 def memPrefix (fixed : Bool) : List (BitVec 32) :=
   words0 ++ topWord fixed :: (words1 ++ (fastWords false ++ (words2 ++ (fastWords true ++ words3))))
 
-theorem memPrefix_length (fixed : Bool) : (memPrefix fixed).length = 483 := by cases fixed <;> decide +kernel
+theorem memPrefix_length (fixed : Bool) : (memPrefix fixed).length = 497 := by cases fixed <;> decide +kernel
 
 /-- Every word of the routine (`0 .. memEnd ver - 1`). -/
 def memWords (ver : Version) (fixed : Bool) : List (BitVec 32) :=
   memPrefix fixed ++ (outWord ver :: lazyLoadHelperWords ver)
 
 /-- Total word length of `memWords ver fixed`. -/
-def memEnd (ver : Version) : Nat := 484 + (lazyLoadHelperWords ver).length
+def memEnd (ver : Version) : Nat := 498 + (lazyLoadHelperWords ver).length
 
 theorem memWords_length (ver : Version) (fixed : Bool) : (memWords ver fixed).length = memEnd ver := by
   unfold memWords memEnd
@@ -128,18 +128,18 @@ theorem top_at (ver : Version) (fixed : Bool) : (memWords ver fixed)[235]? = som
   rw [List.getElem?_append_left (by rw [memPrefix_length]; decide)]
   exact hp
 
-/-- The trampoline jump at `lOut` (`483`). -/
-theorem out_at (ver : Version) (fixed : Bool) : (memWords ver fixed)[483]? = some (outWord ver) := by
+/-- The trampoline jump at `lOut` (`497`). -/
+theorem out_at (ver : Version) (fixed : Bool) : (memWords ver fixed)[497]? = some (outWord ver) := by
   unfold memWords
   rw [List.getElem?_append_right (by rw [memPrefix_length]; exact Nat.le_refl _), memPrefix_length, Nat.sub_self]
   rfl
 
-/-- The embedded `lazyLoadHelperWords` at `lLoadSlow` (`484`). -/
+/-- The embedded `lazyLoadHelperWords` at `lLoadSlow` (`498`). -/
 theorem slow_at (ver : Version) (fixed : Bool) {i : Nat} (hi : i < (lazyLoadHelperWords ver).length) :
-    (memWords ver fixed)[484 + i]? = some (lazyLoadHelperWords ver)[i] := by
+    (memWords ver fixed)[498 + i]? = some (lazyLoadHelperWords ver)[i] := by
   unfold memWords
   rw [List.getElem?_append_right (by rw [memPrefix_length]; omega), memPrefix_length,
-    show 484 + i - 483 = i + 1 by omega]
+    show 498 + i - 497 = i + 1 by omega]
   simp [List.getElem?_eq_getElem hi]
 
 -- the kernel evaluates them where a `Sub` is decided; nothing else should
@@ -165,9 +165,9 @@ theorem fetch_mem {base : Site} {t : ArmState} (h : CodeBuf.LoadedArm64 t base.B
   rw [← e]; exact base.code t h k hl
 
 theorem Site.slowWords (base : Site) {s : ArmState} (hl : CodeBuf.LoadedArm64 s base.B base.img) :
-    HasWords base.B (base.J + 484) s (lazyLoadHelperWords base.ver) := by
+    HasWords base.B (base.J + 498) s (lazyLoadHelperWords base.ver) := by
   intro i hi
-  rw [show wordAddr base.B (base.J + 484 + i) = base.at (484 + i) by unfold Site.at; rw [Nat.add_assoc]]
+  rw [show wordAddr base.B (base.J + 498 + i) = base.at (498 + i) by unfold Site.at; rw [Nat.add_assoc]]
   exact fetch_mem hl (slow_at base.ver base.fixed hi)
 
 /-! ## Runs -/
@@ -194,55 +194,55 @@ theorem At.code (l : List I) : ∀ {k : Nat} {z : Sy} {t : ArmState}, At base k 
 theorem At.one (o : At base k z t) (x : I) (h : (memWords base.ver base.fixed)[k]? = some x.op) (hp : x.P z) : Go t (At base (k + 1) (x.f z)) :=
   .one (x.ok o (fetch_mem o.at'.1 h) hp)
 
-theorem dist19 {k j : Nat} (h : k < 484 ∧ j ≤ 484) : base.at k + BitVec.signExtend 64 (dist 19 k j ++ 0b00#2) = base.at j := by
+theorem dist19 {k j : Nat} (h : k < 498 ∧ j ≤ 498) : base.at k + BitVec.signExtend 64 (dist 19 k j ++ 0b00#2) = base.at j := by
   have := Arm64CoreSpecs.wordAddr_add_imm19 base.B (base.J + k) (base.J + j) (by omega) (by omega)
   rwa [show ((base.J + j : Nat) : Int) - ((base.J + k : Nat) : Int) = (j : Int) - k by omega] at this
 
-theorem dist26 {k j : Nat} (h : k < 484 ∧ j ≤ 484) : base.at k + BitVec.signExtend 64 (dist 26 k j ++ 0b00#2) = base.at j := by
+theorem dist26 {k j : Nat} (h : k < 498 ∧ j ≤ 498) : base.at k + BitVec.signExtend 64 (dist 26 k j ++ 0b00#2) = base.at j := by
   have := Arm64CoreSpecs.wordAddr_add_imm26 base.B (base.J + k) (base.J + j) (by omega) (by omega)
   rwa [show ((base.J + j : Nat) : Int) - ((base.J + k : Nat) : Int) = (j : Int) - k by omega] at this
 
 /-- A conditional branch. -/
 theorem At.bc (o : At base k z t) {j : Nat} {c : BitVec 4} (h : Sub k [encodeBcond c (dist 19 k j)]) {b : Bool} (hb : z.F c = some b)
-    (hj : k < 484 ∧ j ≤ 484 := by decide) : Go t (At base (if b then j else k + 1) z) :=
+    (hj : k < 498 ∧ j ≤ 498 := by decide) : Go t (At base (if b then j else k + 1) z) :=
   o.jump (f := fun s => if ConditionHolds c s then base.J + j else base.J + k + 1) (stepSpec_bcond defaultZoneMap (base.at k) c (dist 19 k j) |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; split <;> first | exact dist19 hj | exact wordAddr_succ _ _)) rfl
     ⟨o.at'.2, fetch_mem o.at'.1 (h.one _ _)⟩ (by rw [o.flg c b hb]; cases b <;> rfl)
 
 theorem At.bz (o : At base k z t) {j : Nat} {d : BitVec 5} (h : Sub k [encodeCbz64 d (dist 19 k j)]) (hd : d ≠ 31#5 := by decide)
-    (hj : k < 484 ∧ j ≤ 484 := by decide) : Go t (At base (if z.G d = 0#64 then j else k + 1) z) :=
+    (hj : k < 498 ∧ j ≤ 498 := by decide) : Go t (At base (if z.G d = 0#64 then j else k + 1) z) :=
   o.jump (f := fun s => if r (.GPR d) s = 0#64 then base.J + j else base.J + k + 1) (stepSpec_cbz64 defaultZoneMap (base.at k) d (dist 19 k j) hd |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; split <;> first | exact dist19 hj | exact wordAddr_succ _ _)) rfl
     ⟨o.at'.2, fetch_mem o.at'.1 (h.one _ _)⟩ (by rw [o.gpr]; split <;> rfl)
 
 theorem At.bnz (o : At base k z t) {j : Nat} {d : BitVec 5} (h : Sub k [encodeCbnz64 d (dist 19 k j)]) (hd : d ≠ 31#5 := by decide)
-    (hj : k < 484 ∧ j ≤ 484 := by decide) : Go t (At base (if z.G d ≠ 0#64 then j else k + 1) z) :=
+    (hj : k < 498 ∧ j ≤ 498 := by decide) : Go t (At base (if z.G d ≠ 0#64 then j else k + 1) z) :=
   o.jump (f := fun s => if r (.GPR d) s ≠ 0#64 then base.J + j else base.J + k + 1) (stepSpec_cbnz64 defaultZoneMap (base.at k) d (dist 19 k j) hd |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; split <;> first | exact dist19 hj | exact wordAddr_succ _ _)) rfl
     ⟨o.at'.2, fetch_mem o.at'.1 (h.one _ _)⟩ (by rw [o.gpr]; split <;> rfl)
 
-theorem At.b (o : At base k z t) {j : Nat} (h : Sub k [encodeB (dist 26 k j)]) (hj : k < 484 ∧ j ≤ 484 := by decide) : Go t (At base j z) :=
+theorem At.b (o : At base k z t) {j : Nat} (h : Sub k [encodeB (dist 26 k j)]) (hj : k < 498 ∧ j ≤ 498 := by decide) : Go t (At base j z) :=
   o.jump (f := fun _ => base.J + j) (stepSpec_b defaultZoneMap (base.at k) (dist 26 k j) |>.conseq (fun _ h => h)
     (fun s t _ _ _ h => by rw [h]; exact dist26 hj)) rfl ⟨o.at'.2, fetch_mem o.at'.1 (h.one _ _)⟩ rfl
 
-/-- Jump from `lOut` (`483`) over `lLoadSlow` to `memEnd base.ver`. -/
-theorem At.out (o : At base 483 z t) : Go t (At base (memEnd base.ver) z) := by
+/-- Jump from `lOut` (`497`) over `lLoadSlow` to `memEnd base.ver`. -/
+theorem At.out (o : At base 497 z t) : Go t (At base (memEnd base.ver) z) := by
   have hbnd : (lazyLoadHelperWords base.ver).length ≤ 300 := by
     rw [← measureSlowLoad_eq]; cases base.ver <;> decide
   have hw := fetch_mem o.at'.1 (out_at base.ver base.fixed)
   unfold outWord at hw
   rw [measureSlowLoad_eq] at hw
   exact o.jump (f := fun _ => base.J + memEnd base.ver)
-    (stepSpec_b defaultZoneMap (base.at 483)
+    (stepSpec_b defaultZoneMap (base.at 497)
       (BitVec.ofInt 26 (Int.ofNat (1 + (lazyLoadHelperWords base.ver).length))) |>.conseq (fun _ h => h)
       (fun _ _ _ _ _ h => by
         rw [h]
-        have := branch26 base.B (base.J + 483) (1 + (lazyLoadHelperWords base.ver).length) (by omega)
-        rwa [show base.J + 483 + (1 + (lazyLoadHelperWords base.ver).length) = base.J + memEnd base.ver by
+        have := branch26 base.B (base.J + 497) (1 + (lazyLoadHelperWords base.ver).length) (by omega)
+        rwa [show base.J + 497 + (1 + (lazyLoadHelperWords base.ver).length) = base.J + memEnd base.ver by
           unfold memEnd; omega] at this))
     rfl ⟨o.at'.2, hw⟩ rfl
 
-theorem At.bl (o : At base k z t) {j : Nat} (h : Sub k [encodeBl (dist 26 k j)]) (hj : k < 484 ∧ j ≤ 484 := by decide) :
+theorem At.bl (o : At base k z t) {j : Nat} (h : Sub k [encodeBl (dist 26 k j)]) (hj : k < 498 ∧ j ≤ 498 := by decide) :
     Go t (At base j ⟨up z.G 30#5 (base.at (k + 1)), z.F, z.M⟩) := by
   obtain ⟨a, p, v⟩ := (stepSpec_bl defaultZoneMap (base.at k) (dist 26 k j)).sound t o.err ⟨o.at'.2, fetch_mem o.at'.1 (h.one _ _)⟩
   have run := stepN_arm64HostMachine_of_runSteps 1 t

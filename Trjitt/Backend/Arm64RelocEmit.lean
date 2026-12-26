@@ -12,7 +12,7 @@ namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Arm64ColdStepper.emitArm64ReloadGuestRegs
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
@@ -87,12 +87,14 @@ class EnvOk (C : UInt32 → Prop) (N : Nat) (e : EmitEnv) : Prop where
   near : ∀ pc, e.isNearBlock (e.pcToBlockId pc) = true → C (e.pcToBlockId pc)
   stub : ∀ pc, ∀ t ∈ [e.divZeroStubOf pc, e.divOvfStubOf pc, e.avLoadStubOf pc, e.avStoreStubOf pc, e.callDepthStubOf pc, e.invalidCallOf pc, e.syscallAbortOf pc],
     t.toNat < N ∧ C t
+  memCall : ∀ pc tid, e.memCallStubOf pc = some tid → tid.toNat < N
 
 instance (priority := low) (e : EmitEnv) : EnvOk (fun _ => True) UInt32.size e where
   ep t _ := t.toNat_lt
   blk pc := (e.pcToBlockId pc).toNat_lt
   near _ _ := trivial
   stub _ t _ := ⟨t.toNat_lt, trivial⟩
+  memCall _ tid _ := tid.toNat_lt
 
 /-- The ids it holds near enough for a `TBZ`. -/
 class BitOk (T : UInt32 → Prop) (e : EmitEnv) : Prop where bit : ∀ pc, e.bitNear (e.pcToBlockId pc) = true → T (e.pcToBlockId pc)
@@ -207,6 +209,9 @@ instance (c : BitVec 4) (x y : UInt8) : Em C T N a (emitCuDeltaToBuf b c x y) :=
 instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Em C T N a (emitArm64InitRegionSlot b t g i c r) := by unfold emitArm64InitRegionSlot; em
 instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Em C T N a (emitArm64InitRegionTables b v c x y r) := by unfold emitArm64InitRegionTables; em
 instance (v : Version) (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; em
+instance (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallDepthCheckToBuf b c t) := by unfold emitCallDepthCheckToBuf; em
+instance (t : UInt32) [Jmp C N t] : Em C T N a (emitMemCallRefuseTail b t) := by unfold emitMemCallRefuseTail; em
+instance (t : UInt32) (k : X64MemCall.Key) [Jmp C N t] : Em C T N a (emitArm64MemCallStub b t k) := by unfold emitArm64MemCallStub; em
 instance : Em C T N a (emitCalleeRetHelperToBuf b) := by unfold emitCalleeRetHelperToBuf; em
 instance (c : JmpCond) (l r : BitVec 5) (m : Bool) (i : Int32) : Em C T N a (emitCmp64FlagsToBuf b c l m r i).1 := by unfold emitCmp64FlagsToBuf; em
 instance (c : JmpCond) (l r : BitVec 5) (m : Bool) (i : Int32) : Em C T N a (emitCmp32FlagsToBuf b c l m r i).1 := by unfold emitCmp32FlagsToBuf; em
@@ -259,9 +264,18 @@ theorem Em.macro (k : MacroKind) (x y p q r t : UInt8) (i j u : UInt32) (n : Boo
   case pubkeyEqBranch => haveI := h rfl; em
   all_goals em
 
-instance (e : EmitEnv) (pc : Nat) (op : IrOpView) [EnvOk C N e] [hT : BitOk T e] : Em C T N a (emitOpToBuf b e pc op) := by
+instance (e : EmitEnv) (pc : Nat) (op : IrOpView) [hE : EnvOk C N e] [hT : BitOk T e] : Em C T N a (emitOpToBuf b e pc op) := by
   unfold emitOpToBuf
   cases op
+  case callImm targetPc =>
+    dsimp only
+    split
+    · em
+    · cases hm : e.memCallStubOf pc with
+      | none => em
+      | some stubId =>
+        haveI : Jmp C N stubId := ⟨hE.memCall pc stubId hm⟩
+        em
   case macroOp k _ _ _ _ _ _ _ _ _ =>
     dsimp only
     exact .macro k _ _ _ _ _ _ _ _ _ _ (fun h => by subst h; exact (near_blk (e := e) _ : Near C N _ _))

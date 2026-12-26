@@ -24,7 +24,7 @@ open Trjitt.Backend.Arm64ProofBase Trjitt.Backend.MachPlanSliceProofs Trjitt.Bac
 
 variable {ir : PackedIrProg} {plan : MachPlan}
 
-instance : Nonempty (Arm64Island × HotSt) := ⟨⟨⟨0, 0, 0⟩, ⟨CodeBuf.emptyWithCapacity 0 0, #[], #[], #[], #[], #[], false, false⟩⟩⟩
+instance : Nonempty (Arm64Island × HotSt) := ⟨⟨⟨0, 0, 0⟩, ⟨CodeBuf.emptyWithCapacity 0 0, #[], #[], #[], #[], #[], #[], false, false⟩⟩⟩
 
 /-- The island of block `i` and the driver's state in front of the block. -/
 noncomputable def pickAt (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Arm64Island × HotSt :=

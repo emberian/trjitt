@@ -4,14 +4,14 @@ import Trjitt.Ir.TargetIrWf
 /-!
 # The target table of a planned program is small
 
-The driver allocates at most 13 ids for each slot of the program, and a constant number behind the islands. So for a program of less than
+The driver allocates at most 14 ids for each slot of the program, and a constant number behind the islands. So for a program of less than
 `2 ^ 23` slots the size of the code decides `Fits`, and with it `relocOk` (`relocOk_of_planned`).
 -/
 
 namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim Trjitt.Backend.MachPlanSliceProofs
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim Trjitt.Backend.MachPlanSliceProofs
 open Trjitt.Backend.Arm64Relocation
 open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases
@@ -30,25 +30,34 @@ theorem slotFaults_le (f : UInt32 → Bool) (c : Bool) (op : IrOpView) : (slotFa
 theorem allocFaults_ids (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (pc cu : Nat) (t : TrapTargets) (o : Array UInt32) (q : Array QueuedFaultStub) :
     (allocFaults l pc cu t o q).2.1.size = o.size + l.length := (allocFaults_spec l pc cu t o q).1
 
+theorem allocMemCall_ids (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+    (allocMemCall k? o q).2.1.size ≤ o.size + 1 := by
+  rcases allocMemCall_spec k? o q with ⟨h1, _, _⟩ | ⟨_, _, _, h1, _⟩
+  · rw [h1]; omega
+  · rw [h1, Array.size_push]; omega
+
 section Phases
 variable (ir : PackedIrProg) (plan : MachPlan)
 
-theorem slots_ids (isl : UInt32) (bi stop : Nat) : ∀ (n k : Nat) (t : SlotSt), (loop (slotNext ir plan isl bi stop) k n t).offs.size ≤ t.offs.size + 2 * n := by
+theorem slots_ids (isl : UInt32) (bi stop : Nat) : ∀ (n k : Nat) (t : SlotSt), (loop (slotNext ir plan isl bi stop) k n t).offs.size ≤ t.offs.size + 3 * n := by
   intro n
   induction n with
   | zero => exact fun _ _ => Nat.le_refl _
   | succ n ih =>
     intro k t
     refine Nat.le_trans (ih (k + 1) _) ?_
-    have : (slotNext ir plan isl bi stop k t).offs.size ≤ t.offs.size + 2 := by
-      have h : (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1.size ≤ t.offs.size + 2 := by
+    have : (slotNext ir plan isl bi stop k t).offs.size ≤ t.offs.size + 3 := by
+      have h1 : (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1.size ≤ t.offs.size + 2 := by
         unfold slotTraps
         rw [allocFaults_ids]
         have := slotFaults_le (baseEnv ir plan).isInvalidCallImm false (ir.getSlot t.pc)
         omega
+      have h2 : (slotMemCall ir plan bi (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1 t).2.1.size ≤
+          (slotTraps ir plan plan.blocks[bi]!.blockMaxCu.toNat t).2.1.size + 1 := allocMemCall_ids _ _ _
       unfold slotNext
       split
-      · split <;> exact h
+      · dsimp only
+        split <;> exact Nat.le_trans h2 (Nat.add_le_add_right h1 1)
       · exact Nat.le_add_right _ _
     omega
 
@@ -81,7 +90,7 @@ theorem sliceAt_bounds (bi k : Nat) : (sliceAt ir plan bi k).startPc = plan.bloc
   split <;> exact ⟨rfl, rfl⟩
 
 theorem slice_ids (isl : UInt32) (bi k : Nat) (t : SlotSt) : (sliceNext ir plan isl bi k t).offs.size ≤
-    t.offs.size + 6 + 2 * (plan.blocks[bi]!.slices[k]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
+    t.offs.size + 6 + 3 * (plan.blocks[bi]!.slices[k]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
   have h1 := slots_ids ir plan isl bi (sliceAt ir plan bi k).endPc.toNat ((sliceAt ir plan bi k).endPc.toNat - (sliceAt ir plan bi k).startPc.toNat - 0) 0 (sliceHead ir plan bi k t)
   have h2 := head_ids ir plan bi k t
   have z : (sliceNext ir plan isl bi k t).offs.size = (sliceSlots ir plan isl bi k t).offs.size := (bindBody_size _ _ _ _ _).trans (set_size _ _ _)
@@ -107,7 +116,7 @@ theorem len_pos {i : Nat} (hi : i < plan.blocks.size) : 0 < len plan i := by
 
 theorem slices_ids (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ (n k : Nat) (t : SlotSt), k + (n + 1) = plan.blocks[bi]!.slices.size →
     (loop (sliceNext ir plan isl bi) k (n + 1) t).offs.size ≤
-      t.offs.size + 8 * (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
+      t.offs.size + 9 * (plan.blocks[bi]!.endPc.toNat - plan.blocks[bi]!.slices[k]!.startPc.toNat) := by
   have S := buildMachPlan_blockSlices ir cfg _ (block_mem hp hb)
   have pos : ∀ k, k < plan.blocks[bi]!.slices.size → plan.blocks[bi]!.slices[k]!.startPc.toNat < plan.blocks[bi]!.slices[k]!.endPc.toNat := fun k hk => by
     obtain ⟨j, N, m, f⟩ := S.slice k hk
@@ -141,14 +150,14 @@ theorem slices_ids (isl : UInt32) {bi : Nat} (hb : bi < plan.blocks.size) : ∀ 
     omega
 
 theorem block_ids (isl : UInt32) (stop : Nat) {bi : Nat} (hb : bi < plan.blocks.size) (t : HotSt) :
-    (blockNext ir plan isl stop bi t).offs.size ≤ t.offs.size + 9 * len plan bi := by
+    (blockNext ir plan isl stop bi t).offs.size ≤ t.offs.size + 10 * len plan bi := by
   have S := buildMachPlan_blockSlices ir cfg _ (block_mem hp hb)
   have hl := len_pos hp hb
   have hs := S.size_pos
   have h := slices_ids hp isl hb (plan.blocks[bi]!.slices.size - 1) 0 (blockHead plan bi t) (by omega)
   rw [show plan.blocks[bi]!.slices.size - 1 + 1 = plan.blocks[bi]!.slices.size - 0 by omega, S.first] at h
   have e : (blockNext ir plan isl stop bi t).offs.size = (blockSlots ir plan isl bi t).offs.size := set_size _ _ _
-  have h : (blockSlots ir plan isl bi t).offs.size ≤ (blockHead plan bi t).offs.size + 8 * len plan bi := h
+  have h : (blockSlots ir plan isl bi t).offs.size ≤ (blockHead plan bi t).offs.size + 9 * len plan bi := h
   have z : (blockHead plan bi t).offs.size = t.offs.size + 1 := by
     show ((t.offs.set! bi _).push 0).size = _
     rw [Array.size_push, set_size]
@@ -163,7 +172,7 @@ theorem lens_add (lo n m : Nat) : lens plan lo (n + m) = lens plan lo n + lens p
   rw [← List.range'_append_1, List.map_append, List.sum_append]
 
 theorem hot_ids (isl : UInt32) (stop : Nat) : ∀ (n lo : Nat) (t : HotSt), lo + n ≤ plan.blocks.size →
-    (loop (blockNext ir plan isl stop) lo n t).offs.size ≤ t.offs.size + 9 * lens plan lo n := by
+    (loop (blockNext ir plan isl stop) lo n t).offs.size ≤ t.offs.size + 10 * lens plan lo n := by
   intro n
   induction n with
   | zero => exact fun _ _ _ => Nat.le_add_right _ _
@@ -211,18 +220,25 @@ theorem misses_ids (l : List QueuedWinMiss) : ∀ t : ColdSt, (l.foldl (missNext
   | nil => exact fun _ => rfl
   | cons x l ih => exact fun t => (ih _).trans (set_size _ _ _)
 
+omit hp in
+theorem memCalls_ids (l : List QueuedMemCall) : ∀ t : ColdSt, (l.foldl (memCallNext ir plan) t).offs.size = t.offs.size := by
+  induction l with
+  | nil => exact fun _ => rfl
+  | cons x l ih => exact fun t => (ih _).trans (set_size _ _ _)
+
 theorem island_ids (t : ColdSt) (y : Arm64Island) (h1 : y.startBlk ≤ y.endBlk) (h2 : y.endBlk ≤ plan.blocks.size) :
-    (islandNext ir plan t y).offs.size ≤ t.offs.size + 9 * lens plan y.startBlk (y.endBlk - y.startBlk) := by
-  have h : (hot ir plan y t.buf t.offs).offs.size ≤ t.offs.size + _ := hot_ids hp y.islandId y.endBlk (y.endBlk - y.startBlk) y.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], false, false⟩ (by omega)
+    (islandNext ir plan t y).offs.size ≤ t.offs.size + 10 * lens plan y.startBlk (y.endBlk - y.startBlk) := by
+  have h : (hot ir plan y t.buf t.offs).offs.size ≤ t.offs.size + _ := hot_ids hp y.islandId y.endBlk (y.endBlk - y.startBlk) y.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], #[], false, false⟩ (by omega)
   rw [islandNext_eq]
-  have a1 := deopts_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).deopts.toList (behindMisses ir plan t y)
+  have a0 := memCalls_ids (ir := ir) (plan := plan) (hot ir plan y t.buf t.offs).memCalls.toList (behindDeopts ir plan t y)
+  have a1 : (behindDeopts ir plan t y).offs.size = _ := deopts_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).deopts.toList (behindMisses ir plan t y)
   have a2 : (behindMisses ir plan t y).offs.size = _ := misses_ids (hot ir plan y t.buf t.offs).misses.toList (behindOoc ir plan t y)
   have a3 : (behindOoc ir plan t y).offs.size = _ := oocs_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).ooc.toList (behindFaults ir plan t y)
   have a4 : (behindFaults ir plan t y).offs.size = (hot ir plan y t.buf t.offs).offs.size := faults_ids (ir := ir) (plan := plan) y.islandId (hot ir plan y t.buf t.offs).faults.toList (footer ir plan t y)
   omega
 
 theorem islands_ids : ∀ {l : List Arm64Island} {a b : Nat}, Chain a l b → b ≤ plan.blocks.size → ∀ t : ColdSt,
-    (l.foldl (islandNext ir plan) t).offs.size ≤ t.offs.size + 9 * lens plan a (b - a) := by
+    (l.foldl (islandNext ir plan) t).offs.size ≤ t.offs.size + 10 * lens plan a (b - a) := by
   intro l a b h
   induction h with
   | nil => exact fun _ _ => Nat.le_add_right _ _

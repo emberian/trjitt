@@ -65,8 +65,8 @@ theorem Ready.calm {F : Nat} (h : Ready ver env L m F z t) {z' : Sy} {t' : ArmSt
 abbrev lclob : List (BitVec 5) := [13#5, 14#5, 15#5, 17#5]
 
 /-- The first word of the routine for slices to write, or to read; and the one behind its search. -/
-def lk (wr : Bool) : Nat := if wr then 333 else 240
-def lkEnd (wr : Bool) : Nat := if wr then 436 else 331
+def lk (wr : Bool) : Nat := if wr then 340 else 240
+def lkEnd (wr : Bool) : Nat := if wr then 450 else 338
 def tbl (wr : Bool) : BitVec 7 := if wr then 10#7 else 0#7
 
 /-- What it leaves in `xTmp1`. -/

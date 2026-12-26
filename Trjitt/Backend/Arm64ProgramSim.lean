@@ -689,6 +689,15 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     rw [(A.last X ends).2, Nat.zero_add, Nat.sub_self] at live
     obtain ⟨k', m', r2, S⟩ := last_moves (W := W) X hO (m := (t', m.2)) site.lt (fun _ => (G' lay took).reach) site.stop.symm live
     exact .inl ⟨_, _, _, (m', m.2), took, run.trans r2, S.rel (G' lay took)⟩
+  | answered hc took path run side lay ends site live =>
+    rename_i c n' k i' st1 stF t'
+    rw [A.pc] at hc
+    subst hc
+    rw [A.pc] at ends
+    rw [(A.last X ends).2, Nat.zero_add, Nat.sub_self] at live
+    have GF : Guest ir sys stF m.2 := G.path (.step took path) side lay
+    obtain ⟨k', m', r2, S⟩ := last_moves (W := W) X hO (m := (t', m.2)) site.lt (fun _ => GF.reach) site.stop.symm live
+    exact .inl ⟨_, _, _, (m', m.2), took, run.trans r2, Rel.behind path (S.rel GF)⟩
   | enter hc took run lay ends lt pc live =>
     rw [A.pc] at hc ends
     subst hc

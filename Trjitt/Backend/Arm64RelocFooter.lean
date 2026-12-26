@@ -10,7 +10,7 @@ namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim
 
 set_option synthInstance.maxSize 4000000
 set_option synthInstance.maxHeartbeats 2000000
@@ -102,6 +102,16 @@ theorem run_deopt (t : ColdSt) (x : QueuedDeoptSlice) (hN : plan.blocks.size + 2
   haveI : Jmp (fun u => C u ∨ u = x.targetId) t.offs.size (fid plan 23) := ⟨fid_lt hB (by decide) hN⟩
   haveI : Jmp (fun u => C u ∨ u = x.targetId) t.offs.size x.resumeTarget := ⟨hr⟩
   exact r.emit (T := No) (N := t.offs.size) (em_chainReplay ir (coldEnv ir plan isl) _ _ _ _ _ _ ⟨t.buf, t.pool, t.deopt, t.deoptN⟩) (Nat.le_of_eq hz.symm) (fun _ _ _ h => h.elim)
+
+omit hC in
+theorem run_memCall (t : ColdSt) (x : QueuedMemCall) (hN : plan.blocks.size + 29 ≤ t.offs.size) (hx : x.targetId.toNat < t.offs.size) :
+    Run C (fun u => u = x.targetId) Q (cur t) (cur (memCallNext ir plan t x)) := by
+  have r : Run C (fun u => u = x.targetId) Q (cur t) (t.buf, t.offs.set! x.targetId.toNat t.buf.bytes.size.toUInt32) := Run.at hx
+  haveI : Jmp (fun u => C u ∨ u = x.targetId) t.offs.size (pcToBlk ir plan x.key.callee.toNat) := ⟨pcToBlk_lt ir plan hB _ hN⟩
+  refine r.emit (T := No) (N := t.offs.size) (b' := (memCallNext ir plan t x).buf) ?_ (by rw [set_size]; exact Nat.le_refl _) (fun _ _ _ h => h.elim)
+  unfold memCallNext
+  dsimp only
+  infer_instance
 end
 
 /-! ## Islands -/
@@ -113,17 +123,18 @@ theorem run_island (hB : plan.blocks.size + 29 < 2 ^ 32) (t : ColdSt) (isl : Arm
       nearIn ir plan isl.islandId f.2.1 = true → (slotEnv ir plan isl.islandId i (baseEnv ir plan).sharedTraps).bitNear f.2.1 = true → Q f) :
     Run (Fx plan) (fun v => isl.startBlk ≤ v.toNat ∧ v.toNat < isl.endBlk) Q (cur t) (cur (islandNext ir plan t isl)) := by
   let h := hot ir plan isl t.buf t.offs
-  let C : UInt32 → Prop := Owed plan h.faults h.misses h.deopts h.ooc
+  let C : UInt32 → Prop := Owed plan h.faults h.misses h.deopts h.memCalls h.ooc
   have hC : ∀ u, Fx plan u → C u := fun _ h => .inl h
-  obtain ⟨a1, a2, a3, -, -, a6⟩ := run_hot (ir := ir) (Q := Q) hB hC isl.islandId isl.endBlk (isl.endBlk - isl.startBlk) isl.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], false, false⟩ (by omega) hN
-    ⟨fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim⟩ (fun _ h => (List.not_mem_nil h).elim)
+  obtain ⟨a1, a2, a3, -, -, a6⟩ := run_hot (ir := ir) (Q := Q) hB hC isl.islandId isl.endBlk (isl.endBlk - isl.startBlk) isl.startBlk ⟨t.buf, t.offs, #[], #[], #[], #[], #[], false, false⟩ (by omega) hN
+    ⟨fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim, fun _ h => (List.not_mem_nil h).elim⟩ (fun _ h => (List.not_mem_nil h).elim)
     (fun k hk f p1 p2 => hQ (isl.startBlk + k) (by omega) (by omega) f (by unfold inIsland; rw [Nat.add_sub_cancel_left]; exact p1)
       (by unfold inIsland; rw [show isl.startBlk + k + 1 - isl.startBlk = k + 1 by omega]; exact p2))
   have r0 : Run C (fun v => isl.startBlk ≤ v.toNat ∧ v.toNat < isl.endBlk) Q (cur t) (cur (footer ir plan t isl)) :=
-    (a6 ⟨fun x hx => .inr (.inl ⟨x, hx, rfl⟩), fun x hx => .inr (.inr (.inl ⟨x, hx, rfl⟩)), fun x hx => .inr (.inr (.inr (.inl ⟨x, hx, rfl⟩)))⟩
-      (fun x hx => .inr (.inr (.inr (.inr ⟨x, hx, rfl⟩))))).weak (fun v h => by omega) (fun _ h => h)
+    (a6 ⟨fun x hx => .inr (.inl ⟨x, hx, rfl⟩), fun x hx => .inr (.inr (.inl ⟨x, hx, rfl⟩)), fun x hx => .inr (.inr (.inr (.inl ⟨x, hx, rfl⟩))),
+        fun x hx => .inr (.inr (.inr (.inr (.inl ⟨x, hx, rfl⟩))))⟩
+      (fun x hx => .inr (.inr (.inr (.inr (.inr ⟨x, hx, rfl⟩)))))).weak (fun v h => by omega) (fun _ h => h)
   have hN' : plan.blocks.size + 29 ≤ h.offs.size := Nat.le_trans (by omega : plan.blocks.size + 29 ≤ t.offs.size) a1
-  have a2 : QOk h.faults h.misses h.deopts h.offs.size := a2
+  have a2 : QOk h.faults h.misses h.deopts h.memCalls h.offs.size := a2
   have a3 : ∀ x ∈ h.ooc.toList, x.1.toNat < h.offs.size ∧ x.2.blockId.toNat < plan.blocks.size := a3
   have hN2 : plan.blocks.size + 29 + plan.blocks.size + plan.blocks.size ≤ h.offs.size := Nat.le_trans hN a1
   have r1 : Run C (fun u => ∃ x ∈ h.faults.toList, u = x.targetId) Q (cur (footer ir plan t isl)) (cur (behindFaults ir plan t isl)) := run_fold (id := (·.targetId)) h.offs.size h.faults.toList
@@ -137,17 +148,22 @@ theorem run_island (hB : plan.blocks.size + 29 < 2 ^ 32) (t : ColdSt) (isl : Arm
       obtain ⟨b1, b2, y, b3, b4⟩ := a2.misses x hx
       exact run_miss hB s x (by omega) (by omega) (by omega) (by rw [← b4]; exact ⟨Nat.lt_of_lt_of_le (a2.deopts y b3).1 hs, .inr (.inr (.inr (.inl ⟨y, b3, rfl⟩)))⟩)) (behindOoc ir plan t isl) z2
   have z3 : h.offs.size ≤ (behindMisses ir plan t isl).offs.size := Nat.le_trans z2 r3.tab
-  have r4 : Run C (fun u => ∃ x ∈ h.deopts.toList, u = x.targetId) Q (cur (behindMisses ir plan t isl)) (cur (islandNext ir plan t isl)) := by
-    rw [islandNext_eq]
-    exact run_fold (id := (·.targetId)) h.offs.size h.deopts.toList
+  have r4 : Run C (fun u => ∃ x ∈ h.deopts.toList, u = x.targetId) Q (cur (behindMisses ir plan t isl)) (cur (behindDeopts ir plan t isl)) :=
+    run_fold (id := (·.targetId)) h.offs.size h.deopts.toList
       (fun s x hx hs => run_deopt hB hC isl.islandId s x (by omega) (Nat.lt_of_lt_of_le (a2.deopts x hx).1 hs) (Nat.lt_of_lt_of_le (a2.deopts x hx).2 hs)) (behindMisses ir plan t isl) z3
-  refine ((((r0.trans r1).trans r2).trans r3).trans r4).mono (fun v h => .inr (.inr (.inr (.inr h)))) (fun u _ hu => ?_) (fun _ _ _ h => h)
-  rcases hu with hu | hu | hu | hu | hu
+  have z4 : h.offs.size ≤ (behindDeopts ir plan t isl).offs.size := Nat.le_trans z3 r4.tab
+  have r5 : Run C (fun u => ∃ x ∈ h.memCalls.toList, u = x.targetId) Q (cur (behindDeopts ir plan t isl)) (cur (islandNext ir plan t isl)) := by
+    rw [islandNext_eq]
+    exact run_fold (id := (·.targetId)) h.offs.size h.memCalls.toList
+      (fun s x hx hs => run_memCall hB s x (by omega) (Nat.lt_of_lt_of_le (a2.memCalls x hx) hs)) (behindDeopts ir plan t isl) z4
+  refine (((((r0.trans r1).trans r2).trans r3).trans r4).trans r5).mono (fun v h => .inr (.inr (.inr (.inr (.inr h))))) (fun u _ hu => ?_) (fun _ _ _ h => h)
+  rcases hu with hu | hu | hu | hu | hu | hu
   · exact .inl hu
-  · exact .inr (.inr (.inr (.inr (.inl hu))))
+  · exact .inr (.inr (.inr (.inr (.inr (.inl hu)))))
+  · exact .inr (.inr (.inr (.inl hu)))
   · exact .inr (.inr (.inl hu))
   · exact .inr (.inl hu)
-  · exact .inr (.inr (.inr (.inl hu)))
+  · exact .inr (.inr (.inr (.inr (.inl hu))))
 
 end Phases
 

@@ -153,10 +153,11 @@ theorem even_cold : Even (cold ir plan).pool := by
       · exact hq
       · exact even_chainOoc _ _ _ _ _ _ _ _ _ hq) _ _ a1
     have a3 : Even (behindMisses ir plan s x).pool := even_fold (g := missNext plan) (fun _ _ h => h) _ (behindOoc ir plan s x) a2
-    rw [islandNext_eq]
-    exact even_fold (fun s x hs => by
+    have a4 : Even (behindDeopts ir plan s x).pool := even_fold (fun s x hs => by
       unfold deoptNext
-      exact even_chainReplay _ _ _ _ _ _ _ _ _ hs) _ _ a3
+      exact even_chainReplay _ _ _ _ _ _ _ _ _ hs) _ (behindMisses ir plan s x) a3
+    rw [islandNext_eq]
+    exact even_fold (g := memCallNext ir plan) (fun _ _ h => h) _ (behindDeopts ir plan s x) a4
   · show Even (ColdOp.ColdPool.init ir.numSlots)
     exact ⟨(ColdOp.dict_init ir.numSlots).align, rfl⟩
 

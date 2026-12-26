@@ -14,7 +14,7 @@ namespace Trjitt.Backend.Arm64Driver
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder
-open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim
 open_private Trjitt.Backend.Arm64ColdStepper.emitArm64ColdCase Trjitt.Backend.Arm64ColdStepper.emitArm64ReloadGuestRegs
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu64Cases Trjitt.Backend.Arm64ColdStepper.emitArm64ColdAlu32Cases
   Trjitt.Backend.Arm64ColdStepper.emitArm64ColdMemAndEndianCases Trjitt.Backend.Arm64ColdStepper.emitArm64RefreshFrameTop
@@ -112,6 +112,9 @@ instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Gre
 instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Grew a (emitSlowStoreRegToBuf b e w d r o t) := by unfold emitSlowStoreRegToBuf; grow
 instance (e : EmitEnv) (w : MemWidth) (d : Reg) (o : Int16) (i : Int32) (t : UInt32) : Grew a (emitSlowStoreImmToBuf b e w d o i t) := by unfold emitSlowStoreImmToBuf; grow
 instance (v : Version) (c : AgaveConfig) (t : UInt32) : Grew a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; grow
+instance (c : AgaveConfig) (t : UInt32) : Grew a (emitCallDepthCheckToBuf b c t) := by unfold emitCallDepthCheckToBuf; grow
+instance (t : UInt32) : Grew a (emitMemCallRefuseTail b t) := by unfold emitMemCallRefuseTail; grow
+instance (t : UInt32) (k : X64MemCall.Key) : Grew a (emitArm64MemCallStub b t k) := by unfold emitArm64MemCallStub; grow
 instance : Grew a (emitCalleeRetHelperToBuf b) := by unfold emitCalleeRetHelperToBuf; grow
 instance (n m : Bool) (r : BitVec 5) (t : UInt32) : Grew a (emitBitBranch b n r t m) := by unfold emitBitBranch; grow
 instance (w n : Bool) (r : BitVec 5) (t : UInt32) (z : Bool) : Grew a (emitZeroBranch b w z r t n) := by unfold emitZeroBranch; grow

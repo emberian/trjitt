@@ -91,25 +91,28 @@ def emitArm64GuessTry (b : CodeBuf) (writable : Bool) : CodeBuf :=
     (emitArm64GuessTry b writable).bytes.size = b.bytes.size + 4 * measureArm64GuessTryWords writable := by
   cases writable <;> simp [emitArm64GuessTry, measureArm64GuessTryWords]
 
-/-- Exact word count of `emitArm64ExtSearch` (`57` load / `65` store). -/
+/-- Exact word count of `emitArm64ExtSearch` (`64` load / `72` store). -/
 @[inline] def measureArm64ExtSearchWords (writable : Bool) : Nat :=
-  57 + (if writable then 8 else 0)
+  64 + (if writable then 8 else 0)
 
 /-- The lookup in the region table, in front of a region lookup helper (`emitSlowMemHelperToBuf` or
     `emitArm64ResolveWindowExtHelper`), as `X64EmitOps.emitX64ExtFast`: resolves an access that lies
     inside one `ext_regions` entry and falls through into the helper for everything else.
     - Entry as for the helpers: `xTmp1 = vaddr`, `xTmp2 = len`, `xCtx = ctx`.
     - An address below the first entry (every flat region) leaves after one comparison. Otherwise
-      the entry the guess table names for the page is tried, then a binary search over the sorted table.
-      An entry is taken only when `[vaddr, vaddr + len)` lies inside it, and for a store only when
-      `(flags & 3) == 1`. Entries may overlap: a store whose guess holds it but calls the host goes on to the
-      search, which ends at the last entry at or below `vaddr`.
-    - The guess table lies behind the context (`X64EmitOps.ctxOffRegionGuess`): one index for each of
-      512 pages of 8 KiB. The host fills it, and a search writes what it found. Any value is only a guess.
+      the secondary guessed entry `row1` for the page is tried (rotating `(row0, row1) -> (row1, row0)`
+      in `region_guess[page]` on hit so subsequent accesses hit `emitArm64GuessTry` inline), then a
+      binary search over the sorted table. An entry is taken only when `[vaddr, vaddr + len)` lies
+      inside it, and for a store only when `(flags & 3) == 1`. Entries may overlap: a store whose guess
+      holds it but calls the host goes on to the search, which ends at the last entry at or below `vaddr`.
+    - The guess table lies behind the context (`X64EmitOps.ctxOffRegionGuess`): one 32-bit 2-way
+      `(row1 << 16) | row0` entry for each of 512 pages of 8 KiB. The host fills it, a `row1` hit
+      rotates it to MRU, and a search shifts `old_row0` into `row1` and writes `found` to `row0`.
+      Any value is only a guess.
     - Hit: `xTmp1 := host_ptr + (vaddr - vm_addr)` and `RET`. Fall-through: `xTmp1`, `xTmp2` and SP
       as at entry. Clobbers only `xTmp3` and flags. -/
 def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
-  let srchIdx : Nat := 23 + (if writable then 4 else 0)
+  let srchIdx : Nat := 30 + (if writable then 4 else 0)
   let hitIdx : Nat := srchIdx + 27
   let outIdx : Nat := hitIdx + (if writable then 4 else 0) + 5
   let to := fun (tgt idx : Nat) => BitVec.ofInt 19 ((tgt : Int) - (idx : Int))
@@ -122,7 +125,7 @@ def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
   let b := b.emitArm64Word (encodeCmpReg64 xTmp1 xCallDepth)                       -- below `table[0]`
   let b := b.emitArm64Word (encodeBcond Cond.cc (to (outIdx + 1) 7))
   let b := b.emitArm64Word (encodeStp64Signed xWin0 xWin1 31#5 2#7)
-  -- Secondary guessed entry `row1` (high 16 bits, idx 9..22, store 9..26)
+  -- Secondary guessed entry `row1` (high 16 bits, idx 9..29 load / 9..33 store)
   let b := b.emitArm64Word (encodeUbfx64 xCallDepth xTmp1 13 9)                    -- page
   let b := b.emitArm64Word (encodeAddReg64 xCallDepth xCtx xCallDepth 0#2 2#6)
   let b := b.emitArm64Word (encodeLdrh xCallDepth xCallDepth 141#12)               -- `region_guess` `row1` (`+0x11A`)
@@ -142,10 +145,25 @@ def emitArm64ExtSearch (b : CodeBuf) (writable : Bool) : CodeBuf :=
       let b := b.emitArm64Word (encodeLdr32 xWin1 xCallDepth 6#12)                 -- `flags`
       let b := b.emitArm64Word (encodeUbfx64 xWin1 xWin1 0 2)
       let b := b.emitArm64Word (encCmpImm64 xWin1 1#12)
-      b.emitArm64Word (encodeBcond Cond.eq (to (hitIdx + 4) 26))                   -- else the search
-    else b.emitArm64Word (encodeBcond Cond.cs (to hitIdx 22))
+      let b := b.emitArm64Word (encodeBcond Cond.ne (to srchIdx 26))               -- else the search
+      let b := b.emitArm64Word (encodeUbfx64 xWin1 xTmp1 13 9)                     -- rotate `(row0, row1) -> (row1, row0)`
+      let b := b.emitArm64Word (encodeAddReg64 xWin1 xCtx xWin1 0#2 2#6)
+      let b := b.emitArm64Word (encodeLdr32 xTmp3 xWin1 70#12)
+      let b := b.emitArm64Word (encodeLsrImm64 xFrameTop xTmp3 16#6)
+      let b := b.emitArm64Word (encodeAddReg64 xTmp3 xFrameTop xTmp3 0#2 16#6)
+      let b := b.emitArm64Word (encodeStr32 xTmp3 xWin1 70#12)
+      b.emitArm64Word (encodeB (BitVec.ofInt 26 ((hitIdx + 4 : Int) - 33)))
+    else
+      let b := b.emitArm64Word (encodeBcond Cond.cc (to srchIdx 22))
+      let b := b.emitArm64Word (encodeUbfx64 xWin1 xTmp1 13 9)                     -- rotate `(row0, row1) -> (row1, row0)`
+      let b := b.emitArm64Word (encodeAddReg64 xWin1 xCtx xWin1 0#2 2#6)
+      let b := b.emitArm64Word (encodeLdr32 xTmp3 xWin1 70#12)
+      let b := b.emitArm64Word (encodeLsrImm64 xFrameTop xTmp3 16#6)
+      let b := b.emitArm64Word (encodeAddReg64 xTmp3 xFrameTop xTmp3 0#2 16#6)
+      let b := b.emitArm64Word (encodeStr32 xTmp3 xWin1 70#12)
+      b.emitArm64Word (encodeB (BitVec.ofInt 26 ((hitIdx : Int) - 29)))
   -- The indices from here on are those of the load form; the store form has 4 more words in front.
-  -- Last entry at or below `vaddr` (idx 23..33): `lo = xCallDepth`, `size = xFrameTop`
+  -- Last entry at or below `vaddr` (idx 30..40): `lo = xCallDepth`, `size = xFrameTop`
   let b := b.emitArm64Word (encodeMovz64 xCallDepth 0#16 0#2)
   let b := b.emitArm64Word (encCmpImm64 xFrameTop 1#12)
   let b := b.emitArm64Word (encodeBcond Cond.ls (to 34 25))

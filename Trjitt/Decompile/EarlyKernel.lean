@@ -13,9 +13,27 @@ A run that sees the balance itself has the room of that one balance.
 
 namespace Trjitt.Decompile.EarlyKernel
 
-/-- Word `i` of a table. In C the table is a pointer to its bytes. -/
-@[extern c inline "((uint64_t const *)lean_sarray_cptr(#1))[#2]"]
+/-- Word `i` of a table. Missing bytes of a partial word individually contribute zero. -/
 def word (b : @& ByteArray) (i : UInt64) : UInt64 := Sbpf.readU64LE b (8 * i.toNat)
+
+/-- Keep the offset in Nat. On a short tail, preserve the low bytes that
+    the full-width slab reader would discard. -/
+@[inline] def wordFast (b : @& ByteArray) (i : UInt64) : UInt64 :=
+  let off := 8 * i.toNat
+  if off + 8 ≤ b.size then FastByteSlab.baReadU64LE b off else Sbpf.readU64LE b off
+
+@[csimp] theorem word_eq_fast : @word = @wordFast := by
+  funext b i
+  unfold word wordFast
+  dsimp only
+  split
+  · rename_i h
+    simp only [FastByteSlab.baReadU64LE, FastByteSlab.baReadU32LE, h,
+      show 8 * i.toNat + 4 ≤ b.size by omega, ↓reduceIte]
+    rfl
+  · rfl
+
+#trjitt_verify_axioms word_eq_fast
 
 def none_ : UInt64 := 0xFFFFFFFFFFFFFFFF
 

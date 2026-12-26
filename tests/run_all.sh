@@ -166,7 +166,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainne
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
-BELONGS=" run_all run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
+BELONGS=" run_all run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
  Arm64ImageMem Arm64Pubkey Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
  mainnet_run_bench simd_batch kind_handover_bench "   # the last line: benchmarks, not tests
 missing=0

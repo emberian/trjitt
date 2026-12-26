@@ -2121,6 +2121,9 @@ LEAN_EXPORT lean_obj_res trjitt_arena_exec_slot_raw_buf(
 }
 
 
+/* Match lean_mk_empty_byte_array for unrepresentable capacities. The scalar
+ * bound (SIZE_MAX >> 1) leaves room for the header, and lean_alloc_sarray
+ * checks both the product and sum before requesting memory. */
 LEAN_EXPORT lean_obj_res trjitt_zero_byte_array(b_lean_obj_arg n_obj) {
     if (!lean_is_scalar(n_obj)) {
         lean_internal_panic_out_of_memory();
@@ -2176,6 +2179,14 @@ LEAN_EXPORT lean_obj_res trjitt_fill_bytes(
  *   ONCE and execute a single LE store via `memcpy`.
  */
 
+/* Detect native order without comparing optional preprocessor macros
+ * (two undefined macros both evaluate to zero). Compilers fold the probe.
+ * Byte access via unsigned char permits aliasing and needs no alignment. */
+static inline int trjitt_slab_big_endian(void) {
+    const uint16_t one = 1;
+    return *(const unsigned char *)&one == 0;
+}
+
 /* CodeBuf.appendFixup. A shared or full slab uses Lean's normal copy and
  * growth path. The common exclusive case writes one complete record. */
 LEAN_EXPORT lean_obj_res trjitt_ba_push_fixup(
@@ -2184,10 +2195,10 @@ LEAN_EXPORT lean_obj_res trjitt_ba_push_fixup(
     size_t n = lean_sarray_size(ba);
     if (lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 9U) {
         uint8_t *dst = lean_sarray_cptr(ba) + n;
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        pos = __builtin_bswap32(pos);
-        target = __builtin_bswap32(target);
-#endif
+        if (trjitt_slab_big_endian()) {
+            pos = __builtin_bswap32(pos);
+            target = __builtin_bswap32(target);
+        }
         memcpy(dst, &pos, 4);
         memcpy(dst + 4, &target, 4);
         dst[8] = kind;
@@ -2222,16 +2233,12 @@ LEAN_EXPORT lean_obj_res trjitt_ba_push_triple(lean_obj_arg ba, uint8_t a, uint8
 }
 
 LEAN_EXPORT lean_obj_res trjitt_ba_push_u32_le(lean_obj_arg ba, uint32_t v) {
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap32(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap32(v);
     return trjitt_append_bytes(ba, (const uint8_t *)&v, sizeof v);
 }
 
 LEAN_EXPORT lean_obj_res trjitt_ba_push_u64_le(lean_obj_arg ba, uint64_t v) {
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap64(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap64(v);
     return trjitt_append_bytes(ba, (const uint8_t *)&v, sizeof v);
 }
 
@@ -2242,9 +2249,7 @@ LEAN_EXPORT uint16_t trjitt_ba_read_u16_le(b_lean_obj_arg ba, b_lean_obj_arg off
     if (LEAN_UNLIKELY(off > sz || sz - off < 2U)) return 0U;
     uint16_t v = 0;
     memcpy(&v, lean_sarray_cptr(ba) + off, 2U);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap16(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap16(v);
     return v;
 }
 
@@ -2255,9 +2260,7 @@ LEAN_EXPORT uint32_t trjitt_ba_read_u32_le(b_lean_obj_arg ba, b_lean_obj_arg off
     if (LEAN_UNLIKELY(off > sz || sz - off < 4U)) return 0U;
     uint32_t v = 0;
     memcpy(&v, lean_sarray_cptr(ba) + off, 4U);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap32(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap32(v);
     return v;
 }
 
@@ -2268,9 +2271,7 @@ LEAN_EXPORT uint64_t trjitt_ba_read_u64_le(b_lean_obj_arg ba, b_lean_obj_arg off
     if (LEAN_UNLIKELY(off > sz || sz - off < 8U)) return 0ULL;
     uint64_t v = 0;
     memcpy(&v, lean_sarray_cptr(ba) + off, 8U);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap64(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap64(v);
     return v;
 }
 
@@ -2280,9 +2281,7 @@ LEAN_EXPORT lean_obj_res trjitt_ba_write_u16_le(lean_obj_arg ba, b_lean_obj_arg 
     size_t sz  = lean_sarray_size(ba);
     if (LEAN_UNLIKELY(off > sz || sz - off < 2U)) return ba;
     lean_object *out = lean_sarray_ensure_exclusive(ba);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap16(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap16(v);
     memcpy(lean_sarray_cptr(out) + off, &v, 2U);
     return out;
 }
@@ -2293,9 +2292,7 @@ LEAN_EXPORT lean_obj_res trjitt_ba_write_u32_le(lean_obj_arg ba, b_lean_obj_arg 
     size_t sz  = lean_sarray_size(ba);
     if (LEAN_UNLIKELY(off > sz || sz - off < 4U)) return ba;
     lean_object *out = lean_sarray_ensure_exclusive(ba);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap32(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap32(v);
     memcpy(lean_sarray_cptr(out) + off, &v, 4U);
     return out;
 }
@@ -2306,9 +2303,7 @@ LEAN_EXPORT lean_obj_res trjitt_ba_write_u64_le(lean_obj_arg ba, b_lean_obj_arg 
     size_t sz  = lean_sarray_size(ba);
     if (LEAN_UNLIKELY(off > sz || sz - off < 8U)) return ba;
     lean_object *out = lean_sarray_ensure_exclusive(ba);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    v = __builtin_bswap64(v);
-#endif
+    if (trjitt_slab_big_endian()) v = __builtin_bswap64(v);
     memcpy(lean_sarray_cptr(out) + off, &v, 8U);
     return out;
 }

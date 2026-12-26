@@ -71,5 +71,23 @@ table, on a busy M2 Max, inside programs, per call:
 Only the rows of one run compare with each other. `tests/mainnet_run_bench.c` prints this, with instructions
 and cycles, and checks every result.
 
+## How much of a run is noted
+
+emberdancer noted the first 2,032 blocks of a call until 2026-12-25; what came later stayed in the tail. 46 of 558 programs of the
+race window have calls that enter more. Now it notes 32,752. Orders from the first 64 calls, lines of code that later calls touch
+(the recorded blocks of each call laid over modelled layouts, not timed):
+
+| program | program order | first 2,032 noted | all noted | least |
+| :--- | ---: | ---: | ---: | ---: |
+| `GcKJeQNP..`, calls that evaluate its model | 17,621 | 17,375 | 15,605 | 11,646 |
+| `EtrnLzgb..` | 266 | 250 | 241 | 201 |
+
+`GcKJeQNP..` is an ensemble of decision trees compiled to sBPF: 224,000 blocks `ldxb; jgt`, 231,000 leaves `add64 r0, weight; ja`.
+One call in ten evaluates it and enters 14,000 to 45,000 blocks, each once; the others enter 90. Which way it takes depends on the
+data, so its calls share only three quarters of their blocks. Other rules for the order (bands by frequency, no kinds, chains
+through all parts) change its lines by 0.4 % at most.
+
 `tests/block_profile.c` checks the orders of small profiles worked out by hand and damaged profiles.
 `tests/block_order.c` runs one program under useless and hostile hints, for every budget up to its end.
+`tests/block_profile_icache.c` compares the block starts of a profile with those of the compiler (`tests/BlockLeaders.lean`), for every
+opcode in every version and for whole programs, and lays out made-up runs.

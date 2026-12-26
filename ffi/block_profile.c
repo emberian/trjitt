@@ -117,10 +117,11 @@ static uint32_t kind_column(TrjittBlockProfile *p, uint32_t kind) {
 }
 
 /* The block starts are those of the compiler (`verifyRawMarkLeadersStepExact`): where a jump or a call goes, and behind each
- * jump, call and exit. */
+ * jump, call and exit. With a registry every function in it is one, called or not. `tests/BlockLeaders.lean` compares them. */
 int trjitt_profile_program(TrjittBlockProfile *p, const uint8_t *text, uint64_t text_len, uint32_t sbpf_ver, const uint32_t *func_keys_and_pcs, uint64_t num_funcs) {
     if (!p || (!text && text_len) || text_len / 8U >= UINT32_MAX || (!func_keys_and_pcs && num_funcs)) return -1;
     const uint32_t slots = (uint32_t)(text_len / 8U);
+    const int relative = sbpf_ver >= 3U || !num_funcs;      /* a call names its target by distance, not by a key of the registry */
     uint8_t *at = calloc((size_t)slots + 1U, 1U);
     if (!at) return -1;
     for (uint32_t i = 0; i < slots; i++) {
@@ -129,11 +130,11 @@ int trjitt_profile_program(TrjittBlockProfile *p, const uint8_t *text, uint64_t 
         if ((op & 7U) != 5U && ((op & 7U) != 6U || sbpf_ver < 3U)) continue;      /* class 6: 32-bit jumps from v3 on, products in v2 */
         at[i] |= END; at[i + 1U] |= START;
         int64_t to = -1;
-        if (op == 0x85U) { int32_t imm; memcpy(&imm, w + 4, 4U); if (w[1] >> 4 == 1U && !num_funcs) to = (int64_t)i + 1 + imm; }
+        if (op == 0x85U) { int32_t imm; memcpy(&imm, w + 4, 4U); if (w[1] >> 4 == 1U && relative) to = (int64_t)i + 1 + imm; }
         else if (op != 0x8dU && op != 0x95U && op != 0x9dU) { int16_t off; memcpy(&off, w + 2, 2U); to = (int64_t)i + 1 + off; }
         if (to >= 0 && to < (int64_t)slots) at[to] |= START;
     }
-    for (uint64_t j = 0; j < num_funcs; j++) if (func_keys_and_pcs[2U * j + 1U] < slots) at[func_keys_and_pcs[2U * j + 1U]] |= START;
+    for (uint64_t j = 0; !relative && j < num_funcs; j++) if (func_keys_and_pcs[2U * j + 1U] < slots) at[func_keys_and_pcs[2U * j + 1U]] |= START;
     free(p->at); p->at = at; p->slots = slots;
     return 0;
 }

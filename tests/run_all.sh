@@ -77,6 +77,7 @@ bundle() { env -u LEAN_PATH scripts/package_runtime.sh "$OUT/bundle" "$LIB/lible
   "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/runtime_bundle_churn.c -I"$OUT/bundle/include" -ldl -lpthread -o "$OUT/bin/churn" &&
     env -u LEAN_PATH -u LD_LIBRARY_PATH "$OUT/bin/churn" "$OUT/bundle/lib/libleansvm_jit.$so"; }
 kernel_headers() { python3 scripts/kernel_c.py --check; }
+block_leaders() { tests/run_lean.sh tests/BlockLeaders.lean "$OUT/leaders.bin" corpus/mainnet/{lean_proof_market,spl_token,raydium_cpmm}.so && run_c block_profile_icache "" "$OUT/leaders.bin"; }
 early_rule() { $LEAN --run tests/EarlyKernel.lean "$OUT/early.txt" && run_c early_kernel "" "$OUT/early.txt"; }
 diff_fuzz() {
   run_c diff_fuzz_gate "-ftrivial-auto-var-init=zero -Werror=uninitialized -Wall -Wextra -Werror" --self-test-mutations &&
@@ -93,6 +94,7 @@ x86='[ $ARCH = x86 ]'; arm='[ $ARCH = arm ]'
 c cabi_conformance "-Wextra -Werror" --dlopen "$LIB/libleansvm_jit.$so"
 c block_order ""
 c block_profile ffi/block_profile.c
+only "$corpus && $oleans" "needs corpus/mainnet and the compiled Lean library" add block_profile_icache "" block_leaders
 c cache_clock ""
 c callee_saves ""
 c cold_replay ""
@@ -160,7 +162,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all run_lean lean_ffi clmm_world elf_image kind_host sim_test_util conformance \
- Arm64ImageMem Arm64Pubkey Avx512EncoderVectors EarlyKernel fission_cert_mutations account_roles_conformance \
+ Arm64ImageMem Arm64Pubkey Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
  mainnet_run_bench simd_batch kind_handover_bench "   # the last line: benchmarks, not tests
 missing=0
 for f in tests/*; do

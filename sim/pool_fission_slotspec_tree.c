@@ -100,6 +100,8 @@ struct TrjittHybridTree {
     TrjittFastPrefix *fp;
     TrjittFastPrefixInfo pinfo;
     trjitt_fn_t    fn;
+    const uint8_t *leader;  /* borrowed with whole; NULL for a private residual */
+    int32_t        phi;
     uint64_t       code_len;
 
     /* the kind of call */
@@ -360,6 +362,10 @@ int64_t trjitt_hybrid_exec(TrjittHybridTree *t, TrjittNativeCtx *c, TrjittHybrid
     }
     if (route != NULL) *route = TRJITT_HYBRID_HANDOVER;
     if (t->n_ext != 0U) trjitt_host_guess_regions(c);
+    if (t->leader) {
+        c->cu = (int64_t)((uint64_t)c->cu + (uint64_t)(int64_t)t->phi);
+        c->fault_vaddr = (uintptr_t)t->leader;
+    }
     t->fn(c);
     return (int64_t)c->exit_code;
 }
@@ -1193,11 +1199,26 @@ int64_t trjitt_hybrid_new(const TrjittSlotProg *prog, const TrjittHostProgram *w
     t->shape = *c;
     t->n_ext = (uint32_t)c->ext_regions_count;
     t->n_mem = t->n_ext + 3U;
-    int64_t rc = trjitt_slot_prog_fast_prefix(prog, c, unknown_input_mask, unknown_ext_masks, spec, &t->pinfo, &t->fp);
+    TrjittSlotSpecConfig patches = *spec;
+    patches.flags |= TRJITT_SLOT_SPEC_PATCHES_ONLY;
+    int64_t rc = trjitt_slot_prog_fast_prefix(prog, c, unknown_input_mask, unknown_ext_masks, &patches, &t->pinfo, &t->fp);
     if (rc == 0 && t->pinfo.ok != 1U) rc = -7;
     if (rc == 0 && t->pinfo.skipped_log_len >= TRJITT_SLOT_MAX_LOG) rc = -7;    /* cut off, perhaps */
-    if (rc == 0 && trjitt_fast_prefix_compile_resume(prog, t->fp, 0U, &t->code_len) == NULL) rc = -7;
-    if (rc == 0 && (t->fn = trjitt_fast_prefix_fn_ptr(t->fp)) == NULL) rc = -7;
+    if (rc == 0) {
+        /* A tree borrows a specific immutable whole, unlike an executor
+         * whose program can be laid out again between calls. */
+        const uint8_t *base = (const uint8_t *)trjitt_host_fn_ptr(whole);
+        const uint32_t idx = base ? trjitt_host_resume_index(base, trjitt_host_code_len(whole), t->pinfo.resume_pc) : 0;
+        if (idx) {
+            uint32_t h[4], row[3];
+            memcpy(h, base, sizeof(h));
+            memcpy(row, base + h[2] + 12ULL * (idx - 1U), sizeof(row));
+            t->fn = (trjitt_fn_t)(base + h[1]);
+            t->leader = base + row[1];
+            t->phi = (int32_t)row[2];
+        } else if (!trjitt_fast_prefix_compile_resume(prog, t->fp, 0U, &t->code_len) ||
+                   !(t->fn = trjitt_fast_prefix_fn_ptr(t->fp))) rc = -7;
+    }
     uint64_t pool_len = 0;
     if (rc == 0 && trjitt_fast_prefix_export_patches(t->fp, t->base, &t->rp, &t->n_rp, &t->mp, &t->n_mp, &t->pool, &pool_len) != 0) rc = -7;
     if (rc != 0) { t->n_mem = 0U; trjitt_hybrid_free(t); return rc; }

@@ -272,7 +272,7 @@ theorem synthesize_verifies {P : VerifiedProgram} {L : Lims} {S : CallSpec} {see
 
 theorem keepKind_verifies {P : Loaded} {J : KindJob} {K : Kept P J.changes} (h : keepKind P J = .ok K) :
     verifyProgramWithConfig P.prog.version K.kind.synth.text 0 (codeConfig P.prog.version) = .ok K.kind.synth.code := by
-  unfold keepKind at h
+  unfold keepKind keepSeen at h
   dsimp only at h
   repeat' split at h
   all_goals first

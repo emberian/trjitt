@@ -356,6 +356,29 @@ int64_t trjitt_host_compile_with_registries(const uint8_t *code, uint64_t code_l
                                             uint64_t func_pairs_count,
                                             TrjittHostProgram **out);
 
+/* Optional x86-64 Full/Quick PIC image for root-frame continuations.
+ * The ordinary entry skips a 16-byte descriptor (four little-endian u32:
+ * 0x31520eeb, gate offset, table offset, count). Each 12-byte record in
+ * ascending pc order holds guest pc, hot label offset, signed meter phi.
+ * Use only with a matched, certified depth-zero state of this program.
+ * Add phi to ctx->cu and put image + label in ctx->fault_vaddr, then
+ * invoke image + gate as trjitt_fn_t. The gate clears fault_vaddr.
+ * All offsets are relative to this exact image, including layout hints.
+ * A missing pc needs a separate resume image. */
+int64_t trjitt_host_compile_resumable_with_registries(const uint8_t *code, uint64_t code_len,
+                                            uint64_t entry_pc, uint32_t sbpf_ver,
+                                            const TrjittHostConfig *cfg,
+                                            const uint32_t *syscall_keys,
+                                            uint64_t syscall_keys_count,
+                                            const uint32_t *func_keys_and_pcs,
+                                            uint64_t func_pairs_count,
+                                            TrjittHostProgram **out);
+
+/* One-based index into the sorted leader table of a trusted resumable
+ * image, zero if absent. Recheck the pc before using a cached index in
+ * another layout. Never reuse machine offsets across images. */
+uint32_t trjitt_host_resume_index(const uint8_t *image, uint64_t len, uint32_t pc);
+
 /* Size of the code snapshot at the first code_len or code_ptr query. Both
  * accessors preserve that snapshot until free, including across promotion. */
 uint64_t trjitt_host_code_len(const TrjittHostProgram *prog);
@@ -617,6 +640,13 @@ int64_t trjitt_host_specialize_resume(const uint8_t *code, uint64_t code_len,
  * No left-out stretch behind the snapshot contains a `sol_log_`, so the log is complete with `facts->skipped_log` in front.
  * Where no such residual is found the program is as without this flag. Planning takes seconds. */
 #define TRJITT_SLOT_SPEC_PHASES (1U << 5)
+/* trjitt_slot_prog_fast_prefix only. Export patches without making a lazy
+ * or native residual. exec uses the base until compile_resume is called. */
+#define TRJITT_SLOT_SPEC_PATCHES_ONLY (1U << 6)
+/* Prefer a nearby checked block leader when the longest prefix ends
+ * inside a block. Keep at least 16 steps and three quarters of the
+ * prefix and move at most 16 steps to the base. */
+#define TRJITT_SLOT_SPEC_PREFER_LEADER (1U << 7)
 #define TRJITT_SYSCALL_BAIL 0x74724a42U
 
 /* Account data of one sysvar, as the runtime's sysvar cache serves it: clock 40 bytes, rent 17,
@@ -811,7 +841,7 @@ typedef enum TrjittHybridRoute {
 
 typedef struct TrjittHybridInfo {
     TrjittFastPrefixInfo prefix;
-    uint64_t resume_code_len;   /* bytes of native code for the rest */
+    uint64_t resume_code_len;   /* private native bytes, zero when whole supplies the leader */
     uint32_t guard_bytes;       /* compared before anything is written */
     uint32_t values;            /* distinct values of all paths; one that several paths compute is there once */
     uint32_t path_values;       /* the same counted path by path */

@@ -46,6 +46,7 @@ struct TrjittKind {
     uint64_t fp;                        /* what r10 holds: the code's one frame is the 32 KiB below it */
     int copy;                           /* the program calls others: keep a copy, there is no journal */
     int solid;                          /* the code moves bytes itself where the program asks the runtime: only where no region ends where another starts */
+    int forward; /* an export-only cut image has two kinds of success */
     uint64_t n_own, own[2U * TRJITT_KIND_OWN_MAX];   /* the code's own words: offsets on the stack and lengths */
     uint64_t stats[6];
     uint64_t *reach;                    /* so far up the stack and the heap checked stores may go: these two rise when a run needs more */
@@ -663,6 +664,7 @@ static int kind_exec(const TrjittKind *k, TrjittNativeCtx *c, uint32_t flags, Ki
     return run.inner ? 2 : 0;
 }
 TRJITT_KIND_API int trjitt_kind_exec_with(const TrjittKind *k, TrjittNativeCtx *c, uint32_t flags) {
+    if (k && k->forward) return -10;
     KindWalk walk;
     walk.looked = 0;
     return kind_exec(k, c, flags, &walk);
@@ -694,6 +696,10 @@ static int64_t kind_code(TrjittKind *k, const uint8_t *text, uint64_t n, uint32_
 
 extern lean_object *trjitt_cabi_keep_kind(lean_obj_arg elf, lean_obj_arg job);
 extern lean_object *trjitt_cabi_keep_kind_code(
+    lean_obj_arg code, lean_obj_arg ro, uint64_t entry_pc, uint32_t sbpf_ver,
+    uint64_t text_vaddr, uint64_t ro_at, uint32_t max_call_depth, uint32_t stack_frame_size,
+    uint8_t enable_gaps, lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs, lean_obj_arg job);
+extern lean_object *trjitt_cabi_keep_forward_code(
     lean_obj_arg code, lean_obj_arg ro, uint64_t entry_pc, uint32_t sbpf_ver,
     uint64_t text_vaddr, uint64_t ro_at, uint32_t max_call_depth, uint32_t stack_frame_size,
     uint8_t enable_gaps, lean_obj_arg syscall_keys, lean_obj_arg func_keys_and_pcs, lean_obj_arg job);
@@ -775,7 +781,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build(
     return kind_decode_built(r, out, why, n_why);
 }
 
-TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
+TRJITT_KIND_API int64_t trjitt_kind_build_forward_with_registries(
     const uint8_t *code, uint64_t code_len,
     const uint8_t *rodata, uint64_t rodata_len, uint64_t rodata_vaddr,
     uint64_t entry_pc, uint32_t sbpf_ver,
@@ -783,7 +789,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
     const uint32_t *syscall_keys, uint64_t syscall_keys_count,
     const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
     const uint64_t *job, uint64_t n_job,
-    TrjittKind **out, char *why, uint64_t n_why
+    TrjittKind **out, char *why, uint64_t n_why, uint64_t cut[2]
 ) {
     if (!code || !code_len || (code_len & 7ULL) != 0ULL || sbpf_ver > 3U ||
         (rodata_len != 0ULL && !rodata) ||
@@ -800,7 +806,7 @@ TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
     uint32_t max_call_depth = cfg ? cfg->max_call_depth : 64U;
     uint32_t stack_frame_size = (cfg && cfg->stack_frame_size != 0U) ? cfg->stack_frame_size : 4096U;
     uint8_t  enable_gaps = (cfg && cfg->enable_stack_frame_gaps != 0U) ? 1U : 0U;
-    lean_object *r = trjitt_cabi_keep_kind_code(
+    lean_object *r = (cut ? trjitt_cabi_keep_forward_code : trjitt_cabi_keep_kind_code)(
         trjitt_mk_lean_byte_array(code, (size_t)code_len),
         trjitt_mk_lean_byte_array(rodata, (size_t)rodata_len),
         entry_pc, sbpf_ver, text_vaddr, rodata_vaddr,
@@ -808,7 +814,31 @@ TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
         cabi_mk_u32_le_byte_array(syscall_keys, syscall_keys_count),
         cabi_mk_u32_le_byte_array(func_keys_and_pcs, func_pairs_count * 2ULL),
         trjitt_mk_lean_byte_array((const uint8_t *)job, (size_t)n_job * 8U));
-    return kind_decode_built(r, out, why, n_why);
+    if (cut) {
+        cut[0] = cut[1] = 0;
+        lean_object *meta = lean_ctor_get(r, 0), *words = lean_ctor_get(r, 1);
+        if (lean_sarray_size(meta) == 16U) memcpy(cut, lean_sarray_cptr(meta), 16U);
+        lean_inc_ref(words);
+        lean_dec_ref(r);
+        r = words;
+    }
+    int64_t rc = kind_decode_built(r, out, why, n_why);
+    if (!rc && cut && cut[1]) (*out)->forward = 1;
+    return rc;
+}
+
+TRJITT_KIND_API int64_t trjitt_kind_build_with_registries(
+    const uint8_t *code, uint64_t code_len,
+    const uint8_t *rodata, uint64_t rodata_len, uint64_t rodata_vaddr,
+    uint64_t entry_pc, uint32_t sbpf_ver,
+    const TrjittHostConfig *cfg,
+    const uint32_t *syscall_keys, uint64_t syscall_keys_count,
+    const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
+    const uint64_t *job, uint64_t n_job,
+    TrjittKind **out, char *why, uint64_t n_why
+) {
+    return trjitt_kind_build_forward_with_registries(code, code_len, rodata, rodata_len, rodata_vaddr, entry_pc, sbpf_ver,
+        cfg, syscall_keys, syscall_keys_count, func_keys_and_pcs, func_pairs_count, job, n_job, out, why, n_why, NULL);
 }
 
 TRJITT_KIND_API int trjitt_kind_export(const TrjittKind *k, TrjittKindExport *out) {

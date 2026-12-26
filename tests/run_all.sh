@@ -111,6 +111,7 @@ x86='[ $ARCH = x86 ]'; arm='[ $ARCH = arm ]'
 
 # The compiler and the runtime of its code.
 c cabi_conformance "-Wextra -Werror" --dlopen "$LIB/libleansvm_jit.$so"
+only "$x86" "x86-64 only" c resume_leader "-Wextra -Werror"
 c agave_edges ""
 c block_order ""
 c block_profile ffi/block_profile.c

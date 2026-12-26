@@ -54,6 +54,24 @@ int64_t trjitt_kind_build_with_registries(const uint8_t *code, uint64_t code_len
                                           const uint64_t *job, uint64_t n_job,
                                           TrjittKind **out, char *why, uint64_t n_why);
 
+/* As above, for hosts that consume trjitt_kind_export. On success cut[1]
+ * is zero for an ordinary kind. Otherwise this is an export-only image
+ * (trjitt_kind_exec refuses it). On an OK hit (r0=1), read the sentinel
+ * at stack + cut[1] + 88. Zero is final. 0x484f4e444f564552 certifies
+ * depth-zero continuation at cut[0] with 11 registers at stack + cut[1]
+ * and units at units_off. Commit writes, clear the code's dirty stack
+ * from cut[1] up (originally zero), retain guest stack below and heap.
+ * A failure or a miss is never a cut. Passing NULL requests no cut. */
+int64_t trjitt_kind_build_forward_with_registries(const uint8_t *code, uint64_t code_len,
+                                          const uint8_t *rodata, uint64_t rodata_len,
+                                          uint64_t rodata_vaddr,
+                                          uint64_t entry_pc, uint32_t sbpf_ver,
+                                          const TrjittHostConfig *cfg,
+                                          const uint32_t *syscall_keys, uint64_t syscall_keys_count,
+                                          const uint32_t *func_keys_and_pcs, uint64_t func_pairs_count,
+                                          const uint64_t *job, uint64_t n_job,
+                                          TrjittKind **out, char *why, uint64_t n_why, uint64_t cut[2]);
+
 /* Self-contained export view of a compiled `TrjittKind` for shared-memory placement
  * (e.g. multi-process sandboxed executor tiles mapping a read-execute code arena). */
 typedef struct TrjittKindExport {

@@ -596,6 +596,9 @@ structure HandoverCodeEnd (L : Lims) (Y : Lay) (c : HandoverCut) (y z : VmState)
     z.mem.load .b8 (c.hoBase + (8 * (11 + 4 * k + 3)).toUInt64) = some cf.savedR9
   sentinel : z.mem.load .b8 c.sentinelAddr = some handoverMagic
   mem : MemRel (InStale ((Y.jnl.toNat, Y.jEnd) :: (c.hoBase.toNat, c.hoBase.toNat + c.bytes) :: Y.own)) z.mem y.mem
+  /-- A host may clear entire dirty lines from the aligned cut upwards,
+      including bytes between journal entries and spill words. -/
+  zeroAbove : ∀ a, c.hoBase.toNat ≤ a → a < 0x200000000 + L.stack → ZeroAt y.mem a
   zeroScratch : ∀ a, InStale ((Y.jnl.toNat, Y.jEnd) :: (c.hoBase.toNat, c.hoBase.toNat + c.bytes) :: Y.own) a → ZeroAt y.mem a
 
 /-- **Code that follows a graph**, with the notes `A` at its nodes. -/
@@ -698,6 +701,7 @@ theorem QFollows.sound_cut {P : VerifiedProgram} (hS : Obeys sys C) {cut : Hando
           (hhm.mem.mono fun a ⟨o, ho, ho1, ho2⟩ => by
             simp only [List.mem_singleton] at ho; subst ho
             exact ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self ..), ho1, ho2⟩)
+        zeroAbove := hhm.zeroAbove
         zeroScratch := fun a ⟨o, ho, ho1, ho2⟩ => by
           rcases List.mem_cons.mp ho with rfl | ho
           · exact hhm.zeroAbove a (by have := hab.1.1; omega) (by have := hab.1.2; omega)

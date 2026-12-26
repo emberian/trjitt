@@ -1248,6 +1248,70 @@ structure PreppedSlotProg where
 @[inline] private def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=
   pushU32LE (pushU32LE b v.toUInt32) (v >>> 32).toUInt32
 
+/-! A root entry to the same hot blocks. There is no CALLX frame, mid-block
+    decoder, or second copy of the body. Only planner headers are leaders.
+    In particular a nonzero target offset is *not* a test for a leader:
+    layout fills dead labels with the overrun stub when there is no CALLX. -/
+open X64Emit X64EmitOps X64CodeBuf Trjitt.Emit.X64Encoder in
+private def resumableX64 (workers : Nat) (ir : PackedIrProg) (bounds : CfgSummary) : ByteArray := Id.run do
+  let inp := stored workers (X64Stream.build ir bounds)
+  let hs := inp.headers
+  let targets := { mkFixedTargets ir.numSlots with
+    directProMap := (X64DirectPro.buildDirectProMap ir hs (ir.numSlots + 21)).1 }
+  let meter := Meter.checked ir hs (fun pc => targets.directProFor pc != (0xFFFFFFFF : UInt32))
+  let (cb, offs) := (layout 1 ir inp).1
+  -- Append a second invocation of the regular entry sequence, including
+  -- the very same refresh routine, r10 bias and depth-zero frame. The
+  -- host passes the selected label in fault_vaddr only at this entry.
+  let gate := cb.bytes.size
+  let cb := emitX64Prologue cb 0 targets.refreshWinTables true (x64FrameBias ir inp.info.cfg)
+  let cb := emitMov64rm cb rax rsp frameOffCtx
+  let cb := emitMov64rm cb rdx rax ctxOffFaultVaddr
+  let cb := emitAlu32rr cb .xor rcx rcx
+  let cb := emitMov64mr cb rax ctxOffFaultVaddr rcx
+  let cb := emitJmpReg cb rdx
+  if 3 * (cb.bytes.size + 16 + hs.size * 12) >= 2^31 then return .empty
+  -- Finalization relaxes branches. Remap the gate and only real labels.
+  let idx := Nat.fold hs.size (fun i _ a => a.set! hs[i]!.startPc.toNat i) (Array.replicate ir.numSlots hs.size)
+  let mut pcs := Array.emptyWithCapacity hs.size
+  let mut labels := Array.emptyWithCapacity (hs.size + 1)
+  for pc in [:ir.numSlots] do
+    if idx[pc]! < hs.size then
+      pcs := pcs.push pc
+      labels := labels.push offs[pc]!
+  let (text, mapped) := finalizeX64CodeBuf { cb with pcOffs := labels.push gate.toUInt32 } offs targets.pcTable
+  -- Short jump over the versioned directory descriptor. Offsets are
+  -- image-relative, also after copying to the validator's executable pool.
+  let mut out := ByteArray.emptyWithCapacity (16 + text.size + 12 * pcs.size)
+  out := pushU32LE out 0x31520eeb
+  out := pushU32LE out (16 + mapped.back!)
+  out := pushU32LE out (16 + text.size.toUInt32)
+  out := pushU32LE out pcs.size.toUInt32 ++ text
+  for i in [:pcs.size] do
+    let pc := pcs[i]!
+    out := pushU32LE out pc.toUInt32
+    out := pushU32LE out (16 + mapped[i]!)
+    out := pushU32LE out (Int32.ofInt meter[idx[pc]!]!.phi).toUInt32
+  return out
+
+@[export trjitt_cabi_compile_resumable]
+def compileResumable (workers : UInt32) (preset : OptPreset)
+    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
+    (syscallKeys funcKeysAndPcs order : ByteArray) : UInt64 × ByteArray :=
+  match Version.ofFlags sbpfVer with
+  | none => (((-2 : Int64)).toUInt64, .empty)
+  | some ver =>
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+    match FastFrontend.verifyAndLiftPacked ver cfg resolved startPc.toNat with
+    | .error e => ((verifyErrorToCode e).toUInt64, .empty)
+    | .ok ir =>
+      let ir := preset.pass.run ir
+      let bounds := { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := orderOf order }
+      let bytes := if arch == 2 then resumableX64 (if code.size < 2048 * 8 then 1 else workers.toNat) ir bounds else .empty
+      if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes)
+
 @[inline] private def srcLocTag : Trjitt.Ir.SlotSpecFast.SrcLoc → UInt32
   | .input   => 0xFFFF_FFFF
   | .ext idx => idx.toUInt32
@@ -1327,6 +1391,20 @@ def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
   if bytes.isEmpty then (((-7 : Int64)).toUInt64, ByteArray.empty)
   else (0, bytes)
 
+/-- A bounded alternative to a mid-block residual. A slot count is
+    advice only (a wide instruction or an indirect landing can spoil the
+    guess). Replan with the shorter budget and keep only a checked result
+    ending at a leader. The host still checks the actual compiled label. -/
+private def nearLeader (ir : PackedIrProg) (pc steps : Nat) : Option Nat := Id.run do
+  if ir.isLeader pc then return none
+  let mut n := 0
+  for d in [1 : min pc 32 + 1] do
+    let atPc := pc - d
+    if ir.getSlot atPc != .empty then n := n + 1
+    if n > 16 || steps < 16 + n || 4 * n > steps then return none
+    if ir.isLeader atPc then return some (steps - n)
+  return none
+
 /-- Pool- & user-general sparse prefix specializer over a pre-lifted `PreppedSlotProg`
     (supporting both flat `input` and direct-mapped `extBlob`, with zero `OptPreset.full` / `codeFor`
     whole-program re-compilation and zero `CallsLand` premise). -/
@@ -1357,8 +1435,15 @@ def fastPrefixCAbi (prog : PreppedSlotProg)
       let M := Trjitt.Ir.SlotSpec.SysModel.only (slotAllow flags (!cpiMask.isEmpty))
         (Trjitt.Ir.SlotSpec.hostModel host cpiMask)
       let allow := if flags &&& 16 != 0 then slotAllow flags false else fun _ => false
-      match prog.prepared.bind (fun pp =>
-          Trjitt.Ir.SlotSpecFast.planPrepared pp host allow M env maxLog.toNat) with
+      let plans := prog.prepared.bind fun pp => do
+        let plan := Trjitt.Ir.SlotSpecFast.planPrepared pp host allow M
+        let first ← plan env maxLog.toNat
+        if flags &&& 128 != 0 then
+          if let some limit := nearLeader ir1 first.1.resumePc first.1.steps then
+            if let some alt := plan { env with maxSteps := limit } maxLog.toNat then
+              if alt.1.steps == limit && ir1.isLeader alt.1.resumePc then return alt
+        return first
+      match plans with
       | none =>
         let info : Array UInt64 := #[
           0, 0, ir1.entryPc.toUInt64, 0, ir1.numSlots.toUInt64, 0, 0] ++

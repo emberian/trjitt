@@ -1,0 +1,12 @@
+The decision function for SPL Token Burn against the deployed program on the reference interpreter, 26 December 2026, before
+bc576df. In the original SPL batch 64 of 2,972 nonzero answers disagreed on CU. Outputs agreed on data.
+
+Units of a burn of amount 0 when the signing owner shares the first k words of the incinerator's key:
+
+   k   Burn, program   BurnChecked, program   after the fix
+   1             151                    163   fall back
+   2             154                    167   fall back
+   3             157                    171   fall back
+   4             131                    146   fall back
+
+The function answered 149 for Burn and 160 for BurnChecked in all four cases.

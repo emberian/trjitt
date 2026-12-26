@@ -15,7 +15,8 @@ Beside each statement stands the git blob of the module's source. `verify_paper_
 
 open Lean Meta
 
-/-- The macro's name, the module, the declaration, and namespaces to leave out when printing. -/
+/-- The macro's name, the module, the declaration, and namespaces to leave out when printing. The order is the order of
+Appendix A. -/
 def targets : Array (String × Name × Name × List Name) :=
   let ir := [`Trjitt, `Trjitt.Sbpf, `Trjitt.Ir, `Trjitt.Backend]
   let exp := ir ++ [`Trjitt.ExportsProved, `Trjitt.CAbiExports, `Trjitt.Backend.TargetCfgSim]
@@ -24,48 +25,82 @@ def targets : Array (String × Name × Name × List Name) :=
   let slot := ir ++ [`Trjitt.Ir.SlotSpec, `Trjitt.Ir.SlotSpecialize]
   let token := [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.FastLane, `Trjitt.Decompile.SplToken]
   let skew := [`Trjitt, `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew]
-  #[("RegistriesExport", `Trjitt.ExportsProved, `Trjitt.ExportsProved.registries_export, exp),
-    ("ImageX", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_x64, exp),
+  let meter := ir ++ [`Trjitt.Backend.X64Emit, `Trjitt.Backend.X64Emit.Meter, `Trjitt.Backend.X64MeterCheck]
+  #[-- the definition and its laws
+    ("ComposeObserves", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.compose_observes, skew),
+    ("StitchObserves", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.stitchSkew_observesWithin, skew),
+    ("StitchEffect", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.stitchSkew_effect_conservation_sound, skew),
+    ("MeetsObserves", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Meets.observes, skew),
+    ("SilentSlack", `Trjitt.SkewSpan, `Trjitt.SkewSpan.simulate_after_silent_slack, skew),
+    -- compiled images
+    ("RegistriesExport", `Trjitt.ExportsProved, `Trjitt.ExportsProved.registries_export, exp),
+    ("ElfExport", `Trjitt.ElfExportsProved, `Trjitt.ExportsProved.elf_export, exp ++ [`Trjitt.ElfReloc]),
     ("ImageXEnds", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_x64_ends, exp),
-    ("ImageArm", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_arm64, exp),
     ("ImageArmEnds", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_arm64_ends, exp),
+    ("RegistriesXEnds", `Trjitt.FaultObsProved, `Trjitt.ExportsProved.registries_x64_ends, exp),
+    ("ImageXFaults", `Trjitt.FaultObsProved, `Trjitt.ExportsProved.image_x64_faults, exp),
+    ("MeterChecked", `Trjitt.Backend.X64MeterCheck, `Trjitt.Backend.X64MeterCheck.checked_ok, meter),
+    ("DeadBack", `Trjitt.Backend.X64DeadRun, `Trjitt.Backend.X64MeterCheck.dead_back, meter),
+    ("SpentBack", `Trjitt.Backend.X64SpentRun, `Trjitt.Backend.X64ProgramSim.spent_back, meter ++ [`Trjitt.Backend.X64ProgramSim]),
+    ("SkewMeterYield", `Trjitt.Ir.SkewMeter, `Trjitt.Ir.SkewMeter.chord_syscall_yieldObsEq_sound, exp ++ [`Trjitt.Ir.SkewMeter]),
     ("Covered", `Trjitt.Backend.X64PlannedCover, `Trjitt.Backend.X64PlannedCover.covered_of_planned, ir ++ [`Trjitt.Backend.X64PlannedCover]),
-    ("X64MemCallExec", `Trjitt.Backend.X64MemCallExec, `Trjitt.Backend.X64MemCall.memCall_exec, ir ++ [`Trjitt.Backend.X64MemCall]),
     ("ArrangeSpec", `Trjitt.Backend.BlockOrder, `Trjitt.Backend.BlockOrder.arrange_spec, ir ++ [`Trjitt.Backend.BlockOrder]),
     ("FrameAccess", `Trjitt.Ir.FrameBounds, `Trjitt.Ir.frameAccess_in_stack, ir),
-    ("RodataFoldSound", `Trjitt.Ir.RodataFold, `Trjitt.Ir.RodataFold.foldRodata_sound, ir ++ [`Trjitt.Ir.RodataFold]),
-    ("GlueCoherent", `Trjitt.OverlapRegionLookup, `Trjitt.OverlapRegionLookup.glue_coherent, ir ++ [`Trjitt.OverlapRegionLookup]),
     ("FullPasses", `Trjitt.Ir.FusedPipeline, `Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_run_eq, ir ++ [`Trjitt.Ir.FusedPipeline]),
     ("SkewElideTarget", `Trjitt.Ir.SkewElide, `Trjitt.Ir.SkewElide.skewElide_target_sound, exp ++ [`Trjitt.Ir.SkewElide]),
-    ("SkewMeterYield", `Trjitt.Ir.SkewMeter, `Trjitt.Ir.SkewMeter.chord_syscall_yieldObsEq_sound, exp ++ [`Trjitt.Ir.SkewMeter]),
+    -- memory, calls, one-step functions, replacement
     ("TxRuns", `Trjitt.ExportsTransaction, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text]),
+    ("EmberdancerRuns", `Trjitt.HostRuns, `Trjitt.ExportsProved.Text.emberdancer_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text, `Trjitt.HostGlue]),
+    ("GlueCoherent", `Trjitt.OverlapRegionLookup, `Trjitt.OverlapRegionLookup.glue_coherent, ir ++ [`Trjitt.OverlapRegionLookup]),
+    ("SkewTableSound", `Trjitt.Backend.SkewTable, `Trjitt.Backend.X64HostOracle.skewTableB_sound, ir ++ [`Trjitt.Backend.X64HostOracle]),
+    ("CompiledReader", `Trjitt.Backend.SkewNative, `Trjitt.Backend.X64CompiledHelpers.compiled_reader, ir ++ [`Trjitt.Backend.X64HostOracle, `Trjitt.Backend.X64CompiledHelpers]),
+    ("GrowthAgrees", `Trjitt.Backend.SkewGrowthView, `Trjitt.Backend.SkewGrowthView.run_agrees, ir ++ [`Trjitt.Backend.SkewGrowthView]),
     ("CpiX", `Trjitt.CpiNative, `Trjitt.CpiNative.cpi_image_x64, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative]),
     ("CpiArm", `Trjitt.CpiNative, `Trjitt.CpiNative.cpi_image_arm64, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative]),
+    ("CallbackOutside", `Trjitt.SharedSpaceCpi, `Trjitt.SharedSpaceCpi.X86.callback_outside, exp ++ [`Trjitt.Cpi, `Trjitt.CpiNative, `Trjitt.SharedSpaceCpi, `Trjitt.SharedSpaceCpi.X86]),
+    ("MultiCert", `Trjitt.Backend.X64FundedMulti3, `Trjitt.Backend.X64FundedMulti3.multi3Cert_sound, ir ++ [`Trjitt.Backend.X64FundedMulti3]),
+    ("MultiExec", `Trjitt.Backend.X64FundedMulti3, `Trjitt.Backend.X64FundedMulti3.Native.funded_exec, ir ++ [`Trjitt.Backend.X64FundedMulti3, `Trjitt.Backend.X64FundedMulti3.Native]),
+    ("DivFunded", `Trjitt.Backend.X64FundedUdiv128, `Trjitt.Backend.X64FundedUdiv128.funded, ir ++ [`Trjitt.Decompile, `Trjitt.Decompile.Udiv128, `Trjitt.Backend.X64FundedUdiv128]),
     ("TieredX", `Trjitt.TieredSound, `Trjitt.Tiered.tiered_schedule_sound_x64, exp ++ [`Trjitt.Tiered]),
+    -- another source, another machine
+    ("StructuredX", `Trjitt.Frontend.StructuredImp, `Trjitt.StructuredImp.structuredImp_x64_machine_sound, exp ++ [`Trjitt.StructuredImp]),
+    ("ImageRv", `Trjitt.Backend.Rv64Target, `Trjitt.ExportsProved.image_rv64_ends, exp ++ [`Trjitt.Backend.Rv64]),
+    ("ArmNativeIff", `Trjitt.Backend.Arm64IsaAuditSound, `Trjitt.Backend.Arm64IsaAuditSound.native_iff, ir ++ [`Trjitt.Backend.Arm64IsaAuditSound, `Trjitt.Backend.Arm64HostOracle]),
+    -- traces and graphs
     ("TapeSound", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_sound, tape),
     ("TapeBudget", `Trjitt.Decompile.FissionTapeSound, `Trjitt.Decompile.FissionCert.certifyFissionTape_budget, tape),
     ("GuardMemo", `Trjitt.Decompile.GuardMemo, `Trjitt.Decompile.FissionCert.guardSplit_memo_sound, tape),
     ("Shift", `Trjitt.Decompile.ShiftCert, `Trjitt.Decompile.FissionCert.certified_shift, tape),
     ("KeptSound", `Trjitt.Decompile.TapeKept, `Trjitt.Decompile.TapeCode.kept_sound, tape ++ [`Trjitt.Decompile.TapeCode]),
     ("ScriptLies", `Trjitt.Decompile.KindSynth, `Trjitt.Decompile.Kind.script_lies, kind),
-    ("SynthSound", `Trjitt.Decompile.KindSynth, `Trjitt.Decompile.Kind.Synth.sound, kind),
     ("Synthesized", `Trjitt.Decompile.KindWritten, `Trjitt.Decompile.Kind.synthesized_sound, kind),
-    ("HandoverResume", `Trjitt.Decompile.KindHandover, `Trjitt.Decompile.Kind.handover_packed_resume_sound, kind),
-    ("StitchSkew", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.stitchSkew, skew),
-    ("StitchObserves", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Skew.stitchSkew_observesWithin, skew),
     ("KeptKind", `Trjitt.Decompile.KindKept, `Trjitt.Decompile.Kind.kept_kind_sound, kind),
     ("KindUndo", `Trjitt.Decompile.KindUndo, `Trjitt.Decompile.Kind.undo_sound, kind),
     ("KindBuiltin", `Trjitt.Decompile.KindObeys, `Trjitt.Decompile.Kind.builtin_obeys, kind),
+    ("KindImageX", `Trjitt.AssuranceCapstone, `Trjitt.AssuranceCapstone.kind_image_x64, exp ++ kind ++ [`Trjitt.AssuranceCapstone]),
+    -- prefixes and handover
     ("SlotSpec", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.specializeProg_sound, slot),
     ("Envelope", `Trjitt.Ir.SlotSpecialize, `Trjitt.Ir.SlotSpecialize.envelope_confined, slot),
-    ("SparseFastPrefix", `Trjitt.Ir.SlotSpecFast, `Trjitt.Ir.SlotSpecFast.sparseFastPrefix_sound, slot ++ [`Trjitt.Ir.SlotSpecFast]),
+    ("PlanPrepared", `Trjitt.Ir.SlotSpecFast, `Trjitt.Ir.SlotSpecFast.planPrepared_checked, slot ++ [`Trjitt.Ir.SlotSpecFast]),
+    ("PrefixHandover", `Trjitt.Decompile.SlotSpecFissionBridge, `Trjitt.Decompile.SlotSpecFission.handover_sound, slot ++ [`Trjitt.Ir.SlotSpecFast, `Trjitt.Decompile, `Trjitt.Decompile.SlotSpecFission]),
+    ("ResumeOn", `Trjitt.ResumeImage, `Trjitt.ResumeImage.resume_on, exp ++ slot ++ [`Trjitt.Ir.SlotSpecFast, `Trjitt.ResumeImage]),
+    ("BehindReplay", `Trjitt.Ir.SlotSpecLogObs, `Trjitt.Ir.SlotSpecialize.specializeBehind_replay, slot),
+    ("HandoverResume", `Trjitt.Decompile.KindHandover, `Trjitt.Decompile.Kind.handover_packed_resume_sound, kind),
+    -- early runs, batches, division, deployed bytecode
     ("AccountTierTake", `Trjitt.Decompile.EarlyKernelSound, `Trjitt.Decompile.EarlyKernel.accountTier_take_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.EarlyKernel]),
-    ("WaveStateReplay", `Trjitt.Decompile.SkewWaveState, `Trjitt.Decompile.SkewWaveState.waveState_stream_replay_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.EarlyKernel, `Trjitt.Decompile.SkewWaveState]),
+    ("ChunkCourse", `Trjitt.AssuranceCapstone, `Trjitt.AssuranceCapstone.chunkCourse_sound, [`Trjitt, `Trjitt.Sbpf, `Trjitt.SkewSpan, `Trjitt.AssuranceCapstone]),
     ("SplitFission", `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.PoolFission.split_fission_batch_sound, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.PoolFission, `Trjitt.Decompile.FastLane]),
     ("ClmmKernel", `Trjitt.PoolFissionClmm, `Trjitt.PoolFissionClmm.kernel_sound, [`Trjitt, `Trjitt.PoolFissionClmm, `Trjitt.Decompile.PoolFission]),
+    ("ClmmPrice", `Trjitt.Decompile.ClmmBytecodeCert, `Trjitt.Decompile.ClmmBytecodeCert.deployed_price_join, [`Trjitt, `Trjitt.Sbpf, `Trjitt.PoolFissionClmm, `Trjitt.Decompile, `Trjitt.Decompile.ClmmBytecodeCert]),
     ("Division", `Trjitt.Decompile.Udiv128Host, `Trjitt.Decompile.Udiv128.intrinsicAt_sound, [`Trjitt, `Trjitt.Sbpf, `Trjitt.Decompile, `Trjitt.Decompile.Udiv128]),
     ("Transfer", `Trjitt.Decompile.VerifiedTokenFastPath, `Trjitt.Decompile.TokenFastPath.transfer_instr, token ++ [`Trjitt.Decompile.TokenFastPath]),
-    ("NativeRun", `Trjitt.Backend.Simd8MemCtrlProofs, `Trjitt.Backend.Simd8Select.native_run_sound, ir ++ [`Trjitt.Backend.Simd8Select])]
+    ("MintTo", `Trjitt.Decompile.TokenMintBurnBytecode, `Trjitt.Decompile.TokenFastPath.mintTo_instr, token ++ [`Trjitt.Decompile.TokenFastPath]),
+    ("TokenBank", `Trjitt.Decompile.Token2022Bank, `Trjitt.Decompile.Token2022Bank.checked_instr, token ++ [`Trjitt.Decompile.TokenFastPath, `Trjitt.Decompile.Token2022Bank]),
+    -- generated C, byte primitives, vector code
+    ("EvalC", `Trjitt.Decompile.CKernelVerifiedEmit, `Trjitt.Decompile.CKernel.evalC99_refines, [`Trjitt, `Trjitt.Decompile, `Trjitt.Decompile.CKernel]),
+    ("SlabWrite", `Trjitt.FfiSlabModelSound, `Trjitt.FfiSlabModelSound.write64_eq, [`Trjitt, `Trjitt.FastByteSlab, `Trjitt.FfiSlabModelSound]),
+    ("NativeRun", `Trjitt.Backend.Simd8MemCtrlProofs, `Trjitt.Backend.Simd8Select.native_run_sound, ir ++ [`Trjitt.Backend.Simd8Select]),
+    ("ByteRun", `Trjitt.Avx512WholeRunSound, `Trjitt.Avx512WholeRunSound.byte_run_sound, ir ++ [`Trjitt.Backend.Simd8Select, `Trjitt.Avx512WholeRunSound])]
 
 def allowed : List Name := [`propext, `Classical.choice, `Quot.sound]
 
@@ -77,7 +112,7 @@ def texChar : Char → String
   | '∀' => "\\ensuremath{\\forall}" | '∃' => "\\ensuremath{\\exists}" | '→' => "\\ensuremath{\\to}" | '↦' => "\\ensuremath{\\mapsto}"
   | '↔' => "\\ensuremath{\\leftrightarrow}" | '∧' => "\\ensuremath{\\land}" | '∨' => "\\ensuremath{\\lor}" | '¬' => "\\ensuremath{\\neg}"
   | '≠' => "\\ensuremath{\\neq}" | '≤' => "\\ensuremath{\\le}" | '≥' => "\\ensuremath{\\ge}" | '∈' => "\\ensuremath{\\in}" | '×' => "\\ensuremath{\\times}"
-  | '∘' => "\\ensuremath{\\circ}" | '⟨' => "\\ensuremath{\\langle}" | '⟩' => "\\ensuremath{\\rangle}" | '·' => "\\ensuremath{\\cdot}" | '∣' => "\\ensuremath{\\mid}"
+  | '∘' => "\\ensuremath{\\circ}" | '⟨' => "\\ensuremath{\\langle}" | '⟩' => "\\ensuremath{\\rangle}" | '·' => "\\ensuremath{\\cdot}" | '⋯' => "\\ensuremath{\\cdots}" | '∣' => "\\ensuremath{\\mid}"
   | '⊕' => "\\ensuremath{\\oplus}" | '⊆' => "\\ensuremath{\\subseteq}" | '∩' => "\\ensuremath{\\cap}" | '∪' => "\\ensuremath{\\cup}" | 'ℤ' => "\\ensuremath{\\mathbb{Z}}"
   | 'α' => "\\ensuremath{\\alpha}" | 'β' => "\\ensuremath{\\beta}" | 'γ' => "\\ensuremath{\\gamma}" | 'δ' => "\\ensuremath{\\delta}" | 'Δ' => "\\ensuremath{\\Delta}" | 'τ' => "\\ensuremath{\\tau}"
   | 'ρ' => "\\ensuremath{\\rho}" | 'σ' => "\\ensuremath{\\sigma}" | 'Φ' => "\\ensuremath{\\Phi}" | 'ℕ' => "\\ensuremath{\\mathbb{N}}"

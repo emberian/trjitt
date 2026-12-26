@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindKeep
 import Trjitt.Backend.TargetBytes
+import Trjitt.Backend.Arm64Meter
 
 /-! The running example of the paper, on the definitions that the theorems are about:
     tests/run_lean.sh docs/paper/evidence/withdraw.lean > docs/paper/evidence/withdraw.txt -/
@@ -26,6 +27,7 @@ def main : IO UInt32 := do
       let plan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
       IO.println nm
       for b in plan.blocks do IO.println s!"  block {b.blockId}: {b.startPc}..{b.endPc} charge {b.blockMaxCu} slices {b.slices.size}"
+      for m in Arm64Meter.plan ir plan do IO.println s!"  meter: phi {m.phi} charge {m.charge} test {m.test}"
       for i in List.range ir.numSlots do IO.println s!"   {i}: {repr (ir.getSlot i)}"
       IO.println s!"  x64 bytes {(compileFor 2 #[] ir plan).code.size}  arm64 bytes {(compileFor 1 #[] ir plan).code.size}"
     let mut s := Seen.new P

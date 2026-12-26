@@ -1,0 +1,11 @@
+Our additions to LNSym against an emulator, 26 December 2026. A static AArch64 program executes each instruction on chosen and
+random operands under qemu-aarch64 (QEMU 10.0.13, user mode) and writes the state before and after from the signal frame;
+tests/Arm64ExtIsaAudit.lean replays every record through the model and compares X0-X30, SP, PC, NZCV and 64 bytes of memory.
+This is an emulator and not a processor.
+
+   QEMU records 99358
+   PASS 99358 single steps (62 rejected encodings). X0-X30, SP, PC, NZCV, 64 memory bytes.
+
+Records by instruction: UDIV 2368, SDIV 2368, MSUB 5536, UMULH 1215, SMULH 1215, CSINC 2880, LDRH 16384, STRH 16384, LDUR 8192,
+STUR 8192, CMP with UXTW 1184, TBZ 16528, TBNZ 16528, BLR 192, BR 192: fifteen encodings.
+The 62 rejected encodings are UMULH and SMULH with an addend register other than 31.

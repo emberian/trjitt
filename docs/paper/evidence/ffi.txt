@@ -1,0 +1,11 @@
+The C functions on byte arrays against the Lean functions they replace, 26 December 2026, x86-64 Linux:
+tests/run_ffi_extern_tcb_audit.sh. Three builds of the C: the exported functions, the inline versions that the library's build
+uses, and the C with the compiler's byte-order macros undefined. Buffers of 0 to 65 bytes, offsets and lengths around every
+bound and up to 2^128, reference counts 1 and 2.
+
+   PASS 900307 differential comparisons, RC and capacity checks, 20 opaque IO smoke tests
+   PASS 900307 differential comparisons, RC and capacity checks, 20 opaque IO smoke tests
+   PASS 900307 differential comparisons, RC and capacity checks, 20 opaque IO smoke tests
+
+900,307 differential comparisons per configuration, 2,700,921 total.
+Before the repair, with the byte-order macros absent, trjitt_ba_push_u32_le differed from the Lean body on an empty exclusive array.

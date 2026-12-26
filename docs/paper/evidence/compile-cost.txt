@@ -1,0 +1,24 @@
+What the compiler costs: user-mode instructions (perf stat -e instructions:u), one thread, 388 mainnet programs, counted on
+26 December 2026 on a 48-vCPU AMD EPYC Milan server. The two records use different harnesses (process start-up taken off in
+the first, counted in the second), so figures compare within one record only.
+
+1. x86-64, billions of instructions.
+
+                                                                     quick    full
+   without the callee-save analysis, the meter plan and full's pre-passes   233.3   473.3
+   with them, at 56cb685                                                419.2   658.4
+   at 4cb2a6b                                                           270.0   505.2
+   at the version described (round 4)                                   241.6   465 to 478
+
+   Images on x86-64 through 4cb2a6b: 776 of 776 byte-identical to those of 56cb685 (388 programs, both pipelines).
+
+2. ARMv8-A, before and after three references to the code buffer were removed from the emitter. GB means 1,000,000,000 bytes
+   of live payload copied by the runtime because an array was shared when it was written.
+
+   Target   Pipeline   Copied before, GB   after      instructions before   instructions after   Change
+   ARM64    Quick          24,529.070173   0            2,718,988,419,516      376,423,233,196   -86.156% (7.223x)
+   ARM64    Full           24,896.697603   2.168265     2,962,737,169,234      587,491,997,302   -80.171% (5.043x)
+   x86-64   Quick               0.529468   0              261,871,827,690      262,400,368,115   +0.202%
+
+   776/776 ARM64 and 776/776 x86-64 native images matched the baseline SHA-256 and size.
+   The 388 ARM64 images of Quick are 877,951,544 bytes together before the change.

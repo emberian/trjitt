@@ -1,0 +1,12 @@
+Passes that are proved and stand outside the pipelines: effect on 388 mainnet programs, counted on 26 December 2026.
+Image bytes are those of all 388 x86-64 images; compile is retired user instructions of the compiler, one thread.
+
+   value numbering with constants, before Full:   images 451,798,424 -> 454,183,414 B (+0.53%); compile +9.01%
+   base and offset folded, in Quick:              images -158,185 B; guards -1,724; compile -0.060%
+   branches decided by known bits, after Quick:   images 453,800,494 -> 453,473,396 B (-327,098); compile +1.534%; 41,580 branches resolved
+   the same, after Full:                          images -654,383 B; compile +0.954%; 62,634 branches resolved
+   definitions repeated in a loop:                Quick 0 edits; Full 2 edits, 6 bytes
+
+Renumbering windows along dominators, put into Full on 25 December 2026 and taken out again: counted, not timed, on 30 of 73
+programs with a block profile, weighted by the profile, against the pipeline without it: guards +1.65 % (more in 19, fewer
+in 6), bytes under a guard +15.9 %, images +1.7 %.

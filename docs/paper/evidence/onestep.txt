@@ -1,0 +1,16 @@
+128-bit library functions in one step: counts of 26 December 2026.
+
+1. Multiplication, as the x86-64 emitter writes it (tree of 4cb2a6b with the change). Retired user instructions
+   (perf stat -e instructions:u, medians of 3) of the replay of the 64 slots of the fixture proposal64. Every replay gave all
+   76,190 receipts, the changed accounts of all 64 slots and 2,882,018,697 units.
+
+   Replay   Full    36,474,808,056 -> 36,094,940,434   (379,867,622 fewer, 1.0415%)
+   Replay   Quick   36,659,944,816 -> 36,252,091,704   (407,853,112 fewer, 1.1125%)
+
+   Call sites in the ten programs of those slots that get the code: 815 of 815. The code in front of them totals 131,192 bytes
+   in each mode.
+   On 388 mainnet programs both certificates accept 297 of 297 targets with 44,970 direct call sites; the emitter puts the code
+   in front of 44,950 of them in Full and 44,941 in Quick.
+
+2. Division, not emitted: a shadow driver ran the same 64 slots with the guard of the one-step division. All 483,455 invocations
+   across 29 call sites passed the guard and agreed on return, including the full stack and 120,240,800 units.

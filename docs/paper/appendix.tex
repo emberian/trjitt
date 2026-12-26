@@ -4,6 +4,34 @@ This appendix prints the statements behind Section~\ref{sec:proved} as Lean's pr
 with a sentence on how to read it. The script that prints them stops at a statement that depends on an axiom other than Lean's three
 standard ones. Table~\ref{index} lists the files.
 
+\subsection{The definition and its laws}
+
+\begin{athm}[\decl{compose\_observes}]\label{thm:compose}
+\code{U} implements \code{A} by \code{M} and \code{L} implements \code{M} by \code{C}; \code{to} and \code{tr} say which runs of
+\code{M} may lie between their observation and realization points.
+\LeanComposeObserves
+\end{athm}
+
+\begin{athm}[\decl{stitchSkew\_observesWithin}]\label{thm:stitch}
+\code{H} is a handover from \code{F} to \code{G}. \code{F.Lifts} gives every finished run of \code{F} a run of its bridge.
+\LeanStitchObserves
+\end{athm}
+
+\begin{athm}[\decl{stitchSkew\_effect\_conservation\_sound}]\label{thm:effect}
+\code{eA} is an effect of \code{A}. The run that crossed at \code{c} is read as a run of \code{A} whose effect is the sum of the two parts.
+\LeanStitchEffect
+\end{athm}
+
+\begin{athm}[\decl{Meets.observes}]\label{thm:meets}
+\code{W} holds the two relations and the bound \code{K} on the steps of the second machine between two places to look.
+\LeanMeetsObserves
+\end{athm}
+
+\begin{athm}[\decl{simulate\_after\_silent\_slack}]\label{thm:slack}
+\code{S} is the test on advances, \code{Q} the test on what was done too much, \code{res} the residuals.
+\LeanSilentSlack
+\end{athm}
+
 \subsection{Compiled images}
 
 \begin{athm}[\decl{registries\_export}]\label{thm:export}
@@ -13,20 +41,59 @@ configuration in the arguments, and the bytes returned are those of \code{compil
 \LeanRegistriesExport
 \end{athm}
 
-\begin{athm}[\decl{image\_x64}]\label{thm:x64}
-\code{T} is any verified text and \code{o} is \code{Quick} or \code{Full}. \code{host} is a machine that runs the image and answers it
-under the contract \decl{HostCallContract}, \code{vm} a state in which the runtime may start the program, and \code{hrun} says that the
-reference interpreter halts. The last alternative is the interpreter's own step bound.
-\LeanImageX
+\begin{athm}[\decl{elf\_export}]\label{thm:elf}
+The same from an ELF file: the relocated text is verified, and the bytes returned are those of \code{compileFor} for \code{Full}.
+\LeanElfExport
 \end{athm}
 
-\begin{athm}[\decl{image\_arm64}]\label{thm:arm64}
+\begin{athm}[\decl{image\_x64\_ends}]\label{thm:x64}
+\code{T} is any verified text and \code{o} is \code{Quick} or \code{Full}. \code{host} is a machine that runs the image and answers it
+under the contract, \code{vm} a state in which the runtime may start the program, and \code{hrun} says that the reference interpreter
+halts. \decl{Reads} is Table~\ref{tab:observed}; the two implications add final memory after success and the host's side after a run
+out of units. The last alternative is the interpreter's own step bound.
+\LeanImageXEnds
+\end{athm}
+
+\begin{athm}[\decl{image\_arm64\_ends}]\label{thm:arm64}
 The same on LNSym's model of ARMv8-A.
-\LeanImageArm
+\LeanImageArmEnds
+\end{athm}
+
+\begin{athm}[\decl{registries\_x64\_ends}]\label{thm:regx}
+From status~0 of the export alone: the size of the image is a conclusion, and \code{entryUnits} tests the word that the caller passed.
+\LeanRegistriesXEnds
+\end{athm}
+
+\begin{athm}[\decl{image\_x64\_faults}]\label{thm:faults}
+\code{Fault.Asked} holds of the four exit codes of a fault. \code{Fault.Report} places the reported position in the text and says what
+the interpreter's fault fields are for the instruction there.
+\LeanImageXFaults
+\end{athm}
+
+\begin{athm}[\decl{checked\_ok}]\label{thm:meter}
+\code{MeterOk} is the conjunction of the conditions of Section~\ref{sec:meter} for every block.
+\LeanMeterChecked
+\end{athm}
+
+\begin{athm}[\decl{dead\_back}]\label{thm:dead}
+\code{S} is any family of states indexed by a block, the units and the frames; \code{looks} and \code{goes} say what a comparison and a
+block do to it. A state with negative units is \code{Back}.
+\LeanDeadBack
+\end{athm}
+
+\begin{athm}[\decl{spent\_back}]\label{thm:spent}
+The same on Zellic's model with the host's callbacks: the machine returns, and \code{Told0} says that the caller reads ``out of units''
+and 0.
+\LeanSpentBack
+\end{athm}
+
+\begin{athm}[\decl{chord\_syscall\_yieldObsEq\_sound}]\label{thm:chord}
+For the model of a meter paid in advance: the list of system calls with their states, and the outcome, are those of the reference.
+\LeanSkewMeterYield
 \end{athm}
 
 \begin{athm}[\decl{covered\_of\_planned}]\label{thm:covered}
-The theorem for x86-64. \code{Covered} is the premise of the simulation, and \code{ColdOk} its part for blocks that the guest cannot pay for.
+The theorem for x86-64. \code{Covered} is the premise of the simulation.
 \LeanCovered
 \end{athm}
 
@@ -42,14 +109,47 @@ stack. \code{StackCovers} is what the caller provides, and the C entry point eva
 \end{athm}
 
 \begin{athm}[\decl{optimizePackedFusedFull\_run\_eq}]\label{thm:passes}
-The stages of \code{Full}. The first separates blocks that only indirect calls can reach from those that direct control flow reaches.
+The stages of \code{Full}.
 \LeanFullPasses
 \end{athm}
+
+\begin{athm}[\decl{skewElide\_target\_sound}]\label{thm:elide}
+For the model of check elision composed with any target: \code{CS} is the composite of Result~\ref{res:skew}, and the conclusion names
+its observation point.
+\LeanSkewElideTarget
+\end{athm}
+
+\subsection{Memory, calls, functions in one step}
 
 \begin{athm}[\decl{tx\_runs}]\label{thm:txruns}
 On a transaction, \decl{TxRunsMemAt} adds to Theorem~\ref{thm:x64} that after success the caller finds the guest's final memory. \code{cow}
 says which writable accounts are still shared, and \code{P} where the host keeps image, stack, regions and accounts.
 \LeanTxRuns
+\end{athm}
+
+\begin{athm}[\decl{emberdancer\_runs}]\label{thm:edruns}
+The same on the tables that \code{emberdancer} builds, for any marks and any accounts that may grow.
+\LeanEmberdancerRuns
+\end{athm}
+
+\begin{athm}[\decl{glue\_coherent}]\label{thm:glue}
+The table that a model of the host's code builds satisfies the conditions of Appendix~\ref{app:overlap}, for any accounts and any marks.
+\LeanGlueCoherent
+\end{athm}
+
+\begin{athm}[\decl{skewTableB\_sound}]\label{thm:skewtable}
+\code{C} gives the full length of each row that is shown short.
+\LeanSkewTableSound
+\end{athm}
+
+\begin{athm}[\decl{compiled\_reader}]\label{thm:reader}
+The load helper of a compiled x86-64 image, against a host that opens rows.
+\LeanCompiledReader
+\end{athm}
+
+\begin{athm}[\decl{run\_agrees}]\label{thm:growth}
+\code{runGrow} is the run on the short account with a host that extends it; \code{expand} pads the account with the reserve.
+\LeanGrowthAgrees
 \end{athm}
 
 \begin{athm}[\decl{cpi\_image\_x64}]\label{thm:cpix}
@@ -65,15 +165,47 @@ The same on LNSym's model of ARMv8-A.
 \LeanCpiArm
 \end{athm}
 
+\begin{athm}[\decl{callback\_outside}]\label{thm:outside}
+In that machine a callback may leave any value in a mapped byte outside the active invocation.
+\LeanCallbackOutside
+\end{athm}
+
+\begin{athm}[\decl{multi3Cert\_sound}]\label{thm:multi}
+\code{q} is the calling convention that the certificate found. The conclusion fixes the state after the call, the units, and the product.
+\LeanMultiCert
+\end{athm}
+
+\begin{athm}[\decl{funded\_exec}]\label{thm:multiexec}
+The emitted sequence on Zellic's model, with its stores and the charge.
+\LeanMultiExec
+\end{athm}
+
+\begin{athm}[\decl{funded}]\label{thm:divfunded}
+For division, on the reference machine: \code{Exact} holds of the state that \code{returnedState} names.
+\LeanDivFunded
+\end{athm}
+
 \begin{athm}[\decl{tiered\_schedule\_sound\_x64}]\label{thm:tiered}
 \code{s} is any state of the protocol of Section~\ref{tiered}. The first part is about threads that are running a version, the second
 about calls that have returned.
 \LeanTieredX
 \end{athm}
 
-\begin{athm}[\decl{glue\_coherent}]\label{thm:glue}
-The table that a model of the host's code builds satisfies the conditions of Appendix~\ref{app:overlap}, for any accounts and any marks.
-\LeanGlueCoherent
+\subsection{Another source, another machine}
+
+\begin{athm}[\decl{structuredImp\_x64\_machine\_sound}]\label{thm:simp}
+\code{eval} is the evaluator of the structured language, \code{o} any sequence of passes that keep the clauses of Table~\ref{irwf}, and \code{X64Ends} the conclusion of Theorem~\ref{thm:x64}.
+\LeanStructuredX
+\end{athm}
+
+\begin{athm}[\decl{image\_rv64\_ends}]\label{thm:rv}
+\code{machine (runtime \ldots)} is our model of RV64IM with the runtime behind \code{ECALL}.
+\LeanImageRv
+\end{athm}
+
+\begin{athm}[\decl{native\_iff}]\label{thm:armiff}
+Where LNSym's step succeeds, the machine of Theorem~\ref{thm:arm64} makes that step and no other.
+\LeanArmNativeIff
 \end{athm}
 
 \subsection{Traces and graphs}
@@ -135,6 +267,14 @@ The built-in system calls read and write no more than the table \code{builtinSpe
 \LeanKindBuiltin
 \end{athm}
 
+\begin{athm}[\decl{kind\_image\_x64}]\label{thm:kindimage}
+The image of a graph's code on Zellic's model. \code{Stands} is the conclusion of Theorem~\ref{thm:synth} and \code{TakesBack} that of
+Theorem~\ref{thm:undo}.
+\LeanKindImageX
+\end{athm}
+
+\subsection{Prefixes and handover}
+
 \begin{athm}[\decl{specializeProg\_sound}]\label{thm:slot}
 \code{env} is a template state with marks on the bytes that vary, and \code{Lands} restricts indirect calls if any remain.
 \LeanSlotSpec
@@ -145,7 +285,43 @@ The outcome of the original program depends on the host only through the listed 
 \LeanEnvelope
 \end{athm}
 
-\subsection{Batches, division and tokens}
+\begin{athm}[\decl{planPrepared\_checked}]\label{thm:plan}
+What the exported planner returns has passed the check, and its log bytes are those of the calls that the prefix skips.
+\LeanPlanPrepared
+\end{athm}
+
+\begin{athm}[\decl{handover\_sound}]\label{thm:handover}
+For a plan that passed the check: the program entered at \code{sp.resumePc} on the patched state, for every bound \code{f}.
+\LeanPrefixHandover
+\end{athm}
+
+\begin{athm}[\decl{resume\_on}]\label{thm:resume}
+The same on a machine, for any target \code{vt}: \code{resumeIr} is the program with its entry moved, through the pipeline \code{o}.
+\LeanResumeOn
+\end{athm}
+
+\begin{athm}[\decl{specializeBehind\_replay}]\label{thm:replay}
+\code{buffer} are the bytes handed to the host, and \code{LogStream.runFuel} is the model of the log beside the intermediate semantics.
+\LeanBehindReplay
+\end{athm}
+
+\begin{athm}[\decl{handover\_packed\_resume\_sound}]\label{thm:hresume}
+\code{hrun} runs a graph with leaves that hand over; \code{MatchesHandover} equates the reported state with the program's.
+\LeanHandoverResume
+\end{athm}
+
+\subsection{Early runs, batches, division, deployed bytecode}
+
+\begin{athm}[\decl{accountTier\_take\_sound}]\label{thm:tier}
+\code{Runs t q} says that the transaction is the tree of questions \code{q}; \code{TierWitness} is what the host has noted of the
+early run on bank \code{A}, and \code{B} is the bank of the turn.
+\LeanAccountTierTake
+\end{athm}
+
+\begin{athm}[\decl{chunkCourse\_sound}]\label{thm:course}
+\code{ChunkCourse} lets each instruction be executed in its turn or taken from an early run; \code{stepBank} executes one in order.
+\LeanChunkCourse
+\end{athm}
 
 \begin{athm}[\decl{split\_fission\_batch\_sound}]\label{thm:split}
 The result is the bank and the outcomes of sequential execution. \code{TxFissionSpec} asks that an accepted or rejected transaction
@@ -156,6 +332,11 @@ leaves what \code{step} would have left, and asks nothing of a digest that \code
 \begin{athm}[\decl{kernel\_sound}]\label{thm:clmm}
 \code{swap} is the walk from tick to tick.
 \LeanClmmKernel
+\end{athm}
+
+\begin{athm}[\decl{deployed\_price\_join}]\label{thm:price}
+\code{e} is a certificate for an ELF file and \code{s} a state at the entry of a step; \code{stepPrice} is the model's next price.
+\LeanClmmPrice
 \end{athm}
 
 \begin{athm}[\decl{intrinsicAt\_sound}]\label{thm:div}
@@ -170,7 +351,28 @@ leaves what \code{step} would have left, and asks nothing of a digest that \code
 \LeanTransfer
 \end{athm}
 
-\subsection{Vector code}
+\begin{athm}[\decl{mintTo\_instr}]\label{thm:mint}
+The supply of the mint and the amount of the account grow by the amount of the instruction; \decl{burn\_instr} takes it from both.
+\LeanMintTo
+\end{athm}
+
+\begin{athm}[\code{Token2022Bank.checked\_instr}]\label{thm:tokenbank}
+Token-2022: \code{Accepted} lists the sizes and rights of the four accounts, and \code{ataCu} the units for the two layouts.
+\LeanTokenBank
+\end{athm}
+
+\subsection{Generated C, byte primitives, vector code}
+
+\begin{athm}[\decl{evalC99\_refines}]\label{thm:evalc}
+\code{SafeForC99} holds of the terms that the printed text parses to; \code{evalC99} is the C semantics and \code{CFn.eval} the evaluator
+that the Lean functions are proved equal to.
+\LeanEvalC
+\end{athm}
+
+\begin{athm}[\decl{write64\_eq}]\label{thm:slab}
+One of the thirteen: the model of the C function that stores eight bytes, in either byte order, against the Lean function.
+\LeanSlabWrite
+\end{athm}
 
 \begin{athm}[\decl{native\_run\_sound}]\label{thm:simd}
 For any sequence of blocks, each running lane has followed its own run of the reference interpreter, with its own memory, meter and
@@ -178,16 +380,21 @@ branches.
 \LeanNativeRun
 \end{athm}
 
+\begin{athm}[\decl{byte\_run\_sound}]\label{thm:byterun}
+The same from the bytes: \code{Visits} lists blocks whose images the emitter wrote, and \code{runImages} decodes and executes them.
+\LeanByteRun
+\end{athm}
+
 \begin{table}[t]
 \caption{Files of the printed statements, below \code{Trjitt/}, without the suffix \code{.lean}.}\label{index}
 \centering\scriptsize\setlength{\tabcolsep}{3pt}\let\codesize\scriptsize
-\begin{tabular}{@{}ll@{}}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xl@{}}
 \toprule
 Declaration & File \\
 \midrule
 \LeanIndexRows
 \bottomrule
-\end{tabular}
+\end{tabularx}
 \end{table}
 
 \section{Secondary material}\label{app:secondary}
@@ -435,9 +642,29 @@ a constant the compiler computes a multiplier, checks it, and falls back to a di
 instructions in one form, and we have not found that form in a mainnet program.
 
 \begin{table}[t]
+\caption{Passes that are proved and stand outside both pipelines, on 388 mainnet programs: change of the x86-64 images in bytes, and of the instructions retired to compile. ``Kept'': the pass is proved to keep the clauses of Table~\ref{irwf}, which a result on images needs; the fold of base and offset keeps them in a program in which nothing has been fused.}\label{optin}
+\centering\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xlrr@{}}
+\toprule
+Pass & Kept & Bytes & Compile \\
+\midrule
+Value numbering, constants, before \code{Full} & yes & +0.53\% & +9.01\% \\
+Base and offset folded, wired into \code{Quick} & yes & $-$158,185 & $-$0.060\% \\
+Branches decided by known bits, after \code{Quick} & yes & $-$327,098 & +1.534\% \\
+The same, after \code{Full} & yes & $-$654,383 & +0.954\% \\
+Definitions repeated in a loop, after \code{Full} & yes & $-$6 & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{Passes outside the pipelines.} Table~\ref{optin} gives what the four further passes change (\decl{cfgGvnConstPropPass},
+\decl{baseOffsetFoldPass}, \decl{knownBitsElide}, \decl{loopLicmPass}). Mainnet programs come out of LLVM, which has done
+these things already; value numbering makes the images of these programs larger. None has been timed.
+
+\begin{table}[t]
 \caption{Register use on x86-64.}\label{regs}
 \centering\footnotesize\setlength{\tabcolsep}{4pt}
-\begin{tabularx}{\columnwidth}{@{}l>{\RR}X@{}}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xl@{}}
 \toprule
 Host & Holds \\
 \midrule
@@ -459,7 +686,7 @@ conditional branches reach 1~MiB, less than some mainnet programs, so its code i
 own cold code. On ARMv8-A the lookup of a region tries the guess before anything else, which takes 21 instructions instead of 33.
 
 \begin{table}[t]
-\caption{Modes, with the size of native code for the 106 programs of one mainnet slot and the time to compile them all on 16 cores.}\label{modes}
+\caption{Modes, with the size of native code for the 106 programs of one mainnet slot and the time to compile them all on 16 cores, at an earlier version.}\label{modes}
 \centering\footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabularx}{\columnwidth}{@{}lXrr@{}}
 \toprule
@@ -508,7 +735,7 @@ zero.
 base charge and each slice lies in one region (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole} on x86-64, \decl{mem\_run} on
 ARMv8-A). It leaves every other call to the host. The host allows this run by run.
 
-\para{Proof engineering.} The development has 1,013 Lean files, and 601 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 1,156 Lean files, and 671 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
@@ -549,8 +776,8 @@ first exclusive or. An exclusive or has two operand orders; the matcher accepted
 equal keys came out as different. The regression test tries every order with keys that run into another region or past the end of theirs.
 
 \para{4. Sixteen bits of refund.} The stub that refunds a trap finds the amount in a table whose field has 16 bits, and a block can be
-longer than 65,535 instructions. \decl{allocFaultStub\_refund} states that the parts of the refund add up to its value, which needs a bound
-that nothing supplied.
+longer than 65,535 instructions. The theorem about the stub states that the parts of the refund add up to its value, which needs a bound
+that nothing supplied. The descriptor now holds the low 16 bits with their sign, and a second field the rest.
 
 \para{5. A branch into a fused idiom.}
 
@@ -580,8 +807,7 @@ compiled \code{jupiter\_v6.so} were affected. The reach of a branch is a premise
 \end{lstlisting}
 
 The planner started a block at the target of every call, also of one that never runs, and so cut the \code{lddw} in half. That every block
-starts at an instruction does not follow from what was known of a program (\decl{headsWf\_not\_free}); \decl{wide\_not\_cut} keeps the
-regression. An attacker can write such a call, and a validator with \code{trjitt} would have disagreed with one without.
+starts at an instruction does not follow from what was known of a program (\decl{headsWf\_not\_free}). An attacker can write such a call, and a validator with \code{trjitt} would have disagreed with one without.
 
 \para{9. Escape from the guest stack.}
 
@@ -616,6 +842,24 @@ system program or the incinerator; in Token-2022 transfers, burns and initializa
 initialization, when the rent threshold is not the usual one. The guard that repaired the C code is ``equal, or no word in common''. A
 first repair compared only the first word, and the fuzzer, taught to make such keys, found it wrong as well, because one program starts with
 the second.
+
+\para{13. The incinerator's first word.} With an owner that shares the first one, two or three words of the incinerator's key, a burn
+of nothing costs 151, 154 and 157 units in the deployed program, and the function answered 149; the checked form costs 163, 167 and
+171 against 160. For the incinerator's own key the program takes a shorter path. Account data agreed in every case. The function now
+has the right word (\decl{incinerator\_word}), and the certificate refuses a program file in which the constant of the comparison is
+another.
+
+\para{14. Two encodings.} \code{UMULH} and \code{SMULH} share their encoding with a multiply-add whose addend register is fixed at
+31; with another value the instruction does not exist, and the emulator raises an illegal-instruction signal where our meaning
+computed a product (\decl{high\_mul\_rejected} is the repaired behaviour). \code{BR} and \code{BLR} with register 31 branch to the
+value of the zero register, and the relation that gave them a step had excluded that register. 62 of the 99,358 recorded steps are
+encodings that the model now rejects as the emulator does.
+
+\para{15. Two foreign functions.} One function read the $i$-th word of a byte array through a pointer, with no test that the word
+lies inside the array, while its Lean definition reads byte by byte and takes missing bytes as zero. It is a Lean function now,
+with a proved fast form (\decl{word\_eq\_fast}). The other appends four bytes; where the C compiler defines neither macro for the
+byte order, a test of the two macros for equality held and chose the wrong branch. The comparison of the C functions with their Lean
+code, run once more with the macros undefined, found it.
 
 \subsection{Overlapping region tables (proved, for a model)}\label{app:overlap}
 
@@ -772,6 +1016,58 @@ guard program or another instruction beside the swap. On 377 captured transactio
 pools of those blocks, no outcome, fee or byte differed from sequential execution. For 2,048 users on one Whirlpool pool a swap takes 34~\textmu{}s in
 order, 12~\textmu{}s with eight threads confirmed in this way, and 0.65~\textmu{}s reduced without execution, which gives no units.
 
+\subsection{What the slack buys (counted)}\label{app:skewcost}
+
+None of the figures here is a timing of the version that this text describes.
+
+\para{The meter, x86-64.} A prototype of the late meter, made before its proofs, was counted on the blocks that the race of
+Appendix~\ref{app:race} executes. A subtraction and a branch at every head are 2.00 instructions, 10.0 bytes and 1.00
+conditional branches for each executed block. The prototype's plan spends 0.89 instructions, 3.85 bytes and 0.23 branches.
+Its images take 15.18 bytes for each position of a program where the images before took 23.28, on 145 programs, and the
+time inside programs fell from 1,354 to 1,308~ms, a difference that single passes blur and that is known to about a third. Of the proved meter we have the tests: in 16,800 runs that were given
+too few units none was wrong, none made a request to the host behind the end of its units, and none retired more than
+4,023 instructions there.
+
+\begin{table}[t]
+\caption{The meter on ARMv8-A: a prototype of the emitter that uses the plan, counted on 388 programs. Bytes of all images, and
+comparisons of the meter at labels.}\label{armmeter}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xrr@{}}
+\toprule
+ & \code{Quick} & \code{Full} \\
+\midrule
+Image bytes, every head compares & 877,951,544 & 924,883,364 \\
+Image bytes, with the plan & 734,037,596 & 723,200,356 \\
+Comparisons, every head compares & 6,460,154 & 5,916,190 \\
+Comparisons, with the plan & 665,815 & 665,731 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\para{The meter, ARMv8-A.} Table~\ref{armmeter} counts sites in the images of a prototype, not executions. The images shrink
+by 16.39\% and 21.81\%.
+
+\para{Multiplication in one step.} On the transactions of 64 slots, replayed with code of \code{Full}, the engine retires
+36,094,940,434 instructions with the one-step multiplication and 36,474,808,056 without, and with code of \code{Quick}
+36,252,091,704 and 36,659,944,816. The ten programs of those slots have 815 call sites, and the code in front of them takes
+131,192 bytes. In 388 mainnet programs 297 functions pass both certificates, and 44,950 of their 44,970 direct call sites
+get the code in \code{Full}.
+
+\para{Division in one step.} All 483,455 divisions that those transactions execute have operands that the processor's
+divider takes.
+
+\subsection{Costs of the mechanisms (measured)}\label{app:costs}
+
+These are timings of single mechanisms, each from the report named in the claims file, at the versions of those reports.
+For a transaction of the market maker 89,964 instructions become 3,656 operations, and a run takes 1.6~\textmu{}s with
+its accounts in the cache. A repeated PumpSwap swap (Section~\ref{memo}) takes 372 to 496~ns with the memo and 491 to 631
+without. With the comparison of restored accounts (Section~\ref{roles}), on 4,096 swaps through 64 pools that share their
+fee and vault accounts, three cores take 144.8~ms where one takes 361.1. In the ordered phase of a PumpSwap swap
+(Section~\ref{fission}) about 240 operations with four divisions are left, which take 50 to 60~ns of the 85~\textmu{}s of a
+whole transaction; with native division the ordered phase takes 157 to 188~ns per swap, and 359 to 430 without. When
+it was timed, the decision on a token transfer (Section~\ref{token}) was the C that Lean's compiler makes of the function,
+19~ns an answer.
+
 \subsection{Inside the validator}\label{app:validator}
 
 \begin{table}[t]
@@ -829,7 +1125,8 @@ Burn: pause switch, permanent delegate, CPI guard & 68, 80, 86 \\
 \para{Token-2022 in C.} The program finds an extension by walking a list from its start, at 54 units per entry passed, and charges a constant for
 each it was looking for and found (Table~\ref{tokencost}). The C code that uses this rule is tested, not proved, and is off unless asked for.
 
-\para{Dropped.} Some ideas did not survive measurement. Comparing before copying: reading both copies of a large account takes as long as writing
+\para{Dropped.} Some ideas did not survive measurement. Renumbering windows along dominators, with the model of
+Theorem~\ref{thm:elide} as its planner: put into \code{Full}, it raised the checks that images execute by 1.65\% on 30 programs and their size by 1.7\%, because the emitter shares a check only between accesses with one base register. Comparing before copying: reading both copies of a large account takes as long as writing
 one, 19.0~\textmu{}s either way. Tracking both ends of the heap cost 1.3\% more cycles in total. Placing a transaction on the tile that holds its
 accounts in cache changed nothing measurable. Letting transactions that only add to an account run side by side would shorten the longest chains
 of the 200 slots from 34,433 transactions to 34,426.
@@ -939,18 +1236,18 @@ spent. Half of the proprietary AMM's cycles go into applying recorded system cal
 Engine & Transactions & Without sign. & Inside programs & Instr. & Cycles \\
 \midrule
 \multicolumn{6}{@{}l}{\emph{First series}} \\
-Agave 4.5.1 & 7,456 & 6,330 & 5,210 & 62.9 & 29.9 \\
-\code{trjitt} in Agave & 4,751 & 3,644 & 2,633 & 39.4 & 19.0 \\
-Fang's compiler in Agave & 4,285 & 3,180 & 2,190 & 38.1 & 17.1 \\
-\code{trjitt}, host patched & 4,547 & 3,415 & 2,502 & 38.9 & 18.2 \\
-Fang's compiler, host patched & 4,043 & 2,936 & 2,046 & 37.2 & 16.2 \\
-\code{emberdancer} & 1,813 & 1,633 & 1,382 & 11.4 & 7.2 \\
-Fang & 1,626 & 1,364 & 978 & 10.7 & 6.5 \\
+\RaceRowAgave \\
+\RaceRowTrjittAgave \\
+\RaceRowFangAgave \\
+\RaceRowTrjittPatched \\
+\RaceRowFangPatched \\
+\RaceRowEd \\
+\RaceRowFang \\
 \midrule
 \multicolumn{6}{@{}l}{\emph{Last series, with the learned order of blocks}} \\
-\code{emberdancer}, window replayed once before & 1,651 & 1,477 & 1,223 & 10.7 & 6.5 \\
-\code{emberdancer}, first replay & 1,760 & 1,595 & 1,290 & 11.2 & 6.8 \\
-Fang & 1,706 & 1,435 & 1,030 & 10.7 & 6.6 \\
+\RaceRowEdWarm \\
+\RaceRowEdFirst \\
+\RaceRowFangLast \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -961,10 +1258,11 @@ Agave and programs alone 1.65 times. Milan's own engine, Fang, reached 4.38 time
 
 We repeated the race with the same blocks, replay program and judge, on an isolated Zen~5 core at 4.0~GHz, in several series of one day while our code
 changed (Table~\ref{race}). Times compare within a series only, and every timed run was right. In the first series Fang was 1.10 times as fast as
-\code{emberdancer}, where the original race had 1.29. In the last, \code{emberdancer} took 1,651~ms and Fang 1,706 after a warm-up that Fang does
-not get; it is 2\%, and Fang won two of the ten rounds. On a first replay Fang is 1.04 times as fast, and won every round. Inside programs Fang is
+\code{emberdancer}, where the original race had 1.29. In the last, \code{emberdancer} took \RaceEdWarm~ms and Fang \RaceFangWarm{} after a warm-up that Fang does
+not get; it is 2\%, and Fang won two of the ten rounds. On a first replay Fang is \RaceFangFirst{} times as fast, and won every round. Inside programs Fang is
 1.19 times as fast, and \code{emberdancer} makes that up at the signatures, 174~ms against 271, and in the work around programs, 254 against 405.
 
+A learned order of blocks took the time inside programs from 1,328 to 1,214~ms, with the number of instructions unchanged.
 What holds compiled programs back is fetching code: in a profile of the generated code alone, before blocks were placed by a learned order,
 \code{trjitt} lost 88\% and Fang about 90\% of their issue slots to instruction fetch. Synthesized traces did nothing in this race: 6 to 11 of
 28,868 transactions ran on one. The market maker whose updates carry their gain elsewhere does not appear in these blocks. At the time a trace also held
@@ -982,17 +1280,21 @@ Component & Basis & If it is wrong \\
 \midrule
 Lean's kernel, three standard axioms & trusted; small and widely used & all theorems are void \\
 Zellic's x86-64 model, LNSym for ARMv8-A & trusted; written by others, unchanged here & machine-code theorems may not describe hardware \\
-Our additions to LNSym (Section~\ref{sec:simulation}) & trusted; run against a processor on edge cases and random values & an error in the emitter may be hidden by the same error in the model \\
+Our additions to LNSym (Section~\ref{sec:simulation}) & trusted; replayed against QEMU's emulation of the processor on chosen and random operands & an error in the emitter may be hidden by the same error in the model \\
 Lean's compiler to C, the C compiler & trusted & the library may differ from the proved functions \\
-13 C functions on byte arrays that replace Lean ones & compared with the Lean code on all small arrays and offsets & the library may differ from the proved functions \\
+13 C functions on byte arrays that replace Lean ones & a model of them is proved equal to the Lean code (Result~\ref{res:more}); the C is compared with the Lean code on small arrays, offsets beyond every bound, shared and exclusive arrays & the library may differ from the proved functions \\
+20 C functions that run native code and reach the operating system, listed by name & tested & wrong result or memory corruption \\
+C headers printed by Lean, 29 functions & the printed text parses back to the proved terms (Result~\ref{res:more}); the files are compared with the printed text & wrong bank hash \\
 Reference semantics of sBPF & compared with Agave and Firedancer by replay and fuzzing & proved code is faithfully different from the chain \\
 Verifier, optimizers, \code{Quick} and \code{Full} for both targets & theorems of Section~\ref{sec:proved} & --- \\
+Our model of RV64IM and the runtime behind it & trusted; no program implements the runtime & the third target describes no machine \\
 \code{Lazy}, \code{Compact}, the eight-lane runtime & compared with the interpreter and recordings & wrong result or memory corruption \\
 Replacing a program's code while it runs (\code{Tiered}) & a model of the protocol is proved; the C code is tested & a call into unmapped memory \\
 C runtime and glue: pages, stacks, region tables, code cache & tests, a check build, a race test; model of the region tables proved to be one that the theorems allow; recorded tables pass a proved check & wrong result or memory corruption \\
 Synthesized traces: comparison of forms, passing accounts and results & tests; the runtime confirms each trace and repeats one run in 1,024. The tape and its machine code are proved & wrong bank hash \\
 Engine for split execution & a model is proved; the C code is tested & wrong bank hash \\
-SPL Token transfers executed directly & \decl{transfer\_instr}, \decl{checked\_instr}; loading and storing the words is tested & wrong bank hash \\
+Token instructions executed directly & Result~\ref{res:token}; loading and storing the words is tested & wrong bank hash \\
+Early runs: the notes of what a run read and what changed & tests; the decision on the notes is proved (Result~\ref{res:early}) & wrong bank hash \\
 Other token instructions in C, off unless asked for & randomized runs, replay & wrong bank hash \\
 Caches of hashes, signer tables, addresses & tests; a wrong account hash shows at the next bank hash & wrong bank hash, or a bad signature accepted \\
 The store of compiled code & file permissions & control of the validator \\

@@ -5,7 +5,7 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "b7b757c"
+rev = "0527bf1"
 [repo.batch]
 path = "."
 rev = "a4337be"
@@ -31,7 +31,12 @@ rev = "cb3fd1e"
 "200" = "slots of the span"
 "512" = "width of a vector register; also entries of the table of guesses"
 "2022" = "Token-2022, a program"
-"23" = "exponent in a result; day of the month"
+"23" = "exponent in a result"
+"62" = "exponent in a bound; also claimed below"
+"26" = "day of the month"
+"30866" = "part of a commit hash"
+"0527" = "part of a commit hash"
+"67" = "part of a commit hash"
 "32" = "word size"
 "128" = "word size; also a chain's length, claimed below"
 "10" = "number of a defect; also claimed below"
@@ -275,11 +280,6 @@ file = "docs/symbolic-pool-fission.md"
 match = ["28 of 37 kinds got code that hit on runs it had not seen: 69 of the 90 kept back, and none was wrong", "took 2.9 ms in the middle case", "161 ms for the largest"]
 text = ["28 of 37 kinds of call got code that hit on runs it had not seen, and 69 of the 90 runs kept back hit", "took 2.9 ms in the middle case and 161 ms for the largest"]
 [[source]]
-repo = "here"
-file = "evidence/audit.txt"
-match = ["run on the compiled library of c37bfea", "154093 declarations across 994 Trjitt modules: 101885 theorems (2639 of them results whose premises were checked)", "2 warnings"]
-text = ["At commit c37bfea it covered 101,885 theorems, 2,639 of them results, in 994 modules"]
-[[source]]
 repo = "emberdancer"
 commit = "9de28ef"
 past = "a count over the 200 slots, and a timing, at the pinned commit itself"
@@ -345,13 +345,13 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 1013
-text = ["has 1,013 Lean files"]
+expect = 1156
+text = ["has 1,156 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
-expect = 601
-text = ["601 of them belong to the backends"]
+expect = 671
+text = ["671 of them belong to the backends"]
 [[derived]]
 expr = "96 + 8 + 10240 + 8 + 8"
 format = "d"
@@ -398,9 +398,6 @@ name = "VerifiedTarget"
 file = "Trjitt/Backend/VerifiedTarget.lean"
 contains = ["compile_sim"]
 [[decl]]
-name = "HostCallContract"
-file = "Trjitt/Backend/X64HostOracle.lean"
-[[decl]]
 name = "TargetIrWf"
 file = "Trjitt/Ir/TargetIrWf.lean"
 contains = ["operands", "tails", "fits", "frames", "rawOps", "text", "heads", "ir.numSlots < 2 ^ 23", "enableStackFrameGaps = false", "callDepth_pos"]
@@ -419,7 +416,7 @@ contains = ["cfg.maxCallDepth = 0"]
 [[decl]]
 name = "optimizePackedFusedFull_run_eq"
 file = "Trjitt/Ir/FusedPipeline.lean"
-contains = ["macroAndBranchFusionPass.run (deadDefElimPass.run (chainWindowPass.run (optimizePackedQuick.run (DirectEntries.specialize.run p))))"]
+contains = ["macroAndBranchFusionPass.run (deadDefElimPass.run (chainWindowPass.run (optimizePackedForwardWin.run (DirectEntries.specialize.run p))))"]
 [[decl]]
 name = "optimized_manualFrames_checked"
 file = "Trjitt/Ir/FrameBoundsPasses.lean"
@@ -495,10 +492,6 @@ name = "fusedFlagsExact"
 file = "Trjitt/Backend/X64Emit.lean"
 contains = ["(is32 || !isImm || aluImm != 0)"]
 [[decl]]
-name = "allocFaultStub_refund"
-file = "Trjitt/Backend/X64Emit.lean"
-contains = ["refundHigh", "= r"]
-[[decl]]
 name = "interiorTarget_not_fused"
 file = "Trjitt/Ir/MacroRules.lean"
 contains = ["macroAndBranchFusionPass.run interiorTarget"]
@@ -506,10 +499,6 @@ contains = ["macroAndBranchFusionPass.run interiorTarget"]
 name = "headsWf_not_free"
 file = "Trjitt/Backend/PlanFlow.lean"
 contains = ["OperandWf intoWide ∧ ¬ HeadsWf intoWide"]
-[[decl]]
-name = "wide_not_cut"
-file = "Trjitt/Backend/ReachProofs.lean"
-contains = ["callIntoWide"]
 [[decl]]
 name = "native_run_sound"
 file = "Trjitt/Backend/Simd8MemCtrlProofs.lean"
@@ -1449,11 +1438,6 @@ text = ["38.05 | 184.7 M | 0.12 M | 2.09×"]
 rounded = ["38.05", "184.7", "0.12"]
 [[source]]
 file = "docs/mainnet-defi-5venue.md"
-match = ["783,287,843", "191,446,317"]
-text = ["retires 783 million instructions on a set of mainnet calls for which ours needs 191 million"]
-rounded = ["783", "191"]
-[[source]]
-file = "docs/mainnet-defi-5venue.md"
 match = ["| trjitt quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) | 0.940 (2.27×) | 2.003 (2.50×) |"]
 text = ["trjitt Quick | 0.470 (2.78×) | 3.811 (2.91×) | 32.075 (1.88×) | 0.940 (2.27×) | 2.003 (2.50×)"]
 [[source]]
@@ -1730,13 +1714,949 @@ name = "stepi_arm64_ext"
 file = "Trjitt/Backend/Arm64ExtStepper.lean"
 contains = ["exec_inst_arm64_ext ai s", "TBZ/TBNZ"]
 [[decl]]
-name = "stepi_arm64_ext_eq_lnsym"
-file = "Trjitt/Backend/Arm64ExtStepper.lean"
-contains = ["stepi_arm64_ext s = stepi s"]
-[[decl]]
 name = "RegBranch"
 file = "Trjitt/Backend/Arm64HostOracle.lean"
 contains = ["encodeBlr rn", "encodeBr rn"]
 [[decl]]
 name = "mem_run"
 file = "Trjitt/Backend/Arm64MemFront.lean"
+
+# ---------------------------------------------------------------- the rewrite around skew implementations (26 December 2026)
+
+[[decl]]
+name = "accountTier_take_sound"
+file = "Trjitt/Decompile/EarlyKernelSound.lean"
+contains = ["Runs t q"]
+
+[[decl]]
+name = "adequate_built"
+file = "Trjitt/Backend/Arm64Meter.lean"
+
+[[decl]]
+name = "baseOffsetFoldPass"
+file = "Trjitt/Ir/BaseOffsetFold.lean"
+
+[[decl]]
+name = "burn_instr"
+file = "Trjitt/Decompile/TokenMintBurnBytecode.lean"
+
+[[decl]]
+name = "burnChecked_instr"
+file = "Trjitt/Decompile/TokenMintBurnBytecode.lean"
+
+[[decl]]
+name = "byte_run_sound"
+file = "Trjitt/Avx512WholeRunSound.lean"
+contains = ["Visits p A c images"]
+
+[[decl]]
+name = "callback_outside"
+file = "Trjitt/SharedSpaceCpi.lean"
+
+[[decl]]
+name = "cfgGvnConstPropPass"
+file = "Trjitt/Ir/CfgGvnConstProp.lean"
+
+[[decl]]
+name = "checked_ok"
+file = "Trjitt/Backend/X64MeterCheck.lean"
+contains = ["MeterOk ir hs callee (checked ir hs callee)"]
+
+[[decl]]
+name = "chord_syscall_yieldObsEq_sound"
+file = "Trjitt/Ir/SkewMeter.lean"
+contains = ["runChordStitchedFuel ir blocks ms sys fuel vm = runPackedYieldsFuel ir sys fuel vm"]
+
+[[decl]]
+name = "chunkCourse_sound"
+file = "Trjitt/AssuranceCapstone.lean"
+contains = ["replayWorld (stepBank d) ops B = some (C, outs)"]
+
+[[decl]]
+name = "compiled_reader"
+file = "Trjitt/Backend/SkewNative.lean"
+
+[[decl]]
+name = "compose_observes"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "compose_observesWithin"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "compose_realizes"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "dead_back"
+file = "Trjitt/Backend/X64DeadRun.lean"
+
+[[decl]]
+name = "debit_eq"
+file = "Trjitt/Backend/X64FundedUdiv128.lean"
+
+[[decl]]
+name = "decode_patterns"
+file = "Trjitt/Backend/Arm64IsaAuditSound.lean"
+
+[[decl]]
+name = "deployed_price_join"
+file = "Trjitt/Decompile/ClmmBytecodeCert.lean"
+contains = ["Budget s.st 2860"]
+
+[[decl]]
+name = "elf_export"
+file = "Trjitt/ElfExportsProved.lean"
+
+[[decl]]
+name = "evalC99_refines"
+file = "Trjitt/Decompile/CKernelVerifiedEmit.lean"
+
+[[decl]]
+name = "exported_kind_x64"
+file = "Trjitt/AssuranceCapstone.lean"
+
+[[decl]]
+name = "exported_kind_arm64"
+file = "Trjitt/UnifiedCapstone.lean"
+
+[[decl]]
+name = "bits_wf"
+file = "Trjitt/Ir/GeneralMiddleend.lean"
+contains = ["TargetIrWf (knownBitsElidePass.run p)"]
+
+[[decl]]
+name = "licm_wf"
+file = "Trjitt/Ir/GeneralMiddleend.lean"
+contains = ["TargetIrWf (loopLicmPass.run p)"]
+
+[[decl]]
+name = "offsets_wf"
+file = "Trjitt/Ir/BaseOffsetFoldWf.lean"
+contains = ["(f : Fresh p)", "TargetIrWf (baseOffsetFoldPass.run p)"]
+
+[[decl]]
+name = "funded"
+file = "Trjitt/Backend/X64FundedUdiv128.lean"
+
+[[decl]]
+name = "funded_exec"
+file = "Trjitt/Backend/X64FundedMulti3.lean"
+
+[[decl]]
+name = "growth_10240"
+file = "Trjitt/Backend/SkewGrowthView.lean"
+
+[[decl]]
+name = "handover_packed_resume_sound"
+file = "Trjitt/Decompile/KindHandover.lean"
+
+[[decl]]
+name = "handover_sound"
+file = "Trjitt/Decompile/SlotSpecFissionBridge.lean"
+
+[[decl]]
+name = "hardware"
+file = "Trjitt/Backend/X64FundedUdiv128.lean"
+
+[[decl]]
+name = "head_spent"
+file = "Trjitt/Backend/X64HeadSpent.lean"
+
+[[decl]]
+name = "high_mul_rejected"
+file = "Trjitt/Backend/Arm64IsaAuditSound.lean"
+
+[[decl]]
+name = "image_arm64_ends"
+file = "Trjitt/ExportsProved.lean"
+
+[[decl]]
+name = "image_arm64_faults"
+file = "Trjitt/FaultObsProved.lean"
+
+[[decl]]
+name = "image_rv64_ends"
+file = "Trjitt/Backend/Rv64Target.lean"
+contains = ["StepN (machine (runtime (T.ir o) sys)) k (start (Rv64.compile (T.ir o)) vm) ms"]
+
+[[decl]]
+name = "image_x64_ends"
+file = "Trjitt/ExportsProved.lean"
+contains = ["code = .outOfCompute → SyscallsMetered sys →", "(code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)"]
+
+[[decl]]
+name = "image_x64_faults"
+file = "Trjitt/FaultObsProved.lean"
+contains = ["Fault.Asked code", "Fault.Report T o sys fuel vm"]
+
+[[decl]]
+name = "incinerator_word"
+file = "Trjitt/Decompile/TokenMintBurnBytecode.lean"
+
+[[decl]]
+name = "kind_image_arm64"
+file = "Trjitt/AssuranceCapstone.lean"
+
+[[decl]]
+name = "kind_image_x64"
+file = "Trjitt/AssuranceCapstone.lean"
+contains = ["TakesBack k.synth.lay p z", "Stands P.prog"]
+
+[[decl]]
+name = "knownBitsElide"
+file = "Trjitt/Ir/KnownBitsElide.lean"
+
+[[decl]]
+name = "lazy_whole_run_x64"
+file = "Trjitt/Backend/X64LazyWholeRun.lean"
+contains = ["BlockSimulation p ir (lazyImage p ir) H R v s"]
+
+[[decl]]
+name = "loop_steps"
+file = "Trjitt/Backend/Rv64Target.lean"
+
+[[decl]]
+name = "loopLicmPass"
+file = "Trjitt/Ir/LoopLicm.lean"
+
+[[decl]]
+name = "lower_simulates"
+file = "Trjitt/Frontend/StructuredImp.lean"
+
+[[decl]]
+name = "Meets.observes"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "mintTo_instr"
+file = "Trjitt/Decompile/TokenMintBurnBytecode.lean"
+
+[[decl]]
+name = "mintToChecked_instr"
+file = "Trjitt/Decompile/TokenMintBurnBytecode.lean"
+
+[[decl]]
+name = "multi3Cert_sound"
+file = "Trjitt/Backend/X64FundedMulti3.lean"
+
+[[decl]]
+name = "native_iff"
+file = "Trjitt/Backend/Arm64IsaAuditSound.lean"
+contains = ["↔ t = stepi s"]
+
+[[decl]]
+name = "no_simulation"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "opens_zero"
+file = "Trjitt/Backend/SkewWitness.lean"
+
+[[decl]]
+name = "packedCert_sound"
+file = "Trjitt/Backend/X64FundedMulti3.lean"
+
+[[decl]]
+name = "parallelSkew"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "planPrepared_checked"
+file = "Trjitt/Ir/SlotSpecFast.lean"
+
+[[decl]]
+name = "Reads"
+file = "Trjitt/ExportsProved.lean"
+contains = ["haltPc : code ≠ .outOfCompute → h = vm.pc.toUInt64"]
+
+[[decl]]
+name = "registries_x64_ends"
+file = "Trjitt/FaultObsProved.lean"
+contains = ["3 * art.code.size < 2 ^ 31", "entryUnits (X64Adequacy.readRemCu s.abi m.1.1) = true"]
+
+[[decl]]
+name = "resume_export"
+file = "Trjitt/ResumeImage.lean"
+
+[[decl]]
+name = "resume_on"
+file = "Trjitt/ResumeImage.lean"
+contains = ["Sbpf.runFuel T.prog sys (sp.steps + f) st = .halt code vmF"]
+
+[[decl]]
+name = "run_agrees"
+file = "Trjitt/Backend/SkewGrowthView.lean"
+contains = ["Safe r p sys fuel (expand r s)", "observe r (runGrow r p sys fuel s) = runFuel p sys fuel (expand r s)"]
+
+[[decl]]
+name = "selectiveObserve"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "sim_checked"
+file = "Trjitt/Backend/Arm64MeterSim.lean"
+
+[[decl]]
+name = "simulate_after_silent_slack"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "site_run"
+file = "Trjitt/Backend/X64FundedMulti3Sim.lean"
+
+[[decl]]
+name = "Skew"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "skewElide_target_sound"
+file = "Trjitt/Ir/SkewElide.lean"
+
+[[decl]]
+name = "skewTableB_sound"
+file = "Trjitt/Backend/SkewTable.lean"
+
+[[decl]]
+name = "SkewTableOk"
+file = "Trjitt/Backend/SkewTable.lean"
+
+[[decl]]
+name = "specializeBehind_replay"
+file = "Trjitt/Ir/SlotSpecLogObs.lean"
+
+[[decl]]
+name = "specializeBehind_sound"
+file = "Trjitt/Ir/SlotSpecBehind.lean"
+
+[[decl]]
+name = "spent_back"
+file = "Trjitt/Backend/X64SpentRun.lean"
+contains = ["Back H m"]
+
+[[decl]]
+name = "stale_window"
+file = "Trjitt/Backend/SkewWindows.lean"
+
+[[decl]]
+name = "stitchSkew"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "stitchSkew_effect_conservation_sound"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "stitchSkew_observesWithin"
+file = "Trjitt/SkewSpan.lean"
+
+[[decl]]
+name = "structuredImp_arm64_machine_sound"
+file = "Trjitt/Frontend/StructuredImp.lean"
+
+[[decl]]
+name = "structuredImp_x64_machine_sound"
+file = "Trjitt/Frontend/StructuredImp.lean"
+contains = ["eval p (handler sys) fuel s = .stop c t"]
+
+[[decl]]
+name = "tableB_eq_linear"
+file = "Trjitt/Backend/RegionTableLinear.lean"
+
+[[decl]]
+name = "trigger"
+file = "Trjitt/Backend/SkewStore.lean"
+
+[[decl]]
+name = "unreadDataOk_stands_sound"
+file = "Trjitt/Decompile/EarlyKernelSound.lean"
+
+[[decl]]
+name = "VerifiedFrontend"
+file = "Trjitt/Frontend/VerifiedFrontend.lean"
+
+[[decl]]
+name = "verifiedTarget_whole_run"
+file = "Trjitt/Backend/VerifiedTarget.lean"
+
+[[decl]]
+name = "word_eq_fast"
+file = "Trjitt/Decompile/EarlyKernel.lean"
+
+[[decl]]
+name = "write64_eq"
+file = "Trjitt/FfiSlabModelSound.lean"
+
+[[source]]
+repo = "here"
+file = "evidence/passes.txt"
+match = ["images 451,798,424 -> 454,183,414 B (+0.53%); compile +9.01%", "images -158,185 B; guards -1,724; compile -0.060%", "images 453,800,494 -> 453,473,396 B (-327,098); compile +1.534%", "images -654,383 B; compile +0.954%"]
+text = ["Value numbering, constants, before Full | yes | +0.53% | +9.01%", "Base and offset folded, wired into Quick | yes | -158,185 | -0.060%", "Branches decided by known bits, after Quick | yes | -327,098 | +1.534%", "The same, after Full | yes | -654,383 | +0.954%"]
+
+[[source]]
+repo = "here"
+file = "evidence/passes.txt"
+match = ["on 30 of 73 programs", "guards +1.65 % (more in 19, fewer in 6), bytes under a guard +15.9 %, images +1.7 %"]
+text = ["by 1.65% on 30 programs and their size by 1.7%"]
+
+[[source]]
+repo = "here"
+file = "evidence/meter.txt"
+match = ["before: sub; jl 2.00 10.0 1.00", "the tree 0.89 3.85 0.23", "Images: 23.28 -> 15.18 bytes a position (-35 %; 145 programs)", "inside programs 1,354 -> 1,308 ms"]
+text = ["2.00 instructions, 10.0 bytes and 1.00 conditional branches", "spends 0.89 instructions, 3.85 bytes and 0.23 branches", "15.18 bytes for each position of a program where the images before took 23.28, on 145 programs", "fell from 1,354 to 1,308 ms"]
+
+[[source]]
+repo = "here"
+file = "evidence/meter.txt"
+match = ["Whole image bytes 877,951,544 734,037,596 924,883,364 723,200,356", "CU tests at labels 6,460,154 665,815 5,916,190 665,731", "Quick saves 143,913,948 B (16.39%). Full saves 201,683,008 B (21.81%)."]
+text = ["Image bytes, every head compares | 877,951,544 | 924,883,364", "Image bytes, with the plan | 734,037,596 | 723,200,356", "Comparisons, every head compares | 6,460,154 | 5,916,190", "Comparisons, with the plan | 665,815 | 665,731", "shrink by 16.39% and 21.81%"]
+
+[[source]]
+commit = "ce75e6a"
+still = {file = "Trjitt/Backend/X64Meter.lean", match = "def bound : Nat := 1024"}
+match = ["16,800 late-meter runs, none wrong, no host request behind the end of the units, at most 4,023 instructions run on (bound 65,936)"]
+text = ["in 16,800 runs that were given too few units none was wrong", "none retired more than 4,023 instructions there"]
+
+[[source]]
+repo = "here"
+file = "evidence/onestep.txt"
+rounded = ["1.04", "1.11"]
+match = ["Replay Full 36,474,808,056 -> 36,094,940,434 (379,867,622 fewer, 1.0415%)", "Replay Quick 36,659,944,816 -> 36,252,091,704 (407,853,112 fewer, 1.1125%)", "815 of 815", "totals 131,192 bytes", "297 of 297 targets with 44,970 direct call sites", "44,950 of them in Full", "All 483,455 invocations"]
+text = ["36,094,940,434 instructions with the one-step multiplication and 36,474,808,056 without", "36,252,091,704 and 36,659,944,816", "have 815 call sites", "takes 131,192 bytes", "297 functions pass both certificates", "44,950 of their 44,970 direct call sites", "All 483,455 divisions", "removes 1.04% of the instructions that Full retires and 1.11% of Quick's"]
+
+[[source]]
+repo = "here"
+file = "evidence/compile-cost.txt"
+rounded = ["2719.0", "2962.7", "376.4", "587.5", "24529", "7.2", "5.0"]
+match = ["without the callee-save analysis, the meter plan and full's pre-passes 233.3 473.3", "with them, at 56cb685 419.2 658.4", "at 4cb2a6b 270.0 505.2", "at the version described (round 4) 241.6 465 to 478", "ARM64 Quick 24,529.070173 0 2,718,988,419,516 376,423,233,196 -86.156% (7.223x)", "ARM64 Full 24,896.697603 2.168265 2,962,737,169,234 587,491,997,302 -80.171% (5.043x)", "776/776 ARM64 and 776/776 x86-64 native images matched the baseline SHA-256 and size", "The 388 ARM64 images of Quick are 877,951,544 bytes together"]
+text = ["from 233.3 to 419.2 billion", "brought it to 270.0", "that decode and lower to 241.6", "x86-64, before the two analyses | 233.3 | 473.3", "x86-64, with them | 419.2 | 658.4", "x86-64, after the rewrites | 241.6 | 465 to 478", "ARMv8-A, with the references | 2,719.0 | 2,962.7", "ARMv8-A, without them | 376.4 | 587.5", "24,529 GB of copies over the 388 programs", "the count is 7.2 times lower in Quick and 5.0 times in Full"]
+
+[[source]]
+repo = "here"
+file = "evidence/isa-audit.txt"
+match = ["PASS 99358 single steps (62 rejected encodings)"]
+text = ["99,358 single steps of these instructions", "62 of the 99,358 recorded steps"]
+
+[[source]]
+repo = "here"
+file = "evidence/ffi.txt"
+match = ["900,307 differential comparisons per configuration, 2,700,921 total"]
+text = ["compared with the Lean functions in 2,700,921 runs"]
+
+[[source]]
+repo = "here"
+file = "evidence/token-burn.txt"
+match = ["64 of 2,972 nonzero answers disagreed on CU", "1 151 163 fall back", "2 154 167 fall back", "3 157 171 fall back", "The function answered 149 for Burn and 160 for BurnChecked"]
+text = ["in 64 of 2,972 answers", "151, 154 and 157 units in the deployed program, and the function answered 149", "163, 167 and 171 against 160"]
+
+[[source]]
+repo = "here"
+file = "evidence/rv64.txt"
+match = ["63 in all"]
+text = ["63 instructions with a decoder proved to invert the encoder", "our model of 63 instructions"]
+
+[[source]]
+file = "Trjitt/Backend/RegionTableGrow.lean"
+match = ["def maxPermittedDataIncrease : Nat := 10240"]
+text = ["by up to 10,240 bytes"]
+
+[[source]]
+file = "Trjitt/Backend/X64Meter.lean"
+match = ["def bound : Nat := 1024"]
+text = ["more than 1,024 units"]
+
+[[source]]
+file = "Trjitt/Backend/X64FundedMulti3Core.lean"
+match = ["| .regs _ => 43", "| .ptr .. => 44", "| .spill => 47"]
+text = ["43, 44 or 47 units by its calling convention"]
+
+[[source]]
+file = "Trjitt/Decompile/ClmmBytecodeCert.lean"
+match = ["(hb : Budget s.st 2860)"]
+text = ["within 2,860 steps"]
+
+[[source]]
+file = "Trjitt/Backend/Rv64Target.lean"
+match = ["theorem trace_ok : checkRun 75 = true"]
+text = ["the 75 steps of one small loop", "for its 75 steps"]
+
+[[source]]
+file = "Trjitt/Decompile/Token2022AtaPaths.lean"
+match = ["1791 + (if srcImm then 120 else 0) + (if dstImm then 120 else 0)", "def ataSrcLen (srcImm : Bool) : Nat := if srcImm then 170 else 165", "(ataSrcLen srcImm).toUInt64 82 (ataDstLen dstImm).toUInt64"]
+text = ["1,791", "accounts of 165 or 170 bytes, with a mint of 82 bytes"]
+
+[[source]]
+file = "Trjitt/Decompile/Token2022Bank.lean"
+match = ["theorem checked_instr (c : Token2022Cert elf false)"]
+text = ["Token2022Bank.checked_instr"]
+
+[[count]]
+files = ["Trjitt/EnvAudit.lean"]
+what = "^    (?:c|priv) `"
+expect = 34
+text = ["one of 34 listed by name and symbol"]
+
+[[count]]
+files = ["Trjitt/EnvAudit.lean"]
+what = "^    priv .*raw"
+expect = 20
+text = ["20 that reach the\n  operating system and have no Lean body", "20\nthat reach the operating system"]
+
+[[count]]
+files = ["include/trjitt_early.h", "include/trjitt_token_kernel.h"]
+what = "^static inline"
+expect = 29
+text = ["29 functions"]
+
+[[derived]]
+expr = "34 - 20"
+format = "d"
+value = "14"
+text = ["the 13 above under 14 names"]
+
+[[derived]]
+expr = "131192 / 815"
+format = ".0f"
+value = "161"
+text = ["161 bytes for each call site"]
+
+[[derived]]
+expr = "1791 + 120"
+format = "d"
+value = "1911"
+text = ["1,791, 1,911 or"]
+
+[[derived]]
+expr = "1791 + 240"
+format = "d"
+value = "2031"
+text = ["1,791 to 2,031 units", "1,791, 1,911 or\n2,031 units"]
+
+[[derived]]
+expr = "149 - 131"
+format = "d"
+value = "18"
+text = ["by 2 to 18 units"]
+
+[[derived]]
+expr = "28 + 15 + 3 + 3 + 4 + 6 + 4"
+format = "d"
+value = "63"
+text = ["63 instructions"]
+
+[[macro]]
+name = "ReplayCommit"
+value = '''2838408'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| Hash trees of large accounts (2838408) | 5 | 2.45 s [2.36 – 2.51] | 2.35 s [2.32 – 2.43] |"]
+
+[[macro]]
+name = "ReplayRowOne"
+value = '''1 & 28.41 (28.20--28.63) & 13.28 (13.15--13.66), 2.1$\times$ & 11.92 (11.80--12.20), 2.4$\times$ & 10.42 (10.08--10.45), 2.7$\times$'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 1 | 28.41 s [28.20 – 28.63] | 13.28 s [13.15 – 13.66] · 2.1× | 11.92 s [11.80 – 12.20] · 2.4× | 10.42 s [10.08 – 10.45] · 2.7× |"]
+
+[[macro]]
+name = "ReplayRowFour"
+value = '''4 & 11.23 (11.19--11.28) & 5.04 (4.72--5.12), 2.2$\times$ & 3.70 (3.65--3.79), 3.0$\times$ & 3.14 (3.03--3.24), 3.6$\times$'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 4 | 11.23 s [11.19 – 11.28] | 5.04 s [4.72 – 5.12] · 2.2× | 3.70 s [3.65 – 3.79] · 3.0× | 3.14 s [3.03 – 3.24] · 3.6× |"]
+
+[[macro]]
+name = "ReplayRowEight"
+value = '''8 & 10.94 (10.87--10.98) & 4.31 (4.26--4.67), 2.5$\times$ & 3.38 (3.35--3.43), 3.2$\times$ & 2.35 (2.32--2.43), 4.7$\times$'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 8 | 10.94 s [10.87 – 10.98] | 4.31 s [4.26 – 4.67] · 2.5× | 3.38 s [3.35 – 3.43] · 3.2× | 2.35 s [2.32 – 2.43] · 4.7× |"]
+
+[[macro]]
+name = "ReplayUpstreamEight"
+value = '''10.94'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 8 | 10.94 s [10.87 – 10.98] | 4.31 s [4.26 – 4.67] · 2.5× | 3.38 s [3.35 – 3.43] · 3.2× | 2.35 s [2.32 – 2.43] · 4.7× |"]
+
+[[macro]]
+name = "ReplayFirstBootEight"
+value = '''4.31'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 8 | 10.94 s [10.87 – 10.98] | 4.31 s [4.26 – 4.67] · 2.5× | 3.38 s [3.35 – 3.43] · 3.2× | 2.35 s [2.32 – 2.43] · 4.7× |"]
+
+[[macro]]
+name = "ReplayFirstBootFactor"
+value = '''2.5'''
+status = "pending"
+remeasure = "follows from the row of eight tiles"
+expr = "ReplayUpstreamEight / ReplayFirstBootEight"
+format = ".1f"
+
+[[macro]]
+name = "ReplayTracesEight"
+value = '''2.35'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 8 | 10.94 s [10.87 – 10.98] | 4.31 s [4.26 – 4.67] · 2.5× | 3.38 s [3.35 – 3.43] · 3.2× | 2.35 s [2.32 – 2.43] · 4.7× |"]
+
+[[macro]]
+name = "ReplayTracesFactorEight"
+value = '''4.66'''
+status = "pending"
+remeasure = "follows from the row of eight tiles"
+expr = "ReplayUpstreamEight / ReplayTracesEight"
+format = ".2f"
+
+[[macro]]
+name = "ReplayTracesFactorOne"
+value = '''12.1'''
+status = "pending"
+remeasure = "upstream on one tile (first cell of \\ReplayRowOne) over \\ReplayTracesEight"
+expr = "28.41 / ReplayTracesEight"
+format = ".1f"
+
+[[macro]]
+name = "ReplayTps"
+value = '''58,300'''
+status = "pending"
+remeasure = "emberdancer: the 200-slot replay series of README.md (test_replay_multitile, 1, 4 and 8 tiles, 5 runs each); copy the rows of its table"
+repo = "emberdancer"
+file = "README.md"
+match = ["58,300 tx/s", "(67 ms p50/slot)", "(9.3 ms p50/slot)"]
+
+[[macro]]
+name = "ReplayChainFactor"
+value = '''34'''
+status = "pending"
+remeasure = "80.0 s of chain time over \\ReplayTracesEight"
+expr = "80.0 / ReplayTracesEight"
+format = ".0f"
+
+[[macro]]
+name = "VmRowQuick"
+value = '''\code{trjitt} Quick & 39.30 & 193.7 M & 0.11 M & 2.03$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| trjitt quick | 39.299 | 1.831 | 193,653,690 | 157,695,849 | 107,862 | 2.03× |"]
+rounded = ["39.30", "193.7", "0.11"]
+
+[[macro]]
+name = "VmRowFull"
+value = '''\code{trjitt} Full & 39.32 & 191.4 M & 0.11 M & 2.03$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| trjitt full | 39.318 | 1.832 | 191,446,317 | 157,642,982 | 107,824 | 2.03× |"]
+rounded = ["39.32", "191.4", "0.11"]
+
+[[macro]]
+name = "VmRowCompact"
+value = '''\code{trjitt} Compact & 44.22 & 256.3 M & 0.14 M & 1.80$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| trjitt compact | 44.221 | 2.061 | 256,300,242 | 177,303,640 | 135,971 | 1.80× |"]
+rounded = ["44.22", "256.3", "0.14"]
+
+[[macro]]
+name = "VmRowLazy"
+value = '''\code{trjitt} Lazy & 49.00 & 261.7 M & 0.16 M & 1.63$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| trjitt on the fly | 49.003 | 2.283 | 261,656,454 | 196,494,041 | 160,344 | 1.63× |"]
+rounded = ["49.00", "261.7", "0.16"]
+
+[[macro]]
+name = "VmRowAgave"
+value = '''Agave JIT & 79.70 & 783.3 M & 0.73 M & 1.00$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| Agave x86-64 JIT | 79.698 | 3.714 | 783,287,843 | 318,999,682 | 728,733 | 1.00× |"]
+rounded = ["79.70", "783.3", "0.73"]
+
+[[macro]]
+name = "VmRowFiredancer"
+value = '''Firedancer interpreter & 97.11 & 585.3 M & 4.67 M & 0.82$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| Firedancer C | 97.112 | 4.525 | 585,254,246 | 388,866,478 | 4,671,847 | 0.82× |"]
+rounded = ["97.11", "585.3", "4.67"]
+
+[[macro]]
+name = "VmRowLlvm"
+value = '''LLVM with profile & 38.05 & 184.7 M & 0.12 M & 2.09$\times$'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| LLVM, profiled | 38.050 | 1.773 | 184,720,891 | 152,748,373 | 123,825 | 2.09× |"]
+rounded = ["38.05", "184.7", "0.12"]
+
+[[macro]]
+name = "VmQuickFactor"
+value = '''2.03'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["| trjitt quick | 39.299 | 1.831 | 193,653,690 | 157,695,849 | 107,862 | 2.03× |"]
+rounded = ["39.30", "193.7", "0.11"]
+
+[[macro]]
+name = "VmQuickGap"
+value = '''4\%'''
+status = "pending"
+remeasure = "ms of Quick over ms of the LLVM row, less one, in percent, rounded up"
+expr = "-(-100 * (39.30 / 38.05 - 1) // 1)"
+format = ".0f"
+
+[[macro]]
+name = "VmCompileRatio"
+value = '''13 to 16'''
+status = "pending"
+remeasure = "trjitt: docs/mainnet-defi-5venue.md, the five-venue table (2,407 recorded invocations, one isolated core, 24 passes)"
+file = "docs/mainnet-defi-5venue.md"
+match = ["takes 13 to 16 times as long to do it"]
+
+[[macro]]
+name = "RaceRowAgave"
+value = '''Agave 4.5.1 & 7,456 & 6,330 & 5,210 & 62.9 & 29.9'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Agave 4.5.1 | 7,456 ms | 7,306 | 7,388–7,531 | 1.00× [1.00, 1.00] | 6,330 ms | 5,210 ms | 62.9 G | 29.9 G |"]
+
+[[macro]]
+name = "RaceRowTrjittAgave"
+value = '''\code{trjitt} in Agave & 4,751 & 3,644 & 2,633 & 39.4 & 19.0'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Agave + trjitt quick | 4,751 ms | 4,628 | 4,648–4,833 | 1.57× [1.56, 1.59] | 3,644 ms | 2,633 ms | 39.4 G | 19.0 G |"]
+
+[[macro]]
+name = "RaceRowFangAgave"
+value = '''Fang's compiler in Agave & 4,285 & 3,180 & 2,190 & 38.1 & 17.1'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Agave + Fang's compiler, host unchanged | 4,285 ms | 4,188 | 4,237–4,360 | 1.74× [1.73, 1.76] | 3,180 ms | 2,190 ms | 38.1 G | 17.1 G |"]
+
+[[macro]]
+name = "RaceRowTrjittPatched"
+value = '''\code{trjitt}, host patched & 4,547 & 3,415 & 2,502 & 38.9 & 18.2'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Agave + trjitt quick + host patch | 4,547 ms | 4,394 | 4,432–4,592 | 1.65× [1.63, 1.67] | 3,415 ms | 2,502 ms | 38.9 G | 18.2 G |"]
+
+[[macro]]
+name = "RaceRowFangPatched"
+value = '''Fang's compiler, host patched & 4,043 & 2,936 & 2,046 & 37.2 & 16.2'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Agave + Fang's compiler, as raced | 4,043 ms | 3,958 | 3,983–4,100 | 1.85× [1.83, 1.87] | 2,936 ms | 2,046 ms | 37.2 G | 16.2 G |"]
+
+[[macro]]
+name = "RaceRowEd"
+value = '''\code{emberdancer} & 1,813 & 1,633 & 1,382 & 11.4 & 7.2'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| emberdancer, no synthesized traces | 1,813 ms | 1,757 | 1,784–1,820 | 4.16× [4.11, 4.19] | 1,633 ms | 1,382 ms | 11.4 G | 7.2 G |"]
+
+[[macro]]
+name = "RaceRowFang"
+value = '''Fang & 1,626 & 1,364 & 978 & 10.7 & 6.5'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Fang, as raced | 1,626 ms | 1,557 | 1,590–1,651 | 4.61× [4.57, 4.66] | 1,364 ms | 978 ms | 10.7 G | 6.5 G |"]
+
+[[macro]]
+name = "RaceRowEdWarm"
+value = '''\code{emberdancer}, window replayed once before & 1,651 & 1,477 & 1,223 & 10.7 & 6.5'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| emberdancer, window replayed once before | 1,651 ms | 1,643 | 1,645–1,686 | 1.02× [1.00, 1.04] | 1,477 ms | 1,223 ms | 10.7 G | 6.5 G |", "| Fang, as raced | 1,706 ms |"]
+
+[[macro]]
+name = "RaceRowEdFirst"
+value = '''\code{emberdancer}, first replay & 1,760 & 1,595 & 1,290 & 11.2 & 6.8'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| emberdancer, first replay of the window | 1,760 ms | 1,727 | 1,745–1,796 | 0.96× [0.81, 0.98] | 1,595 ms | 1,290 ms | 11.2 G | 6.8 G |"]
+
+[[macro]]
+name = "RaceRowFangLast"
+value = '''Fang & 1,706 & 1,435 & 1,030 & 10.7 & 6.6'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| Fang, as raced | 1,706 ms | 1,658 | 1,691–1,713 | 1.00× | 1,435 ms | 1,030 ms | 10.7 G | 6.6 G |"]
+
+[[macro]]
+name = "RaceFangInAgave"
+value = '''11\%'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["runs the transactions 1.10 times as fast as emberdancer", "In the first race that was 1.29", "by 11% with the host changes that each brings and by 11% with none"]
+
+[[macro]]
+name = "RaceEdWarm"
+value = '''1,651'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| emberdancer, window replayed once before | 1,651 ms | 1,643 | 1,645–1,686 | 1.02× [1.00, 1.04] | 1,477 ms | 1,223 ms | 10.7 G | 6.5 G |", "| Fang, as raced | 1,706 ms |"]
+
+[[macro]]
+name = "RaceFangWarm"
+value = '''1,706'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["| emberdancer, window replayed once before | 1,651 ms | 1,643 | 1,645–1,686 | 1.02× [1.00, 1.04] | 1,477 ms | 1,223 ms | 10.7 G | 6.5 G |", "| Fang, as raced | 1,706 ms |"]
+
+[[macro]]
+name = "RaceFangFirst"
+value = '''1.04'''
+status = "pending"
+remeasure = "trjitt: docs/running-block-race.md, the race over 128 blocks on one isolated core, medians of 10 rounds"
+file = "docs/running-block-race.md"
+match = ["emberdancer was faster in 8 of 10 rounds, by 2%", "Fang is 1.04 times as fast and won every round", "1.19 times as fast", "(174 ms against 271)", "(254 against 405)"]
+
+[[macro]]
+name = "PoolRowUpstream"
+value = '''Upstream, in order & 1 & 4,870 & 1.0$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 4,870 swaps/s | 205 µs [203 – 210] | 1.0×", "| 23,400 swaps/s | 42.8 µs [41.2 – 45.6] | 4.8× |", "| 1 | 143,000 swaps/s | 7.0 µs [6.6 – 7.1] | 29× |", "| 8 | 282,000 swaps/s | 3.5 µs [3.5 – 3.6] | 58× |"]
+
+[[macro]]
+name = "PoolRowNative"
+value = '''Native code, in order & 1 & 23,400 & 4.8$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 4,870 swaps/s | 205 µs [203 – 210] | 1.0×", "| 23,400 swaps/s | 42.8 µs [41.2 – 45.6] | 4.8× |", "| 1 | 143,000 swaps/s | 7.0 µs [6.6 – 7.1] | 29× |", "| 8 | 282,000 swaps/s | 3.5 µs [3.5 – 3.6] | 58× |"]
+
+[[macro]]
+name = "PoolRowSplitOne"
+value = '''Split execution & 1 & 143,000 & 29$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 4,870 swaps/s | 205 µs [203 – 210] | 1.0×", "| 23,400 swaps/s | 42.8 µs [41.2 – 45.6] | 4.8× |", "| 1 | 143,000 swaps/s | 7.0 µs [6.6 – 7.1] | 29× |", "| 8 | 282,000 swaps/s | 3.5 µs [3.5 – 3.6] | 58× |"]
+
+[[macro]]
+name = "PoolRowSplitEight"
+value = '''Split execution & 8 & 282,000 & 58$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 4,870 swaps/s | 205 µs [203 – 210] | 1.0×", "| 23,400 swaps/s | 42.8 µs [41.2 – 45.6] | 4.8× |", "| 1 | 143,000 swaps/s | 7.0 µs [6.6 – 7.1] | 29× |", "| 8 | 282,000 swaps/s | 3.5 µs [3.5 – 3.6] | 58× |"]
+
+[[macro]]
+name = "PoolRowNone"
+value = '''none & 39.7 & 38.7 & 23.1$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "here"
+file = "evidence/attackers.txt"
+match = ["none 39.7 ms, 22.7x 38.7 ms, 23.1x", "10% 91.5 ms, 9.6x 80.0 ms, 11.0x", "50% 343.7 ms, 2.3x 174.8 ms, 4.5x", "16,384 PumpSwap swaps", "three isolated Zen 5 cores"]
+
+[[macro]]
+name = "PoolRowTenth"
+value = '''one in ten & 91.5 & 80.0 & 11.0$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "here"
+file = "evidence/attackers.txt"
+match = ["none 39.7 ms, 22.7x 38.7 ms, 23.1x", "10% 91.5 ms, 9.6x 80.0 ms, 11.0x", "50% 343.7 ms, 2.3x 174.8 ms, 4.5x", "16,384 PumpSwap swaps", "three isolated Zen 5 cores"]
+
+[[macro]]
+name = "PoolRowHalf"
+value = '''half & 343.7 & 174.8 & 4.5$\times$'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "here"
+file = "evidence/attackers.txt"
+match = ["none 39.7 ms, 22.7x 38.7 ms, 23.1x", "10% 91.5 ms, 9.6x 80.0 ms, 11.0x", "50% 343.7 ms, 2.3x 174.8 ms, 4.5x", "16,384 PumpSwap swaps", "three isolated Zen 5 cores"]
+
+[[macro]]
+name = "PoolUpstreamRate"
+value = '''4,870'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+repo = "emberdancer"
+file = "README.md"
+match = ["| 4,870 swaps/s | 205 µs [203 – 210] | 1.0×", "| 23,400 swaps/s | 42.8 µs [41.2 – 45.6] | 4.8× |", "| 1 | 143,000 swaps/s | 7.0 µs [6.6 – 7.1] | 29× |", "| 8 | 282,000 swaps/s | 3.5 µs [3.5 – 3.6] | 58× |"]
+
+[[macro]]
+name = "PoolHalfBefore"
+value = '''343.7'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+commit = "42cb29c"
+match = ["with half of them attacks 343.7 ms are now 174.8", "A class of fewer than eight now gets the three recordings that held most often"]
+
+[[macro]]
+name = "PoolHalfAfter"
+value = '''174.8'''
+status = "pending"
+remeasure = "emberdancer: README.md, the block harness on 16,384 swaps of one pool; and docs/paper/evidence/attackers.txt for the shares of attackers"
+commit = "42cb29c"
+match = ["with half of them attacks 343.7 ms are now 174.8", "A class of fewer than eight now gets the three recordings that held most often"]
+
+[[macro]]
+name = "AuditSentence"
+value = '''On the library of \code{4cb2a6b} it covered 122,353 theorems, 8,470 of them results, in 1,081 modules, and found no foreign axiom, no premises that contradict each other, one conclusion that repeats a premise and 39 unused premises.'''
+status = "pending"
+remeasure = "trjitt: scripts/check_no_sins.py --env on a complete build of the described version; its last line"
+repo = "here"
+file = "evidence/audit.txt"
+match = ["Checked 184853 declarations across 1081 Trjitt modules: 122353 theorems (8470 results including 5836 AxiomGate theorems), 53002 safe definitions, 0 P0, 40 warnings.", "the 39 unused premises are in 36 theorems"]
+
+[[decl]]
+name = "close_instr"
+file = "Trjitt/Decompile/TokenLifecycleBytecode.lean"
+contains = ["(S.1, closed S.2) :: (D.1, { D.2 with lamports := D.2.lamports + S.2.lamports })"]
+[[decl]]
+name = "sync_instr"
+file = "Trjitt/Decompile/TokenLifecycleBytecode.lean"
+[[decl]]
+name = "init_instr"
+file = "Trjitt/Decompile/TokenLifecycleBytecode.lean"
+
+[[decl]]
+name = "ldx_slot_linked_oracle"
+file = "Trjitt/Backend/SkewNative.lean"

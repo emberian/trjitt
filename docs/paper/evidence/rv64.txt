@@ -1,0 +1,4 @@
+The model of RV64IM in Trjitt/Backend/Rv64Isa.lean, 26 December 2026. Its instructions: 28 register operations, 15 with an
+immediate, 3 shifts by an immediate, 3 such shifts of words, 4 stores, 6 branches, and lui, auipc, jal and ecall: 63 in all.
+decode_encode proves the round trip for every operand of all 63 listed instructions. The encodings of 70 instructions were
+compared with Clang's assembler, 280 bytes, all equal. Nothing was executed on a processor or an emulator.

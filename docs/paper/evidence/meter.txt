@@ -1,0 +1,22 @@
+The unit meter that is tested off a spanning tree: counts of two prototypes. Neither is the version that the paper describes,
+and nothing here was measured on it.
+
+1. x86-64, a prototype of 24 December 2026 made by edits of the emitter before the proofs. Counted on the race window of the
+   block race, with exact counts of executed positions (175.6 M executed blocks); images of 145 programs (10.8 M positions);
+   timed on one isolated Zen 5 core at 4.0 GHz, three rounds in changing order.
+
+   a block                              instructions   bytes   conditional branches
+   before: sub; jl                              2.00    10.0                   1.00
+   the tree                                     0.89    3.85                   0.23
+
+   Images: 23.28 -> 15.18 bytes a position (-35 %; 145 programs).
+   Timed: inside programs 1,354 -> 1,308 ms (-3.4 %); single passes overlap, so the size is known to about a third.
+
+2. ARMv8-A, a prototype of the emitter that uses the plan, 26 December 2026, on the tree of 4cb2a6b. 388 mainnet programs,
+   both pipelines; counts of sites in the images, nothing was executed.
+
+   Quantity                 Quick stock   Quick with the plan    Full stock   Full with the plan
+   Whole image bytes        877,951,544           734,037,596   924,883,364          723,200,356
+   CU tests at labels         6,460,154               665,815     5,916,190              665,731
+
+   Quick saves 143,913,948 B (16.39%). Full saves 201,683,008 B (21.81%).

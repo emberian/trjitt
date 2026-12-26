@@ -9,6 +9,9 @@ quick
   block 0: 0..3 charge 3 slices 3
   block 1: 3..6 charge 3 slices 3
   block 2: 6..8 charge 2 slices 1
+  meter: phi 0 charge 0 test false
+  meter: phi 3 charge 6 test false
+  meter: phi 3 charge 5 test false
    0: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 3 1 96 0
    1: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 4 1 10360 0
    2: Trjitt.Ir.IrOpView.jcc64Reg (Trjitt.Sbpf.JmpCond.lt) 3 4 3
@@ -17,11 +20,14 @@ quick
    5: Trjitt.Ir.IrOpView.exit
    6: Trjitt.Ir.IrOpView.alu64Imm (Trjitt.Sbpf.AluOp.mov) 0 1
    7: Trjitt.Ir.IrOpView.exit
-  x64 bytes 5671  arm64 bytes 5272
+  x64 bytes 4096  arm64 bytes 5896
 full
   block 0: 0..3 charge 3 slices 3
   block 1: 3..6 charge 3 slices 3
   block 2: 6..8 charge 2 slices 1
+  meter: phi 0 charge 0 test false
+  meter: phi 3 charge 6 test false
+  meter: phi 3 charge 5 test false
    0: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 3 1 96 0
    1: Trjitt.Ir.IrOpView.fastWinLoad 0 (Trjitt.Sbpf.MemWidth.b8) 4 1 10360 0
    2: Trjitt.Ir.IrOpView.jcc64Reg (Trjitt.Sbpf.JmpCond.lt) 3 4 3
@@ -30,5 +36,5 @@ full
    5: Trjitt.Ir.IrOpView.exit
    6: Trjitt.Ir.IrOpView.alu64Imm (Trjitt.Sbpf.AluOp.mov) 0 1
    7: Trjitt.Ir.IrOpView.exit
-  x64 bytes 5671  arm64 bytes 5272
+  x64 bytes 4096  arm64 bytes 5896
 graph nodes 2 ops 5 code slots 25

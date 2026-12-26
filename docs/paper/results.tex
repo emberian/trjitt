@@ -1,0 +1,61 @@
+% Measured figures that a later series replaces. One macro on one line; claims.toml has a [[macro]] entry for each, with the
+% report it was read from and how to measure it again. A line that ends in "% pending" is a figure of an older version than the
+% one the paper describes; verify_paper_claims.py --final fails while one is left. When none is left, say \pendingresultsfalse.
+\newif\ifpendingresults \pendingresultstrue
+
+% Replay of 200 mainnet slots (Table "replay", abstract, Section "Evaluation").
+\newcommand{\ReplayCommit}{2838408} % pending
+\newcommand{\ReplayRowOne}{1 & 28.41 (28.20--28.63) & 13.28 (13.15--13.66), 2.1$\times$ & 11.92 (11.80--12.20), 2.4$\times$ & 10.42 (10.08--10.45), 2.7$\times$} % pending
+\newcommand{\ReplayRowFour}{4 & 11.23 (11.19--11.28) & 5.04 (4.72--5.12), 2.2$\times$ & 3.70 (3.65--3.79), 3.0$\times$ & 3.14 (3.03--3.24), 3.6$\times$} % pending
+\newcommand{\ReplayRowEight}{8 & 10.94 (10.87--10.98) & 4.31 (4.26--4.67), 2.5$\times$ & 3.38 (3.35--3.43), 3.2$\times$ & 2.35 (2.32--2.43), 4.7$\times$} % pending
+\newcommand{\ReplayUpstreamEight}{10.94} % pending
+\newcommand{\ReplayFirstBootEight}{4.31} % pending
+\newcommand{\ReplayFirstBootFactor}{2.5} % pending
+\newcommand{\ReplayTracesEight}{2.35} % pending
+\newcommand{\ReplayTracesFactorEight}{4.66} % pending
+\newcommand{\ReplayTracesFactorOne}{12.1} % pending
+\newcommand{\ReplayTps}{58,300} % pending
+\newcommand{\ReplayChainFactor}{34} % pending
+
+% Programs alone: recorded calls of five venues on one core (Table "vm").
+\newcommand{\VmRowQuick}{\code{trjitt} Quick & 39.30 & 193.7 M & 0.11 M & 2.03$\times$} % pending
+\newcommand{\VmRowFull}{\code{trjitt} Full & 39.32 & 191.4 M & 0.11 M & 2.03$\times$} % pending
+\newcommand{\VmRowCompact}{\code{trjitt} Compact & 44.22 & 256.3 M & 0.14 M & 1.80$\times$} % pending
+\newcommand{\VmRowLazy}{\code{trjitt} Lazy & 49.00 & 261.7 M & 0.16 M & 1.63$\times$} % pending
+\newcommand{\VmRowAgave}{Agave JIT & 79.70 & 783.3 M & 0.73 M & 1.00$\times$} % pending
+\newcommand{\VmRowFiredancer}{Firedancer interpreter & 97.11 & 585.3 M & 4.67 M & 0.82$\times$} % pending
+\newcommand{\VmRowLlvm}{LLVM with profile & 38.05 & 184.7 M & 0.12 M & 2.09$\times$} % pending
+\newcommand{\VmQuickFactor}{2.03} % pending
+\newcommand{\VmQuickGap}{4\%} % pending
+\newcommand{\VmCompileRatio}{13 to 16} % pending
+
+% The block race: 128 blocks on one core (Table "race" of the appendix, Section "Evaluation").
+\newcommand{\RaceRowAgave}{Agave 4.5.1 & 7,456 & 6,330 & 5,210 & 62.9 & 29.9} % pending
+\newcommand{\RaceRowTrjittAgave}{\code{trjitt} in Agave & 4,751 & 3,644 & 2,633 & 39.4 & 19.0} % pending
+\newcommand{\RaceRowFangAgave}{Fang's compiler in Agave & 4,285 & 3,180 & 2,190 & 38.1 & 17.1} % pending
+\newcommand{\RaceRowTrjittPatched}{\code{trjitt}, host patched & 4,547 & 3,415 & 2,502 & 38.9 & 18.2} % pending
+\newcommand{\RaceRowFangPatched}{Fang's compiler, host patched & 4,043 & 2,936 & 2,046 & 37.2 & 16.2} % pending
+\newcommand{\RaceRowEd}{\code{emberdancer} & 1,813 & 1,633 & 1,382 & 11.4 & 7.2} % pending
+\newcommand{\RaceRowFang}{Fang & 1,626 & 1,364 & 978 & 10.7 & 6.5} % pending
+\newcommand{\RaceRowEdWarm}{\code{emberdancer}, window replayed once before & 1,651 & 1,477 & 1,223 & 10.7 & 6.5} % pending
+\newcommand{\RaceRowEdFirst}{\code{emberdancer}, first replay & 1,760 & 1,595 & 1,290 & 11.2 & 6.8} % pending
+\newcommand{\RaceRowFangLast}{Fang & 1,706 & 1,435 & 1,030 & 10.7 & 6.6} % pending
+\newcommand{\RaceFangInAgave}{11\%} % pending
+\newcommand{\RaceEdWarm}{1,651} % pending
+\newcommand{\RaceFangWarm}{1,706} % pending
+\newcommand{\RaceFangFirst}{1.04} % pending
+
+% One contested pool (Table "pool").
+\newcommand{\PoolRowUpstream}{Upstream, in order & 1 & 4,870 & 1.0$\times$} % pending
+\newcommand{\PoolRowNative}{Native code, in order & 1 & 23,400 & 4.8$\times$} % pending
+\newcommand{\PoolRowSplitOne}{Split execution & 1 & 143,000 & 29$\times$} % pending
+\newcommand{\PoolRowSplitEight}{Split execution & 8 & 282,000 & 58$\times$} % pending
+\newcommand{\PoolRowNone}{none & 39.7 & 38.7 & 23.1$\times$} % pending
+\newcommand{\PoolRowTenth}{one in ten & 91.5 & 80.0 & 11.0$\times$} % pending
+\newcommand{\PoolRowHalf}{half & 343.7 & 174.8 & 4.5$\times$} % pending
+\newcommand{\PoolUpstreamRate}{4,870} % pending
+\newcommand{\PoolHalfBefore}{343.7} % pending
+\newcommand{\PoolHalfAfter}{174.8} % pending
+
+% The audit tool's counts (Section "Formal results", binding).
+\newcommand{\AuditSentence}{On the library of \code{4cb2a6b} it covered 122,353 theorems, 8,470 of them results, in 1,081 modules, and found no foreign axiom, no premises that contradict each other, one conclusion that repeats a premise and 39 unused premises.} % pending

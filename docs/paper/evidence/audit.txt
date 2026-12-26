@@ -3,3 +3,10 @@ with README.md, main.tex and appendix.tex beside it. The 36 findings called P0 m
 "The audit", explains them. The two warnings are unused premises of hashTo_spec and loop_sound.
 
 Checked 154093 declarations across 994 Trjitt modules: 101885 theorems (2639 of them results whose premises were checked), 44087 safe definitions, 36 P0, 2 warnings.
+
+Trjitt/EnvAudit.lean as of the version described, run on the compiled library of 4cb2a6b (a complete build) on 26 December 2026.
+That tree had one foreign function more than the 34 of the version described: a read of a word of an array, since replaced by a
+Lean function. The one repeated conclusion is cu_block_exit_zero_rem; the 39 unused premises are in 36 theorems.
+
+35 @[extern], 0 user @[implemented_by] (252 Lean-generated ctorIdx mappings listed separately in --json), 128 proved @[csimp] rewrites.
+Checked 184853 declarations across 1081 Trjitt modules: 122353 theorems (8470 results including 5836 AxiomGate theorems), 53002 safe definitions, 0 P0, 40 warnings.

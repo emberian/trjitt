@@ -12,11 +12,12 @@
 \node[lbl,anchor=east] at (3.85,-2.60) {refuse};
 % (b) native code
 \node[hd] at (4.35,0.45) {(b) Native code};
-\node[bx,anchor=north west,text width=3.35cm] (b0) at (4.45,0.12) {charge 3; check the span\\of both loads once; load;\\compare};
-\node[bx,anchor=north west,text width=3.35cm] (b1) at (4.45,-1.30) {charge 3; subtract; store:\\a shared account is first\\made private by the host};
-\node[bx,anchor=north west,text width=3.35cm] (b2) at (4.45,-2.62) {charge 2; result 1};
+\node[bx,anchor=north west,text width=3.35cm] (b0) at (4.45,0.12) {check the span of both\\loads once; load; compare};
+\node[bx,anchor=north west,text width=3.35cm] (b1) at (4.45,-1.00) {subtract; store: a shared\\account is first made\\private by the host};
+\node[bx,anchor=north west,text width=3.35cm] (b2) at (4.45,-2.30) {result 1};
 \draw[->] (b0) -- (b1);
-\draw[->] (b0.east) -- (8.25,-0.40) -- (8.25,-2.80) -- (b2.east);
+\draw[->] (b0.east) -- (8.25,-0.25) -- (8.25,-2.48) -- (b2.east);
+\node[nt] at (4.40,-3.10) {meter $=$ units $+\,\varphi$; $\varphi = 0$ at the entry\\and at both exits, where it is compared};
 % (c) trace
 \node[hd] at (8.75,0.45) {(c) Trace of a payment};
 \node[bx,anchor=north west,text width=3.15cm] (t0) at (8.85,0.12) {guard: amount $\le$ balance};

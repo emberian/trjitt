@@ -1,6 +1,7 @@
 % Trjitt and Emberdancer. Build: pdflatex main; bibtex main; pdflatex main; pdflatex main
 % verify_paper_claims.py checks this file and appendix.tex against claims.toml and the repositories.
 % generated_theorems.tex is written by ExtractTheorems.lean from the compiled library.
+% results.tex holds every measured figure that a later measurement may replace; claims.toml lists each ([[macro]]).
 \documentclass[10pt,twocolumn,letterpaper]{article}
 \usepackage[top=0.95in,bottom=1.0in,left=0.82in,right=0.82in,columnsep=0.3in]{geometry}
 \usepackage[T1]{fontenc}
@@ -61,6 +62,7 @@
 \newenvironment{leanbox}{\par\smallskip\begingroup\fontsize{6.6}{8}\selectfont\ttfamily\raggedright
   \setlength{\parindent}{0pt}\leftskip=0pt\relax}{\par\endgroup\smallskip}
 \input{generated_theorems}
+\input{results}
 \lstset{basicstyle=\scriptsize\ttfamily,columns=fullflexible,keepspaces=true,frame=leftline,framerule=0.5pt,xleftmargin=6pt,
   framesep=5pt,aboveskip=0.7ex,belowskip=0.7ex,showstringspaces=false,inputencoding=utf8,extendedchars=true,
   literate={→}{{$\to$}}2 {∀}{{$\forall$}}1 {≤}{{$\le$}}1 {…}{{\ldots}}2 {┐}{{\,\}}}1 {┘}{{\,\}}}1 {Δ}{{$\Delta$}}1 {τ}{{$\tau$}}1}
@@ -77,67 +79,88 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small 23 December 2026\par}
+{\small 26 December 2026\par}
 \vspace{0.2ex}
 {\small \url{https://github.com/emberian/trjitt} \quad$\cdot$\quad \url{https://github.com/emberian/emberdancer}\par}
 \end{center}
 \vspace{0.6ex}
 {\small\noindent\textbf{Abstract.}\quad
-Validators of the Solana blockchain must execute the same programs to the same bits, metered cost included, so a compiler
-error in one of them separates it from the network. We present Trjitt, an optimizing just-in-time compiler from sBPF
-bytecode to x86-64 and ARMv8-A written in Lean~4, and Emberdancer, a fork of the Firedancer validator that runs it inside
-the validator's sandbox. We prove in Lean, on published models of the two processors, one of which we had to extend, that every
-image returned by the compiler's two optimizing modes ends as the reference interpreter does, with the same exit code, remaining
-compute units, halt position and result, for every program that the bytecode verifier accepts, if the host around it keeps a stated
-contract. The proofs
-exposed ten defects in shipped code generation. We then compile recorded transactions, with their calls between programs,
-into code that serves later transactions of any user, each recording accepted by a proved checker, and we prove that token
-transfers executed without the virtual machine agree with the deployed bytecode. Emberdancer replays 200 consecutive mainnet
-slots on eight execution processes in 4.31~s with nothing compiled beforehand and in 3.38~s from stored code, against 10.94~s for
-unmodified Firedancer, and reproduces every signed bank hash.\par}
+A compiler for metered bytecode has to show what the reference interpreter shows wherever a run is observed, at each
+system call and each exit, with the same remaining cost; on the Solana blockchain validators compare the result to the bit.
+We present Trjitt, an optimizing just-in-time compiler for Solana's sBPF bytecode written in Lean~4, and Emberdancer, a
+fork of the Firedancer validator that runs it. Correctness is organized by Rideau's skew implementations: the machine may
+be ahead of the interpreter by a bounded amount that no observer sees, and is exact where it is observed. We prove in Lean,
+on published models of x86-64 and ARMv8-A, that every image returned by the compiler's two optimizing modes ends as the
+interpreter does for every program that the bytecode verifier accepts, if the host keeps a stated contract; on x86-64 the image charges
+its cost meter only off a spanning tree of the control-flow graph. The same definition carries code
+synthesized from recorded transactions and transactions executed before their turn, and we state how far each
+machine-checked proof reaches. The proofs exposed ten defects in shipped code generation. Emberdancer replays 200
+consecutive mainnet slots on eight execution processes in \ReplayFirstBootEight~s with nothing compiled beforehand, against
+\ReplayUpstreamEight~s for unmodified Firedancer, and reproduces every signed bank hash.\par}
 \vspace{2.5ex}
 }]
 
 \section{Introduction}\label{intro}
 
-A Solana validator executes every transaction of every block and, after each slot of 400~ms, compares a hash of the
-resulting state with the rest of the network. The programs that transactions call are stored on the chain as sBPF, a dialect
-of eBPF, and are supplied by strangers, as are their inputs. A validator that computes another hash than the others has left
-the chain. If its compiler turns one program into machine code that differs from the bytecode in one byte of an account, or
-in one unit of the metered cost, that is a consensus failure; and since compiled code shares an address space with the
-validator, it can be worse.
+A program for a metered virtual machine is defined by an interpreter that can be stopped after any instruction. The
+interpreter charges a unit of cost before each instruction and checks each access against the memory the program may touch.
+When it halts, by a fault, at the end of its budget or at a call to its host, what it has done is on view: the units left,
+the position, the bytes written. A compiler for such a machine is correct if native code shows the same wherever somebody
+looks. On the Solana blockchain this is a rule of consensus. A validator executes every transaction of every block and,
+after each slot of 400~ms, compares a hash of the resulting state with the rest of the network. The programs that
+transactions call are stored on the chain as sBPF, a dialect of eBPF, and are supplied by strangers, as are their inputs. A
+validator whose compiler differs from the interpreter in one byte of an account, or in one unit of the metered cost, has
+left the chain; and since compiled code shares an address space with the validator, it can be worse.
+
+The direct way to meet the rule is to keep the native machine, wherever it could be stopped, in a state that is a state of
+the interpreter: the meter compared at the head of every block, every access checked where it is made, every account that
+a transaction names locked against all others, a copy taken before any step that may have to be undone. We call such an
+implementation \emph{straight}. Its proof is a simulation relation that holds at every block boundary, and its cost is paid
+at every block boundary, where nobody looks.
+
+A \emph{skew implementation}, in the sense of Rideau~\cite{towers}, asks for agreement only at the points where the machine
+is observed. Between them the machine may be ahead of the interpreter, or behind in its bookkeeping, by an amount that is
+bounded and that no observer sees, and from wherever it is stopped it must be able to go on to a point of observation by
+itself. This paper derives a compiler and an execution engine from that definition and proves them in Lean~4.
 
 Figure~\ref{fig:example} shows the program that we follow through the paper. Its input holds the balance of a pool, which is
 the data of an account, and an amount, which is part of the instruction. It pays out the amount if the balance covers it, for
-6 compute units, and refuses otherwise, for 5. We ask how to run such a program much faster than it is interpreted, how to
-run thousands of them that name the same pool, and how to know that every bit of the outcome is what the interpreter gives.
+6 compute units, and refuses otherwise, for 5. Given 4 units, the interpreter stops in front of the store, with the balance
+unchanged. The x86-64 image of Section~\ref{sec:meter} does not compare its meter in every block. It may subtract, and
+store if the account is already its own to write, before a comparison finds the meter negative and it reports that the
+units have run out, with none left. Its caller reads the exit code and the units,
+and they are the interpreter's. It is told no position, and the runtime discards what a failed transaction wrote. The image
+has run past the interpreter, and nobody can tell.
 
 \begin{figure*}[t]
 \centering
 \input{figures/withdraw}
 \caption{The running example, a program that pays an amount out of a pool. (a)~The bytecode. The account has 8 bytes of data
-and starts the input, so its balance is at offset 96 and the amount at offset 10,360. (b)~The three blocks that the compiler
-plans, each paid for at its head. (c)~One recorded payment as code of its own. (d)~Three payments from one pool $b$: only the
-comparison and the subtraction have to run in order.}\label{fig:example}
+and starts the input, so its balance is at offset 96 and the amount at offset 10,360. (b)~Its three blocks in native code;
+the meter register holds the units plus a constant $\varphi$ of the place. (c)~One recorded payment as
+code of its own. (d)~Three payments from one pool $b$: only the comparison and the subtraction have to run in
+order.}\label{fig:example}
 \end{figure*}
 
-Two properties are required.
+Two properties are required of the whole system.
 \begin{itemize}
-\item \emph{Exactness.} For every program the bytecode verifier accepts and every input, native execution ends as the
-  reference interpreter does: the same exit code, remaining units, halt position and result, and the same bytes in every
-  account.
+\item \emph{Exactness.} For every program the bytecode verifier accepts and every input, native execution shows at every
+  point of observation what the reference interpreter shows there: at a system call the whole state of the guest, at an exit
+  the exit code and the remaining units, and after success the result and the bytes of every account.
 \item \emph{Throughput under dependence.} A validator that has fallen behind has to replay blocks at a multiple of the
   chain's rate. Transactions that lock the same account run one after the other, in chains of some 170
   transactions per slot, so replay speeds up only if the programs on these chains run faster or the chains get shorter.
 \end{itemize}
 
-The requirements conflict. The compiler that ships with Agave translates one instruction at a time and is tested, not
-proved; it retires 783 million instructions on a set of mainnet calls for which ours needs 191 million. A faster compiler
-does more, and has more to get wrong. We resolve this by making the compiler itself the object of the proof.
-Section~\ref{sec:criterion} fixes what has to be preserved. Section~\ref{sec:compiler} derives the compiler from it:
-\code{trjitt} is a Lean program, Lean compiles it to C, and the theorems are about that same Lean program and the bytes it
-emits. Where proving a producer is out of reach, as for a recorder of transactions written in C, a small checker is proved
-instead and judges each product; Sections~\ref{sec:traces} and~\ref{sec:split} build on this to shorten the chains.
+The requirements conflict, since a faster compiler does more and has more to get wrong. We resolve this by making the
+compiler itself the object of the proof: \code{trjitt} is a Lean program, Lean compiles it to C, and the theorems are about
+that same Lean program and the bytes it emits. Section~\ref{sec:criterion} fixes the points of observation and what is seen
+at each. Section~\ref{sec:skew} states the definition and its laws of composition. Section~\ref{sec:compiler} derives the
+compiler from it: a meter that is charged only off a spanning tree of the control-flow graph, memory checks that cover spans
+of accesses, library functions executed in one step, three machines and two source languages behind one interface.
+Sections~\ref{sec:traces} and~\ref{sec:split} apply the same definition above the compiler, to code that implements only
+part of a program and hands the rest over, and to transactions executed out of their order. Where proving a producer is out
+of reach, as for a recorder of transactions written in C, a small checker is proved instead and judges each product.
 Section~\ref{sec:validator} fits the result into a validator whose execution processes may neither create executable memory
 nor open files. Section~\ref{sec:proved} states every formal result with its assumptions and what it does not cover,
 Section~\ref{sec:defects} reports the defects that the proofs found, and Section~\ref{sec:eval} the measured cost.
@@ -169,7 +192,7 @@ state holds eleven 64-bit registers, the program counter, the \emph{meter} of co
 and the last fault. \code{stepInsn} maps a state to the next one or to a halt with one of eight exit codes, and \code{runFuel}
 iterates it, with a bound on the number of steps that Lean needs for termination.
 
-The order of the checks within a step is observable, because validators must agree on it. The meter is compared first: with no
+The order of the checks within a step is defined, because validators must agree on it. The meter is compared first: with no
 units left the program halts at the instruction it could not pay for. Then the instruction is charged, and then executed, so a
 load that faults has been paid for. In the example with a balance of 1,000, an amount of 300 and a budget of 4 units the
 program halts at position~4, out of units, with the balance unchanged; with 5 units it halts at position~5 and the balance is
@@ -181,12 +204,119 @@ copied on write: a transaction that locks an account for writing gets the shared
 copy at another host address. The guest cannot observe this. Native code can, because it reaches guest memory through host
 pointers, and a pointer that was valid before a store may be stale after it.
 
+\subsection{Points of observation}\label{sec:observed}
+
+\begin{table}[t]
+\caption{What the caller of a program, or the host that answers it, sees of a run. The correctness criterion asks for these
+and for nothing else.}\label{tab:observed}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}l>{\RR}X@{}}
+\toprule
+Where the run stands & What is seen \\
+\midrule
+System call & registers, memory and units, all of which the handler may read and change \\
+Exit with success & exit code, units, position, result, the bytes of every region and account, return data \\
+Fault & exit code, units, position \\
+End of the units & exit code and the units, which are 0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The interpreter can be stopped anywhere, but a host does not stop it anywhere. It sees a run where the run hands control
+back (Table~\ref{tab:observed}). A system call is answered by a handler that is an arbitrary function of the guest's state,
+so everything must be exact there. A transaction that succeeds has its accounts written back, so after success every byte
+counts. A transaction that fails has its writes discarded by the runtime, so of a failed run the exit code and the units
+are what remains. The position of a halt is reported for diagnosis and is kept where it costs nothing. At the end of the
+units it would cost a comparison in every block, and it is given up there: \decl{Reads} states the position only for an exit
+that is not out of units.
+
 \subsection{Criterion}
 
-A native run is correct if it returns to its caller with the calling convention respected and with the exit code, units,
-position and, on success, result and final memory that \code{runFuel} gives from the same start. The criterion constrains
-nothing in between. That freedom is what the compiler uses, and each use of it has to be paid for at the points where a run
-can halt.
+A native run is correct if it returns to its caller with the calling convention respected and with what
+Table~\ref{tab:observed} lists equal to what \code{runFuel} gives from the same start, and if every system call on the way
+was made in the state in which the interpreter makes it. The criterion constrains nothing in between. That freedom is what the compiler uses, and each use of it has to be paid for at the points of observation. The results
+of Section~\ref{sec:proved} state the return; that the calls on the way were the interpreter's is used inside the
+simulation and is not among their conclusions.
+
+\section{Skew implementations}\label{sec:skew}
+
+\subsection{Definition}
+
+A \emph{computation} consists of states and, for each pair of states, the runs from one to the other; runs compose, and a
+state has an empty run. Two runs between the same states may differ in what they cost or did, which an \emph{effect}
+records: a map from runs to a set with an operation and a unit, which takes composition to the operation. The reference interpreter is a
+computation $A$ whose runs are sequences of steps, and a processor that executes an image is another, $C$.
+
+A straight implementation of $A$ by $C$ is a relation between their states, kept by every step, or by every block of steps.
+A skew implementation~\cite{towers} replaces the relation by a third computation $B$, the \emph{bridge}, with a map
+$u$ of states and runs to $A$ and a map $d$ to $C$, and it names two kinds of points of $B$: \emph{realization points},
+at which a run of $C$ may be started, and \emph{observation points}, at which one may say what it has done. No point has to
+be both. The implementation \emph{observes} under a test $S$ on runs of $C$ if
+\begin{align*}
+&\forall r\ \ \forall f\colon d(r)\to z\\
+&\quad \exists o\ \ \exists g\colon r\to o\ \ \exists k\colon z\to d(o)\quad S(k)\ \wedge\ d(g) = f\,;k ,
+\end{align*}
+where $r$ ranges over realization points, $o$ over observation points, $f$ and $k$ are runs of $C$ and $g$ is a run of the
+bridge. In words: wherever $C$ has got to, it can go on by a run $k$ that passes the test to a point where the bridge
+accounts for everything since the start, and $u(g)$ is then the run of $A$ that was implemented. The test says what the way
+back may be. It may ask that $k$ has no effect that an observer sees, and that its cost stays under one bound $K$ for all
+runs, in which case the implementation observes \emph{within}~$K$. The dual property, \emph{realizes}, exchanges $A$ and
+$C$ and observation with realization: after any run of $A$ from an observation point, $A$ can go on to a point from which
+$C$ may be started again. A straight implementation is the case in which every point of the bridge is of both kinds and
+$k$ is empty.
+
+In the example the realization point is the entry of the image and the observation points are its returns to the caller. A
+run $f$ that the processor has made into the middle of the second block, with a meter that no longer covers the store, is
+continued by $k$ to the exit and out through the test that finds the meter negative. $k$ makes no system call, so it has no
+effect that a host sees, and the bridge's account of $f\,;k$ is the interpreter's run to its halt at position~4.
+
+\subsection{Laws of composition}\label{sec:laws}
+
+\decl{Skew} and the properties above are definitions of the Lean library, taken from the part of Rideau's theory that needs
+no homotopy: states are types, runs between two states are types, and laws are equations. Four laws carry the rest of the
+paper.
+
+\para{Layers.} Let $U$ implement $A$ by $M$ and $L$ implement $M$ by $C$. A state of the composite is a state of each
+bridge together with a state of $M$ that lies ahead of both of their accounts of $M$, with the two runs that lead there. So
+neither layer has to stand where the other does. If both observe, the composite observes, and its bound is the bound of the
+lower layer: what the upper layer still owes stays in $M$, as slack (\decl{compose\_observes},
+\decl{compose\_observesWithin}; \decl{compose\_realizes} for the dual). A pass of the optimizer, the plan of the meter and a
+backend can each be ahead in a way of their own.
+
+\para{Handover.} Let $F$ and $G$ both implement $A$, by $C_1$ and $C_2$, where $F$ may cover only part of the runs of $A$.
+A \emph{handover} names crossings from observation points of $F$ to realization points of $G$. In the stitched
+implementation a run starts in either, crosses at most once, and never returns (\decl{stitchSkew}). It observes within the
+larger of the two bounds (\decl{stitchSkew\_observesWithin}), and the effect of a run that crossed is the effect of its part
+in $F$ followed by that of its part in $G$: nothing that $F$ did is lost or done twice
+(\decl{stitchSkew\_effect\_conservation\_sound}). This is how fast code that knows only the common case gives way to code
+that knows every case.
+
+\para{Components side by side.} A family of implementations forms one implementation of the product, in which each
+component may be at another distance from its next observation point (\decl{parallelSkew}). Observing one component flushes that component and leaves the others where they are (\decl{selectiveObserve}).
+
+\para{Machines that meet.} Let two deterministic machines be given with a relation \emph{met} between their states and a
+smaller one, \emph{look}, such that from states that have met, the second machine has stopped or the two meet again at a
+place to look after at least one and at most $K$ of its steps. Then they form a skew implementation that observes within
+$K$ steps (\decl{Meets.observes}). A simulation by blocks has this shape, with $K$ the length of the longest block; the instances in the library are for
+windows of transactions.
+
+\subsection{What may not be skipped}\label{sec:residual}
+
+Running ahead is harmless only where every continuation that may still be asked for has a common future with what was
+already run. \decl{simulate\_after\_silent\_slack} states the condition: an advance that no observer sees preserves the
+effects of every later request, if each request has a \emph{residual}, a run that completes it from where the advance has
+got to. \decl{no\_simulation} is the counterexample on a machine that reads one input bit: going past the read before the
+bit is known commits to a branch, and the other request has no residual. This is why system calls are observation points
+and not places to run through, and why code that is specialized to data it has not read carries guards
+(Section~\ref{sec:traces}).
+
+The laws are theorems about the definition. The results on images (Section~\ref{sec:proved}) are stated on the machine
+models without it: they say that from the entry of an image a run exists to a clean return at which the caller reads the
+interpreter's outcome, which is the existence of the run that \emph{observes} asks for, from one realization point. The Lean structure itself is
+instantiated, with the laws of handover and of layers, for two models over the intermediate form: one of a meter that is
+paid in advance (\decl{chord\_syscall\_yieldObsEq\_sound}) and one of check elision along dominators
+(\decl{skewElide\_target\_sound}). Neither model is what an emitter writes today; Sections~\ref{sec:meter}
+and~\ref{sec:windows} say what the emitters do.
 
 \section{The compiler}\label{sec:compiler}
 
@@ -197,40 +327,18 @@ can halt.
 Dashed: trusted.}\label{fig:pipeline}
 \end{figure}
 
-\subsection{Metering by blocks}\label{sec:blocks}
+\subsection{Three interfaces}\label{sec:interfaces}
 
-An interpreter compares the meter before every instruction. The cost of a straight run of instructions is known in advance, so
-native code can compare once per block and charge the whole block at its head. The example becomes three blocks charged 3, 3 and
-2 units. Exactness then forces three additions. If the units do not cover a block, a \emph{cold path} gives the charge back and
-runs the block one instruction at a time until the units are spent; this is what stops the example at position~4. If an
-operation faults in the middle, a stub refunds what the rest of the block would have cost. And if the two sides of a
-conditional move cost different amounts, each side is charged what the guest would have paid.
+The compiler is three interfaces and what stands behind them (Figure~\ref{fig:pipeline}). All three speak of one
+intermediate form, a program with one 16-byte record for each position of the source. An optimized operation stands where
+the first instruction it replaces stood, and for bytecode the original text stays beside it. Positions are thus always the
+source's, which is what a halt has to report, and an indirect call that lands in the middle of a block finds the original
+instructions there.
 
-\subsection{Memory checks over spans}\label{sec:windows}
-
-An account is a region of its own, so every access needs a search for its region, and this search is the largest cost of a
-simple compiler. Accesses that use one base register with constant offsets usually go to the same region, because they are
-fields of one structure. A \emph{window} is a register that holds the host address of a guest base after one check that covers
-a whole span; accesses through it are single instructions. In the example one window serves both loads if account and
-instruction data lie in one region. If they do not, the check misses, and a small interpreter for single operations that all
-blocks share executes the accesses.
-
-A window is a host pointer, so a store that makes an account private invalidates it. The compiler therefore ends the group of
-accesses that share a check before any store that does not itself go through a checked window, and clears the windows after a
-store that called the host. The search behind a check first tries a guess: the structure that the host passes to compiled code
-ends in a table of 512 guesses, and for an address the entry for its 8~KiB page says which region to try. The guess is compared
-with the bounds of that region before it is used, so any content of the table is safe.
-
-Accesses to the current stack frame need no check at all in bytecode versions 0 and 3, where a call moves the frame pointer
-\code{r10} by one frame and nothing else writes it. \decl{frameAccess\_in\_stack} shows that \code{r10} is then a function of
-the call depth, so such an access lies inside the stack.
-
-\subsection{Intermediate form and passes}
-
-The optimizer works on an intermediate program with one 16-byte record for each position of the bytecode. An optimized
-operation stands where the first instruction it replaces stood, and the original text stays beside it. Program counters are
-thus always the guest's, which is what a halt has to report, and an indirect call that lands in the middle of a block finds the
-original instructions there. A pass is a value that carries its proof:
+A \emph{frontend} lowers a program of some source language to the intermediate form, shows that the result is one that
+backends accept, and proves that every run of the source that halts is matched by a run of the intermediate program with
+the same exit code and an observably equal final state (\decl{VerifiedFrontend}). The source program, its states and its
+clock are parameters. A \emph{pass} is a value that carries its proof:
 
 \begin{lstlisting}
 structure VerifiedPackedPass (runFuelFn) where
@@ -245,43 +353,166 @@ structure VerifiedPackedPass (runFuelFn) where
 
 \code{OutcomeObsEq} compares exit code, position, units, frames and memory, and after success the result. As \code{sound} holds
 for every number of steps, a pass cannot trade a run that ends for one that does not, and passes compose with their proofs.
-There are two pipelines. \code{Quick} visits the blocks once and tracks copies, constant offsets, spilled registers and pending
-stores together; it removes reloads and useless stores, lowers frame accesses and forms windows. \code{Full} adds the alignment
-of windows between blocks, two sweeps of dead-code removal and the fusion of nineteen idioms of compiled Rust, such as rotates,
-conditional moves, wide arithmetic, division by a constant~\cite{granlund} and the comparison of 32-byte keys
-(Appendix~\ref{app:compiler}).
+A \emph{target} compiles an intermediate program and a plan of its blocks to an image, and proves for every program that
+satisfies \decl{TargetIrWf} (Table~\ref{irwf}) and every host that keeps the target's contract a simulation, from which a
+run of the machine to a clean return follows for every halting run of the intermediate program
+(\decl{VerifiedTarget}, \decl{verifiedTarget\_whole\_run}). What the interface fixes of that return are four words: exit
+code, units, position and result.
+
+Two pipelines are built from passes. \code{Quick} bounds the length of blocks, folds copies of the frame pointer, lowers
+frame accesses and forms windows (Section~\ref{sec:windows}), in one linear pass. \code{Full} first visits the blocks
+once and tracks copies, constant offsets, spilled registers and pending stores together, removing reloads and useless
+stores; it then aligns windows between blocks, removes dead code and fuses nineteen idioms of compiled Rust, such as rotates, conditional moves, wide arithmetic,
+division by a constant~\cite{granlund} and the comparison of 32-byte keys (Appendix~\ref{app:compiler}). Four more passes
+are proved and stand outside both pipelines: value numbering with constant folding, folding of a base with its offset,
+branches decided by known bits, and the removal of definitions that a loop repeats. Appendix~\ref{app:compiler} gives what
+each changed on 388 mainnet programs.
+
+\subsection{A meter charged off a spanning tree}\label{sec:meter}
+
+An interpreter compares the meter before every instruction. The cost of a straight run of instructions is known in advance,
+so a straight implementation compares once per block and charges the whole block at its head. The example becomes three
+blocks charged 3, 3 and 2 units, each with a subtraction and a conditional branch at its head, and each with code of its
+own for the case that the units do not cover it.
+
+The criterion asks for the exact meter at system calls and at exits, and nowhere else. So let the meter register hold the
+guest's units plus a constant that depends on the place,
+\[ r \;=\; \text{units} + \varphi . \]
+$\varphi$ is 0 where the meter is observed or handed on: at the entry of the program and of every called function, behind
+every call and system call, and at every exit. A block that subtracts $c$ at its head and costs $w$ takes $\varphi$ to
+$\varphi - c + w$, and the blocks that a branch can reach agree on $\varphi$ at their common label. A block with $c = 0$ has no instruction for the meter at all, unless it compares. Take the places as the nodes of a graph and the blocks as its edges: the charges
+of the edges off a spanning tree determine every $\varphi$, and the blocks on the tree run free. This is Knuth's placement
+of counters for profiles~\cite{knuth73,balllarus}, applied to a count that is spent, not recorded. The planner lets the
+blocks that it expects to run most often go free first.
+
+A meter that is not compared can pass below zero, so the comparison is separated from the charge as well. A block compares
+the meter only if it is the head of a loop, ends in an indirect call, begins a function that calls another or that can cost
+more than 1,024 units, or if more than 1,024 units could otherwise be spent in its function since the last comparison. A guest whose units
+have ended may therefore run on, natively, past the instruction at which the interpreter halts. Three provisions keep this
+from every observer.
+\begin{itemize}
+\item \emph{System calls.} $\varphi$ is 0 in front of the trampoline that leaves the image, and the trampoline tests the
+  sign of the meter first. A run without units makes no system call and asks the host for nothing, so what it has written
+  lies in memory that the failed transaction loses.
+\item \emph{Faults.} A fault stub corrects the meter by a signed constant and leaves through the same test. So that a
+  fault is not reported where the interpreter runs out of units before reaching it, a head that compares knows how many
+  units its block uses up to the first operation that can fault. A guest with fewer units runs out before any fault, in
+  the interpreter as well, and leaves at once (\decl{head\_spent}); a guest with more is let into the block even when the
+  charge is not covered.
+\item \emph{Exits.} Every exit but a system call's passes one test: a run that arrives with a negative meter is out of
+  units, whatever it came for, and returns that exit code with 0 units.
+\end{itemize}
+A run below zero ends. Every block costs at least one unit, loop heads compare, and the tests bound what is spent without
+one, so by induction on the units a run that has none reaches the exit (\decl{dead\_back}), and on the processor it returns
+to its caller with the host's side unchanged (\decl{spent\_back}). In the terms of Section~\ref{sec:skew}, the run-on is
+the way back $k$, its test is that it makes no call, and what the caller reads afterwards is the last row of
+Table~\ref{tab:observed}.
+
+The planner is not proved. A checker decides whether a plan keeps the equations and the bounds above, and a plan that
+fails is replaced by the one in which every block pays for itself and compares (\decl{checked\_ok}). The x86-64 emitter
+uses the checked plan in both pipelines, and the theorems on x86-64 images are theorems about it. For ARMv8-A the same
+plan is proved right for the blocks of that target (\decl{adequate\_built}), and the instructions of a block head are
+proved on the machine model to charge and compare as the plan says (\decl{sim\_checked}); the ARMv8-A emitter does not use
+them yet. Its images charge and compare at the head of every block, and a block that the units do not cover is run one
+instruction at a time until they are spent.
+
+\subsection{Memory checks over spans}\label{sec:windows}
+
+An account is a region of its own, so every access needs a search for its region, and this search is the largest cost of a
+simple compiler. Accesses that use one base register with constant offsets usually go to the same region, because they are
+fields of one structure. A \emph{window} is a register that holds the host address of a guest base after one check that covers
+a whole span; accesses through it are single instructions. In the example one window serves both loads if account and
+instruction data lie in one region. If they do not, the check misses, and a small interpreter for single operations that all
+blocks share executes the accesses.
+
+The pointer in a window is slack of the second kind: it is knowledge about the host that the interpreter does not have, and
+it is right only as long as nothing moves. A store that makes an account private moves it. The compiler therefore ends the
+group of accesses that share a check before any store that does not itself go through a checked window, and clears the
+windows after a store that called the host. The search behind a check first tries a guess: the structure that the host
+passes to compiled code ends in a table of 512 guesses, and for an address the entry for its 8~KiB page says which region
+to try. The guess is compared with the bounds of that region before it is used, so any content of the table is safe.
+
+Accesses to the current stack frame need no check at all in bytecode versions 0 and 3, where a call moves the frame pointer
+\code{r10} by one frame and nothing else writes it. \decl{frameAccess\_in\_stack} shows that \code{r10} is then a function of
+the call depth, so such an access lies inside the stack.
+
+\para{Rows that open on demand.} A host that executes a transaction before its turn (Section~\ref{sec:early}) has to learn
+which parts of an account the run reads. It shows the account's data with a visible length that is shorter than the data,
+down to zero. A load that misses such a row calls the host, which notes the read and lengthens the row, and the load is
+tried again. A table of this kind is right if the ordinary conditions hold of the table with every such row at its full
+length (\decl{SkewTableOk}), which a check proved sound accepts (\decl{skewTableB\_sound}). Under it a load is proved on both machine models: a load that the guest may make hits, or it misses a short row, the host
+is asked once and has to answer with a table in which it hits. This is shown of the load helper of a compiled x86-64 image
+with a host that serves loads only (\decl{compiled\_reader}), and of a single load on ARMv8-A given the helper at its
+address (\decl{ldx\_slot\_linked\_oracle}). A machine
+state with a row of length zero that one callback opens is constructed (\decl{opens\_zero}). The host may move the account
+when it opens the row, and then a window that was right before the callback is wrong after it (\decl{stale\_window}); the
+simulation of whole programs on such tables, which has to drop or re-establish windows there, is not done, and the results
+on images ask for tables that show every account at its length.
+
+\para{Accounts that grow.} A store just past the end of an account faults in the interpreter, while Solana's runtime lets
+a program extend an account by up to 10,240 bytes. With the reserve taken as part of guest memory, filled with zeros, the
+interpreter's run equals a run on the short account in which the host extends the account at the first store that reaches
+the reserve, provided that no load touches the reserve before that store, that the account is writable there, and that no system
+call can tell the padded account from the short one (\decl{run\_agrees}, \decl{growth\_10240}); and the search that
+both targets use for a store classes such a store as one that calls the host (\decl{trigger}). What the image does after the host has extended the account is not yet part of the results on images.
+
+\subsection{Library functions in one step}\label{sec:onestep}
+
+Programs multiply and divide 128-bit numbers with functions that Rust links into them, of some forty and of several hundred
+instructions. A processor has the operation. Replacing the function by the operation is a step of the machine that
+stands for many steps of the interpreter, and at its end the caller of the function is an observer: it sees the result, the
+registers that the function clobbered, the bytes it left in its frame below the stack pointer, and the units it used,
+which depend on the operands.
+
+For multiplication the x86-64 emitter does this. In front of a direct call to a function that passes two certificates, it
+tests that the meter covers the function's worst case and that the frame is where the certificate expects it, multiplies,
+writes every register and stack word as the function leaves them, and charges the function's cost on these operands: 43,
+44 or 47 units by its calling convention, less one for each of the two carries of the schoolbook product that occurs,
+and less two for the second in the third convention. If a test fails, the call is made. A function qualifies by a
+symbolic walk of its bytecode along all four combinations of carries (\decl{multi3Cert\_sound}) and by a second walk of the
+optimized slots (\decl{packedCert\_sound}). The emitted sequence is proved on the machine model (\decl{funded\_exec}), and
+the call site with its tests is a case of the simulation (\decl{site\_run}), so the results on x86-64 images cover it. On
+the transactions of 64 slots it removes 1.04\% of the instructions that \code{Full} retires and 1.11\% of
+\code{Quick}'s, at 161 bytes for each call site.
+
+For division the same is proved up to the emitter. A function that the division certifier of Section~\ref{division}
+accepts returns, when the dividend's upper word is below the divisor's lower and the divisor's upper word is zero, exactly
+the state that the theorem names, after a number of units that an expression in the operands gives
+(\decl{funded}, \decl{debit\_eq}); and the processor's division computes the quotient in one step of the model
+(\decl{hardware}). The cost is not a function of the quotient alone, because the library function estimates and corrects.
+No emitter writes the sequence yet.
 
 \subsection{Planning and emission}
 
-A planner shared by both targets cuts the program into blocks and groups of accesses and decides which checks are handed on to
+A planner shared by the targets cuts the program into blocks and groups of accesses and decides which checks are handed on to
 the next block. The emitters turn the plan into bytes. Two freedoms of the plan matter in practice. It is computed on any
 number of threads, and \decl{buildMachPlanWithWorkers\_eq} shows that the result does not depend on their number, so validators
 can compare compiled code across machines. And its blocks may be laid out in any order. A run of a large program uses a few
-hundred blocks spread over all of its code; a host that notes which blocks run can place them first. On the blocks of
-Appendix~\ref{app:race} such a learned order took the time inside programs from 1,328 to 1,214~ms, with the number of
-instructions unchanged.
+hundred blocks spread over all of its code; a host that notes which blocks run can place them first
+(Appendix~\ref{app:race}).
 
 \subsection{The host contract}\label{sec:host}
 
 Compiled code leaves its image at system calls and when a store meets a shared account. What happens there is not the
-compiler's doing, so the proof takes it as a contract: the host follows the calling convention, answers a store by making the
-account private or by reporting an error, and answers a system call as the handler of the reference semantics does. The
-simulation holds for every host that meets the contract. A model host is constructed in Lean, which shows that the contract can
-be met; an earlier contract for ARMv8-A could not, and only the attempt to build the host showed it. Our validator does not meet all of
-it: it presents guest memory in a way that the contract does not describe (Section~\ref{limits}).
+compiler's doing, so the proof takes it as a contract: the host follows the calling convention, starts the image with units
+between 0 and $2^{62}$, answers a store by making the account private or by reporting an error, and answers a system call
+as the handler of the reference semantics does, which in turn leaves the units in that range when it goes on. The
+simulation holds for every host that meets the contract. A model host is constructed in Lean, which shows that the contract
+can be met; an earlier contract for ARMv8-A could not, and only the attempt to build the host showed it.
 
-\subsection{Simulation by blocks}\label{sec:simulation}
+\subsection{Simulation}\label{sec:simulation}
 
-The guest pays for each instruction and the image for each block, so in the middle of a block the two meters disagree. The
-relation between the reference machine and the processor can therefore hold only at the heads of blocks. Within a block a weaker
-relation holds, in which the host's meter is the guest's minus what is prepaid. One theorem per kind of operation shows that
-the bytes the emitter writes take the processor from this relation to itself or to a fault stub. These steps are chained into
-blocks, and the blocks along the control-flow graph, by an induction over the number of guest steps that knows nothing about
-either processor. Faults, exhausted budgets, missed checks, system calls, calls, returns and indirect calls into the middle of
-a block each have a path of their own through this structure. The relation contains the memory invariant that is hardest to
-state: regions, image, context and native stack do not overlap, the table in memory describes the accounts, and every nonzero
-window is the host address of its base for the span that was checked. A store through a pointer, or by the host, has to keep
-all of it true.
+The relation between the reference machine and the processor holds where they can be compared: at the labels of blocks,
+with the meter register equal to the guest's units plus the plan's $\varphi$, and inside a block with what the head
+charged taken off. One theorem per kind of operation shows that the bytes the emitter writes take the processor from this
+relation to itself or to a fault stub. These steps are chained into blocks, and the blocks along the control-flow graph, by
+an induction over the number of guest steps that knows nothing about either processor. Faults, runs without units, missed
+checks, system calls, calls, returns and indirect calls into the middle of a block each have a path of their own through
+this structure. A run without units is carried by a guest that is richer than the real one by a bound amount, so that the
+theorems on operations, which need a guest that can pay, apply to it too. The relation contains the memory invariant that
+is hardest to state: regions, image, context and native stack do not overlap, the table in memory describes the accounts,
+and every nonzero window is the host address of its base for the span that was checked. A store through a pointer, or by
+the host, has to keep all of it true.
 
 We use two machine models from outside and do not edit their files, LNSym~\cite{lnsym} for ARMv8-A and Zellic's~\cite{zellic} for
 x86-64. An author who writes both an encoder and the model it is checked against can make the same mistake twice, and the proof
@@ -289,44 +520,71 @@ goes through. For x86-64 nobody here wrote both. For ARMv8-A we partly did: LNSy
 the compiler emits, and we wrote it, on LNSym's own state. These are \code{UDIV}, \code{SDIV}, \code{MSUB}, \code{UMULH},
 \code{SMULH}, \code{CSINC}, \code{LDRH}, \code{STRH}, \code{LDUR}, \code{STUR}, a comparison with a zero-extended word, a branch on
 bit~0 (\decl{stepi\_arm64\_ext}), and the register branches \code{BLR} and \code{BR} (\decl{RegBranch}), without which no image could
-call its host. On every other instruction the machine is LNSym's (\decl{stepi\_arm64\_ext\_eq\_lnsym}). A test runs all of ours on a
-processor and in the model and compares registers and memory. LNSym also has no page permissions.
-Both models fetch and decode bytes, so the theorems cover instruction encoding, branch displacements and layout.
+call its host. Wherever LNSym's own step succeeds, the machine makes exactly that step (\decl{native\_iff}), and each of the
+fifteen encodings is, for every operand, either unknown to LNSym's decoder or decoded to the instruction that our meaning is
+given for (\decl{decode\_patterns}). That these meanings agree with QEMU's is tested: 99,358 single steps of these
+instructions on chosen and random operands, recorded under QEMU's emulation of the processor, are replayed through the model and compared in registers, flags and memory, with no difference (Section~\ref{sec:defects} has what the first replay found). LNSym also has
+no page permissions. Both models fetch and decode bytes, so the theorems cover instruction encoding, branch displacements
+and layout.
 
 \subsection{Coverage of plans}\label{coverage-check}
 
 The planner and the emitters have many cases, and the simulation is proved for the cases it covers. One can evaluate at compile
 time whether a plan stays within them, in the tradition of translation validation~\cite{pnueli98}, or prove it once. We did the
-first and then the second.
-
-\decl{covered\_of\_planned} shows for each target that whatever the planner makes, in any order of the blocks, is
-covered. The compiler that the theorems speak about is then the plain composition of planner and emitter. An earlier version
-evaluated a proved check on every block, which took about as long as planning and emission. Replacing it by the theorem took
-changes to the compiler, mainly in how values are kept in vector registers: that plan is now made by a pass forward, for what
-each register would hold, and a pass back, for what of it is read again, and the backward result is the certificate that the
-simulation needs in front of each operation.
+first and then the second. \decl{covered\_of\_planned} shows for each of the two targets that whatever the planner makes, in
+any order of the blocks, is covered, so the compiler that the theorems speak about is the plain composition of planner and
+emitter.
 
 On ARMv8-A one test of the finished image is left, and it is not about coverage. A conditional branch reaches 1~MiB, and a block can
 be as long as the text. If a branch does not reach its target the compiler returns no image, the call says so, and the host interprets
-the program. This does not occur in 388 mainnet programs.
+the program. This does not occur in 388 mainnet programs. On x86-64 an image of 2~GiB/3 or more is refused in the same way.
 
-\section{Synthesizing code from recorded transactions}\label{sec:traces}
+\subsection{Another source, another machine}\label{sec:general}
 
-A compiler works on one program. A transaction calls several, and much of what they do (checking accounts, deriving addresses,
-serializing arguments) is the same in every transaction of its kind. Recording one execution and compiling the path it took is
-a known technique~\cite{dynamo,tracemonkey}. Three things are particular here: a recording spans a whole transaction with the
-calls between its programs, it accounts for every compute unit, and nobody has to trust how it was made.
+Nothing above the bytecode verifier is particular to sBPF, and nothing below the plan is particular to two processors. Two
+further instances test how much the interfaces ask.
+
+\para{A structured language.} \code{StructuredImp} has assignments, expressions, loads, stores, calls to the host,
+conditionals and two kinds of loops over ten registers, and an evaluator that recurses over the syntax and knows no
+positions. Its compiler writes the intermediate form directly, without bytecode and without the verifier, and proves the
+well-formedness that the verifier would have given. For every program that it compiles and every run of the evaluator that
+stops, the x86-64 and the ARMv8-A image of either pipeline return to their caller with that run's exit code, units and
+result, and after success its memory (\decl{lower\_simulates}, \decl{structuredImp\_x64\_machine\_sound},
+\decl{structuredImp\_arm64\_machine\_sound}). The language shares the guest's memory model, exit codes and system-call
+handlers with sBPF, and its evaluator charges one unit where the compiled code has one instruction.
+
+\para{RV64IM.} A third target compiles the intermediate form to RV64IM and is an instance of the same interface for every
+well-formed program, with the same four words at its return (\decl{image\_rv64\_ends}); of the four, units and result are registers of the machine, and exit code and position are read from the state of its runtime. It marks the other end of what the
+interface admits. The model of the processor is ours, 63 instructions with a decoder proved to invert the encoder, and it
+has been compared with an assembler on encodings only. The emitted code computes values and branches; the registers, the
+memory and the frames of the guest are kept by a runtime that the machine enters by \code{ECALL}, and that runtime is a
+definition in Lean which no program implements. The kernel runs the model for the 75 steps of one small loop
+(\decl{loop\_steps}). We count it as a proof that the interface is not tied to two processors, and not as a third backend
+that a validator could run.
+
+\section{Code that implements part of a program}\label{sec:traces}
+
+A compiler works on one program and on all of its runs. A transaction calls several programs, and much of what they do
+(checking accounts, deriving addresses, serializing arguments) is the same in every transaction of its kind. Code that is
+made for one kind of run can leave all of that out. It implements the programs on the runs it knows, and it has to say
+where its knowledge ends: by \emph{guards}, which are observation points of its own, and by a way to give the run back to
+code that knows every case. That is the handover of Section~\ref{sec:laws}, and the two questions it raises are the two
+that every construction below answers: in what state is the run given back, and what has already been done that must be
+neither lost nor done again.
 
 \subsection{Recording}\label{sec:recording}
 
+Recording one execution and compiling the path it took is a known technique~\cite{dynamo,tracemonkey}. Three things are
+particular here: a recording spans a whole transaction with the calls between its programs, it accounts for every compute
+unit, and nobody has to trust how it was made.
+
 One transaction is executed by an interpreter that shadows every byte with its origin. What may differ between two transactions
 of the same form is unknown: account data and balances, addresses, amounts, limits and the clock. An operation on an unknown
-adds a node to an expression, a branch on an unknown adds a \emph{guard}, and a value that cannot be followed is pinned by a
+adds a node to an expression, a branch on an unknown adds a guard, and a value that cannot be followed is pinned by a
 guard to what it was. A short forward branch becomes a choice between two values, and a function that branches on unknowns and
 touches only its own memory, such as 128-bit division, becomes a single operation. The result is a \emph{trace}: operations
 with guards, stores and a formula for the units. The payment of the example has the trace of Figure~\ref{fig:example}(c). For a
-transaction of the market maker, 89,964 instructions become 3,656 operations, and a run takes 1.6~\textmu{}s with its accounts in
-the cache.
+transaction of the market maker, 89,964 instructions become 3,656 operations.
 
 An address read from account data may stay an expression. The market maker writes each quote into the next of 1,024 entries of a
 ring, so a trace with fixed addresses would hold once in 1,024 times. The bytes reached through one such expression move with
@@ -341,6 +599,10 @@ the guards decide every branch, address and division, and if stores, result and 
 the accounts on which the guards hold, the programs do what the trace says (\decl{certifyFissionTape\_sound}). Hints of the
 recorder steer the checker and are not trusted. Two accepted traces that both hold on a state agree on it
 (\decl{certified\_agree}), so up to eight traces of one form are joined into a tree in which what they share runs once.
+
+A trace has one entry and one exit, and its guards stand in front of its stores. A run that fails a guard has done nothing,
+so the handover is to the ordinary runtime at the start of the transaction, which a transaction that has not committed
+permits.
 
 \subsection{Traces that hold for other users}\label{users}
 
@@ -358,19 +620,7 @@ which instructions name them. Of 510 runs by other users 478 were on a trace, wh
 Most guards ask the same of the same words in every run: that an account is a mint, whose vault it is. An executor can keep the
 words of the last run that held and leave their guards out while the words are unchanged. \decl{guardSplit\_memo\_sound} shows
 that such a run gives what the whole run gives, and the words themselves are compared, so it does not matter which fork an
-account is from. A repeated PumpSwap swap takes 372 to 496~ns with the memo and 491 to 631 without.
-
-\subsection{Commuting balance updates}\label{roles}
-
-Two transactions that pay into one account both lock it for writing, but neither needs to see what the other did. A trace shows
-this without knowledge of the program: it may add to a balance, subtract from it, store it back, and compare it where more of
-it cannot change the outcome. The pool's balance in the example is of this kind. \decl{certified\_shift} shows that with $d$
-more in such a balance the programs, inner calls included, do the same for the same units and leave $d$ more. So whole
-transactions on such traces can run in parallel lanes, and give the sequential state once what they moved is added up, if they
-share only balances that all of them move and accounts that none writes (\decl{certified\_shift\_abelian\_batch\_sound}). The fee is included, so
-one payer may pay for all. Accounts that are written and
-restored are covered as well if the executor compares their bytes afterwards (\decl{fast\_lane\_sound}). With that check, on 4,096 swaps through 64 pools that share their fee and vault accounts, three cores take 144.8~ms where one
-takes 361.1.
+account is from.
 
 \subsection{Merging traces into graphs}\label{graphs}
 
@@ -390,27 +640,84 @@ ends with~1, the original program ends well from the same start with the same re
 (\decl{synthesized\_sound}). For the example, three recorded calls that take both sides of its branch give a graph of 2 nodes
 and 5 operations.
 
-\para{Undoing a run.} The code may give up in the middle, at a miss, by a fault or for lack of units, when it has already
-changed accounts. Before it changes eight bytes of an account for the first time it therefore writes them to a journal on its
-stack, and one fixed program of eleven instructions puts every account back (\decl{undo\_sound}). Where a graph goes on across
-calls into other programs, the host keeps a copy of the input instead. A graph also reorders its work: loads through one pointer
-together, all equality tests in one comparison, and stores behind the tests, so that most runs that end in a miss have stored
-nothing.
+\para{Undoing a run.} A graph, unlike a trace, may give up in the middle, at a miss, by a fault or for lack of units, when
+it has already changed accounts. Before it changes eight bytes of an account for the first time it therefore writes them to
+a journal on its stack, and one fixed program of eleven instructions puts every account back (\decl{undo\_sound}). Where a
+graph goes on across calls into other programs, the host keeps a copy of the input instead. The journal is the bounded way
+back of this implementation, and its handover is again to the start of the call. A graph also reorders its work: loads
+through one pointer together, all equality tests in one comparison, and stores behind the tests, so that most runs that end
+in a miss have stored nothing.
 
-A third approach starts from the program instead of its runs and removes what the data of one slot rules out
-(Appendix~\ref{app:slotspec}).
+\para{On the processor.} The code of a graph is bytecode, so the compiler of Section~\ref{sec:compiler} applies to it, and
+the two results compose. If the image of a graph's code returns with exit code~0, the accounts can be taken back, and if
+its result is~1, the original program ends well from the same start with the same end
+(\decl{kind\_image\_x64}, \decl{kind\_image\_arm64}); for the bytes that the library returns this holds on both targets with no
+premise on the code but its size (\decl{exported\_kind\_x64}, \decl{exported\_kind\_arm64}).
 
-\section{Splitting a chain of dependent transactions}\label{sec:split}
+\subsection{Starting behind a prefix}\label{sec:handover}
 
-\subsection{Three phases}\label{fission}
+During a slot most of what a program reads does not change from call to call: owners, flags, headers of pools and mints,
+sysvars, the discriminator of the instruction. Every call that agrees with a template on those bytes takes the same first
+steps. The compiler evaluates the program on the template, with a mark on every byte that varies, up to the first step that
+depends on a marked byte. What it returns is a \emph{prefix plan}: the position reached, a short list of registers and
+memory words to set, and the units the prefix costs. A host that has compared the unmarked bytes of a call applies the
+plan and enters native code at that position, with the units taken off.
 
-Suppose thousands of swaps hit one pool. Each reads the reserves that its predecessor wrote, so they form a chain; yet nearly
-all of a swap's work does not depend on the reserves. A trace shows which part does. It is cut into three functions
-(Figure~\ref{fig:example}(d)): \code{pre} reads the transaction's own words and computes a digest, \code{reduce} checks guards
-against the shared bytes and updates them, and \code{post} writes the transaction's own accounts and its units. The first and
-last run in parallel, and only \code{reduce} runs in block order. In the example the digest is the amount, and the ordered part
-is one comparison and one subtraction. For a PumpSwap swap about 240 operations with four divisions are left, which take 50 to
-60~ns of the 85~\textmu{}s of a whole transaction.
+Here the implementation $F$ does no work at all at run time; its whole content is the state at the crossing. The plan is
+made by a function that is not trusted and accepted by a check, and for an accepted plan the program started behind the
+prefix, on the patched state, has for every bound on its steps the outcome of the whole program from the original state
+(\decl{planPrepared\_checked}, \decl{handover\_sound}). The machine code that is entered is the image of the program with
+its entry moved to that position, compiled by the same pipelines, and on every target of Section~\ref{sec:interfaces} its
+caller reads the exit code, units, position and result of the whole program (\decl{resume\_on}); \decl{resume\_export} says
+that the bytes the library returns are that image. What the prefix would have written to the log is handed to the host as
+bytes. For the variant that returns a residual program, the host's log with these bytes in front is the log of the
+original program, line by line (\decl{specializeBehind\_sound}, \decl{specializeBehind\_replay}).
+
+For graphs the like is proved of a model. A graph with leaves that hand over, run by a function of the library, reports
+at such a leaf the program's own state at that position, in every register, the units and the whole of memory, and the
+lifted program continued from it is the program from the start (\decl{handover\_packed\_resume\_sound}). No code that the
+library writes is the subject of this statement, and nothing joins it to an image (Section~\ref{limits}).
+
+\section{Transactions out of their order}\label{sec:split}
+
+A block is defined by executing its transactions one after the other. The points at which that execution is observed are
+few: the state after the block, of which the network compares a hash, and for each transaction its outcome. Between them an
+executor may be ahead of the order. Two constructions use this, one for any workload and one for a pool that thousands of
+transactions contend for.
+
+\subsection{Early runs}\label{sec:early}
+
+While one execution process walks a chain of transactions that wait for each other, the others would be idle. In
+\code{emberdancer} they run the coming transactions ahead of their turn, on the accounts as they are at that moment, and
+keep each result with a note of what the run read. When the turn of a transaction comes, its process decides from the note
+whether the result still stands. If so it is committed, and if not the transaction is executed as ever. Commits stay in the
+order of the block; only execution is early, and a run that does not stand is the slack that is thrown away.
+
+Whole accounts are too coarse a note (Section~\ref{sec:workload}). Large accounts are divided into chunks; a run records
+which chunks it read and which it stored to, and the accounts database knows which chunks of an account changed since a
+version. To learn what a run read without a cost per load, the host shows it an account's data through rows that open on
+demand (Section~\ref{sec:windows}). The decision at the turn is made per account by a function of a few machine words: the
+version is the one that was read; or the header is unchanged, the balance is inside the bounds that the run relied on, and
+either the data was never read or no chunk that was read has changed; and no chunk that the run stored to only in part has been changed by anybody since. The function is written in Lean, and its C text is generated (Section~\ref{sec:ckernel}).
+
+Two results justify the decision. In a model in which a transaction is a tree of questions about the bank, if the decision
+function accepts every account that the transaction names, executing the transaction on the bank of its turn gives the
+early run's change applied to that bank, and the same receipt (\decl{accountTier\_take\_sound}); an account whose data was
+never read may have been rewritten in between (\decl{unreadDataOk\_stands\_sound}). And for programs on the reference
+machine, with their calls into other programs: a run reads what its loads and the system calls it makes read, two runs from
+states that agree on what the first one read end alike, and so a list of instructions of which some were run early and
+merged by chunks ends in the bank and with the endings of the list run in order (\decl{chunkCourse\_sound}). The second
+result is about account data; balances that move, owners and lengths are in the first only.
+
+\subsection{Three phases for one pool}\label{fission}
+
+Suppose thousands of swaps hit one pool. Each reads the reserves that its predecessor wrote, so they form a chain, and an
+early run of any but the first is thrown away. Yet nearly all of a swap's work does not depend on the reserves, and a trace
+shows which part does. It is cut into three functions (Figure~\ref{fig:example}(d)): \code{pre} reads the transaction's own
+words and computes a digest, \code{reduce} checks guards against the shared bytes and updates them, and \code{post} writes
+the transaction's own accounts and its units. The first and last run in parallel, and only \code{reduce} runs in block
+order. In the example the digest is the amount, and the ordered part is one comparison and one subtraction. For a PumpSwap
+swap about 240 operations with four divisions are left.
 
 \begin{lstlisting}
 structure Fission (τ O A D Out Δ : Type) where
@@ -422,7 +729,19 @@ structure Fission (τ O A D Out Δ : Type) where
 A transaction whose guards fail is recorded anew if enough others fail in the same way, so a swap that misses its minimum
 output gets a recording of its own. Everything else is executed in full by the ordinary runtime at its place in the order. If
 every accepted digest does what the transaction would have done, the batch gives the state and the outcomes of sequential
-execution (\decl{split\_fission\_batch\_sound}).
+execution (\decl{split\_fission\_batch\_sound}). Mainnet blocks are not of this kind, and the engine declines all of the
+200 captured ones (Section~\ref{sec:eval}).
+
+\subsection{Commuting balance updates}\label{roles}
+
+Two transactions that pay into one account both lock it for writing, but neither needs to see what the other did. A trace shows
+this without knowledge of the program: it may add to a balance, subtract from it, store it back, and compare it where more of
+it cannot change the outcome. The pool's balance in the example is of this kind. \decl{certified\_shift} shows that with $d$
+more in such a balance the programs, inner calls included, do the same for the same units and leave $d$ more. So whole
+transactions on such traces can run in parallel lanes, and give the sequential state once what they moved is added up, if they
+share only balances that all of them move and accounts that none writes (\decl{certified\_shift\_abelian\_batch\_sound}). The fee is included, so
+one payer may pay for all. Accounts that are written and
+restored are covered as well if the executor compares their bytes afterwards (\decl{fast\_lane\_sound}).
 
 \subsection{Recognizing division}\label{division}
 
@@ -432,7 +751,7 @@ would have to be trusted, so the checker proves it from the program's code: it r
 every path, infers what the registers and stack words of its loop hold, and matches each return against the mathematics of the
 algorithm (\decl{intrinsicAt\_sound}). It does not depend on addresses, register numbers or the order of instructions. All ten
 mainnet programs that we examined and that contain such a division are certified; they hold four different compilations of it.
-With native division the ordered phase takes 157 to 188~ns per swap, and 359 to 430 without.
+The certificate is the one that Section~\ref{sec:onestep} starts from.
 
 \subsection{Concentrated liquidity}\label{clmm}
 
@@ -444,6 +763,10 @@ answers, it answers what the full walk computes. Two shortcuts are wrong, and ev
 Leaving out the comparison with the tick pays 19,550,169,617 in place of 19,556,052,233 on a sale that crosses one
 (\decl{tick\_guard\_needed}). Adding up amounts and swapping once ends at another price than swapping twice
 (\decl{rounding\_drift}), so the order must be kept, swap by swap.
+
+The walk in that theorem is a function in Lean. For one deployed program a part of it is tied to the bytecode: in the
+Whirlpool program, the instructions from the entry of a step to the point where its two cases meet compute, for an exact
+input of the second token, the next price of the model on both of them, within 2,860 steps (\decl{deployed\_price\_join}).
 
 \section{In a validator}\label{sec:validator}
 
@@ -479,34 +802,96 @@ A commit used to copy the market maker's ring of half a megabyte to change one e
 4~KiB chunk that a transaction writes, and a commit copies the marked chunks: 12~KB in place of 516 for one update. Marking must
 not cost a call into the host at every store, so native code sees an account in pieces, some of which it may store to directly.
 The pieces overlap, because an 8-byte load must not be refused where two pieces meet; Appendix~\ref{app:overlap} gives the
-construction and its proof.
+construction and its proof. The same marks serve the early runs of Section~\ref{sec:early}.
 
-\subsection{Token transfers without the virtual machine}\label{token}
+\subsection{Token instructions without the virtual machine}\label{token}
 
 A runtime that sees a token transfer can move the tokens itself, if it agrees with the deployed program in every case it takes,
-down to the last unit. For SPL Token transfers signed by the owner a Lean function of some forty words of the accounts decides
-this. It answers with the units of the instruction, or declines. An answer means that serializing the accounts, running the
-deployed bytecode on the reference semantics and reading the accounts back gives exactly the accounts with the amount moved, and
-spends exactly these units (\decl{transfer\_instr}, \decl{checked\_instr}). The validator runs the C that Lean's compiler makes
-of the function, 19~ns an answer. On the 200 slots 57,685 of 169,870 token calls take this path.
+down to the last unit. For the instructions of SPL Token that move, mint and burn tokens, a Lean function of some forty
+words of the accounts decides this. It answers with the units of the instruction, or declines. An answer means that
+serializing the accounts, running the deployed bytecode on the reference semantics and reading the accounts back gives
+exactly the accounts with the amount moved, and spends exactly these units
+(\decl{transfer\_instr}, \decl{checked\_instr}, \decl{mintTo\_instr}, \decl{burn\_instr} and their checked forms). On
+the 200 slots 57,685 of 169,870 token calls take this path, all of them transfers.
+
+For further instructions the validator has C written by hand, and no decision function in Lean. What is proved for them
+is the end of the deployed bytecode on accounts that meet stated conditions, with its units: for transfers whose authority
+is one of the two accounts or that name an account more than the program needs, for closing an account, bringing a wrapped
+balance up to date and initializing an account (\decl{close\_instr}, \decl{sync\_instr}, \decl{init\_instr}), and for
+Token-2022's \code{TransferChecked} between accounts with no extension or with the one that fixes the owner, at 1,791 to
+2,031 units by the layout of the two accounts.
+
+\subsection{C that Lean writes}\label{sec:ckernel}
+
+The validator runs the six decisions on transfers, mints and burns, and the decisions of Section~\ref{sec:early}, as C:
+29 functions in all. The C is not compiled from Lean but printed by it: each function is first defined as a term of a small C syntax
+with an evaluator, proved equal to the Lean function, and a printer writes the header files. An independent lexer and
+parser for that subset of C, written in Lean and run by its kernel on the printed text, give back exactly the images of those terms in the syntax of C, and for terms that pass a static check, evaluation under a C semantics with short-circuit operators and undefined shifts
+reaches no undefined behaviour and returns the evaluator's value (\decl{evalC99\_refines}). The printer is thereby out of
+the trusted base. That the file in the repository is the printed text is a test, and the C semantics is ours.
 
 \section{Formal results}\label{sec:proved}
 
 This section states every formal result. All are theorems of Lean~4 and depend on no axioms beyond Lean's three standard ones;
-Appendix~\ref{app:statements} prints the full statements from the compiled library.
+Appendix~\ref{app:statements} prints the full statements from the compiled library. A result that is about a model, or that
+has not been carried to the image that the library returns, says so under ``does not cover'', and
+Table~\ref{tab:status} repeats it.
+
+\begin{res}[the definition and its laws]\label{res:skew}
+For computations given by states, runs and their composition: implementations that observe compose to one that observes, within the bound of the lower one, and implementations that
+realize to one that realizes (\decl{compose\_observes}, \decl{compose\_observesWithin}, \decl{compose\_realizes}). A partial implementation stitched to a base implementation by a handover observes within the
+larger of their bounds, and the effect of a run that crossed is the effect of its first part followed by that of its second
+(\decl{stitchSkew\_observesWithin}, \decl{stitchSkew\_effect\_conservation\_sound}). A product of implementations can be observed in one component while the others stay where they are (\decl{selectiveObserve}). Two deterministic machines that meet at a
+place to look after at most $K$ steps of the second observe within $K$ (\decl{Meets.observes}). An advance that no
+observer sees keeps every later request's effect if each request has a residual
+(\decl{simulate\_after\_silent\_slack}), and without residuals it need not (\decl{no\_simulation}).
+\rpart{Assumes.} The definitions (\decl{Skew}). For the handover, that finished runs of the partial implementation lift to its
+bridge, that both implementations read their runs in one way, and that a crossing has no effect. For the advance, that runs
+of the bridge have the same effect on both sides and that every run of the abstract computation can be continued to a
+point of the bridge. For machines that meet, that runs start at a place to look.
+\rpart{Does not cover.} Any machine. The laws for products are used below for no executor.
+\end{res}
 
 \begin{res}[compiled images]\label{res:image}
 Let the exported compile function return status~0 for a program in \code{Quick} or \code{Full} mode, with any number of threads
 and any layout hint. Then the bytecode verifier accepts the program under the given configuration, and the bytes returned are
-those of the compiler of Section~\ref{sec:compiler}, of which there is at least one (\decl{registries\_export}). When a caller runs this image and the reference
-interpreter halts from the same start, then after some number of machine steps the image has returned with the protected
-registers restored, and the caller reads the guest's exit code, remaining units, halt position and, on success, result
-(\decl{image\_x64}, \decl{image\_arm64}). This holds for all four bytecode versions and every entry point.
+those of the compiler of Section~\ref{sec:compiler}, of which there is at least one (\decl{registries\_export}); the same
+holds from an ELF file for \code{Full} (\decl{elf\_export}). When a caller runs this image and the reference interpreter
+halts from the same start, then after some number of machine steps the image has returned to its caller, on x86-64 with the protected registers
+restored and on ARMv8-A with the stack pointer restored and no error, and the caller reads the guest's exit code and remaining units, its halt position unless the units ran out, and
+on success its result (\decl{image\_x64}, \decl{image\_arm64}). This holds for all four bytecode versions and every entry
+point. For x86-64 the premise on the size of the image follows from status~0, and the range of the units is a test of the
+word that the caller passed (\decl{registries\_x64\_ends}). A run that ends in a fault returns, the position it reports
+lies in the text, and the interpreter's own account of the fault is the one that the instruction at that position
+determines (\decl{image\_x64\_faults}, \decl{image\_arm64\_faults}).
 \rpart{Assumes.} A text of fewer than $2^{23}$ instructions, a call depth of at least one and no gaps between stack frames; an
-image smaller than 2~GiB/3 on x86-64; a host
-that meets the contract of Section~\ref{sec:host}; Zellic's model of x86-64, and LNSym's of ARMv8-A with our additions.
-\rpart{Does not cover.} Runs in which a store makes an account longer (Section~\ref{limits}). Runs that the interpreter's own step bound ends while units are left, which cannot occur with more steps
-than units. Instruction timing, speculation, and the modes \code{Lazy} and \code{Compact} as whole programs.
+image smaller than 2~GiB/3 on x86-64, where the export refuses a larger one; units between 0 and $2^{62}$ at entry on
+x86-64; a host that meets the contract of Section~\ref{sec:host}; Zellic's model of x86-64, and LNSym's of ARMv8-A with our
+additions.
+\rpart{Does not cover.} The position and the memory of a run that ends for want of units, on purpose
+(Section~\ref{sec:observed}). The address, length and kind of a fault as the image writes them: they are proved equal to the
+interpreter's from the fault stub on, and not from the entry of the program. The word that a system call's abort leaves as exit code, of which
+the statement says that it is not zero. Runs in which a store makes an account longer
+(Result~\ref{res:tx}). Runs that the interpreter's own step bound ends while units are left, which cannot occur with more
+steps than units. Instruction timing and speculation. The modes \code{Lazy} and \code{Compact} as whole programs: a run of
+either returns what the interpreter computes \emph{if} a simulation of each block is supplied
+(\decl{lazy\_whole\_run\_x64}), and that simulation exists for one program of three instructions on a part of the runtime.
+\end{res}
+
+\begin{res}[the meter]\label{res:meter}
+The plan that the x86-64 emitter uses satisfies, for every program, the equations of Section~\ref{sec:meter}: the constants
+agree on every edge, are 0 at every call, system call and exit, and within one activation of a function no path spends more than 1,024 units
+without a comparison; a path that returns may add as much in each frame it returns to (\decl{checked\_ok}). Under such a plan a run with negative units reaches the exit after finitely many blocks
+(\decl{dead\_back}), and on the processor it returns to its caller with exit code ``out of units'', 0 units and the host's
+side unchanged (\decl{spent\_back}). These are parts of Result~\ref{res:image} for x86-64. For ARMv8-A the plan of the same
+planner is right (\decl{adequate\_built}) and the instructions of a block head charge and compare as it says on LNSym
+(\decl{sim\_checked}). For the intermediate form alone, a machine that keeps the meter paid in advance and hands over to an
+exact stepper makes the same system calls in the same states and ends as the reference
+(\decl{chord\_syscall\_yieldObsEq\_sound}).
+\rpart{Assumes.} For the plan, blocks that each cost at least one unit. For x86-64, what Result~\ref{res:image} assumes.
+\rpart{Does not cover.} A bound, in the statement, on how far a run goes on without units: the theorem gives a finite
+number of steps. ARMv8-A images, which do not use the plan. The third statement is about a model with a planner of its
+own that no emitter follows.
 \end{res}
 
 \begin{res}[coverage and layout]\label{res:cover}
@@ -516,7 +901,9 @@ hint, whatever it holds, permutes the blocks (\decl{arrange\_spec}). For ARMv8-A
 every verified text.
 \rpart{Assumes.} The clauses of \decl{TargetIrWf} (Table~\ref{irwf}), proved for the output of both pipelines on every verified
 program.
-\rpart{Does not cover.} Intermediate programs that no pipeline writes and that violate a clause.
+\rpart{Does not cover.} Intermediate programs that no pipeline writes and that violate a clause. An export that applies one of the four
+passes outside the pipelines: each is proved to keep the clauses (\decl{bits\_wf}, \decl{licm\_wf}, and \decl{offsets\_wf}
+for a program in which nothing has been fused), and no exported function runs one.
 \end{res}
 
 \begin{res}[transactions and final memory]\label{res:tx}
@@ -524,14 +911,27 @@ Instantiate the host with a model of a transaction: the four standard regions wi
 accounts, each read-only, writable or still shared, and Solana's built-in system calls. Then in addition to
 Result~\ref{res:image}, after success the caller finds the guest's final bytes in every region and every account, an account made
 private being read through the pointer that the region table holds at the end (\decl{tx\_runs},
-\decl{tx\_runs\_arm64}).
+\decl{tx\_runs\_arm64}). On x86-64 this holds on the memory that our hosts show to a program: stack and heap open to stores
+only in part and listed once more in the table of further regions, accounts in overlapping pieces
+(Section~\ref{chunks}), for any accounts, any marks and any open part (\decl{emberdancer\_runs}, \decl{agave\_runs}), of
+the tables that a function in Lean describes (\decl{host\_table}). Three further statements concern tables that the
+results above do not admit. A table with rows that open on demand is right if it passes a check
+(\decl{skewTableB\_sound}), and under it the load helper of a compiled x86-64 image is proved for a host that serves
+loads only (\decl{compiled\_reader}), and a single load on ARMv8-A given the helper at its address
+(\decl{ldx\_slot\_linked\_oracle}). The interpreter's run on an account with a reserve of zeros behind it equals a run in which the
+host extends the account at the first store into the reserve (\decl{run\_agrees}). And a host's region table is decided in
+one pass over its rows (\decl{tableB\_eq\_linear}).
 \rpart{Assumes.} What Result~\ref{res:image} assumes of text, image and configuration. A placement of image, context, native stack,
 regions, tables and accounts in user space in which nothing overlaps (\decl{TxPlacement.Wf}); it is otherwise free, and
-\decl{txPlacement\_wf} gives one for every transaction. In versions 0 and 3 the guest's stack covers its frames. Programs of the
-other versions may start with any stack and any \code{r10}. Where the host lets the image answer short copies, fills and
-comparisons itself, as both of our hosts do, the host's own handler goes on as the built-in one does wherever that one goes on.
-\rpart{Does not cover.} Calls into other programs, which are the subject of Result~\ref{res:calls}. Runs that make an account
-longer (Section~\ref{limits}).
+\decl{txPlacement\_wf} gives one for every transaction. In versions 0 and 3 the guest's stack covers its frames. Where the host lets
+the image answer short copies, fills and comparisons itself, the host's own handler goes on as the built-in one does wherever
+that one goes on. For rows that open: a length that the host knows for each row, and bytes behind it that are there. For
+accounts that grow: no load from the reserve before the first store into it, and no system call before it whose answer
+depends on the length.
+\rpart{Does not cover.} That the C and Rust code builds the table that \decl{host\_table} describes; for
+\code{emberdancer} a proved check reads recorded tables (\decl{tableB\_sound}). Whole programs on tables with rows that
+open, and the image after an account has grown: both statements stop short of Result~\ref{res:image}. Calls into other
+programs (Result~\ref{res:calls}).
 \end{res}
 
 \begin{res}[programs that call programs]\label{res:calls}
@@ -545,9 +945,26 @@ layout of the callee's input (\decl{solana\_x64}, \decl{solana\_arm64}). For a s
 (\decl{call\_x64}, \decl{call\_arm64}).
 \rpart{Assumes.} What the runtime does between two programs, as a specification in Lean; a call that it does not model is
 refused.
-\rpart{Does not cover.} That the C runtime meets this specification, which is tested, and that a process keeps caller and callee
-apart: here every image runs in an address space of its own, and a called one leaves its memory system calls to
-the host. As in Result~\ref{res:image} the statement is that such a run exists, since a host may have choices.
+\rpart{Does not cover.} That the C runtime meets this specification, which is tested. That a process keeps caller and callee
+apart: here every image runs in an address space of its own. For one call and return in a shared address space, the
+caller's stack, code and context are unchanged and account bytes change only where they were lent, \emph{if} the callee's
+stores stay within its own area, which is not proved of emitted images; the machine above does not bound what a callback
+writes (\decl{callback\_outside}). As in Result~\ref{res:image} the statement is that such a run exists, since a host may
+have choices.
+\end{res}
+
+\begin{res}[library functions in one step]\label{res:onestep}
+For a direct call to a function that both multiplication certificates accept, the reference interpreter reaches from the
+call, after the function's number of steps, a state in which the 128-bit product, every register, the stack and the units
+are the ones that the theorem names (\decl{multi3Cert\_sound}, \decl{packedCert\_sound}), the bytes that the x86-64 emitter
+puts in front of the call take Zellic's model to the same registers and units (\decl{funded\_exec}), and the call site is a
+case of the simulation behind Result~\ref{res:image} (\decl{site\_run}). For a function that the division certifier accepts
+and operands that the processor's divider takes, the interpreter reaches a named state after a number of units given by an
+expression in the operands (\decl{funded}, \decl{debit\_eq}), and one \code{DIV} of the model computes that quotient and
+remainder (\decl{hardware}).
+\rpart{Assumes.} Bytecode versions 0 and 3 with frames of fixed size. Units that cover the function's worst case and the call, and a frame whose stores succeed.
+\rpart{Does not cover.} Division in an image: no emitter writes the sequence, and the statement about the interpreter is
+for the program before the optimizer.
 \end{res}
 
 \begin{res}[replacing code]\label{res:tiered}
@@ -557,6 +974,21 @@ image of \code{Quick} or \code{Full} is correct in the sense of Result~\ref{res:
 \decl{tiered\_schedule\_sound\_arm64}).
 \rpart{Assumes.} The transition system in which each atomic operation of the C code is one step.
 \rpart{Does not cover.} That the C code follows the model, and the results of calls that ran a \code{Lazy} version.
+\end{res}
+
+\begin{res}[another source, another machine]\label{res:general}
+For every program of the structured language that its compiler accepts and every run of its evaluator that stops, the image
+for x86-64 and for ARMv8-A, in either pipeline, returns with the exit code, units and result of that run, and after success
+with its memory (\decl{lower\_simulates}, \decl{structuredImp\_x64\_machine\_sound},
+\decl{structuredImp\_arm64\_machine\_sound}). For every verified sBPF text, the RV64IM image returns in our model of that
+processor with the exit code, units, position and result of the interpreter (\decl{image\_rv64\_ends}), and the kernel runs
+one image for its 75 steps (\decl{loop\_steps}).
+\rpart{Assumes.} For the language: system calls whose answer does not depend on the position and, for final memory, that give
+no units back, and what Result~\ref{res:image} assumes of host and image. For RV64IM: our model of 63 instructions, and a runtime behind \code{ECALL} that is the
+definition in Lean.
+\rpart{Does not cover.} Runs of the language that do not stop. A program that implements the RV64IM runtime, of which there
+is none; the exit code, the position, the registers and the memory of the guest are that
+runtime's state, so what the statement says of them is said of it and not of the processor. An RV64IM image of $2^{32}$ bytes or more.
 \end{res}
 
 \begin{res}[certified traces]\label{res:trace}
@@ -577,7 +1009,7 @@ C code that puts the accounts' words before the image and stores its results. A 
 For an accepted trace and a balance that the analysis marks as moved, the programs do the same on $d$ more, in the same units, and
 leave $d$ more (\decl{certified\_shift}); no other byte of the account changes (\decl{accountRole\_sound}). If the transactions of
 different lanes share only accounts that they restore or move by a delta, running the lanes side by side gives the sequential state
-and outcomes (\decl{fast\_lane\_sound}).
+and outcomes (\decl{fast\_lane\_sound}, \decl{certified\_shift\_abelian\_batch\_sound}).
 \rpart{Assumes.} The balance is at least a floor given with the mark, and does not wrap with $d$ more.
 \rpart{Does not cover.} The step from the first statement, on the flat memory of traces, to the delta law that the second takes as
 a hypothesis.
@@ -587,11 +1019,56 @@ a hypothesis.
 However a run of synthesized code ends, its journal takes the accounts back, and if it ends with~1 the original program ends well
 from the same start with the same result, units, return data and accounts (\decl{synthesized\_sound}, \decl{undo\_sound}). With
 the runtime's system calls this holds for all code the library returns, calls into other programs included, with no hypothesis on
-acceptance (\decl{kept\_kind\_sound}).
+acceptance (\decl{kept\_kind\_sound}). It holds of the image as well: if the image of such code returns with exit code~0, the
+accounts that the caller reads can be taken back, and if the result is~1 the original program ends well with the same end
+(\decl{kind\_image\_x64}, \decl{kind\_image\_arm64}; \decl{exported\_kind\_x64} and \decl{exported\_kind\_arm64} for the bytes the
+library returns).
 \rpart{Assumes.} A system call reads and writes no more than a table says, proved for the built-in ones (\decl{builtin\_obeys}) and
-promised by the host for calls into other programs.
-\rpart{Does not cover.} A joint statement with Result~\ref{res:image}: both ends are proved, on the reference machine and on the
-processor, but not composed. What called programs did outside of the caller's memory, which the host takes back.
+promised by the host for calls into other programs. For the image, what Result~\ref{res:image} assumes.
+\rpart{Does not cover.} What the image leaves in memory when it returns with another exit code; taking back after a fault is
+proved on the reference machine. Graphs that hand over in the middle (Result~\ref{res:prefix}). What called programs did
+outside of the caller's memory, which the host takes back.
+\end{res}
+
+\begin{res}[prefixes and handover]\label{res:prefix}
+(i)~A program specialized to a template ends as the original on every matching state (\decl{specializeProg\_sound}), and makes
+no system call and invokes no program outside a computed list (\decl{envelope\_confined}). (ii)~For a prefix plan that the
+check accepts, the intermediate program entered at the plan's position on the patched state, with the prefix's units taken
+off, has for every bound on its steps the observable outcome of the whole program
+(\decl{planPrepared\_checked}, \decl{handover\_sound}); the image of the program entered there returns, on every target,
+with the exit code, units, position and result of the whole program (\decl{resume\_on}), and the library returns that image
+(\decl{resume\_export}). (iii)~The residual program that starts behind a prefix ends as the original, and the log lines
+that the prefix would have written, put in front of the residual's, are the original's log
+(\decl{specializeBehind\_sound}, \decl{specializeBehind\_replay}). (iv)~When a model of a graph, run by a function of the library, reports a handover, the program is, after some steps from
+the same start, in exactly the reported state, and continuing the lifted program from it is continuing the program
+(\decl{handover\_packed\_resume\_sound}).
+\rpart{Assumes.} A call that agrees with the template on every byte that is not marked, which the host compares. System calls
+in the prefix that go on as the reference handler does. Units that cover the prefix. For (i) and (iii), that indirect calls enter address-taken
+functions if any remain. For (ii) on x86-64, an image below 2~GiB/3, which this export does not test. For (iv), a graph
+whose nodes all follow the program and whose first node admits its start, that lifting the program is exact and that its
+direct entries agree.
+\rpart{Does not cover.} In (ii), final memory at the return of the image, and the log lines of a skipped prefix on this
+route. In (iii), any image, and the host's replay of the lines: the statement is about a model of the log beside the
+intermediate semantics. In (iv), the code that the library writes for graphs, and any image: the statement is about a model on the reference machine. Entering one shared image of a program at any block, which the library offers, is
+tested.
+\end{res}
+
+\begin{res}[early runs]\label{res:early}
+If the decision function accepts every account that a transaction names, with the notes that the host kept of the early
+run, then executing the transaction on the bank of its turn gives the early run's change applied to that bank and the same
+receipt (\decl{accountTier\_take\_sound}); this includes accounts whose data was rewritten but never read
+(\decl{unreadDataOk\_stands\_sound}). For programs on the reference machine and calls between them, a list of instructions
+of which any were run early, on any bank, and committed by merging the chunks they stored to, ends in the bank and with the
+endings of the list executed in order (\decl{chunkCourse\_sound}).
+\rpart{Assumes.} For the first statement, that the transaction is a tree of questions about the bank and answers to them, and
+the notes for every account it names: an equal version means an equal account, every byte of data that was read is in a
+chunk marked as read, every byte that changed is in a chunk marked as changed.
+For the second, the notes: every byte of account data that the early run read is in a chunk marked as read, every byte
+that another transaction changed is in a chunk marked as changed, and the run did not change the layout of memory.
+\rpart{Does not cover.} That an sBPF transaction is such a tree. In the second statement, balances, owners and lengths,
+which the instruction must leave as they are. That turns come in the order of the block and are atomic, the C code that
+keeps the notes, and runs on images: both statements are about the reference semantics. Logs: a host that keeps logs does
+not run early.
 \end{res}
 
 \begin{res}[split execution]\label{res:split}
@@ -616,54 +1093,84 @@ fit the stack, within a stated number of instructions, and changes no byte but i
 \begin{res}[concentrated liquidity]\label{res:clmm}
 Where the one-step reducer answers, it answers what the walk from tick to tick computes (\decl{kernel\_sound}). A batch reduced in
 this way, in any mix of fills, failures, partial fills and crossings, leaves the sequential bytes of pool, vaults and users'
-accounts (\decl{clmm\_split\_batch\_sound}), and no tokens appear or vanish (\decl{step\_conserves}).
-\rpart{Assumes.} Exact-input swaps without rewards or transfer fees.
-\rpart{Does not cover.} That the deployed programs compute the walk; its arithmetic is transcribed from their source.
+accounts (\decl{clmm\_split\_batch\_sound}), and no tokens appear or vanish (\decl{step\_conserves}). For an ELF file that
+passes a certificate, the bytecode of one step computes the walk's next price for an exact input of the second token, from
+the step's entry to the point where its cases meet (\decl{deployed\_price\_join}).
+\rpart{Assumes.} Exact-input swaps without rewards or transfer fees. For the last statement, a state at the step's entry
+that matches a pool and the step's arguments.
+\rpart{Does not cover.} That the deployed programs compute the rest of the walk: amounts, fees, crossings of a tick, the
+other direction and Raydium's program are transcribed from source. That the deployed Whirlpool file passes the certificate,
+which is a run of the check and no theorem, and that its caller reaches the step in such a state.
 \end{res}
 
-\begin{res}[token transfers]\label{res:token}
-If the transfer function answers for a \code{Transfer} or \code{TransferChecked}, then one instruction of the bank model, which
-serializes the accounts, runs the deployed SPL Token program and reads the accounts back, moves exactly the amount and spends
-exactly the answered units (\decl{transfer\_instr}, \decl{checked\_instr}).
-\rpart{Assumes.} The program is the certified image, the accounts are distinct, and the budget covers the answer.
-\rpart{Does not cover.} The C code that loads the words, and Token-2022.
+\begin{res}[token instructions]\label{res:token}
+If the decision function answers for a \code{Transfer}, \code{TransferChecked}, \code{MintTo}, \code{Burn} or the checked
+forms of the last two, then one instruction of the bank model, which serializes the accounts, runs the SPL Token program
+and reads the accounts back, moves, adds or removes exactly the amount and spends exactly the answered units
+(\decl{transfer\_instr}, \decl{checked\_instr}, \decl{mintTo\_instr}, \decl{burn\_instr},
+\decl{mintToChecked\_instr}, \decl{burnChecked\_instr}). For accounts that meet the conditions of each theorem, the same
+end and the units of the layout are proved of transfers whose authority is one of the two accounts or that name an account
+more than the program needs, of \code{CloseAccount}, \code{SyncNative} and \code{InitializeAccount3}
+(\decl{close\_instr}, \decl{sync\_instr}, \decl{init\_instr}). For Token-2022, a \code{TransferChecked} signed by the
+owner between accounts of 165 or 170 bytes, with a mint of 82 bytes that is not writable, moves exactly the amount for
+1,791, 1,911 or 2,031 units (\code{Token2022Bank.checked\_instr}).
+\rpart{Assumes.} A program file for which the certificate function succeeds, distinct accounts, and a budget that covers the
+units. For closing, synchronizing and initializing, a handler that serves the rent sysvar. For Token-2022, an authority
+without data, an instruction of exactly ten bytes, and a test of the serialized bytes.
+\rpart{Does not cover.} That the deployed files have certificates, which is a run of the function in a test. The C code that
+loads the words, and the hand-written C for every instruction of the second and third sentence, for which Lean has no
+decision function. Other instructions and other extensions of Token-2022; its transfer with a fee is proved of the
+bytecode on a fixed layout and not of the bank.
 \end{res}
 
-\begin{res}[region tables, partial evaluation, vector code]\label{res:more}
-(i)~The table that shows a partly private account in overlapping pieces translates every access that the reference allows, and a
-store that does not call the host touches marked chunks only (\decl{glue\_coherent},
-\decl{overlap\_lookup\_store\_marks\_all\_chunks}). (ii)~A program specialized to a template ends as the original on every matching
-state (\decl{specializeProg\_sound}), and makes no system call and invokes no program outside a computed list
-(\decl{envelope\_confined}). (iii)~Each lane of the operations selected for AVX-512 follows its own run of the reference interpreter
-(\decl{native\_run\_sound}), and compiled RDNA~2 programs give the interpreter's outcome in every lane on every schedule of the
-asynchronous memory model (\decl{compileSbpfToRdna2\_sound}).
-\rpart{Assumes.} For (ii), that indirect calls enter address-taken functions if any remain, and system calls as modelled.
-For~(iii), our own models of the vector operations and of the GPU's memory pipeline.
-\rpart{Does not cover.} That the C code builds the table of~(i), and compiled programs on such a table: the results on images ask for a
-table without overlaps, and (i) speaks of single accesses. The execution of the bytes of the AVX-512 code.
+\begin{res}[generated C, byte primitives, tables, vector code]\label{res:more}
+(i)~The text that the library prints for 29 functions parses, by a parser run in the kernel, to the terms it was printed
+from, and their evaluation under a C semantics reaches no undefined behaviour and returns what the Lean functions return
+(\decl{evalC99\_refines}). (ii)~A model of the 13 C functions on byte arrays, on Lean's representation of arrays with
+reference counts and both byte orders, returns for all inputs what the Lean functions return that they replace
+(\decl{write64\_eq} and twelve of its kind). (iii)~The table that shows a partly private account in overlapping pieces
+translates every access that the reference allows, and a store that does not call the host touches marked chunks only
+(\decl{glue\_coherent}, \decl{overlap\_lookup\_store\_marks\_all\_chunks}). (iv)~Each lane of the operations selected for
+AVX-512 follows its own run of the reference interpreter (\decl{native\_run\_sound}), also when the operations are decoded
+from the bytes that the emitter wrote (\decl{byte\_run\_sound}), and compiled RDNA~2 programs give the interpreter's outcome
+in every lane on every schedule of the asynchronous memory model (\decl{compileSbpfToRdna2\_sound}).
+\rpart{Assumes.} For~(i), a C semantics of ours for the subset, and tables that are as long as their count says. For~(ii), that the model describes the C. For~(iv), our own
+decoder and meanings of the vector operations and our model of the GPU's memory pipeline.
+\rpart{Does not cover.} For~(i), that the header in the repository is the printed text, which a test compares. For~(ii),
+the C itself, compared with the Lean functions in 2,700,921 runs. For~(iii), that the C code builds the table. For~(iv), the
+scalar instructions between the vector ones, the choice of blocks, and a processor: the bytes are run by our decoder.
 \end{res}
 
 \begin{table}[t]
 \caption{Status of the claims. ``Lean~4'': machine-checked. ``Per product'': a proved checker accepts each product before use.
-``Tested'': compared with a reference.}\label{tab:status}
+``Tested'': compared with a reference. The third column says whether the result reaches the image that the library returns.}\label{tab:status}
 \centering\footnotesize\setlength{\tabcolsep}{2.6pt}
-\begin{tabularx}{\columnwidth}{@{}>{\RR}Xll@{}}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xlll@{}}
 \toprule
-Claim & Status & Where \\
+Claim & Status & Image & Result \\
 \midrule
-Optimizer, both pipelines & Lean~4 & Result~\ref{res:image} \\
-x86-64 images & Lean~4 & Results~\ref{res:image}, \ref{res:cover} \\
-ARMv8-A images & Lean~4 & Results~\ref{res:image}, \ref{res:cover} \\
-Final bytes of accounts & Lean~4 & Result~\ref{res:tx} \\
-Programs calling programs & Lean~4, model & Result~\ref{res:calls} \\
-Protocol of code replacement & Lean~4, model & Result~\ref{res:tiered} \\
-Traces of transactions & Per product & Result~\ref{res:trace} \\
-Native code of whole traces & Per product & Result~\ref{res:trace} \\
-Graph code & Lean~4 & Result~\ref{res:graph} \\
-Split execution & Lean~4, model & Results~\ref{res:split}, \ref{res:clmm} \\
-Native 128-bit division & Per product & Result~\ref{res:div} \\
-SPL Token transfers & Lean~4 & Result~\ref{res:token} \\
-C runtime, batch engine, caches & Tested & Table~\ref{trust} \\
+Laws of skew implementations & Lean~4 & --- & \ref{res:skew} \\
+Optimizer, both pipelines & Lean~4 & yes & \ref{res:image} \\
+x86-64 and ARMv8-A images & Lean~4 & yes & \ref{res:image}, \ref{res:cover} \\
+Meter charged off a spanning tree, x86-64 & Per product & yes & \ref{res:meter} \\
+The same, ARMv8-A & Lean~4 & no & \ref{res:meter} \\
+Final bytes of accounts & Lean~4 & yes & \ref{res:tx} \\
+Rows that open, accounts that grow & Lean~4 & no & \ref{res:tx} \\
+Programs calling programs & Lean~4, model & yes & \ref{res:calls} \\
+128-bit multiplication in one step & Per product & yes & \ref{res:onestep} \\
+128-bit division in one step & Per product & no & \ref{res:onestep} \\
+Protocol of code replacement & Lean~4, model & yes & \ref{res:tiered} \\
+Structured language & Lean~4 & no & \ref{res:general} \\
+RV64IM & Lean~4, model & no & \ref{res:general} \\
+Traces of transactions, with their code & Per product & yes & \ref{res:trace} \\
+Graph code & Lean~4 & yes & \ref{res:graph} \\
+Entry behind a prefix & Per product & yes & \ref{res:prefix} \\
+Handover from a graph & Lean~4, model & no & \ref{res:prefix} \\
+Early runs & Lean~4, model & no & \ref{res:early} \\
+Split execution & Lean~4, model & no & \ref{res:split}, \ref{res:clmm} \\
+Token instructions & Per product & --- & \ref{res:token} \\
+Generated C & Per product & --- & \ref{res:more} \\
+C runtime, batch engine, caches & Tested & --- & Table~\ref{trust} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -671,11 +1178,11 @@ C runtime, batch engine, caches & Tested & Table~\ref{trust} \\
 \para{Binding between models and code.}\label{binding} The following connects the theorems to what runs.
 \begin{itemize}
 \item \emph{The compiler} is the Lean function that the theorems name, compiled to C by Lean, except for 13 small functions on byte
-  arrays: they read, write and append integers and fill ranges, and hand-written C takes the place of the Lean code that the proofs
-  see. A test compares the two on all small arrays and offsets. The C entry point passes its
-  arguments to the exported function of Result~\ref{res:image}.
-\item \emph{The machine models} are copies of two upstream repositories, compared file by file with the pinned upstream commits: no
-  file differs. What we add to LNSym (Section~\ref{sec:simulation}) stands in files of ours.
+  arrays: they read, write and append integers and fill ranges, and hand-written C takes the place of the Lean code that the
+  proofs see. Result~\ref{res:more} relates a model of that C to the Lean code, and a test compares the C itself. The C entry
+  point passes its arguments to the exported function of Result~\ref{res:image}.
+\item \emph{The machine models} for x86-64 and ARMv8-A are copies of two upstream repositories, compared file by file with
+  the pinned upstream commits: no file differs. What we add to LNSym (Section~\ref{sec:simulation}) stands in files of ours.
 \item \emph{The reference semantics} is compared with Agave and Firedancer by replay and fuzzing. On the 200 slots every signed
   bank hash is reproduced.
 \item \emph{The host contract} is met by a host constructed in Lean. The C runtime meets the part about calls, which is tested, with
@@ -684,22 +1191,25 @@ C runtime, batch engine, caches & Tested & Table~\ref{trust} \\
   recorded from. One run in 1,024 is repeated by the runtime.
 \item \emph{The batch engine} is compared with in-order execution on batches of up to 65,536 swaps, half of them attacks in some,
   in outcome, units, fee and every account byte. Ten builds with one part broken each were all noticed.
-\item \emph{The audit.} A tool walks every declaration of the compiled library and looks for foreign axioms. In the results, which are
-  the theorems named in this paper or marked as such by their names, it also looks for unused premises, for a premise that is the
-  constant \code{False}, and for conclusions that repeat a premise. At commit \code{c37bfea} it covered 101,885 theorems, 2,639 of them
-  results, in 994 modules, and found no foreign axiom and two unused premises. It cannot see that premises contradict each other. For
-  the main theorems a program, host and state that satisfy the premises are constructed.
+\item \emph{The audit.} A tool walks every declaration of the compiled library. It fails on an axiom other than the three, on a
+  foreign function that is not one of 34 listed by name and symbol (the 13 above under 14 names, and 20 that reach the
+  operating system and have no Lean body), on any other replacement of a Lean function by compiled code, and on a rewrite
+  rule for the compiler whose proof uses a foreign axiom. In the results, which are the theorems that an axiom gate of the library names, those named in this paper and those
+  marked as results by their names, it also fails on premises that contradict each other on their face: a proposition beside
+  its negation, bounds on one number that exclude each other, equalities of one term to different constructors, a type with
+  no element. It warns of unused premises and of conclusions that repeat a premise. \AuditSentence{} It does not decide whether
+  premises can hold together. For the main theorems a program, host and state that satisfy the premises are constructed.
 \end{itemize}
 
 \section{Defects found by the proofs}\label{sec:defects}
 
 Before it was proved, the compiler had been fuzzed against the interpreter and had replayed mainnet blocks with correct bank
-hashes. The proofs found ten defects in shipped code generation (Table~\ref{defecttable}). Appendix~\ref{app:defects} goes through
-them; here we describe two of them, and one in code that the proofs replaced.
+hashes. The proofs found ten defects in shipped code generation (Table~\ref{defecttable}), and the work around them found
+five more in code and models beside it. Appendix~\ref{app:defects} goes through them; here we describe five.
 
 \begin{table*}[t]
-\caption{Defects in shipped code. 1 to 10 were found while proving the code generators, 11 in review of the same code, and 12
-while hand-written code for token transfers was being replaced by proved code.}\label{defecttable}
+\caption{Defects. 1 to 10 were found while proving the code generators, 11 in review of the same code, 12 and 13 while
+hand-written code for token instructions was being replaced by proved code, 14 by replaying an emulator's steps through our additions to the model of the processor, and 15 by the audit of foreign functions.}\label{defecttable}
 \centering\footnotesize\setlength{\tabcolsep}{4pt}
 \begin{tabularx}{\textwidth}{@{}r>{\RR}Xll@{}}
 \toprule
@@ -718,6 +1228,9 @@ while hand-written code for token transfers was being replaced by proved code.}\
 \midrule
 11 & The replay of an idiom that compares two keys loses the branch behind it, and overwrites temporaries & ARMv8-A & \code{c37bfea} \\
 12 & Token instructions written in C charged wrong units for keys that agree in one of their four words & all & \code{3289ff3} \\
+13 & The decision function for burning tokens, in Lean and in the C printed from it, held a wrong constant for the incinerator's key and charged wrong units for owners that share its first word & all & \code{bc576df} \\
+14 & Our meaning of \code{UMULH} and \code{SMULH} accepted encodings that the processor rejects, and \code{BLR} and \code{BR} had no step for register 31 & model & \code{63afa3e} \\
+15 & A foreign function read a word of an array without a bounds check, and another wrote wrong bytes when the C compiler defines no byte order & all & \code{30866c1} \\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -727,7 +1240,8 @@ second register that holds the same address. The compiler knows nothing about th
 the host copies the shared account, and the window still points into the old copy: the load returns the balance before the payment.
 The invariant says that a window is the host address of its base, the specification of the store says that the host may move the
 account, and the two do not compose. A test finds this only if two registers alias without the compiler's knowledge, the account is
-still shared, and the loads on both sides share a check.
+still shared, and the loads on both sides share a check. Rows that open on demand have the same hazard at a load, and there
+it was stated as a theorem before any code relied on the opposite (\decl{stale\_window}).
 
 \para{Escape from the guest stack (9).} In versions 1 and 2 a program moves \code{r10} itself. The optimizer bounded the
 displacement of a frame access but restarted the count in every block, so a loop that moves \code{r10} by one frame each round
@@ -741,17 +1255,38 @@ agree in one word. A proof has to say what every comparison costs and so meets t
 it 13 differed, by 1 to 6 units in most, among them closing an account whose owner was chosen for the purpose. An owner is any 32 bytes,
 and a program can store what is left of its units, so anyone could have separated the validators that ran this code from the others.
 
+\para{A wrong constant under a true theorem (13).} The function that decides a burn declines owners whose first word is the
+system program's or the incinerator's, because the deployed program charges differently for them. The incinerator's word was
+written as a decimal number, and wrongly. The Lean function, the C term for it and the printed header held the same
+number, and the theorem that the C term computes the Lean function was true. What was wrong was the function, and only a
+statement about the deployed bytecode could show it: the runs that were written to prepare that statement differed from
+the bytecode in 64 of 2,972 answers, by 2 to 18 units. The certificate of Section~\ref{token} now reads the two comparisons
+out of the program's text, so a file with another constant is refused.
+
+\para{A model wider than the machine (14).} The two high multiplications have a field that the architecture fixes, and the
+emitter writes the fixed value. Our meaning for them did not look at the field. Nothing emitted was wrong, but the theorems
+on ARMv8-A images were about a machine that executes more encodings than the processor does, and a proof may then lean on a step that hardware would refuse. The replay of the emulator's steps found it at the first encoding with another value.
+
 \para{Common shape.} The defects sit where two features meet: a peephole and a flag register, a window and an account
 that moves, a narrow field and a large block. The number of combinations grows faster than anyone writes tests, and most need several
 coincidences at once. A proof passes through all of them, because the induction does not close otherwise. It is a poor judge of
 importance: an escape from the stack and 16 missing bits look alike, as a goal that does not close. Such a goal can be closed by
 adding a premise, and what turns it into a bug report is the question whether a program can violate that premise. Four of the ten lie
-in code that runs rarely, replays and refunds, which deserves tests of its own, such as running small programs with every budget.
+in code that runs rarely, replays and refunds, which deserves tests of its own, such as running small programs with every
+budget. The last three rows are of another kind: there a proof was true and its subject was not the thing that runs. They
+were found by comparing the subject with the thing: a specification with bytecode, a model with an emulator of the processor, a foreign
+function with the Lean code it stands for.
 
 \section{Evaluation}\label{sec:eval}
 
+\ifpendingresults The timings of Tables~\ref{replay}, \ref{vm}, \ref{pool} and~\ref{race} were taken before the version that
+this text describes, and the series on this version replaces them. Two parts of the replay's configuration have changed since
+they were taken. It ran traces that had not been proved; a proof has been the condition for using one since \code{f5e8d1e}.
+And it ran the usual token instructions in the C code whose costs were wrong for crafted keys (Section~\ref{sec:defects}). So
+none of its rows is the speed of the present version.\fi
+
 \begin{table*}[t]
-\caption{Seconds to replay 200 mainnet slots (80.0~s of chain time) at \code{2838408}: median and range of 5 runs, and speedup against
+\caption{Seconds to replay 200 mainnet slots (80.0~s of chain time) at \code{\ReplayCommit}: median and range of 5 runs, and speedup against
 unmodified Firedancer with as many execution tiles. The three right columns also use three compiler tiles on cores of their own, and the
 last two run code that an earlier replay of the same slots had stored. The traces of the last column had been compared with
 executions and not proved.}\label{replay}
@@ -760,9 +1295,9 @@ executions and not proved.}\label{replay}
 \toprule
 Tiles & Firedancer & First boot & Stored code & and traces \\
 \midrule
-1 & 28.41 (28.20--28.63) & 13.28 (13.15--13.66), 2.1$\times$ & 11.92 (11.80--12.20), 2.4$\times$ & 10.42 (10.08--10.45), 2.7$\times$ \\
-4 & 11.23 (11.19--11.28) & 5.04 (4.72--5.12), 2.2$\times$ & 3.70 (3.65--3.79), 3.0$\times$ & 3.14 (3.03--3.24), 3.6$\times$ \\
-8 & 10.94 (10.87--10.98) & 4.31 (4.26--4.67), 2.5$\times$ & 3.38 (3.35--3.43), 3.2$\times$ & 2.35 (2.32--2.43), 4.7$\times$ \\
+\ReplayRowOne \\
+\ReplayRowFour \\
+\ReplayRowEight \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -770,19 +1305,15 @@ Tiles & Firedancer & First boot & Stored code & and traces \\
 \para{Replay.} The workload is the 200 slots of Section~\ref{sec:workload}, replayed through the validator's own tiles, each in its
 sandbox, on a 16-vCPU AMD EPYC Genoa server. The clock covers parsing, signatures, scheduling, execution, commit and hashing, up to
 the last bank hash; accounts start in memory. The baseline is the commit \code{dc59571} of Firedancer on which the fork is based.
-With nothing compiled beforehand eight tiles replay the 200 slots in 4.31~s, 2.5 times as fast as upstream on eight (Table~\ref{replay}).
-With everything on and the code of an earlier replay in store they take 2.35~s, 4.66 times as fast as upstream on eight and
-12.1 times as fast as upstream on one. That is 58,300 transactions per second and 34 times the speed at which the chain produced them.
-
-Two parts of that configuration have changed since. The series ran traces that had not been proved; a proof has been the condition for using
-one since \code{f5e8d1e}. And it ran the usual token instructions in the C code whose costs were wrong for crafted keys
-(Section~\ref{sec:defects}); the documented setting now runs the proved transfers alone, about a third of the calls. No bank hash was
-wrong in any run. The replay has not been timed again with these changes, so none of its rows is the speed of the present version.
+With nothing compiled beforehand eight tiles replay the 200 slots in \ReplayFirstBootEight~s, \ReplayFirstBootFactor{} times as fast as upstream on eight (Table~\ref{replay}).
+With everything on and the code of an earlier replay in store they take \ReplayTracesEight~s, \ReplayTracesFactorEight{} times as fast as upstream on eight and
+\ReplayTracesFactorOne{} times as fast as upstream on one. That is \ReplayTps{} transactions per second and \ReplayChainFactor{} times the speed at which the chain produced them.
+No bank hash was wrong in any run.
 
 \begin{figure}[t]
 \centering
 \input{figures/time}
-\caption{Where eight execution tiles spend their time, in ms of tile time per slot. Totals at the right.}\label{fig:time}
+\caption{Where eight execution tiles spend their time in the series of Table~\ref{replay}, in ms of tile time per slot. Totals at the right.}\label{fig:time}
 \end{figure}
 
 Upstream gains 3\% from going from four tiles to eight, since two thirds of its tile time is waiting (Figure~\ref{fig:time}). Faster
@@ -797,26 +1328,52 @@ lets Clang optimize them.}\label{vm}
 \toprule
 Engine & ms & Instr. & Br. misses & vs.\ Agave \\
 \midrule
-\code{trjitt} Quick & 39.30 & 193.7 M & 0.11 M & 2.03$\times$ \\
-\code{trjitt} Full & 39.32 & 191.4 M & 0.11 M & 2.03$\times$ \\
-\code{trjitt} Compact & 44.22 & 256.3 M & 0.14 M & 1.80$\times$ \\
-\code{trjitt} Lazy & 49.00 & 261.7 M & 0.16 M & 1.63$\times$ \\
-Agave JIT & 79.70 & 783.3 M & 0.73 M & 1.00$\times$ \\
-Firedancer interpreter & 97.11 & 585.3 M & 4.67 M & 0.82$\times$ \\
-LLVM with profile & 38.05 & 184.7 M & 0.12 M & 2.09$\times$ \\
+\VmRowQuick \\
+\VmRowFull \\
+\VmRowCompact \\
+\VmRowLazy \\
+\VmRowAgave \\
+\VmRowFiredancer \\
+\VmRowLlvm \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \para{Programs alone.} Table~\ref{vm} compares engines on 2,407 recorded invocations of five trading venues from one slot, 83.07\% of
-its compute units, on one isolated core at 4.0~GHz. \code{Quick} is 2.03 times as fast as the compiler in Agave and comes within 4\%
+its compute units, on one isolated core at 4.0~GHz. \code{Quick} is \VmQuickFactor{} times as fast as the compiler in Agave and comes within \VmQuickGap{}
 of what a profile-guided offline build with Clang reaches. \code{Full} does not beat it on this mix. Compiling is slower: \code{Quick}
-takes 13 to 16 times as long as Agave's compiler, which is why code is stored and compiled in processes of its own.
+takes \VmCompileRatio{} times as long as Agave's compiler, which is why code is stored and compiled in processes of its own.
 
 \para{Against another engine.} Fang~\cite{blockrace} is an engine whose machine code is checked for each program by a checker proved in
 Rattle~\cite{rattle}. We repeated its author's race over 128 mainnet blocks on one isolated Zen~5 core (Appendix~\ref{app:race}). As a compiler
-inside an unchanged Agave, Fang's beats \code{trjitt} by 11\%. Between the whole engines, \code{emberdancer} took 1,651~ms and Fang
-1,706 when ours had replayed the window once before; on a first replay Fang is 1.04 times as fast.
+inside an unchanged Agave, Fang's beats \code{trjitt} by \RaceFangInAgave. Between the whole engines, \code{emberdancer} took \RaceEdWarm~ms and Fang
+\RaceFangWarm{} when ours had replayed the window once before; on a first replay Fang is \RaceFangFirst{} times as fast.
+
+\para{The cost of compiling.} A compiler that is a Lean program runs as fast as its use of memory allows: an array is
+updated in place when nothing else refers to it, and copied whole otherwise. Table~\ref{compilecost} counts the instructions
+that the compiler retires for 388 mainnet programs, with one thread. Two analyses that the late meter and the saving of
+registers across calls need took x86-64 \code{Quick} from 233.3 to 419.2 billion, rewriting them over flat arrays of words brought it to 270.0, and further work on
+the stages that decode and lower to 241.6. For ARMv8-A the count was ten times that of x86-64. Three references to the code buffer that
+outlived a write made the runtime copy the buffer again and again: 24,529~GB of copies over the 388 programs, for images of
+under 1~GB together. With the references gone the count is 7.2 times lower in \code{Quick} and 5.0 times in \code{Full}, and every ARMv8-A image is the same bytes. A check over
+the C that Lean generates reports a reference of that shape in the emitter.
+
+\begin{table}[t]
+\caption{Instructions retired to compile 388 mainnet programs with one thread, in units of $10^{9}$. The two targets were
+counted in different harnesses, so rows compare within a target only.}\label{compilecost}
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\columnwidth}{@{}>{\RR}Xrr@{}}
+\toprule
+ & \code{Quick} & \code{Full} \\
+\midrule
+x86-64, before the two analyses & 233.3 & 473.3 \\
+x86-64, with them & 419.2 & 658.4 \\
+x86-64, after the rewrites & 241.6 & 465 to 478 \\
+ARMv8-A, with the references & 2,719.0 & 2,962.7 \\
+ARMv8-A, without them & 376.4 & 587.5 \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \begin{table}[t]
 \caption{Captured mainnet transactions, each sent again by five other users with new wallets, derived addresses, other limits and
@@ -845,34 +1402,48 @@ Zen~5 cores, by share of attackers, before and after the change described in the
 \toprule
 Executor & Cores & Swaps/s & Factor \\
 \midrule
-Upstream, in order & 1 & 4,870 & 1.0$\times$ \\
-Native code, in order & 1 & 23,400 & 4.8$\times$ \\
-Split execution & 1 & 143,000 & 29$\times$ \\
-Split execution & 8 & 282,000 & 58$\times$ \\
+\PoolRowUpstream \\
+\PoolRowNative \\
+\PoolRowSplitOne \\
+\PoolRowSplitEight \\
 \midrule
 Attackers & Before, ms & After, ms & Speedup \\
 \midrule
-none & 39.7 & 38.7 & 23.1$\times$ \\
-one in ten & 91.5 & 80.0 & 11.0$\times$ \\
-half & 343.7 & 174.8 & 4.5$\times$ \\
+\PoolRowNone \\
+\PoolRowTenth \\
+\PoolRowHalf \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\para{One contested pool.} 16,384 swaps on one PumpSwap pool, each with seven calls into other programs, leave upstream at 4,870 swaps
+\para{One contested pool.} 16,384 swaps on one PumpSwap pool, each with seven calls into other programs, leave upstream at \PoolUpstreamRate{} swaps
 per second on any number of cores (Table~\ref{pool}). Split execution on one core outruns native code on one core six times, because the work is gone
 and not because it is spread.
 Mainnet blocks are not like this: the engine declines all of the 200 captured ones, and it is not part of the validator.
-Attackers name wrong accounts, frozen ones or the pool's own vault. With half of the batch attacks the engine took 343.7~ms. Most of
+Attackers name wrong accounts, frozen ones or the pool's own vault. With half of the batch attacks the engine took \PoolHalfBefore~ms. Most of
 that was adapting every recording to classes of transactions with a single member; giving classes of fewer than eight only the
-recordings that held most often brings it to 174.8.
+recordings that held most often brings it to \PoolHalfAfter.
 
 \para{Merged graphs.} On recorded mainnet calls the code of graphs takes 178 thousand machine instructions where the programs' own images
 take 193 thousand. Kinds of more than 360 guest instructions need 0.35 to 0.98 of the instructions of their program; small ones need
 more, so the library uses a graph only after timing it at least 3\% faster. No validator uses graphs yet. With calls into real programs 131 of 147 runs hit, with 2,559 inner
 calls, and none was wrong.
 
+\para{What is not measured here.} The effect of the late meter on x86-64 images, of multiplication in one step and of early
+runs on a replay has not been timed on this version. Appendix~\ref{app:skewcost} gives the counts that exist for each: for
+the meter those of a prototype, for multiplication instructions retired, for early runs none.
+
 \section{Related work}\label{sec:related}
+
+\para{Implementations and their composition.} The definition of Section~\ref{sec:skew} is Rideau's~\cite{towers}, who
+develops it in cubical type theory with further properties, among them the ones that let a running computation be moved
+between implementations~\cite{rideau18}; the part we use needs sets only, and the handover of partial implementations and
+the instance for machines that meet are stated here for our purpose. Verified compilers relate source and target by
+simulations that let one side stutter against a measure~\cite{compcert}; the relation is still asked of every state the
+target passes through. Deoptimization in dynamic compilers~\cite{deopt} is a handover in our sense, from optimized code to
+an interpreter at points where the interpreter's state can be rebuilt. Placing counters on the edges off a spanning tree
+is Knuth's and Stevenson's method for profiles~\cite{knuth73}, extended by Ball and Larus~\cite{balllarus}; Fang's engine
+too compares its meter in a fraction of its blocks.
 
 \para{Verified compilers for BPF.} Jitterbug~\cite{jitterbug} specifies and verifies the BPF compilers of the Linux kernel with
 automated proofs per instruction, and found 16 bugs in deployed ones. Its compilers translate one instruction at a time, which suits
@@ -881,7 +1452,7 @@ Coq~\cite{yuancav} and give a formal semantics of Solana's instruction set in Is
 x86-64 semantics as a basis for such proofs~\cite{lux86}. Yakovenko's \code{lean-svm-jit}~\cite{leansvm} is a Lean compiler for sBPF
 from which our interpreter semantics derives. We prove optimized whole programs, on machine models from outside. Kops~\cite{kops26} lets
 kernel modules add native operations, each proved equal to a sequence of eBPF instructions; there the program names the operation,
-and here the compiler finds the idiom in deployed bytecode and preserves its faults and its metering.
+and here the compiler finds the function in deployed bytecode and preserves its faults, its leftovers and its metering.
 
 \para{Verified compilers in general.} CompCert~\cite{compcert} and CakeML~\cite{cakeml} prove their compilers for all source programs,
 and so do we.
@@ -893,13 +1464,16 @@ Rattle's model of x86-64~\cite{rattle}, which leaves the compiler free to change
 \para{Traces and parallel execution.} Dynamo~\cite{dynamo} and TraceMonkey~\cite{tracemonkey} optimize recorded paths with guards that
 leave them. Our traces span a transaction, and leaving one means starting over, which a transaction that has not committed permits;
 this is what makes a certificate practical, since it has one entry and one exit. Block-STM~\cite{blockstm} executes optimistically and
-repeats what conflicts. Split execution makes the conflicting part small instead. It is close to operation-level concurrency control
-in databases, except that the operations are extracted from bytecode and need not commute.
+repeats what conflicts, with accounts as the unit of conflict. Early runs are optimistic in the same way and validate by the
+chunks that a run read; split execution makes the conflicting part small instead. It is close to operation-level
+concurrency control in databases, except that the operations are extracted from bytecode and need not commute.
 
-\para{Novelty.} New are the theorems about the emitted bytes of an optimizing sBPF compiler on two independent machine models with
-exact metering; the certificates for traces of whole transactions, inner calls and units included; the split of a chain of
-transactions along such traces; and the recognition of division from deployed code. Trace compilation, translation validation and
-read-copy-update are known, and are used here in a new setting.
+\para{Novelty.} New are the theorems about the emitted bytes of an optimizing sBPF compiler on two independent machine models with exact metering, also where the meter is charged off a spanning tree and may be overrun between comparisons; the
+replacement of a library function by one machine operation with its exact cost and leftovers; the certificates for traces of
+whole transactions, inner calls and units included; the entry of an image behind a prefix that was evaluated in advance; the
+split of a chain of transactions along such traces; and the recognition of division from deployed code. Skew
+implementations, trace compilation, translation validation, optimistic execution and read-copy-update are known, and are
+used here in a new setting.
 
 \section{Limitations}\label{limits}
 
@@ -907,26 +1481,26 @@ read-copy-update are known, and are used here in a new setting.
 repository, so others need a capture of their own to repeat it. No comparison covers forks beyond one rejected block, epoch
 boundaries, voting or block production, and neither system has voted on mainnet.
 
-\para{Memory layout.} The results on images hold on the memory that our hosts show to a program: stack and heap open to stores only in part
-and listed once more in the table of further regions, accounts in overlapping pieces (Section~\ref{chunks}), accounts that may be resized.
-\decl{emberdancer\_runs} and \decl{agave\_runs} say so for any accounts, any marks and any open part, of the tables that \code{emberdancer} and the
-adapters for Agave build, as a function in Lean describes them (\decl{host\_table}); what they still assume is where memory lies
-(\decl{TxPlacement.Lies}). The C and Rust code is not proved to be that function. For
-\code{emberdancer} the premise can be computed for a run: it writes down each table, and a check proved sound (\decl{tableB\_sound}) reads them. In a
-replay of 16 blocks it accepted all 87,814 tables, and it noticed all of 283,572 errors planted in them. What remains are accounts that a run makes
-longer. A store past the end of an account faults in the reference semantics, while a host may make the account longer; no result covers that.
-Where a system call does it, Result~\ref{res:image} allows it, but the constructed host of Result~\ref{res:tx} does not do it. In the 16 blocks
+\para{Where the definition is not yet carried through.} Four uses of slack are proved in part and do not reach the results
+on images. ARMv8-A images do not use the meter of Section~\ref{sec:meter}. Tables with rows that open on demand, and
+accounts that grow at a store, are proved for single accesses and on the reference machine, while a validator that runs
+transactions early shows such tables to whole programs. A graph that hands over in the middle is proved as a model on the
+reference machine, and the image that is entered behind a prefix is proved for prefixes. And the results on early runs are about the
+reference semantics and a model of a transaction. Early runs and synthesized traces are options of the validator and are
+off unless asked for, as native code is: as it comes, it interprets.
+
+\para{Memory layout.} The C and Rust code that builds the region tables is not proved to be the function that
+Result~\ref{res:tx} speaks of; what is assumed beyond it is where memory lies (\decl{TxPlacement.Lies}). For
+\code{emberdancer} the premise can be computed for a run: it writes down each table, and a check proved sound reads them. In a
+replay of 16 blocks it accepted all 87,814 tables, and it noticed all of 283,572 errors planted in them. In the 16 blocks
 accounts were made longer 34 times, always by a system call that fills memory.
 
-\para{Versions.} The text describes \code{trjitt} at \code{b7b757c} and \code{emberdancer} at \code{9de28ef}, which records region tables since \code{8f6ff5b}, and the use of the search
-of the region table (Appendix~\ref{app:overlap}) at \code{b49613f}. Measurements are from the
-versions named in the reports they are quoted from; the replay of Table~\ref{replay} is older than the measures of
-Sections~\ref{users} and~\ref{token}. Native code, traces and direct token transfers are options of the validator: as it comes, it
-interprets.
+\para{Versions.} The text describes \code{trjitt} at \code{0527bf1} and \code{emberdancer} at \code{67b82c1}. Measurements are
+from the versions named in the reports they are quoted from.
 
-\para{Trusted base.} A user relies on Lean's kernel and its compiler to C, 13 C functions in the place of Lean ones, the C compiler, two
-machine models and our additions to one of them, Firedancer, and the tested C
-runtime (Table~\ref{trust}). A wrong bank hash stops a validator from following the chain; if many ran the same faulty component they
+\para{Trusted base.} A user relies on Lean's kernel and its compiler to C, 13 C functions in the place of Lean ones and 20
+that reach the operating system, the C compiler, two machine models and our additions to one of them, Firedancer, and the
+tested C runtime (Table~\ref{trust}). A wrong bank hash stops a validator from following the chain; if many ran the same faulty component they
 would fork together. The store of compiled code is executable, so whoever can write it controls the validator.
 
 \para{Reproducibility and AI disclosure.} Code, proofs and reports are in the two repositories, under the Apache 2.0 licence.
@@ -936,7 +1510,7 @@ a declaration exists does not show that it is proved; building the library and r
 and reports, and the text of this paper, were written with AI models under the author's direction: Anthropic's Claude Opus 5.5,
 Claude Opus 5.6 and Claude Fable 5.2, OpenAI's GPT-6.3 Astra, Google's Gemini 4 Carbon and Gemini 4 Neon, and Moonshot AI's Kimi. The
 Lean kernel checks the proofs whoever wrote them. Statements, definitions and measurements have no such check, and errors in them are
-ours. The work stands on LNSym, Zellic's x86-64 semantics, \code{lean-svm-jit}, Agave, Firedancer, LiteSVM and Mesa.
+ours. The work stands on LNSym, Zellic's x86-64 semantics, \code{lean-svm-jit}, Rideau's Towers, Agave, Firedancer, LiteSVM and Mesa.
 
 \bibliographystyle{abbrvunsrt}
 \bibliography{refs}

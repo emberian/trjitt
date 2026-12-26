@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the paper against the repositories it describes.
 
-    python3 docs/paper/verify_paper_claims.py [CLAIMS ...] [--repo NAME=PATH ...] [--deny FILE] [--no-pdf]
+    python3 docs/paper/verify_paper_claims.py [CLAIMS ...] [--repo NAME=PATH ...] [--deny FILE] [--no-pdf] [--final]
 
 `claims.toml` belongs to `main.tex` (checked by default when no CLAIMS file is passed). Such a file pins one commit per
 repository and lists what the paper relies on. Everything is read from the pinned commits with git, so uncommitted or later
@@ -22,6 +22,11 @@ and with ` | ` between the cells of a table. The script checks that (main.tex is
 * paths     every file the paper names exists;
 * abstract  the abstract in hexagon_meta.json is the paper's;
 * extracted the statements in generated_theorems.tex were taken from the sources of the pinned commit, and all are used;
+* macro     every measured figure that a later measurement may replace is a macro of results.tex. Each has a `[[macro]]` entry with
+            its value, the words of the report it was read from, and `status`: "measured" for a figure of the described version,
+            "pending" for one of an older version that the final measurement replaces (its line in results.tex ends in "% pending").
+            The macros are put in place before the paper is read, so their figures are checked like any other. `--final` fails
+            while one is pending;
 * pdf       the PDF is what the source compiles to, and neither it nor any file here contains a home directory or
             a word of the --deny list.
 
@@ -118,6 +123,26 @@ def whole(path):
     return re.sub(r"\\input\{([^{}]+)\}", part, path.read_text())
 
 
+def result_macros(path):
+    """The macros of results.tex: name -> (value, pending). One macro on one line; a line that ends in the comment
+    "pending" holds a figure of an older version than the paper describes."""
+    out = {}
+    if not path.exists():
+        return out
+    for line in path.read_text().splitlines():
+        m = re.match(r"\\newcommand\{\\([A-Za-z]+)\}\{(.*)\}[ \t]*(%.*)?$", line)
+        if m:
+            out[m[1]] = (m[2], bool(m[3]) and m[3].strip("% \t") == "pending")
+    return out
+
+
+def expand(s, macros):
+    """`s` with the macros of results.tex in place, so that their figures are read as the paper prints them."""
+    for name in sorted(macros, key=len, reverse=True):
+        s = re.sub(rf"\\{name}(?![A-Za-z])(?:\{{\}})?", lambda m: macros[name][0], s)
+    return s
+
+
 def declaration(text, name):
     """The source of a declaration, up to the next blank line."""
     m = re.search(rf"^[^\n]*\b{KIND}\s+(?:[\w.]+\.)?{re.escape(name)}(?![\w'])", text, re.M)
@@ -133,6 +158,7 @@ def main():
     ap.add_argument("--repo", action="append", default=[], metavar="NAME=PATH")
     ap.add_argument("--deny", type=pathlib.Path, help="file with words that must not appear, one per line")
     ap.add_argument("--no-pdf", action="store_true", help="skip the checks that need typst, pdflatex and pdftotext")
+    ap.add_argument("--final", action="store_true", help="fail while a macro of results.tex is pending")
     a = ap.parse_args()
     bad = 0
     for f in a.claims or sorted(HERE.glob("*claims.toml")):
@@ -174,6 +200,8 @@ def check_paper(a, claims_file):
     body = (whole(typ) if tex else typ.read_text()).split("% BODY\n" if tex else "// BODY\n", 1)[1]
     body = re.sub(r"(?<!\\)%.*" if tex else r"^\s*//.*$", "", body, flags=re.M)
     body = body.replace("\\brk ", "")
+    macros = result_macros(HERE / "results.tex") if tex else {}
+    raw_body, body = body, expand(body, macros)
     prose = plain(body) if tex else flat(body)
 
     def in_paper(texts, what):
@@ -229,6 +257,47 @@ def check_paper(a, claims_file):
             check("source", not loose, f"{t!r}: {sorted(loose)} not in the words quoted from {c['file']}")
             covered |= numbers(t)
 
+    # Measured figures that a later measurement may replace.
+    listed = {}
+    for c in claims.get("macro", []):
+        listed[c["name"]] = c
+        have_macro = c["name"] in macros
+        check("macro", have_macro, f"{c['name']} is listed but results.tex does not define it")
+        if not have_macro:
+            continue
+        value, pending = macros[c["name"]]
+        check("macro", value == c["value"], f"\\{c['name']} is {value!r} in results.tex and {c['value']!r} in the claims")
+        check("macro", c.get("status") in ("measured", "pending") and (c.get("status") == "pending") == pending,
+              f"\\{c['name']}: status {c.get('status')!r}, and results.tex {'marks' if pending else 'does not mark'} it as pending")
+        check("macro", bool(c.get("remeasure")), f"\\{c['name']}: say with `remeasure` which report or command gives the figure")
+        check("used", re.search(rf"\\{c['name']}(?![A-Za-z])", raw_body) is not None, f"the paper does not use \\{c['name']}")
+        if a.final:
+            check("macro", not pending, f"\\{c['name']} is still pending")
+        shown = plain(value)
+        if "expr" in c:
+            env = {"sum": sum, "min": min, "max": max}
+            for n, (v, _) in macros.items():
+                try:
+                    env[n] = float(plain(v).replace(",", ""))
+                except ValueError:
+                    pass
+            got = format(eval(c["expr"], {"__builtins__": {}}, env), c["format"])
+            check("macro", got == shown.replace(",", "").rstrip("%"), f"\\{c['name']}: {c['expr']} = {got}, not {shown}")
+        else:
+            text = text_of(c)
+            check("macro", text is not None, f"\\{c['name']}: cannot read {c.get('file', c.get('commit'))}")
+            have = flat(re.sub(r"[`*]", "", text or ""))
+            for m in c["match"]:
+                check("macro", flat(re.sub(r"[`*]", "", m)) in have, f"\\{c['name']}: {c.get('file', c.get('commit'))} does not say {m!r}")
+            loose = numbers(shown) - set().union(*(numbers(m) for m in c["match"])) - set(c.get("rounded", []))
+            check("macro", not loose, f"\\{c['name']}: {sorted(loose)} not in the words quoted")
+        covered |= numbers(shown)
+    for n in sorted(macros.keys() - listed.keys()):
+        check("macro", False, f"\\{n} of results.tex has no [[macro]] entry")
+    if macros:
+        waiting = sorted(n for n, (_, p) in macros.items() if p)
+        print(f"results.tex: {len(macros)} macros, {len(waiting)} pending" + (": " + ", ".join(waiting) if waiting else ""))
+
     # Counts.
     for c in claims.get("count", []):
         r = repos[c.get("repo", home)]
@@ -278,7 +347,7 @@ def check_paper(a, claims_file):
     meta = HERE / "hexagon_meta.json"
     if tex and meta.exists():
         abstract = re.search(r"\\textbf\{Abstract\.\}\\quad(.*?)\\par\}", typ.read_text(), re.S)
-        check("abstract", abstract is not None and plain(abstract[1]) == json.loads(meta.read_text())["abstract"],
+        check("abstract", abstract is not None and plain(expand(abstract[1], macros)) == json.loads(meta.read_text())["abstract"],
               "hexagon_meta.json has another abstract than the paper")
 
     # Statements printed from the compiled library.

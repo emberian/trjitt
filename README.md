@@ -25,7 +25,7 @@ The proofs use Lean's three standard axioms and nothing else. There is no `sorry
 - To measure it: [docs/running-block-race.md](docs/running-block-race.md).
 - The paper: [PDF](docs/paper/main.pdf), [sources and the check of its claims](docs/paper/).
 - DeFi, simulation and analysis: [five venues of slot 482,653,434](docs/mainnet-defi-5venue.md), [simulation engine](docs/provider-simulation-engine.md), [running transactions before their turn](docs/running-before-the-turn.md), [contention on one pool, and synthesized traces](docs/symbolic-pool-fission.md), [per-slot partial evaluation](docs/per-slot-partial-evaluation.md), [static analysis](docs/static-contract-analysis.md), [decompiler](docs/decompile.md), [GPU quotes](docs/gpu-quote-library.md).
-- The compiler: [speed of the compiler](docs/compiler-performance.md), [order of the blocks](docs/block-order.md), [code size](docs/native-memory.md), [tiering](docs/zero-stall-tiering.md), [8-lane AVX-512](docs/avx512-native-simd8-jit.md).
+- The compiler: [speed of the compiler](docs/compiler-performance.md), [order of the blocks](docs/block-order.md), [code size](docs/native-memory.md), [tiering](docs/zero-stall-tiering.md), [what is still slow, ranked](docs/perf-ledger-ranked.md), [8-lane AVX-512](docs/avx512-native-simd8-jit.md).
 - Benchmark reports: [whole blocks in Agave and Firedancer](docs/mainnet-full-validator-bench.md), [block production and 27 slots in a row](docs/validator-prod-bench.md), [one slot, VM only](docs/mainnet-block-bench.md), [GPU block megakernel](docs/rdna2-block-megakernel.md), [GPU batches and direct `gfx1031` code](docs/rdna2-gpu-bench.md).
 
 ---

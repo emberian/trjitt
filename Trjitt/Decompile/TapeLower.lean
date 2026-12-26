@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.TapePlan
+import Trjitt.Decompile.KindNextUse
 
 /-!
 # Code for paths
@@ -226,7 +227,7 @@ def LowEnv.nc : Nat := E.D.nc
 def LowEnv.const? (a : Nat) : Option UInt64 := if a < E.nc then E.D.consts[a]? else none
 
 /-- When a value is read next, from step `i` on, before step `hi`. -/
-def LowEnv.nextUse (v i hi : Nat) : Option Nat := ((E.uses.getD v #[]).find? (i ≤ ·)).bind fun n => if n < hi then some n else none
+def LowEnv.nextUse (v i hi : Nat) : Option Nat := nextBefore (E.uses.getD v #[]) i hi
 
 def LowEnv.load? (v : Nat) : Option (MemWidth × Nat) := if v < E.nc then none else match E.D.nds[v - E.nc]? with | some (.op (.load w a)) => some (w, a) | _ => none
 

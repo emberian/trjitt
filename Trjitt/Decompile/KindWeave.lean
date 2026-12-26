@@ -44,6 +44,7 @@ inductive Advice where
   /-- Here another tree begins. `visit`: a name for this place on the way. -/
   | edge (visit : Nat)
   | done (r0 units : Vl)
+  | cut (vs : List Vl) (units : Vl)
   | call (h : UInt32) (regs : Array Vl) (units : Vl) (visit : Nat)
   /-- Look at what would come from another state; the tree is a miss. -/
   | pretend (τ : KSt)
@@ -90,7 +91,11 @@ def weave : Nat → KSt → β → α → BTree × α
     | (.peek w a, b, g) => if a.ok σ.n && σ.fresh a w.bytes.toNat then let r := weave n (σ.peek w a) b.1 g; (.op (.load w a) r.1, r.2) else (.miss, g)
     | (.pay w a x, b, g) => if σ.owes L w a x then let r := weave n (σ.pay w a) b.1 g; (.op (.store w a x) r.1, r.2) else (.miss, g)
     | (.edge v, _, g) => (.edge { σ with visit := v }, g)
-    | (.done r u, _, g) => (match kstep P L σ (.done r u) with | some .halt => .done r u | _ => .miss, g)
+    | (.done r u, _, g) => (if cutExitOk L σ then match kstep P L σ (.done r u) with | some .halt => .done r u | _ => .miss else .miss, g)
+    | (.cut vs u, _, g) =>
+      (match L.cut with
+       | some c => if cutVals L σ c == some vs && σ.units == some u then .wrap (cutStores c.hoBase vs) (.done (.k 0) u) else .miss
+       | none => .miss, g)
     | (.call h regs u v, _, g) => (if callFits P C σ h regs u then .call h regs u { σ.after C h with visit := v } else .miss, g)
     | (.pretend τ, b, g) => (.miss, (weave n τ b.1 g).2)
     | (.stop, _, g) => (.miss, g)
@@ -218,7 +223,20 @@ theorem weave_tracks (A : Array KSt) (tgt : KSt → Nat × Array Vl) : ∀ (n : 
       · exact .miss
     · dsimp only
       split
-      · rename_i hs; exact .halt hs
+      · rename_i hcut
+        split
+        · rename_i hs; exact .halt hs hcut
+        · exact .miss
+      · exact .miss
+    · dsimp only
+      split
+      · rename_i c hc
+        split
+        · rename_i h
+          rw [Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h
+          rw [link_wrap]
+          exact .cut hc h.1 h.2
+        · exact .miss
       · exact .miss
     · dsimp only
       split
@@ -281,8 +299,8 @@ theorem start_fit (P : VerifiedProgram) (L : Lims) : (startSt P L).fit L = true 
   · rename_i E _
     have bare : ∀ (l : List (UInt64 × MemWidth × UInt64)) (z : List (Nat × Nat)), ({ E.bare with cells := l.map fun w => ⟨.k w.1, w.2.1, .k w.2.2⟩, zero := z } : KSt).fit L = true := by
       intro l z
-      simp only [KSt.fit, KSt.wf, Midway.bare, List.all_nil, Bool.and_true, Bool.true_and, Option.isSome_some, Bool.and_eq_true, List.all_map, List.all_eq_true]
-      refine ⟨⟨by simp [E.reg_ok], rfl⟩, fun w _ => rfl⟩
+      simp only [KSt.fit, KSt.wf, Midway.bare, List.all_nil, Bool.and_true, Bool.true_and, Option.isSome_some, Bool.and_eq_true, List.all_map]
+      refine ⟨⟨⟨by simp [E.reg_ok], E.kframes_ok⟩, decide_eq_true (by unfold Midway.n; omega)⟩, List.all_eq_true.mpr fun w _ => rfl⟩
     unfold Midway.state
     dsimp only
     split
@@ -294,11 +312,19 @@ theorem start_entails (P : VerifiedProgram) (L : Lims) : entails (startSt P L) (
   unfold startSt startArgs
   split
   · rename_i E _
-    have bare : ∀ (l : List Cell) (z : List (Nat × Nat)), (l.all fun c => KSt.find { E.bare with cells := l } (c.a.sub Midway.args) c.w == some (c.x.sub Midway.args)) = true →
-        entails { E.bare with cells := l, zero := z } { E.bare with cells := l, zero := z } Midway.args = true := by
+    have hok : E.argsOf.all (·.ok E.n) = true := by
+      rw [Array.all_eq_true]
+      intro i hi
+      simp only [Midway.argsOf, Array.getElem_ofFn, Vl.ok, decide_eq_true_eq]
+      simp only [Midway.argsOf, Array.size_ofFn] at hi
+      exact hi
+    have hu : entReg E.argsOf (some (.v 11 0)) (some (.v 11 0)) = true := by
+      simp [entReg, Vl.sub, E.argsOf_getD (r := 11) (by unfold Midway.n; omega), Vl.plus]
+    have bare : ∀ (l : List Cell) (z : List (Nat × Nat)), (l.all fun c => KSt.find { E.bare with cells := l } (c.a.sub E.argsOf) c.w == some (c.x.sub E.argsOf)) = true →
+        entails { E.bare with cells := l, zero := z } { E.bare with cells := l, zero := z } E.argsOf = true := by
       intro l z h
-      simp only [entails, Midway.bare, Bool.and_eq_true, beq_self_eq_true, List.all_nil, List.zip_nil_left, and_true, true_and] at h ⊢
-      refine ⟨⟨⟨⟨⟨by simp [Midway.args, Vl.ok], rfl⟩, ?_⟩, by decide⟩, h⟩, List.all_eq_true.mpr fun s hs => List.any_eq_true.mpr ⟨s, hs, by simp⟩⟩
+      simp only [entails, Midway.bare, Bool.and_eq_true, beq_self_eq_true, List.all_nil, and_true, true_and] at h ⊢
+      refine ⟨⟨⟨⟨⟨⟨⟨by simp [Midway.argsOf], hok⟩, rfl⟩, ?_⟩, E.kframes_ent⟩, hu⟩, h⟩, List.all_eq_true.mpr fun s hs => List.any_eq_true.mpr ⟨s, hs, by simp⟩⟩
       rw [List.all_eq_true]
       intro r hr
       have hr := List.mem_range.mp hr

@@ -210,6 +210,16 @@ def advise (σ : KSt) (b : Way) : BM Say := do
     let b0 := b
     if !b.areas.isEmpty then return ← askArea b.forked b.split b.asks b.areas
     let pc := σ.pc
+    if let some cut := E.L.cut then
+      if pc == cut.pc && σ.frames.length == cut.frames.length then
+        if !σ.stale.isEmpty then
+          if let some (w, a, x) := σ.stale.findSome? fun s => σ.debt E.L s.1 s.2 then
+            return ← say (.pay w a x) b0 b0
+          for s in σ.stale do want s.1 s.2
+          return ← say (.pretend { σ with stale := [] }) {} {}
+        match cutVals E.L σ cut, σ.units with
+        | some vs, some u => return ← say (.cut vs u) {} {}
+        | _, _ => return ← giveUp s!"{pc}: cannot hand over at cut"
     -- who is waiting, where every caller is known: what runs did here they did for this chain of callers
     let site : Nat × UInt64 := (pc, chainAt σ)
     -- a word that every run found here as it was at its start
@@ -900,9 +910,20 @@ theorem nothing_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} 
   | zero => cases h
   | succ n => unfold grun at h; rw [show (Built.nothing P L why r).whole = ⟨#[.miss]⟩ from rfl, key] at h; cases h
 
+theorem nothing_answersCut {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {c : HandoverCut} (why : Array String) (r : Nat) :
+    AnswersCut P sys L c (Built.nothing P L why r).whole nodeFuel := by
+  intro p hp f n hf hcu out h ho
+  exfalso
+  have key : ∀ f' ρ m, gseg P.version ⟨#[.miss]⟩ f' 0 ρ m = none := by
+    intro f' ρ m; cases f' <;> simp [gseg, gtree]
+  cases n with
+  | zero => cases h
+  | succ n => unfold grun at h; rw [show (Built.nothing P L why r).whole = ⟨#[.miss]⟩ from rfl, key] at h; cases h
+
 /-- **Every graph that is built gives the program's answers**, whatever the runs were that it was built from. -/
 theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S : CallSpec} (hg : P.cfg.enableStackFrameGaps = false) (hS : Obeys sys S) (seen : Seen) (apart : Bool)
-    (extra : Array Bool) (ghost : Nat → Nat → Vl) : ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat) (dues : Std.HashMap NKey (List (Nat × Nat))), Answers P sys L ((build P L S seen apart f left keep r dues).graph extra ghost) nodeFuel
+    (extra : Array Bool) (ghost : Nat → Nat → Vl) (hcut : L.cut = none := by rfl) :
+    ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat) (dues : Std.HashMap NKey (List (Nat × Nat))), Answers P sys L ((build P L S seen apart f left keep r dues).graph extra ghost) nodeFuel
   | 0, _, _, _, _ => trim_answers (nothing_answers _ _) _ rfl _
   | f + 1, left, keep, r, dues => by
     unfold build
@@ -910,9 +931,24 @@ theorem build_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {S
     split
     · exact trim_answers (nothing_answers _ _) _ rfl _
     split
-    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS) _ _) _ rfl _
-    · exact build_answers hg hS seen apart extra ghost f _ _ _ _
+    · exact trim_answers (sift_answers ((knit_follows (P := P) (L := L) (C := S) hg _ _).answers hS hcut) _ _) _ rfl _
+    · exact build_answers hg hS seen apart extra ghost hcut f _ _ _ _
+
+/-- **Every handover-cut graph (`G_pre`) that is built gives the program's answers or exact handover state.** -/
+theorem build_answersCut {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {c : HandoverCut} {S : CallSpec} (hg : P.cfg.enableStackFrameGaps = false) (hS : Obeys sys S) (hcut : L.cut = some c)
+    (seen : Seen) (apart : Bool) (extra : Array Bool) (ghost : Nat → Nat → Vl) :
+    ∀ (f left : Nat) (keep : List (Nat × Nat)) (r : Nat) (dues : Std.HashMap NKey (List (Nat × Nat))), AnswersCut P sys L c ((build P L S seen apart f left keep r dues).graph extra ghost) nodeFuel
+  | 0, _, _, _, _ => trim_answersCut (nothing_answersCut _ _) _ rfl _
+  | f + 1, left, keep, r, dues => by
+    unfold build
+    dsimp only
+    split
+    · exact trim_answersCut (nothing_answersCut _ _) _ rfl _
+    split
+    · exact trim_answersCut (sift_answersCut ((knit_follows (P := P) (L := L) (C := S) hg _ _).answersCut hS hcut) _ _) _ rfl _
+    · exact build_answersCut hg hS hcut seen apart extra ghost f _ _ _ _
 
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.build_answers
+#trjitt_verify_axioms Trjitt.Decompile.Kind.build_answersCut

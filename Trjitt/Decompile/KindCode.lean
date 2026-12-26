@@ -34,6 +34,9 @@ structure Lay where
   own : List (Nat × Nat) := []
   /-- What `r10` holds. Machine code reaches the frame below it without a look at the region. -/
   fp : UInt64 := 0x200001000
+  /-- Base stack address for saved caller frame registers (`4 * depth` 8-byte words) when `L.entry` has
+      suspended frames (`call_depth >= 1`) with dynamic saved `r6..r9`. Zero when unused. Lies inside `own`, at or above `jEnd`. -/
+  fregs : UInt64 := 0
   deriving Repr, Inhabited
 
 def Lay.jEnd (Y : Lay) : Nat := Y.jnl.toNat + 16 * Y.pairs
@@ -257,13 +260,15 @@ def qfits (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Arr
 def qready (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (Y : Lay) (s : QSt) (h : UInt32) (regs : Array Vl) (u : Vl) : Bool :=
   (decide (s.st.pc < Q.numSlots) && decide (Q.insns[s.st.pc]! = some (.callSyscall h))) && qfits L C Y s h regs u
 
-/-- All is ready for the end: `r0 = 1`, the program's value and units in their words, and the units not below zero. -/
+/-- All is ready for the end: `r0 = 1`, the program's value and units in their words, every dropped store in the code's own words, and the units not below zero. -/
 def qends (Y : Lay) (s : QSt) (t : GTree) : Bool :=
   match t with
   | .done r u =>
     let σ := s.st
     σ.frames.isEmpty && σ.reg 0 == some (.k 1) && σ.find (.k Y.ret) .b8 == some r &&
-      σ.find (.k Y.units) .b8 == some u && match σ.span u with | some (_, h) => decide (h < 2 ^ 63) | none => false
+      σ.find (.k Y.units) .b8 == some u &&
+      σ.stale.all (fun x => decide (x.2 ≤ x.1) || ((Y.jnl.toNat, Y.jEnd) :: Y.own).any fun o => decide (o.1 ≤ x.1 ∧ x.2 ≤ o.2)) &&
+      match σ.span u with | some (_, h) => decide (h < 2 ^ 63) | none => false
   | _ => false
 
 /-- The code ends here. -/
@@ -272,9 +277,50 @@ def qdone (Q : VerifiedProgram) (Y : Lay) (s : QSt) (t : GTree) : Bool :=
 
 def QSt.wf (L : Lims) (s : QSt) : Bool := s.st.wf L && s.top.ok s.st.n && s.logged.all (·.ok s.st.n)
 
-/-- The words of its own that the code may keep: on the stack, the word of the units among them. -/
+/-- Whether any suspended frame in `E` has a live dynamic (non-pinned, non-dead) saved `r6..r9`. -/
+def Midway.hasDynFrames (E : Midway) : Bool :=
+  E.frames.any fun f => (List.range 4).any fun j => !f.dead.contains j && (f.pins.getD j none).isNone
+
+/-- Memory cells at `[base, base + 32 * depth)` carrying dynamic saved caller frame registers (`r6..r9`). -/
+def Midway.frameCells (E : Midway) (base : UInt64) : List Cell :=
+  let rec go (k : Nat) : List MidwayFrame → List Cell
+    | [] => []
+    | f :: rest =>
+      let here := (List.range 4).filterMap fun j =>
+        if !f.dead.contains j && (f.pins.getD j none).isNone then
+          some ⟨.k (base + (8 * (4 * k + j)).toUInt64), .b8, .v (12 + 4 * k + j) 0⟩
+        else none
+      here ++ go (k + 1) rest
+  go 0 E.frames
+
+/-- Stack range occupied by dynamic frame-register handoff slots (`[]` when `Y.fregs = 0` or `frames = []`). -/
+def codeStale (L : Lims) (Y : Lay) : List (Nat × Nat) :=
+  match L.entry with
+  | some E =>
+    if Y.fregs != 0 && !E.frames.isEmpty && L.own Y.fregs.toNat (32 * E.frames.length) then
+      [(Y.fregs.toNat, Y.fregs.toNat + 32 * E.frames.length)]
+    else []
+  | none => []
+
+/-- Initial memory cells known to `Q` at entry (empty unless `Y.fregs != 0`). -/
+def codeCells (L : Lims) (Y : Lay) : List Cell :=
+  match L.entry with
+  | some E =>
+    if Y.fregs != 0 then
+      let cs := E.frameCells Y.fregs
+      if cs.all fun c => (cs.find? fun d => decide (d.a = c.a ∧ d.w = c.w)).map (·.x) == some c.x then cs else []
+    else []
+  | none => []
+
+/-- The words of its own that the code may keep: on the stack, the word of the units among them,
+    and if `fregs ≠ 0` the frame-register handoff slice lies inside `own` at or above `jEnd`. -/
 def Lay.wf (L : Lims) (Y : Lay) : Bool :=
-  (Y.own.all fun r => decide (0x200000000 ≤ r.1 ∧ r.2 ≤ 0x200000000 + L.stack)) && L.own Y.units.toNat 8 && L.own Y.jnl.toNat (16 * Y.pairs) && decide (0 < Y.pairs ∧ Y.jEnd < 2 ^ 64)
+  (Y.own.all fun r => decide (0x200000000 ≤ r.1 ∧ r.2 ≤ 0x200000000 + L.stack)) && L.own Y.units.toNat 8 && L.own Y.jnl.toNat (16 * Y.pairs) && decide (0 < Y.pairs ∧ Y.jEnd < 2 ^ 64) &&
+    match L.entry with
+    | some E => Y.fregs == 0 || E.frames.isEmpty ||
+        (decide (Y.jEnd ≤ Y.fregs.toNat ∧ 0x200000000 ≤ Y.fregs.toNat ∧ Y.fregs.toNat + 32 * E.frames.length ≤ 0x200000000 + L.stack) &&
+          Y.own.any fun r => decide (r.1 ≤ Y.fregs.toNat ∧ Y.fregs.toNat + 32 * E.frames.length ≤ r.2))
+    | none => Y.fregs == 0
 
 /-- The register that brings the units, where a graph begins in the middle of a run: one that the graph has no variable for. If there is none it is `r0`, and the code has to do without what was there. -/
 def Midway.spare (E : Midway) : Nat := ((List.range 10).find? fun r => match E.reg r with | some (.v ..) => false | _ => true).getD 0
@@ -287,14 +333,17 @@ def codeRegs (L : Lims) (Y : Lay) : Array (Option Vl) := match L.entry with
   | none => #[none, some (.k 0x400000000), some (.v 0 0), some (.v 1 0), none, none, none, none, none, none, some (.k Y.fp)]
   | some E => #[E.code 0, E.code 1, E.code 2, E.code 3, E.code 4, E.code 5, E.code 6, E.code 7, E.code 8, E.code 9, some (.k Y.fp)]
 
-/-- And what of its memory is zero: in the middle of a run only the words that are its own. -/
+/-- And what of its memory is zero: in the middle of a run only the words that are its own (excluding any frame-register handoff slots). -/
 def codeZero (L : Lims) (Y : Lay) : List (Nat × Nat) := match L.entry with
   | none => [(0x200000000, 0x200000000 + L.stack), (0x300000000, 0x300000000 + L.heap)]
-  | some _ => (Y.jnl.toNat, Y.jEnd) :: Y.own
+  | some E =>
+    if Y.fregs != 0 && !E.frames.isEmpty then
+      cutRange Y.fregs.toNat (Y.fregs.toNat + 32 * E.frames.length) ((Y.jnl.toNat, Y.jEnd) :: Y.own)
+    else (Y.jnl.toNat, Y.jEnd) :: Y.own
 
 /-- How the code starts. -/
 def codeStart (Q : VerifiedProgram) (L : Lims) (Y : Lay) : QSt :=
-  { st := { pc := Q.entryPc, regs := codeRegs L Y, frames := [], units := none, cells := [], stale := [], bnds := [], n := startSize L, zero := codeZero L Y },
+  { st := { pc := Q.entryPc, regs := codeRegs L Y, frames := [], units := none, cells := codeCells L Y, stale := codeStale L Y, bnds := [], n := startSize L, zero := codeZero L Y },
     top := .k Y.jnl, logged := [] }
 
 /-! ## System calls -/

@@ -135,7 +135,18 @@ def top (w : MemWidth) : UInt64 := match w with | .b1 => 0xff | .b2 => 0xffff | 
 
 /-! ## One instruction -/
 
-/-- A place in the middle of a run where a graph may begin, and what it counts on there: some registers and some words of memory. No caller is waiting. -/
+/-- One suspended caller frame at a mid-run entry (`call_depth >= 1`), innermost first. -/
+structure MidwayFrame where
+  ret : Nat
+  r10 : UInt64
+  /-- Saved `r6..r9` values pinned as constants (indices `0..3`). -/
+  pins : Array (Option UInt64) := #[]
+  /-- Saved register indices in `0..3` (for `r6..r9`) that nobody reads again. -/
+  dead : List Nat := []
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A place in the middle of a run where a graph may begin, and what it counts on there: some registers,
+    zero or more suspended caller frames (`frames`, innermost first), and some words of memory. -/
 structure Midway where
   pc : Nat
   /-- Registers that hold this value. -/
@@ -143,7 +154,26 @@ structure Midway where
   /-- Registers that the graph says nothing of: nobody reads them again. -/
   dead : List Nat := []
   words : List (UInt64 × MemWidth × UInt64) := []
+  /-- Suspended caller frames at `pc`, innermost first (`[]` at call depth 0). -/
+  frames : List MidwayFrame := []
   deriving Repr, Inhabited
+
+/-- Handover cut-point for synthesizing `G_pre` (`entry -> head_pc`): when `σ` reaches `pc`
+    with empty `stale`, untouched `[hoBase, hoBase + bytes)` on the stack, and call frames
+    matching `frames` (innermost first `(returnPc, savedR10)`), `G_pre` stores `r0..r10`,
+    any `savedR6..r9` of `frames`, and `handoverMagic` into `[hoBase ..)` and exits cleanly. -/
+structure HandoverCut where
+  pc : Nat
+  hoBase : UInt64
+  frames : List (Nat × UInt64) := []
+  deriving DecidableEq, Repr, Inhabited
+
+def handoverMagic : UInt64 := 0x484F4E444F564552
+
+def HandoverCut.words (c : HandoverCut) : Nat := 12 + 4 * c.frames.length
+def HandoverCut.bytes (c : HandoverCut) : Nat := 8 * c.words
+def HandoverCut.sentinelAddr (c : HandoverCut) : UInt64 :=
+  c.hoBase + (8 * (11 + 4 * c.frames.length)).toUInt64
 
 /-- Limits of the memory a dropped store may be to: the stack and the heap, from their lowest address. -/
 structure Lims where
@@ -155,6 +185,47 @@ structure Lims where
   facts : List (Nat × ByteArray) := []
   /-- Where the graph begins, if that is not the program's entry. Then nothing is known of the stack and the heap, and the facts are what the run finds there. -/
   entry : Option Midway := none
+  /-- Optional handover cut-point for synthesizing `G_pre` (`entry -> head_pc`). -/
+  cut : Option HandoverCut := none
+
+def HandoverCut.stackOk (L : Lims) (c : HandoverCut) : Bool :=
+  decide (0x200000000 ≤ c.hoBase.toNat ∧ c.hoBase.toNat + c.bytes ≤ 0x200000000 + L.stack ∧ 0x200000000 + L.stack < 2 ^ 64)
+
+/-- The entire stack slice `[c.hoBase, 0x200000000 + L.stack)` is still untouched zero in `σ.zero`. -/
+def KSt.cutAboveFree (L : Lims) (σ : KSt) (c : HandoverCut) : Bool :=
+  σ.zero.any fun s => decide (s.1 ≤ c.hoBase.toNat ∧ 0x200000000 + L.stack ≤ s.2)
+
+/-- At an early `.exit` when `L.cut = some c`, the handover sentinel word is still untouched zero. -/
+def cutExitOk (L : Lims) (σ : KSt) : Bool :=
+  match L.cut with
+  | none => true
+  | some c =>
+    c.stackOk L &&
+    σ.zero.any (fun s => decide (s.1 ≤ c.sentinelAddr.toNat ∧ c.sentinelAddr.toNat + 8 ≤ s.2)) &&
+    σ.fresh (.k c.sentinelAddr) 8
+
+/-- Extract saved `r6..r9` values for suspended frames matching `cfs` (innermost first). -/
+def cutFrameVals : List KFrame → List (Nat × UInt64) → Option (List Vl)
+  | [], [] => some []
+  | kf :: kfs, (ret, r10) :: cfs =>
+    if kf.ret == .k ret.toUInt64 && decide (ret < 2 ^ 64) && kf.r10 == r10 then
+      match kf.r6, kf.r7, kf.r8, kf.r9, cutFrameVals kfs cfs with
+      | some v6, some v7, some v8, some v9, some rest => some (v6 :: v7 :: v8 :: v9 :: rest)
+      | _, _, _, _, _ => none
+    else none
+  | _, _ => none
+
+/-- Values to spill at `c.hoBase` for a verified handover cut: `r0..r10`, each frame's `r6..r9`, and `handoverMagic`. -/
+def cutVals (L : Lims) (σ : KSt) (c : HandoverCut) : Option (List Vl) :=
+  if σ.pc == c.pc && σ.stale.isEmpty && c.stackOk L && σ.cutAboveFree L c then
+    match (List.range 11).mapM (fun r => σ.regs.getD r none), cutFrameVals σ.frames c.frames with
+    | some rs, some fs => some (rs ++ fs ++ [.k handoverMagic])
+    | _, _ => none
+  else none
+
+/-- Consecutive 8-byte stores writing `vs` to `[hoBase, hoBase + 8 * vs.length)`. -/
+def cutStores (hoBase : UInt64) (vs : List Vl) : List GOp :=
+  vs.mapIdx fun i x => .store .b8 (.k (hoBase + (8 * i).toUInt64)) x
 
 /-- `[c, c + w)` is stack or heap. -/
 def Lims.own (L : Lims) (c w : Nat) : Bool :=
@@ -687,7 +758,7 @@ def chk (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt) : Nat �
       arrived || callOk P C A σ t || match kstep P L σ t with
         | some (.one σ t) => chk P L C A n σ t
         | some (.two σ t τ u) => chk P L C A n σ t && chk P L C A n τ u
-        | some .halt => true
+        | some .halt => cutExitOk L σ
         | none => match t with
           | .br w32 c a b yes no => a.ok σ.n && b.ok σ.n && chk P L C A n (σ.side w32 c a b true) yes && chk P L C A n (σ.side w32 c a b false) no
           | .op (.load w a) t => a.ok σ.n && σ.fresh a w.bytes.toNat && chk P L C A n (σ.peek w a) t
@@ -717,12 +788,33 @@ def Midway.reg (E : Midway) (r : Nat) : Option Vl := if E.dead.contains r then n
   | some c => some (.k c)
   | none => some (.v r 0)
 
-/-- The arguments of the first node there: the registers and the units. -/
+/-- Number of entry parameters for `Midway`: 11 registers + units + 4 saved registers per suspended frame. -/
+def Midway.n (E : Midway) : Nat := 12 + 4 * E.frames.length
+
+/-- What is known of saved register `j ∈ 0..3` (`r6..r9`) in frame `f` whose variable block starts at `base`. -/
+def MidwayFrame.reg (f : MidwayFrame) (base j : Nat) : Option Vl :=
+  if f.dead.contains j then none
+  else match f.pins.getD j none with
+  | some c => some (.k c)
+  | none => some (.v (base + j) 0)
+
+def MidwayFrame.toKFrame (f : MidwayFrame) (base : Nat) : KFrame :=
+  { ret := .k f.ret.toUInt64, r6 := f.reg base 0, r7 := f.reg base 1,
+    r8 := f.reg base 2, r9 := f.reg base 3, r10 := f.r10 }
+
+/-- Suspended symbolic call frames at `Midway`, innermost first. -/
+def Midway.kframes (E : Midway) : List KFrame :=
+  E.frames.mapIdx fun k f => f.toKFrame (12 + 4 * k)
+
+/-- The arguments of the first node at depth 0 (`frames = []`). -/
 def Midway.args : Array Vl := #[.v 0 0, .v 1 0, .v 2 0, .v 3 0, .v 4 0, .v 5 0, .v 6 0, .v 7 0, .v 8 0, .v 9 0, .v 10 0, .v 11 0]
 
+/-- The arguments of the first node at arbitrary call depth `E.frames.length`. -/
+def Midway.argsOf (E : Midway) : Array Vl := Array.ofFn (n := E.n) fun i => .v i.1 0
+
 def Midway.bare (E : Midway) : KSt :=
-  { pc := E.pc, regs := #[E.reg 0, E.reg 1, E.reg 2, E.reg 3, E.reg 4, E.reg 5, E.reg 6, E.reg 7, E.reg 8, E.reg 9, E.reg 10], frames := [], units := some (.v 11 0), cells := [], stale := [], bnds := [],
-    n := 12, zero := [] }
+  { pc := E.pc, regs := #[E.reg 0, E.reg 1, E.reg 2, E.reg 3, E.reg 4, E.reg 5, E.reg 6, E.reg 7, E.reg 8, E.reg 9, E.reg 10], frames := E.kframes, units := some (.v 11 0), cells := [], stale := [], bnds := [],
+    n := E.n, zero := [] }
 
 /-- What the graph knows there. Words that say two things of one address are left out, all of them: no run has both. -/
 def Midway.state (E : Midway) : KSt :=
@@ -738,8 +830,8 @@ def startSt (P : VerifiedProgram) (L : Lims) : KSt :=
     zero := (0x200000000, 0x200000000 + L.stack) :: (0x300000000, 0x300000000 + L.heap) :: L.facts.map fun f => (f.1, f.1 + f.2.size) }
 
 /-- The first node's parameters: how many, and what they are in the variables of the start. -/
-def startSize (L : Lims) : Nat := match L.entry with | some _ => 12 | none => 2
-def startArgs (L : Lims) : Array Vl := match L.entry with | some _ => Midway.args | none => #[.v 0 0, .v 1 0]
+def startSize (L : Lims) : Nat := match L.entry with | some E => E.n | none => 2
+def startArgs (L : Lims) : Array Vl := match L.entry with | some E => E.argsOf | none => #[.v 0 0, .v 1 0]
 
 /-- **The check.** Node 0 is where the program starts. -/
 def certifyKind (P : VerifiedProgram) (L : Lims) (S : CallSpec) (C : KCert) : Bool :=

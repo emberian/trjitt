@@ -19,7 +19,6 @@ Nothing is asked of the extraction itself: it checks what it needs of the footpr
 -/
 
 set_option autoImplicit false
-set_option linter.unusedSectionVars false
 
 namespace Trjitt.Decompile.DeltaLens
 open Sbpf FissionCert PathWindow EarlyRun EarlyKernel
@@ -170,6 +169,262 @@ read or stored where a word moves. -/
 def extractDeltaLens (n : Nat) (len : Nat → Nat) (shift : Nat → UInt64) (M : Mem) (F : Footprint) (fin : TSt) : Option (Nat → AcctLens) :=
   if clean n len F fin.stores then some fun s => lensOf (shift s) M F fin s else none
 
+theorem apart_iff {a w b : Nat} : apart a w b = true ↔ a + w ≤ b ∨ b + 8 ≤ a := by unfold apart; simp
+
+/-! ## Compiled footprint validation
+
+Sort only for validation. Equal starts are legal, and their multiplicity
+and original order remain observable in the serialized rooms. -/
+
+private def separated : List Nat → Bool
+  | a :: b :: rest => (a == b || decide (a + 8 ≤ b)) && separated (b :: rest)
+  | _ => true
+
+private theorem separated_spec : ∀ xs : List Nat, xs.Pairwise (· ≤ ·) →
+    (separated xs = true ↔ ∀ a ∈ xs, ∀ b ∈ xs, a = b ∨ a + 8 ≤ b ∨ b + 8 ≤ a)
+  | [], _ => by simp [separated]
+  | [_], _ => by simp [separated]
+  | a :: b :: xs, sorted => by
+    obtain ⟨ha, tail⟩ := List.pairwise_cons.mp sorted
+    have hab := ha b (by simp)
+    rw [separated, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq,
+      separated_spec _ tail]
+    constructor
+    · rintro ⟨step, rest⟩
+      have front : ∀ c ∈ b :: xs, a = c ∨ a + 8 ≤ c := by
+        intro c hc
+        have hbc : b ≤ c := (List.mem_cons.mp hc).elim (by rintro rfl; exact Nat.le_refl _)
+          ((List.pairwise_cons.mp tail).1 c)
+        have := rest b (by simp) c hc
+        omega
+      intro x hx y hy
+      rcases List.mem_cons.mp hx with ex | hx <;> rcases List.mem_cons.mp hy with ey | hy
+      · omega
+      · subst x; have := front y hy; omega
+      · subst y; have := front x hx; omega
+      · exact rest x hx y hy
+    · intro h
+      have := h a (by simp) b (by simp)
+      exact ⟨by omega, fun x hx y hy => h x (List.mem_cons_of_mem _ hx) y (List.mem_cons_of_mem _ hy)⟩
+
+private def movesOk (xs : List Nat) : Bool :=
+  separated (xs.mergeSort (· ≤ ·))
+
+private theorem movesOk_spec (xs : List Nat) :
+    movesOk xs = true ↔ ∀ a ∈ xs, ∀ b ∈ xs, a = b ∨ a + 8 ≤ b ∨ b + 8 ≤ a := by
+  have sorted : (xs.mergeSort (· ≤ ·)).Pairwise (· ≤ ·) := by
+    simpa only [decide_eq_true_eq] using
+      (List.pairwise_mergeSort (le := fun x y : Nat => decide (x ≤ y))
+        (by simp only [decide_eq_true_eq]; exact fun _ _ _ => Nat.le_trans)
+        (by simp only [Bool.or_eq_true, decide_eq_true_eq]; exact Nat.le_total) xs)
+  simp only [movesOk, separated_spec _ sorted, List.mem_mergeSort]
+
+private theorem contains_index (xs : List Nat) (k : Nat) :
+    (Std.HashSet.ofList xs).contains k = xs.contains k := by
+  exact Bool.eq_iff_iff.mpr (by rw [Std.HashSet.contains_iff_mem, Std.HashSet.mem_ofList])
+
+/-- A word can intersect [a, a+w) only if it starts in [a-7, a+w).
+    At most fifteen probes for an sBPF access, even at address zero. -/
+private def clearRange (starts : Std.HashSet Nat) (a w : Nat) : Bool :=
+  let lo := a - 7
+  (List.range (a + w - lo)).all fun i => !starts.contains (lo + i)
+
+private theorem clearRange_spec (xs : List Nat) (a w : Nat) :
+    clearRange (Std.HashSet.ofList xs) a w = (xs.all fun b => apart a w b) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [clearRange, List.all_eq_true, List.mem_range, contains_index,
+    Bool.not_eq_true', ← Bool.not_eq_true, List.contains_iff_mem, apart_iff]
+  constructor
+  · intro h b hb
+    by_cases lo : a - 7 ≤ b
+    · by_cases hi : b < a + w
+      · have hn := h (b - (a - 7)) (by omega)
+        rw [Nat.add_sub_of_le lo] at hn
+        exact (hn hb).elim
+      · omega
+    · omega
+  · intro h i hi hm
+    have := h _ hm
+    omega
+
+private def checkIndexed (n : Nat) (len : Nat → Nat) (F : Footprint)
+    (stores : List (Nat × MemWidth × UInt64)) (starts whole : Std.HashSet Nat) : Bool :=
+  F.marks.length == stores.length &&
+  F.moves.all (fun b => decide (b / 2 ^ 24 < n) &&
+    (b % 2 ^ 24 == 0 || (decide (8 ≤ b % 2 ^ 24) && decide (b % 2 ^ 24 ≤ len (b / 2 ^ 24)))) &&
+    !whole.contains (b / 2 ^ 24)) &&
+  movesOk F.moves &&
+  F.reads.all (fun r => clearRange starts r.1 r.2.bytes.toNat) &&
+  F.needs.all (fun k => starts.contains k.word) &&
+  (F.marks.zip stores).all fun q => match q.1 with
+    | some b => starts.contains b && q.2.1 == b && decide (q.2.2.1 = .b8)
+    | none => clearRange starts q.2.1 q.2.2.1.bytes.toNat
+
+/-- Check adjacent sorted moves and probe only the few possible starts
+    of words that could overlap a read or unmarked store. -/
+def validFootprintFast (n : Nat) (len : Nat → Nat) (F : Footprint)
+    (stores : List (Nat × MemWidth × UInt64)) : Bool :=
+  checkIndexed n len F stores (Std.HashSet.ofList F.moves) (Std.HashSet.ofList F.whole)
+
+@[csimp] theorem clean_eq_fast : clean = validFootprintFast := by
+  funext n len F stores
+  unfold clean validFootprintFast checkIndexed
+  simp only [clearRange_spec, contains_index]
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.and_eq_true, List.all_eq_true, movesOk_spec, Bool.or_eq_true, beq_iff_eq,
+    apart_iff, bne_iff_ne, Bool.not_eq_true', ← Bool.not_eq_true, List.contains_iff_mem]
+  constructor
+  · rintro ⟨⟨⟨h, needs⟩, same⟩, st⟩
+    exact ⟨⟨⟨⟨⟨same, fun b hb => ⟨(h b hb).1.1.1, fun hm => (h b hb).2 _ hm rfl⟩⟩,
+      fun b hb => (h b hb).1.1.2⟩, fun r hr b hb => (h b hb).1.2 r hr⟩, needs⟩, st⟩
+  · rintro ⟨⟨⟨⟨⟨same, h⟩, moves⟩, reads⟩, needs⟩, st⟩
+    exact ⟨⟨⟨fun b hb => ⟨⟨⟨(h b hb).1, moves b hb⟩, fun r hr => reads r hr b hb⟩,
+      fun u hu e => (h b hb).2 (e ▸ hu)⟩, needs⟩, same⟩, st⟩
+
+/-! ## Indexed account projection -/
+
+/-- Group a right fold by address or account. Folding from the right keeps
+    both store priority (newest first) and the wire order of rooms. -/
+private def indexFold {α β : Type} (key : α → Nat) (step : α → β → β) (init : β)
+    (xs : List α) : Std.HashMap Nat β :=
+  xs.foldr (fun x t => t.alter (key x) fun old => some (step x (old.getD init))) {}
+
+private theorem indexFold_get {α β : Type} (key : α → Nat) (step : α → β → β) (init : β)
+    (xs : List α) (s : Nat) :
+    (indexFold key step init xs).getD s init =
+      xs.foldr (fun x r => if key x = s then step x r else r) init := by
+  induction xs with
+  | nil => exact Std.HashMap.getD_empty
+  | cons x xs ih =>
+    unfold indexFold at *
+    rw [List.foldr_cons, Std.HashMap.getD_alter, List.foldr_cons, ← ih]
+    simp only [beq_iff_eq, Option.getD_some, Std.HashMap.getD_eq_getD_getElem?]
+    split <;> simp_all only
+
+private def roomIndex (T : Array UInt64) (ns : List Need) : Std.HashMap Nat (Int × Int) :=
+  indexFold Need.word (fun k r => (max (k.room T).1 r.1, min (k.room T).2 r.2))
+    (-2 ^ 64, 2 ^ 64) ns
+
+private theorem roomIndex_get (T : Array UInt64) (ns : List Need) (b : Nat) :
+    (roomIndex T ns).getD b (-2 ^ 64, 2 ^ 64) = needRoom T ns b :=
+  indexFold_get ..
+
+private def buckets (xs : List Nat) : Std.HashMap Nat (List Nat) :=
+  indexFold (· / 2 ^ 24) List.cons [] xs
+
+private theorem buckets_get (xs : List Nat) (s : Nat) :
+    (buckets xs).getD s [] = xs.filter (fun j => j / 2 ^ 24 == s) := by
+  rw [buckets, indexFold_get]
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp only [List.foldr_cons, ih, List.filter_cons, beq_iff_eq]
+
+private theorem buckets_lam (xs : List Nat) (s : Nat) :
+    lamIn s ((buckets xs).getD s []) = lamIn s xs := by
+  rw [buckets_get, lamIn, lamIn, List.any_filter]
+  simp only [← Bool.and_assoc, Bool.and_self]
+
+private theorem buckets_data (xs : List Nat) (s : Nat) :
+    dataIn s ((buckets xs).getD s []) = dataIn s xs := by
+  rw [buckets_get]
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    unfold dataIn at *
+    rw [List.filter_cons]
+    by_cases h : x / 2 ^ 24 = s
+    · rw [ite_eq_left (beq_iff_eq.mpr h), List.filterMap_cons, List.filterMap_cons, ih]
+    · rw [ite_eq_right (mt beq_iff_eq.mp h), List.filterMap_cons, ih, ite_eq_right (fun e => h e.1)]
+
+private theorem buckets_rooms (xs : List Nat) (s : Nat) :
+    ((buckets xs).getD s []).filter (fun b => decide (8 ≤ b % 2 ^ 24)) =
+      xs.filter (fun b => b / 2 ^ 24 == s && decide (8 ≤ b % 2 ^ 24)) := by
+  rw [buckets_get, List.filter_filter]
+  simp only [Bool.and_comm]
+
+/-- Materialize the last writer of each byte. A chain of `writeM` closures
+    would still walk all the stores for every untouched byte. -/
+private def putBytes (a : Nat) (v : UInt64) : Nat → Std.HashMap Nat UInt8 → Std.HashMap Nat UInt8
+  | 0, t => t
+  | i + 1, t => putBytes a v i (t.insert (a + i) (byteOf v i))
+
+private theorem putBytes_get (a : Nat) (v : UInt64) (w j : Nat) (d : UInt8) (t : Std.HashMap Nat UInt8) :
+    (putBytes a v w t).getD j d =
+      if a ≤ j ∧ j < a + w then byteOf v (j - a) else t.getD j d := by
+  induction w generalizing t with
+  | zero => rw [putBytes, ite_eq_right (by omega)]
+  | succ i ih =>
+    rw [putBytes, ih, Std.HashMap.getD_insert]
+    simp only [beq_iff_eq]
+    (repeat' split) <;> first | rfl | omega | (congr 1; omega)
+
+private def storeIndex (stores : List (Nat × MemWidth × UInt64)) : Std.HashMap Nat UInt8 :=
+  stores.foldr (fun q t => putBytes q.1 q.2.2 q.2.1.bytes.toNat t) {}
+
+private theorem storeIndex_eq (M : Mem) (stores : List (Nat × MemWidth × UInt64)) :
+    (fun j => (storeIndex stores).getD j (M j)) = applyStores M stores := by
+  funext j
+  induction stores with
+  | nil => exact Std.HashMap.getD_empty
+  | cons q qs ih =>
+    obtain ⟨a, w, v⟩ := q
+    unfold storeIndex at *
+    rw [List.foldr_cons, putBytes_get, ih, applyStores, writeM]
+
+/-- Materialize in-range lenses once. The proof-facing function is total,
+    so retain the same indexed projection outside the exported interval.
+    Return the Option here. A function-valued result gets eta-expanded by
+    the compiler and would build the entire array at every lookup. -/
+private def cacheLenses (n : Nat) (project : Nat → AcctLens) : Option (Nat → AcctLens) :=
+  let lenses : Array AcctLens := Array.ofFn (n := n) fun i => project i.val
+  some fun s => match lenses[s]? with
+    | some l => l
+    | none => project s
+
+private theorem cacheLenses_eq (n : Nat) (project : Nat → AcctLens) :
+    cacheLenses n project = some project := by
+  unfold cacheLenses
+  apply congrArg some
+  funext s
+  by_cases h : s < n <;> simp [h]
+
+/-- Compile the footprint into an account table. All address-based grouping
+    happens before the projection, including stores that cross slot boundaries. -/
+def extractLensesFast (n : Nat) (len : Nat → Nat) (shift : Nat → UInt64) (M : Mem)
+    (F : Footprint) (fin : TSt) : Option (Nat → AcctLens) :=
+  let starts := Std.HashSet.ofList F.moves
+  let whole := Std.HashSet.ofList F.whole
+  if checkIndexed n len F fin.stores starts whole then
+    let reads := buckets (bytesOf F.reads)
+    let writes := buckets (bytesOf (plain F.marks fin.stores))
+    let moves := buckets F.moves
+    let needs := roomIndex fin.vals F.needs
+    let post := storeIndex fin.stores
+    let after : Mem := fun j => post.getD j (M j)
+    let close (b : Nat) :=
+      let seen := readM M b .b8
+      closeRoom seen (readM after b .b8) (absRoom seen (needs.getD b (-2 ^ 64, 2 ^ 64)))
+    cacheLenses n fun s =>
+      let R := reads.getD s []
+      let W := writes.getD s []
+      let la := s * 2 ^ 24
+      { lam := if starts.contains la then close la
+               else if lamIn s R || lamIn s W || whole.contains s then (readM M la .b8, readM M la .b8)
+               else (0, none_)
+        rooms := ((moves.getD s []).filter fun b => decide (8 ≤ b % 2 ^ 24)).map fun b =>
+          (b % 2 ^ 24 - 8, close b)
+        reads := if whole.contains s then none_ else chunksOf (shift s) (dataIn s R)
+        writes := chunksOf (shift s) (dataIn s W) }
+  else none
+
+@[csimp] theorem extractDeltaLens_eq_fast : extractDeltaLens = extractLensesFast := by
+  funext n len shift M F fin
+  simp only [extractDeltaLens, clean_eq_fast, validFootprintFast, extractLensesFast, cacheLenses_eq, lensOf,
+    storeIndex_eq, roomIndex_get, contains_index, buckets_lam, buckets_data, buckets_rooms]
+
+#trjitt_verify_axioms clean_eq_fast
+#trjitt_verify_axioms extractDeltaLens_eq_fast
+
 /-! ## What the host does at the turn -/
 
 def windowOf (L : AcctLens) (o : Nat) : Option (Nat × UInt64 × UInt64) := L.rooms.find? fun r => decide (r.1 ≤ o) && decide (o < r.1 + 8)
@@ -193,8 +448,6 @@ def hostTake (L : AcctLens) (shift : UInt64) (was image now : AcctSt) : AcctSt w
     | none => if (L.writes &&& chunkBit o.toUInt64 shift) ≠ 0 then image.data o else if o < image.len then now.data o else 0
 
 /-! ## The memory of the stores -/
-
-theorem apart_iff {a w b : Nat} : apart a w b = true ↔ a + w ≤ b ∨ b + 8 ≤ a := by unfold apart; simp
 
 section
 variable {n : Nat} {len : Nat → Nat} {F : Footprint} {stores : List (Nat × MemWidth × UInt64)}
@@ -363,7 +616,9 @@ theorem no_window {M : Mem} {o : Nat} (h : ∀ b ∈ F.moves, ¬ (b ≤ s * 2 ^ 
 
 variable (hc : Clean m.size len F F.marks fin.stores) (hl : ∀ s, s < m.size → (A (m.acct s)).len = len s ∧ (B (m.acct s)).len = len s ∧ len s + 8 ≤ 2 ^ 24) (hs : s < m.size)
   (hC : Compared (lensOf shift (m.view A) F fin s) shift (A (m.acct s)) (B (m.acct s)) dirty rest) (hok : (lensOf shift (m.view A) F fin s).ok (B (m.acct s)) dirty rest = true)
-include hc hl hs hok
+include hok
+
+include hc hl hs in
 
 /-- The word at `b` stays in its room. -/
 theorem room_holds {b : Nat} (hb : b ∈ F.moves) (hbs : b / 2 ^ 24 = s) : (absRoom (readM (m.view A) b .b8) (needRoom fin.vals F.needs b)).1 ≤ readM (m.view B) b .b8 ∧
@@ -384,8 +639,7 @@ theorem room_holds {b : Nat} (hb : b ∈ F.moves) (hbs : b / 2 ^ 24 = s) : (absR
     rw [← word_data hs (by omega) (by omega), show s * 2 ^ 24 + 8 + (b % 2 ^ 24 - 8) = b by omega] at this
     exact closeRoom_holds this
 
-include hC
-
+include hC in
 /-- Outside of the windows, a byte in a piece that the path read or stored to is what it was. -/
 theorem byte_same {o : Nat} (hw : windowOf (lensOf shift (m.view A) F fin s) o = none)
     (hm : ((lensOf shift (m.view A) F fin s).reads &&& chunkBit o.toUInt64 shift) ≠ 0 ∨ ((lensOf shift (m.view A) F fin s).writes &&& chunkBit o.toUInt64 shift) ≠ 0) :
@@ -400,6 +654,7 @@ theorem byte_same {o : Nat} (hw : windowOf (lensOf shift (m.view A) F fin s) o =
     · exact hm h2
   · exact hC.rest h o hw
 
+include hs in
 /-- The lamports, if they do not move and somebody read them or stored to them. -/
 theorem lam_same (h0 : s * 2 ^ 24 ∉ F.moves) (h : lamIn s (bytesOf F.reads) = true ∨ lamIn s (bytesOf (plain F.marks fin.stores)) = true ∨ s ∈ F.whole) :
     (B (m.acct s)).lam = (A (m.acct s)).lam := by
@@ -431,12 +686,12 @@ theorem agrees {m : Member} {A B : Bank} {F : Footprint} {fin : TSt} {len : Nat 
       replace hs : s < m.size := by omega
       by_cases h8 : k < 8
       · rw [view_lam hs h8, view_lam hs h8]
-        rw [lam_same hc hl hs (hC s hs) (hok s hs) (fun g => hout _ g (by omega)) (.inl (lamIn_of hj h8))]
+        rw [lam_same hs (hok s hs) (fun g => hout _ g (by omega)) (.inl (lamIn_of hj h8))]
       · obtain ⟨o, rfl⟩ : ∃ o, k = 8 + o := ⟨k - 8, by omega⟩
         rw [← Nat.add_assoc] at hj hout ⊢
         rw [view_data hs (by omega), view_data hs (by omega), (hl s hs).1, (hl s hs).2.1]
         split
-        · refine byte_same hc hl hs (hC s hs) (hok s hs) (no_window hout) (.inl ?_)
+        · refine byte_same (hC s hs) (hok s hs) (no_window hout) (.inl ?_)
           unfold lensOf
           dsimp only
           split
@@ -448,11 +703,11 @@ theorem agrees {m : Member} {A B : Bank} {F : Footprint} {fin : TSt} {len : Nat 
     by_cases hs : u < m.size
     · have hmv : ∀ b ∈ F.moves, b / 2 ^ 24 ≠ u := fun b hb e => hc.whole b hb u hu e.symm
       by_cases h8 : i < 8
-      · rw [view_lam hs h8, view_lam hs h8, lam_same hc hl hs (hC u hs) (hok u hs) (fun g => hmv _ g (by omega)) (.inr (.inr hu))]
+      · rw [view_lam hs h8, view_lam hs h8, lam_same hs (hok u hs) (fun g => hmv _ g (by omega)) (.inr (.inr hu))]
       · obtain ⟨o, rfl⟩ : ∃ o, i = 8 + o := ⟨i - 8, by omega⟩
         rw [← Nat.add_assoc, view_data hs (by omega), view_data hs (by omega), (hl u hs).1, (hl u hs).2.1]
         split
-        · refine byte_same hc hl hs (hC u hs) (hok u hs) (no_window fun b hb g => hmv b hb ?_) (.inl ?_)
+        · refine byte_same (hC u hs) (hok u hs) (no_window fun b hb g => hmv b hb ?_) (.inl ?_)
           · have := hc.place b hb
             have := hl (b / 2 ^ 24) (hc.slot b hb)
             omega
@@ -502,7 +757,7 @@ theorem hostTake_eq {m : Member} {A B : Bank} {F : Footprint} {fin : TSt} {len :
         have : b ≠ s * 2 ^ 24 := fun e => hb (e ▸ hb')
         omega
       by_cases hw : lamIn s (bytesOf (plain F.marks fin.stores)) = true
-      · have e := lam_same hc hl hs hC hok hb (.inr (.inl hw))
+      · have e := lam_same hs hok hb (.inr (.inl hw))
         rw [e, UInt64.sub_self, UInt64.add_zero]
         refine readM_congr fun i hi => ?_
         rcases byte_after (M := m.view A) (N := m.view B) (hout i hi) hc with ⟨-, g⟩ | ⟨-, g1, g2⟩
@@ -569,7 +824,7 @@ theorem hostTake_eq {m : Member} {A B : Bank} {F : Footprint} {fin : TSt} {len :
           split
           · rename_i hb
             rw [e2, vA]
-            exact (byte_same hc hl hs hC hok hw (.inr hb)).symm
+            exact (byte_same hC hok hw (.inr hb)).symm
           · rfl
       · rw [ite_eq_right ho, ite_eq_right ho, ite_eq_right ho, ite_self]
 

@@ -15,12 +15,6 @@ open Sbpf
 section
 variable {Q : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {Y : Lay} {m₀ : GuestMem} {C : CallSpec}
 
-theorem MemRel.symm {S : Nat → Prop} {p g : GuestMem} (h : MemRel S p g) : MemRel S g p :=
-  ⟨h.lay.symm, fun ix i hi hn => by
-    have e := h.lay.reg ix
-    rw [← e.2.1] at hi; rw [← e.1] at hn
-    exact (h.byte ix i hi hn).symm⟩
-
 /-- What a call reads is the same in two memories that differ elsewhere. -/
 theorem parts_back {S : Nat → Prop} {a b : GuestMem} {r r' : Array UInt64} {n : Nat} (hm : MemRel S a b) (hr : ∀ i, 1 ≤ i → i ≤ 5 → i ≤ n → r[i]! = r'[i]!) {ps : List Part} (hp : ps.all (Part.args n) = true)
     (hN : ∀ i l, Part.slices i l ∈ ps → r[i.toNat]!.toNat + 16 * r[l.toNat]!.toNat ≤ 2 ^ 64)
@@ -262,7 +256,7 @@ theorem qready_sound (hC : Obeys sys C) (hY : Y.wf L = true) {s : QSt} {ρ : Val
     exact .inl ⟨_, _, rfl, by decide, hr.undo⟩
   rw [ite_eq_right hu]
   have hown : (Y.own.all fun r => decide (0x200000000 ≤ r.1 ∧ r.2 ≤ 0x200000000 + L.stack)) = true ∧ L.own Y.units.toNat 8 = true := by
-    unfold Lay.wf at hY; simp only [Bool.and_eq_true] at hY; exact ⟨hY.1.1.1, hY.1.1.2⟩
+    unfold Lay.wf at hY; simp only [Bool.and_eq_true] at hY; exact ⟨hY.1.1.1.1, hY.1.1.1.2⟩
   have hcu : 0 ≤ (u.ev ρ).toInt64.toInt := toInt64_nonneg (by omega)
   -- the registers a handler looks at
   have hreg : ∀ i, 1 ≤ i → i ≤ 5 → i ≤ C.args h → (seen (regs.map (·.ev ρ)) (u.ev ρ) m q.returnData q.returnProgramId).regs[i]! = q.regs[i]! := by

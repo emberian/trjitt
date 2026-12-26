@@ -1376,7 +1376,20 @@ theorem sift_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {G 
     subst this
     rw [h] at hb; cases hb
 
+theorem sift_answersCut {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {c : HandoverCut} {G : Graph} {F : Nat} (h : AnswersCut P sys L c G F) (size : Nat → Nat) (A : Nat → List Bnd) :
+    AnswersCut P sys L c (G.sift P.version (startSize L) size A) F := by
+  intro p hp f n hf hcu out hg ho
+  refine h hp hf hcu (sift_run (size := size) (A := A) G n 0 _ _ _ _ ⟨startVals_size hp, fun b hb => ?_⟩ hg) ho
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_map] at hb
+  cases h : (Array.range G.nodes.size)[0]? with
+  | none => rw [h] at hb; cases hb
+  | some i =>
+    have : i = 0 := by obtain ⟨h1, h2⟩ := Array.getElem?_eq_some_iff.mp h; simpa using h2.symm
+    subst this
+    rw [h] at hb; cases hb
+
 end
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.sift_answers
+#trjitt_verify_axioms Trjitt.Decompile.Kind.sift_answersCut

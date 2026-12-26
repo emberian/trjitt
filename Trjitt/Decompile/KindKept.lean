@@ -42,12 +42,16 @@ theorem begun_kind_clean {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L
       (k.synth.lay.free = false → ∀ (sys : SyscallHandler) (u : VmState), UndoStarts k.synth.lay z.mem u →
         ∃ f w, (∀ g, runFuel undoProg sys (f + g) u = .halt .ok w) ∧ SameAccounts w.mem p.mem) ∧
       MemRel (fun x => R.under x ∨ (dirtyOf k.synth.code k.synth.lay).has x ∨
-        callWrites k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) (runtimeSpec W).wide k.synth.lay) k.synth.lay.units) R (runtimeSpec W).wide n q x) z.mem p.mem := by
+        callWrites k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) (runtimeSpec W).wide k.synth.lay) k.synth.lay.units) R (runtimeSpec W).wide n q x ∨
+        InStale (codeStale L k.synth.lay) x) z.mem p.mem := by
   obtain ⟨m, e', hm, hr, he⟩ := runUnder_run hrun
   obtain ⟨g1, g2⟩ := begun_kind_sound k c hg hd hi hp hcu hq (n := m) (Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (by omega)) hn) hr
-  have w := dirty_sound k.synth.flat (with_calls_obeys (builtin_obeys c hg hd) hi rfl invokes).wide (writes_plain W) h1 h2 (by rw [hq.mem]; exact hp.world.apart) (by rw [hq.mem]; exact hp.world.fits)
+  have hWq := hp.world.same hq.mem.lay
+  have w := dirty_sound k.synth.flat (with_calls_obeys (builtin_obeys c hg hd) hi rfl invokes).wide (writes_plain W) h1 h2 hWq.apart hWq.fits
     hq.size hq.fp hq.frames hrun
-  exact ⟨fun h => g1 (he h), g2, by rw [hq.mem] at w; exact w⟩
+  refine ⟨fun h => g1 (he h), g2, ?_⟩
+  exact (w.mono fun _ hx => hx.elim .inl fun hx => .inr (hx.elim .inl fun hx => .inr (.inl hx))).trans
+    (hq.mem.mono fun _ hx => .inr (.inr (.inr hx)))
 
 /-- **What synthesized code is worth.** `p`: how the runtime starts the program; `q`: how the host starts the code, on the same memory. `inner`: what the host does for
 calls into other programs, and what it promises of that. -/
@@ -76,8 +80,10 @@ theorem kept_kind_clean {P : Loaded} {L : Lims} {W : Changes} (k : KeptKind P L 
       ∀ x, OwnAddr L x → ¬ R.under x → ¬ (dirtyOf k.synth.code k.synth.lay).has x →
         ¬ callWrites k.synth.code (metered (veiled (withInner (solanaBuiltinSyscallHandler c) inner invokes) (runtimeSpec W).wide k.synth.lay) k.synth.lay.units) R (runtimeSpec W).wide n q x → ZeroAt z.mem x := by
   obtain ⟨g1, g2, w⟩ := begun_kind_clean k c hg hd hi hp.begins hcu (hq.begins k.synth.layOk hp) h1 h2 hn hrun
+  have hno : ∀ x, ¬ InStale (codeStale L k.synth.lay) x := by
+    intro x hx; unfold codeStale at hx; rw [hp.whole] at hx; obtain ⟨_, hs, _⟩ := hx; cases hs
   refine ⟨g1, g2, fun x hx a b d ix i hl hv => ?_⟩
-  rw [w.byte ix i hl (by rw [hv]; exact fun h => h.elim a fun h => h.elim b d)]
+  rw [w.byte ix i hl (by rw [hv]; exact fun h => h.elim a fun h => h.elim b fun h => h.elim d (hno x))]
   have s := w.lay.reg ix
   exact hp.zero x hx ix i (by rw [← s.2.1]; exact hl) (by rw [← s.1]; exact hv)
 

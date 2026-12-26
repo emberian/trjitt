@@ -221,7 +221,7 @@ def Lay.at (Y : Lay) (i : Nat) : UInt64 := Y.jnl + (8 * i).toUInt64
 theorem Lay.at_spec {Y : Lay} (hY : Y.wf L = true) {i : Nat} (hi : i < 2 * Y.pairs) : (Y.at i).toNat = Y.jnl.toNat + 8 * i ∧ L.own (Y.at i).toNat 8 = true := by
   unfold Lay.wf at hY
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hY
-  obtain ⟨⟨-, h1⟩, -, h3⟩ := hY
+  obtain ⟨⟨⟨-, h1⟩, -, h3⟩, -⟩ := hY
   unfold Lay.jEnd at h3
   have e : (Y.at i).toNat = Y.jnl.toNat + 8 * i := by
     have hs : ((8 * i).toUInt64).toNat = 8 * i := by
@@ -234,12 +234,12 @@ theorem Lay.at_spec {Y : Lay} (hY : Y.wf L = true) {i : Nat} (hi : i < 2 * Y.pai
 theorem Lay.wf_end {Y : Lay} (hY : Y.wf L = true) : Y.jEnd < 2 ^ 64 := by
   unfold Lay.wf at hY
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hY
-  exact hY.2.2
+  exact hY.1.2.2
 
 theorem Lay.mine {Y : Lay} (hY : Y.wf L = true) {x : Nat} (h1 : Y.jnl.toNat ≤ x) (h2 : x < Y.jEnd) : OwnAddr L x := by
   unfold Lay.wf at hY
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hY
-  exact Lims.own_addr hY.1.2 h1 h2
+  exact Lims.own_addr hY.1.1.2 h1 h2
 
 /-- The journal holds the pairs `es`, and behind them nothing. A pair whose address is zero says nothing. -/
 structure Jnl (L : Lims) (Y : Lay) (m₀ : GuestMem) (es : List (UInt64 × UInt64)) (m : GuestMem) : Prop where

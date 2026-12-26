@@ -20,7 +20,6 @@ as flat little-endian `UInt64` word buffers for `trjitt_certify_delta_lens`:
 -/
 
 set_option autoImplicit false
-set_option linter.unusedSectionVars false
 
 namespace Trjitt.Decompile.DeltaLens
 open Sbpf FissionCert PathWindow EarlyRun EarlyKernel

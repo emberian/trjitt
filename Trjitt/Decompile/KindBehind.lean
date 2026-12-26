@@ -233,6 +233,38 @@ def keepBehind (P : Loaded) (J : KindJob) (cut : Option (Nat × Nat) := none) : 
     | .ok k => return keep k
     | .error e' => throw s!"{e}; with one copy of every function: {e'}"
 
+/-- A pair of compiled pieces. The prefix hands over at the very head
+    selected by `keepBehind`. Its facts belong to the start, not the post. -/
+structure KeptSandwich (P : Loaded) (W : Changes) where
+  post : KeptBehind P W
+  lims : Lims
+  cut : HandoverCut
+  head : cut.pc = post.head
+  stack : cut.stackOk lims = true
+  pre : SynthCut P.prog lims cut (runtimeSpec W)
+
+/-- Compile both sides of the chosen loop. As for the existing stop-call
+    path, the default is a loop in the outer function. A deeper cut can
+    supply the caller descriptors and the first unused stack address. -/
+def keepSandwich (P : Loaded) (J : KindJob) (points : Option (Nat × Nat) := none)
+    (hoBase : UInt64 := 0x200001000) (frames : List (Nat × UInt64) := []) :
+    Except String (KeptSandwich P J.changes) := do
+  let post ← keepBehind P J points
+  let cut : HandoverCut := ⟨post.head, hoBase, frames⟩
+  let seen := J.runs.foldl (init := Seen.new P.prog) fun s l =>
+    let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := l.sysvars ++ J.sysvars }
+    let (next, result) := trace P.prog sys l.units.toNat (l.state P.prog J.lims P.ro P.roAt) s l.calls
+    match result with
+    | .halt .ok _ => next
+    | _ => s
+  let L := { J.known P seen with entry := none, cut := some cut }
+  if hs : cut.stackOk L = true then
+    let pre ← match synthesizeCut P.prog L cut (runtimeSpec J.changes) seen true with
+      | .ok k => pure k
+      | .error _ => synthesizeCut P.prog L cut (runtimeSpec J.changes) seen false
+    return ⟨post, L, cut, rfl, hs, pre⟩
+  else throw "no room for handover on the stack"
+
 /-- A text with the call at `b`. -/
 def stopText (ver : Version) (text : ByteArray) (b : Nat) : ByteArray :=
   pushRawWord (text.extract 0 (8 * b)) (encodeInsnRaw ver b (.callSyscall STOP)).1 ++ text.extract (8 * b + 8) text.size
@@ -276,3 +308,4 @@ def keepBehindElfCAbi (elf job : ByteArray) (head post : UInt64) : ByteArray :=
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.keepBehind
+#trjitt_verify_axioms Trjitt.Decompile.Kind.keepSandwich

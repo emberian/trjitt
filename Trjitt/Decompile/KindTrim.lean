@@ -411,7 +411,15 @@ theorem trim_answers {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {G 
     simp only [Reads.at_, ↓reduceIte, Array.toList_replicate, List.append_nil]
     rw [pick_all]; rw [Array.length_toList, startVals_size hp, hR], by simp [Reads.more]⟩ hg) ho
 
+theorem trim_answersCut {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {c : HandoverCut} {G : Graph} {F : Nat} (h : AnswersCut P sys L c G F) (R : Reads) (hR : R.first = startSize L) (ghost : Nat → Nat → Vl) :
+    AnswersCut P sys L c (G.trim R ghost) F := by
+  intro p hp f n hf hcu out hg ho
+  exact h hp hf hcu (trim_run (R := R) G n 0 _ _ _ _ _ ⟨by simp [Reads.at_, hR, startVals_size hp], [], by
+    simp only [Reads.at_, ↓reduceIte, Array.toList_replicate, List.append_nil]
+    rw [pick_all]; rw [Array.length_toList, startVals_size hp, hR], by simp [Reads.more]⟩ hg) ho
+
 end
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.trim_answers
+#trjitt_verify_axioms Trjitt.Decompile.Kind.trim_answersCut

@@ -13,6 +13,7 @@ and there a second graph goes on:
 
 * `Lims.entry` (`KindCheck.lean`): the second graph begins in the middle of a run, with what it counts on there: values of some registers and of some words of memory. `Midway.holds` is the test that the
   host makes; all else is a variable of the graph (`Midway.rel`).
+* `KeptSandwich.run_sound` connects two synthesized sBPF pieces directly via the restored VM state at the cut.
 * `runSeg`: the program from one place to another. It may also end on the way: out of units, a fault, or an early return.
 * `sandwichSkew`: `pre ▷ (loop ▷ (post ▷ base))`, three uses of `Skew.stitchSkew` with three interfaces. A graph that misses crosses to the program at the place where the graph began, so that no way
   is lost, and one that hands over crosses at its own place.
@@ -748,6 +749,193 @@ theorem loopSandwich_exact (hS : Obeys sys C) (hK : FaultsKept sys) (hF : S.Part
 
 end
 
+/-! ## A direct handover from synthesized sBPF
+
+The graph path hands us an `HandoverState`. A lowered prefix instead leaves
+a sentinel, a register spill and the units word. Recover the VM from those
+words before clearing the scratch area. The host keeps the old fault report. -/
+
+def HandoverCut.scratch (cut : HandoverCut) (Y : Lay) : List (Nat × Nat) :=
+  (Y.jnl.toNat, Y.jEnd) :: (cut.hoBase.toNat, cut.hoBase.toNat + cut.bytes) :: Y.own
+
+private def HandoverCut.slot (cut : HandoverCut) (z : VmState) (i : Nat) : UInt64 :=
+  (z.mem.load .b8 (cut.hoBase + (8 * i).toUInt64)).getD 0
+
+/-- The spill lists callers innermost first. The VM keeps the innermost last. -/
+def HandoverCut.resume (cut : HandoverCut) (Y : Lay) (p z : VmState) : VmState :=
+  let word := cut.slot z
+  let frames := cut.frames.mapIdx fun k (ret, fp) =>
+    let i := 11 + 4 * k
+    CallFrame.mk (word i) (word (i + 1)) (word (i + 2)) (word (i + 3)) fp ret
+  { p with
+    regs := Array.ofFn (n := 11) (fun i => word i.val), pc := cut.pc,
+    cu := ((z.mem.load .b8 Y.units).getD 0).toInt64, frames := frames.reverse.toArray,
+    mem := blankMem (cut.scratch Y) z.mem, returnData := z.returnData, returnProgramId := z.returnProgramId }
+
+section
+variable {P : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {cut : HandoverCut}
+  {Y : Lay} {p y z : VmState}
+
+theorem HandoverCodeEnd.resume_eq (h : HandoverCodeEnd L Y cut y z)
+    (hY : Y.wf L = true) (ha : Y.aboveCut L cut = true) (hc : cut.stackOk L = true)
+    (hw : World L z.mem) (hf : FaultsKept sys) {k : Nat} (steps : Steps P sys k p y)
+    (pc : y.pc = cut.pc) : cut.resume Y p z = y := by
+  have hs : (cut.scratch Y).all (fun r => decide (0x200000000 ≤ r.1 ∧ r.2 ≤ 0x200000000 + L.stack)) = true := by
+    simp only [Lay.wf, Bool.and_eq_true] at hY
+    simp only [Lay.aboveCut, Bool.and_eq_true, decide_eq_true_eq] at ha
+    simp only [HandoverCut.stackOk, decide_eq_true_eq] at hc
+    simp only [HandoverCut.scratch, List.all_cons, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨by omega, ha.1.2⟩, ⟨hc.1, hc.2.1⟩, hY.1.1.1.1⟩
+  have hm : y.mem = blankMem (cut.scratch Y) z.mem :=
+    memRel_empty_eq ((veil_rel hw hs h.mem (fun _ hx => hx) h.zeroScratch).mono fun _ hf => hf.elim)
+  have hr : (Array.ofFn (n := 11) fun i => cut.slot z i.val) = y.regs := by
+    apply Array.ext
+    · simp [h.psz]
+    · intro i hi hi'
+      simp only [Array.getElem_ofFn, HandoverCut.slot, h.regs i (by simpa using hi),
+        Option.getD_some, getElem!_pos y.regs i hi']
+  have hfr : (cut.frames.mapIdx fun k (ret, fp) =>
+      let i := 11 + 4 * k
+      CallFrame.mk (cut.slot z i) (cut.slot z (i + 1)) (cut.slot z (i + 2)) (cut.slot z (i + 3)) fp ret) =
+      y.frames.toList.reverse := by
+    refine List.ext_getElem (by simp [h.flen]) ?_
+    intro k hk hk'
+    obtain ⟨ret, fp, r6, r7, r8, r9⟩ := h.frames k (by simpa using hk)
+    rw [List.getElem_mapIdx, ← getElem!_pos y.frames.toList.reverse k hk']
+    simp only [HandoverCut.slot, r6, r7, r8, r9, Option.getD_some, ← ret, ← fp]
+  obtain ⟨f1, f2, f3⟩ := steps_faults hf steps
+  unfold HandoverCut.resume
+  simp only [hr, hfr, List.reverse_reverse, ← hm, ← pc,
+    h.units, Option.getD_some, int64_toUInt64_toInt64, h.data.1, h.data.2, ← f1, ← f2, ← f3]
+
+end
+
+namespace KeptSandwich
+section
+variable {P : Loaded} {W : Changes} (K : KeptSandwich P W) (sys : SyscallHandler)
+
+/-- Start the compiled prefix with the program's budget in r3. The VM
+    executing the compiled code has its own instruction budget. -/
+def launch (fuel : Nat) (p : VmState) : VmState :=
+  { p with
+    regs := #[0, 0x400000000, p.regs[2]!, p.cu.toUInt64, 0, 0, 0, 0, 0, 0, K.pre.lay.fp]
+    pc := K.pre.code.entryPc
+    frames := #[]
+    cu := fuel.toUInt64.toInt64 }
+
+private def hit (W : Changes) (Q : VerifiedProgram) (Y : Lay) (fuel : Nat) (q : VmState) : Option VmState :=
+  match runFuel Q (metered (veiled sys (runtimeSpec W).wide Y) Y.units) fuel q with
+  | .halt .ok z => if z.getReg 0 = 1 then some z else none
+  | _ => none
+
+private def result (Y : Lay) (z : VmState) : SandwichOut :=
+  .graph ⟨(z.mem.load .b8 Y.ret).getD 0, (z.mem.load .b8 Y.units).getD 0,
+    z.mem, z.returnData, z.returnProgramId⟩
+
+/-- The host may decline the post at its entry test, e.g. if the code's
+    stack area is occupied. On a miss resume from the unmodified checkpoint. -/
+def finish (postStart : VmState → Option VmState) (fuel : Nat) (q : VmState) : Option SandwichOut :=
+  let post := K.post.kind.synth
+  match (postStart q).bind (hit sys W post.code post.lay fuel) with
+  | some z => some (result post.lay z)
+  | none => Sandwich.rest P.prog sys fuel q
+
+/-- Execute the compiled prefix, the original loop, then the compiled
+    post. A successful early exit skips the loop. On either code miss
+    use that piece's original input, as a host would after rollback. -/
+def run (postStart : VmState → Option VmState) (fuel : Nat) (p : VmState) : Option SandwichOut :=
+  match hit sys W K.pre.code K.pre.lay fuel (K.launch fuel p) with
+  | none => Sandwich.rest P.prog sys fuel p
+  | some z =>
+    if z.mem.load .b8 K.cut.sentinelAddr = some handoverMagic then
+      match runSeg P.prog sys (fun q => decide (q.pc = K.post.entry.pc) && q.frames.isEmpty)
+          fuel (K.cut.resume K.pre.lay p z) with
+      | none => none
+      | some (.inr (c, y)) => some (.vm c y)
+      | some (.inl q) => K.finish sys postStart fuel q
+    else some (result K.pre.lay z)
+
+end
+
+private theorem hit_some {sys : SyscallHandler} {W : Changes} {Q : VerifiedProgram} {Y : Lay}
+    {fuel : Nat} {q z : VmState} (h : hit sys W Q Y fuel q = some z) :
+    runFuel Q (metered (veiled sys (runtimeSpec W).wide Y) Y.units) fuel q = .halt .ok z ∧ z.getReg 0 = 1 := by
+  unfold hit at h
+  split at h
+  · rename_i y he
+    split at h
+    · cases h; exact ⟨he, by assumption⟩
+    · cases h
+  · cases h
+
+private def AgreesWith (P : VerifiedProgram) (sys : SyscallHandler) (p : VmState) (o : SandwichOut) : Prop :=
+  ∃ k c y, (∀ e, runFuel P sys (k + e) p = .halt c y) ∧ o.Is c y
+
+private theorem result_ok {P : VerifiedProgram} {sys : SyscallHandler} {p z : VmState} {Y : Lay}
+    (h : ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) :
+    AgreesWith P sys p (result Y z) := by
+  obtain ⟨k, y, he, hs⟩ := h
+  exact ⟨k, .ok, y, he, rfl, by simp [hs.ret], by simp [hs.units], hs.data.1.symm, hs.data.2.symm, hs.accounts⟩
+
+private theorem rest_ok {P : VerifiedProgram} {sys : SyscallHandler} {q : VmState}
+    {fuel : Nat} {out : SandwichOut} (h : Sandwich.rest P sys fuel q = some out) :
+    AgreesWith P sys q out := by
+  obtain ⟨k, c, z, he, ho⟩ := (prog_tells h).ends rfl
+  exact ⟨k + 1, c, z, he.run, ho⟩
+
+/-- Direct sBPF sandwich. The only post launch obligation is the existing
+    midway contract at reachable checkpoints where the host chooses to run
+    code. In particular no abstract pre-graph or replay to the cut is needed. -/
+theorem run_sound {P : Loaded} {W : Changes} (K : KeptSandwich P W)
+    {sys : SyscallHandler} (hS : Obeys sys (runtimeSpec W)) (hf : FaultsKept sys)
+    (hg : P.prog.cfg.enableStackFrameGaps = false)
+    {p : VmState} (hp : Starts P.prog K.lims p) (hcu : 0 ≤ p.cu.toInt)
+    {postStart : VmState → Option VmState}
+    (host : ∀ q r, Reach P.prog sys p q → q.pc = K.post.entry.pc → q.frames.isEmpty = true → postStart q = some r →
+      BeginsAt P.prog K.post.lims q ∧ CodeBegins K.post.kind.synth.code K.post.lims K.post.kind.synth.lay q r)
+    {fuel : Nat} (hn : (fuel + 1) * nodeFuel < 2 ^ 62) {out : SandwichOut}
+    (h : K.run sys postStart fuel p = some out) :
+    ∃ k c y, (∀ e, runFuel P.prog sys (k + e) p = .halt c y) ∧ out.Is c y := by
+  unfold run at h
+  split at h
+  · exact rest_ok h
+  rename_i z hitPre
+  have hq : CodeStarts K.pre.code K.pre.lay p (K.launch fuel p) :=
+    ⟨rfl, rfl, ⟨rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl⟩
+  obtain ⟨he, hr⟩ := hit_some hitPre
+  obtain ⟨undo, passed⟩ := K.pre.sound hS hp.begins hcu (hq.begins K.pre.layOk hp) hn he
+  rcases passed rfl hr with ⟨zero, done⟩ | ⟨j, y, steps, pc, endAt⟩
+  · rw [zero, ite_eq_right (by decide)] at h
+    cases h
+    exact result_ok done
+  rw [endAt.sentinel, ite_eq_left rfl, endAt.resume_eq K.pre.layOk K.pre.aboveOk K.stack undo.1 hf steps pc] at h
+  split at h
+  · cases h
+  · rename_i c t seg
+    cases h
+    obtain ⟨k, q, _, next, halt⟩ := runSeg_halt seg
+    have ends : EndsAt P.prog sys p (j + k) c t := ⟨q, steps.trans next, halt⟩
+    exact ⟨_, c, t, ends.run, rfl, rfl⟩
+  · rename_i q seg
+    obtain ⟨stop, k, _, next⟩ := runSeg_at seg
+    rw [Bool.and_eq_true, decide_eq_true_eq] at stop
+    have reached := steps.trans next
+    have finishOk : AgreesWith P.prog sys q out := by
+      simp only [finish] at h
+      split at h
+      · rename_i t hitPost
+        cases h
+        obtain ⟨r, start, hitCode⟩ := Option.bind_eq_some_iff.mp hitPost
+        obtain ⟨hb, hq'⟩ := host q r ⟨_, reached⟩ stop.1 stop.2 start
+        obtain ⟨he', hr'⟩ := hit_some hitCode
+        have paid := (steps_keep hg hS hp.world.apart hp.world.fits reached ⟨hp.size, hcu, .refl _⟩).paid
+        exact result_ok ((K.post.kind.synth.sound hS hb paid hq' hn he').2 rfl hr')
+      · exact rest_ok h
+    obtain ⟨l, c, t, eh, ho⟩ := finishOk
+    exact ⟨j + k + l, c, t, fun e => by rw [Nat.add_assoc, reached.run, eh], ho⟩
+
+end KeptSandwich
+
 /-! ## Handlers whose fault report nobody reads -/
 
 /-- The same handler, with the report of the last fault put back when it goes on. -/
@@ -1029,6 +1217,8 @@ end Trjitt.Decompile.Kind
 #trjitt_verify_axioms Trjitt.Decompile.Kind.EndsAt.same
 #trjitt_verify_axioms Trjitt.Decompile.Kind.FollowsH.meets
 #trjitt_verify_axioms Trjitt.Decompile.Kind.handover_vm
+#trjitt_verify_axioms Trjitt.Decompile.Kind.HandoverCodeEnd.resume_eq
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KeptSandwich.run_sound
 #trjitt_verify_axioms Trjitt.Decompile.Kind.Obeys.keepFaults
 #trjitt_verify_axioms Trjitt.Decompile.Kind.Tells.cross
 #trjitt_verify_axioms Trjitt.Decompile.Kind.Tells.ends

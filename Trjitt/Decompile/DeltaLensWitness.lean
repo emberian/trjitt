@@ -186,7 +186,23 @@ theorem witness_mint_supply_off36_and_disjoint_lens_commute :
       (two (cmp (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)) (cmp (by decide) (by decide +kernel) (by decide +kernel) (by decide))) (by decide +kernel)
       (fun s _ => rfl) (by decide +kernel)
 
+/-- A repeated supply word is legal and appears twice on the wire.
+    The word immediately after it fits, one byte earlier overlaps.
+    A plain write touching the last byte is a conflict too. -/
+theorem move_boundaries :
+    let f : Footprint := ⟨[], [], [52, supplyAt, supplyAt], [], []⟩
+    let check := validFootprintFast 1 (fun _ => 82)
+    (extractLensesFast 1 (fun _ => 82) (fun _ => 6) (fun _ => 0) f { vals := #[] }).map
+      (fun get => (get 0).rooms.map Prod.fst) = some [44, 36, 36] ∧
+    check { f with moves := [51, supplyAt] } [] = false ∧
+    check { f with moves := [supplyAt], marks := [none] } [(51, .b1, 1)] = false ∧
+    check { f with moves := [supplyAt], marks := [none] } [(52, .b1, 1)] = true := by
+  rw [← extractDeltaLens_eq_fast, ← clean_eq_fast]
+  decide +kernel
+
 end Witness
+
+#trjitt_verify_axioms Witness.move_boundaries
 
 #trjitt_verify_axioms Witness.witness_mint_supply_off36_and_disjoint_lens_commute
 

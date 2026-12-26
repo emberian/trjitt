@@ -28,7 +28,10 @@ inductive Tracks (P : VerifiedProgram) (L : Lims) (C : CallSpec) (A : Array KSt)
   | call {n σ t} : callOk P C A σ t = true → Tracks P L C A (n + 1) σ t
   | one {n σ t σ' t'} : kstep P L σ t = some (.one σ' t') → Tracks P L C A n σ' t' → Tracks P L C A (n + 1) σ t
   | two {n σ t σ₁ t₁ σ₂ t₂} : kstep P L σ t = some (.two σ₁ t₁ σ₂ t₂) → Tracks P L C A n σ₁ t₁ → Tracks P L C A n σ₂ t₂ → Tracks P L C A (n + 1) σ t
-  | halt {n σ t} : kstep P L σ t = some .halt → Tracks P L C A (n + 1) σ t
+  | halt {n σ t} : kstep P L σ t = some .halt → cutExitOk L σ = true → Tracks P L C A (n + 1) σ t
+  /-- Handover cut for `G_pre`: flush registers, frame saves, and magic sentinel to `c.hoBase` and exit. -/
+  | cut {n σ c vs u} : L.cut = some c → cutVals L σ c = some vs → σ.units = some u →
+      Tracks P L C A n σ (wrap (cutStores c.hoBase vs) (.done (.k 0) u))
   /-- A question the program does not ask. -/
   | ask {n σ w32 c a b yes no} : a.ok σ.n = true → b.ok σ.n = true → Tracks P L C A n (σ.side w32 c a b true) yes → Tracks P L C A n (σ.side w32 c a b false) no →
       Tracks P L C A (n + 1) σ (.br w32 c a b yes no)
@@ -59,7 +62,7 @@ theorem chk_tracks {P : VerifiedProgram} {L : Lims} {C : CallSpec} {A : Array KS
       · split at h
         · rename_i hs; exact .one hs (chk_tracks n _ _ h)
         · rename_i hs; rw [Bool.and_eq_true] at h; exact .two hs (chk_tracks n _ _ h.1) (chk_tracks n _ _ h.2)
-        · rename_i hs; exact .halt hs
+        · rename_i hs; exact .halt hs h
         · split at h
           · simp only [Bool.and_eq_true] at h
             exact .ask h.1.1.1 h.1.1.2 (chk_tracks n _ _ h.1.2) (chk_tracks n _ _ h.2)

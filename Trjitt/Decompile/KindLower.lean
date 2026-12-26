@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindWritten
 import Trjitt.Decompile.KindPlace
+import Trjitt.Decompile.KindNextUse
+import Std.Data.TreeSet.Basic
 
 /-!
 # The allocator that writes a merged graph's code
@@ -47,6 +49,9 @@ where
 /-- Constants that an instruction can not hold, and where in the tree a register with them is of use. -/
 abbrev Consts := Std.HashMap UInt64 (Array Nat)
 
+@[inline] private def addUse (u : Consts) (c : UInt64) (p : Nat) : Consts :=
+  u.alter c fun old => some ((old.getD #[]).push p)
+
 def GTree.consts : GTree → Nat → Consts → Consts
   | .op o k, p, u => k.consts (p + 1) <| match o with
     | .alu _ _ _ a b => add (add u a p) b p
@@ -56,7 +61,7 @@ def GTree.consts : GTree → Nat → Consts → Consts
   | _, _, u => u
 where
   add (u : Consts) (x : Vl) (p : Nat) : Consts := match x with
-    | .k c => if (immOf c).isSome || (c ≥ 0x200000000 && c < 0x300000000) then u else u.insert c ((u.getD c #[]).push p)
+    | .k c => if (immOf c).isSome || (c ≥ 0x200000000 && c < 0x300000000) then u else addUse u c p
     | .v .. => u
 
 /-! ## The writer's state -/
@@ -101,8 +106,8 @@ structure LW where
   pens : Array Pen := #[]
   entries : Array (Option Entry)
   plan : Plan
-  /-- Nodes whose notes had to be weakened: their code is written again. -/
-  dirty : List Nat := []
+  /-- Newly proposed or weakened entries. A weakened node needs fresh code. -/
+  dirty : Array Nat := #[]
   /-- The graph has to have another shape: all is written again. -/
   again : Bool := false
   lo : Lo
@@ -158,14 +163,11 @@ structure Near where
   consts : Consts := {}
 
 def Near.next (N : Near) (i : Nat) : Option Nat :=
-  if N.pinned.contains i then some N.pos else match (N.uses.getD i #[]).find? (N.pos ≤ ·) with
-    | some p => if p < N.stop then some p else none
-    | none => none
+  if N.pinned.contains i then some N.pos else nextBefore (N.uses.getD i #[]) N.pos N.stop
 
 /-- Where a constant is of use next. -/
-def Near.nextConst (N : Near) (c : UInt64) : Option Nat := match (N.consts.getD c #[]).find? (N.pos ≤ ·) with
-  | some p => if p < N.stop then some p else none
-  | none => none
+def Near.nextConst (N : Near) (c : UInt64) : Option Nat :=
+  nextBefore (N.consts.getD c #[]) N.pos N.stop
 
 def sameBase : Vl → Vl → Bool
   | .v i _, .v j _ => i == j
@@ -535,7 +537,7 @@ def propose (N : Near) (j : Nat) (args : Array Vl) : LM Entry := do
   let top := match s.top with | .k a => max a cl.top | _ => cl.top
   let st : KSt := { pc := 0, regs := (regs.push (some (.k E.Y.fp))), frames := [], units := none, cells := cells ++ words.map (fun x => ⟨.k E.pool[x.1]!, .b8, x.2⟩), stale := E.mine, bnds, zero := [], n := args.size }
   let e : Entry := { regs, words, st := { st, top := if cl.moving then .v (args.size - 1) 0 else .k top, logged := logged.eraseDups } }
-  modify fun w => { w with entries := w.entries.set! j (some e) }
+  modify fun w => { w with entries := w.entries.set! j (some e), dirty := w.dirty.push j }
   return e
 
 /-- Bring everything where node `j` wants it. -/
@@ -595,7 +597,7 @@ def moveTo (N : Near) (e : Entry) (args : Array Vl) : LM Unit := do
 def conform (j : Nat) (e : Entry) (args : Array Vl) : LM Unit := do
   let s := (← get).lo.st
   -- the claim is weakened at once, and what was written from it is written again
-  let weaken (f : QSt → QSt) : LM Unit := modify fun w => { w with dirty := j :: w.dirty, entries := w.entries.modify j (·.map fun e => { e with st := f e.st }) }
+  let weaken (f : QSt → QSt) : LM Unit := modify fun w => { w with dirty := w.dirty.push j, entries := w.entries.modify j (·.map fun e => { e with st := f e.st }) }
   let logged := e.st.logged.filter fun b => s.logged.contains (b.sub args)
   if logged.length < e.st.logged.length then weaken fun r => { r with logged }
   let bnds := e.st.st.bnds.filter fun b => match s.st.span (b.a.sub args) with | some (lo, hi) => decide (b.lo.toNat ≤ lo ∧ hi ≤ b.hi.toNat) | none => false
@@ -804,26 +806,52 @@ theorem make_notes {ver : Version} {L : Lims} {C : CallSpec} {Y : Lay} {α β : 
   unfold Written.make; rw [dite_eq_left (startNotes_fit L Y)]
 
 /-- Write all nodes that something jumps to, each when it is known where it finds its parameters. -/
-def lowAll (ver : Version) (E : LEnv) (uses : Array (Array (Array Nat))) : Nat → Codes ver E → LW → Codes ver E × LW
-  | 0, W, w => (W, w)
-  | f + 1, W, w =>
-    let W := w.dirty.foldl (fun W j => W.setIfInBounds j none) W
-    let w := { w with dirty := [] }
-    match (List.range w.entries.size).find? fun j => j != 0 && (w.entries[j]!).isSome && (W[j]!).isNone with
+def lowAll (ver : Version) (E : LEnv) (uses : Array (Array (Array Nat)))
+    (fuel : Nat) (W : Codes ver E) (w : LW) : Codes ver E × LW :=
+  -- Seed once for arbitrary input. Afterwards only propose and conform can
+  -- make work available. Reinsert even the current node on a weakened back edge.
+  let pending : Std.TreeSet Nat := Id.run do
+    let mut ready : Std.TreeSet Nat := {}
+    for j in [1:w.entries.size] do
+      if w.entries[j]!.isSome && W[j]!.isNone then ready := ready.insert j
+    return ready
+  go fuel W w pending
+where
+  go : Nat → Codes ver E → LW → Std.TreeSet Nat → Codes ver E × LW
+  | 0, W, w, _ => (W, w)
+  | f + 1, W, w, pending =>
+    let W := w.dirty.foldl (init := W) fun (W : Codes ver E) j => W.setIfInBounds j none
+    let pending := w.dirty.foldl (init := pending) fun (todo : Std.TreeSet Nat) j =>
+      if j != 0 && (w.entries.getD j none).isSome then todo.insert j else todo
+    let w := { w with dirty := #[] }
+    match pending.min? with
     | none => (W, w)
     | some j =>
-      let e := (w.entries[j]!).get!
+      let e : Entry := (w.entries[j]!).get!
       let t := E.G.nodes.getD j .miss
-      let ws := e.words.foldl (fun a x => putWord a x.1 (some x.2)) #[]
+      let ws := e.words.foldl (fun a (x : Nat × Vl) => putWord a x.1 (some x.2)) #[]
       let (c, w) := Written.make (ver := ver) (L := E.L) (C := E.S) (Y := E.Y) (penFor E uses) codeFuel e.st t { node := j, words := ws, pos := 0, stop := t.size } w
-      lowAll ver E uses f (W.set! j (some ⟨j, c⟩)) w
+      go f (W.set! j (some ⟨j, c⟩)) w (pending.erase j)
 
 /-- One round. -/
 def lowRound (ver : Version) (E : LEnv) (uses : Array (Array (Array Nat))) (plan : Plan) (rounds : Nat) : Lowered ver E.L E.S E.G × Option Plan :=
-  let first : Entry := { regs := (startNotes E.L E.Y).st.regs.extract 0 10, words := [], st := startNotes E.L E.Y }
-  let w : LW := { entries := (Array.replicate E.G.nodes.size none).set! 0 (some first), plan, lo := { words := #[], st := default } }
+  let firstWords : List (Nat × Vl) :=
+    match E.L.entry with
+    | some M =>
+      if E.Y.fregs != 0 then
+        (List.range M.frames.length).flatMap fun k =>
+          let f := M.frames[k]!
+          (List.range 4).filterMap fun j =>
+            if !f.dead.contains j && (f.pins.getD j none).isNone then
+              some (2 + 4 * k + j, .v (12 + 4 * k + j) 0)
+            else none
+      else []
+    | none => []
+  let firstWordsArr := firstWords.foldl (fun a x => putWord a x.1 (some x.2)) #[]
+  let first : Entry := { regs := (startNotes E.L E.Y).st.regs.extract 0 10, words := firstWords, st := startNotes E.L E.Y }
+  let w : LW := { entries := (Array.replicate E.G.nodes.size none).set! 0 (some first), plan, lo := { words := firstWordsArr, st := default } }
   let t := E.G.nodes.getD 0 .miss
-  let r := Written.make (ver := ver) (L := E.L) (C := E.S) (Y := E.Y) (penFor E uses) codeFuel (startNotes E.L E.Y) t { node := 0, words := #[], pos := 0, stop := t.size } w
+  let r := Written.make (ver := ver) (L := E.L) (C := E.S) (Y := E.Y) (penFor E uses) codeFuel (startNotes E.L E.Y) t { node := 0, words := firstWordsArr, pos := 0, stop := t.size } w
   let q := lowAll ver E uses (16 * E.G.nodes.size + 1) (Array.replicate E.G.nodes.size none) r.2
   ({ lay := E.Y, script := scriptOf r.1 q.1, why := q.2.why, rounds, graph := scriptOf_graph .., first := fun h => by
       simp only [scriptOf, Array.getElem?_ofFn, h, ↓reduceDIte, Option.map_some, codeOf]
@@ -909,10 +937,20 @@ def GTree.jumps : GTree → Nat → List (Nat × Nat)
   | .jump j _, p => [(p, j)]
   | _, _ => []
 
-/-- What the next node wants is of use at the jump to it. -/
+/-- Equal uses matter for ranking in `wanted`, but only distinct positions
+    matter for next-use queries. Merge sort bounds work even on many equal keys. -/
+private def orderedUses (ps : Array Nat) : Array Nat :=
+  ps.mergeSort.foldl (init := #[]) fun acc p =>
+    if acc.back? == some p then acc else acc.push p
+
+/-- What the next node wants is of use at the jump to it. Finish each
+    schedule once, after all jumps have contributed their positions. -/
 def Graph.onward (G : Graph) (consts : Array Consts) (wanted : Array (List UInt64)) : Array Consts :=
-  consts.mapIdx fun i m => (G.nodes[i]!.jumps 0).foldl (init := m) fun m (p, j) =>
-    (wanted.getD j []).foldl (init := m) fun m c => m.insert c (((m.getD c #[]).push p).qsort (· < ·))
+  if wanted.isEmpty then consts else
+  consts.mapIdx fun i m =>
+    let all := (G.nodes[i]!.jumps 0).foldl (init := m) fun m (p, j) =>
+      (wanted.getD j []).foldl (init := m) fun m c => addUse m c p
+    all.map fun _ ps => orderedUses ps
 
 /-- What the caller has: a graph for every plan. -/
 abbrev Shapes := Array Bool → (Nat → Nat → Vl) → Graph
@@ -952,29 +990,32 @@ def lowerKind (ver : Version) (L : Lims) (S : CallSpec) (Gs : Shapes) (hints : A
   if L.stack < 32768 then throw "no room on the stack"
   let tables := G.nodes.any (·.hasCalls fun h => ((S.reads h).getD []).any fun q => match q with | .slices .. => true | _ => false)
   -- one range for all that the code keeps: the journal, then the words. `r10` reaches 32 KiB down: all of the stack that is in use, if there is no more of it
+  let nFrameWords := match L.entry with | some E => if E.hasDynFrames then 4 * E.frames.length else 0 | none => 0
   let code (start pairs words : Nat) : Coded ver L S Gs :=
     let size := 16 * pairs + 8 * words
     let pool := (Array.range words).map fun i => (start + 16 * pairs + 8 * i).toUInt64
     let mine := [(start, start + size)]
-    let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := start.toUInt64, pairs, free, own := mine, fp := (max (base + 32768) (start + size)).toUInt64 }
+    let fregs := if nFrameWords > 0 && 2 + nFrameWords ≤ words then pool[2]! else 0
+    let Y : Lay := { units := pool[0]!, ret := pool[1]!, jnl := start.toUInt64, pairs, free, own := mine, fp := (max (base + 32768) (start + size)).toUInt64, fregs }
     lowRounds ver L S Gs (fun G => let consts := G.nodes.map fun t => t.consts 0 {}; let wanted := G.wanted consts; { L, S, G, states := hints, Y, pool, mine, tables, consts := G.onward consts wanted, wanted }) (fun _ => ⟨rfl, rfl, rfl⟩) hints 8 { claims := (G.moving S L).map fun m => { moving := m && !free } } 1
   let clear (a size : Nat) : Bool := !touched.any fun s => decide (s.1 < a + size ∧ a < s.2)
   let pairs := if free then 1 else 128
-  let size := 16 * pairs + 8 * 256
+  let hiWords := max 256 (2 + nFrameWords + 32)
+  let size := 16 * pairs + 8 * hiWords
   -- as low as the graph leaves a range
   let start := (touched.map fun s => (s.2 + 63) / 64 * 64).foldl (init := base + L.stack) fun m a => if base ≤ a && a < m && clear a size then a else m
   let start := if clear base size then base else start
   -- Machine code reaches the frame below `r10` in one instruction and everything else by a look at the regions. Where the code's words lie above the program's
   -- first frames, those frames are out of reach: fewer words at the bottom of the stack, where there is room for them, and both are in the frame.
-  let low := if start = base then none else [(pairs, 128), (min pairs 64, 128), (min pairs 64, 64)].find? fun q => clear base (16 * q.1 + 8 * q.2)
+  let low := if start = base then none else [(pairs, 128), (min pairs 64, 128), (min pairs 64, 64)].find? fun q => 2 + nFrameWords + 16 ≤ q.2 && clear base (16 * q.1 + 8 * q.2)
   let reach (top : Nat) : Nat := G.nodes.foldl (fun n t => n + t.within (top - 32768) top) 0
   match low with
   | some (p, w) =>
-    if start + size ≤ base + L.stack && reach (max (base + 32768) (start + size)) ≥ reach (base + 32768) then return code start pairs 256
+    if start + size ≤ base + L.stack && reach (max (base + 32768) (start + size)) ≥ reach (base + 32768) then return code start pairs hiWords
     let l := code base p w
     if l.code.why.isEmpty || start + size > base + L.stack then return l
-    let h := code start pairs 256
+    let h := code start pairs hiWords
     return if l.code.why.size ≤ h.code.why.size then l else h
-  | none => if start + size > base + L.stack then throw "no room on the stack" else return code start pairs 256
+  | none => if start + size > base + L.stack then throw "no room on the stack" else return code start pairs hiWords
 
 end Trjitt.Decompile.Kind

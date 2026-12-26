@@ -21,7 +21,7 @@ variable {Q : VerifiedProgram} {sys : SyscallHandler} {L : Lims} {Y : Lay} {m₀
 inductive Walk (Q : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (C : CallSpec) (Y : Lay) (m₀ : GuestMem) (A : Array QSt) (t : GTree) (ρ : Vals) (m : GuestMem) (q : VmState) (N : Nat) (c : ExitCode)
     (z : VmState) (moved : Bool) : Prop
   | ends : Undoable L Y m₀ z.mem → (c = .ok → z.getReg 0 = 1 → ∃ r u m', gtree Q.version t ρ m = some (.done r u m') ∧ u.toNat < 2 ^ 63 ∧ z.mem.load .b8 Y.ret = some r ∧
-      z.mem.load .b8 Y.units = some u ∧ SameData q z ∧ MemRel (OwnAddr L) z.mem m') → Walk Q sys L C Y m₀ A t ρ m q N c z moved
+      z.mem.load .b8 Y.units = some u ∧ SameData q z ∧ MemRel (InStale ((Y.jnl.toNat, Y.jEnd) :: Y.own)) z.mem m') → Walk Q sys L C Y m₀ A t ρ m q N c z moved
   | jump {j ρ' m' r q' n} : gtree Q.version t ρ m = some (.jump j ρ' m') → A[j]? = some r → QRel L Y m₀ r ρ' m' q' → SameData q q' → n + (if moved then 0 else 1) ≤ N →
       runFuel Q (metered (veiled sys C Y) Y.units) n q' = .halt c z → Walk Q sys L C Y m₀ A t ρ m q N c z moved
   | call {h rs u j args ρ' m' g r q' n} : gtree Q.version t ρ m = some (.call h rs u j args ρ' m') → u.toNat < 2 ^ 63 → sys h (seen rs u m' q.returnData q.returnProgramId) = .cont g →
@@ -69,7 +69,7 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
   split at h
   · rename_i r u
     simp only [Bool.and_eq_true, beq_iff_eq] at h
-    obtain ⟨⟨⟨⟨h3, h4⟩, h5⟩, h6⟩, h7⟩ := h
+    obtain ⟨⟨⟨⟨⟨h3, h4⟩, h5⟩, h6⟩, hst⟩, h7⟩ := h
     rcases run_step hrun with ⟨k1, k2⟩ | ⟨n, rfl, hc, k⟩
     · exact .lost (by rw [k2]; exact hr.undo) fun e => k1 e.1
     have hf := no_frames K h3
@@ -84,7 +84,14 @@ theorem qdone_sound {s : QSt} {ρ : Vals} {m : GuestMem} {q z : VmState} {t : GT
     · rename_i l u' hs
       rw [decide_eq_true_eq] at h7
       have := (span_sound K.bnds hs).2
-      exact .ends hr.undo fun _ _ => ⟨_, _, m, rfl, by omega, (find_sound K.cells h5).2, (find_sound K.cells h6).2, ⟨rfl, rfl⟩, K.mem.mono K.own⟩
+      have hsub : ∀ a, InStale s.st.stale a → InStale ((Y.jnl.toNat, Y.jEnd) :: Y.own) a := by
+        intro a ⟨x, hx, ha1, ha2⟩
+        have hx' := List.all_eq_true.mp hst x hx
+        simp only [Bool.or_eq_true, decide_eq_true_eq, List.any_eq_true] at hx'
+        rcases hx' with hemp | ⟨o, ho, ho1, ho2⟩
+        · omega
+        · exact ⟨o, ho, by omega, by omega⟩
+      exact .ends hr.undo fun _ _ => ⟨_, _, m, rfl, by omega, (find_sound K.cells h5).2, (find_sound K.cells h6).2, ⟨rfl, rfl⟩, K.mem.mono hsub⟩
     · cases h7
   · cases h
 
@@ -231,7 +238,7 @@ structure Left (L : Lims) (Y : Lay) (out : Outcome) (z : VmState) : Prop where
   units : z.mem.load .b8 Y.units = some out.units
   paid : out.units.toNat < 2 ^ 63
   data : z.returnData = out.returnData ∧ z.returnProgramId = out.returnProgramId
-  mem : MemRel (OwnAddr L) z.mem out.mem
+  mem : MemRel (InStale ((Y.jnl.toNat, Y.jEnd) :: Y.own)) z.mem out.mem
 
 /-- **The graph**: how a run of accepted code went through it. -/
 theorem code_run (hg : Q.cfg.enableStackFrameGaps = false) (hC : Obeys sys C) (hY : Y.wf L = true) (hA : ∀ (j : Nat) (r : QSt), A[j]? = some r → r.wf L = true) {G : Graph}
@@ -294,7 +301,8 @@ structure CodeStarts (Q : VerifiedProgram) (Y : Lay) (p q : VmState) : Prop wher
   data : q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId
 
 /-- How the host starts the code where a graph begins (`BeginsAt`). In the middle of a run it gets the program's registers, and the units in one that the graph has no use for (`Midway.spare`); the host has
-looked that the code's own words are zero there, which they are where no run of the program comes. -/
+looked that the code's own words are zero there, which they are where no run of the program comes. When `Y.fregs ≠ 0` (`call_depth >= 1` with dynamic saved caller `r6..r9`), the host writes those saved
+registers into `[Y.fregs, Y.fregs + 32 * depth)` inside `Y.own`, leaving every other byte equal to `p.mem`. -/
 structure CodeBegins (Q : VerifiedProgram) (L : Lims) (Y : Lay) (p q : VmState) : Prop where
   pc : q.pc = Q.entryPc
   size : q.regs.size = 11
@@ -303,7 +311,10 @@ structure CodeBegins (Q : VerifiedProgram) (L : Lims) (Y : Lay) (p q : VmState) 
     | some E => ∀ r, r < 10 → q.regs[r]! = if r = E.spare then p.cu.toUInt64 else p.regs[r]!
   fp : q.regs[10]! = Y.fp
   frames : q.frames = #[]
-  mem : q.mem = p.mem
+  mem : MemRel (InStale (codeStale L Y)) q.mem p.mem
+  fregs : ∀ c ∈ codeCells L Y, match c with
+    | ⟨.k a, .b8, .v i 0⟩ => q.mem.load .b8 a = some ((startVals L p).getD i 0)
+    | _ => True
   data : q.returnData = p.returnData ∧ q.returnProgramId = p.returnProgramId
   zero : ∀ a, InStale ((Y.jnl.toNat, Y.jEnd) :: Y.own) a → ZeroAt p.mem a
 
@@ -313,8 +324,8 @@ theorem Lay.own_addr (hY : Y.wf L = true) {a : Nat} (h : InStale ((Y.jnl.toNat, 
   simp only [Bool.and_eq_true] at hY
   obtain ⟨r, hr, h1, h2⟩ := h
   rcases List.mem_cons.mp hr with rfl | hr
-  · exact Lims.own_addr hY.1.2 h1 (by unfold Lay.jEnd at h2; exact h2)
-  · have := (List.all_eq_true.mp hY.1.1.1) r hr
+  · exact Lims.own_addr hY.1.1.2 h1 (by unfold Lay.jEnd at h2; exact h2)
+  · have := (List.all_eq_true.mp hY.1.1.1.1) r hr
     rw [decide_eq_true_eq] at this
     exact .inl ⟨by omega, by omega⟩
 
@@ -324,28 +335,117 @@ theorem CodeStarts.begins {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = t
   regs := by rw [hp.whole]; exact ⟨h.regs.1, h.regs.2.1, h.regs.2.2.1⟩
   fp := h.regs.2.2.2
   frames := h.frames
-  mem := h.mem
+  mem := by rw [h.mem]; exact .refl _ _
+  fregs c hc := by unfold codeCells at hc; rw [hp.whole] at hc; cases hc
   data := h.data
   zero a ha := hp.zero a (Lay.own_addr hY ha)
 
+private theorem codeStale_spec (hY : Y.wf L = true) {a : Nat} (h : InStale (codeStale L Y) a) :
+    (Y.jEnd ≤ a) ∧ (0x200000000 ≤ a ∧ a < 0x200000000 + L.stack) ∧ InStale Y.own a := by
+  unfold Lay.wf at hY
+  simp only [Bool.and_eq_true] at hY
+  have hf := hY.2
+  unfold codeStale at h
+  cases he : L.entry with
+  | none => rw [he] at h; obtain ⟨_, hs, _⟩ := h; cases hs
+  | some E =>
+    rw [he] at h hf
+    dsimp only at h hf
+    by_cases hne : (Y.fregs != 0 && !E.frames.isEmpty && L.own Y.fregs.toNat (32 * E.frames.length)) = true
+    · rw [ite_eq_left hne] at h
+      obtain ⟨s, hs, h1, h2⟩ := h
+      simp only [List.mem_singleton] at hs; subst hs
+      simp only [Bool.and_eq_true, bne_iff_ne, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hne
+      simp only [Bool.or_eq_true, beq_iff_eq, List.isEmpty_iff, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at hf
+      rcases hf with (h0 | hemp) | ⟨⟨hj, hlo, hhi⟩, r, hr, hr1, hr2⟩
+      · exact absurd h0 hne.1.1
+      · exact absurd hemp hne.1.2
+      · exact ⟨by omega, ⟨by omega, by omega⟩, r, hr, by omega, by omega⟩
+    · rw [ite_eq_right hne] at h; obtain ⟨_, hs, _⟩ := h; cases hs
+
+private theorem codeCells_ok : ∀ {E : Midway} {base : UInt64} {c : Cell},
+    c ∈ E.frameCells base → ∃ a i, c = ⟨.k a, .b8, .v i 0⟩ ∧ i < E.n := by
+  intro E base
+  have go : ∀ (mfs : List MidwayFrame) (k : Nat) (c : Cell),
+      c ∈ Midway.frameCells.go base k mfs → ∃ a i, c = ⟨.k a, .b8, .v i 0⟩ ∧ i < 12 + 4 * (k + mfs.length) := by
+    intro mfs
+    induction mfs with
+    | nil => intro _ _ hc; cases hc
+    | cons mf rest ih =>
+      intro k c hc
+      simp only [Midway.frameCells.go, List.mem_append, List.mem_filterMap, List.mem_range] at hc
+      rcases hc with ⟨j, hj, hfc⟩ | hrest
+      · split at hfc
+        · simp only [Option.some.injEq] at hfc; subst hfc
+          exact ⟨_, 12 + 4 * k + j, rfl, by simp only [List.length_cons]; omega⟩
+        · cases hfc
+      · obtain ⟨a, i, rfl, hlt⟩ := ih (k + 1) c hrest
+        exact ⟨a, i, rfl, by simp only [List.length_cons]; omega⟩
+  intro c hc
+  obtain ⟨a, i, rfl, hlt⟩ := go E.frames 0 c hc
+  exact ⟨a, i, rfl, by simpa [Midway.n] using hlt⟩
+
+private theorem memRel_stack_ro {S : Nat → Prop} {p q : GuestMem} (hW : World L p) (hm : MemRel S q p)
+    (hS : ∀ a, S a → 0x200000000 ≤ a ∧ a < 0x200000000 + L.stack) :
+    ∀ ix, (regionAt p ix).writable = false → (regionAt q ix).data = (regionAt p ix).data := by
+  intro ix hro
+  have hne : ix ≠ .flat .stack := fun he => by
+    subst he; simp only [regionAt, getRegion] at hro; rw [hW.stack.2.2] at hro; cases hro
+  have e := hm.lay.reg ix
+  cases hd1 : (regionAt q ix).data with | mk dq =>
+  cases hd2 : (regionAt p ix).data with | mk dp =>
+  congr 1
+  apply Array.ext
+  · have := e.2.1; rw [hd1, hd2] at this; exact this
+  · intro i h1 h2
+    have hi : i < (regionAt q ix).data.size := by rw [hd1]; exact h1
+    have hb := hm.byte ix i hi fun hs => by
+      obtain ⟨hlo, hhi⟩ := hS _ hs
+      have hs0 : (regionAt p (.flat .stack)).vaddr.toNat = 0x200000000 := by
+        show p.stack.vaddr.toNat = 0x200000000; rw [hW.stack.1]; rfl
+      have hst : (regionAt p (.flat .stack)).data.size ≥ L.stack := hW.stack.2.1
+      have hi2 : i < (regionAt p ix).data.size := by rw [← e.2.1]; exact hi
+      refine hW.apart ix (.flat .stack) i ((regionAt q ix).vaddr.toNat + i - 0x200000000) hne hi2
+        (by omega) ?_
+      rw [← e.1, hs0]; omega
+    rw [hd1, hd2] at hb
+    have g1 : ByteArray.get! ⟨dq⟩ i = dq[i] := getElem!_pos dq i h1
+    have g2 : ByteArray.get! ⟨dp⟩ i = dp[i] := getElem!_pos dp i h2
+    rw [← g1, ← g2]; exact hb
+
+private theorem inStale_cutRange {l h : Nat} {rs : List (Nat × Nat)} {a : Nat}
+    (hr : InStale (cutRange l h rs) a) : InStale rs a ∧ (a < l ∨ h ≤ a) := by
+  obtain ⟨s, hs, h1, h2⟩ := hr
+  simp only [cutRange, List.mem_flatMap, List.mem_filter, List.mem_cons, List.not_mem_nil,
+    or_false, decide_eq_true_eq] at hs
+  obtain ⟨r, hr', rfl | rfl, _⟩ := hs <;> exact ⟨⟨r, hr', by omega, by omega⟩, by omega⟩
+
 theorem code_begins {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (hp : BeginsAt P L p) (h : CodeBegins Q L Y p q) :
     QRel L Y p.mem (codeStart Q L Y) (startVals L p) p.mem q := by
-  refine ⟨?_, rfl, .inr ⟨[], by rw [h.mem]; exact .empty hY hp.world fun a h1 h2 => h.zero a ⟨_, List.mem_cons_self .., h1, h2⟩, by simp [codeStart, Vl.ev], fun b hb => (nomatch hb)⟩,
+  have hjnl0 : Jnl L Y p.mem [] p.mem :=
+    Jnl.empty hY hp.world fun a h1 h2 => h.zero a ⟨_, List.mem_cons_self .., h1, h2⟩
+  have hjnlq : Jnl L Y p.mem [] q.mem :=
+    hjnl0.change hY h.mem (fun a ha => by
+      obtain ⟨hge, hst, _⟩ := codeStale_spec hY ha
+      exact ⟨Or.inr hge, Or.inl (.inl hst)⟩)
+      (memRel_stack_ro hp.world h.mem fun a ha => (codeStale_spec hY ha).2.1)
+  refine ⟨?_, rfl, .inr ⟨[], hjnlq, by simp [codeStart, Vl.ev], fun b hb => (nomatch hb)⟩,
     fun _ a ⟨r, hr, k⟩ => h.zero a ⟨r, List.mem_cons_of_mem _ hr, k⟩⟩
   have fp : Is (startVals L p) (some (.k Y.fp)) q.regs[10]! := by rw [h.fp]; exact .const _ _
+  have hsz := startVals_size hp
   refine
     { pc := h.pc
-      vars := startVals_size hp
+      vars := hsz
       psz := h.size
       ssz := by simp only [codeStart, codeRegs]; split <;> rfl
       regs := ?_
       frames := by rw [h.frames]; exact .nil
       units := fun _ h => nomatch h
-      cells := fun c hc => (nomatch hc)
-      mem := by rw [h.mem]; exact .refl _ _
+      cells := fun c hc => ?_
+      mem := h.mem
       bnds := fun b hb => (nomatch hb)
-      world := by rw [h.mem]; exact hp.world
-      own := fun a ⟨s, hs, _⟩ => (nomatch hs)
+      world := hp.world.same h.mem.lay
+      own := fun a ha => Or.inl (codeStale_spec hY ha).2.1
       zero := ?_ }
   · have hr := h.regs
     simp only [codeStart, codeRegs]
@@ -384,20 +484,61 @@ theorem code_begins {P : VerifiedProgram} {p q : VmState} (hY : Y.wf L = true) (
       | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ => exact key _ (by omega)
       | 10, _ => exact fp
       | n + 11, h => omega
-  · rintro a ⟨s, hs, h1, h2⟩
-    rw [h.mem]
-    simp only [codeStart, codeZero] at hs
+  · simp only [codeStart] at hc
+    have hf := h.fregs c hc
+    unfold codeCells at hc
+    cases he : L.entry with
+    | none => rw [he] at hc; cases hc
+    | some E =>
+      rw [he] at hc
+      dsimp only at hc
+      split at hc
+      · split at hc
+        · obtain ⟨a, i, rfl, hlt⟩ := codeCells_ok hc
+          have hlt' : i < (startVals L p).size := by rw [hsz]; unfold startSize; rw [he]; exact hlt
+          exact ⟨rfl, by simp only [Vl.ok, decide_eq_true_eq]; exact hlt', by simp only [Vl.ev, UInt64.add_zero]; exact hf⟩
+        · cases hc
+      · cases hc
+  · intro a ha
+    simp only [codeStart, codeZero] at ha
     cases he : L.entry with
     | none =>
       have hz : ∀ a, OwnAddr L a → ZeroAt p.mem a := by unfold BeginsAt at hp; rw [he] at hp; exact Starts.zero hp
-      rw [he] at hs
+      rw [he] at ha
+      obtain ⟨s, hs, h1, h2⟩ := ha
+      have hst : ¬ InStale (codeStale L Y) a := by unfold codeStale; rw [he]; rintro ⟨_, hx, _⟩; cases hx
+      have hzq : ∀ oa, ZeroAt p.mem a → FirstAt L q.mem a := fun oa hzp =>
+        FirstAt.of_zero oa fun ix i hi hv => by
+          rw [h.mem.byte ix i hi (by rw [hv]; exact hst)]
+          exact hzp ix i (by rw [← (h.mem.lay.reg ix).2.1]; exact hi) (by rw [← (h.mem.lay.reg ix).1]; exact hv)
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
       rcases hs with rfl | rfl
-      · exact .of_zero (.inl ⟨h1, h2⟩) (hz a (.inl ⟨h1, h2⟩))
-      · exact .of_zero (.inr ⟨h1, h2⟩) (hz a (.inr ⟨h1, h2⟩))
+      · exact hzq (.inl ⟨h1, h2⟩) (hz a (.inl ⟨h1, h2⟩))
+      · exact hzq (.inr ⟨h1, h2⟩) (hz a (.inr ⟨h1, h2⟩))
     | some E =>
-      rw [he] at hs
-      exact .of_zero (Lay.own_addr hY ⟨s, hs, h1, h2⟩) (h.zero a ⟨s, hs, h1, h2⟩)
+      rw [he] at ha
+      dsimp only at ha
+      by_cases hne : (Y.fregs != 0 && !E.frames.isEmpty) = true
+      · rw [ite_eq_left hne] at ha
+        obtain ⟨hown, hout⟩ := inStale_cutRange ha
+        have hst : ¬ InStale (codeStale L Y) a := by
+          unfold codeStale; rw [he]; dsimp only
+          by_cases hown2 : (Y.fregs != 0 && !E.frames.isEmpty && L.own Y.fregs.toNat (32 * E.frames.length)) = true
+          · rw [ite_eq_left hown2]
+            rintro ⟨s, hs, g1, g2⟩; simp only [List.mem_singleton] at hs; subst hs; omega
+          · rw [ite_eq_right hown2]; rintro ⟨_, hs, _⟩; cases hs
+        refine FirstAt.of_zero (Lay.own_addr hY hown) fun ix i hi hv => ?_
+        rw [h.mem.byte ix i hi (by rw [hv]; exact hst)]
+        exact h.zero a hown ix i (by rw [← (h.mem.lay.reg ix).2.1]; exact hi) (by rw [← (h.mem.lay.reg ix).1]; exact hv)
+      · rw [ite_eq_right hne] at ha
+        have hst : ¬ InStale (codeStale L Y) a := by
+          unfold codeStale; rw [he]; dsimp only
+          have hne' : ¬ (Y.fregs != 0 && !E.frames.isEmpty && L.own Y.fregs.toNat (32 * E.frames.length)) = true := by
+            intro h1; simp only [Bool.and_eq_true] at h1; exact hne (by simp [h1.1])
+          rw [ite_eq_right hne']; rintro ⟨_, hs, _⟩; cases hs
+        refine FirstAt.of_zero (Lay.own_addr hY ha) fun ix i hi hv => ?_
+        rw [h.mem.byte ix i hi (by rw [hv]; exact hst)]
+        exact h.zero a ha ix i (by rw [← (h.mem.lay.reg ix).2.1]; exact hi) (by rw [← (h.mem.lay.reg ix).1]; exact hv)
 
 /-- What the program's end and the code's end have in common. -/
 structure SameEnd (Y : Lay) (y z : VmState) : Prop where
@@ -413,8 +554,49 @@ def Answers (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (G : Graph) 
     ∃ k z, (∀ e, runFuel P sys (k + e) p = .halt .ok z) ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧
       z.returnProgramId = out.returnProgramId ∧ SameAccounts z.mem out.mem
 
-theorem Follows.answers {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {A : Array KSt} {F : Nat} (h : Follows P L C G A F) : Answers P sys L G F :=
-  fun hp _ _ hf hcu _ hg ho => h.sound hS hp hf hcu hg ho
+theorem Follows.answers {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {A : Array KSt} {F : Nat} (h : Follows P L C G A F) (hcut : L.cut = none := by rfl) : Answers P sys L G F :=
+  fun hp _ _ hf hcu _ hg ho => h.sound hS hp hf hcu hg ho hcut
+
+/-- A handover-cut graph's answers (`L.cut = some c`): either early exit with 0 at `c.sentinelAddr`,
+    or verified handover at `c.pc` with exact state at `c.hoBase` (`HandoverMem`). -/
+def AnswersCut (P : VerifiedProgram) (sys : SyscallHandler) (L : Lims) (c : HandoverCut) (G : Graph) (F : Nat) : Prop :=
+  ∀ {p : VmState}, BeginsAt P L p → ∀ {f n : Nat}, f * F < 2 ^ 62 → 0 ≤ p.cu.toInt → ∀ {out : Outcome},
+    grun P.version sys G f n 0 (startVals L p) p.mem p.returnData p.returnProgramId = some out → out.units.toNat < 2 ^ 63 →
+    (out.mem.load .b8 c.sentinelAddr = some 0 ∧
+      ∃ k z, (∀ e, runFuel P sys (k + e) p = .halt .ok z) ∧ z.getReg 0 = out.r0 ∧ z.cu.toUInt64 = out.units ∧ z.returnData = out.returnData ∧
+        z.returnProgramId = out.returnProgramId ∧ SameAccounts z.mem out.mem) ∨
+    (∃ k q, Steps P sys k p q ∧ q.pc = c.pc ∧ q.cu.toUInt64 = out.units ∧ q.returnData = out.returnData ∧
+      q.returnProgramId = out.returnProgramId ∧ World L q.mem ∧ HandoverMem L c q out.mem)
+
+theorem Follows.answersCut {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {A : Array KSt} {F : Nat} (h : Follows P L C G A F) {c : HandoverCut} (hcut : L.cut = some c) :
+    AnswersCut P sys L c G F :=
+  fun hp _ _ hf hcu _ hg ho => h.sound_cut hS hcut hp hf hcu hg ho
+
+/-- `Y.jnl..Y.jEnd` and every range in `Y.own` lie on the stack strictly above `[c.hoBase, c.hoBase + c.bytes)`. -/
+def Lay.aboveCut (L : Lims) (Y : Lay) (c : HandoverCut) : Bool :=
+  decide (c.hoBase.toNat + c.bytes ≤ Y.jnl.toNat ∧ Y.jEnd ≤ 0x200000000 + L.stack) &&
+  Y.own.all fun r => decide (c.hoBase.toNat + c.bytes ≤ r.1)
+
+/-- What synthesized `G_pre` code leaves at handover (`z.mem.load .b8 c.sentinelAddr = some handoverMagic`):
+    all 11 registers and all suspended frame `r6..r9` at `c.hoBase`, exact memory agreement outside
+    `((Y.jnl, Y.jEnd) :: (c.hoBase, c.hoBase + c.bytes) :: Y.own)`, and `y.mem` is zero across all of those ranges. -/
+structure HandoverCodeEnd (L : Lims) (Y : Lay) (c : HandoverCut) (y z : VmState) : Prop where
+  units : z.mem.load .b8 Y.units = some y.cu.toUInt64
+  data : z.returnData = y.returnData ∧ z.returnProgramId = y.returnProgramId
+  psz : y.regs.size = 11
+  regs : ∀ r, r < 11 → z.mem.load .b8 (c.hoBase + (8 * r).toUInt64) = some y.regs[r]!
+  flen : y.frames.size = c.frames.length
+  frames : ∀ k (hk : k < c.frames.length),
+    let cf := y.frames.toList.reverse[k]!
+    let exp := c.frames[k]
+    cf.returnPc = exp.1 ∧ cf.savedR10 = exp.2 ∧
+    z.mem.load .b8 (c.hoBase + (8 * (11 + 4 * k)).toUInt64) = some cf.savedR6 ∧
+    z.mem.load .b8 (c.hoBase + (8 * (11 + 4 * k + 1)).toUInt64) = some cf.savedR7 ∧
+    z.mem.load .b8 (c.hoBase + (8 * (11 + 4 * k + 2)).toUInt64) = some cf.savedR8 ∧
+    z.mem.load .b8 (c.hoBase + (8 * (11 + 4 * k + 3)).toUInt64) = some cf.savedR9
+  sentinel : z.mem.load .b8 c.sentinelAddr = some handoverMagic
+  mem : MemRel (InStale ((Y.jnl.toNat, Y.jEnd) :: (c.hoBase.toNat, c.hoBase.toNat + c.bytes) :: Y.own)) z.mem y.mem
+  zeroScratch : ∀ a, InStale ((Y.jnl.toNat, Y.jEnd) :: (c.hoBase.toNat, c.hoBase.toNat + c.bytes) :: Y.own) a → ZeroAt y.mem a
 
 /-- **Code that follows a graph**, with the notes `A` at its nodes. -/
 structure QFollows (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Version) (Y : Lay) (G : Graph) (A : Array QSt) : Prop where
@@ -441,12 +623,93 @@ theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F :
   obtain ⟨k, y, y1, y2, y3, y4, y5, y6⟩ := hG hp hn hcu g1 g2.paid
   refine ⟨k, y, y1, by rw [g2.ret, y2], by rw [g2.units, y3], ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩, ?_⟩
   have hW : World L z.mem := h1.1
-  obtain ⟨w1, w2⟩ := accounts_same hW g2.mem
+  obtain ⟨w1, w2⟩ := accounts_same hW (g2.mem.mono fun _ => Lay.own_addr hN.lay)
   refine ⟨y6.1.trans w1.symm, fun ix a1 a2 i hi => ?_⟩
   rw [y6.2 ix a1 a2 i hi]
   exact (w2 ix a1 a2 i (by rw [(w1.reg ix).2.1, ← (y6.1.reg ix).2.1]; exact hi)).symm
+
+/-- **What synthesized `G_pre` code is worth (`L.cut = some cut`, `Y.aboveCut cut = true`)**:
+    however the run ends, accounts are undoable; if it ends with `r0 = 1`, then either
+    `z.mem.load .b8 cut.sentinelAddr = some 0` (early exit matching `P`) or
+    `z.mem.load .b8 cut.sentinelAddr = some handoverMagic` (verified handover at `cut.pc` with exact state). -/
+theorem QFollows.sound_cut {P : VerifiedProgram} (hS : Obeys sys C) {cut : HandoverCut} (hstk : cut.stackOk L = true) (hab : Y.aboveCut L cut = true)
+    {G : Graph} {F : Nat} (hG : AnswersCut P sys L cut G F) (hN : QFollows Q L C P.version Y G A) {p q z : VmState}
+    (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeBegins Q L Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
+    Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 →
+      (z.mem.load .b8 cut.sentinelAddr = some 0 ∧ ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) ∨
+      (∃ k y, Steps P sys k p y ∧ y.pc = cut.pc ∧ HandoverCodeEnd L Y cut y z)) := by
+  obtain ⟨s, hs, h0⟩ := hN.start
+  have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_begins (Q := Q) hN.lay hp hq)
+  rw [startArgs_ev hp] at e
+  obtain ⟨h1, h2⟩ := code_run hN.gaps hS hN.lay hN.wf hN.nodes n 0 s _ _ q hs e hrun
+  refine ⟨h1, fun a b => ?_⟩
+  obtain ⟨n', out, g1, g2⟩ := h2 a b
+  rw [hN.version, hq.data.1, hq.data.2] at g1
+  unfold HandoverCut.stackOk at hstk; simp only [decide_eq_true_eq] at hstk
+  unfold Lay.aboveCut at hab; simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hab
+  have hdisj : ∀ (addr : UInt64), cut.hoBase.toNat ≤ addr.toNat → addr.toNat + 8 ≤ cut.hoBase.toNat + cut.bytes →
+      z.mem.load .b8 addr = out.mem.load .b8 addr := by
+    intro addr ha1 ha2
+    refine g2.mem.load .b8 addr fun j hj ⟨o, ho, ho1, ho2⟩ => ?_
+    change j < 8 at hj
+    rcases List.mem_cons.mp ho with rfl | ho
+    · have := hab.1.1; omega
+    · have := hab.2 o ho; omega
+  have hsent_nat : cut.sentinelAddr.toNat = cut.hoBase.toNat + 8 * (11 + 4 * cut.frames.length) := by
+    unfold HandoverCut.sentinelAddr HandoverCut.bytes HandoverCut.words at *
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (by show 8 * (11 + 4 * cut.frames.length) < 2 ^ 64; omega)]
+    exact Nat.mod_eq_of_lt (by omega)
+  have hsent_eq : z.mem.load .b8 cut.sentinelAddr = out.mem.load .b8 cut.sentinelAddr :=
+    hdisj cut.sentinelAddr (by omega) (by unfold HandoverCut.bytes HandoverCut.words at *; omega)
+  have hslot_eq : ∀ i, i < 11 + 4 * cut.frames.length →
+      z.mem.load .b8 (cut.hoBase + (8 * i).toUInt64) = out.mem.load .b8 (cut.hoBase + (8 * i).toUInt64) := by
+    intro i hi
+    have hadd : (cut.hoBase + (8 * i).toUInt64).toNat = cut.hoBase.toNat + 8 * i := by
+      unfold HandoverCut.bytes HandoverCut.words at *
+      rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (by show 8 * i < 2 ^ 64; omega)]
+      exact Nat.mod_eq_of_lt (by omega)
+    exact hdisj _ (by omega) (by unfold HandoverCut.bytes HandoverCut.words at *; omega)
+  rcases hG hp hn hcu g1 g2.paid with ⟨hsen, k, y, y1, y2, y3, y4, y5, y6⟩ | ⟨k, y, y1, y2, y3, y4, y5, y6, hhm⟩
+  · refine .inl ⟨hsent_eq.trans hsen, k, y, y1, by rw [g2.ret, y2], by rw [g2.units, y3], ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩, ?_⟩
+    have hW : World L z.mem := h1.1
+    obtain ⟨w1, w2⟩ := accounts_same hW (g2.mem.mono fun _ => Lay.own_addr hN.lay)
+    refine ⟨y6.1.trans w1.symm, fun ix a1 a2 i hi => ?_⟩
+    rw [y6.2 ix a1 a2 i hi]
+    exact (w2 ix a1 a2 i (by rw [(w1.reg ix).2.1, ← (y6.1.reg ix).2.1]; exact hi)).symm
+  · refine .inr ⟨k, y, y1, y2, ?_⟩
+    have hlay := hN.lay
+    unfold Lay.wf at hlay
+    simp only [Bool.and_eq_true] at hlay
+    refine
+      { units := by rw [g2.units, y3]
+        data := ⟨g2.data.1.trans y4.symm, g2.data.2.trans y5.symm⟩
+        psz := hhm.psz
+        regs := fun r hr => (hslot_eq r (by omega)).trans (hhm.regs r hr)
+        flen := hhm.flen
+        frames := fun fk hfk => by
+          obtain ⟨f1, f2, f3, f4, f5, f6⟩ := hhm.frames fk hfk
+          exact ⟨f1, f2, (hslot_eq _ (by omega)).trans f3, (hslot_eq _ (by omega)).trans f4,
+            (hslot_eq _ (by omega)).trans f5, (hslot_eq _ (by omega)).trans f6⟩
+        sentinel := hsent_eq.trans hhm.sentinel
+        mem := (g2.mem.mono fun a ⟨o, ho, ho1, ho2⟩ => by
+            rcases List.mem_cons.mp ho with rfl | ho
+            · exact ⟨_, List.mem_cons_self .., ho1, ho2⟩
+            · exact ⟨o, List.mem_cons_of_mem _ (List.mem_cons_of_mem _ ho), ho1, ho2⟩).trans
+          (hhm.mem.mono fun a ⟨o, ho, ho1, ho2⟩ => by
+            simp only [List.mem_singleton] at ho; subst ho
+            exact ⟨_, List.mem_cons_of_mem _ (List.mem_cons_self ..), ho1, ho2⟩)
+        zeroScratch := fun a ⟨o, ho, ho1, ho2⟩ => by
+          rcases List.mem_cons.mp ho with rfl | ho
+          · exact hhm.zeroAbove a (by have := hab.1.1; omega) (by have := hab.1.2; omega)
+          · rcases List.mem_cons.mp ho with rfl | ho
+            · exact hhm.zeroAbove a ho1 (by omega)
+            · have hown := List.all_eq_true.mp hlay.1.1.1.1 o ho
+              rw [decide_eq_true_eq] at hown
+              have := hab.2 o ho
+              exact hhm.zeroAbove a (by omega) (by omega) }
 
 end
 end Trjitt.Decompile.Kind
 
 #trjitt_verify_axioms Trjitt.Decompile.Kind.QFollows.sound
+#trjitt_verify_axioms Trjitt.Decompile.Kind.QFollows.sound_cut

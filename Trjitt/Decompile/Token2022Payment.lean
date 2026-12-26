@@ -13,10 +13,10 @@ not predict the callee's decision or any transaction rollback.
 namespace Trjitt.Decompile.Token2022FullSpec
 open Sbpf MainnetBench Layout Sym Token2022 Token2022Static StepIndexedCpi
 
-variable {elf b : ByteArray} {p : VerifiedProgram} {sys : SyscallHandler} {origin : StepOutcome}
+variable {gaps : Bool} {elf b : ByteArray} {p : VerifiedProgram} {sys : SyscallHandler} {origin : StepOutcome}
 
-def run (c : Cert elf) (b : ByteArray) (sys : SyscallHandler) (cu : Int64) (fuel : Nat) :=
-  runFuel c.prog sys fuel (scenarioVm c.image c.prog b cu)
+def run (c : Cert elf gaps) (b : ByteArray) (sys : SyscallHandler) (cu : Int64) (fuel : Nat) :=
+  runFuel c.prog sys fuel (t22Vm gaps c.image c.prog b cu)
 
 def Payment (b out : ByteArray) (fee : Nat) (pos : Option Nat) : Prop :=
   fee.toUInt64.toNat = fee ∧ Balances b out (fields b) fee.toUInt64 ∧
@@ -105,11 +105,11 @@ def Credit.invoke {fee : Nat} {pos : Option Nat} (y : Credit b p sys origin fee 
 
 /-- A proof-producing check for additional successful layouts. The
 instruction semantics proves the stores. No output buffer is supplied. -/
-def checkPayment (c : Cert elf) (b : ByteArray) (sys : SyscallHandler)
+def checkPayment (c : Cert elf gaps) (b : ByteArray) (sys : SyscallHandler)
     (cu : Int64) (fuel : Nat) (env : Context) :
     Except String (PLift ((evalTransferCheckedSpec b env).Matches b c.prog sys
       (run c b sys cu fuel))) := do
-  let x := Cursor.start c.prog sys fuel (scenarioVm c.image c.prog b cu)
+  let x := Cursor.start c.prog sys fuel (t22Vm gaps c.image c.prog b cu)
   let g := compile c.prog
   match he : evalTransferCheckedSpec b env with
   | .paid fee pos =>
@@ -122,7 +122,7 @@ def checkPayment (c : Cert elf) (b : ByteArray) (sys : SyscallHandler)
     return ⟨by rw [he]; exact ⟨call⟩⟩
   | _ => throw "expected a payment or transfer hook"
 
-theorem payment_sound (c : Cert elf) (b : ByteArray) (sys : SyscallHandler)
+theorem payment_sound (c : Cert elf gaps) (b : ByteArray) (sys : SyscallHandler)
     (cu : Int64) (fuel : Nat) (env : Context)
     (ok : (checkPayment c b sys cu fuel env).toOption.isSome) :
     (evalTransferCheckedSpec b env).Matches b c.prog sys (run c b sys cu fuel) := by
@@ -165,7 +165,7 @@ theorem hook_callee_inhabited (sc : SvmSyscalls.SyscallCfg) (b : ByteArray) (k :
 
 /-- Combine the physical footprint rule with the indexed public invariant,
 covering abort as well as a returning hook and the entire residual program. -/
-theorem hook_kripke (c : Cert elf) (cu : Int64) (fuel : Nat)
+theorem hook_kripke (c : Cert elf gaps) (cu : Int64) (fuel : Nat)
     (x : Invocation b c.prog sys (run c b sys cu fuel) 0 none)
     {W : VmState → Contract.Footprint}
     (contract : Contract.CpiContract sys Contract.invokeRust W)

@@ -609,13 +609,13 @@ private theorem readKey_eq_sameKey {b : ByteArray} {i j : Nat}
 /-- Universal `Sbpf.runFuel` theorem covering all four `(srcImm, dstImm)` combinations
 of base 165-byte token accounts and mainnet 170-byte `ImmutableOwner` ATAs on an
 82-byte mint (`1651 / 1771 / 1771 / 1891` steps, `1791 / 1911 / 1911 / 2031` CU). -/
-theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} (c : Token2022Cert elf)
+theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} {gaps : Bool} (c : Token2022Cert elf gaps)
     (srcImm dstImm : Bool) (hpre : Ata170Pre srcImm dstImm b)
     {sc : SyscallCfg} (hvm : sc.vm = c.prog.cfg)
     (cu : Int64) (fuel : Nat) (hbud : (ataCu srcImm dstImm : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler sc) (ataSteps srcImm dstImm + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - (ataCu srcImm dstImm : Int) ∧
       Token2022.Balances b out.mem.input.data (Token2022.fields b) 0 ∧
@@ -634,7 +634,7 @@ theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} (c : Token2022C
     (mintLen := 82) (dstLen := (ataDstLen dstImm).toUInt64)
     (mintH := mH) (dstH := dH) (authH := aH) (ix := ix)
     hpre.common.size ⟨by omega, by omega, by omega, by omega⟩
-  obtain ⟨out, hrun, hr0, hcu, hmem⟩ := checkPlan2_sound c (ata_plan_ok srcImm dstImm)
+  obtain ⟨out, hrun, hr0, hcu, hmem⟩ := checkPlan2_sound c (ata_plan_ok gaps srcImm dstImm)
     hpre.common.size (ata_known_holds hpre) (ownerSeg1_holds hpre)
     (seg2_holds hpre.common) hfit hvm cu fuel hbud
   have hcred : Sym.apply (envOf b)
@@ -657,13 +657,13 @@ theorem Token2022Cert.transferChecked_ata170 {elf b : ByteArray} (c : Token2022C
 
 /-- Case 1 specialization: universal `Sbpf.runFuel` theorem for base 165-byte
 Token-2022 accounts and an 82-byte mint (`1651 + fuel` steps, `1791` CU). -/
-theorem Token2022Cert.transferChecked_plain165 {elf b : ByteArray} (c : Token2022Cert elf)
+theorem Token2022Cert.transferChecked_plain165 {elf b : ByteArray} {gaps : Bool} (c : Token2022Cert elf gaps)
     (hpre : StaticPlain165 b)
     {sc : SyscallCfg} (hvm : sc.vm = c.prog.cfg)
     (cu : Int64) (fuel : Nat) (hbud : (1791 : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler sc) (1651 + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - 1791 ∧
       Token2022.Balances b out.mem.input.data (Token2022.fields b) 0 ∧
@@ -672,13 +672,13 @@ theorem Token2022Cert.transferChecked_plain165 {elf b : ByteArray} (c : Token202
 
 /-- Case 2 specialization: universal `Sbpf.runFuel` theorem for two mainnet
 170-byte `ImmutableOwner` ATAs and an 82-byte mint (`1891 + fuel` steps, `2031` CU). -/
-theorem Token2022Cert.transferChecked_ata170_both {elf b : ByteArray} (c : Token2022Cert elf)
+theorem Token2022Cert.transferChecked_ata170_both {elf b : ByteArray} {gaps : Bool} (c : Token2022Cert elf gaps)
     (hpre : StaticAta170 b)
     {sc : SyscallCfg} (hvm : sc.vm = c.prog.cfg)
     (cu : Int64) (fuel : Nat) (hbud : (2031 : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler sc) (1891 + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - 2031 ∧
       Token2022.Balances b out.mem.input.data (Token2022.fields b) 0 ∧
@@ -690,13 +690,13 @@ theorem Token2022Cert.transferChecked_ata170_both {elf b : ByteArray} (c : Token
 parameterized by `byPermDelegate : Bool` (`2871 + fuel` steps / `3011` CU when
 the permanent delegate transfers without `src.owner`'s signature; `2863 + fuel`
 steps / `3003` CU when `src.owner` signs). -/
-theorem Token2022Cert.transferChecked_kyc_ata170 {elf b : ByteArray} (c : Token2022Cert elf)
+theorem Token2022Cert.transferChecked_kyc_ata170 {elf b : ByteArray} {gaps : Bool} (c : Token2022Cert elf gaps)
     (byPermDelegate : Bool) (hpre : KycAta170Pre byPermDelegate b)
     {sc : SyscallCfg} (hvm : sc.vm = c.prog.cfg)
     (cu : Int64) (fuel : Nat) (hbud : (kycCu byPermDelegate : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler sc) (kycSteps byPermDelegate + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - (kycCu byPermDelegate : Int) ∧
       Token2022.Balances b out.mem.input.data (Token2022.fields b) 0 ∧
@@ -710,7 +710,7 @@ theorem Token2022Cert.transferChecked_kyc_ata170 {elf b : ByteArray} (c : Token2
   have hfit := expectedInLog_fits (srcLen := 170) (mintLen := 207) (dstLen := 170)
     (mintH := kycMintH) (dstH := kycDstH) (authH := kycAuthH) (ix := kycIx)
     hpre.common.size ⟨by omega, by omega, by omega, by omega⟩
-  obtain ⟨out, hrun, hr0, hcu, hmem⟩ := checkPlan2_sound c (kyc_plan_ok byPermDelegate)
+  obtain ⟨out, hrun, hr0, hcu, hmem⟩ := checkPlan2_sound c (kyc_plan_ok gaps byPermDelegate)
     hpre.common.size (kyc_known_holds hpre) (kycSeg1_holds hpre)
     (seg2_holds hpre.common) hfit hvm cu fuel hbud
   have hcred : Sym.apply (envOf b)
@@ -735,12 +735,12 @@ theorem Token2022Cert.transferChecked_kyc_ata170 {elf b : ByteArray} (c : Token2
 the mint's `PermanentDelegate` transfers tokens out of a 170-byte `ImmutableOwner`
 ATA without `src.owner`'s signature (`2871 + fuel` steps, `3011` CU). -/
 theorem Token2022Cert.transferChecked_kyc_permanent_delegate {elf b : ByteArray}
-    (c : Token2022Cert elf) (hpre : KycAta170Pre true b)
+    {gaps : Bool} (c : Token2022Cert elf gaps) (hpre : KycAta170Pre true b)
     {sc : SyscallCfg} (hvm : sc.vm = c.prog.cfg)
     (cu : Int64) (fuel : Nat) (hbud : (3011 : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler sc) (2871 + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - 3011 ∧
       Token2022.Balances b out.mem.input.data (Token2022.fields b) 0 ∧
@@ -1009,11 +1009,11 @@ theorem kyc_owner_inhabited : KycAta170Pre false (buildKycWitness false) := by
 
 /-- Closed instantiation of `transferChecked_ata170_both` on the pure-kernel
 170-byte `ImmutableOwner` ATA witness. -/
-theorem ata170_both_witness_runs {elf : ByteArray} (c : Token2022Cert elf)
+theorem ata170_both_witness_runs {elf : ByteArray} {gaps : Bool} (c : Token2022Cert elf gaps)
     (cu : Int64) (fuel : Nat) (hbud : (2031 : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) (1891 + fuel)
-        (scenarioVm c.image c.prog (buildAtaWitness true true) cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog (buildAtaWitness true true) cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - 2031 ∧
       Token2022.Balances (buildAtaWitness true true) out.mem.input.data
@@ -1023,13 +1023,13 @@ theorem ata170_both_witness_runs {elf : ByteArray} (c : Token2022Cert elf)
 
 /-- Closed instantiation of `transferChecked_kyc_permanent_delegate` on the
 pure-kernel KYC witness where `(readAccount b (data first)).owner ≠ auth.key`. -/
-theorem kyc_perm_witness_runs {elf : ByteArray} (c : Token2022Cert elf)
+theorem kyc_perm_witness_runs {elf : ByteArray} {gaps : Bool} (c : Token2022Cert elf gaps)
     (cu : Int64) (fuel : Nat) (hbud : (3011 : Int) ≤ cu.toInt) :
     (readAccount (buildKycWitness true) (data first)).owner ≠
       (readMeta (buildKycWitness true) kycAuthH).key ∧
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler (.ofProgram c.prog)) (2871 + fuel)
-        (scenarioVm c.image c.prog (buildKycWitness true) cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog (buildKycWitness true) cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - 3011 ∧
       Token2022.Balances (buildKycWitness true) out.mem.input.data

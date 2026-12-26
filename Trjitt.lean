@@ -754,3 +754,5 @@ import Trjitt.Ir.SlotSpecLogObs
 import Trjitt.FfiSlabModelSound
 import Trjitt.Decompile.CKernelVerifiedEmit
 import Trjitt.Decompile.TokenMintBurnBytecode
+import Trjitt.Decompile.Token2022Bank
+import Trjitt.Decompile.ClmmBytecodeCert

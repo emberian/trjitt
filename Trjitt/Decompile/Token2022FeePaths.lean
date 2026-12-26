@@ -6,7 +6,7 @@ open Sbpf Layout Sym Token2022 Token2022Static
 set_option maxHeartbeats 2000000
 set_option maxRecDepth 64000
 
-abbrev cx := ctx .fee
+abbrev cx (gaps : Bool) := ctx gaps .fee
 def amount : E := .rd .b8 42009
 def rate : E := .rd .b2 10892
 def cap : E := .rd .b8 10884
@@ -25,10 +25,10 @@ def hints (cs : List Cond) := cs.filterMap fun c => match c with
 
 /-- Cut at a PC, checking the exact symbolic guards before resuming.
 Each segment starts a fresh local meter. -/
-def cut (s : St) (pc n budget : Nat) (tests : List Cond) (next : St → Bool) : Bool :=
-  match Sym.run cx none (· == pc) budget (n+1) s (hints tests) [] with
+def cut (gaps : Bool) (s : St) (pc n budget : Nat) (tests : List Cond) (next : St → Bool) : Bool :=
+  match Sym.run (cx gaps) none (· == pc) budget (n+1) s (hints tests) [] with
   | .ok (.next t, [], cs) =>
-    decide (cs = tests.reverse) && next { t with used := 0, steps := 0 }
+    decide (cs = tests.reverse) && decide (t.used = budget) && next { t with used := 0, steps := 0 }
   | _ => false
 
 def over (i : Nat) (v : E) := cmp .lt (rr .add (.rd .b8 i) v) (.rd .b8 i) false
@@ -44,11 +44,14 @@ def stores (z : Bool) : Log :=
   [(21296,.b8,rr .add (.rd .b8 21296) net),
    (160,.b8,rr .sub (.rd .b8 160) amount)] ++ stamps .fee
 
-def finish (z : Bool) (s : St) : Bool :=
+def finishCu (z : Bool) : Nat := if z then 1038 else 1203
+
+def finish (gaps z : Bool) (s : St) : Bool :=
   let cs := finalTests z
-  match Sym.run cx none (fun _ => false) 1203 1203 (s.put 1 fee) (hints cs) [] with
+  match Sym.run (cx gaps) none (fun _ => false) (finishCu z) 1203 (s.put 1 fee) (hints cs) [] with
   | .ok (.exit t, [], ts) =>
-    decide (ts = cs.reverse) && decide (t.reg 0 = .k 0) && decide (t.input = stores z)
+    decide (ts = cs.reverse) && decide (t.reg 0 = .k 0) && decide (t.input = stores z) &&
+    decide (t.used = finishCu z)
   | _ => false
 
 /-- The compiler's CLZ idiom, translated into symbolic operands. -/
@@ -90,29 +93,57 @@ def divTests : Division → List Cond
       cmp .ge x (.k 10000) true,cmp .lt y (.k 0) false,cmp .eq y (.k 0) true,
       cmp .lt x (.k 10000) false]
 
-def settleCheck (q : E) (s : St) :=
-  decide (s.reg 1 = q) && finish true s && finish false s
+def settleCheck (gaps : Bool) (q : E) (s : St) :=
+  decide (s.reg 1 = q) && finish gaps true s && finish gaps false s
 
-def division (s : St) (d : Division) (capped : Bool) :=
-  cut s 46411 180 180 (divTests d ++ [cmp .lt cap (quotient d) capped])
-    (settleCheck (if capped then cap else quotient d))
+def divCu (d : Division) (capped : Bool) : Nat :=
+  (match d with | .wide => 148 | .short => 119 | .one => 127) - capped.toNat
 
-/-- Frame pointer 0x200007000 maps to physical offset 16384 in the
-gapped stack. The multiplier's spills are one frame higher. -/
-def mulStart (s : St) : St :=
-  { s with pc := 46376, regs := #[.k 0,.k 8589963248,rate,.k 0,amount,.k 0,
-      .k 8589954648,.k 17179880060,.k 0,.k 17179879966,.k 8589963264] }
+def division (gaps : Bool) (s : St) (d : Division) (capped : Bool) :=
+  cut gaps s 46411 180 (divCu d capped) (divTests d ++ [cmp .lt cap (quotient d) capped])
+    (settleCheck gaps (if capped then cap else quotient d))
 
-def product (s : St) : St :=
-  { s with pc := 46377, regs := #[hi,.k 0,rate,.k 8589963248,rr .mul amount (.k 0),
+/-- Frame pointers at call depth two and three. The caller's result and
+callee's spills use the same physical offsets under either translation. -/
+def fp (gaps : Bool) (depth : Nat) : UInt64 :=
+  0x200001000 + depth.toUInt64 * callFrameBump .v0 (t22Cfg gaps)
+
+def mulStart (gaps : Bool) (s : St) : St :=
+  { s with pc := 46376, regs := #[.k 0,.k (fp gaps 3-16),rate,.k 0,amount,.k 0,
+      .k (fp gaps 2-424),.k 17179880060,.k 0,.k 17179879966,.k (fp gaps 3)] }
+
+def product (gaps : Bool) (s : St) (l h : E) : St :=
+  { s with pc := 46377, regs := #[h,.k 0,rate,.k (fp gaps 3-16),rr .mul amount (.k 0),
       rr .add (rr .mul (.k 0) rate) (rr .mul amount (.k 0)),
-      .k 8589954648,.k 17179880060,.k 0,.k 17179879966,.k 8589963264],
-           stack := [(16376,.b8,hi),(16368,.b8,lo),(20472,.b8,.k 8589963248),
+      .k (fp gaps 2-424),.k 17179880060,.k 0,.k 17179879966,.k (fp gaps 3)],
+           stack := [(16376,.b8,h),(16368,.b8,l),(20472,.b8,.k (fp gaps 3-16)),
       (20464,.b8,.k 0)] ++ s.stack }
 
-def numerator (s : St) : St :=
-  { product s with pc := 46406, regs := #[hi,.k 8589963232,x,y,.k 10000,.k 0,
-      .k 8589954648,.k 17179880060,.k 1,.k 17179879966,.k 8589963264] }
+def numerator (gaps : Bool) (s : St) : St :=
+  { product gaps s lo hi with pc := 46406, regs := #[hi,.k (fp gaps 3-32),x,y,.k 10000,.k 0,
+      .k (fp gaps 2-424),.k 17179880060,.k 1,.k 17179879966,.k (fp gaps 3)] }
+
+/-- The two carry branches of __multi3 each skip one instruction when taken.
+Check the call, both spill slots, both result words and the return registers. -/
+def limb (a : E) := shr (shl a)
+def baseProduct := rr .mul (limb amount) (limb rate)
+def partialProduct := rr .mul (shr amount) (limb rate)
+def cross := rr .add partialProduct (rr .mul (limb amount) (shr rate))
+def lowExpr := rr .add baseProduct (shl cross)
+def highExpr (c d : Bool) :=
+  let upper := rr .mul (shr amount) (shr rate)
+  let terms := rr .add (rr .mul (.k 0) rate) (rr .mul amount (.k 0))
+  let mid := rr .or (.k (if c then 4294967296 else 0)) (shr cross)
+  rr .add (rr .add (rr .add upper terms) mid) (.k (if d then 1 else 0))
+
+def mulTests (c d : Bool) :=
+  [cmp .lt cross partialProduct c, cmp .lt lowExpr baseProduct d]
+
+def mulCu (c d : Bool) : Nat := 45 - c.toNat - d.toNat
+
+def mulCheck (gaps : Bool) (s : St) (c d : Bool) :=
+  cut gaps (mulStart gaps s) 46377 45 (mulCu c d) (mulTests c d)
+    (fun t => decide (t = product gaps s lowExpr (highExpr c d)))
 
 inductive Round where | normal | top | carry
   deriving Repr, DecidableEq
@@ -124,55 +155,38 @@ def roundTests (r : Round) :=
     | _ => [cmp .eq hi (.k 9999) (decide (r = .top))]) ++
   [cmp .lt (ri .add lo 9999) lo (decide (r = .carry))]
 
-def rounded (s : St) (r : Round) :=
-  cut (product s) 46406 30 30 (roundTests r) fun t =>
+def roundCu : Round → Nat
+  | .normal => 23
+  | .top => 22
+  | .carry => 21
+
+def rounded (gaps : Bool) (s : St) (r : Round) :=
+  cut gaps (product gaps s lo hi) 46406 30 (roundCu r) (roundTests r) fun t =>
     decide (t.reg 2 = ri .add lo 9999) &&
     decide (t.reg 3 = rr .add hi (.k (if r = .carry then 1 else 0))) &&
-    decide ((t.put 2 x).put 3 y = numerator s)
+    decide ((t.put 2 x).put 3 y = numerator gaps s)
 
-def zeroCheck (s : St) (a : Bool) :=
-  cut s 46411 3 3 ([cmp .ne amount (.k 0) a] ++
-    if a then [cmp .eq rate (.k 0) true] else []) (fun t => decide (t.reg 1 = .k 0) && finish true t)
+def zeroCheck (gaps : Bool) (s : St) (a : Bool) :=
+  cut gaps s 46411 3 (if a then 3 else 2) ([cmp .ne amount (.k 0) a] ++
+    if a then [cmp .eq rate (.k 0) true] else [])
+    (fun t => decide (t.reg 1 = .k 0) && finish gaps true t)
 
-def enter (s : St) :=
-  cut s 46376 8 8 [cmp .ne amount (.k 0) true,cmp .eq rate (.k 0) false]
-    (fun t => decide (t = mulStart s))
+def enter (gaps : Bool) (s : St) :=
+  cut gaps s 46376 8 8 [cmp .ne amount (.k 0) true,cmp .eq rate (.k 0) false]
+    (fun t => decide (t = mulStart gaps s))
 
-def prepare (s : St) :=
-  decide (s.frames.size = 3) && enter s && zeroCheck s false && zeroCheck s true &&
-  [Round.normal,.top,.carry].all (rounded s)
+def prepare (gaps : Bool) (s : St) :=
+  enter gaps s && zeroCheck gaps s false && zeroCheck gaps s true &&
+  [false,true].all (fun c => [false,true].all (mulCheck gaps s c)) &&
+  [Round.normal,.top,.carry].all (rounded gaps s)
 
-def both (d : Division) (s : St) :=
-  division (numerator s) d true && division (numerator s) d false
+def both (gaps : Bool) (d : Division) (s : St) :=
+  division gaps (numerator gaps s) d true && division gaps (numerator gaps s) d false
 
-def check (s : St) :=
-  prepare s && both .wide s && both .short s && both .one s
+def check (gaps : Bool) (s : St) :=
+  prepare gaps s && both gaps .wide s && both gaps .short s && both gaps .one s
 
-def front (k : St → Bool) := cut entrySt 46363 1754 2034 ((guards .fee).take 34) k
+def front (gaps : Bool) (k : St → Bool) :=
+  cut gaps entrySt 46363 1754 2034 ((guards .fee).take 34) k
 
-theorem join {a b : St → Bool} {s : St} {pc n budget : Nat} {cs : List Cond}
-    (ha : cut s pc n budget cs a) (hb : cut s pc n budget cs b) :
-    cut s pc n budget cs (fun t => a t && b t) := by
-  unfold cut at *
-  split at ha
-  · rename_i t ts hr
-    rw [hr] at hb
-    simp only [Bool.and_eq_true] at ha hb ⊢
-    exact ⟨ha.1,ha.2,hb.2⟩
-  · cases ha
-
--- Keep the reductions independent so the kernel can release intermediate states.
-set_option Elab.async false
-set_option maxHeartbeats 24000000
-theorem start_checked : front prepare := by decide +kernel
-theorem arm_checked (d : Division) (c : Bool) :
-    front (fun s => division (numerator s) d c) := by
-  cases d <;> cases c <;> decide +kernel
-
-theorem both_checked (d : Division) : front (both d) :=
-  join (arm_checked d true) (arm_checked d false)
-
-theorem fee_checked : front check :=
-  join (join (join start_checked (both_checked .wide)) (both_checked .short)) (both_checked .one)
-#trjitt_verify_axioms fee_checked
 end Trjitt.Decompile.Token2022FullSpec.Fees

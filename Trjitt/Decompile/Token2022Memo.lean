@@ -57,7 +57,8 @@ def memoCheck (cx : Ctx) (a : Path) : Bool :=
 
 set_option maxRecDepth 48000 in
 set_option maxHeartbeats 6000000 in
-theorem memo_checked : memoCheck (ctx .memo) memoPath = true := by decide +kernel
+theorem memo_checked (gaps : Bool) : memoCheck (ctx gaps .memo) memoPath = true := by
+  cases gaps <;> decide +kernel
 
 theorem memo_run {cx : Ctx} {a : Path} {p : VerifiedProgram} {sys : SyscallHandler}
     {sv : SysvarTable} {ρ : Env} {v : VmState} {cu : Int}
@@ -110,17 +111,17 @@ theorem memo_run {cx : Ctx} {a : Path} {p : VerifiedProgram} {sys : SyscallHandl
     · cases h
   · cases h
 
-theorem memo_rejected {elf b : ByteArray} (c : Cert elf) (pre : memoPath.Pre .memo b)
+theorem memo_rejected {elf b : ByteArray} {gaps : Bool} (c : Cert elf gaps) (pre : memoPath.Pre .memo b)
     {sys : SyscallHandler} {sv : SysvarTable}
     (ok : SysOkOn allKeys c.prog.cfg sv 1 {} sys)
     (miss : NoSibling sys) (cu : Int64) (fuel : Nat) (budget : 2084 ≤ cu.toInt) :
-    ∃ out, runFuel c.prog sys (1744 + fuel) (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+    ∃ out, runFuel c.prog sys (1744 + fuel) (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 36 ∧ out.cu.toInt = cu.toInt - 2084 := by
-  have ha : Agrees (ctx .memo) c.prog :=
+  have ha : Agrees (ctx gaps .memo) c.prog :=
     ⟨c.decoded.1.version.symm,c.decoded.2.2.symm,fun _ _ h => fetchRows c.rows h⟩
   rw [← ha.cfg] at ok
   have base := c.entry_rel b (known .memo) _ cu pre.1 pre.2.1
-  exact memo_run memo_checked ha rfl ok miss (SvRel.nil rfl (envOf b) sv) rfl
+  exact memo_run (memo_checked gaps) ha rfl ok miss (SvRel.nil rfl (envOf b) sv) rfl
     ⟨base.pc,base.nregs,base.nsym,base.regs,base.nframes,base.frames,base.cu,base.stack,base.heap,
      base.input,⟨base.rodata.vaddr,base.rodata.size,fun _ _ h _ => literal_read c.bytes h⟩,
      base.next,base.ext⟩ pre.2.2 budget fuel

@@ -1,9 +1,12 @@
+import Trjitt.Decompile.Token2022Bank
 import Trjitt.Decompile.Token2022Payment
 import Trjitt.Decompile.Token2022Inputs
 import Trjitt.Decompile.Token2022Outcomes
 import Trjitt.Decompile.Token2022OwnerPaths
 import Trjitt.Decompile.Token2022RejectPaths
 import Trjitt.Decompile.Token2022FeeRun
+import Trjitt.Decompile.Token2022FeeChecked
+import Trjitt.Decompile.Token2022Entry
 import Trjitt.Decompile.TokenLoop
 import Trjitt.Decompile.Token2022Memo
 
@@ -12,8 +15,9 @@ import Trjitt.Decompile.Token2022Memo
 
 Use `certify` once on the ELF, `evalTransferCheckedSpec` on an aligned
 instruction buffer, and `SpecOutcome.Matches` on the resulting machine run.
-The static paths below use only input predicates. For the fee layout,
-`withFee` proves the complete call from ELF entry and `fee_domain` builds
+The default certificate uses contiguous frames and the full region-1
+image. `refineTransferChecked_exact` gives the answer and remaining CU
+for both layouts. For the fee layout, `withFeeExact` proves the complete call from ELF entry and `fee_domain` builds
 an input for every valid schedule and amount. For other layouts,
 `findTransferFeeAmount` starts at the destination scan at PC 3681.
 `checkPayment` also certifies individual payments on other layouts, using
@@ -29,7 +33,7 @@ buffers the same key does not reproduce the duplicate serialization.
 namespace Trjitt.Decompile.Token2022FullSpec
 open Sbpf SvmSyscalls Layout Sym Token2022 Token2022Static
 
-variable {elf b : ByteArray}
+variable {elf b : ByteArray} {gaps : Bool}
 set_option maxRecDepth 48000
 set_option maxHeartbeats 1800000
 
@@ -38,8 +42,8 @@ is two on the owner-guard rejection path and one elsewhere. -/
 def config (p : VerifiedProgram) (r : Route) : SyscallCfg :=
   { vm := p.cfg, stackHeight := depth r, sysvars := [(SYSVAR_CLOCK_ID,zeroByteArray 40)] }
 
-theorem config_ok (p : VerifiedProgram) (r : Route) (b : ByteArray) :
-    SvRel (ctx r) (envOf b) (config p r).sysvars := by
+theorem config_ok (gaps : Bool) (p : VerifiedProgram) (r : Route) (b : ByteArray) :
+    SvRel (ctx gaps r) (envOf b) (config p r).sysvars := by
   intro sh hs
   simp only [ctx] at hs
   split at hs
@@ -55,13 +59,13 @@ theorem config_ok (p : VerifiedProgram) (r : Route) (b : ByteArray) :
 abbrev handler (p : VerifiedProgram) (r : Route) :=
   solanaBuiltinSyscallHandler (config p r)
 
-theorem checked_run (c : Cert elf) {r : Route} {a : Path}
-    (h : a.check r) (pre : a.Pre r b) (cu : Int64) (fuel : Nat)
+theorem checked_run (c : Cert elf gaps) {r : Route} {a : Path}
+    (h : a.check gaps r) (pre : a.Pre r b) (cu : Int64) (fuel : Nat)
     (budget : (a.used : Int) ≤ cu.toInt) :
     ∃ out, run c b (handler c.prog r) cu (a.steps + fuel) = .halt .ok out ∧
       out.getReg 0 = a.rc ∧ out.cu.toInt = cu.toInt - a.used ∧
       out.mem.input.data = Sym.apply (envOf b) a.stores b :=
-  Path.sound (sc := config c.prog r) c h pre rfl rfl rfl rfl (config_ok c.prog r b) cu fuel budget
+  Path.sound (sc := config c.prog r) c h pre rfl rfl rfl rfl (config_ok gaps c.prog r b) cu fuel budget
 
 inductive Rejection where
   | errInsufficientFunds | errDecimalsMismatch | errWrongMint | errFrozen | errCpiGuard | errMemo
@@ -94,7 +98,7 @@ theorem rejection_inhabited (e : Rejection) :
   refine ⟨fixture e.route,?_,model_witness _⟩
   cases e <;> apply pre_witness
 
-theorem rejection (c : Cert elf) (e : Rejection) (h : e.Pre b)
+theorem rejection (c : Cert elf gaps) (e : Rejection) (h : e.Pre b)
     (cu : Int64) (fuel : Nat) (budget : (e.plan.used : Int) ≤ cu.toInt) :
     ∃ out, run c b (e.sys c.prog) cu (e.plan.steps + fuel) = .halt .ok out ∧
       out.getReg 0 = e.plan.rc ∧ out.getReg 0 ≠ 0 ∧ out.cu.toInt = cu.toInt - e.plan.used := by
@@ -108,19 +112,19 @@ theorem rejection (c : Cert elf) (e : Rejection) (h : e.Pre b)
     have ok := missing_valid (config c.prog .memo) rfl
     exact memo_rejected c h ok.2 ok.1 cu fuel budget
   | errInsufficientFunds =>
-    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c funds_checked h cu fuel budget
+    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c (funds_checked gaps) h cu fuel budget
     exact ⟨out,hr,rc,spent⟩
   | errDecimalsMismatch =>
-    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c decimals_checked h cu fuel budget
+    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c (decimals_checked gaps) h cu fuel budget
     exact ⟨out,hr,rc,spent⟩
   | errWrongMint =>
-    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c mint_checked h cu fuel budget
+    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c (mint_checked gaps) h cu fuel budget
     exact ⟨out,hr,rc,spent⟩
   | errFrozen =>
-    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c frozen_checked h cu fuel budget
+    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c (frozen_checked gaps) h cu fuel budget
     exact ⟨out,hr,rc,spent⟩
   | errCpiGuard =>
-    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c guard_checked h cu fuel budget
+    obtain ⟨out,hr,rc,spent,_⟩ := checked_run c (guard_checked gaps) h cu fuel budget
     exact ⟨out,hr,rc,spent⟩
 
 def SelfPre (b : ByteArray) : Prop := selfPath.Pre .self b
@@ -130,13 +134,13 @@ theorem self_inhabited : ∃ b, SelfPre b ∧ evalTransferCheckedSpec b = .self 
 
 /-- Every byte other than the three original-length stamps is unchanged.
 There is no stamp for the duplicate account. -/
-theorem self_transfer (c : Cert elf) (h : SelfPre b) (cu : Int64) (fuel : Nat)
+theorem self_transfer (c : Cert elf gaps) (h : SelfPre b) (cu : Int64) (fuel : Nat)
     (budget : 1557 ≤ cu.toInt) :
     ∃ out, run c b (handler c.prog .self) cu (1427 + fuel) = .halt .ok out ∧
       out.getReg 0 = 0 ∧ out.cu.toInt = cu.toInt - 1557 ∧
       out.mem.input.data = writeBytesLE (writeBytesLE (writeBytesLE b 12 .b4 165)
         10516 .b4 82) 20948 .b4 0 ∧ readU64LE out.mem.input.data src = readU64LE b src := by
-  obtain ⟨out,hr,rc,spent,buf⟩ := checked_run c self_checked h cu fuel budget
+  obtain ⟨out,hr,rc,spent,buf⟩ := checked_run c (self_checked gaps) h cu fuel budget
   have eq : out.mem.input.data = writeBytesLE (writeBytesLE (writeBytesLE b 12 .b4 165)
       10516 .b4 82) 20948 .b4 0 := buf
   refine ⟨out,hr,rc,spent,eq,?_⟩
@@ -385,27 +389,39 @@ theorem fee_payment (h : FeePre b amt bps maxFee) :
   rw [beq_eq_false_iff_ne.mpr z,image,feePosition,ite_eq_right nz]
   exact ⟨width,law.1,rfl,law.2.trans (by rw [width])⟩
 
-/-- Uniform upper bounds include the two-word divider, the longer cap
-arm, and the entire destination search. Zero fees skip the withheld store. -/
-theorem withFee (c : Cert elf) (h : FeePre b amt bps maxFee) (cu : Int64) (fuel : Nat)
-    (budget : 3500 ≤ cu.toInt) :
+/-- The calculated CU suffice even at exact exhaustion. The charge includes
+the two multiplier carry tests, rounding, division, cap and withheld store. -/
+theorem withFeeExact (c : Cert elf gaps) (h : FeePre b amt bps maxFee) (cu : Int64) (fuel : Nat)
+    (budget : (Fees.feeCu amt bps maxFee : Int) ≤ cu.toInt) :
     ∃ out, runFuel c.prog (handler c.prog .fee) (3220+fuel)
-        (MainnetBench.scenarioVm c.image c.prog b cu) = .halt .ok out ∧
-      out.getReg 0 = 0 ∧ cu.toInt - 3500 ≤ out.cu.toInt ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧ out.cu.toInt = cu.toInt - Fees.feeCu amt bps maxFee ∧
       charge b 0 = min maxFee.toNat ((amt.toNat*bps.toNat + 9999)/10000) ∧
       Payment b out.mem.input.data (charge b 0) (feePosition (charge b 0)) := by
-  have ha : Agrees Fees.cx c.prog :=
+  have ha : Agrees (Fees.cx gaps) c.prog :=
     ⟨c.decoded.1.version.symm,c.decoded.2.2.symm,fun _ _ e => fetchRows c.rows e⟩
   let sc := config c.prog .fee
-  have builtin := sys_ok_builtin_on Fees.cx.keys sc rfl
+  have builtin := sys_ok_builtin_on (Fees.cx gaps).keys sc rfl
   rw [show sc.vm = c.prog.cfg from rfl,← ha.cfg] at builtin
-  have mach : Fees.Machine c.prog (handler c.prog .fee) (Fees.env b amt bps maxFee) sc.sysvars :=
+  have mach : Fees.Machine gaps c.prog (handler c.prog .fee) (Fees.env b amt bps maxFee) sc.sysvars :=
     ⟨ha,rfl,builtin,Fees.clock _ _ _ _,rfl⟩
   obtain ⟨out,hr,rc,buf,spent⟩ := Fees.execute mach
-    (Fees.initial c amt maxFee bps cu h.size h.layout) Fees.fee_checked h.size h.layout h.checks
+    (Fees.initial c amt maxFee bps cu h.size h.layout) (Fees.fee_checked gaps) h.size h.layout h.checks
     h.requested h.rate h.cap h.valid h.fits h.available budget fuel
   exact ⟨out,hr,rc,spent,fee_quote h,by rw [buf,fee_quote h]; exact fee_payment h⟩
 
+/-- Uniform sufficient budget for callers that do not compute the exact charge. -/
+theorem withFee (c : Cert elf gaps) (h : FeePre b amt bps maxFee) (cu : Int64) (fuel : Nat)
+    (budget : 3500 ≤ cu.toInt) :
+    ∃ out, run c b (handler c.prog .fee) cu (3220+fuel) = .halt .ok out ∧
+      out.getReg 0 = 0 ∧ cu.toInt - 3500 ≤ out.cu.toInt ∧
+      charge b 0 = min maxFee.toNat ((amt.toNat*bps.toNat + 9999)/10000) ∧
+      Payment b out.mem.input.data (charge b 0) (feePosition (charge b 0)) := by
+  have bound := Fees.feeCu_le amt bps maxFee
+  obtain ⟨out,hr,rc,spent,q,pay⟩ := withFeeExact c h cu fuel (by omega)
+  exact ⟨out,hr,rc,by omega,q,pay⟩
+
+#trjitt_verify_axioms withFeeExact
 #trjitt_verify_axioms fee_payment
 #trjitt_verify_axioms withFee
 
@@ -493,32 +509,101 @@ def Branch.sys (p : VerifiedProgram) : Branch → SyscallHandler
   | .withFee => handler p .fee
   | _ => solanaBuiltinSyscallHandler {vm := p.cfg}
 
-theorem refineTransferChecked (c : Cert elf) (br : Branch) (h : br.Pre b)
-    (cu : Int64) (fuel : Nat) (budget : (br.budget : Int) ≤ cu.toInt) :
-    (evalTransferCheckedSpec b br.context).Matches b c.prog (br.sys c.prog)
-      (run c b (br.sys c.prog) cu (br.steps + fuel)) := by
+/-- Only the fee branch has a data-dependent charge within a branch. These
+are the amount, basis points and maximum at the offsets proved by `FeePre`. -/
+def Branch.used (b : ByteArray) (br : Branch) : Nat :=
+  match br with
+  | .withFee => Fees.feeCu (readU64LE b 42009) (readU16LE b 10892) (readU64LE b 10884)
+  | _ => br.budget
+
+theorem Branch.used_le (b : ByteArray) (br : Branch) : br.used b ≤ br.budget := by
+  cases br <;> first | exact Nat.le_refl _ | exact Fees.feeCu_le _ _ _
+
+/-- The static domain gives both the functional result and the exact CU
+balance on the same execution, including when that balance is zero. -/
+theorem refineTransferChecked_exact (c : Cert elf gaps) (br : Branch) (h : br.Pre b)
+    (cu : Int64) (fuel : Nat) (budget : (br.used b : Int) ≤ cu.toInt) :
+    let result := run c b (br.sys c.prog) cu (br.steps + fuel)
+    (evalTransferCheckedSpec b br.context).Matches b c.prog (br.sys c.prog) result ∧
+      ∃ out, result = .halt .ok out ∧ out.cu.toInt = cu.toInt - br.used b := by
   rw [h.2]
   have pre := h.1
   cases br with
   | owner s d =>
-    obtain ⟨out,hr,rc,_,bal,buf⟩ := c.toToken2022Cert.transferChecked_ata170 s d pre
+    obtain ⟨out,hr,rc,spent,bal,buf⟩ := c.toToken2022Cert.transferChecked_ata170 s d pre
       (sc := {vm := c.prog.cfg}) rfl cu fuel budget
-    exact ⟨out,hr,rc,rfl,bal,rfl,buf⟩
+    exact ⟨⟨out,hr,rc,rfl,bal,rfl,buf⟩,out,hr,spent⟩
   | kyc perm =>
-    obtain ⟨out,hr,rc,_,bal,buf⟩ := c.toToken2022Cert.transferChecked_kyc_ata170 perm pre
+    obtain ⟨out,hr,rc,spent,bal,buf⟩ := c.toToken2022Cert.transferChecked_kyc_ata170 perm pre
       (sc := {vm := c.prog.cfg}) rfl cu fuel budget
-    exact ⟨out,hr,rc,rfl,bal,rfl,buf⟩
+    exact ⟨⟨out,hr,rc,rfl,bal,rfl,buf⟩,out,hr,spent⟩
   | self =>
-    obtain ⟨out,hr,rc,_,_,bal⟩ := self_transfer c pre cu fuel budget
-    exact ⟨out,hr,rc,bal⟩
+    obtain ⟨out,hr,rc,spent,_,bal⟩ := self_transfer c pre cu fuel budget
+    exact ⟨⟨out,hr,rc,bal⟩,out,hr,spent⟩
   | withFee =>
     obtain ⟨a,r,m,hpre⟩ := pre
-    obtain ⟨out,hr,rc,_,_,pay⟩ := withFee c hpre cu fuel budget
-    exact ⟨out,hr,rc,pay⟩
+    have used : Branch.withFee.used b = Fees.feeCu a r m := by
+      change Fees.feeCu (request (offsets .fee) b) (readU16LE b (data (offsets .fee).mint+276))
+        (readU64LE b (data (offsets .fee).mint+268)) = _
+      rw [hpre.requested,hpre.rate,hpre.cap]
+    rw [used] at budget ⊢
+    obtain ⟨out,hr,rc,spent,_,pay⟩ := withFeeExact c hpre cu fuel budget
+    exact ⟨⟨out,hr,rc,pay⟩,out,hr,spent⟩
   | error e =>
-    obtain ⟨out,hr,_,nz,_⟩ := rejection c e pre cu fuel budget
+    obtain ⟨out,hr,_,nz,spent⟩ := rejection c e pre cu fuel budget
+    refine ⟨?_,out,hr,spent⟩
     cases e <;> exact ⟨out,hr,nz⟩
 
+/-- The bank supplies the instruction data address in r2. Every certified
+route overwrites that register in the first instruction. -/
+theorem refineTransferChecked_r2 (c : Cert elf gaps) (br : Branch) (h : br.Pre b)
+    (r2 : UInt64) (cu : Int64) (fuel : Nat) (budget : (br.used b : Int) ≤ cu.toInt) :
+    let result := runFuel c.prog (br.sys c.prog) (br.steps + fuel)
+      ((t22Vm gaps c.image c.prog b cu).setReg 2 r2)
+    (evalTransferCheckedSpec b br.context).Matches b c.prog (br.sys c.prog) result ∧
+      ∃ out, result = .halt .ok out ∧ out.cu.toInt = cu.toInt - br.used b := by
+  have pos : 0 < br.used b ∧ 0 < br.steps := by
+    cases br with
+    | owner s d => cases s <;> cases d <;> exact ⟨by simp only [Branch.used]; decide,by decide⟩
+    | kyc p => cases p <;> exact ⟨by simp only [Branch.used]; decide,by decide⟩
+    | self => exact ⟨by simp only [Branch.used]; decide,by decide⟩
+    | error e => cases e <;> exact ⟨by simp only [Branch.used]; decide,by decide⟩
+    | withFee =>
+      refine ⟨?_,by decide⟩
+      simp only [Branch.used, Fees.feeCu]
+      omega
+  dsimp only
+  rw [c.run_r2 _ _ (by omega) _ _ (by omega)]
+  exact refineTransferChecked_exact c br h cu fuel budget
+
+#trjitt_verify_axioms refineTransferChecked_r2
+
+theorem refineTransferChecked (c : Cert elf gaps) (br : Branch) (h : br.Pre b)
+    (cu : Int64) (fuel : Nat) (budget : (br.budget : Int) ≤ cu.toInt) :
+    (evalTransferCheckedSpec b br.context).Matches b c.prog (br.sys c.prog)
+      (run c b (br.sys c.prog) cu (br.steps + fuel)) := by
+  have := br.used_le b
+  exact (refineTransferChecked_exact c br h cu fuel (by omega)).1
+
+/-- Link the selected verifier setting and the actual initial memory to the
+production v0 profile. Text stays at offset 288 of the read-only region. -/
+theorem production_layout (c : Cert elf false) (b : ByteArray) (cu : Int64) :
+    let v := t22Vm false c.image c.prog b cu
+    c.prog.cfg = AgaveConfig.forElf c.image true ∧
+    c.prog.cfg.enableStackFrameGaps = false ∧
+    c.prog.cfg.maxCallDepth = 64 ∧ c.prog.cfg.stackFrameSize = 4096 ∧
+    callFrameBump c.prog.version c.prog.cfg = 4096 ∧
+    v.getReg 10 = 0x200001000 ∧ v.mem.stack.data.size = 262144 ∧
+    v.mem.rodata.vaddr = 0x100000000 ∧ v.mem.rodata.data.size = 576816 ∧
+    v.mem.rodata.data = zeroByteArray 288 ++ c.image.rodata := by
+  have hf : c.prog.cfg = AgaveConfig.forElf c.image true := (decoded_config _ c.verified).2.2
+  refine ⟨hf,?_⟩
+  simp [t22Vm, VmState.getReg, roImage, c.roSize, c.decoded.2.2, c.decoded.1.version,
+    t22Cfg, callFrameBump, Version.manualStackFrameBump]
+
+#trjitt_verify_axioms production_layout
+#trjitt_verify_axioms Branch.used_le
+#trjitt_verify_axioms refineTransferChecked_exact
 #trjitt_verify_axioms refineTransferChecked
 
 theorem array_input (n : Nat) (f : Nat → UInt8) :

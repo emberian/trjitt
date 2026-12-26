@@ -3,10 +3,10 @@ import Trjitt.Decompile.Token2022FeeArithmetic
 /-!
 # TransferChecked fee execution
 
-Each cut consumes a bounded part of the fuel, establishes the symbolic
+Each cut checks its exact CU charge, establishes the symbolic
 relation at the next PC, and resets only the symbolic meter. The concrete
-CU balance is threaded through the proof. At PC 46376 the callee summary
-provides the four writes needed to reconstruct that relation. At PCs
+CU balance is threaded through the proof. At PC 46376 the checker follows
+both carry tests through the callee and names the resulting words. At PCs
 46406 and 46411, arithmetic equalities justify naming the numerator and
 fee in the environment. The checker never receives a concrete VM trace.
 -/
@@ -15,60 +15,38 @@ open Sbpf Sym Token2022 Token2022Static SvmSyscalls MainnetBench
 set_option maxHeartbeats 900000
 set_option maxRecDepth 32000
 
-variable {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env}
+variable {gaps : Bool} {p : VerifiedProgram} {sys : SyscallHandler} {ρ : Env}
   {s : St} {v : VmState} {sv : SysvarTable}
 
-structure Machine (p : VerifiedProgram) (sys : SyscallHandler) (ρ : Env) (sv : SysvarTable) : Prop where
-  agrees : Agrees cx p
-  version : ρ.ver = cx.ver
-  builtin : SysOkOn cx.keys cx.cfg sv cx.height cx.crypto sys
-  clock : SvRel cx ρ sv
-  crypto : ρ.crypto = cx.crypto
+structure Machine (gaps : Bool) (p : VerifiedProgram) (sys : SyscallHandler) (ρ : Env) (sv : SysvarTable) : Prop where
+  agrees : Agrees (cx gaps) p
+  version : ρ.ver = (cx gaps).ver
+  builtin : SysOkOn (cx gaps).keys (cx gaps).cfg sv (cx gaps).height (cx gaps).crypto sys
+  clock : SvRel (cx gaps) ρ sv
+  crypto : ρ.crypto = (cx gaps).crypto
 
-abbrev Ready (ρ : Env) (s : St) (v : VmState) := Rel cx ρ v.cu.toInt s v
+abbrev Ready (gaps : Bool) (ρ : Env) (s : St) (v : VmState) := Rel (cx gaps) ρ v.cu.toInt s v
 
-theorem cost_bound {c : Ctx} {stop : Nat → Bool} {budget : Nat}
-    {o : Out} {h' : List Bool} {cs : List Cond} :
-    ∀ {n : Nat} {σ : St} {h : List Bool} {acc : List Cond}, σ.used ≤ budget →
-    Sym.run c none stop budget n σ h acc = .ok (o,h',cs) → o.st.used ≤ budget := by
-  intro n
-  induction n with
-  | zero => intros; contradiction
-  | succ n ih =>
-    intro σ h acc le ok
-    rw [Sym.run] at ok
-    split at ok
-    · cases ok; exact le
-    split at ok
-    · cases ok
-    · split at ok
-      · cases ok; assumption
-      · cases ok
-    · split at ok
-      · exact ih (by assumption) ok
-      · cases ok
-
-theorem advance (mach : Machine p sys ρ sv) (init : Ready ρ s v)
+theorem advance (mach : Machine gaps p sys ρ sv) (init : Ready gaps ρ s v)
     {pc n budget : Nat} {cs : List Cond} {k : St → Bool}
-    (ok : cut s pc n budget cs k) (holds : Holds ρ cs) (hb : (budget : Int) ≤ v.cu.toInt) :
-    ∃ t w j, k t ∧ Ready ρ t w ∧ j ≤ n ∧ Summary.Reaches p sys v j w ∧
-      v.cu.toInt - budget ≤ w.cu.toInt := by
+    (ok : cut gaps s pc n budget cs k) (holds : Holds ρ cs) (hb : (budget : Int) ≤ v.cu.toInt) :
+    ∃ t w j, k t ∧ Ready gaps ρ t w ∧ j ≤ n ∧ Summary.Reaches p sys v j w ∧
+      w.cu.toInt = v.cu.toInt - budget := by
   unfold cut at ok
   split at ok
   · rename_i t ts hr
     simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
-    obtain ⟨rfl,hk⟩ := ok
-    have le := cost_bound (by have := init.cu; omega) hr
+    obtain ⟨⟨rfl,hcu⟩,hk⟩ := ok
     obtain ⟨w,rel,j,hj,run⟩ := run_sound_exact mach.agrees mach.version mach.builtin mach.clock
       mach.crypto hb _ _ _ _ _ _ _ _ init hr (fun x hx => holds x (by simpa using hx))
-    dsimp only [Out.st,Out.after] at rel le run
+    dsimp only [Out.st,Out.after] at rel run
     refine ⟨_,w,j,hk,?_,hj,fun fuel => by rw [Nat.add_comm]; exact run _,?_⟩
     · exact { rel with cu := by simp }
-    · rw [rel.cu]; omega
+    · rw [rel.cu,hcu]
   · cases ok
 
-theorem bindReg (init : Ready ρ s v) (r : Reg) (hr : regOk r) (e : E)
-    (he : (s.reg r).eval ρ = e.eval ρ) : Ready ρ (s.put r e) v := by
+theorem bindReg (init : Ready gaps ρ s v) (r : Reg) (hr : regOk r) (e : E)
+    (he : (s.reg r).eval ρ = e.eval ρ) : Ready gaps ρ (s.put r e) v := by
   have h := init.put hr e
   rw [← he,← init.reg hr] at h
   have hl : r.toNat < v.regs.size := by rw [init.nregs]; simpa [regOk] using hr
@@ -84,132 +62,71 @@ theorem bindReg (init : Ready ρ s v) (r : Reg) (hr : regOk r) (e : E)
     simp only [VmState.setReg,VmState.getReg,hreg]
   rwa [eq] at h
 
-theorem mul_code (ha : Agrees cx p) : Multi3.Prog p := by
-  have ok : Multi3.table.all (fun x => decide (cx.code.fetch x.1 = some x.2)) := by decide +kernel
-  intro pc op h
-  exact ha.code _ _ (of_decide_eq_true (List.all_eq_true.mp ok (pc,op) (Multi3.lookup_mem h)))
-
-theorem stackStore (ha : Agrees cx p) (init : Ready ρ s v) {a : UInt64} {off : Nat}
-    (slot : storeRegion cx a 8 = some (.stack,off)) (e : E) :
-    ∃ m, v.mem.storeWithCfg p.cfg .b8 a (e.eval ρ) = some m ∧
-      Ready ρ (s.write .stack off .b8 e) {v with mem := m} := by
-  obtain ⟨_,hw,fit⟩ := store_dispatch (w := .b8) (v := e.eval ρ) init slot
-  rw [ha.cfg] at hw
-  exact ⟨_,hw,init.write (by decide) e fit⟩
-
-theorem stackWritable (ha : Agrees cx p) (init : Ready ρ s v) {a : UInt64} {off : Nat}
-    (slot : cx.stack.offsetOfGapped 4096 a 8 = some off) :
-    MemFrame.Writable p.cfg v.mem a 8 := by
-  refine ⟨.stack,off,?_,init.stack.writable⟩
-  rw [← ha.cfg,MemFrame.locate,ite_eq_right (by decide)]
-  rw [offsetOfGapped_shape init.stack.vaddr init.stack.size]
-  change (match cx.stack.offsetOfGapped 4096 a 8 with
-    | some o => some (MemRegionId.stack,o)
-    | none => _) = _
-  rw [slot]
-
-theorem multiply (ha : Agrees cx p) (init : Ready ρ (mulStart s) v)
-    (size : s.frames.size = 3)
-    (low : lo.eval ρ = Multi3.low (rate.eval ρ) (amount.eval ρ))
-    (high : hi.eval ρ = Multi3.high (rate.eval ρ) 0 (amount.eval ρ) 0)
-    (hb : Summary.Budget v 45) :
-    ∃ t n, n ≤ 45 ∧ Summary.Reaches p sys v n t ∧ Ready ρ (product s) t ∧
-      v.cu.toInt - 45 ≤ t.cu.toInt := by
-  have prog := mul_code ha
-  have pc : v.pc = 46376 := init.pc
-  have hf : Fetch p v.pc (.callImm Multi3.entry) := by
-    rw [pc]
-    exact ha.code _ _ (by decide +kernel)
-  have ft := prog Multi3.entry (.stx .b8 10 3 (-16)) rfl
-  have depth : v.frames.size = 3 := init.nframes.trans size
-  have ok : Summary.CallOk p v Multi3.entry :=
-    ⟨⟨ft.1,by rw [ft.2]; rfl⟩, by rw [depth,← ha.cfg]; decide⟩
-  let u := Summary.enterCall p v Multi3.entry
-  have arg (i : Nat) (lt : i < 10) : u.regs[i]! = ((mulStart s).regs[i]!).eval ρ := by
-    change (v.regs.set! 10 _)[i]! = _
-    rw [getElem_bang_set_bang_ne _ _ _ _ (by omega)]
-    exact init.regs i (by omega)
-  have g1 : u.getReg 1 = 8589963248 := arg 1 (by decide)
-  have g2 : u.getReg 2 = rate.eval ρ := arg 2 (by decide)
-  have g3 : u.getReg 3 = 0 := arg 3 (by decide)
-  have g4 : u.getReg 4 = amount.eval ρ := arg 4 (by decide)
-  have g5 : u.getReg 5 = 0 := arg 5 (by decide)
-  have sp : v.getReg 10 = 8589963264 := init.regs 10 (by decide)
-  have g10 : u.getReg 10 = 8589971456 := by
-    change (v.regs.set! 10 (v.getReg 10 + callFrameBump p.version p.cfg))[10]! = _
-    rw [getElem_bang_set_bang_self _ _ _ (by rw [init.nregs];decide),sp,← ha.ver,← ha.cfg]
-    rfl
-  have pre : Multi3.Pre p.cfg u := by
-    constructor
-    · simp [u,Summary.enterCall,Array.set!_eq_setIfInBounds,init.nregs]
-    · exact Array.eq_empty_of_size_eq_zero init.next
-    · rw [g10]; decide
-    · rw [g1]; decide
-    · rw [g10]
-      exact ⟨stackWritable ha init (off := 20464) rfl,stackWritable ha init (off := 20472) rfl⟩
-    · rw [g1]
-      exact ⟨stackWritable ha init (off := 16368) rfl,stackWritable ha init (off := 16376) rfl⟩
-    · rw [g1,g10]; left; decide
-  obtain ⟨n,t,hn,run,frames,ret,_,_,_,_,_,cu,post⟩ :=
-    (Multi3.summary sys prog).call hf ok pre hb
-  change Multi3.Post p.cfg u t at post
-  obtain ⟨m1,m2,m3,w1,w2,w3,w4⟩ := post.stores
-  rw [g10,g3] at w1
-  rw [g10,g1] at w2
-  rw [g1,g2,g4,← low] at w3
-  rw [g1,g2,g3,g4,g5,← high] at w4
-  obtain ⟨_,st1,r1⟩ := stackStore ha init (a := 8589971456-16) (off := 20464) (by decide +kernel) (.k 0)
-  simp only [E.eval] at st1
-  rw [show u.mem = v.mem from rfl,st1] at w1
-  cases w1
-  obtain ⟨_,st2,r2⟩ := stackStore ha r1 (a := 8589971456-8) (off := 20472) (by decide +kernel) (.k 8589963248)
-  simp only [E.eval] at st2
-  rw [st2] at w2
-  cases w2
-  obtain ⟨_,st3,r3⟩ := stackStore ha r2 (a := 8589963248) (off := 16368) (by decide +kernel) lo
-  simp only at st3
-  rw [st3] at w3
-  cases w3
-  obtain ⟨_,st4,r4⟩ := stackStore ha r3 (a := 8589963248+8) (off := 16376) (by decide +kernel) hi
-  simp only at st4
-  rw [w4] at st4
-  cases st4
-  have regs := post.regs _ rfl
-  rw [g1,g2,g3,g4,g5,← high] at regs
-  simp only [u,Summary.enterCall,Array.back!_push] at regs
-  have used : s.used = 0 := by
-    have h : v.cu.toInt = v.cu.toInt - s.used := init.cu
-    omega
-  refine ⟨t,n,hn,run,?_,?_⟩
-  · refine ⟨ret.trans (by rw [pc];rfl),by rw [regs];rfl,rfl,?_,
-      by rw [frames]; exact init.nframes,?_,by simp [product,used],r4.stack,r4.heap,r4.input,r4.rodata,r4.next,r4.ext⟩
-    · intro i il
-      rw [regs]
-      have h6 := init.reg (r := 6) rfl
-      have h7 := init.reg (r := 7) rfl
-      have h8 := init.reg (r := 8) rfl
-      have h9 := init.reg (r := 9) rfl
-      rw [h6,h7,h8,h9,sp]
-      match i,il with
-      | 0,_ | 1,_ | 2,_ | 3,_ | 4,_ | 5,_ | 6,_ | 7,_ | 8,_ | 9,_ | 10,_ => rfl
-      | _+11,h => omega
-    · intro i il
-      rw [frames]; exact init.frames i il
-  · change n ≤ 45 at hn
-    rw [cu,Summary.spent hb hn]
-    omega
+/-- Naming the product preserves both stack writes as well as r0. -/
+theorem product_same {l h : E} (hl : l.eval ρ = lo.eval ρ) (hh : h.eval ρ = hi.eval ρ) :
+    Same (cx gaps) ρ ρ (product gaps s l h) (product gaps s lo hi) := by
+  refine ⟨rfl,rfl,?_,rfl,fun _ _ _ h => h,rfl,?_⟩
+  · intro i il
+    match i,il with
+    | 0,_ => exact hh.symm
+    | 1,_ | 2,_ | 3,_ | 4,_ | 5,_ | 6,_ | 7,_ | 8,_ | 9,_ | 10,_ => rfl
+    | _+11,h => omega
+  · intro r _ j
+    cases r <;> try rfl
+    simp only [St.cell,product,List.cons_append,List.nil_append,Log.byteAt]
+    split
+    · simp only [Option.getD_some,mkBsel_eval,E.eval.eq_4,hh]
+    · split
+      · simp only [Option.getD_some,mkBsel_eval,E.eval.eq_4,hl]
+      · rfl
 
 variable {a m : UInt64} {r : UInt16} {b : ByteArray}
 
-def Quoted (p : VerifiedProgram) (sys : SyscallHandler) (ρ : Env) (v : VmState) :=
-  ∃ t w j, Ready ρ t w ∧ j ≤ 263 ∧ Summary.Reaches p sys v j w ∧
-    v.cu.toInt - 263 ≤ w.cu.toInt ∧
-    (t.reg 1).eval ρ = fee.eval ρ ∧ finish (fee.eval ρ == 0) t
+theorem multiply (mach : Machine gaps p sys (env b a r m) sv)
+    (init : Ready gaps (env b a r m) (mulStart gaps s) v)
+    (ok : mulCheck gaps s (carries a r).1 (carries a r).2)
+    (ha : amount.eval (env b a r m) = a) (hr : rate.eval (env b a r m) = r.toUInt64)
+    (hb : (mulCu (carries a r).1 (carries a r).2 : Int) ≤ v.cu.toInt) :
+    ∃ t n, n ≤ 45 ∧ Summary.Reaches p sys v n t ∧
+      Ready gaps (env b a r m) (product gaps s lo hi) t ∧
+      t.cu.toInt = v.cu.toInt - mulCu (carries a r).1 (carries a r).2 := by
+  let ρ := env b a r m
+  let c := (carries a r).1
+  let d := (carries a r).2
+  have holds : Holds ρ (mulTests c d) := by
+    refine cons.mpr ⟨?_,cons.mpr ⟨?_,nil _⟩⟩
+    · change decide (Multi3.cross (rate.eval ρ) (amount.eval ρ) <
+        Multi3.hi32 (amount.eval ρ) * Multi3.lo32 (rate.eval ρ)) = c
+      rw [ha,hr]; rfl
+    · change decide (Multi3.low (rate.eval ρ) (amount.eval ρ) <
+        Multi3.lo32 (amount.eval ρ) * Multi3.lo32 (rate.eval ρ)) = d
+      rw [ha,hr]; rfl
+  obtain ⟨t,w,j,et,rel,le,run,cu⟩ := advance mach init ok holds hb
+  have et := of_decide_eq_true et
+  subst t
+  refine ⟨w,j,le,run,rel.transfer (product_same ?_ ?_),cu⟩
+  · change Multi3.low (rate.eval ρ) (amount.eval ρ) = _
+    rw [ha,hr]; rfl
+  · have high (u v : Bool) :
+        (highExpr u v).eval ρ =
+        Multi3.hi32 (amount.eval ρ) * Multi3.hi32 (rate.eval ρ) +
+          ((0 : UInt64) * rate.eval ρ + amount.eval ρ * (0 : UInt64)) +
+          ((if u = true then (1 : UInt64) else 0) <<< Multi3.sh |||
+            Multi3.cross (rate.eval ρ) (amount.eval ρ) >>> Multi3.sh) +
+          (if v = true then 1 else 0) := by cases u <;> cases v <;> rfl
+    rw [high,ha,hr]
+    exact Multi3.high_eq r.toUInt64 0 a 0 c d rfl rfl
 
-theorem zero_path (mach : Machine p sys ρ sv) (init : Ready ρ s v)
-    (hb : 263 ≤ v.cu.toInt) {nz : Bool} (ok : zeroCheck s nz)
-    (hz : fee.eval ρ = 0) (ha : (amount.eval ρ != 0) = nz)
-    (hr : nz → rate.eval ρ = 0) : Quoted p sys ρ v := by
+def Quoted (gaps : Bool) (p : VerifiedProgram) (sys : SyscallHandler) (ρ : Env)
+    (v : VmState) (cost : Nat) :=
+  ∃ t w j, Ready gaps ρ t w ∧ j ≤ 263 ∧ Summary.Reaches p sys v j w ∧
+    w.cu.toInt = v.cu.toInt - cost ∧
+    (t.reg 1).eval ρ = fee.eval ρ ∧ finish gaps (fee.eval ρ == 0) t
+
+theorem zero_path (mach : Machine gaps p sys ρ sv) (init : Ready gaps ρ s v)
+    {nz : Bool} (hb : ((if nz then 3 else 2 : Nat) : Int) ≤ v.cu.toInt)
+    (ok : zeroCheck gaps s nz) (hz : fee.eval ρ = 0) (ha : (amount.eval ρ != 0) = nz)
+    (hr : nz → rate.eval ρ = 0) : Quoted gaps p sys ρ v (if nz then 3 else 2) := by
   have holds : Holds ρ ([cmp .ne amount (.k 0) nz] ++
       if nz then [cmp .eq rate (.k 0) true] else []) := by
     refine cat (cons.mpr ⟨ha,nil _⟩) ?_
@@ -217,30 +134,35 @@ theorem zero_path (mach : Machine p sys ρ sv) (init : Ready ρ s v)
     · refine cons.mpr ⟨?_,nil _⟩
       exact beq_iff_eq.mpr (hr (by assumption))
     · exact nil _
-  obtain ⟨t,w,j,ok,ready,le,run,cu⟩ := advance mach init ok holds (by omega)
+  obtain ⟨t,w,j,ok,ready,le,run,cu⟩ := advance mach init ok holds hb
   simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
-  refine ⟨t,w,j,ready,by omega,run,by omega,?_,?_⟩
+  refine ⟨t,w,j,ready,by omega,run,cu,?_,?_⟩
   · rw [ok.1,hz]; rfl
   · rw [hz]; exact ok.2
 
-theorem quote (mach : Machine p sys (env b a r m) sv) (init : Ready (env b a r m) s v)
-    (ok : check s) (hb : 263 ≤ v.cu.toInt)
+theorem quote (mach : Machine gaps p sys (env b a r m) sv) (init : Ready gaps (env b a r m) s v)
+    (ok : check gaps s) (hb : (quoteCu a r m : Int) ≤ v.cu.toInt)
     (ha : amount.eval (env b a r m) = a) (hr : rate.eval (env b a r m) = r.toUInt64)
     (hc : cap.eval (env b a r m) = m) (rateOk : r.toNat ≤ 10000) :
-    Quoted p sys (env b a r m) v := by
+    Quoted gaps p sys (env b a r m) v (quoteCu a r m) := by
   let ρ := env b a r m
-  simp only [check,prepare,Bool.and_eq_true,decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨sz,go⟩,za⟩,zr⟩,rs⟩,wide⟩,short⟩,one⟩ := ok
+  simp only [check,prepare,Bool.and_eq_true] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨go,za⟩,zr⟩,mul⟩,rs⟩,wide⟩,short⟩,one⟩ := ok
+  unfold quoteCu at hb ⊢
   by_cases aa : a = 0
-  · refine zero_path mach init hb za ?_ ?_ (by simp)
+  · rw [ite_eq_left aa] at hb ⊢
+    refine zero_path (nz := false) mach init hb za ?_ ?_ (by simp)
     · apply UInt64.toNat_inj.mp
       exact (price_nat a r m).trans (by simp [price,Schedule.charge,aa])
     · rw [ha,aa]; rfl
+  rw [ite_eq_right aa] at hb ⊢
   have hn : (amount.eval ρ != 0) = true := bne_iff_ne.mpr (ha ▸ aa)
   by_cases rr0 : r = 0
-  · refine zero_path mach init hb zr ?_ hn (fun _ => hr.trans (by rw [rr0];rfl))
+  · rw [ite_eq_left rr0] at hb ⊢
+    refine zero_path (nz := true) mach init hb zr ?_ hn (fun _ => hr.trans (by rw [rr0];rfl))
     apply UInt64.toNat_inj.mp
     exact (price_nat a r m).trans (by simp [price,Schedule.charge,rr0])
+  rw [ite_eq_right rr0] at hb ⊢
   have hnr : (rate.eval ρ == 0) = false := by
     rw [hr,beq_eq_false_iff_ne]
     intro e
@@ -250,10 +172,12 @@ theorem quote (mach : Machine p sys (env b a r m) sv) (init : Ready (env b a r m
   obtain ⟨t,w,j,et,rel,le,run,cu⟩ := advance mach init go holds (by omega)
   have et := of_decide_eq_true et
   subst t
-  obtain ⟨u,k,lk,run',rel',cu'⟩ := multiply (sys := sys) mach.agrees rel sz
-    (by rw [ha,hr];rfl) (by rw [ha,hr];rfl) (by unfold Summary.Budget;omega)
-  obtain ⟨d,hd,l,h⟩ := round a m rateOk b
-  have rd := List.all_eq_true.mp rs d (by cases d <;> simp)
+  have mem (x : Bool) : x ∈ [false,true] := by cases x <;> simp
+  have hm := List.all_eq_true.mp (List.all_eq_true.mp mul _ (mem (carries a r).1))
+    _ (mem (carries a r).2)
+  obtain ⟨u,k,lk,run',rel',cu'⟩ := multiply mach rel hm ha hr (by omega)
+  obtain ⟨hd,l,h⟩ := round a m rateOk b
+  have rd := List.all_eq_true.mp rs (rounding a r) (by cases rounding a r <;> simp)
   obtain ⟨t,z,i,ok,rel'',li,run'',cu''⟩ := advance mach rel' rd hd (by omega)
   simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
   obtain ⟨⟨el,eh⟩,et⟩ := ok
@@ -263,15 +187,15 @@ theorem quote (mach : Machine p sys (env b a r m) sv) (init : Ready (env b a r m
       simp [St.put,St.reg,Array.set!_eq_setIfInBounds,getElem!_def],eh]
     exact h)
   rw [et] at mid
-  obtain ⟨mode,c,tests,priceEq⟩ := select a m rateOk b aa rr0 hc
-  have dv : division (numerator s) mode c := by
-    have bothOk : both mode s := by
-      cases mode with
+  obtain ⟨tests,priceEq⟩ := select a m rateOk b aa rr0 hc
+  have dv : division gaps (numerator gaps s) (divisionMode a r) (capped a r m) := by
+    have bothOk : both gaps (divisionMode a r) s := by
+      cases divisionMode a r with
       | wide => exact wide
       | short => exact short
       | one => exact one
     rw [both,Bool.and_eq_true] at bothOk
-    cases c
+    cases capped a r m
     · exact bothOk.2
     · exact bothOk.1
   obtain ⟨t',w',j',endOk,out,lj,run3,cu3⟩ := advance mach mid dv tests (by omega)
@@ -313,27 +237,26 @@ theorem final_holds (g : Holds ρ (guards .fee))
     · exact nil _
     · exact cons.mpr ⟨safe_add _ _ available,nil _⟩
 
-theorem done (mach : Machine p sys ρ sv)
-    (init : Ready ρ s v) (hb : 1203 ≤ v.cu.toInt)
-    (ok : finish (fee.eval ρ == 0) s) (he : (s.reg 1).eval ρ = fee.eval ρ)
+theorem done (mach : Machine gaps p sys ρ sv)
+    (init : Ready gaps ρ s v) (hb : (finishCu (fee.eval ρ == 0) : Int) ≤ v.cu.toInt)
+    (ok : finish gaps (fee.eval ρ == 0) s) (he : (s.reg 1).eval ρ = fee.eval ρ)
     (tests : Holds ρ (finalTests (fee.eval ρ == 0)))
     (sz : ρ.input.size = 42050) (kn : ∀ p ∈ known .fee, ρ.input.get! p.1 = p.2)
     (fuel : Nat) :
     ∃ out, runFuel p sys (1203 + fuel) v = .halt .ok out ∧ out.getReg 0 = 0 ∧
       out.mem.input.data = Sym.apply ρ (stores (fee.eval ρ == 0)) ρ.input ∧
-      v.cu.toInt - 1203 ≤ out.cu.toInt := by
+      out.cu.toInt = v.cu.toInt - finishCu (fee.eval ρ == 0) := by
   have pin := bindReg init 1 rfl fee he
   unfold finish at ok
   dsimp only at ok
   split at ok
   · rename_i t ts hr
     simp only [Bool.and_eq_true,decide_eq_true_eq] at ok
-    obtain ⟨⟨rfl,rc⟩,buf⟩ := ok
-    have cost := cost_bound (by have := pin.cu; omega) hr
-    obtain ⟨w,rel,k,le,run⟩ := run_sound_exact (budget := 1203) mach.agrees mach.version
+    obtain ⟨⟨⟨rfl,rc⟩,buf⟩,cost⟩ := ok
+    obtain ⟨w,rel,k,le,run⟩ := run_sound_exact mach.agrees mach.version
       mach.builtin mach.clock mach.crypto hb _ _ _ _ _ _ _ _ pin hr
       (fun c hc => tests c (by simpa using hc))
-    dsimp only [Out.st,Out.after] at le run rel cost
+    dsimp only [Out.st,Out.after] at le run rel
     refine ⟨w,?_,?_,?_,?_⟩
     · rw [show 1203 + fuel = k + (1203-k+fuel) by omega,run]
     · rw [rel.reg (r := 0) rfl,rc];rfl
@@ -343,18 +266,20 @@ theorem done (mach : Machine p sys ρ sv)
       have fit : (stores z).all (fun p => decide (p.1 + p.2.1.bytes.toNat ≤ 42050)) :=
         by cases z <;> decide +kernel
       exact fun p hp => of_decide_eq_true (List.all_eq_true.mp fit p hp)
-    · rw [rel.cu];omega
+    · rw [rel.cu,cost]
   · cases ok
 
+#trjitt_verify_axioms advance
+#trjitt_verify_axioms product_same
 #trjitt_verify_axioms multiply
 #trjitt_verify_axioms quote
 #trjitt_verify_axioms done
 
-theorem initial {elf : ByteArray} (c : Cert elf) (a m : UInt64) (r : UInt16) (cu : Int64)
+theorem initial {elf : ByteArray} (c : Cert elf gaps) (a m : UInt64) (r : UInt16) (cu : Int64)
     (sz : b.size = 42050) (kn : ∀ x ∈ known .fee, b.get! x.1 = x.2) :
-    Ready (env b a r m) entrySt (scenarioVm c.image c.prog b cu) := by
+    Ready gaps (env b a r m) entrySt (t22Vm gaps c.image c.prog b cu) := by
   have base := c.entry_rel b (known .fee) 42050 cu sz kn
-  have old : Ready (envOf b) entrySt (scenarioVm c.image c.prog b cu) :=
+  have old : Ready gaps (envOf b) entrySt (t22Vm gaps c.image c.prog b cu) :=
     ⟨base.pc,base.nregs,base.nsym,base.regs,base.nframes,base.frames,base.cu,base.stack,
       base.heap,base.input,⟨base.rodata.vaddr,base.rodata.size,fun _ _ h _ => literal_read c.bytes h⟩,
       base.next,base.ext⟩
@@ -367,8 +292,8 @@ theorem initial {elf : ByteArray} (c : Cert elf) (a m : UInt64) (r : UInt16) (cu
   · intro i h
     simp [entrySt] at h
   · intro region h j
-    have byte (i : Nat) : (inputByte cx i).eval (env b a r m) =
-        (inputByte cx i).eval (envOf b) := by unfold inputByte; split <;> rfl
+    have byte (i : Nat) : (inputByte (cx gaps) i).eval (env b a r m) =
+        (inputByte (cx gaps) i).eval (envOf b) := by unfold inputByte; split <;> rfl
     cases region with
     | stack | heap => rfl
     | rodata => cases h rfl
@@ -376,7 +301,7 @@ theorem initial {elf : ByteArray} (c : Cert elf) (a m : UInt64) (r : UInt16) (cu
     | ext i => exact congrArg UInt64.toUInt8 (byte _)
 
 theorem clock (b : ByteArray) (a m : UInt64) (r : UInt16) :
-    SvRel cx (env b a r m) [(SYSVAR_CLOCK_ID,zeroByteArray 40)] := by
+    SvRel (cx gaps) (env b a r m) [(SYSVAR_CLOCK_ID,zeroByteArray 40)] := by
   intro sh hs
   change sh ∈ [⟨SYSVAR_CLOCK_ID,0,40⟩] at hs
   rw [List.mem_singleton] at hs
@@ -394,18 +319,19 @@ theorem clock (b : ByteArray) (a m : UInt64) (r : UInt16) :
   simp only [SvShape.byte,E.eval,z]
   simp
 
-theorem execute (mach : Machine p sys (env b a r m) sv) (init : Ready (env b a r m) entrySt v)
-    (verified : front check)
+theorem execute (mach : Machine gaps p sys (env b a r m) sv) (init : Ready gaps (env b a r m) entrySt v)
+    (verified : front gaps (check gaps))
     (sz : b.size = 42050) (kn : ∀ x ∈ known .fee, b.get! x.1 = x.2)
     (g : Holds (envOf b) (guards .fee))
     (ha : readU64LE b 42009 = a) (hr : readU16LE b 10892 = r) (hc : readU64LE b 10884 = m)
     (rateOk : r.toNat ≤ 10000)
     (fit : (readU64LE b 21296).toNat + (a.toNat - price a r m) < 2^64)
     (available : (readU64LE b 21406).toNat + price a r m < 2^64)
-    (hb : 3500 ≤ v.cu.toInt) (fuel : Nat) :
+    (hb : (feeCu a r m : Int) ≤ v.cu.toInt) (fuel : Nat) :
     ∃ out, runFuel p sys (3220 + fuel) v = .halt .ok out ∧ out.getReg 0 = 0 ∧
       out.mem.input.data = Sym.apply (env b a r m) (stores ((price a r m).toUInt64 == 0)) b ∧
-      v.cu.toInt - 3500 ≤ out.cu.toInt := by
+      out.cu.toInt = v.cu.toInt - feeCu a r m := by
+  unfold feeCu at hb ⊢
   have guardsOk := guard_env a m r g
   have amt : amount.eval (env b a r m) = a := ha
   obtain ⟨s,w,i,ok,ready,li,ri,cu⟩ := advance mach init verified
@@ -415,8 +341,12 @@ theorem execute (mach : Machine p sys (env b a r m) sv) (init : Ready (env b a r
   have priceEq : (fee.eval (env b a r m)).toNat = price a r m := price_nat a r m
   have tests := final_holds guardsOk (by rw [priceEq,amt];exact quote_le _ _ rateOk)
     (by rw [priceEq,amt]; exact fit) (by rw [priceEq];exact available)
-  obtain ⟨out,run,rc,buf,cost⟩ := done mach rel (by omega) hf he tests sz kn
+  have budget : (finishCu (fee.eval (env b a r m) == 0) : Int) ≤ z.cu.toInt := by
+    change (finishCu ((price a r m).toUInt64 == 0) : Int) ≤ _
+    omega
+  obtain ⟨out,run,rc,buf,cost⟩ := done mach rel budget hf he tests sz kn
     (2017-i-j+fuel)
+  change out.cu.toInt = z.cu.toInt - finishCu ((price a r m).toUInt64 == 0) at cost
   refine ⟨out,?_,rc,buf,by omega⟩
   rw [show 3220+fuel = (1203+(2017-i-j+fuel))+(i+j) by omega,ri.trans rj,run]
 

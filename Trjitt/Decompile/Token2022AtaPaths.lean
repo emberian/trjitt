@@ -37,13 +37,13 @@ def ownerHints1 : List Bool :=
 
 def tailHints2 : List Bool := [false, false, false]
 
-def ataPlanOk (srcImm dstImm : Bool) : Bool :=
+def ataPlanOk (gaps : Bool) (srcImm dstImm : Bool) : Bool :=
   let mH := ataMintH srcImm
   let dH := ataDstH srcImm
   let aH := ataAuthH srcImm dstImm
   let ix := ataIx srcImm dstImm
   checkPlan2
-    (mkCtx (layoutKnown srcImm dstImm false) (ataInputSize srcImm dstImm))
+    (mkCtx gaps (layoutKnown srcImm dstImm false) (ataInputSize srcImm dstImm))
     (· == 31775)
     (ataCu srcImm dstImm)
     (ataSeg1Steps srcImm dstImm)
@@ -58,26 +58,30 @@ def ataPlanOk (srcImm dstImm : Bool) : Bool :=
 
 set_option maxHeartbeats 4000000 in
 set_option maxRecDepth 32768 in
-theorem plain165_plan_ok : ataPlanOk false false = true := by decide +kernel
+theorem plain165_plan_ok (gaps : Bool) : ataPlanOk gaps false false = true := by
+  cases gaps <;> decide +kernel
 
 set_option maxHeartbeats 4000000 in
 set_option maxRecDepth 32768 in
-theorem ata170_both_plan_ok : ataPlanOk true true = true := by decide +kernel
+theorem ata170_both_plan_ok (gaps : Bool) : ataPlanOk gaps true true = true := by
+  cases gaps <;> decide +kernel
 
 set_option maxHeartbeats 4000000 in
 set_option maxRecDepth 32768 in
-theorem ata170_src_plan_ok : ataPlanOk true false = true := by decide +kernel
+theorem ata170_src_plan_ok (gaps : Bool) : ataPlanOk gaps true false = true := by
+  cases gaps <;> decide +kernel
 
 set_option maxHeartbeats 4000000 in
 set_option maxRecDepth 32768 in
-theorem ata170_dst_plan_ok : ataPlanOk false true = true := by decide +kernel
+theorem ata170_dst_plan_ok (gaps : Bool) : ataPlanOk gaps false true = true := by
+  cases gaps <;> decide +kernel
 
-theorem ata_plan_ok (srcImm dstImm : Bool) : ataPlanOk srcImm dstImm = true := by
+theorem ata_plan_ok (gaps : Bool) (srcImm dstImm : Bool) : ataPlanOk gaps srcImm dstImm = true := by
   cases srcImm <;> cases dstImm
-  · exact plain165_plan_ok
-  · exact ata170_dst_plan_ok
-  · exact ata170_src_plan_ok
-  · exact ata170_both_plan_ok
+  · exact plain165_plan_ok gaps
+  · exact ata170_dst_plan_ok gaps
+  · exact ata170_src_plan_ok gaps
+  · exact ata170_both_plan_ok gaps
 
 #trjitt_verify_axioms plain165_plan_ok
 #trjitt_verify_axioms ata170_both_plan_ok

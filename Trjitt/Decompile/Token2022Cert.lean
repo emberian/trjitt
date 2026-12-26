@@ -6,7 +6,7 @@ import Trjitt.Ir.PassBase
 /-!
 # Certified ELF slice and two-segment `SymPlan` bridge for Token-2022 `TransferChecked`
 
-`Token2022Cert elf` packages the loader and verifier equations for a Token-2022
+`Token2022Cert elf gaps` packages the loader and verifier equations for a Token-2022
 shared object under the runtime's ELF configuration (`AgaveConfig.forElf`),
 together with the relocated instructions (`codeTable`) and read-only log slice
 (`roTable`) exercised across base 165-byte accounts, 170-byte `ImmutableOwner`
@@ -117,8 +117,8 @@ def codeTable : Code := [
   (39768, #[some (.lddw 3 12884901888), none, some (.ldx .b8 3 3 (0)), some (.lddw 4 12884934656), none, some (.jcc64Imm .eq 3 (1) (0))])
 ]
 
-def t22Cfg : AgaveConfig :=
-  { textVaddr := 4294967584, maxCallDepth := 64, stackFrameSize := 4096, enableStackFrameGaps := true }
+def t22Cfg (gaps : Bool) : AgaveConfig :=
+  { textVaddr := 4294967584, maxCallDepth := 64, stackFrameSize := 4096, enableStackFrameGaps := gaps }
 
 def t22Keys : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_LOG]
 
@@ -135,16 +135,26 @@ def checkRunSlots (text : ByteArray) (s : Nat) (a : Array (Option Insn)) : Bool 
 def checkCode (text : ByteArray) : Bool :=
   codeTable.all fun p => checkRunSlots text p.1 p.2
 
-def checkRo (rodata : ByteArray) : Bool :=
-  roTable.all fun p => decide (p.1 < rodata.size) && (rodata.get! p.1 == p.2)
+/-- The deployed v0 image starts at region 1 offset zero. The loader returns the
+slice starting at offset 288. Keep the legacy benchmark slice for gapped runs. -/
+def roImage (gaps : Bool) (ro : ByteArray) : ByteArray :=
+  if gaps then ro else zeroByteArray 288 ++ ro
+
+def roOffsets (gaps : Bool) (xs : List (Nat × UInt8)) : List (Nat × UInt8) :=
+  if gaps then xs else xs.map fun (i,v) => (288+i,v)
+
+def checkRo (gaps : Bool) (rodata : ByteArray) : Bool :=
+  (roOffsets gaps roTable).all fun p => decide (p.1 < rodata.size) && (rodata.get! p.1 == p.2)
 
 def hasInternalCall (p : VerifiedProgram) : Bool :=
   p.insns.any fun o => match o with
     | some (.callImm _) | some (.callReg _) => true
     | _ => false
 
-/-- Verified Token-2022 ELF certificate under the runtime's `AgaveConfig.forElf`. -/
-structure Token2022Cert (elf : ByteArray) where
+/-- Verified Token-2022 ELF certificate under the runtime's `AgaveConfig.forElf`.
+The default type parameter preserves the existing `scenarioVm` WP statements.
+Both executable certifiers default to the contiguous production layout. -/
+structure Token2022Cert (elf : ByteArray) (gaps : Bool := true) where
   image : LoadedElf
   prog : VerifiedProgram
   loaded : parseElf elf = .ok image
@@ -154,12 +164,12 @@ structure Token2022Cert (elf : ByteArray) where
   roAddr : image.rodataVaddr = 4294967584
   roSize : image.rodata.size = 576528
   verified : verifyProgramWithConfig image.version image.text image.entryPc
-    (AgaveConfig.forElf image) = .ok prog
+    (AgaveConfig.forElf image (!gaps)) = .ok prog
   calls : hasInternalCall prog = true
   code : checkCode image.text = true
-  ro : checkRo image.rodata = true
+  ro : checkRo gaps (roImage gaps image.rodata) = true
 
-def certify (elf : ByteArray) : Except String (Token2022Cert elf) := do
+def certify (elf : ByteArray) (gaps : Bool := false) : Except String (Token2022Cert elf gaps) := do
   match hl : parseElf elf with
   | .error _ => throw "Token-2022 ELF relocation failed"
   | .ok image =>
@@ -169,9 +179,9 @@ def certify (elf : ByteArray) : Except String (Token2022Cert elf) := do
           if hr : image.rodataVaddr = 4294967584 then
             if hs : image.rodata.size = 576528 then
               if hc : checkCode image.text = true then
-                if hro : checkRo image.rodata = true then
+                if hro : checkRo gaps (roImage gaps image.rodata) = true then
                   match hp : verifyProgramWithConfig image.version image.text image.entryPc
-                      (AgaveConfig.forElf image) with
+                      (AgaveConfig.forElf image (!gaps)) with
                   | .error _ => throw "Token-2022 sBPF verification failed"
                   | .ok p =>
                     if hcall : hasInternalCall p = true then
@@ -185,13 +195,37 @@ def certify (elf : ByteArray) : Except String (Token2022Cert elf) := do
       else throw "Token-2022 unexpected entry PC"
     else throw "Token-2022 unexpected sBPF version"
 
-def mkCtx (known : List (Nat × UInt8)) (inputSize : Nat) : Ctx :=
-  { ver := .v0, cfg := t22Cfg, code := codeTable,
-    stack := ⟨0x200000000, 131072⟩,
+/-- The production VM allocates every physical frame. Only the legacy case
+uses the benchmark stack policy. The first v0 frame ends at stack base + 4096. -/
+def t22Vm (gaps : Bool) (image : LoadedElf) (p : VerifiedProgram) (b : ByteArray)
+    (cu : Int64) : VmState :=
+  let stackSize := if gaps then
+      (if !hasInternalCall p then 4096 else if image.version.stackFrameGaps then 131072 else 65536)
+    else p.cfg.maxCallDepth * p.cfg.stackFrameSize
+  let fp := if gaps then
+      (if image.version.manualStackFrameBump then 0x200000000 + stackSize.toUInt64
+       else 0x200000000 + 4096)
+    else 0x200000000 + p.cfg.stackFrameSize.toUInt64
+  let roBase := if gaps then (if image.version.lowerRodataVaddr then 0 else image.rodataVaddr)
+    else 0x100000000
+  { regs := #[0, 0x400000000, 0, 0, 0, 0, 0, 0, 0, 0, fp]
+    pc := p.entryPc, cu, frames := #[]
+    mem := {
+      rodata := { vaddr := roBase, data := roImage gaps image.rodata, writable := false }
+      stack := { vaddr := 0x200000000, data := zeroByteArray stackSize, writable := true }
+      heap := { vaddr := 0x300000000, data := zeroByteArray 32768, writable := true }
+      input := { vaddr := 0x400000000, data := b, writable := true } } }
+
+theorem t22Vm_gapped (image : LoadedElf) (p : VerifiedProgram) (b : ByteArray) (cu : Int64) :
+    t22Vm true image p b cu = scenarioVm image p b cu := rfl
+
+def mkCtx (gaps : Bool) (known : List (Nat × UInt8)) (inputSize : Nat) : Ctx :=
+  { ver := .v0, cfg := t22Cfg gaps, code := codeTable,
+    stack := ⟨0x200000000, if gaps then 131072 else 262144⟩,
     heap := ⟨0x300000000, 32768⟩,
     input := ⟨0x400000000, inputSize⟩,
-    rodata := ⟨4294967584, 576528⟩,
-    known, ro := roTable, keys := t22Keys }
+    rodata := if gaps then ⟨4294967584, 576528⟩ else ⟨0x100000000, 576816⟩,
+    known, ro := roOffsets gaps roTable, keys := t22Keys }
 
 def entrySt : St :=
   { pc := 39404,
@@ -246,19 +280,21 @@ private theorem code_fetch_sound {p : VerifiedProgram} {text : ByteArray}
         exact checkSlot_fetch hd hslot
     · exact code_fetch_sound hd rest hall.2 hf
 
-theorem Token2022Cert.decoded {elf : ByteArray} (c : Token2022Cert elf) :
-    Decoded c.prog .v0 c.image.text false ∧ c.prog.entryPc = 39404 ∧ c.prog.cfg = t22Cfg := by
+variable {gaps : Bool}
+
+theorem Token2022Cert.decoded {elf : ByteArray} (c : Token2022Cert elf gaps) :
+    Decoded c.prog .v0 c.image.text false ∧ c.prog.entryPc = 39404 ∧ c.prog.cfg = t22Cfg gaps := by
   have hv := c.verified
   rw [c.version, c.start] at hv
   obtain ⟨hd, he, hcfg⟩ := decoded_config _ hv
-  have hfor : AgaveConfig.forElf c.image = t22Cfg := by
+  have hfor : AgaveConfig.forElf c.image (!gaps) = t22Cfg gaps := by
     simp [AgaveConfig.forElf, c.version, c.textAddr, Version.lowerRodataVaddr,
       Version.stackFrameGaps, t22Cfg]
   exact ⟨hd, he, hcfg.trans hfor⟩
 
-theorem Token2022Cert.agrees {elf : ByteArray} (c : Token2022Cert elf)
+theorem Token2022Cert.agrees {elf : ByteArray} (c : Token2022Cert elf gaps)
     (known : List (Nat × UInt8)) (inputSize : Nat) :
-    Agrees (mkCtx known inputSize) c.prog where
+    Agrees (mkCtx gaps known inputSize) c.prog where
   ver := c.decoded.1.version.symm
   cfg := c.decoded.2.2.symm
   code := fun _ _ hf => code_fetch_sound c.decoded.1 codeTable c.code hf
@@ -277,49 +313,45 @@ private theorem lookup_mem {l : List (Nat × UInt8)} {j : Nat} {v : UInt8}
       exact List.mem_cons_self
     · exact List.mem_cons_of_mem _ (ih h)
 
-theorem Token2022Cert.entry_rel {elf : ByteArray} (c : Token2022Cert elf)
+theorem Token2022Cert.entry_rel {elf : ByteArray} (c : Token2022Cert elf gaps)
     (b : ByteArray) (known : List (Nat × UInt8)) (inputSize : Nat) (cu : Int64)
     (hsz : b.size = inputSize) (hkn : ∀ p ∈ known, b.get! p.1 = p.2) :
-    Rel (mkCtx known inputSize) (envOf b) cu.toInt entrySt
-      (scenarioVm c.image c.prog b cu) := by
+    Rel (mkCtx gaps known inputSize) (envOf b) cu.toInt entrySt
+      (t22Vm gaps c.image c.prog b cu) := by
   obtain ⟨_, hentry, _⟩ := c.decoded
-  have hcall : hasInternalCall c.prog = true := c.calls
-  unfold hasInternalCall at hcall
   refine {
-    pc := by simp [scenarioVm, entrySt, hentry]
-    nregs := by simp [scenarioVm]
+    pc := by simp [t22Vm, entrySt, hentry]
+    nregs := by simp [t22Vm]
     nsym := by simp [entrySt]
     regs := fun i hi => by
       have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 := by omega
       rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-        simp [scenarioVm, entrySt, c.version, Version.manualStackFrameBump, E.eval]
-    nframes := by simp [scenarioVm, entrySt]
+        simp [t22Vm, entrySt, c.version, c.decoded.2.2, t22Cfg, Version.manualStackFrameBump, E.eval]
+    nframes := by simp [t22Vm, entrySt]
     frames := fun i hi => by simp [entrySt] at hi
-    cu := by simp [scenarioVm, entrySt]
+    cu := by simp [t22Vm, entrySt]
     stack := {
-      vaddr := by simp [scenarioVm, mkCtx]
+      vaddr := by simp [t22Vm, mkCtx]
       size := by
-        change (zeroByteArray (if !hasInternalCall c.prog then 4096
-          else if c.image.version.stackFrameGaps then 131072 else 65536)).size = 131072
-        rw [c.calls, c.version]
-        exact zeroByteArray_size 131072
-      writable := by simp [scenarioVm]
+        cases gaps <;> simp [t22Vm, mkCtx, c.calls, c.version, c.decoded.2.2, t22Cfg,
+          Version.stackFrameGaps]
+      writable := by simp [t22Vm]
       bytes := fun j _ => by
-        simp [scenarioVm, entrySt, St.cell, Log.byteAt, E.eval, Ir.zeroByteArray_get!]
+        simp [t22Vm, entrySt, St.cell, Log.byteAt, E.eval, Ir.zeroByteArray_get!]
     }
     heap := {
-      vaddr := by simp [scenarioVm, mkCtx]
-      size := by simp [scenarioVm, mkCtx]
-      writable := by simp [scenarioVm]
+      vaddr := by simp [t22Vm, mkCtx]
+      size := by simp [t22Vm, mkCtx]
+      writable := by simp [t22Vm]
       bytes := fun j _ => by
-        simp [scenarioVm, entrySt, St.cell, Log.byteAt, E.eval, Ir.zeroByteArray_get!]
+        simp [t22Vm, entrySt, St.cell, Log.byteAt, E.eval, Ir.zeroByteArray_get!]
     }
     input := {
-      vaddr := by simp [scenarioVm, mkCtx]
-      size := by simp [scenarioVm, mkCtx, hsz]
-      writable := by simp [scenarioVm]
+      vaddr := by simp [t22Vm, mkCtx]
+      size := by simp [t22Vm, mkCtx, hsz]
+      writable := by simp [t22Vm]
       bytes := fun j _ => by
-        simp only [scenarioVm, entrySt, St.cell, Log.byteAt, mkCtx]
+        simp only [t22Vm, entrySt, St.cell, Log.byteAt, mkCtx]
         cases hlk : lookup known j with
         | some v =>
           have hm := lookup_mem hlk
@@ -329,15 +361,15 @@ theorem Token2022Cert.entry_rel {elf : ByteArray} (c : Token2022Cert elf)
           simp [E.eval, envOf]
     }
     rodata := {
-      vaddr := by simp [scenarioVm, mkCtx, c.version, Version.lowerRodataVaddr, c.roAddr]
-      size := by simp [scenarioVm, mkCtx, c.roSize]
+      vaddr := by cases gaps <;> simp [t22Vm, mkCtx, c.version, Version.lowerRodataVaddr, c.roAddr]
+      size := by cases gaps <;> simp [t22Vm, mkCtx, roImage, c.roSize]
       bytes := fun j v hlk _ => by
         have hm := lookup_mem hlk
         have hall := List.all_eq_true.mp c.ro (j, v) hm
         simp only [Bool.and_eq_true, beq_iff_eq] at hall
-        simpa [scenarioVm] using hall.2
+        exact hall.2
     }
-    next := by simp [scenarioVm, mkCtx]
+    next := by simp [t22Vm, mkCtx]
     ext := fun i hi => by simp [mkCtx] at hi
   }
 
@@ -612,11 +644,11 @@ theorem rel_input_eq_apply {cx : Ctx} {ρ : Env} {c0 : Int} {σ : St} {s : VmSta
     cases Log.byteAt σ.input j <;> rfl
 
 /-- Soundness of a kernel-checked two-segment `SymPlan` run from `entrySt`, linked via `absStC_same`. -/
-theorem checkPlan2_sound {elf b : ByteArray} (c : Token2022Cert elf)
+theorem checkPlan2_sound {elf b : ByteArray} (c : Token2022Cert elf gaps)
     {known : List (Nat × UInt8)} {inputSize : Nat}
     {stop1 : Nat → Bool} {budget n1 n2 used : Nat}
     {hints1 hints2 : List Bool} {expIn : Log} {expC1 expC2 : List Cond}
-    (hplan : checkPlan2 (mkCtx known inputSize) stop1 budget n1 n2 entrySt
+    (hplan : checkPlan2 (mkCtx gaps known inputSize) stop1 budget n1 n2 entrySt
       hints1 hints2 used expIn expC1 expC2 = true)
     (hsz : b.size = inputSize)
     (hkn : ∀ p ∈ known, b.get! p.1 = p.2)
@@ -627,11 +659,11 @@ theorem checkPlan2_sound {elf b : ByteArray} (c : Token2022Cert elf)
     (cu : Int64) (fuel : Nat) (hbud : (budget : Int) ≤ cu.toInt) :
     ∃ out,
       runFuel c.prog (solanaBuiltinSyscallHandler sc) ((n1 + n2 + 1) + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = 0 ∧
       out.cu.toInt = cu.toInt - (used : Int) ∧
       out.mem.input.data = Sym.apply (envOf b) expIn b := by
-  let cx := mkCtx known inputSize
+  let cx := mkCtx gaps known inputSize
   let ρ0 := envOf b
   unfold checkPlan2 at hplan
   change ((expC2.all noVarsCond) && noVarsLog expIn &&
@@ -675,9 +707,9 @@ theorem checkPlan2_sound {elf b : ByteArray} (c : Token2022Cert elf)
               have ha : Agrees cx c.prog := c.agrees known inputSize
               have hsys : SysOkOn cx.keys cx.cfg {} cx.height cx.crypto
                   (solanaBuiltinSyscallHandler sc) := by
-                have hcfg : sc.vm = t22Cfg := hvm.trans c.decoded.2.2
+                have hcfg : sc.vm = t22Cfg gaps := hvm.trans c.decoded.2.2
                 simpa [cx, mkCtx, hcfg] using sys_ok_t22Keys sc
-              have hR0 : Rel cx ρ0 cu.toInt entrySt (scenarioVm c.image c.prog b cu) :=
+              have hR0 : Rel cx ρ0 cu.toInt entrySt (t22Vm gaps c.image c.prog b cu) :=
                 c.entry_rel b known inputSize cu hsz hkn
               obtain ⟨s1, hR1, k1, hk1le, hk1⟩ := segRun_sound_exact ha rfl hsys
                 (SvRel.nil rfl ρ0 {}) rfl hbud hR0 hs1 hc1
@@ -922,6 +954,8 @@ theorem credited_untouched (b : ByteArray) (j : Nat)
       Ir.writeBytesLE_get!_out _ _ _ .b4 _ (by change j < _ ∨ _ + 4 ≤ j; omega)]
 
 #trjitt_verify_axioms certify
+#trjitt_verify_axioms t22Vm_gapped
+#trjitt_verify_axioms Token2022Cert.decoded
 #trjitt_verify_axioms Token2022Cert.agrees
 #trjitt_verify_axioms Token2022Cert.entry_rel
 #trjitt_verify_axioms sys_ok_t22Keys

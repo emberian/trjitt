@@ -141,11 +141,15 @@ theorem nil (ρ : Env) : Holds ρ [] := by simp [Holds]
 theorem cat {ρ : Env} {as bs : List Cond} (a : Holds ρ as) (b : Holds ρ bs) :
     Holds ρ (as ++ bs) := by simp only [Holds,List.mem_append] at *; grind
 
+def divMode (l h : UInt64) : Division :=
+  if h.toNat = 0 then (if l.toNat < 16384 then .one else .short) else .wide
+
 /-- PC 63964 dispatches on the difference in leading zero counts.
 The low-only equal-width case has quotient one. -/
 theorem divide (ρ : Env) (large : 10000 ≤ (x.eval ρ).toNat + 2^64*(y.eval ρ).toNat)
     (small : (y.eval ρ).toNat < 10000) :
-    ∃ d, Holds ρ (divTests d) ∧
+    let d := divMode (x.eval ρ) (y.eval ρ)
+    Holds ρ (divTests d) ∧
       ((quotient d).eval ρ).toNat = ((x.eval ρ).toNat + 2^64*(y.eval ρ).toNat) / 10000 := by
   by_cases h : (y.eval ρ).toNat = 0
   · have hy : y.eval ρ = 0 := UInt64.toNat_inj.mp h
@@ -156,7 +160,8 @@ theorem divide (ρ : Env) (large : 10000 ≤ (x.eval ρ).toNat + 2^64*(y.eval ρ
     have hc' : ((clz x).eval ρ + 64).toNat = ((clz x).eval ρ).toNat+64 := by
       rw [UInt64.toNat_add]; simp; omega
     by_cases hs : (x.eval ρ).toNat < 16384
-    · refine ⟨.one,?_,?_⟩
+    · simp only [divMode,h,hs,↓reduceIte]
+      constructor
       · simp only [divTests,cons,cmp,Cond.holds,evalJcc,evalJcc64,E.eval.eq_1,nil,
           and_true,hy]
         change _ ∧ decide (((clz x).eval ρ + 64) ≥ 114) = true ∧ _
@@ -164,16 +169,18 @@ theorem divide (ρ : Env) (large : 10000 ≤ (x.eval ρ).toNat + 2^64*(y.eval ρ
         omega
       · change 1 = _
         omega
-    · refine ⟨.short,?_,?_⟩
+    · simp only [divMode,h,hs,↓reduceIte]
+      constructor
       · simp only [divTests,cons,cmp,Cond.holds,evalJcc,evalJcc64,E.eval.eq_1,nil,and_true]
         change (y.eval ρ != 0) = false ∧ decide (114 ≤ (clz x).eval ρ + 64) = false ∧
           decide (Multi3.lo32 ((clz x).eval ρ + 64) ≤ 63) = false
         simp [hy,UInt64.le_iff_toNat_le,Multi3.lo32_toNat,hc']
         omega
       · change (x.eval ρ / 10000).toNat = _
-        rw [UInt64.toNat_div,h]
+        rw [UInt64.toNat_div]
         simp
-  · refine ⟨.wide,?_,long_eval ρ small⟩
+  · simp only [divMode,h,↓reduceIte]
+    refine ⟨?_,long_eval ρ small⟩
     have hc := clz_eval y ρ h
     simp only [divTests,cons,cmp,Cond.holds,evalJcc,evalJcc64,E.eval.eq_1,nil,and_true]
     change (y.eval ρ != 0) = true ∧ decide (114 ≤ (clz y).eval ρ) = false ∧
@@ -219,9 +226,54 @@ theorem mul_exact (a : UInt64) (hr : r.toNat ≤ 10000) :
   have := a.toNat_lt
   rw [Nat.mod_eq_of_lt (by omega)]
 
+def roundMode (l u : UInt64) : Round :=
+  if 18446744073709541616 < l.toNat then .carry else if u.toNat = 9999 then .top else .normal
+
+def carries (a : UInt64) (r : UInt16) : Bool × Bool :=
+  (decide (Multi3.cross r.toUInt64 a < Multi3.hi32 a * Multi3.lo32 r.toUInt64),
+   decide (Multi3.low r.toUInt64 a < Multi3.lo32 a * Multi3.lo32 r.toUInt64))
+
+def rounding (a : UInt64) (r : UInt16) :=
+  roundMode (Multi3.low r.toUInt64 a) (Multi3.high r.toUInt64 0 a 0)
+
+def divisionMode (a : UInt64) (r : UInt16) :=
+  let n := a.toNat*r.toNat + 9999
+  divMode n.toUInt64 (n/2^64).toUInt64
+
+def capped (a : UInt64) (r : UInt16) (m : UInt64) :=
+  decide (m.toNat < (a.toNat*r.toNat + 9999)/10000)
+
+/-- Exact cost from the fee entry to the settlement cut at PC 46411. -/
+def quoteCu (a : UInt64) (r : UInt16) (m : UInt64) : Nat :=
+  if a = 0 then 2 else if r = 0 then 3 else
+    8 + mulCu (carries a r).1 (carries a r).2 + roundCu (rounding a r) +
+    divCu (divisionMode a r) (capped a r m)
+
+/-- Exact whole-instruction CU for the fee layout, including syscalls.
+The upper bound 3500 remains sufficient for every amount and schedule. -/
+def feeCu (a : UInt64) (r : UInt16) (m : UInt64) : Nat :=
+  2034 + quoteCu a r m + finishCu ((price a r m).toUInt64 == 0)
+
+theorem feeCu_le (a : UInt64) (r : UInt16) (m : UInt64) : feeCu a r m ≤ 3500 := by
+  have hm : ∀ c d, mulCu c d ≤ 45 := by intro c d; unfold mulCu; omega
+  have hr : ∀ d, roundCu d ≤ 23 := by intro d; cases d <;> decide
+  have hd : ∀ d c, divCu d c ≤ 148 := by intro d c; cases d <;> cases c <;> decide
+  have hf : ∀ z, finishCu z ≤ 1203 := by intro z; cases z <;> decide
+  have := hm (carries a r).1 (carries a r).2
+  have := hr (rounding a r)
+  have := hd (divisionMode a r) (capped a r m)
+  have := hf ((price a r m).toUInt64 == 0)
+  unfold feeCu quoteCu
+  split
+  · omega
+  · split <;> omega
+
+#trjitt_verify_axioms feeCu_le
+
 theorem round (a m : UInt64) (hr : r.toNat ≤ 10000) (b : ByteArray) :
     let ρ := env b a r m
-    ∃ d, Holds ρ (roundTests d) ∧ (ri .add lo 9999).eval ρ = x.eval ρ ∧
+    let d := rounding a r
+    Holds ρ (roundTests d) ∧ (ri .add lo 9999).eval ρ = x.eval ρ ∧
       (rr .add hi (.k (if d = .carry then 1 else 0))).eval ρ = y.eval ρ := by
   let ρ := env b a r m
   let l := lo.eval ρ
@@ -254,16 +306,21 @@ theorem round (a m : UInt64) (hr : r.toNat ≤ 10000) (b : ByteArray) :
       change (u+(if d = .carry then 1 else 0)).toNat = _
       rw [UInt64.toNat_add,high]
       split <;> simp_all only [↓reduceIte,UInt64.toNat_ofNat] <;> omega
-  by_cases h : 18446744073709541616 < l.toNat
-  · exact ⟨.carry,solve .carry h (by simp; omega)⟩
-  by_cases ht : u.toNat = 9999
-  · exact ⟨.top,solve .top (Nat.le_of_not_lt h) (by simp [ht])⟩
-  exact ⟨.normal,solve .normal (Nat.le_of_not_lt h) (by simp [ht])⟩
+  have mode : rounding a r = roundMode l u := rfl
+  rw [mode]
+  unfold roundMode
+  split
+  · exact solve .carry (by assumption) (by simp; omega)
+  · split
+    · exact solve .top (by simp; omega) (by simp; assumption)
+    · exact solve .normal (by simp; omega) (by simp; assumption)
 
 theorem select (a m : UInt64) (hr : r.toNat ≤ 10000) (b : ByteArray)
     (positive : a ≠ 0) (nonzero : r ≠ 0) (hc : cap.eval (env b a r m) = m) :
     let ρ := env b a r m
-    ∃ d c, Holds ρ (divTests d ++ [cmp .lt cap (quotient d) c]) ∧
+    let d := divisionMode a r
+    let c := capped a r m
+    Holds ρ (divTests d ++ [cmp .lt cap (quotient d) c]) ∧
       (if c then cap else quotient d).eval ρ = fee.eval ρ := by
   let ρ := env b a r m
   have ax : a.toNat ≠ 0 := fun h => positive (UInt64.toNat_inj.mp h)
@@ -276,13 +333,19 @@ theorem select (a m : UInt64) (hr : r.toNat ≤ 10000) (b : ByteArray)
     rw [UInt64.toNat_ofNat',Nat.mod_eq_of_lt (by omega)]
   have hx : (x.eval ρ).toNat = (a.toNat*r.toNat+9999)%2^64 := UInt64.toNat_ofNat'
   have num : (x.eval ρ).toNat + 2^64*(y.eval ρ).toNat = a.toNat*r.toNat+9999 := by omega
-  obtain ⟨d,hd,eq⟩ := divide ρ (by omega) (by omega)
+  let d := divisionMode a r
+  obtain ⟨hd,eq⟩ := divide ρ (by omega) (by omega)
+  change ((quotient d).eval ρ).toNat = _ at eq
   rw [num] at eq
   have hc' : cap.eval ρ = m := hc
   have priceEq : (fee.eval ρ).toNat = min m.toNat ((quotient d).eval ρ).toNat := by
     rw [eq]; exact price_nat a r m
   let c := decide (m < (quotient d).eval ρ)
-  refine ⟨d,c,cat hd ?_,?_⟩
+  have hcapped : capped a r m = c := by
+    unfold capped c
+    simp only [UInt64.lt_iff_toNat_lt,eq]
+  rw [hcapped]
+  refine ⟨cat hd ?_,?_⟩
   · rw [cons]
     refine ⟨?_,nil _⟩
     change decide (cap.eval ρ < (quotient d).eval ρ) = c

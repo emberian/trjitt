@@ -537,19 +537,19 @@ structure Path where
 
 def depth (r : Route) : Nat := if r == .guard then 2 else 1
 
-def ctx (r : Route) : Ctx :=
-  { mkCtx (known r) ((offsets r).ix+42) with
+def ctx (gaps : Bool) (r : Route) : Ctx :=
+  { mkCtx gaps (known r) ((offsets r).ix+42) with
     code := codeTable ++ extra
-    ro := literals
+    ro := roOffsets gaps literals
     keys := allKeys
     height := depth r
     sysvars := if r == .fee then [⟨SYSVAR_CLOCK_ID,0,40⟩] else [] }
 
-def Path.check (r : Route) (a : Path) : Bool :=
+def Path.check (gaps : Bool) (r : Route) (a : Path) : Bool :=
   let hints := a.tests.filterMap fun x => match x with
     | .jcc _ _ _ _ t => some t
     | _ => none
-  match Sym.run (ctx r) none (fun _ => false) a.used a.steps entrySt hints [] with
+  match Sym.run (ctx gaps r) none (fun _ => false) a.used a.steps entrySt hints [] with
   | .ok (.exit t, [], cs) =>
     decide (cs = a.tests.reverse) && decide (t.regs[0]! = .k a.rc) &&
     decide (t.used = a.used) && decide (t.input = a.stores) &&
@@ -581,13 +581,16 @@ theorem fetchRows {p : VerifiedProgram} {rs : Code}
 def validBytes (b : ByteArray) (bytes : List (Nat × UInt8)) : Bool :=
   bytes.all fun x => decide (x.1 < b.size) && decide (b.get! x.1 = x.2)
 
-structure Cert (elf : ByteArray) extends Token2022Cert elf where
+structure Cert (elf : ByteArray) (gaps : Bool := false) extends Token2022Cert elf gaps where
   rows : validRows prog (codeTable ++ extra)
-  bytes : validBytes image.rodata literals
+  bytes : validBytes (roImage gaps image.rodata) (roOffsets gaps literals)
 
-def certify (elf : ByteArray) : Except String (Cert elf) := do
-  let c ← Token2022Static.certify elf
-  if h : validRows c.prog (codeTable ++ extra) ∧ validBytes c.image.rodata literals then
+/-- Check the full instruction and literal tables for the selected VM layout.
+By default use contiguous frames and the region-start image. -/
+def certify (elf : ByteArray) (gaps : Bool := false) : Except String (Cert elf gaps) := do
+  let c ← Token2022Static.certify elf gaps
+  if h : validRows c.prog (codeTable ++ extra) ∧
+      validBytes (roImage gaps c.image.rodata) (roOffsets gaps literals) then
     return ⟨c,h.1,h.2⟩
   else throw "unexpected transfer instructions or log data"
 
@@ -607,26 +610,26 @@ def Path.Pre (a : Path) (r : Route) (b : ByteArray) : Prop :=
   b.size = (offsets r).ix+42 ∧ (∀ x ∈ known r, b.get! x.1 = x.2) ∧
   ∀ x ∈ a.tests, x.holds (envOf b)
 
-theorem Path.sound {elf b : ByteArray} (c : Cert elf) {r : Route} {a : Path}
-    (ok : a.check r) (pre : a.Pre r b)
+theorem Path.sound {elf b : ByteArray} {gaps : Bool} (c : Cert elf gaps) {r : Route} {a : Path}
+    (ok : a.check gaps r) (pre : a.Pre r b)
     {sc : SyscallCfg} (vm : sc.vm = c.prog.cfg) (aligned : sc.checkAligned = true)
     (height : sc.stackHeight = depth r) (crypto : sc.crypto = {})
-    (sv : SvRel (ctx r) (envOf b) sc.sysvars)
+    (sv : SvRel (ctx gaps r) (envOf b) sc.sysvars)
     (cu : Int64) (fuel : Nat) (budget : (a.used : Int) ≤ cu.toInt) :
     ∃ out, runFuel c.prog (solanaBuiltinSyscallHandler sc) (a.steps + fuel)
-        (scenarioVm c.image c.prog b cu) = .halt .ok out ∧
+        (t22Vm gaps c.image c.prog b cu) = .halt .ok out ∧
       out.getReg 0 = a.rc ∧ out.cu.toInt = cu.toInt - a.used ∧
       out.mem.input.data = Sym.apply (envOf b) a.stores b := by
   obtain ⟨sz, kn, tests⟩ := pre
-  have ha : Agrees (ctx r) c.prog :=
+  have ha : Agrees (ctx gaps r) c.prog :=
     ⟨c.decoded.1.version.symm, c.decoded.2.2.symm, fun _ _ h => fetchRows c.rows h⟩
-  have sys : SysOkOn (ctx r).keys (ctx r).cfg sc.sysvars (ctx r).height (ctx r).crypto
+  have sys : SysOkOn (ctx gaps r).keys (ctx gaps r).cfg sc.sysvars (ctx gaps r).height (ctx gaps r).crypto
       (solanaBuiltinSyscallHandler sc) := by
-    have h := sys_ok_builtin_on (ctx r).keys sc aligned
+    have h := sys_ok_builtin_on (ctx gaps r).keys sc aligned
     rw [vm, ← ha.cfg, height, crypto] at h
     exact h
   have base := c.entry_rel b (known r) _ cu sz kn
-  have init : Rel (ctx r) (envOf b) cu.toInt entrySt (scenarioVm c.image c.prog b cu) :=
+  have init : Rel (ctx gaps r) (envOf b) cu.toInt entrySt (t22Vm gaps c.image c.prog b cu) :=
     ⟨base.pc,base.nregs,base.nsym,base.regs,base.nframes,base.frames,base.cu,base.stack,base.heap,
      base.input,⟨base.rodata.vaddr,base.rodata.size,fun _ _ h _ => literal_read c.bytes h⟩,
      base.next,base.ext⟩

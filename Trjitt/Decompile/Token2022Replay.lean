@@ -43,9 +43,7 @@ private def replayCase {elf : ByteArray} (c : Cert elf) (br : Branch)
   unless spec == br.expected b do throw (IO.userError s!"unexpected result {repr spec}")
   let .halt .ok out := run c b (br.sys c.prog) (Int64.ofNat br.budget) br.steps
     | throw (IO.userError s!"unexpected machine fault for {repr spec}")
-  let metered := match br with
-    | .withFee => 0 ≤ out.cu
-    | _ => out.cu == 0
+  let metered := out.cu.toInt == (br.budget : Int) - br.used b
   unless out.getReg 0 == expected && metered do
     throw (IO.userError s!"return or meter mismatch for {repr spec}")
   return out
@@ -61,7 +59,7 @@ private def replayScan {elf : ByteArray} (c : Cert elf) (n : Nat) : IO Unit := d
   let hit := encodeTlvRecord EXT_TRANSFER_FEE_AMOUNT (u64Bytes 500)
   let b := bytes ++ hit ++ hit
   let k := Scan.cost n
-  let s := scenarioVm c.image c.prog b (Int64.ofNat (k+1))
+  let s := t22Vm false c.image c.prog b (Int64.ofNat (k+1))
   let s := { ((s.setReg 2 0).setReg 7 (b.size-166).toUInt64).setReg 9 (Scan.ptr 166)
     with pc := 3681 }
   let .halt .outOfCompute t := runFuel c.prog (handler c.prog .fee) k s

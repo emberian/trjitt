@@ -51,9 +51,9 @@ def kycSeg1Conds (byPermDelegate : Bool) : List Cond :=
   (if byPermDelegate then kycPermSeg1Chrono kycMintH kycDstH kycAuthH kycIx
    else kycOwnerSeg1Chrono kycMintH kycDstH kycAuthH kycIx).reverse
 
-def kycPlanOk (byPermDelegate : Bool) : Bool :=
+def kycPlanOk (gaps : Bool) (byPermDelegate : Bool) : Bool :=
   checkPlan2
-    (mkCtx (layoutKnown true true true) kycInputSize)
+    (mkCtx gaps (layoutKnown true true true) kycInputSize)
     (· == 31775)
     (kycCu byPermDelegate)
     (kycSeg1Steps byPermDelegate)
@@ -68,16 +68,18 @@ def kycPlanOk (byPermDelegate : Bool) : Bool :=
 
 set_option maxHeartbeats 6000000 in
 set_option maxRecDepth 32768 in
-theorem kyc_perm_plan_ok : kycPlanOk true = true := by decide +kernel
+theorem kyc_perm_plan_ok (gaps : Bool) : kycPlanOk gaps true = true := by
+  cases gaps <;> decide +kernel
 
 set_option maxHeartbeats 6000000 in
 set_option maxRecDepth 32768 in
-theorem kyc_owner_plan_ok : kycPlanOk false = true := by decide +kernel
+theorem kyc_owner_plan_ok (gaps : Bool) : kycPlanOk gaps false = true := by
+  cases gaps <;> decide +kernel
 
-theorem kyc_plan_ok (byPermDelegate : Bool) : kycPlanOk byPermDelegate = true := by
+theorem kyc_plan_ok (gaps : Bool) (byPermDelegate : Bool) : kycPlanOk gaps byPermDelegate = true := by
   cases byPermDelegate
-  · exact kyc_owner_plan_ok
-  · exact kyc_perm_plan_ok
+  · exact kyc_owner_plan_ok gaps
+  · exact kyc_perm_plan_ok gaps
 
 #trjitt_verify_axioms kyc_perm_plan_ok
 #trjitt_verify_axioms kyc_owner_plan_ok

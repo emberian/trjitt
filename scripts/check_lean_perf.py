@@ -75,6 +75,63 @@ def extract_c_functions(c_src: str):
         yield m.group(1), c_src[start:end]
 
 
+# Lean's generated workers take SSA variables as arguments. Compare the
+# actual operands, independent of their generated numbers and module prefix.
+def worker_args(body: str, worker: str):
+    for call in re.finditer(rf"_{worker}(?:___redArg)?\(([^();]*)\);", body):
+        yield [arg.strip() for arg in call.group(1).split(",")]
+
+
+def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) -> None:
+    if name.endswith("_boxed"):
+        return
+
+    def fail(msg: str) -> None:
+        errors.append(f"C-IR {rel}:{name}: {msg}")
+
+    # The proof-side loops legitimately have two program arguments. Their
+    # executable callers must never send the same program down both paths.
+    if name.endswith(("_FusedPipeline_scanWith", "_Ir_chainAcc", "_Ir_runDomWindowHoistAccWith___redArg",
+                      "_DeadStoreAndCopyDce_runDeadDefElim", "_DeadStoreAndCopyDce_sweepLive___redArg")):
+        for worker in ("applyCertifiedScannerLoop", "scanThenWrite", "applyDomWinSitesLoop",
+                       "writeWinEdits", "deadDefSweepLoop"):
+            for args in worker_args(body, worker):
+                if args[0] == args[-1]:
+                    fail(f"{worker} shares the source and destination program")
+    if name.endswith("_DeadStoreAndCopyDce_strongLive___redArg") and "_strongReqPacked" not in body:
+        fail("liveness worklist uses the double-decoding transfer")
+    if name.endswith("_DeadStoreAndCopyDce_strongReqPacked") and "lean_alloc_ctor(" in body:
+        fail("liveness transfer boxes the decoded slot or use/def pair")
+    if name.endswith("_FusedPipeline_buildFusedCfg"):
+        for args in worker_args(body, "scanAllBlockSuccLoop"):
+            if len(set(args[-3:])) != 3:
+                fail("successor arrays share one allocation")
+    if name.endswith("_FusedPipeline_successorBuffers") and body.count("lean_mk_empty_array_with_capacity(") != 3:
+        fail("successor buffers must be independent allocations")
+    if name.endswith(("_FusedPipeline_fastOriginSet", "_FusedPipeline_fastSlotSet",
+                      "_FusedPipeline_walkForwardLoop___redArg")):
+        if "_forkTable" not in body or "lean_is_exclusive_obj(" not in body:
+            fail("forward table writes lost the ownership check")
+    if name.endswith("_FusedPipeline_fusedScanAndLowerFrameLoop___redArg") and "_ensureRunTable(" not in body:
+        fail("first register run can detach a persistent array")
+    if name.endswith("_X64Emit_Meter_make"):
+        # Mutable suffixes contain the header/calls/free flags and counters.
+        # A single shared seed can occur both within and across these calls.
+        owners = {}
+        for phase, count in (("flow", 3), ("functions", 2), ("walk", 4), ("release", 4)):
+            for args in worker_args(body, "Meter_Plan_" + phase):
+                for arg in args[-count:]:
+                    if arg in owners:
+                        fail(f"meter scratch {arg} reused by {owners[arg]} and {phase}")
+                    owners[arg] = phase
+    if name.endswith("_Meter_Plan_scratch3___redArg") and body.count("lean_mk_array(") != 3:
+        fail("meter scratch allocator must create three independent arrays")
+    if name.endswith("_Meter_checkedOwned") and "_Array_mapMUnsafe_map" in body:
+        fail("in-place header map retains the input for checking")
+    if rel.name in ("X64Emit.c", "X64PlanDefs.c") and "_Meter_checked(" in body:
+        fail("meter call bypasses the owned header scan")
+
+
 def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
     checked = 0
     for c_path in sorted((ir_root / "Trjitt").rglob("*.c")):
@@ -88,8 +145,17 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 ln = c_src.count("\n", 0, m.start()) + 1
                 errors.append(f"C-IR {rel}:{ln}: `lean_byte_array_copy_slice(..., 1)` (`exact := true` causes quadratic realloc)")
 
+        # The proof-side checked function still uses map. It must have a
+        # compiled replacement and both production call sites must use it.
+        if rel.name == "X64Meter.c" and "_Meter_checkedOwned(" not in c_src:
+            if "Meter_checked_spec" in c_src and "_Array_mapMUnsafe_map" in c_src:
+                errors.append(f"C-IR {rel}: in-place meter map still shares headers with the checker")
+
         # 2. Hot inner loops must not allocate heap closures
         for fname, body in extract_c_functions(c_src):
+            if rel.stem in {"FusedPipeline", "DeadStoreAndCopyDce", "DomWindowHoist",
+                             "X64Meter", "X64Emit", "X64PlanDefs"}:
+                audit_optimizer(rel, fname, body, errors)
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
                 if "lean_alloc_closure(" in body:
                     errors.append(f"C-IR {rel}:{fname}: unexpected `lean_alloc_closure` inside hot inner loop")

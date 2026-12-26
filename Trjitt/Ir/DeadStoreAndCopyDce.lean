@@ -577,6 +577,61 @@ open FastLiveness
   let d := pureDefDst (p.getSlot pc)
   if d.toNat < 10 && (s.get (pc + 1) &&& regBit d) == 0 then s.get (pc + 1) else fastSlotLiveReq p exitMask s pc
 
+/-- Fuse the dead-definition test with the liveness transfer. A single
+    dispatch suffices for both. Only direct calls need the high word. -/
+@[inline] private def demand (use kill out : UInt16) : UInt16 :=
+  (use ||| (out &&& ~~~kill)) &&& allRegsMask
+
+@[inline] private def defDemand (op : IrOpView) (exitMask out : UInt16) : UInt16 :=
+  let d := pureDefDst op
+  if d.toNat < 10 && (out &&& regBit d) == 0 then out
+  else
+    let (u, k) := liveSlotUseDef exitMask op
+    demand u k out
+
+open IrOpView in
+private def strongReqPacked (p : PackedIrProg) (exitMask : UInt16) (s : LVarU16Slab) (pc : Nat) : UInt16 :=
+  let (lo, hi) := p.getSlotRaw pc
+  let dst := byte2 lo
+  let src := byte3 lo
+  match byte0 lo with
+  | 0 => demand 0 allRegsMask 0
+  | 1 => defDemand (.alu64Imm (aluOpOfU8 (byte1 lo)) dst 0) exitMask (s.get (pc + 1))
+  | 2 => defDemand (.alu64Reg (aluOpOfU8 (byte1 lo)) dst src) exitMask (s.get (pc + 1))
+  | 3 => defDemand (.alu32Imm (aluOpOfU8 (byte1 lo)) dst 0) exitMask (s.get (pc + 1))
+  | 4 => defDemand (.alu32Reg (aluOpOfU8 (byte1 lo)) dst src) exitMask (s.get (pc + 1))
+  | 5 => defDemand (.endian (endianOfU8 (byte1 lo)) dst) exitMask (s.get (pc + 1))
+  | 6 => demand 0 (Ir.regBit dst) (s.get (pc + 2))
+  | 7 | 25 => demand (Ir.regBit src) (Ir.regBit dst) (s.get (pc + 1))
+  | 8 | 26 => demand (Ir.regBit dst ||| Ir.regBit src) 0 (s.get (pc + 1))
+  | 9 | 24 | 27 => demand (Ir.regBit dst) 0 (s.get (pc + 1))
+  | 10 => demand 0 0 (s.get (jumpTargetPc pc (Int16.ofUInt16 (half2 lo))))
+  | 11 | 13 => demand (Ir.regBit dst) 0 (s.get (jumpTargetPc pc (Int16.ofUInt16 (half2 lo))) ||| s.get (pc + 1))
+  | 12 | 14 => demand (Ir.regBit dst ||| Ir.regBit src) 0
+      (s.get (jumpTargetPc pc (Int16.ofUInt16 (half2 lo))) ||| s.get (pc + 1))
+  | 15 => demand calleeSavedMask 0 (s.get (word0 hi).toNat)
+  | 18 => demand exitMask allRegsMask 0
+  | 19 => demand 0 0 (s.get (pc + 1))
+  | 20 => demand (Ir.regBit 10) (Ir.regBit 10) (s.get (pc + 1))
+  | 21 => demand (Ir.regBit 10) (Ir.regBit dst) (s.get (pc + 1))
+  | 22 => demand (Ir.regBit 10 ||| Ir.regBit dst) 0 (s.get (pc + 1))
+  | 23 => demand (Ir.regBit 10) 0 (s.get (pc + 1))
+  | _ => demand allRegsMask 0 allRegsMask
+
+@[csimp] private theorem strongReq_eq_packed : strongReq = strongReqPacked := by
+  funext p m s pc
+  unfold strongReq fastSlotLiveReq strongReqPacked PackedIrProg.getSlot
+  cases p.getSlotRaw pc with
+  | mk lo hi =>
+    dsimp only
+    unfold IrOpView.decodeSlot
+    generalize IrOpView.byte0 lo = tag
+    split <;> try rfl
+    simp [pureDefDst, liveSlotUseDef]
+    decide
+
+#trjitt_verify_axioms strongReq_eq_packed
+
 private theorem get_mask (s : LVarU16Slab) (v : Nat) : s.get v &&& lvarMask11 = s.get v := by
   unfold LVarU16Slab.get
   split
@@ -742,11 +797,54 @@ private def deadDefSweepLoop (orig : PackedIrProg) (live : ByteArray) :
       else prog
     deadDefSweepLoop orig live rem (pc + 1) prog'
 
+/-- The liveness solution is fixed. The only other input to a decision is the
+    current slot, which no earlier iteration has touched. -/
+private def sweepOwned (live : ByteArray) : Nat → Nat → PackedIrProg → PackedIrProg
+  | 0, _, acc => acc
+  | rem + 1, pc, acc =>
+    let d := pureDefDst (acc.getSlot pc)
+    let next := if d.toNat < 10 && (getSlotLive live acc.numSlots (pc + 1) &&& regBit d) == 0 then
+                  acc.setSlot pc (.nop 1)
+                else acc
+    sweepOwned live rem (pc + 1) next
+
+private theorem sweepOwned_eq (orig : PackedIrProg) (live : ByteArray) (rem pc : Nat)
+    (acc : PackedIrProg) (hn : acc.numSlots = orig.numSlots)
+    (ht : ∀ q, pc ≤ q → acc.getSlot q = orig.getSlot q) :
+    deadDefSweepLoop orig live rem pc acc = sweepOwned live rem pc acc := by
+  induction rem generalizing pc acc with
+  | zero => rfl
+  | succ rem ih =>
+    rw [deadDefSweepLoop, sweepOwned]
+    dsimp only
+    rw [ht pc (Nat.le_refl _), hn]
+    apply ih
+    · split
+      · rw [PackedIrProg.setSlot_numSlots, hn]
+      · exact hn
+    · intro q hq
+      split
+      · rw [PackedIrProg.getSlot_setSlot_ne _ _ _ _ (by omega)]
+        exact ht q (by omega)
+      · exact ht q (by omega)
+
+private def sweepDefs (p : PackedIrProg) (live : ByteArray) :=
+  deadDefSweepLoop p live p.numSlots 0 p
+
+private def sweepDefsOwned (p : PackedIrProg) (live : ByteArray) :=
+  sweepOwned live p.numSlots 0 p
+
+@[csimp] private theorem sweepDefs_eq_owned : sweepDefs = sweepDefsOwned := by
+  funext p live
+  exact sweepOwned_eq p live p.numSlots 0 p rfl (fun _ _ => rfl)
+
+#trjitt_verify_axioms sweepDefs_eq_owned
+
 def runDeadDefElim (p : PackedIrProg) : PackedIrProg :=
   if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 31 then
     let fl := scanProgFlags p
     if fl.hasMacroOp then p
-    else deadDefSweepLoop p (strongLive p fl (dependencies p) rfl h.2).2 p.numSlots 0 p
+    else sweepDefs p (strongLive p fl (dependencies p) rfl h.2).2
   else p
 
 /-- In a program where no edge brings news from below, the sweep reads the solution of one pass from the end. For the kernel. -/
@@ -835,7 +933,7 @@ theorem deadDef_structure (p : PackedIrProg) :
   let q := runDeadDefElim p
   have slots (i : Nat) : q.getSlot i = p.getSlot i ∨
       (q.getSlot i = .nop 1 ∧ (pureDefDst (p.getSlot i)).toNat < 10) := by
-    unfold q runDeadDefElim
+    unfold q runDeadDefElim sweepDefs
     split
     · rename_i h
       dsimp only
@@ -883,7 +981,7 @@ theorem deadDef_structure (p : PackedIrProg) :
 theorem runDeadDefElim_pure (p : PackedIrProg) (i : Nat) :
     (runDeadDefElim p).getSlot i = p.getSlot i ∨
       ((runDeadDefElim p).getSlot i = .nop 1 ∧ (pureDefDst (p.getSlot i)).toNat < 10) := by
-  unfold runDeadDefElim
+  unfold runDeadDefElim sweepDefs
   split
   · rename_i h
     dsimp only
@@ -911,7 +1009,7 @@ theorem runDeadDefElim_slot (p : PackedIrProg) (i : Nat) :
 /-- The program without its dead definitions, and what is live in it. -/
 def sweepLive (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds) (hg : g = dependencies p) (hn : p.numSlots < 2 ^ 31) : PackedIrProg × UInt16 × ByteArray :=
   let lv := strongLive p fl g hg hn
-  (deadDefSweepLoop p lv.2 p.numSlots 0 p, lv)
+  (sweepDefs p lv.2, lv)
 
 theorem sweepLive_prog {p : PackedIrProg} {fl : ProgFlags} {g : CsrPreds} (hg : g = dependencies p) (hf : fl = scanProgFlags p)
     (hs : p.slots.size = 16 * p.numSlots) (hn : p.numSlots < 2 ^ 31) (hm : fl.hasMacroOp = false) :
@@ -1082,7 +1180,7 @@ def deadDefElimPass : VerifiedPackedPass packedSemantics.runFuel where
   entryPc_eq := fun p => (runDeadDefElim_hdr p).entryPc_eq
   wf         := fun p hwf => (runDeadDefElim_hdr p).wf hwf
   sound      := fun p sys hsys fuel vm hentry => by
-    unfold runDeadDefElim
+    unfold runDeadDefElim sweepDefs
     by_cases hsz : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 31
     · rw [dite_eq_left hsz]
       dsimp only

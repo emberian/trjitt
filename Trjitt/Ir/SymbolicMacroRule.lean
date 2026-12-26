@@ -765,6 +765,75 @@ def applyCertifiedScannerLoop (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : U
         applyCertifiedScannerLoop p1 fl exitMask live scanAt fuel (pc + 1)
           (winScanStep p1 pc winSt) (by rw [hWinSt]; rfl) p2
 
+/-- A scanner may inspect any part of its original input. Keep just its
+    successful decisions until that input and the scanner closure are dead. -/
+private structure ScanEdit where
+  pc : Nat
+  op : IrOpView
+  span : Nat
+  clear : Bool
+
+@[inline] private def ScanEdit.write (entry : Nat) (p : PackedIrProg) (e : ScanEdit) : PackedIrProg :=
+  let q := p.setSlot e.pc e.op
+  if e.clear then
+    { q with leaders := clearLeadersSpan entry q.leaders e.pc (e.span - 1) }
+  else q
+
+private def collectScanEdits (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+    (scan : CertifiedScanner p fl m live) :
+    (fuel pc : Nat) → (st : (WinExpect × WinExpect) × (WinExpect × WinExpect)) →
+    st = winScanState p pc → Array ScanEdit → Array ScanEdit
+  | 0, _, _, _, edits => edits
+  | fuel + 1, pc, st, hs, edits =>
+    if pc ≥ p.numSlots then edits
+    else
+      match scan pc st.1 (by rw [hs]; rfl) with
+      | some r =>
+        collectScanEdits p fl m live scan fuel (pc + r.span)
+          (winScanAdvance p r.span pc st) (by rw [hs, winScanAdvance_eq])
+          (edits.push ⟨pc, r.op2, r.span, r.clrInteriorLeaders⟩)
+      | none =>
+        collectScanEdits p fl m live scan fuel (pc + 1)
+          (winScanStep p pc st) (by rw [hs]; rfl) edits
+
+private theorem collectScanEdits_eq (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+    (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (st : (WinExpect × WinExpect) × (WinExpect × WinExpect))
+    (hs : st = winScanState p pc) (edits : Array ScanEdit) (acc : PackedIrProg) :
+    (collectScanEdits p fl m live scan fuel pc st hs edits).foldl (ScanEdit.write p.entryPc) acc =
+      applyCertifiedScannerLoop p fl m live scan fuel pc st hs (edits.foldl (ScanEdit.write p.entryPc) acc) := by
+  induction fuel generalizing pc st edits with
+  | zero => rfl
+  | succ fuel ih =>
+    rw [collectScanEdits, applyCertifiedScannerLoop]
+    split
+    · rfl
+    · cases scan pc st.1 (by rw [hs]; rfl) with
+      | none => exact ih _ _ _ _
+      | some r =>
+        dsimp only
+        rw [ih, Array.foldl_push]
+        rfl
+
+/-- Project the entry before the fold. A late projection would keep the
+    original program alive while its slots and leaders are being updated. -/
+@[noinline] private def scanInput (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+    (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (st : (WinExpect × WinExpect) × (WinExpect × WinExpect))
+    (hs : st = winScanState p pc) : Nat × Array ScanEdit :=
+  (p.entryPc, collectScanEdits p fl m live scan fuel pc st hs #[])
+
+@[inline] private def scanThenWrite (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+    (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (st : (WinExpect × WinExpect) × (WinExpect × WinExpect))
+    (hs : st = winScanState p pc) (acc : PackedIrProg) : PackedIrProg :=
+  let (entry, edits) := scanInput p fl m live scan fuel pc st hs
+  edits.foldl (ScanEdit.write entry) acc
+
+@[csimp] theorem applyCertifiedScannerLoop_eq_scanThenWrite :
+    @applyCertifiedScannerLoop = @scanThenWrite := by
+  funext p fl m live scan fuel pc st hs acc
+  exact (collectScanEdits_eq p fl m live scan fuel pc st hs #[] acc).symm
+
+#trjitt_verify_axioms applyCertifiedScannerLoop_eq_scanThenWrite
+
 private structure ScannerLoopInv (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (curPc : Nat) (p2 : PackedIrProg) : Prop where
   hdr          : MacroHeaderEq p2 p1 fl.hasCallReg
@@ -2318,7 +2387,7 @@ def mkCertFusedCmpBranch {p1 : PackedIrProg} {fl : ProgFlags} {exitMask : UInt16
       · intro r hr; split
         · exact vmState_getReg_setReg_ne { s2.vm with cu := s2.vm.cu - 1 } dst r v hr
         · rfl
-      · intro hw; rw [if_pos hw]
+      · intro hw; rw [ite_eq_left hw]
         exact getElem_bang_set_bang_self s2.vm.regs dst.toNat v (by have := hR.wf2; unfold RegsWf at this; omega)
       rw [stepPackedIr_p2_at hhdr hR hcu (hpc.symm ▸ hpc1Lt) (hpc.symm ▸ hcold) (hpc.symm ▸ hget2)]
       have hv2' : (if is32 then evalAlu32 p1.version aop isImm ({ s2.vm with cu := s2.vm.cu - 1 }.getReg dst)

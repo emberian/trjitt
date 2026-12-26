@@ -477,6 +477,12 @@ def collect (cost : Array Nat) (ends : Array (End × Nat)) (n m zr : Nat) (zs : 
     collect cost ends n m zr zs up d free test calls run fn size k (i + 1)
       (out.push { phi := a, charge := charge, test := test[i]!, sure := ends[i]!.2, run := run[i]!, out := size[f]!, leaf := !calls[f]! })
 
+/-- Separate seed arguments keep the allocator calls distinct even when all
+    three initial values agree at the call site. These arrays are mutated
+    independently. Inlining would let common subexpression elimination share them. -/
+@[noinline] private def scratch3 {α β γ : Type} (n : Nat) (a : α) (b : β) (c : γ) :=
+  (Array.replicate n a, Array.replicate n b, Array.replicate n c)
+
 end Plan
 
 /-- A plan, from how the blocks end. Nothing is proved about it, so nothing should ever unfold it. -/
@@ -488,17 +494,18 @@ end Plan
   let pos := Nat.fold n (fun k _ pos => pos.set! order[k]! k) (Array.replicate (n + 1) n)
   let ⟨cost, entry, kind, fst, snd, into⟩ := facts hs callee idx n ends n 0 (Array.mkEmpty n) (Array.mkEmpty n) (Array.mkEmpty n) (Array.mkEmpty n)
     (Array.mkEmpty n) (Array.mkEmpty n)
-  let (header, depth, up) := flow n pos fst snd n 0 (Array.replicate n false) (Array.replicate (n + 1) 0) (Array.range n)
+  let (header, calls, free) := scratch3 n false false false
+  let (header, depth, up) := flow n pos fst snd n 0 header (Array.replicate (n + 1) 0) (Array.range n)
   let fn := Partition.flatten n 0 up
-  let (calls, size) := functions cost kind fn n 0 (Array.replicate n false) (Array.replicate n 0)
+  let (calls, size) := functions cost kind fn n 0 calls (Array.replicate n 0)
   let test := looksFirst entry kind fn size calls n 0 header
-  let (test, run, weight) := walk n cost entry kind fst snd into order pos fn size depth n 0 0 test (Array.replicate n 0) (Array.replicate n 0)
-    (Array.replicate n 0)
+  let (run, est, weight) := scratch3 n (0 : Nat) (0 : Nat) (0 : Nat)
+  let (test, run, weight) := walk n cost entry kind fst snd into order pos fn size depth n 0 0 test run est weight
   let z := 2 * n
   let m := z + 1
   let up := straighten m m 0 (ties (blockAt idx n ir.entryPc) n entry kind fst snd n 0 (Array.replicate m m))
-  let (up, d, free) := release cost n m (heaviest weight n) n 0 up (Array.replicate m 0) (Array.replicate m 0) (Array.replicate m 0)
-    (Array.replicate n false)
+  let (d, lo, hi) := scratch3 m (0 : Int) (0 : Int) (0 : Int)
+  let (up, d, free) := release cost n m (heaviest weight n) n 0 up d lo hi free
   collect cost ends n m (top up m 64 z) (off up d m 64 z 0) up d free test calls run fn size n 0 (Array.mkEmpty n)
 
 /-- No constant is further from 0 than this. -/
@@ -553,5 +560,20 @@ def checked (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → 
   let ends := hs.map (scanOf ir)
   let ms := make ir hs callee ends
   if check ir hs callee ends ms then ms else plain ir hs
+
+/-- The checker still needs the headers. Build the end facts directly in
+    their own array instead of letting the in-place map first copy every header. -/
+private def checkedOwned (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) : Array At :=
+  let ends := hs.foldl (fun acc h => acc.push (scanOf ir h)) (Array.mkEmpty hs.size)
+  let ms := make ir hs callee ends
+  if check ir hs callee ends ms then ms else plain ir hs
+
+@[csimp] theorem checked_eq_owned : checked = checkedOwned := by
+  funext ir hs callee
+  unfold checked checkedOwned
+  rw [Array.map_eq_foldl]
+  rfl
+
+#trjitt_verify_axioms checked_eq_owned
 
 end Trjitt.Backend.X64Emit.Meter

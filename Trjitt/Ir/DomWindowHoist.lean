@@ -1016,56 +1016,112 @@ private def winReindexWrite {p : PackedIrProg} (acc : WinReindexAcc p)
           · rw [PackedIrProg.getSlot_setSlot_ne acc.prog pc q op2 (Ne.symm he)]
             exact acc.rel.slotRel q } }
 
+/-- The plan can revisit a PC. Decide against the original slot on every
+    visit and replay successful edits in order, including repeated writes. -/
+private structure WinEdit (p : PackedIrProg) where
+  pc : Nat
+  op : IrOpView
+  fits : 16 * pc + 16 ≤ p.slots.size
+  wf : op.WellFormed
+  valid : WinReindexSlotRel op (p.getSlot pc)
+
+@[inline] private def WinEdit.write {p : PackedIrProg} (acc : WinReindexAcc p)
+    (e : WinEdit p) : WinReindexAcc p :=
+  winReindexWrite acc e.pc e.op e.fits e.wf e.valid
+
+private def winEditAt (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots)
+    (plan : DomWinPlan) (k : Nat) : Option (WinEdit p) :=
+  let pc := plan.sitePcs[k]!.toNat
+  let sid := plan.siteSegs[k]!.toNat
+  if hpc : pc < p.numSlots then
+    if sid < plan.segMinOff.size && sid < plan.segGroup.size then
+      let gid := plan.segGroup[sid]!.toNat
+      let tag := if gid < plan.groupWs.size then plan.groupWs.get! gid else 0
+      let ws' : UInt8 := if tag == 2 then 1 else 0
+      have hws : ws'.toNat < 2 := by dsimp only [ws']; split <;> decide
+      let minOffI := plan.segMinOff[sid]!.toInt
+      have hslot : 16 * pc + 16 ≤ p.slots.size := by rw [hsz]; omega
+      match hop : p.getSlot pc with
+      | .fastWinLoad ws1 w dst base origOff delta1 =>
+        let dInt := origOff.toInt - minOffI
+        if 0 ≤ dInt && dInt < 65536 then
+          let delta' := dInt.toNat.toUInt16
+          if ws' != ws1 || delta' != delta1 then
+            some ⟨pc, (.fastWinLoad ws' w dst base origOff delta'), hslot, hws,
+              (Or.inr (Or.inl ⟨ws', ws1, w, dst, base, origOff, delta', delta1, hws, hop, rfl⟩))⟩
+          else none
+        else none
+      | .fastWinStoreReg ws1 w base src origOff delta1 =>
+        let dInt := origOff.toInt - minOffI
+        if 0 ≤ dInt && dInt < 65536 then
+          let delta' := dInt.toNat.toUInt16
+          if ws' != ws1 || delta' != delta1 then
+            some ⟨pc, (.fastWinStoreReg ws' w base src origOff delta'), hslot, hws,
+              (Or.inr (Or.inr (Or.inl ⟨ws', ws1, w, base, src, origOff, delta', delta1, hws, hop, rfl⟩)))⟩
+          else none
+        else none
+      | .fastWinStoreImm ws1 w base origOff delta1 imm =>
+        let dInt := origOff.toInt - minOffI
+        if 0 ≤ dInt && dInt < 65536 then
+          let delta' := dInt.toNat.toUInt16
+          if ws' != ws1 || delta' != delta1 then
+            some ⟨pc, (.fastWinStoreImm ws' w base origOff delta' imm), hslot, hws,
+              (Or.inr (Or.inr (Or.inr ⟨ws', ws1, w, base, origOff, delta', delta1, imm, hws, hop, rfl⟩)))⟩
+          else none
+        else none
+      | _ => none
+    else none
+  else none
+
 private def applyDomWinSitesLoop (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots)
     (plan : DomWinPlan) :
     Nat → Nat → WinReindexAcc p → WinReindexAcc p
   | 0, _, acc => acc
   | rem + 1, k, acc =>
     if k < plan.sitePcs.size && k < plan.siteSegs.size then
-      let pc := plan.sitePcs[k]!.toNat
-      let sid := plan.siteSegs[k]!.toNat
-      let acc' :=
-        if hpc : pc < p.numSlots then
-          if sid < plan.segMinOff.size && sid < plan.segGroup.size then
-            let gid := plan.segGroup[sid]!.toNat
-            let tag := if gid < plan.groupWs.size then plan.groupWs.get! gid else 0
-            let ws' : UInt8 := if tag == 2 then 1 else 0
-            have hws : ws'.toNat < 2 := by dsimp only [ws']; split <;> decide
-            let minOffI := plan.segMinOff[sid]!.toInt
-            have hslot : 16 * pc + 16 ≤ p.slots.size := by rw [hsz]; omega
-            match hop : p.getSlot pc with
-            | .fastWinLoad ws1 w dst base origOff delta1 =>
-              let dInt := origOff.toInt - minOffI
-              if 0 ≤ dInt && dInt < 65536 then
-                let delta' := dInt.toNat.toUInt16
-                if ws' != ws1 || delta' != delta1 then
-                  winReindexWrite acc pc (.fastWinLoad ws' w dst base origOff delta') hslot hws
-                    (Or.inr (Or.inl ⟨ws', ws1, w, dst, base, origOff, delta', delta1, hws, hop, rfl⟩))
-                else acc
-              else acc
-            | .fastWinStoreReg ws1 w base src origOff delta1 =>
-              let dInt := origOff.toInt - minOffI
-              if 0 ≤ dInt && dInt < 65536 then
-                let delta' := dInt.toNat.toUInt16
-                if ws' != ws1 || delta' != delta1 then
-                  winReindexWrite acc pc (.fastWinStoreReg ws' w base src origOff delta') hslot hws
-                    (Or.inr (Or.inr (Or.inl ⟨ws', ws1, w, base, src, origOff, delta', delta1, hws, hop, rfl⟩)))
-                else acc
-              else acc
-            | .fastWinStoreImm ws1 w base origOff delta1 imm =>
-              let dInt := origOff.toInt - minOffI
-              if 0 ≤ dInt && dInt < 65536 then
-                let delta' := dInt.toNat.toUInt16
-                if ws' != ws1 || delta' != delta1 then
-                  winReindexWrite acc pc (.fastWinStoreImm ws' w base origOff delta' imm) hslot hws
-                    (Or.inr (Or.inr (Or.inr ⟨ws', ws1, w, base, origOff, delta', delta1, imm, hws, hop, rfl⟩)))
-                else acc
-              else acc
-            | _ => acc
-          else acc
-        else acc
-      applyDomWinSitesLoop p hsz plan rem (k + 1) acc'
+      let next := match winEditAt p hsz plan k with
+        | some e => e.write acc
+        | none => acc
+      applyDomWinSitesLoop p hsz plan rem (k + 1) next
     else acc
+
+private def collectWinEdits (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots)
+    (plan : DomWinPlan) : Nat → Nat → Array (WinEdit p) → Array (WinEdit p)
+  | 0, _, edits => edits
+  | rem + 1, k, edits =>
+    if k < plan.sitePcs.size && k < plan.siteSegs.size then
+      let next := match winEditAt p hsz plan k with
+        | some e => edits.push e
+        | none => edits
+      collectWinEdits p hsz plan rem (k + 1) next
+    else edits
+
+private theorem collectWinEdits_eq (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots)
+    (plan : DomWinPlan) (rem k : Nat) (edits : Array (WinEdit p)) (acc : WinReindexAcc p) :
+    (collectWinEdits p hsz plan rem k edits).foldl WinEdit.write acc =
+      applyDomWinSitesLoop p hsz plan rem k (edits.foldl WinEdit.write acc) := by
+  induction rem generalizing k edits with
+  | zero => rfl
+  | succ rem ih =>
+    rw [applyDomWinSitesLoop, collectWinEdits]
+    split
+    · dsimp only
+      rw [ih]
+      cases winEditAt p hsz plan k with
+      | none => rfl
+      | some e => simp only [Array.foldl_push]
+    · rfl
+
+@[inline] private def writeWinEdits (p : PackedIrProg) (hsz : p.slots.size = 16 * p.numSlots)
+    (plan : DomWinPlan) (rem k : Nat) (acc : WinReindexAcc p) : WinReindexAcc p :=
+  (collectWinEdits p hsz plan rem k #[]).foldl WinEdit.write acc
+
+@[csimp] private theorem applyDomWinSitesLoop_eq_write :
+    @applyDomWinSitesLoop = @writeWinEdits := by
+  funext p hsz plan rem k acc
+  exact (collectWinEdits_eq p hsz plan rem k #[] acc).symm
+
+#trjitt_verify_axioms applyDomWinSitesLoop_eq_write
 
 private def runDomWindowHoistAccWith (p : PackedIrProg) (cfg : CfgSummary) (flow : ExactFlow)
     (hsz : p.slots.size = 16 * p.numSlots) : WinReindexAcc p :=

@@ -2505,6 +2505,34 @@ def fastCopyPropSpec : HeaderRpoSpec where
 
 /-! ### 3.2 Pass 2: Active-Masked 92-Byte Affine-Origin Propagation (`fastAffineOriginsSpec`) -/
 
+/-- A predecessor's exit facts may be read by several successors. Keep
+    exclusive tables in place, materialize the shared all-zero seed only on
+    first insertion, and fork a live predecessor snapshot only on mutation.
+    The pointer test accelerates equality with the static zero table. -/
+@[noinline] private def forkTable (t zero : ByteArray) (_hz : zeroByteArray zero.size = zero) : ByteArray :=
+  letI : Decidable (t = zero) := withPtrEqDecEq withPtrEq (fun _ _ _ _ => rfl) t zero
+    (fun _ => ByteArray.decEq t zero)
+  if t = zero then zeroByteArray t.size else t.extract 0 t.size
+
+private theorem forkTable_eq (t zero : ByteArray) (hz : zeroByteArray zero.size = zero) :
+    forkTable t zero hz = t := by
+  unfold forkTable
+  split
+  · subst t; exact hz
+  · exact ByteArray.extract_zero_size
+
+private def writableTable (t zero : ByteArray) (_hz : zeroByteArray zero.size = zero) : ByteArray := t
+
+@[inline] private def prepareTable (t zero : ByteArray) (hz : zeroByteArray zero.size = zero) : ByteArray :=
+  withIsExclusive t (fun own => if own then t else forkTable t zero hz)
+    (by simp only [forkTable_eq, ite_self])
+
+@[csimp] private theorem writableTable_eq : writableTable = prepareTable := by
+  funext t zero hz
+  simp only [writableTable, prepareTable, withIsExclusive, forkTable_eq, ite_self]
+
+#trjitt_verify_axioms writableTable_eq
+
 /-- 92-byte C-slab: 11 × `UInt64` entries at bytes `0..87` + `UInt32` active mask at byte `88`. -/
 abbrev FastOriginTable := ByteArray
 
@@ -2622,7 +2650,7 @@ private theorem fastOriginWord_empty (r : Nat) : fastOriginWord emptyFastOrigin 
     let m' := if w == 0 then m &&& ~~~fMaskBit32 r else m ||| fMaskBit32 r
     if m' == 0 then emptyFastOrigin
     else
-      let t1 := baWriteU64LE t (8 * r) w
+      let t1 := baWriteU64LE (writableTable t emptyFastOrigin (by simp [emptyFastOrigin])) (8 * r) w
       baWriteU32LE t1 88 m'
   else t
 
@@ -2656,7 +2684,7 @@ private theorem fastOriginSet_zero_spec (p : PackedIrProg) (t : FastOriginTable)
     fastOriginValid (fastOriginWord t' k) = false ∧
     ∀ j < 11, j ≠ k → fastOriginValid (fastOriginWord t' j) = true → fastOriginWord t' j = fastOriginWord t j := by
   have hsz : 92 ≤ t.size := hh.1.1
-  unfold fastOriginSet
+  unfold fastOriginSet writableTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, beq_self_eq_true]
   by_cases hm0 : (baReadU32LE t 88 &&& ~~~fMaskBit32 k == 0) = true
   · simp only [hm0, ↓reduceIte]
@@ -2699,7 +2727,7 @@ private theorem fastOriginSet_valid_holds (p : PackedIrProg) (t : FastOriginTabl
     apply beq_false_of_ne; intro h0
     have hbit := fMaskBit32_set_self (baReadU32LE t 88) k (by omega)
     rw [h0] at hbit; simp at hbit
-  unfold fastOriginSet
+  unfold fastOriginSet writableTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, hwne, Bool.false_eq_true, hmNe0]
   have hsz1 : 92 ≤ (baWriteU64LE t (8 * k) w).size := by rw [baWriteU64LE_size]; exact hsz
   have hsz2 : 92 ≤ (baWriteU32LE (baWriteU64LE t (8 * k) w) 88 (baReadU32LE t 88 ||| fMaskBit32 k)).size := by
@@ -3485,7 +3513,7 @@ private theorem fastSlotWord_empty (i : Nat) : fastSlotWord emptyFastSlot i = 0 
     let m' := if w == 0 then m &&& ~~~fMaskBit32 idx else m ||| fMaskBit32 idx
     if m' == 0 then emptyFastSlot
     else
-      let t1 := baWriteU32LE t (4 * idx) w
+      let t1 := baWriteU32LE (writableTable t emptyFastSlot (by simp [emptyFastSlot])) (4 * idx) w
       baWriteU32LE t1 64 m'
   else t
 
@@ -3547,7 +3575,7 @@ private theorem fastSlotSet_zero_spec (P : PackedIrProg → VmState → Int16 �
     fastSlotValid (fastSlotWord t' k) = false ∧
     ∀ j < 16, j ≠ k → fastSlotValid (fastSlotWord t' j) = true → fastSlotWord t' j = fastSlotWord t j := by
   have hsz : 68 ≤ t.size := hh.1.1
-  unfold fastSlotSet
+  unfold fastSlotSet writableTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, beq_self_eq_true]
   by_cases hm0 : (baReadU32LE t 64 &&& ~~~fMaskBit32 k == 0) = true
   · simp only [hm0, ↓reduceIte]
@@ -3590,7 +3618,7 @@ private theorem fastSlotSet_valid_holds (P : PackedIrProg → VmState → Int16 
     apply beq_false_of_ne; intro h0
     have hbit := fMaskBit32_set_self (baReadU32LE t 64) k (by omega)
     rw [h0] at hbit; simp at hbit
-  unfold fastSlotSet
+  unfold fastSlotSet writableTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, hwne, Bool.false_eq_true, hmNe0]
   have hsz1 : 68 ≤ (baWriteU32LE t (4 * k) w).size := by rw [baWriteU32LE_size]; exact hsz
   have hsz2 : 68 ≤ (baWriteU32LE (baWriteU32LE t (4 * k) w) 64 (baReadU32LE t 64 ||| fMaskBit32 k)).size := by
@@ -4942,6 +4970,12 @@ private def computeRpoOrderFused (numBlocks : Nat) (entryBlk : UInt32)
     else (vis0, post0, stack0)
   rpoAllRootsLoop numBlocks dfsFuel succ0 succ1 calleeBlk numBlocks 0 vis1 post1 stack1
 
+/-- Each column is filled once in block order. Separate capacity parameters
+    keep the compiler from sharing one empty allocation across three pushes. -/
+@[noinline] private def successorBuffers (fallthrough branch callee : Nat) :
+    Array UInt32 × Array UInt32 × Array UInt32 :=
+  (Array.mkEmpty fallthrough, Array.mkEmpty branch, Array.mkEmpty callee)
+
 private def scanAllBlockSuccLoop (p : PackedIrProg) (starts ends : Array UInt32) (p2b : ByteArray) :
     Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 →
     Array UInt32 × Array UInt32 × Array UInt32
@@ -4950,7 +4984,7 @@ private def scanAllBlockSuccLoop (p : PackedIrProg) (starts ends : Array UInt32)
     let sp := starts[b]!.toNat
     let ep := ends[b]!.toNat
     let (s0, s1, cb) := scanBlockSuccFast p p2b (ep - sp) sp ep
-    scanAllBlockSuccLoop p starts ends p2b rem (b + 1) (s0Arr.set! b s0) (s1Arr.set! b s1) (cbArr.set! b cb)
+    scanAllBlockSuccLoop p starts ends p2b rem (b + 1) (s0Arr.push s0) (s1Arr.push s1) (cbArr.push cb)
 
 /-- Single-CFG builder shared across the entire fused optimizer.
     Shares `partitionBlocksLoop` definitionally with `buildCfgSummary`, so `blocks_wf` and
@@ -4963,9 +4997,8 @@ private def buildFusedCfg (p : PackedIrProg) : CfgSummary :=
   let entryBlk : UInt32 :=
     let off := 4 * p.entryPc
     if off + 4 ≤ p2b.size then baReadU32LE p2b off else noBlockId
-  let (succ0, succ1, calleeBlk) :=
-    scanAllBlockSuccLoop p starts ends p2b numBlocks 0
-      (Array.replicate numBlocks noBlockId) (Array.replicate numBlocks noBlockId) (Array.replicate numBlocks noBlockId)
+  let (s0, s1, cb) := successorBuffers numBlocks numBlocks numBlocks
+  let (succ0, succ1, calleeBlk) := scanAllBlockSuccLoop p starts ends p2b numBlocks 0 s0 s1 cb
   let rpoOrder := computeRpoOrderFused numBlocks entryBlk succ0 succ1 calleeBlk
   { numBlocks        := numBlocks
     blockStart       := starts
@@ -5430,6 +5463,11 @@ private structure FusedWinRun where
 
 @[inline] private def noFusedRunId : UInt32 := 0xFFFFFFFF
 
+/-- A closed replicated array is persistent. Allocate on demand with a
+    runtime length so the first recorded run owns all eleven entries. -/
+@[noinline] private def ensureRunTable (runs : Array UInt32) (n : Nat) : Array UInt32 :=
+  if runs.size == n then runs else Array.replicate n noFusedRunId
+
 @[inline] private def fusedWinOpDefMask (op : IrOpView) : UInt16 :=
   match op with
   | .alu64Imm _ dst _ | .alu64Reg _ dst _ | .alu32Imm _ dst _ | .alu32Reg _ dst _
@@ -5500,7 +5538,7 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
         -- When `enableStackFrameGaps = true` (legacy gapped `v0`), region 2 (`roTbl[2]`/`wrTbl[2]`) has
         -- `eff_len = 0`, so `r10` accesses stay raw `.ldx`/`.stx` rather than missing to `coldDeopt`.
         else if (if prot then false else if base == 10 then !acc.prog.cfg.enableStackFrameGaps else decide (base < 10)) then
-          let regRun := if regRun.size == 11 then regRun else Array.replicate 11 noFusedRunId
+          let regRun := ensureRunTable regRun 11
           let curRid := regRun[base.toNat]!
           let offI := (fusedOff lo).toInt
           let endI := offI + ((fusedW lo).bytes.toNat : Int)

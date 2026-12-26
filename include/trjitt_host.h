@@ -124,7 +124,8 @@ typedef struct TrjittHostConfig {
  * `f = stack_frame_size` and `d = (max_call_depth - 1) * f` (twice that with frame gaps, 0 for a
  * program without internal calls):
  *     0x200000000 + f <= regs[10]   and   regs[10] + d <= 0x200000000 + stack_len,
- * and `stack_wptr == stack_ptr` (or `stack_wlen == 0`). Frame-relative stores write through
+ * and `stack_wptr == stack_ptr` (or `stack_wlen == 0`). With frame gaps the buffer holds the gaps too; the reference
+ * (`TRJITT_HOST_FLAG_EXEC_SEMANTICS`) leaves them out: its frame `k` begins at `k * stack_frame_size`. Frame-relative stores write through
  * `stack_ptr` anywhere in those frames, also past `stack_wlen`. The defaults (64 frames
  * of 4096 bytes, `regs[10] = 0x200001000`) need a 262144-byte stack; to run on less, lower
  * `max_call_depth`. A host that calls `trjitt_host_fn_ptr` directly must check this itself.
@@ -770,6 +771,66 @@ int trjitt_fast_prefix_export_patches(const TrjittFastPrefix *fp,
                                       uint32_t *out_n_mem_patches,
                                       const uint8_t **out_const_pool,
                                       uint64_t *out_const_pool_len);
+
+/* One prefix, a tree of recorded paths, and native code for the rest (`sim/pool_fission_slotspec_tree.c`;
+ * `Trjitt/Decompile/SlotSpecFissionBridge.lean` proves the plan, the C is tested against `Sbpf.runFuel`).
+ *
+ * A tree belongs to one program and one kind of call: the region table and every byte the masks do not mark are the
+ * template's. What these fix is the prefix of `trjitt_slot_prog_fast_prefix`; it is applied once, as patches. From there the
+ * tree compares words of the call and ends in a leaf, which stores what the path stores, or at a place nobody recorded; then
+ * the native code of `trjitt_fast_prefix_compile_resume` runs from the state the call is in, and nothing of the prefix is
+ * done twice.
+ *
+ * Paths come from calls (`trjitt_hybrid_record`). A path may use every instruction of sBPF v0 to v3, internal and indirect
+ * calls, the memory system calls, and with `TRJITT_SLOT_SPEC_SKIP_SYSCALLS` the getters of the sysvars in the
+ * specialization's table and `sol_log_` of a message in the read-only data: the leaf has the host's own handler make that call, with
+ * the units that are left there. An invocation, any other log, an address derivation or a fault on the way makes it a place
+ * for the native code. */
+typedef struct TrjittHybridTree TrjittHybridTree;
+
+typedef enum TrjittHybridRoute {
+    TRJITT_HYBRID_LEAF     = 0, /* the prefix, then a recorded path */
+    TRJITT_HYBRID_HANDOVER = 1, /* the prefix, then native code from `prefix.resume_pc` */
+    TRJITT_HYBRID_WHOLE    = 2  /* another kind of call, or fewer units than the prefix takes: the whole program */
+} TrjittHybridRoute;
+
+typedef struct TrjittHybridInfo {
+    TrjittFastPrefixInfo prefix;
+    uint64_t resume_code_len;   /* bytes of native code for the rest */
+    uint32_t guard_bytes;       /* compared before anything is written */
+    uint32_t values;            /* distinct values of all paths; one that several paths compute is there once */
+    uint32_t path_values;       /* the same counted path by path */
+    uint32_t branches;
+    uint32_t leaves;
+    uint32_t cold;              /* places known to have no words for a path */
+} TrjittHybridInfo;
+
+/* `whole` is the program itself, compiled by the caller, `text` its verified text and `sbpf_ver` its version, as given to
+ * `trjitt_slot_prog_prepare`; these and `prog` must outlive the tree. The other arguments are those of
+ * `trjitt_slot_prog_fast_prefix`. The caller promises of every call what that function asks, and
+ *   - the stack and the heap hold the template's bytes and are 16-aligned, and so does the read-only data;
+ *   - a system call named above costs what it costs in Agave, and a `sol_log_` of ASCII text succeeds.
+ * With `enable_stack_frame_gaps` the stack is laid out as native code has it: frame `k` begins at `2 * k * stack_frame_size`.
+ * Returns 0; -1 for arguments or a program outside the above; -7 when there is no prefix, its log may not fit
+ * `prefix.skipped_log`, or there is no native code for the rest; -10 without memory. */
+int64_t trjitt_hybrid_new(const TrjittSlotProg *prog, const TrjittHostProgram *whole,
+                          const uint8_t *text, uint64_t text_len, uint32_t sbpf_ver,
+                          const TrjittHostConfig *cfg, const TrjittNativeCtx *template_ctx,
+                          const uint8_t *unknown_input_mask, const uint8_t *const *unknown_ext_masks,
+                          const TrjittSlotSpecConfig *spec, TrjittHybridTree **out);
+void    trjitt_hybrid_free(TrjittHybridTree *t);
+
+/* Follow the call in `ctx` behind the prefix and keep its path. `ctx` and its memory stay as they are, and no system call is
+ * made. Returns 1 for a new leaf, 0 when the path is there already or has no words, -1 for a call of another kind, -10
+ * without memory or when the tree is full. */
+int64_t trjitt_hybrid_record(TrjittHybridTree *t, const TrjittNativeCtx *ctx);
+
+/* Run the call: exit code, units, `r0`, `halt_pc` and all memory as `trjitt_host_exec(whole, ctx)` leaves them. On every route
+ * but TRJITT_HYBRID_WHOLE the system calls of the prefix are not made: the host logs `prefix.skipped_log` in front of what the
+ * run logs. One thread at a time for a tree. `route` may be NULL. */
+int64_t trjitt_hybrid_exec(TrjittHybridTree *t, TrjittNativeCtx *ctx, TrjittHybridRoute *route);
+
+void    trjitt_hybrid_info(const TrjittHybridTree *t, TrjittHybridInfo *out);
 
 /* Release the program's code mapping or verified semantics handle. */
 void trjitt_host_free(TrjittHostProgram *prog);

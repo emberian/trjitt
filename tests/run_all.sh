@@ -118,7 +118,7 @@ c window_cow_alias ""
 only "$x86" "x86-64 only" c x64_xmm_cow ""
 only "$corpus" "$nocorpus" c zero_stall_tiering ""
 only "$corpus" "$nocorpus" c slot_spec_conformance ""
-only "$corpus" "$nocorpus" c slotspec_fission_tree sim/pool_fission_slotspec_tree.c
+only "$corpus" "$nocorpus" c slotspec_fission_tree ""
 only "$corpus" "$nocorpus" c token_fast_path ""
 only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_image_mem "" arm64_words
 only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_pubkey "" arm64_keys

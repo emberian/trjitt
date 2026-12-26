@@ -3740,6 +3740,82 @@ TRJITT_CABI_API void trjitt_slot_prog_free(TrjittSlotProg *prog) {
     free(prog);
 }
 
+/* The plan lists the bytes of stack and heap that differ from the template's, a byte or two at a time. A constant run grows to whole words over
+ * the template's bytes beside it, which every call has there, and takes in the next one where that is near. Returns 0 without memory. */
+static int cabi_join_patches(TrjittFastPrefix *fp, const TrjittNativeCtx *t) {
+    const uint32_t n = fp->n_mem_patches;
+    if (n == 0U) return 1;
+    FastMemPatch *q = (FastMemPatch *)calloc(n, sizeof(*q));
+    uint64_t need = 0ULL;
+    for (uint32_t i = 0; i < n; i++) if (fp->mem_patches[i].kind == 1U) need += (uint64_t)fp->mem_patches[i].len + 32ULL;
+    uint8_t *pool = (uint8_t *)malloc((size_t)need + 1U);
+    if (q == NULL || pool == NULL) { free(q); free(pool); return 0; }
+    uint32_t k = 0U;
+    uint64_t used = 0ULL;
+    for (uint32_t i = 0; i < n; i++) {
+        const FastMemPatch p = fp->mem_patches[i];
+        const uint8_t *home = p.dst_tag == 0xFFFFFFFDU ? t->stack_ptr : p.dst_tag == 0xFFFFFFFEU ? t->heap_ptr : NULL;
+        if (p.kind != 1U || p.len == 0U) { q[k++] = p; continue; }
+        uint64_t lo = p.dst_off, hi = p.dst_off + p.len;
+        FastMemPatch *last = k > 0U && q[k - 1U].dst_tag == p.dst_tag ? &q[k - 1U] : NULL;
+        if (home != NULL) {
+            /* the patches of a region come in the order of their places */
+            const uint64_t floor = last != NULL ? last->dst_off + last->len : 0ULL, size = p.dst_tag == 0xFFFFFFFDU ? t->stack_len : t->heap_len;
+            const FastMemPatch *after = i + 1U < n && fp->mem_patches[i + 1U].dst_tag == p.dst_tag ? &fp->mem_patches[i + 1U] : NULL;
+            const uint64_t ceil = after != NULL ? after->dst_off : size;
+            lo &= ~7ULL; hi = (hi + 7ULL) & ~7ULL;
+            if (last != NULL && last->kind == 1U && lo <= floor + 16ULL) lo = floor;
+            if (lo < floor) lo = floor;
+            if (hi > ceil) hi = ceil;
+            if (lo > p.dst_off || hi < p.dst_off + p.len || hi > size) { free(q); free(pool); return 0; }
+        }
+        uint8_t *at = pool + used;
+        if (home != NULL) memcpy(at, home + lo, (size_t)(hi - lo));
+        memcpy(at + (p.dst_off - lo), fp->const_pool + p.src_or_const_off, p.len);
+        if (home != NULL && last != NULL && last->kind == 1U && last->dst_off + last->len == lo) last->len += (uint32_t)(hi - lo);
+        else {
+            q[k] = p;
+            q[k].dst_off = lo; q[k].len = (uint32_t)(hi - lo); q[k].src_or_const_off = used;
+            k++;
+        }
+        used += hi - lo;
+    }
+    free(fp->mem_patches); free(fp->const_pool);
+    fp->mem_patches = q; fp->n_mem_patches = k;
+    fp->const_pool = pool; fp->const_pool_len = used;
+    return 1;
+}
+
+/* The plan counts the bytes of the stack without the gaps between frames; native code finds frame `k` at `2 * k` frames from the
+ * stack's start. Patches of the stack move there, cut where a frame ends. Returns 0 without memory. */
+static int cabi_patches_over_gaps(TrjittFastPrefix *fp, uint64_t frame) {
+    uint64_t n = 0ULL;
+    for (uint32_t i = 0; i < fp->n_mem_patches; i++) {
+        const FastMemPatch *p = &fp->mem_patches[i];
+        n += p->dst_tag == 0xFFFFFFFDU && p->len != 0U ? (p->dst_off + p->len - 1ULL) / frame - p->dst_off / frame + 1ULL : 1ULL;
+    }
+    if (n == 0ULL) return 1;
+    FastMemPatch *q = n <= UINT32_MAX ? (FastMemPatch *)calloc((size_t)n, sizeof(*q)) : NULL;
+    if (q == NULL) return 0;
+    uint32_t k = 0U;
+    for (uint32_t i = 0; i < fp->n_mem_patches; i++) {
+        FastMemPatch p = fp->mem_patches[i];
+        while (p.dst_tag == 0xFFFFFFFDU && p.len != 0U) {
+            const uint64_t room = frame - p.dst_off % frame;
+            FastMemPatch part = p;
+            if (part.len > room) part.len = (uint32_t)room;
+            part.dst_off += p.dst_off / frame * frame;
+            q[k++] = part;
+            p.dst_off += part.len; p.src_or_const_off += part.len; p.len -= part.len;
+        }
+        if (p.dst_tag != 0xFFFFFFFDU || p.len == fp->mem_patches[i].len) q[k++] = p;
+    }
+    free(fp->mem_patches);
+    fp->mem_patches   = q;
+    fp->n_mem_patches = k;
+    return 1;
+}
+
 TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
     const TrjittSlotProg *prog, const TrjittNativeCtx *t,
     const uint8_t *unknown_input_mask, const uint8_t *const *unknown_ext_masks,
@@ -3920,6 +3996,15 @@ TRJITT_CABI_API int64_t trjitt_slot_prog_fast_prefix(
             }
             fp->n_mem_patches = n_mem;
         }
+        if (!cabi_join_patches(fp, t) ||
+            (prog->has_cfg && prog->cfg.enable_stack_frame_gaps != 0U &&
+             !cabi_patches_over_gaps(fp, prog->cfg.stack_frame_size != 0U ? prog->cfg.stack_frame_size : 4096ULL))) {
+            free(fp->const_pool); free(fp->mem_patches); free(fp->reg_patches); free(fp);
+            lean_dec_ref(res);
+            return -10;
+        }
+        patch_bytes = n_reg_p;
+        for (uint32_t i = 0; i < fp->n_mem_patches; i++) patch_bytes += fp->mem_patches[i].len;
 
         int64_t rrc;
         if (prog->arch == TRJITT_ARCH_X86_64) {
@@ -4004,6 +4089,15 @@ static inline uint8_t *cabi_fast_dst_ptr(TrjittNativeCtx *ctx, uint32_t tag,
     return NULL;
 }
 
+/* Most patches are a word or two. */
+static inline void cabi_patch_copy(uint8_t *d, const uint8_t *s, uint32_t n) {
+    if (n > 64U) { memcpy(d, s, n); return; }
+    for (; n >= 8U; d += 8, s += 8, n -= 8U) { uint64_t x; memcpy(&x, s, 8); memcpy(d, &x, 8); }
+    if ((n & 4U) != 0U) { uint32_t x; memcpy(&x, s, 4); memcpy(d, &x, 4); d += 4; s += 4; }
+    if ((n & 2U) != 0U) { uint16_t x; memcpy(&x, s, 2); memcpy(d, &x, 2); d += 2; s += 2; }
+    if ((n & 1U) != 0U) *d = *s;
+}
+
 static inline int64_t cabi_exec_plain(const TrjittHostProgram *prog, TrjittNativeCtx *ctx);
 
 TRJITT_CABI_API int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, TrjittNativeCtx *ctx) {
@@ -4055,7 +4149,7 @@ TRJITT_CABI_API int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, Trji
                 const TrjittHostProgram base_view = { .obj = fp->base_obj };
                 return cabi_exec_plain(&base_view, ctx);
             }
-            if (mp->len > 0U) memcpy(stage + soff, sp, mp->len);
+            cabi_patch_copy(stage + soff, sp, mp->len);
             soff += (size_t)mp->len;
         }
     }
@@ -4069,13 +4163,13 @@ TRJITT_CABI_API int64_t trjitt_fast_prefix_exec(const TrjittFastPrefix *fp, Trji
             return -1;
         }
         if (mp->kind == 1U) {
-            if (mp->len > 0U) memcpy(dp, fp->const_pool + mp->src_or_const_off, mp->len);
+            cabi_patch_copy(dp, fp->const_pool + mp->src_or_const_off, mp->len);
         } else if (mp->dst_tag == 0xFFFFFFFDU || mp->dst_tag == 0xFFFFFFFEU) {
             const uint8_t *sp = cabi_fast_src_ptr(ctx, mp->src_tag, mp->src_or_const_off, mp->len);
             if (__builtin_expect(sp == NULL, 0)) { free(heap_stage); return -1; }
-            if (mp->len > 0U) memcpy(dp, sp, mp->len);
+            cabi_patch_copy(dp, sp, mp->len);
         } else {
-            if (mp->len > 0U) memcpy(dp, stage + soff, mp->len);
+            cabi_patch_copy(dp, stage + soff, mp->len);
             soff += (size_t)mp->len;
         }
     }

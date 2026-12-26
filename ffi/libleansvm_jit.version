@@ -15,6 +15,7 @@
     trjitt_profile_*;
     trjitt_slot_prog_*;
     trjitt_fast_prefix_*;
+    trjitt_hybrid_*;
     trjitt_token_transfer;
   local:
     *;

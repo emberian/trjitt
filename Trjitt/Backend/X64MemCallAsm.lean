@@ -669,8 +669,8 @@ theorem depth_run (C : ImgCode prof s0 img env.code.base M)
   · simp [ccVal, hlt, hlen]
   · simp [ccVal, hlt]
 
-/-- **Pre-syscall budget guard**: checks `r15 ≥ units` (`r15` non-negative), branching to `lOut`
-    if `r15 < units`. Leaves every general register completely untouched. -/
+/-- The unsigned comparison branches to `lOut` for `cu < units`, preserving the
+    general registers on either path. A high-bit-set value of `r15` passes this guard. -/
 theorem budget_run (C : ImgCode prof s0 img env.code.base M)
     {units cu : Nat} (hu : units < 128) (hcu64 : cu < 2 ^ 64)
     (hc : AsmAt img off L J k (budget units)) (hk : k + asmLen (budget units) < 2 ^ 30) (hl : L lOut < 2 ^ 30)
@@ -752,8 +752,9 @@ theorem cmpAlign_run (C : ImgCode prof s0 img env.code.base M)
       beq_eq_false_iff_ne.mpr fun e => ha (by rw [← hmod, e]; rfl)
     simp only [ccVal, ha, hnz, Bool.not_false, ↓reduceIte]
 
-/-- **Constant-length overlap guard**: checks `|a - b| ≥ n` via `(a - b) + (n - 1) >u 2n - 2`,
-    branching to `lOut` on overlap (and conservatively on wraparound). Clobbers `rax` only. -/
+/-- Passing the constant-length guard implies the two natural-number byte intervals
+    are disjoint. The result leaves the exact branch condition and rejection of wrapping
+    intervals unspecified. Only `rax` may change among the general registers. -/
 theorem overlap_run (C : ImgCode prof s0 img env.code.base M)
     {a b : UInt64} {n : Nat} (hn1 : 1 ≤ n) (hn2 : n < 2750)
     (hc : AsmAt img off L J k (overlap (Int32.ofNat n)))

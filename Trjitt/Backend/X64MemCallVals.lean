@@ -12,12 +12,12 @@ Pure-IR (`PackedSem`) soundness layer for `X64MemCall`:
    caller-frame offsets across every straight-line block slot (`after_sound`, `valsHold_step`),
    establishing:
    - `sideOf_frame_bounds`: `.frame` operands lie inside the writable guest stack (`FramePos`).
-   - `disjoint_sound`: `disjoint = true` implies byte ranges `[r1, r1 + len)` and `[r2, r2 + len)`
-     do not overlap.
-2. **Multi-step wrapper execution (`wrapper_copy_goes`, `wrapper_set_goes`, `wrapper_cmp_goes`)**:
-   proves that executing `.callImm t` when `shapeAt ir t = some k`, `frames.size + 1 < maxCallDepth`,
-   and `1 + k.units ≤ cu` reaches `pc + 1` in `stepPackedIr` steps (`GPath`) with the exact
-   post-wrapper registers, memory, and compute units.
+   - `disjoint_sound` gives disjoint byte ranges when the operand facts hold and
+     each region slice stays within its 32-bit offset space (`hin1`, `hin2`).
+2. `wrapper_copy_goes`, `wrapper_set_goes` and `wrapper_cmp_goes` give the guest
+   path back to `pc + 1` for the specified successful handler answer. Wrapper shape,
+   stack and depth conditions and funding are also required. Comparison additionally
+   needs the result-slot store and load. The respective debits are 15, 16 and 19 units.
 -/
 
 namespace Trjitt.Backend.X64MemCall
@@ -1129,7 +1129,8 @@ private theorem exit_step_eq {ir : PackedIrProg} {sys : SyscallHandler} {vm : Vm
   exact congrArg (fun v => PackedStepOutcome.cont (PackedIrState.clearWins v))
     (vm_eq rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl)
 
-/-- **Multi-step guest proof for `memcpy` / `memmove` wrappers.** -/
+/-- Given the specified successful memcpy or memmove answer, the guest wrapper
+    returns in five steps with a total debit of 15 units. -/
 theorem wrapper_copy_goes {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {t hash : UInt32} {m' : GuestMem}
     (hcold : st.coldMidBlock = false) (hsz : 11 ≤ st.vm.regs.size) (hpc : st.vm.pc < ir.numSlots)
@@ -1260,7 +1261,8 @@ theorem wrapper_copy_goes {ir : PackedIrProg} {sys : SyscallHandler} {st : Packe
     (.step (gpath_of_step hst3) (.step (gpath_of_step hst4) (.refl _)))))
 
 set_option maxHeartbeats 600000 in
-/-- **Multi-step guest proof for `memset` wrappers.** -/
+/-- Given the specified successful memset answer, the guest wrapper returns in
+    six steps with a masked fill byte and a total debit of 16 units. -/
 theorem wrapper_set_goes {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {t : UInt32} {m' : GuestMem}
     (hcold : st.coldMidBlock = false) (hsz : 11 ≤ st.vm.regs.size) (hpc : st.vm.pc < ir.numSlots)
@@ -1406,7 +1408,8 @@ theorem wrapper_set_goes {ir : PackedIrProg} {sys : SyscallHandler} {st : Packed
     (.step (gpath_of_step hst3) (.step (gpath_of_step hst4) (.step (gpath_of_step hst5) (.refl _))))))
 
 set_option maxHeartbeats 600000 in
-/-- **Multi-step guest proof for `memcmp` wrappers** (handling both unoptimized and fused IR forms). -/
+/-- Given the result-slot store, successful memcmp answer and result load, either
+    accepted wrapper shape returns the sign-extended result with a 19-unit debit. -/
 theorem wrapper_cmp_goes {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {t : UInt32} {mem1 mem2 : GuestMem} {res : Int32}
     (hcold : st.coldMidBlock = false) (hsz : 11 ≤ st.vm.regs.size) (hpc : st.vm.pc < ir.numSlots)

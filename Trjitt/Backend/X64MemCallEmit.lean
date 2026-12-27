@@ -8,7 +8,7 @@ import Trjitt.Backend.X64DriverWalk
 
 Proves:
 - `memCall_emits`: `X64MemCall.emit` appends `memCallItems k deepest bias load store pro`.
-- `memCall_callees`: every `rel32` call/jump inside `memCallItems` targets `load`, `store`, or `pro`.
+- `memCall_callees`: each `Item.rel` fixup in `memCallItems` targets `load`, `store`, or `pro`.
 - `grew_memCall`: `Grew b (X64MemCall.emit b k deepest bias load store pro)`.
 - `memCall_size_le`: `(X64MemCall.emit b k deepest bias load store pro).bytes.size ≤ b.bytes.size + 1536`
   unconditionally for every `k : X64MemCall.Key`, `deepest : UInt8`, `bias : Nat`.
@@ -297,7 +297,8 @@ theorem memCall_emits (b : CodeBuf) (k : Key) (deepest : UInt8) (bias : Nat) (lo
   rw [hres] at hp
   exact hp.trans ((Emits.refl _).rel (tid := pro) (emitX64List_bytes _ [0xE9#8]) rfl)
 
-/-- Every `rel32` call/jump in `memCallItems` targets `load`, `store`, or `pro`. -/
+/-- Every `Item.rel` fixup targets `load`, `store` or `pro`. Local branches
+    resolved to instruction bytes are `Item.ins` and fall outside this statement. -/
 theorem memCall_callees (k : Key) (deepest : UInt8) (bias : Nat) (load store pro : UInt32)
     (opc : List Byte) (t : UInt32) (h : Item.rel opc t ∈ memCallItems k deepest bias load store pro) :
     t = load ∨ t = store ∨ t = pro := by

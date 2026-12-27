@@ -10,8 +10,9 @@ Proves the constant-length fast-path bodies and commit epilogues of `X64MemCall`
 - `setBody_run`: fills `n` bytes (`16 ≤ n < 2750`) at `rdx` with constant byte `c` into `Fill`.
 - `cmpBody_run`: clears `[rbp + res]`, compares `n` bytes (`16 ≤ n ≤ 64`, `16 ∣ n`) at `rdx`/`rcx`
   via fast 8B pre-check + SSE2 `pcmpeqb`/`pand`/`pmovmskb` + mismatch scan, and commits.
-- `doneDst_run` / `doneCmp_run`: debits CU, writes return registers (`r0`, `r4`), marks host-stack
-  depth watermark (`[rsp - 96]`) for `memcmp`, and executes `ret`.
+- `doneDst_run` and `doneCmp_run` specify the debit, return registers and return address.
+  The comparison frame allows stack scratch below the entry stack pointer, including the
+  watermark slot. It leaves the final contents of that slot unspecified.
 -/
 
 namespace Trjitt.Backend.X64MemCall
@@ -1118,8 +1119,9 @@ theorem doneDst_run {D : Addr} {n units : Nat} {val : Nat → Byte}
   · rw [gprs_get_set_ne _ (by decide), gprs_get_set_self]
   · rw [gprs_get_set_ne _ (by decide), gprs_get_set_ne _ (by decide), gprs_get_set_self]
 
-/-- **`doneCmp`** (both `mov64rr rbx rax` and `movsxd rbx rax` forms): marks host-stack watermark
-    `[rsp - 96]`, debits 18 CU, sets `r0` and `r4 := r10 + 4092`, and returns via `ret`. -/
+/-- Both result-extension forms of `doneCmp` return with the comparison result in
+    `rbx`, the guest result address in `r9` and an 18-unit debit. The final frame
+    permits writes below the entry stack pointer, including at `rsp - 96`. -/
 theorem doneCmp_run {M : ZellicX86.Memory → VecRegs → Prop}
     (hload : CodeBuf.LoadedX64 prof.feat s0 env.code.base img) (hfit : img.size ≤ env.code.len)
     (hM_mem : ∀ {mem vec}, M mem vec → mem = s0.proc.mm.mem)
@@ -1743,9 +1745,10 @@ private theorem sseChunk_run
         rw [hbc]⟩)
 
 set_option maxHeartbeats 1200000 in
-/-- **Constant-length compare (`cmpBody n res`, `16 ≤ n ≤ 64`, `16 ∣ n`)**:
-    clears `[rbp + res]` to 0 (`mem1`), compares `n` bytes at `A` and `B` in `mem1`, writes the
-    result word if non-zero (`mem2`), marks `[rsp - 96]`, debits 18 CU, sets `r0` & `r4`, and returns. -/
+/-- For a multiple of 16 from 16 through 64, compare the slices after clearing
+    the result slot. The result in `mem2` and the return registers are specified,
+    with an 18-unit debit. The frame from `mem2` to the return memory leaves the
+    stack watermark unconstrained. -/
 theorem cmpBody_run
     (hload : CodeBuf.LoadedX64 prof.feat s0 env.code.base img) (hfit : img.size ≤ env.code.len)
     (henv : EnvOk prof.feat env s0) (hp0 : 96 ≤ hp) (hp1 : hp + 48 ≤ env.stack.len)

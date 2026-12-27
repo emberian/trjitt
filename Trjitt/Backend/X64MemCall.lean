@@ -15,8 +15,8 @@ before committing:
 1. Checks host leave (`[ctx + 0xC0] == -2`, `TRJITT_HOST_ANSWER_MEM`) so arbitrary syscall
    handlers (`answers = false`) fall straight through to the callee prologue.
 2. Checks call depth (`[rsp + 48] < maxCallDepth - 1`) before touching `rcx`.
-3. Checks compute budget (`r15 >= units`, signed `<`) before mutating anything, so short-budget
-   runs execute the real wrapper and preserve exact on-chain `OOC` vs `SYSCALL_ABORT` parity.
+3. Compares `r15` and `units` as unsigned values. A smaller value takes the real wrapper.
+   A negative signed balance passes this guard. The later meter test or exit handles exhaustion.
 4. For any refusal (host without leave, max depth, insufficient budget, overlap, unopened store
    region, out-of-range length), jumps directly to the callee prologue with `r15` untouched.
 -/

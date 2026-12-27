@@ -60,7 +60,13 @@ static void operands(uint64_t *a, unsigned k) {
         break;
     }
     case 8: d = bits(33) | UINT64_C(1) << 32; n1 = 1 + below(2); break;                // Y next to 2^32
-    case 9: d = UINT64_C(1) << db; n0 = below(2) ? 0 : UINT64_MAX; break;
+    case 9: { // db can be 64. Keep the actual power of two in the two-word divisor.
+        u128 power = (u128)1 << db;
+        d = (uint64_t)power;
+        d1 = (uint64_t)(power >> 64);
+        n0 = below(2) ? 0 : UINT64_MAX;
+        break;
+    }
     case 10: d = UINT64_MAX; n1 = (UINT64_C(1) << below(33)) - below(2); break;
     case 11: n1 = UINT64_C(1) << 63 | next_word(); d = next_word() | 1; break;           // too long for the stub
     case 12: n1 = next_word() >> 1; d = UINT64_MAX - below(1000); break;

@@ -488,12 +488,16 @@ open Trjitt.Backend.BitVecBridges
 
 open_private Trjitt.Ir.FusedPipeline.buildFusedMacroProt from Trjitt.Ir.FusedPipeline
 open_private Trjitt.Ir.FusedPipeline.buildFusedMacroProt_spec from Trjitt.Ir.FusedPipeline
+open_private Trjitt.Ir.FusedPipeline.mprot_empty_of_noMacro from Trjitt.Ir.FusedPipeline
+open_private Trjitt.Ir.FusedPipeline.fusedFrameWin_barriersOk from Trjitt.Ir.FusedPipeline
 open_private Trjitt.Ir.FusedPipeline.FusedFrameWinAcc from Trjitt.Ir.FusedPipeline
 open_private Trjitt.Ir.FusedPipeline.stepOpView_fusedFrameWinRel from Trjitt.Ir.FusedPipeline
 open_private Trjitt.Ir.FusedPipeline.runQuickFrameWinAcc from Trjitt.Ir.FusedPipeline
 open_private Trjitt.Ir.FusedPipeline.runOptimizePackedQuickLinear from Trjitt.Ir.FusedPipeline
 
 open_private Trjitt.Ir.FusedPipeline.FusedFrameWinAcc.prog from Trjitt.Ir.FusedPipeline
+open_private Trjitt.Ir.FusedPipeline.FusedFrameWinAcc.hdr from Trjitt.Ir.FusedPipeline
+open_private Trjitt.Ir.FusedPipeline.FusedFrameWinAcc.slotRel from Trjitt.Ir.FusedPipeline
 
 private theorem fusedFrameWinAcc_exact (p : PackedIrProg) (mprot : BitSet)
     (hmprot : FusedMacroProtectedSpec p mprot) (hsz : p.slots.size = 16 * p.numSlots)
@@ -545,32 +549,55 @@ private theorem fusedFrameWinAcc_exact (p : PackedIrProg) (mprot : BitSet)
       exact ⟨rfl, ⟨rfl, ((stepPackedIr_preserves_valid p sys (st := st) (st' := st') hval).2.1 e sv hres).1⟩, fun _ => rfl⟩
   · exact ⟨rfl, ⟨fun _ h => (by cases h), fun _ h => (by cases h)⟩⟩
 
-theorem quick_exact (p : PackedIrProg) (sys : SyscallHandler) (hsys : SyscallPcWf sys)
-    (fuel : Nat) (vm : VmState) (hentry : EntryState p vm) :
-    packedSemantics.runFuel (optimizePackedQuick.run p) sys fuel vm = packedSemantics.runFuel p sys fuel vm := by
-  change packedSemantics.runFuel (runOptimizePackedQuickLinear p) sys fuel vm = _
+theorem quick_exact_halt (p : PackedIrProg) (sys : SyscallHandler) (hsys : SyscallPcWf sys)
+    (fuel : Nat) (vm v : VmState) (c : ExitCode) (hc : c ≠ .outOfCompute) (hentry : EntryState p vm)
+    (hr : packedSemantics.runFuel p sys fuel vm = .halt c v) :
+    packedSemantics.runFuel (optimizePackedQuick.run p) sys fuel vm = .halt c v := by
+  change packedSemantics.runFuel (runOptimizePackedQuickLinear p) sys fuel vm = .halt c v
   unfold runOptimizePackedQuickLinear
   split
   · rename_i h
-    let p1 := StackAliasFold.runStackAliasFold p
-    have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
-    have hsz1 : p1.slots.size = 16 * p1.numSlots := by
+    dsimp only
+    let res := StackAliasFold.runStackAliasFoldWithBarriers p
+    have hp1 : res.1 = StackAliasFold.runStackAliasFold p :=
+      StackAliasFold.runStackAliasFoldWithBarriers_fst p
+    have hhdr1 : ProgHeaderEq res.1 p := hp1 ▸ StackAliasFold.runStackAliasFold_hdr p
+    have hsz1 : res.1.slots.size = 16 * res.1.numSlots := by
       rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
-    let mprot := buildFusedMacroProt p1
-    exact Eq.trans
-      (fusedFrameWinAcc_exact p1 mprot (buildFusedMacroProt_spec p1) hsz1
-        (runQuickFrameWinAcc p1 mprot hsz1) sys fuel vm)
-      (StackAliasFold.runStackAliasFold_exact p sys hsys fuel vm hentry)
-  · rfl
+    cases hm : res.2.2 with
+    | true =>
+      simp only [↓reduceIte]
+      have h2 := Eq.trans
+        (fusedFrameWinAcc_exact res.1 (buildFusedMacroProt res.1) (buildFusedMacroProt_spec res.1) hsz1
+          (runQuickFrameWinAcc res.1 (buildFusedMacroProt res.1) hsz1) sys fuel vm)
+        (hp1 ▸ StackAliasFold.runStackAliasFold_exact p sys hsys fuel vm hentry)
+      exact h2.trans hr
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hbar1 := StackAliasFold.runStackAliasFoldWithBarriers_barriers p hm
+      have hmp1 := mprot_empty_of_noMacro (fun q hq => (hbar1.2 q hq).1)
+      let acc2 := runQuickFrameWinAcc res.1 (BitSet.empty 0) hsz1
+      have hbar2 := fusedFrameWin_barriersOk (hdr acc2) (slotRel acc2) hbar1
+      have hentry2 : EntryState (prog acc2) vm :=
+        EntryState.transport ((hdr acc2).entryPc_eq.trans hhdr1.entryPc_eq) hentry
+      have hpre : packedSemantics.runFuel (prog acc2) sys fuel vm = .halt c v :=
+        (Eq.trans
+          (fusedFrameWinAcc_exact res.1 (BitSet.empty 0) hmp1 hsz1 acc2 sys fuel vm)
+          (hp1 ▸ StackAliasFold.runStackAliasFold_exact p sys hsys fuel vm hentry)).trans hr
+      exact QuickMacroFusion.runWithBarriers_exact_halt (prog acc2) res.2.1 hbar2.noMacro
+        sys hsys fuel vm v c hc hentry2 hpre
+  · exact hr
 
 end FusedPipeline
 
-theorem OptPreset.quick_exact (p : PackedIrProg) (sys : SyscallHandler) (hsys : SyscallPcWf sys)
-    (fuel : Nat) (vm : VmState) (he : EntryState p vm) :
-    packedSemantics.runFuel (OptPreset.quick.pass.run p) sys fuel vm = packedSemantics.runFuel p sys fuel vm :=
-  (FusedPipeline.quick_exact (DirectEntries.splitBlocks.run p) sys hsys fuel vm
-    (he.transport (DirectEntries.splitBlocks.entryPc_eq p))).trans (DirectEntries.split_exact p sys fuel vm)
+theorem OptPreset.quick_exact_halt (p : PackedIrProg) (sys : SyscallHandler) (hsys : SyscallPcWf sys)
+    (fuel : Nat) (vm v : VmState) (c : ExitCode) (hc : c ≠ .outOfCompute) (he : EntryState p vm)
+    (hr : packedSemantics.runFuel p sys fuel vm = .halt c v) :
+    packedSemantics.runFuel (OptPreset.quick.pass.run p) sys fuel vm = .halt c v :=
+  FusedPipeline.quick_exact_halt (DirectEntries.splitBlocks.run p) sys hsys fuel vm v c hc
+    (he.transport (DirectEntries.splitBlocks.entryPc_eq p))
+    ((DirectEntries.split_exact p sys fuel vm).trans hr)
 
-#trjitt_verify_axioms OptPreset.quick_exact
+#trjitt_verify_axioms OptPreset.quick_exact_halt
 
 end Trjitt.Ir

@@ -364,10 +364,18 @@ theorem optimizePackedForwardWin_fresh (p : PackedIrProg) (h : Fresh p) : Fresh 
   obtain ⟨mid, h1, h2⟩ := optimizePackedForwardWin_slotRel p q hq
   exact fusedFrameWinSlotRel_fresh h2 (forwardSlotRel_fresh h1 (h q hq))
 
-theorem optimizePackedQuick_fresh (p : PackedIrProg) (h : Fresh p) : Fresh (optimizePackedQuick.run p) := fun q hq => by
-  have hq : q < p.numSlots := by rw [optimizePackedQuick_numSlots_eq p] at hq; exact hq
-  obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq
-  exact fusedFrameWinSlotRel_fresh h2 (forwardSlotRel_fresh h1 (h q hq))
+theorem optimizePackedQuick_fresh (p : PackedIrProg) (h : Fresh p) : Fresh (optimizePackedQuick.run p) := by
+  rcases optimizePackedQuick_decomp p with ⟨pMid, barr, hhdr, hrel, _, heq⟩ | ⟨hhdr, hrel⟩
+  · rw [heq]
+    have hMid : Fresh pMid := fun q hq => by
+      have hq' : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+      obtain ⟨mid, h1, h2⟩ := hrel q hq'
+      exact fusedFrameWinSlotRel_fresh h2 (forwardSlotRel_fresh h1 (h q hq'))
+    exact QuickMacroFusion.runWithBarriers_fresh pMid barr hMid
+  · intro q hq
+    have hq' : q < p.numSlots := hhdr.numSlots_eq ▸ hq
+    obtain ⟨mid, h1, h2⟩ := hrel q hq'
+    exact fusedFrameWinSlotRel_fresh h2 (forwardSlotRel_fresh h1 (h q hq'))
 
 theorem chainWindowPass_fresh (p : PackedIrProg) (h : Fresh p) : Fresh (chainWindowPass.run p) := fun q hq => by
   have hq : q < p.numSlots := by rw [(chainWindowPass_rel p).hdr.numSlots_eq] at hq; exact hq

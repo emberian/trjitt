@@ -98,14 +98,18 @@ theorem optimizePackedForwardWin_heads (p : PackedIrProg) (hwf : PackedIrWf p) (
     HeadsWf (optimizePackedForwardWin.run p) :=
   F.of_hdr hwf (optimizePackedForwardWin_hdr p) (optimizePackedForwardWin_flow p)
 
-theorem optimizePackedQuick_flow (p : PackedIrProg) (q : Nat) (hq : q < p.numSlots) :
-    FlowSub ((optimizePackedQuick.run p).getSlot q) (p.getSlot q) := by
-  obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq
-  exact (fusedFrameWinSlotRel_flow h2).trans (forwardSlotRel_flow h1)
-
 theorem optimizePackedQuick_heads (p : PackedIrProg) (hwf : PackedIrWf p) (F : HeadsWf p) :
-    HeadsWf (optimizePackedQuick.run p) :=
-  F.of_hdr hwf (optimizePackedQuick_hdr p) (optimizePackedQuick_flow p)
+    HeadsWf (optimizePackedQuick.run p) := by
+  rcases optimizePackedQuick_decomp p with ⟨pMid, barr, hhdr, hrel, hbar, heq⟩ | ⟨hhdr, hrel⟩
+  · rw [heq]
+    have hMid : HeadsWf pMid :=
+      F.of_hdr hwf hhdr fun q hq => by
+        obtain ⟨mid, h1, h2⟩ := hrel q hq
+        exact (fusedFrameWinSlotRel_flow h2).trans (forwardSlotRel_flow h1)
+    exact QuickMacroFusion.runWithBarriers_heads pMid barr hbar (hhdr.wf hwf) hMid
+  · exact F.of_hdr hwf hhdr fun q hq => by
+      obtain ⟨mid, h1, h2⟩ := hrel q hq
+      exact (fusedFrameWinSlotRel_flow h2).trans (forwardSlotRel_flow h1)
 
 theorem chainWindowPass_flow (p : PackedIrProg) (q : Nat) :
     FlowSub ((chainWindowPass.run p).getSlot q) (p.getSlot q) := winReindexSlotRel_flow ((chainWindowPass_rel p).slotRel q)

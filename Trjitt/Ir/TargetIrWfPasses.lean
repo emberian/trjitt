@@ -116,14 +116,44 @@ theorem optimizePackedForwardWin_calls (p : PackedIrProg) : KeepsCalls (optimize
     · have e := forwardSlotRel_calls h1 (.inr hc)
       exact (fusedFrameWinSlotRel_calls h2 (.inr (by rw [e]; exact hc))).trans e
 
-theorem optimizePackedQuick_calls (p : PackedIrProg) : KeepsCalls (optimizePackedQuick.run p) p :=
-  .of_slots (optimizePackedQuick_hdr p) (optimizePackedQuick_flow p) fun q hq hc => by
-    obtain ⟨mid, h1, h2⟩ := optimizePackedQuick_slotRel p q hq
-    rcases hc with hc | hc
-    · have e := fusedFrameWinSlotRel_calls h2 (.inl hc)
-      exact e.trans (forwardSlotRel_calls h1 (.inl (e ▸ hc)))
-    · have e := forwardSlotRel_calls h1 (.inr hc)
-      exact (fusedFrameWinSlotRel_calls h2 (.inr (by rw [e]; exact hc))).trans e
+theorem quickMacro_calls (p : PackedIrProg) (barr : BitSet) :
+    KeepsCalls (QuickMacroFusion.runWithBarriers p barr) p := by
+  have hout := QuickMacroFusion.runWithBarriers_out p barr
+  refine .of_leaders (.of_hdr hout.hdr) (fun q _ hc => ?_) (fun _ => hout.hdr.leaders_eq)
+    (fun q _ => hout.emptyEq q) (fun q _ h => QuickMacroFusion.runWithBarriers_down p barr h (.refl _))
+  rcases hout.slots q with he | ⟨_, _, hspec⟩
+  · exact he
+  · rcases hc with hc | hc
+    · obtain ⟨_, _, _, _, _, _, _, _, _, _, hm⟩ := hspec.op_isMacro
+      rw [hm] at hc; cases hc
+    · have hu := (hspec.orig_unit 0 (by rcases hspec.span_cases with rfl | rfl <;> omega)).2.1
+      rw [Nat.add_zero] at hu
+      cases hop : p.getSlot q <;> rw [hop] at hc hu <;>
+        first | (cases hc; done) | exact absurd rfl (hu.1 _) | exact absurd rfl (hu.2.1 _) | exact absurd rfl (hu.2.2 _)
+
+theorem optimizePackedQuick_calls (p : PackedIrProg) : KeepsCalls (optimizePackedQuick.run p) p := by
+  rcases optimizePackedQuick_decomp p with ⟨pMid, barr, hhdr, hrel, _, heq⟩ | ⟨hhdr, hrel⟩
+  · rw [heq]
+    have hMid : KeepsCalls pMid p :=
+      .of_slots hhdr
+        (fun q hq => by obtain ⟨mid, h1, h2⟩ := hrel q hq; exact (fusedFrameWinSlotRel_flow h2).trans (forwardSlotRel_flow h1))
+        (fun q hq hc => by
+          obtain ⟨mid, h1, h2⟩ := hrel q hq
+          rcases hc with hc | hc
+          · have e := fusedFrameWinSlotRel_calls h2 (.inl hc)
+            exact e.trans (forwardSlotRel_calls h1 (.inl (e ▸ hc)))
+          · have e := forwardSlotRel_calls h1 (.inr hc)
+            exact (fusedFrameWinSlotRel_calls h2 (.inr (by rw [e]; exact hc))).trans e)
+    exact (quickMacro_calls pMid barr).trans hMid
+  · exact .of_slots hhdr
+      (fun q hq => by obtain ⟨mid, h1, h2⟩ := hrel q hq; exact (fusedFrameWinSlotRel_flow h2).trans (forwardSlotRel_flow h1))
+      (fun q hq hc => by
+        obtain ⟨mid, h1, h2⟩ := hrel q hq
+        rcases hc with hc | hc
+        · have e := fusedFrameWinSlotRel_calls h2 (.inl hc)
+          exact e.trans (forwardSlotRel_calls h1 (.inl (e ▸ hc)))
+        · have e := forwardSlotRel_calls h1 (.inr hc)
+          exact (fusedFrameWinSlotRel_calls h2 (.inr (by rw [e]; exact hc))).trans e)
 
 theorem chainWindowPass_calls (p : PackedIrProg) : KeepsCalls (chainWindowPass.run p) p :=
   .of_slots (chainWindowPass_rel p).hdr (fun q _ => chainWindowPass_flow p q) fun q _ => winReindexSlotRel_calls ((chainWindowPass_rel p).slotRel q)
@@ -333,7 +363,7 @@ theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) (hn
     (optimizePackedQuick_operandWf p h.operands) (optimizePackedQuick_shape p hn)
     (fun q hq => optimizePackedQuick_frameOps p q (h.frames q hq))
     (optimizePackedQuick_calls p)
-    (by rw [optimizePackedQuick.entryPc_eq]; exact (optimizePackedQuick_flow p _ h.entryLt).empty)
+    (by rw [optimizePackedQuick.entryPc_eq]; exact optimizePackedQuick_empty p _ h.entryLt)
     (optimizePackedQuick_heads p h.toPackedIrWf)
 
 theorem splitBlocks_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) : TargetIrWf (DirectEntries.splitBlocks.run p) :=

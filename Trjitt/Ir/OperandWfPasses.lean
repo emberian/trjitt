@@ -180,13 +180,22 @@ theorem optimizePackedForwardWin_operandWf (p : PackedIrProg) (h : OperandWf p) 
       obtain ⟨mid, hfwd, hlow⟩ := optimizePackedForwardWin_slotRel p q hq
       exact fusedFrameWinSlotRel_operandOk hlow _ _ _ (forwardSlotRel_operandOk hfwd _ _ _ hok)) h
 
-/-- Quick preset (`optimizePackedQuick`): single-pass linear frame and window lowering. -/
+/-- Quick preset (`optimizePackedQuick`): single-pass linear stack-alias fold, frame/window lowering,
+    and liveness-free macro fusion. -/
 theorem optimizePackedQuick_operandWf (p : PackedIrProg) (h : OperandWf p) :
-    OperandWf (optimizePackedQuick.run p) :=
-  OperandWf.of_slots (optimizePackedQuick_version_eq p) (optimizePackedQuick_numSlots_eq p)
-    (fun q hq hok => by
-      obtain ⟨mid, hfwd, hlow⟩ := optimizePackedQuick_slotRel p q hq
-      exact fusedFrameWinSlotRel_operandOk hlow _ _ _ (forwardSlotRel_operandOk hfwd _ _ _ hok)) h
+    OperandWf (optimizePackedQuick.run p) := by
+  rcases optimizePackedQuick_decomp p with ⟨pMid, barr, hhdr, hrel, _, heq⟩ | ⟨hhdr, hrel⟩
+  · rw [heq]
+    have hMid : OperandWf pMid :=
+      OperandWf.of_slots hhdr.version_eq hhdr.numSlots_eq
+        (fun q hq hok => by
+          obtain ⟨mid, hfwd, hlow⟩ := hrel q hq
+          exact fusedFrameWinSlotRel_operandOk hlow _ _ _ (forwardSlotRel_operandOk hfwd _ _ _ hok)) h
+    exact QuickMacroFusion.runWithBarriers_operandWf pMid barr hMid
+  · exact OperandWf.of_slots hhdr.version_eq hhdr.numSlots_eq
+      (fun q hq hok => by
+        obtain ⟨mid, hfwd, hlow⟩ := hrel q hq
+        exact fusedFrameWinSlotRel_operandOk hlow _ _ _ (forwardSlotRel_operandOk hfwd _ _ _ hok)) h
 
 /-- Stage 3 (`chainWindowPass`) changes only window indices and deltas. -/
 theorem chainWindowPass_operandWf (p : PackedIrProg) (h : OperandWf p) :

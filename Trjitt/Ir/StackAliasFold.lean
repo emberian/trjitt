@@ -809,6 +809,45 @@ def runStackAliasFoldFast (p : PackedIrProg) : PackedIrProg :=
 
 #trjitt_verify_axioms runStackAliasFold_eq_fast
 
+/-- Single-pass `r10` stack-alias fold returning `(foldedProg, barriers, hasMacro)` so downstream
+    Quick passes reuse the exact barrier bitset and macro-absence flag with zero extra slot scans. -/
+def runStackAliasFoldWithBarriers (p : PackedIrProg) : PackedIrProg × BitSet × Bool :=
+  if p.slots.size == 16 * p.numSlots then
+    let (barr, hasCallReg, hasMacro) := buildBarriers p
+    if hasMacro then (p, barr, true)
+    else (foldStackAliasLoop p barr hasCallReg p.numSlots 0 AliasEnv.empty AliasEnv.empty p, barr, false)
+  else (p, BitSet.empty 0, true)
+
+def runStackAliasFoldWithBarriersFast (p : PackedIrProg) : PackedIrProg × BitSet × Bool :=
+  if p.slots.size == 16 * p.numSlots then
+    let (barr, hasCallReg, hasMacro) := scanBarriersW p p.numSlots 0 (((BitSet.empty p.numSlots).set 0).set p.entryPc) false false
+    if hasMacro then (p, barr, true)
+    else (foldLoop barr hasCallReg p.numSlots 0 true true AliasEnv.empty AliasEnv.empty p, barr, false)
+  else (p, BitSet.empty 0, true)
+
+@[csimp] theorem runStackAliasFoldWithBarriers_eq_fast :
+    @runStackAliasFoldWithBarriers = @runStackAliasFoldWithBarriersFast := by
+  funext p
+  unfold runStackAliasFoldWithBarriers runStackAliasFoldWithBarriersFast buildBarriers
+  rw [scanBarriersW_eq]
+  split
+  · dsimp only
+    split
+    · rfl
+    · congr 1
+      exact (foldLoop_eq p _ _ _ _ _ _ _ _ p (ProgHeaderEq.refl p) (fun _ _ => rfl) (fun _ => ⟨rfl, rfl⟩) fun _ => rfl).symm
+  · rfl
+
+theorem runStackAliasFoldWithBarriers_fst (p : PackedIrProg) :
+    (runStackAliasFoldWithBarriers p).1 = runStackAliasFold p := by
+  unfold runStackAliasFoldWithBarriers runStackAliasFold
+  split
+  · dsimp only; split <;> rfl
+  · rfl
+
+#trjitt_verify_axioms runStackAliasFoldWithBarriers_eq_fast
+#trjitt_verify_axioms runStackAliasFoldWithBarriers_fst
+
 /-! ## 4. Per-Slot Relation, Header, `OperandWf`, `FrameOpOk`, & `Fresh` Preservation -/
 
 /-- Exact 1-slot relation of `StackAliasFold`: every rewritten slot is an `ldx`/`stx`/`stImm`
@@ -1873,6 +1912,78 @@ theorem stackAliasFoldPass_fresh (p : PackedIrProg) (h : Fresh p) :
   cases hrel with
   | refl => rw [← hop0]; exact h q hq0
   | ldx _ _ _ _ _ | stx _ _ _ _ _ | stImm _ _ _ _ _ => exact ⟨rfl, rfl⟩
+
+/-- When `runStackAliasFoldWithBarriers p` reports `hasMacro = false`, the returned barrier bitset
+    marks `entryPc` and every direct jump/branch/call target of the folded output, and the output
+    contains no `.macroOp` slots. -/
+theorem runStackAliasFoldWithBarriers_barriers (p : PackedIrProg)
+    (hnoM : (runStackAliasFoldWithBarriers p).2.2 = false) :
+    let p1 := (runStackAliasFoldWithBarriers p).1
+    let barr := (runStackAliasFoldWithBarriers p).2.1
+    (p1.entryPc < p1.numSlots → barr.test p1.entryPc = true) ∧
+    ∀ q < p1.numSlots,
+      (∀ k sp ct ca r0 r1 r2 r3 a0 a1, p1.getSlot q ≠ .macroOp k sp ct ca r0 r1 r2 r3 a0 a1) ∧
+      (∀ off, p1.getSlot q = .ja off → jumpTargetPc q off < p1.numSlots → barr.test (jumpTargetPc q off) = true) ∧
+      (∀ c d off i, p1.getSlot q = .jcc64Imm c d off i → jumpTargetPc q off < p1.numSlots → barr.test (jumpTargetPc q off) = true) ∧
+      (∀ c d s off, p1.getSlot q = .jcc64Reg c d s off → jumpTargetPc q off < p1.numSlots → barr.test (jumpTargetPc q off) = true) ∧
+      (∀ c d off i, p1.getSlot q = .jcc32Imm c d off i → jumpTargetPc q off < p1.numSlots → barr.test (jumpTargetPc q off) = true) ∧
+      (∀ c d s off, p1.getSlot q = .jcc32Reg c d s off → jumpTargetPc q off < p1.numSlots → barr.test (jumpTargetPc q off) = true) ∧
+      (∀ tgt, p1.getSlot q = .callImm tgt → tgt.toNat < p1.numSlots → barr.test tgt.toNat = true) ∧
+      (∀ b1 b2 op c d s o i1 i2, p1.getSlot q = .fusedCmpBranch b1 b2 op c d s o i1 i2 →
+        (jumpTargetPc (q + 1) o < p1.numSlots → barr.test (jumpTargetPc (q + 1) o) = true) ∧
+        (q + 2 < p1.numSlots → barr.test (q + 2) = true)) := by
+  have hfst := runStackAliasFoldWithBarriers_fst p
+  have hhdr : ProgHeaderEq (runStackAliasFoldWithBarriers p).1 p := hfst ▸ runStackAliasFold_hdr p
+  have hslot : ∀ q, StackAliasSlotRel ((runStackAliasFoldWithBarriers p).1.getSlot q) (p.getSlot q) :=
+    fun q => hfst ▸ runStackAliasFold_slotRel p q
+  unfold runStackAliasFoldWithBarriers at hnoM ⊢
+  split at hnoM
+  · rename_i hszB
+    rw [ite_eq_left hszB]
+    cases hbar : buildBarriers p with
+    | mk barr rest =>
+      rcases rest with ⟨hcr, hmac⟩
+      rw [hbar] at hnoM
+      cases hmac with
+      | true => simp at hnoM
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have hbarEq : (runStackAliasFoldWithBarriers p).2.1 = barr := by
+          unfold runStackAliasFoldWithBarriers; rw [ite_eq_left hszB, hbar]; rfl
+        have h1Eq : (runStackAliasFoldWithBarriers p).1 = foldStackAliasLoop p barr hcr p.numSlots 0 AliasEnv.empty AliasEnv.empty p := by
+          unfold runStackAliasFoldWithBarriers; rw [ite_eq_left hszB, hbar]; rfl
+        rw [← h1Eq]
+        have hent : p.entryPc < p.numSlots → barr.test p.entryPc = true := fun hlt => by
+          have hb := buildBarriers_entry p hlt; rw [hbar] at hb; exact hb
+        refine ⟨fun hlt => by rw [hhdr.entryPc_eq, hhdr.numSlots_eq] at hlt; rw [hhdr.entryPc_eq]; exact hent hlt,
+                fun q hq => ?_⟩
+        rw [hhdr.numSlots_eq] at hq
+        have hA := scanBarriersLoop_at p p.numSlots 0
+          (((BitSet.empty p.numSlots).set 0).set p.entryPc) false false q
+          (by simp [BitSet.size_set]) (Nat.zero_le q) (by omega)
+        have hbar' := hbar; unfold buildBarriers at hbar'
+        rw [hbar'] at hA; dsimp only at hA
+        have hkeep : ∀ op, (match op with | .ldx .. | .stx .. | .stImm .. => False | _ => True) →
+            (runStackAliasFoldWithBarriers p).1.getSlot q = op → p.getSlot q = op := fun op hok he => by
+          have hr := hslot q
+          rw [he] at hr
+          generalize hpq : p.getSlot q = op0 at hr
+          cases hr with
+          | refl => rfl
+          | ldx _ _ _ _ _ | stx _ _ _ _ _ | stImm _ _ _ _ _ => exact False.elim hok
+        rw [hhdr.numSlots_eq]
+        exact ⟨fun k sp ct ca r0 r1 r2 r3 a0 a1 hop =>
+            absurd (hA.2.2.2.2.2.2.2.2.2.2 k sp ct ca r0 r1 r2 r3 a0 a1 (hkeep _ trivial hop)) (by decide),
+          fun off hop => hA.1 off (hkeep _ trivial hop),
+          fun c d off i hop => hA.2.1 c d off i (hkeep _ trivial hop),
+          fun c d s off hop => hA.2.2.1 c d s off (hkeep _ trivial hop),
+          fun c d off i hop => hA.2.2.2.1 c d off i (hkeep _ trivial hop),
+          fun c d s off hop => hA.2.2.2.2.1 c d s off (hkeep _ trivial hop),
+          fun tgt hop => hA.2.2.2.2.2.1 tgt (hkeep _ trivial hop),
+          fun b1 b2 op c d s o i1 i2 hop => hA.2.2.2.2.2.2.2.2.2.1 b1 b2 op c d s o i1 i2 (hkeep _ trivial hop)⟩
+  · cases hnoM
+
+#trjitt_verify_axioms runStackAliasFoldWithBarriers_barriers
 
 /-! ## 7. Concrete Kernel-Checked Non-Vacuity Witness -/
 

@@ -112,14 +112,15 @@ division use the guest operands as well. A handler can itself return any of
 these exit codes, with arbitrary fields.
 -/
 
-/-- Before projecting to `VmExitObsEq`, the quick optimizer preserves
-    the entire outcome, including the fault address, width and kind. -/
-theorem Text.quick_run (T : Text) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
-    (fuel : Nat) {vm : VmState} (h : T.Starts vm) :
-    packedSemantics.runFuel (T.ir .quick) sys fuel vm = Sbpf.runFuel T.prog sys fuel vm :=
-  (OptPreset.quick_exact (liftVerifiedProgramWithRaw T.prog T.text) sys hsys fuel vm
-    ⟨h.regs, h.pc, h.frames⟩).trans
-    (verifyProgramWithConfig_liftWithRaw_eq_sbpf _ _ _ _ _ T.ok (by have := T.small; omega) sys fuel vm)
+/-- Before projecting to `VmExitObsEq`, the quick optimizer preserves every non-OOC halt outcome
+    in full, including all registers and fault address, width and kind. -/
+theorem Text.quick_run_halt (T : Text) {sys : SyscallHandler} (hsys : SyscallPcWf sys)
+    (fuel : Nat) {vm v : VmState} {c : ExitCode} (hc : c ≠ .outOfCompute) (h : T.Starts vm)
+    (hr : Sbpf.runFuel T.prog sys fuel vm = .halt c v) :
+    packedSemantics.runFuel (T.ir .quick) sys fuel vm = .halt c v :=
+  OptPreset.quick_exact_halt (liftVerifiedProgramWithRaw T.prog T.text) sys hsys fuel vm v c hc
+    ⟨h.regs, h.pc, h.frames⟩
+    ((verifyProgramWithConfig_liftWithRaw_eq_sbpf _ _ _ _ _ T.ok (by have := T.small; omega) sys fuel vm).trans hr)
 
 namespace Fault
 
@@ -315,7 +316,7 @@ theorem locate (T : Text) (o : OptPreset) {sys : SyscallHandler} (hsys : TargetS
     have := T.small
     omega
   refine ⟨by rw [pc]; exact hlt, pc, ?_, ?_⟩
-  · exact (T.quick_run hsys.pcWf fuel hs).trans hr
+  · exact T.quick_run_halt hsys.pcWf fuel hc.ne_ooc hs hr
   rw [pc]
   rcases cause with hi | ⟨hcb, hm⟩
   · exact .inl hi
@@ -524,7 +525,7 @@ theorem registries_x64_ends {workers : UInt32} {o : OptPreset} {code : ByteArray
 #trjitt_verify_axioms image_x64_faults
 #trjitt_verify_axioms image_arm64_faults
 
-#trjitt_verify_axioms Text.quick_run
+#trjitt_verify_axioms Text.quick_run_halt
 #trjitt_verify_axioms Fault.origin
 #trjitt_verify_axioms Fault.marked
 #trjitt_verify_axioms code_x64_oversize

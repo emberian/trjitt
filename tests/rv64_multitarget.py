@@ -140,8 +140,9 @@ def main():
         folder = pathlib.Path(tmp).resolve()
         subprocess.run(["tests/run_lean.sh", "tests/MultiTargetCompiler.lean", str(folder)],
                        cwd=ROOT, check=True)
-        for name in ("imp-raw", "imp-general", "sbpf-raw", "sbpf-general"):
-            replay(folder / (name + ".bin"))
+        for source in ("imp", "sbpf"):
+            for stage in ("raw", "quick", "full", "bits", "licm", "general"):
+                replay(folder / f"{source}-{stage}.bin")
 
 
 if __name__ == "__main__":

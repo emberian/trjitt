@@ -29,6 +29,38 @@ private def lastBranch : PackedIrProg :=
 example : (KnownBitsElide.knownBitsElide.run lastBranch).getSlot 1 =
     .jcc64Imm .ne 1 (-2) 0 := by decide +kernel
 
+open Rv64.Loop in
+set_option maxRecDepth 32000 in
+/-- Both exported presets return on an input which takes a back edge.
+The verified guest stops successfully, eliminating the fuel escape. -/
+theorem rv64_preset_returns (o : OptPreset) :
+    let ir := Rv64.Loop.source.ir o
+    ∃ k t, 1 ≤ k ∧ StepN (Rv64.machine (Rv64.runtime ir defaultSyscallHandler)) k
+      (Rv64.start (Rv64.compile ir) initial) t ∧ Rv64.atCleanReturn t ∧
+      Rv64.readExitCode t = 0 ∧ Rv64.readRemCu t = 5 ∧
+      Rv64.readHaltPc t = 2 ∧ Rv64.readRetR0 t = 2 := by
+  have fit : (Rv64.emit (Rv64.Loop.source.ir o)).size ≠ 0 := by
+    cases o
+    · change (Rv64.emit Rv64.Loop.ir).size ≠ 0; rw [shape.2.2.2.2]; decide
+    · decide +kernel
+  have g := guest
+  unfold guestOK at g
+  cases h : Sbpf.runFuel prog defaultSyscallHandler 5 initial with
+  | cont v => rw [h] at g; cases g
+  | halt c v =>
+    rw [h] at g
+    cases c <;> try contradiction
+    simp only [Bool.and_eq_true,beq_iff_eq] at g
+    obtain ⟨⟨pc,cu⟩,ret⟩ := g
+    have entry : Rv64.Loop.source.Starts initial := ⟨by show 11 ≤ initial.regs.size; decide +kernel,by decide +kernel,rfl⟩
+    rcases ExportsProved.image_rv64_ends Rv64.Loop.source o fit defaultSyscallHandler_targetWf
+        entry h with ⟨k,t,hk,steps,clean,reads,_⟩ | ⟨bad,_⟩
+    · exact ⟨k,t,hk,steps,clean,reads.exit (by decide),reads.cu.trans cu,
+        (reads.haltPc (by decide)).trans (congrArg Nat.toUInt64 pc),(reads.r0 rfl).trans ret⟩
+    · contradiction
+
+#trjitt_verify_axioms rv64_preset_returns
+
 private def budget := 20000
 
 structure Stats where
@@ -84,6 +116,11 @@ private def rv (ir : PackedIrProg) (art : CompiledArtifact)
     if m.pc == Rv64.addr Rv64.returnWord then
       unless m.read 1 == m.pc && m.read 10 == Rv64.contextAddr && m.host.stack.isEmpty do
         throw (IO.userError "RV64 unclean return")
+      let .halt .ok v := packedSemantics.runFuel ir defaultSyscallHandler 128 (input.vm 0)
+        | throw (IO.userError "missing packed reference")
+      unless m.host.vm.regs == v.regs && m.host.vm.mem.stack.data == v.mem.stack.data &&
+          m.host.vm.frames.isEmpty && m.host.vm.returnData == v.returnData do
+        throw (IO.userError "RV64 final guest context disagrees with packed execution")
       return ⟨k, Rv64.readExitCode m, Rv64.readRetR0 m, Rv64.readRemCu m, Rv64.readHaltPc m, calls⟩
     if Rv64.fetch m.mem m.pc == Rv64.encodeRv64 .ecall then calls := calls + 1
     let some t := Rv64.stepRv64 (Rv64.oracle env) m
@@ -107,12 +144,14 @@ private def row {P S Fuel Err : Type} (f : VerifiedFrontend P S Fuel Err) (src :
   if label == "imp" then
     unless edits p a > 0 && edits a b > 0 && edits b c > 0 && edits c d > 0 do
       throw (IO.userError "a middleend stage no longer fires on the nested kernel")
-  for (mode, o) in ([("raw", .identity), ("full", .full), ("general", .general)] :
-      List (String × Pipeline)) do
+  let bits := Pipeline.full.append GeneralMiddleend.knownBitsElidePass GeneralMiddleend.bits_wf
+  let licm := bits.append LoopLicm.loopLicmPass GeneralMiddleend.licm_wf
+  for (mode, o, expected) in ([("raw", .identity, p), ("quick", .quick, OptPreset.quick.pass.run p),
+      ("full", .full, a), ("bits", bits, b), ("licm", licm, c), ("general", .general, d)] :
+      List (String × Pipeline × PackedIrProg)) do
     let ir := o.pass.run p
-    if mode == "general" then
-      unless ir.slots == d.slots && ir.leaders.bytes == d.leaders.bytes do
-        throw (IO.userError "pipeline disagrees with individual passes")
+    unless ir.slots == expected.slots && ir.leaders.bytes == expected.leaders.bytes do
+      throw (IO.userError s!"{label}/{mode} pipeline disagrees with individual passes")
     let .halt .ok vm := packedSemantics.runFuel ir defaultSyscallHandler 128 (input.vm 0)
       | throw (IO.userError "packed execution failed")
     unless vm.getReg 0 == ref.read 0 && vm.cu == ref.cu && vm.pc == 26 &&
@@ -127,10 +166,8 @@ private def row {P S Fuel Err : Type} (f : VerifiedFrontend P S Fuel Err) (src :
         | .rv64 => do
           unless art.code == Rv64.emit ir do throw (IO.userError "RV64 image check failed")
           if let some dir := out then
-            if mode != "full" then
-              IO.FS.writeBinFile (dir / s!"{label}-{mode}.bin") art.code
-              IO.FS.withFile (dir / s!"{label}-{mode}.trace") .write fun file => rv ir art (some file)
-            else rv ir art none
+            IO.FS.writeBinFile (dir / s!"{label}-{mode}.bin") art.code
+            IO.FS.withFile (dir / s!"{label}-{mode}.trace") .write fun file => rv ir art (some file)
           else rv ir art none
       let name := match cpu with | .x64 => "x86-64" | .arm64 => "ARMv8-A" | .rv64 => "RV64IM"
       unless stats.steps > 0 && stats.status == ExitCode.ok.toUInt32 && stats.r0 == vm.getReg 0 &&

@@ -37,7 +37,7 @@ theorem access_info (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) (ha : 
   | checkedWindow => cases hf
   | fastWinLoad ws w d base off dl =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
-    exact ⟨_, winInfo_load hop, win_slot hw.1.1, reg_lt hw.2, span_ok dl.toNat_lt (width_pos w), (fun h => nomatch h), rfl, rfl⟩
+    exact ⟨_, winInfo_load hop, win_slot hw.1.1, reg_lt hw.2, PlannedIr.readProbeSpan_ok (span_ok dl.toNat_lt (width_pos w)), (fun h => nomatch h), rfl, rfl⟩
   | fastWinStoreReg ws w base src off dl =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
     exact ⟨_, winInfo_storeReg hop, win_slot hw.1.1, reg_lt hw.1.2, span_ok dl.toNat_lt (width_pos w), fun _ => rfl, rfl, rfl⟩
@@ -193,7 +193,7 @@ theorem loads_at {k : SliceKind} : ∀ {n pc : Nat}, WindowEdges.cleanLoads ir k
       · exact loads_at h.2 q (by omega) (by omega)
     · cases h
 
-theorem small_ok {g : WindowGuardPlan} (h : WindowEdges.small g = true) : g.clobbersHostReg = false ∧ g.writable = false ∧ g.baseReg.toNat < 11 ∧ 0 < g.span.toNat ∧ g.span.toNat ≤ 128 := by
+theorem small_ok {g : WindowGuardPlan} {limit : UInt32} (h : WindowEdges.small g limit = true) : g.clobbersHostReg = false ∧ g.writable = false ∧ g.baseReg.toNat < 11 ∧ 0 < g.span.toNat ∧ g.span.toNat ≤ limit.toNat := by
   unfold WindowEdges.small at h
   simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
   exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, UInt32.lt_iff_toNat_lt.mp h.1.2, UInt32.le_iff_toNat_le.mp h.2⟩
@@ -226,11 +226,16 @@ theorem covers_ok {k k' : SliceKind} (h : WindowEdges.coversSlice k k' = true) :
   | guarded2 a c =>
     cases k' with
     | guarded2 b d =>
-      have h := Bool.and_eq_true_iff.mp h
+      simp only [WindowEdges.coversSlice, Bool.or_eq_true, Bool.and_eq_true] at h
       intro g hg
       rcases List.mem_cons.mp hg with rfl | hg
-      · exact ⟨a, List.mem_cons_self, one h.1⟩
-      · rw [List.mem_singleton.mp hg]; exact ⟨c, List.mem_cons_of_mem _ (List.mem_singleton_self _), one h.2⟩
+      · rcases h with h | h
+        · exact ⟨a, List.mem_cons_self, one h.1⟩
+        · exact ⟨c, List.mem_cons_of_mem _ List.mem_cons_self, one h.2⟩
+      · rw [List.mem_singleton.mp hg]
+        rcases h with h | h
+        · exact ⟨c, List.mem_cons_of_mem _ List.mem_cons_self, one h.2⟩
+        · exact ⟨a, List.mem_cons_self, one h.1⟩
     | _ => cases h
 
 /-- The same the other way round. -/
@@ -248,11 +253,16 @@ theorem covers_back {k k' : SliceKind} (h : WindowEdges.coversSlice k k' = true)
   | guarded2 a c =>
     cases k' with
     | guarded2 b d =>
-      have h := Bool.and_eq_true_iff.mp h
+      simp only [WindowEdges.coversSlice, Bool.or_eq_true, Bool.and_eq_true] at h
       intro g hg
       rcases List.mem_cons.mp hg with rfl | hg
-      · exact ⟨b, List.mem_cons_self, one h.1⟩
-      · rw [List.mem_singleton.mp hg]; exact ⟨d, List.mem_cons_of_mem _ (List.mem_singleton_self _), one h.2⟩
+      · rcases h with h | h
+        · exact ⟨b, List.mem_cons_self, one h.1⟩
+        · exact ⟨d, List.mem_cons_of_mem _ List.mem_cons_self, one h.1⟩
+      · rw [List.mem_singleton.mp hg]
+        rcases h with h | h
+        · exact ⟨d, List.mem_cons_of_mem _ List.mem_cons_self, one h.2⟩
+        · exact ⟨b, List.mem_cons_self, one h.2⟩
     | _ => cases h
 
 theorem bits_apart : ∀ a : Fin 10, ∀ b : Fin 11, a.val ≠ b.val → IrOpView.regBit a.val.toUInt8 &&& IrOpView.regBit b.val.toUInt8 = 0 := by decide
@@ -303,6 +313,7 @@ theorem held_wide {sl : MachSlice} {k0 k : SliceKind} (T : Held ir sl k0) (hc : 
   · have := (ir.getSlot q).slotStride_pos
     exact loads_free hl (fun g hg => (small_ok (e1 g hg)).2.2.1) h1.le (by omega) g hg
   · obtain ⟨-, -, s3, s4, s5⟩ := small_ok (e1 g hg)
+    change g.span.toNat ≤ 256 at s5
     exact ⟨ws g hg, s3, s4, by omega⟩
   · have := (small_ok (e1 g (by rw [hk]; exact List.mem_singleton_self _))).2.1
     rw [this] at hw; cases hw

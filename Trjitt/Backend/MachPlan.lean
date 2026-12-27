@@ -442,10 +442,68 @@ def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
   | .macroOp .pubkeyEqBranch 16 .. => ep - 1
   | _ => ep
 
+/-- End offset of reads at the head of the next block. A fixed lookahead
+    limits work per load. A frame spill between reads uses neither pointer.
+    Keep the read which consumes the base, then stop. -/
+private def laterReadEnd (slots : ByteArray) (base : Reg) (lo : Int32) :
+    Nat → Nat → UInt32 → UInt32
+  | 0, _, best => best
+  | fuel + 1, i, best =>
+    if i + 16 > slots.size then best else
+    let tag := slots.get! i
+    if tag == 25 && slots.get! (i+3) == base then
+      let raw := FastByteSlab.baReadU64LE slots i
+      let off := (Int16.ofUInt16 (IrOpView.half2 raw)).toInt32
+      let bytes := (memWidthOfU8 (IrOpView.byte1 raw >>> 1)).bytes.toUInt32
+      let span := (off - lo).toUInt32 + bytes
+      let best := if lo ≤ off && best < span && span ≤ 256 then span else best
+      if slots.get! (i+2) == base then best else
+        laterReadEnd slots base lo fuel (i+16) best
+    else if tag == 22 || tag == 23 then laterReadEnd slots base lo fuel (i+16) best
+    else best
+
+/-- A 64-bit constant between a load and its comparison rules out
+    the load-only private route. Plan for the checked XMM cache in this
+    case. Leave ordinary load groups to the right-to-left edge pass. -/
+@[inline] private def nextReadSpan (slots : ByteArray) (pc : Nat) (base : Reg)
+    (lo : Int32) (need : UInt32) : UInt32 :=
+  let i := 16 * (pc+1)
+  if i + 64 > slots.size || slots.get! i != 6 || slots.get! (i+2) == base then need else
+  let branch := slots.get! (i+32)
+  if 11 ≤ branch && branch ≤ 14 && slots.get! (i+48) == 25 then
+    laterReadEnd slots base lo 3 (i+48) need
+  else need
+
+/-- Do not change the start, slot or permission of the checked range.
+    An enlarged probe cannot be an exact singleton. On a miss the emitter
+    replays from the original PC with the original offsets and widths. -/
+@[noinline] def readProbeSpan (slots : ByteArray) (pc : Nat) (dst base : Reg)
+    (lo : Int32) (need : UInt32) : UInt32 :=
+  if dst == base || base ≥ 10 || need ≥ 256 then need else
+    let more := nextReadSpan slots pc base lo need
+    if need < more && more ≤ 256 then more else need
+
+theorem readProbeSpan_bounds (slots : ByteArray) (pc : Nat) (dst base : Reg)
+    (lo : Int32) (need : UInt32) :
+    need ≤ readProbeSpan slots pc dst base lo need ∧
+    (readProbeSpan slots pc dst base lo need = need ∨
+      (readProbeSpan slots pc dst base lo need).toNat ≤ 256) := by
+  unfold readProbeSpan
+  split
+  · exact ⟨UInt32.le_refl _, Or.inl rfl⟩
+  · dsimp only
+    split
+    · next h =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      exact ⟨UInt32.le_of_lt h.1, Or.inr (UInt32.le_iff_toNat_le.mp h.2)⟩
+    · exact ⟨UInt32.le_refl _, Or.inl rfl⟩
+
+#trjitt_verify_axioms readProbeSpan_bounds
+
 /-- CPS zero-tuple `.fastWin*` / paired-window classifier (`0` 6-tuple `Prod` allocations,
     `0` `IrOpView` boxes; compiles to unboxed LCNF join points). -/
 @[inline] def fastWinInfoRawCPS {α : Type} (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
-    (onHit : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss : Unit → α) : α :=
+    (onHit : UInt8 → Bool → Reg → Int32 → UInt32 → α) (onMiss : Unit → α) (extend : Bool := true) : α :=
   let tag := IrOpView.byte0 lo
   if tag == 25 then
     let f := IrOpView.byte1 lo
@@ -456,7 +514,9 @@ def linearDeoptEnd (ir : PackedIrProg) (sp ep : Nat) : Nat :=
     let delta := IrOpView.half3 lo
     let minOffI : Int := origOff.toInt - (delta.toNat : Int)
     let spanN : Nat := delta.toNat + w.bytes.toNat
-    onHit ws false base (Int32.ofInt minOffI) spanN.toUInt32
+    let start := Int32.ofInt minOffI
+    let need := spanN.toUInt32
+    onHit ws false base start (if extend then readProbeSpan ir.slots pc (IrOpView.byte2 lo) base start need else need)
   else if tag == 26 || tag == 27 then
     let f := IrOpView.byte1 lo
     let ws := f &&& 1

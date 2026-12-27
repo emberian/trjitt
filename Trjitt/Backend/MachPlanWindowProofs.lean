@@ -46,8 +46,8 @@ structure Access where
   span : UInt32
 
 /-- The window access of slot `pc`, if it is one. -/
-def winInfo (ir : PackedIrProg) (pc : Nat) : Option Access :=
-  fastWinInfoRawCPS ir pc (rawLoAt ir pc) (fun a b c d e => some ⟨a, b, c, d, e⟩) fun _ => none
+def winInfo (ir : PackedIrProg) (pc : Nat) (extend : Bool := true) : Option Access :=
+  fastWinInfoRawCPS ir pc (rawLoAt ir pc) (fun a b c d e => some ⟨a, b, c, d, e⟩) (fun _ => none) extend
 
 theorem cps_eq {α : Type} (ir : PackedIrProg) (pc : Nat)
     (h : UInt8 → Bool → Reg → Int32 → UInt32 → α) (m : Unit → α) :

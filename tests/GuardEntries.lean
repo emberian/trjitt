@@ -22,7 +22,59 @@ private def checkDiamond (kind : MacroKind) (body : Array UInt8) : IO Unit := do
   for i in [1:span.toNat] do
     let .coldMidBlock .. := pl.callxTable[3+i]! | throw <| IO.userError "warm macro interior"
 
+/-- Check the actual right-to-left plans on the Quick path. The child's
+    public entry stays checked even when the hot fallthrough skips it. -/
+private def checkQuickEdges : IO Unit := do
+  let text := ByteArray.mk #[
+    0x79,0x10,0,0,0,0,0,0, 0xa5,0,3,0,136,0,0,0,
+    0x79,0x13,8,0,0,0,0,0, 0x55,3,1,0,0,0,0,0,
+    0x79,0x10,128,0,0,0,0,0, 0x95,0,0,0,0,0,0,0]
+  let .ok ir := FastFrontend.verifyAndLiftPacked .v3 {} text
+    | throw <| IO.userError "verification failed for the length check"
+  let q := OptPreset.quick.pass.run ir
+  let cfg := FastFrontend.buildBlockBoundsCfg q
+  let pl := buildMachPlan q cfg
+  let stream := X64Stream.build q cfg
+  for edges in [WindowEdges.plan q pl.blocks, X64Emit.streamEdges q stream.headers stream.block] do
+    let .guarded1 g := edges[0]!.kind | throw <| IO.userError "missing Quick guard"
+    unless edges[0]!.reuseNext && edges[1]!.reuseNext && !edges[2]!.reuseNext &&
+        g.baseReg == 1 && g.minOff == 0 && g.span == 136 && !g.writable do
+      throw <| IO.userError s!"expected one read check over 136 bytes on fallthrough, got {repr pl.blocks}"
+
+  -- Load the same two keys in the opposite order. The second pair must
+  -- keep the first pair's physical slots, with different spans.
+  let dual := ByteArray.mk #[
+    0x79,0x13,8,0,0,0,0,0, 0x79,0x24,8,0,0,0,0,0,
+    0x5d,0x43,2,0,0,0,0,0, 0x79,0x23,24,0,0,0,0,0,
+    0x79,0x14,0,0,0,0,0,0, 0x95,0,0,0,0,0,0,0]
+  let .ok raw := FastFrontend.verifyAndLiftPacked .v3 {} dual
+    | throw <| IO.userError "verification failed for the key pair"
+  let r := OptPreset.quick.pass.run raw
+  let blocks := X64Stream.build r (FastFrontend.buildBlockBoundsCfg r)
+  let ab := X64Emit.streamEdges r blocks.headers blocks.block
+  let .guarded2 a b := ab[0]!.kind | throw <| IO.userError "missing Quick pair"
+  unless ab[0]!.reuseNext && a.baseReg == 1 && a.minOff == 0 && a.span == 16 &&
+      b.baseReg == 2 && b.minOff == 8 && b.span == 24 && a.winSlot != b.winSlot do
+    throw <| IO.userError "Quick lost the two window pointers on reversed use"
+  -- The constant between the load and the branch prevents the private
+  -- route. The ordinary fallthrough can still use a checked XMM copy.
+  let mixed := ByteArray.mk #[
+    0x79,0x10,0,0,0,0,0,0, 0x18,3,0,0,42,0,0,0, 0,0,0,0,1,0,0,0,
+    0x5d,0x30,2,0,0,0,0,0, 0x79,0x12,160,0,0,0,0,0,
+    0x79,0x11,168,0,0,0,0,0, 0x95,0,0,0,0,0,0,0]
+  let .ok raw := FastFrontend.verifyAndLiftPacked .v3 {} mixed
+    | throw <| IO.userError "verification failed for the XMM copy"
+  let r := OptPreset.quick.pass.run raw
+  let bs := X64Stream.build r (FastFrontend.buildBlockBoundsCfg r)
+  let edges := X64Emit.streamEdges r bs.headers bs.block
+  let hints := X64Xmm.plan r bs.headers.size bs.block edges
+  let copy := (X64Xmm.hint hints 4).first
+  unless !edges[0]!.reuseNext && copy.xmm != 0 && copy.delta == 160 &&
+      copy.xmm == (X64Xmm.hint hints 0).save0 do
+    throw <| IO.userError "missing checked copy on the ordinary fallthrough"
+
 private def checkShapes : IO Unit := do
+  checkQuickEdges
   -- LDDW r7, textVaddr+8 followed by callx r7. The value names an
   -- invalid target. It must not split the instruction loading it.
   let (_, wide) ← compileText (ByteArray.mk #[

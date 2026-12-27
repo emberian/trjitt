@@ -236,9 +236,10 @@ theorem defMask_slot (h : (IrOpView.byte0 (rawLoAt ir j) == 28) = false) :
     first | rfl | (cases h)
 
 theorem winInfo_load {ws : UInt8} {w : MemWidth} {dst base : Reg} {off : Int16} {d : UInt16}
-    (h : ir.getSlot j = .fastWinLoad ws w dst base off d) :
-    winInfo ir j = some ⟨ws, false, base, Int32.ofInt (off.toInt - d.toNat),
-      (d.toNat + w.bytes.toNat).toUInt32⟩ := by
+    (h : ir.getSlot j = .fastWinLoad ws w dst base off d) (extend : Bool := true) :
+    winInfo ir j extend = some ⟨ws, false, base, Int32.ofInt (off.toInt - d.toNat),
+      if extend then readProbeSpan ir.slots j dst base (Int32.ofInt (off.toInt - d.toNat))
+        (d.toNat + w.bytes.toNat).toUInt32 else (d.toNat + w.bytes.toNat).toUInt32⟩ := by
   change IrOpView.decodeSlot (ir.getSlotRaw j).1 _ = _ at h
   rw [← rawLoAt_eq] at h
   unfold winInfo
@@ -254,6 +255,15 @@ theorem winInfo_load {ws : UInt8} {w : MemWidth} {dst base : Reg} {off : Int16} 
     first
     | (cases h; done)
     | (cases h; unfold fastWinInfoRawCPS; simp only [h']; rfl)
+
+/-- The unextended descriptor still records exactly the load's high endpoint. -/
+theorem winInfo_load_exact {ws : UInt8} {w : MemWidth} {dst base : Reg} {off : Int16} {d : UInt16}
+    (h : ir.getSlot j = .fastWinLoad ws w dst base off d) :
+    winInfo ir j false = some ⟨ws, false, base, Int32.ofInt (off.toInt - d.toNat),
+      (d.toNat + w.bytes.toNat).toUInt32⟩ :=
+  winInfo_load h false
+
+#trjitt_verify_axioms winInfo_load_exact
 
 theorem winInfo_storeReg {ws : UInt8} {w : MemWidth} {src base : Reg} {off : Int16} {d : UInt16}
     (h : ir.getSlot j = .fastWinStoreReg ws w base src off d) :
@@ -307,10 +317,11 @@ structure Guard (ir : PackedIrProg) (sl j : Nat) (gs : List Access) (ws : UInt8)
   perm  : wr = true → g.wr = true
   free  : ∀ i, Strides ir sl i → i < j → hasReg (defMask (rawLoAt ir i)) base = false
 
-theorem Cover.guard (h : Cover ir sl e gs) (hj : Strides ir sl j) (hlt : j < e) {ws : UInt8} {base : Reg}
+theorem Cover.guardWithin (h : Cover ir sl e gs) (hj : Strides ir sl j) (hlt : j < e) {ws : UInt8} {base : Reg}
     {wr : Bool} {off : Int} {delta bytes : Nat} (hd : delta < 65536) (hb : bytes ≤ 32)
     (ho : -32776 ≤ off ∧ off < 32768)
-    (hx : winInfo ir j = some ⟨ws, wr, base, Int32.ofInt (off - delta), (delta + bytes).toUInt32⟩) :
+    {span : UInt32} (hle : (delta + bytes).toUInt32 ≤ span)
+    (hx : winInfo ir j = some ⟨ws, wr, base, Int32.ofInt (off - delta), span⟩) :
     ∃ g, Guard ir sl j gs ws base off delta bytes wr g := by
   obtain ⟨g, hm, hin, hf⟩ := h j _ hj hlt hx
   refine ⟨g, hm, hin.ws.symm, hin.base.symm, ?_, ?_, hin.wr, ?_⟩
@@ -318,13 +329,20 @@ theorem Cover.guard (h : Cover ir sl e gs) (hj : Strides ir sl j) (hlt : j < e) 
     show (Int32.ofInt (off - delta)).toInt + _ = _
     rw [Int32.toInt_ofInt_of_le (by omega) (by omega)]
     omega
-  · have h1 := UInt32.le_iff_toNat_le.mp hin.span
+  · have h1 := UInt32.le_iff_toNat_le.mp (UInt32.le_trans hle hin.span)
     have h2 : ((delta + bytes).toUInt32).toNat = delta + bytes := by
       change (delta + bytes) % 4294967296 = _
       exact Nat.mod_eq_of_lt (by omega)
     exact Nat.le_trans (Nat.le_of_eq h2.symm) h1
   · have hbe : g.base = base := hin.base.symm
     rw [← hbe]; exact hf
+
+theorem Cover.guard (h : Cover ir sl e gs) (hj : Strides ir sl j) (hlt : j < e) {ws : UInt8} {base : Reg}
+    {wr : Bool} {off : Int} {delta bytes : Nat} (hd : delta < 65536) (hb : bytes ≤ 32)
+    (ho : -32776 ≤ off ∧ off < 32768)
+    (hx : winInfo ir j = some ⟨ws, wr, base, Int32.ofInt (off - delta), (delta + bytes).toUInt32⟩) :
+    ∃ g, Guard ir sl j gs ws base off delta bytes wr g :=
+  h.guardWithin hj hlt hd hb ho (UInt32.le_refl _) hx
 
 theorem off_range (o : Int16) : -32776 ≤ o.toInt ∧ o.toInt < 32768 := by
   have h1 := o.le_toInt
@@ -338,7 +356,8 @@ theorem cover_load (h : Cover ir sl e gs) (hj : Strides ir sl j) (hlt : j < e) {
     {w : MemWidth} {dst base : Reg} {off : Int16} {d : UInt16}
     (hop : ir.getSlot j = .fastWinLoad ws w dst base off d) :
     ∃ g, Guard ir sl j gs ws base off.toInt d.toNat w.bytes.toNat false g :=
-  h.guard hj hlt d.toNat_lt (width_le w) (off_range off) (winInfo_load hop)
+  h.guardWithin hj hlt d.toNat_lt (width_le w) (off_range off)
+    (readProbeSpan_bounds ir.slots j dst base (Int32.ofInt (off.toInt - d.toNat)) _).1 (winInfo_load hop)
 
 theorem cover_storeReg (h : Cover ir sl e gs) (hj : Strides ir sl j) (hlt : j < e) {ws : UInt8}
     {w : MemWidth} {src base : Reg} {off : Int16} {d : UInt16}

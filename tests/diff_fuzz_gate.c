@@ -2126,6 +2126,62 @@ static int stack_premise(const TrjittNativeCtx *c, uint32_t max_call_depth, int 
            c->stack_wptr == c->stack_ptr;
 }
 
+/* The first word supplies the length checked by the guest. A wide probe may
+ * fail even though the executed accesses all fit. Lying about the length
+ * must instead fault at the first bad load, with the original width and CU. */
+static int run_window_fallthrough_gate(void) {
+    static const uint16_t ends[] = {24, 128};
+    for (size_t w = 0; w < sizeof ends / sizeof ends[0]; ++w) {
+        const uint16_t off = ends[w];
+        FuzzProg p = {0};
+        emit_raw(&p, 0x79, 0, 1, 0, 0);            /* r0 = [r1] */
+        emit_raw(&p, 0xa5, 0, 0, 3, off + 8);      /* short -> exit */
+        emit_raw(&p, 0x79, 3, 1, 8, 0);
+        emit_raw(&p, 0x55, 3, 0, 1, 0);            /* tagged -> exit */
+        emit_raw(&p, 0x79, 0, 1, off, 0);
+        emit_raw(&p, 0x95, 0, 0, 0, 0);
+        for (size_t m = 0; m < N_ALL_MODES; ++m) {
+            TrjittHostConfig cfg = {.max_call_depth = 8, .stack_frame_size = FRAME_SIZE,
+                                    .flags = ALL_MODES[m].flag};
+            TrjittHostProgram *prog = NULL;
+            if (trjitt_host_compile_with_config(p.code, 8U * p.n_slots, 0, 3, &cfg, &prog) != 0) return 1;
+            for (unsigned path = 0; path < 6; ++path) {
+                uint64_t words[17] = {path == 0 ? 16 : 136, path == 1};
+                words[off / 8] = 123;
+                const uint64_t lengths[] = {16, 16, 16, 8, 7, sizeof words};
+                const unsigned stop[] = {5, 5, 4, 2, 0, 5};
+                const unsigned cost[] = {3, 5, 5, 3, 1, 6};
+                const unsigned addr[] = {0, 0, off, 8, 0, 0};
+                for (unsigned budget = 0; budget <= 7; ++budget) {
+                    TrjittNativeCtx c = {.cu = budget, .input_ptr = (uint8_t *)words, .input_len = lengths[path]};
+                    c.regs[1] = MM_INPUT_START;
+                    c.regs[10] = MM_STACK_START + FRAME_SIZE;
+                    const int ooc = budget < cost[path];
+                    const int fault = stop[path] != 5;
+                    const unsigned want = ooc ? TRJITT_HOST_EXIT_OOC :
+                        fault ? TRJITT_HOST_EXIT_ACCESS_VIOL : TRJITT_HOST_EXIT_OK;
+                    if (!exec_checked(prog, &c, NULL) || c.exit_code != want ||
+                        c.cu != (ooc ? 0 : budget - cost[path]) ||
+                        (!ooc && (c.halt_pc != stop[path] ||
+                         (fault ? (c.fault_vaddr != MM_INPUT_START + addr[path] ||
+                                   c.fault_kind != TRJITT_FAULT_LOAD_AV || c.fault_len != 8)
+                                : c.regs[0] != (path == 5 ? 123 : words[0]))))) {
+                        fprintf(stderr, "window fallthrough %s off=%u path=%u budget=%u exit=%u pc=%" PRIu64
+                            " cu=%" PRId64 " addr=%" PRIx64 " len=%u r0=%" PRIu64 "\n",
+                            ALL_MODES[m].name, off, path, budget, c.exit_code, c.halt_pc, c.cu,
+                            c.fault_vaddr, c.fault_len, c.regs[0]);
+                        trjitt_host_free(prog);
+                        return 1;
+                    }
+                }
+            }
+            trjitt_host_free(prog);
+        }
+    }
+    puts("[window-fallthrough] short, tagged, faulting and complete reads passed at every budget");
+    return 0;
+}
+
 /* What `trjitt_host_exec` returns: out of units is a halt of the guest, and for native code a stack too short for the call depth
  * is an error of the host. */
 static int run_halt_contract_gate(void) {
@@ -3347,7 +3403,8 @@ int main(int argc, char **argv) {
         return run_self_test_mutations();
     }
     if (only_idx < 0 &&
-        (run_halt_contract_gate() != 0 || run_same_page_mru_and_bad_guess_gate() != 0 || run_wrapper_mem_call_gate() != 0)) {
+        (run_halt_contract_gate() != 0 || run_window_fallthrough_gate() != 0 ||
+         run_same_page_mru_and_bad_guess_gate() != 0 || run_wrapper_mem_call_gate() != 0)) {
         return 1;
     }
 

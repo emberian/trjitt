@@ -44,6 +44,17 @@ theorem span_ok {d b : Nat} (hd : d < 65536) (hb : 0 < b ∧ b ≤ 32) : 0 < ((d
     exact Nat.mod_eq_of_lt (by omega)
   omega
 
+theorem readProbeSpan_ok {slots : ByteArray} {pc : Nat} {dst base : Reg} {lo : Int32}
+    {need : UInt32} (h : 0 < need.toNat ∧ need.toNat < 2 ^ 31) :
+    0 < (readProbeSpan slots pc dst base lo need).toNat ∧
+      (readProbeSpan slots pc dst base lo need).toNat < 2 ^ 31 := by
+  obtain ⟨le, eq | bound⟩ := readProbeSpan_bounds slots pc dst base lo need
+  · rw [eq]; exact h
+  · have := UInt32.le_iff_toNat_le.mp le
+    omega
+
+#trjitt_verify_axioms readProbeSpan_ok
+
 theorem width_pos (w : MemWidth) : 0 < w.bytes.toNat ∧ w.bytes.toNat ≤ 32 := by cases w <;> decide
 
 theorem slot_lt (hw : PackedIrWf ir) {q : Nat} (h : ir.getSlot q ≠ .empty) : q < ir.numSlots :=
@@ -61,7 +72,7 @@ theorem access_ok (wf : TargetIrWf ir) {q : Nat} (hq : q < ir.numSlots) (ha : (i
   | fastWinLoad ws w d base off dl =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
     have s := span_ok dl.toNat_lt (width_pos w)
-    exact ⟨_, winInfo_load hop, ⟨win_slot hw.1.1, reg_lt hw.2, s.1, s.2⟩, rfl, rfl⟩
+    exact ⟨_, winInfo_load hop, .of (win_slot hw.1.1) (reg_lt hw.2) (readProbeSpan_ok s), rfl, rfl⟩
   | fastWinStoreReg ws w base src off dl =>
     simp only [IrOpView.operandOk, Bool.and_eq_true] at hw
     have s := span_ok dl.toNat_lt (width_pos w)

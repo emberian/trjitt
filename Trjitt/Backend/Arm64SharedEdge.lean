@@ -48,15 +48,19 @@ theorem held_covers {j k : SliceKind} (h : Held ver env (guardsOf k) st s) (c : 
   have one : ∀ {a b : WindowGuardPlan}, a ∈ guardsOf k → covers a b = true → ∃ L, GuestMapped ver env L st.vm.mem s ∧ WinHeld L st s b := fun ha hc => by
     obtain ⟨L, h1, h2⟩ := h _ ha
     exact ⟨L, h1, winHeld_covers h2 hc⟩
-  cases k <;> cases j <;> simp only [coversSlice, Bool.false_eq_true, Bool.and_eq_true] at c
+  cases k <;> cases j <;> simp only [coversSlice, Bool.false_eq_true, Bool.and_eq_true, Bool.or_eq_true] at c
   · intro g hg
     rw [List.mem_singleton.mp hg]
     exact one List.mem_cons_self c
   · intro g hg
     rcases List.mem_cons.mp hg with rfl | hg
-    · exact one List.mem_cons_self c.1
+    · rcases c with c | c
+      · exact one List.mem_cons_self c.1
+      · exact one (List.mem_cons_of_mem _ List.mem_cons_self) c.2
     · rw [List.mem_singleton.mp hg]
-      exact one (List.mem_cons_of_mem _ List.mem_cons_self) c.2
+      rcases c with c | c
+      · exact one (List.mem_cons_of_mem _ List.mem_cons_self) c.2
+      · exact one List.mem_cons_self c.1
 
 end Windows
 

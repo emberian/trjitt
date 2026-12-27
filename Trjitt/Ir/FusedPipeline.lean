@@ -5612,7 +5612,7 @@ private def assignFusedRunWinsLoop (runs : Array FusedWinRun) :
       assignFusedRunWinsLoop runs rem (rid + 1) runWin
         w0Start w0End w0Cnt w0Rid w1Start w1End w1Cnt w1Rid
 
-/-- Non-evicting count-aware LRU 2-slot (`win0`, `win1`) interval coloring over one block's
+/-- Non-evicting count-aware LRU 2-slot (`win0`, `win1`) interval coloring over the group's
     `r0..r10` memory runs. Every run receives `1` (`win0`) or `2` (`win1`) without ever zeroing an
     earlier overlapping run back to slow `translateLoad`/`translateStore`; when both slots are live,
     the lower-count slot (tie-broken by older start PC) is displaced so short runs never starve
@@ -5651,7 +5651,7 @@ private def fusedRewriteWinCandsLoop {p : PackedIrProg} {mprot : BitSet}
     let runWin := assignFusedRunWins runs
     fusedRewriteWinCandsLoop hsz winPcs winRunIds runs runWin winPcs.size 0 acc
 
-/-- Pass 1 over one basic block `[cur, endPc)`:
+/-- Pass 1 over one block or a group of fallthroughs `[cur, endPc)`:
     - Reads `acc.prog.getSlot cur` ONCE (`0` `p` retention at runtime!),
     - Lowers fixed-frame `r10` ops in `[-stackFrameSize, -w]` to `.fastFrame*` and `.frameBump` IN PLACE (`RC = 1`),
     - Coalesces all remaining `r0..r10` memory ops (including `[r10 + off >= 0]` caller stack-arg accesses
@@ -5664,9 +5664,8 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
   | 0, _, acc, _, runs, winPcs, winRunIds => finishFusedBlock hsz acc runs winPcs winRunIds
   | rem + 1, cur, acc, regRun, runs, winPcs, winRunIds =>
     if cur < endPc then
-      -- Arithmetic definitions (other than a potential stack bump) only
-      -- close runs. Direct transfers end runs.
-      -- Neither needs an instruction object or the upper slot word.
+      -- A conditional inside a group preserves all bases. Definitions
+      -- still close the corresponding run, calls and jumps close all runs.
       let pos := 16 * cur
       let lo := if pos + 16 ≤ acc.prog.slots.size then baReadU64LE acc.prog.slots pos else 0
       let tag := IrOpView.byte0 lo
@@ -5676,7 +5675,8 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
         let stride := if tag == 6 then 2 else 1
         fusedScanAndLowerFrameLoop hsz endPc rem (cur + stride) acc regRun runs winPcs winRunIds
       else if 10 ≤ tag && tag ≤ 18 then
-        fusedScanAndLowerFrameLoop hsz endPc rem (cur + 1) acc #[] runs winPcs winRunIds
+        let keep := 11 ≤ tag && tag ≤ 14 && cur + 1 < endPc
+        fusedScanAndLowerFrameLoop hsz endPc rem (cur + 1) acc (if keep then regRun else #[]) runs winPcs winRunIds
       else if 7 ≤ tag && tag ≤ 9 then
         let lo := fusedLo acc.prog cur
         let base := if tag == 7 then IrOpView.byte3 lo else dst
@@ -6021,7 +6021,40 @@ theorem optimizePackedForwardWin_numSlots_eq (p : PackedIrProg) :
     (optimizePackedForwardWin.run p).numSlots = p.numSlots :=
   fusedPass_numSlots_eq true p
 
-/-- Lower a block as soon as its next leader is known. The header invariant
+/-- A compare group ends in a conditional or a return. Keep its one
+    or two input pointers live until the branch. -/
+@[inline] private def compareEnd (tag : UInt8) : Bool :=
+  (11 ≤ tag && tag ≤ 14) || tag == 18
+
+/-- Match complete load/compare groups. A shared minimum on an unrelated
+    path can turn an exact singleton into a slow replay at a join. Public
+    leaders stay in the program and the backend independently checks each
+    private fallthrough before bypassing any probe. -/
+@[inline] private def quickLoadContinuation (p : PackedIrProg) (pc : Nat) : Bool :=
+  let i := 16 * pc
+  let slots := p.slots
+  if i < 32 || i + 32 > slots.size || slots.get! i != 7 then false else
+  let branch := slots.get! (i - 16)
+  let last := i - 32
+  if branch < 11 || branch > 14 || slots.get! last != 7 then false else
+  let a := slots.get! (last + 3)
+  let b := slots.get! (i + 3)
+  if a ≥ 10 || b ≥ 10 then false else
+  if p.isLeader (pc - 2) then
+    a == b && slots.get! (last + 2) != a && slots.get! (i + 2) != a &&
+      compareEnd (slots.get! (i + 16))
+  else
+    let first := i - 48
+    if i < 48 || i + 48 > slots.size || !p.isLeader (pc - 3) ||
+        slots.get! first != 7 || slots.get! (i + 16) != 7 ||
+        !compareEnd (slots.get! (i + 32)) then false else
+    let c := slots.get! (first + 3)
+    let d := slots.get! (i + 19)
+    let keeps := fun (pos : Nat) => slots.get! (pos + 2) != a && slots.get! (pos + 2) != c
+    c < 10 && c != a && ((c == b && a == d) || (a == b && c == d)) &&
+      keeps first && keeps last && keeps i && keeps (i+16)
+
+/-- Lower each group up to the next independent leader. The header invariant
     preserves the leader bitmap across all slot rewrites. A start of `n`
     means no leader has been seen, so a prefix before the first stays untouched. -/
 private def quickLowerLoop {p : PackedIrProg} {mprot : BitSet}
@@ -6030,7 +6063,7 @@ private def quickLowerLoop {p : PackedIrProg} {mprot : BitSet}
   | 0, _, start, acc =>
     if start < n then fusedScanAndLowerFrameLoop hsz n (n - start) start acc #[] #[] #[] #[] else acc
   | rem + 1, pc, start, acc =>
-    if acc.prog.isLeader pc then
+    if acc.prog.isLeader pc && !quickLoadContinuation acc.prog pc then
       let acc := if start < pc then
           fusedScanAndLowerFrameLoop hsz pc (pc - start) start acc #[] #[] #[] #[]
         else acc
@@ -6052,7 +6085,7 @@ private def runOptimizePackedQuickLinear (p : PackedIrProg) : PackedIrProg :=
   else p
 
 /-- Single-pass linear `r10` stack-alias fold + frame and dual-window lowering for `OptPreset.quick`.
-    Skips CFG construction, `ExactFlow`, forward RPO dataflow, dominator recoloring,
+    Shares colors and minima across load/compare fallthroughs. Skips CFG construction, `ExactFlow`, forward RPO dataflow, dominator recoloring,
     backward liveness, dead-definition removal, and macro search. -/
 def optimizePackedQuick : VerifiedPackedPass packedSemantics.runFuel where
   name       := "optimizePackedQuick"

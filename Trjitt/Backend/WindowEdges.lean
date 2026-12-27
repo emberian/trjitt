@@ -13,7 +13,8 @@ def covers (a b : WindowGuardPlan) : Bool :=
 
 def coversSlice : SliceKind → SliceKind → Bool
   | .guarded1 a, .guarded1 b => covers a b
-  | .guarded2 a c, .guarded2 b d => covers a b && covers c d
+  | .guarded2 a c, .guarded2 b d =>
+    (covers a b && covers c d) || (covers a d && covers c b)
   | _, _ => false
 
 def widen (a b : WindowGuardPlan) : WindowGuardPlan :=
@@ -21,11 +22,16 @@ def widen (a b : WindowGuardPlan) : WindowGuardPlan :=
 
 def candidate : SliceKind → SliceKind → SliceKind
   | .guarded1 a, .guarded1 b => .guarded1 (widen a b)
-  | .guarded2 a c, .guarded2 b d => .guarded2 (widen a b) (widen c d)
+  | .guarded2 a c, .guarded2 b d =>
+    -- Slice order is first use order. Each pointer stays in its own slot.
+    .guarded2 (widen a (if a.winSlot == b.winSlot then b else d))
+      (widen c (if a.winSlot == b.winSlot then d else b))
   | _, _ => .plain
 
-def small (a : WindowGuardPlan) : Bool :=
-  !a.clobbersHostReg && !a.writable && a.baseReg.toNat < 11 && a.span > 0 && a.span ≤ 128
+/-- The default matches the 256-byte bound for a local run. Keep the bound
+    explicit for the span proofs and below the Arm immediate limit. -/
+def small (a : WindowGuardPlan) (limit : UInt32 := 256) : Bool :=
+  !a.clobbersHostReg && !a.writable && a.baseReg.toNat < 11 && a.span > 0 && a.span ≤ limit
 
 def eligible : SliceKind → Bool
   | .guarded1 a => small a

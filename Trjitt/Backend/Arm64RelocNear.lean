@@ -97,15 +97,15 @@ theorem slots_words (isl : UInt32) (bi stop : Nat) : ∀ (n k : Nat) (t : SlotSt
 
 /-! ## Window checks -/
 
-theorem small_span {g : WindowGuardPlan} (h : small g = true) : g.span.toNat ≤ 128 := by
+theorem small_span {g : WindowGuardPlan} {limit : UInt32} (h : small g limit = true) : g.span.toNat ≤ limit.toNat := by
   unfold small at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact UInt32.le_iff_toNat_le.mp h.2
 
 theorem widen_words {a b : WindowGuardPlan} (h1 : small a = true) (h2 : small (widen a b) = true) :
     measureArm64IndexedWinGuardWords (widen a b) true = measureArm64IndexedWinGuardWords a true := by
-  have s1 := small_span h1
-  have s2 := small_span h2
+  have s1 : a.span.toNat ≤ 256 := small_span h1
+  have s2 : (widen a b).span.toNat ≤ 256 := small_span h2
   unfold measureArm64IndexedWinGuardWords measureArm64SubSpanWords
   dsimp only
   rw [ite_eq_left (show (widen a b).span.toNat < 4096 by omega), ite_eq_left (show a.span.toNat < 4096 by omega)]

@@ -1143,10 +1143,12 @@ theorem checkedWindow_shrink {arena : NativeArena} {vm : VmState} {ptr : UInt8 �
 theorem holdsWindows_weaken {arena : NativeArena} {vm : VmState} {ptr : UInt8 → BitVec 64}
     {a b : SliceKind} (h : coversSlice a b = true)
     (valid : HoldsWindows arena vm ptr a) : HoldsWindows arena vm ptr b := by
-  cases a <;> cases b <;> simp only [coversSlice, Bool.and_eq_true, HoldsWindows] at h valid ⊢ <;>
+  cases a <;> cases b <;> simp only [coversSlice, Bool.or_eq_true, Bool.and_eq_true, HoldsWindows] at h valid ⊢ <;>
     try contradiction
   · exact checkedWindow_shrink h valid
-  · exact ⟨checkedWindow_shrink h.1 valid.1, checkedWindow_shrink h.2 valid.2⟩
+  · rcases h with h | h
+    · exact ⟨checkedWindow_shrink h.1 valid.1, checkedWindow_shrink h.2 valid.2⟩
+    · exact ⟨checkedWindow_shrink h.2 valid.2, checkedWindow_shrink h.1 valid.1⟩
 
 private theorem moveWindow {arena : NativeArena} {vm vm' : VmState} {ptr : BitVec 64}
     {g : WindowGuardPlan} (mem : vm'.mem = vm.mem)

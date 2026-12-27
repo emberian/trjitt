@@ -5,8 +5,9 @@ import Trjitt.Backend.X64OpEmitArms
 /-!
 # What `emitX64Op` writes for `pubkeyEqBranch` outside a guarded slice
 
-`slowPubkeyBuf` is the code; `emit_slowPubkey` says the emitter writes it, with the fault stub of
-each word allocated for the slot and refund of the load it stands for.
+`emit_slowPubkey` identifies the emitted code buffer, including references to
+the fault labels. See `emit_slowPubkey_state` for the allocations in the emitter
+state and the PC and refund associated with each load.
 -/
 
 set_option linter.unusedSimpArgs false

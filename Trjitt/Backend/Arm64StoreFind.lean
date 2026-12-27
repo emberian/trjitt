@@ -4,7 +4,8 @@ import Trjitt.Backend.Arm64Lookup
 /-!
 # The search of the ARM64 store helper
 
-`storeSearch` runs the binary search over a sorted table of any length: it ends at the last entry that starts at or below the address.
+`storeSearch` runs the binary search over a nonempty sorted table. It chooses the last start at or
+below the address, falling back to index zero if the address precedes the first start.
 `storeFind` is the result for a table, and `storeFind_at` reads it off the entry the search ends at.
 -/
 
@@ -136,7 +137,8 @@ theorem storeRounds (base : BitVec 64) (i : Nat) {tab : BitVec 64} {N : Nat} {ke
       exact ⟨s8, lo', c8.widen (by decide), by rw [hv]; exact ⟨by omega, n2, fun j h4 h5 => n3 j (by omega) h5⟩,
         (g8.gpr _ (by decide)).trans x7⟩
 
-/-- **The search of the store helper**: it ends at the last entry that starts at or below the address. -/
+/-- The store helper returns a cursor to the last entry starting at or below the address,
+    or to the first entry if none qualifies. The cursor alone does not establish a hit. -/
 theorem storeSearch (base : BitVec 64) (i : Nat) {tab : BitVec 64} {N : Nat} {key : Nat → BitVec 64} {s : ArmState}
     (hpc : r .PC s = wordAddr base i) (herr : r .ERR s = .None) (hw : HasWords base i s storeSearchWords)
     (hk : Keys s tab N key) (hN : 0 < N) (hx : r (.GPR xCallDepth) s = tab)

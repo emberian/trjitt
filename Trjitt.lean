@@ -768,6 +768,10 @@ import Trjitt.Avx512WholeRunSound
 import Trjitt.Backend.X64FundedUdiv128
 import Trjitt.Backend.Arm64MeterSim
 import Trjitt.Backend.Arm64MeterRun
+import Trjitt.Backend.NativeChargeExamples
+import Trjitt.Backend.NativeChargeSyscall
+import Trjitt.Backend.NativeChargeRun
+import Trjitt.Backend.NativeChargeWitness
 import Trjitt.Frontend.VerifiedFrontend
 import Trjitt.Frontend.StructuredImp
 import Trjitt.Ir.GeneralMiddleend

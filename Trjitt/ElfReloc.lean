@@ -570,16 +570,65 @@ def secNameBss       : ByteArray := ".bss".toUTF8
 def secNameData      : ByteArray := ".data".toUTF8
 def secNameDataRel   : ByteArray := ".data.rel".toUTF8
 
+/-- Tail-recursive NUL-byte scanner over `buf` starting at `i` for at most `fuel` bytes.
+    Structurally recursive on `fuel` so both compiled C (zero allocation) and the Lean kernel
+    (`decide +kernel`) reduce it without `partial` / `while`. -/
+@[specialize] def cstrScanEnd (buf : ByteArray) (i : Nat) : Nat → Nat
+  | 0 => i
+  | fuel + 1 => if buf.get! i != 0 then cstrScanEnd buf (i + 1) fuel else i
+
 /-- Compute `(start, len)` of a NUL-terminated string inside `[base, stop)` of `buf`
     with ZERO `ByteArray.extract` allocations. -/
-@[inline] def cstrSliceBounds (buf : ByteArray) (base stop relOff : Nat) : Nat × Nat := Id.run do
+@[inline] def cstrSliceBounds (buf : ByteArray) (base stop relOff : Nat) : Nat × Nat :=
   let start := base + relOff
   let lim := min stop buf.size
-  if start ≥ lim then return (start, 0)
-  let mut i := start
-  while i < lim && buf.get! i != 0 do
-    i := i + 1
-  return (start, i - start)
+  if start ≥ lim then (start, 0)
+  else (start, cstrScanEnd buf start (lim - start) - start)
+
+theorem cstrScanEnd_spec (buf : ByteArray) (i fuel : Nat) :
+    i ≤ cstrScanEnd buf i fuel ∧
+    cstrScanEnd buf i fuel ≤ i + fuel ∧
+    (∀ j, i ≤ j → j < cstrScanEnd buf i fuel → buf.get! j != 0) ∧
+    (cstrScanEnd buf i fuel < i + fuel → buf.get! (cstrScanEnd buf i fuel) == 0) := by
+  induction fuel generalizing i with
+  | zero =>
+    simp only [cstrScanEnd]
+    refine ⟨Nat.le_refl _, Nat.le_refl _, fun _ h1 h2 => by omega, fun h => by omega⟩
+  | succ fuel ih =>
+    unfold cstrScanEnd
+    split
+    · rename_i hne
+      obtain ⟨h1, h2, h3, h4⟩ := ih (i + 1)
+      refine ⟨by omega, by omega, fun j hj1 hj2 => ?_, fun hlt => h4 (by omega)⟩
+      by_cases hjeq : j = i
+      · subst hjeq; exact hne
+      · exact h3 j (by omega) hj2
+    · rename_i heq
+      have h0 : (buf.get! i == 0) = true := by
+        cases h : (buf.get! i == 0)
+        · exact absurd (by simp [bne, h]) heq
+        · rfl
+      exact ⟨Nat.le_refl _, by omega, fun _ h1 h2 => by omega, fun _ => h0⟩
+
+theorem cstrSliceBounds_spec (buf : ByteArray) (base stop relOff : Nat) :
+    let res := cstrSliceBounds buf base stop relOff
+    let start := base + relOff
+    let lim := min stop buf.size
+    res.1 = start ∧
+    res.1 + res.2 ≤ max start lim ∧
+    (∀ j, start ≤ j → j < start + res.2 → buf.get! j != 0) ∧
+    (start + res.2 < lim → buf.get! (start + res.2) == 0) := by
+  dsimp only [cstrSliceBounds]
+  split
+  · rename_i hge
+    refine ⟨rfl, by omega, fun _ h1 h2 => by omega, fun h => by omega⟩
+  · rename_i hlt
+    have ⟨h1, h2, h3, h4⟩ := cstrScanEnd_spec buf (base + relOff) (min stop buf.size - (base + relOff))
+    refine ⟨rfl, by omega, fun j hj1 hj2 => h3 j hj1 (by omega), fun h => ?_⟩
+    have hsub : base + relOff + (cstrScanEnd buf (base + relOff) (min stop buf.size - (base + relOff)) - (base + relOff)) =
+        cstrScanEnd buf (base + relOff) (min stop buf.size - (base + relOff)) := by omega
+    rw [hsub] at h ⊢
+    exact h4 (by omega)
 
 /-- Compare a slice `[start, start + len)` of `buf` against a precomputed `ByteArray`
     with ZERO heap allocations. -/

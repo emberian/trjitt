@@ -338,16 +338,21 @@ def guardsAt (pushed : Bool) (q : Shape) (disp : Int32) (hot : Nat) : List Byte 
 
 abbrev guards := guardsAt false
 
+/-- Mark the context slot of the child frame, 112 - 8 bytes below the
+    caller. A shared entry already has the return word on the stack. -/
+def watermark (pushed : Bool) : List Byte :=
+  mov64mr rsp (if pushed then -96 else -104) rsp
+
 /-- The miss goes to the following rel32 tail jump with the caller PC still
     in ECX. A hit returns without allocating a guest frame. -/
 def stubBytes (q : Shape) (bias disp : Int32) : List Byte :=
-  let hot := bodyBytes q bias disp ++ ret
+  let hot := watermark true ++ (bodyBytes q bias disp ++ ret)
   guardsAt true q disp hot.length ++ hot
 
 /-- Hot bytes skip the ten-byte slow path (MOV ecx, pc and CALL rel32).
     No relaxable fixup lies inside this span. -/
 def guardedBytes (q : Shape) (bias disp : Int32) : List Byte :=
-  let hot := bodyBytes q bias disp ++ jmpRel8 10
+  let hot := watermark false ++ (bodyBytes q bias disp ++ jmpRel8 10)
   guards q disp hot.length ++ hot
 
 def eligible (ir : Trjitt.Ir.PackedIrProg) (q : Shape) (bias : Nat) (disp : Int32) : Bool :=

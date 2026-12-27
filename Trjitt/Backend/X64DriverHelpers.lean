@@ -75,6 +75,35 @@ theorem label_code (h : DriverFits ir plan) {ks : List Nat} {s t : EmitState} {k
   have hcb : t.cb = f s.cb := by rw [ht, withCb_cb, markTargetHere_cb]
   rwa [hcb] at L
 
+/-- Keep the code up to its terminator. The trailing NOPs belong to no
+    target and need no execution rule. -/
+theorem LabelAt.unpad {tid origin alignment ahead gap : Nat} {b body : CodeBuf}
+    (L : LabelAt ir plan tid b (alignCodeBuf body origin alignment ahead gap))
+    (g : Grew b body) (h : DriverFits ir plan) : LabelAt ir plan tid b body := by
+  have pad : Grew body (alignCodeBuf body origin alignment ahead gap) := inferInstance
+  have hs := Nat.lt_of_le_of_lt L.ext.bytes.1 (wf_compiled h).sizeLt
+  have hw := (g.ext (Nat.lt_of_le_of_lt pad.le hs) L.wf).2
+  exact ⟨L.wf, (pad.ext hs hw).1.trans L.ext, L.lt, L.offset, L.valid, L.inside⟩
+
+#trjitt_verify_axioms LabelAt.unpad
+
+/-- Do the placement calculation before expanding the translation helpers. -/
+theorem label_aligned (h : DriverFits ir plan) {ks : List Nat} {s t : EmitState} {k : Nat}
+    {tid : UInt32} (f : CodeBuf → CodeBuf) (o n a : Nat)
+    (ht : t = (s.markTargetHere tid).withCb fun b => alignCodeBuf (f b) o n a 0)
+    (htid : tid = (ir.numSlots + k).toUInt32) (hk : k < 21) (hks : k ∉ ks)
+    (hst : Stage ir (drvInp plan) s) (T : Tail ir (drvInp plan) ks t) (hg : Grew s.cb t.cb)
+    (grow : Grew s.cb (f s.cb))
+    (hin : x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
+        s.cb.bytes.size < (compileX64 ir plan).code.size) :
+    LabelAt ir plan (ir.numSlots + k) s.cb (f s.cb) := by
+  have L := label_code h (k := k) (s := s) (t := t) (tid := tid)
+    (f := fun b => alignCodeBuf (f b) o n a 0) ht htid hk hks hst T hg hin
+  exact LabelAt.unpad (body := f s.cb) (origin := o) (alignment := n) (ahead := a)
+    (gap := 0) L grow h
+
+#trjitt_verify_axioms label_aligned
+
 /-- Everything up to the window-table refresh relaxes to an offset inside the image. -/
 theorem inside_before (h : DriverFits ir plan) {b : CodeBuf} (hw : CodeBufFixupsWf b)
     (hg : Grew b (sFaultShared ir (drvInp plan)).cb) :
@@ -167,19 +196,18 @@ theorem st_midEntry : Stage ir (drvInp plan) (sMidEntry ir (drvInp plan)) :=
 
 /-- The overrun stub (`numSlots + 9`): where a jump past the last slot goes. -/
 theorem compiled_overrun : LabelAt ir plan (ir.numSlots + 9) (sFault ir (drvInp plan)).cb
-    (sOverrun ir (drvInp plan)).cb := by
-  have e : sOverrun ir (drvInp plan) = overrunPhase ir (drvInp plan) (sFault ir (drvInp plan)) := by
-    unfold sOverrun; rfl
-  refine label_phase h (k := 9) (by decide)
-    (by decide) (stage_fault h) (t_overrun ir _ hf hk h.small) (r_overrun ir _ hf hk).tab.cb
-    (fun hs hlt => ?_)
+    (emitOverrun (sFault ir (drvInp plan)).cb ir.numSlots (drvTargets ir (drvInp plan))) := by
+  let shift := runtimeShift (sFault ir (drvInp plan)) (drvTargets ir (drvInp plan)) plan.hasCallReg
+  refine LabelAt.unpad (origin := shift.1) (alignment := 32) (ahead := epilogueLead)
+    (gap := min 85 shift.2) ?_ (by infer_instance) h
+  exact label_code h (k := 9) (tid := (drvTargets ir (drvInp plan)).overrunStub)
+    (f := fun b => alignCodeBuf (emitOverrun b ir.numSlots (drvTargets ir (drvInp plan)))
+      shift.1 32 epilogueLead (min 85 shift.2))
+    (by unfold sOverrun overrunPhase; rfl) rfl (by decide) (by decide) (stage_fault h)
+    (t_overrun ir _ hf hk h.small) (r_overrun ir _ hf hk).tab.cb
     (inside_before h (stage_fault h).tab.wf ((((r_overrun ir _ hf hk).tab.cb.trans
       (r_tested ir _ hf hk).tab.cb).trans (r_oocPure ir _ hf hk).tab.cb).trans
       ((r_epilogue ir _ hf hk).tab.cb.trans (r_faultShared ir _ hf hk).tab.cb)))
-  rw [e]
-  unfold overrunPhase
-  rw [withCb_tasks, mark_size]
-  exact ⟨rfl, mark_get (tid := (ir.numSlots + 9).toUInt32) hs hlt⟩
 
 /-- The meter test in front of the epilogue (`numSlots + 20`), falling through into `oocPureShared` and `epilogueCommon`. -/
 theorem compiled_epilogueTested : LabelAt ir plan (ir.numSlots + 20) (sOverrun ir (drvInp plan)).cb
@@ -225,10 +253,12 @@ theorem compiled_faultShared : LabelAt ir plan (ir.numSlots + 3) (sEpilogue ir (
 /-- The window-table refresh (`numSlots + 18`). -/
 theorem compiled_refresh : LabelAt ir plan (ir.numSlots + 18) (sFaultShared ir (drvInp plan)).cb
     (emitRet (emitX64InitRegionTables ir.version plan.cfg (sFaultShared ir (drvInp plan)).cb rdi
-      frameOffRoWinTbl frameOffWrWinTbl rsi)) :=
-  label_code h (k := 18) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
-    (f := fun b => emitRet (emitX64InitRegionTables ir.version plan.cfg b rdi frameOffRoWinTbl
-      frameOffWrWinTbl rsi))
+      frameOffRoWinTbl frameOffWrWinTbl rsi)) := by
+  refine LabelAt.unpad (origin := runtimeOrigin (sFaultShared ir (drvInp plan))) (alignment := 16)
+    (ahead := 0) (gap := 0) ?_ (by infer_instance) h
+  exact label_code h (k := 18) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
+    (f := fun b => alignCodeBuf (emitRet (emitX64InitRegionTables ir.version plan.cfg b rdi frameOffRoWinTbl
+      frameOffWrWinTbl rsi)) (runtimeOrigin (sFaultShared ir (drvInp plan))) 16 0 0)
     (by unfold sRefresh refreshPhase; rfl) rfl (by decide) (by decide) (st_faultShared h)
     (t_refresh ir _ hf hk h.small) (r_refresh ir _ hf hk).tab.cb (inside_refresh h)
 
@@ -237,40 +267,54 @@ theorem compiled_translateLoad : LabelAt ir plan (ir.numSlots + 1) (sRefresh ir 
     (emitX64TranslateHelper ir.version plan.cfg false
       (emitX64ExtFast false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16))
       (some (drvTargets ir (drvInp plan)).refreshWinTables)) := by
+  let src := sRefresh ir (drvInp plan)
+  let t := drvTargets ir (drvInp plan)
+  let f := fun b => emitX64TranslateHelper ir.version plan.cfg false
+    (emitX64ExtFast false b (frameOffCtx + 16)) (some t.refreshWinTables)
   have T := t_load ir (drvInp plan) hf hk h.small
-  have e : sLoad ir (drvInp plan) = ((sRefresh ir (drvInp plan)).markTargetHere
-      (drvTargets ir (drvInp plan)).translateLoad).withCb fun b =>
-        emitX64TranslateHelper ir.version plan.cfg false
-          (emitX64ExtFast false b (frameOffCtx + 16))
-          (some (drvTargets ir (drvInp plan)).refreshWinTables) := by
+  have e : sLoad ir (drvInp plan) = (src.markTargetHere t.translateLoad).withCb fun b =>
+      alignCodeBuf (f b) (runtimeOrigin src) 16 0 0 := by
     unfold sLoad loadPhase; rfl
-  refine label_code h (k := 1) e rfl (by decide) (by decide) (st_refresh h) T
-    (r_load ir _ hf hk).tab.cb ?_
-  refine inside_first h (st_refresh h).tab.wf (push64_fixups _ r11) (push64_lt _ r11) ?_
-  refine Grew.trans ?_ T.reach.tab.cb
-  rw [e, withCb_cb, markTargetHere_cb]
-  haveI := grew_extFast_push false (sRefresh ir (drvInp plan)).cb (frameOffCtx + 16)
-  infer_instance
+  have push : Grew (emitPush64 src.cb r11) (f src.cb) :=
+    @grew_emitX64TranslateHelper _ ir.version plan.cfg false _ (some t.refreshWinTables)
+      (grew_extFast_push false src.cb (frameOffCtx + 16))
+  have grow : Grew src.cb (f src.cb) := Grew.trans (by infer_instance) push
+  have pad : Grew (f src.cb) (alignCodeBuf (f src.cb) (runtimeOrigin src) 16 0 0) :=
+    @grew_alignCodeBuf _ _ _ _ _ _ (Grew.refl _)
+  have rest := T.reach.tab.cb
+  rw [e, withCb_cb, markTargetHere_cb] at rest
+  have inside := inside_first h (st_refresh h).tab.wf (push64_fixups _ r11)
+    (push64_lt _ r11) (push.trans (pad.trans rest))
+  exact label_aligned h (s := src) (t := sLoad ir (drvInp plan)) (tid := t.translateLoad)
+    (k := 1) f (runtimeOrigin src) 16 0 e rfl (by decide) (by decide)
+    (st_refresh h) T (r_load ir _ hf hk).tab.cb grow inside
 
 /-- The store translation helper (`numSlots + 2`). -/
 theorem compiled_translateStore : LabelAt ir plan (ir.numSlots + 2) (sLoad ir (drvInp plan)).cb
     (emitX64TranslateHelper ir.version plan.cfg true
       (emitX64ExtFast true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16))
       (some (drvTargets ir (drvInp plan)).refreshWinTables)) := by
+  let src := sLoad ir (drvInp plan)
+  let t := drvTargets ir (drvInp plan)
+  let f := fun b => emitX64TranslateHelper ir.version plan.cfg true
+    (emitX64ExtFast true b (frameOffCtx + 16)) (some t.refreshWinTables)
   have T := t_store ir (drvInp plan) hf hk h.small
-  have e : sStore ir (drvInp plan) = ((sLoad ir (drvInp plan)).markTargetHere
-      (drvTargets ir (drvInp plan)).translateStore).withCb fun b =>
-        emitX64TranslateHelper ir.version plan.cfg true
-          (emitX64ExtFast true b (frameOffCtx + 16))
-          (some (drvTargets ir (drvInp plan)).refreshWinTables) := by
+  have e : sStore ir (drvInp plan) = (src.markTargetHere t.translateStore).withCb fun b =>
+      alignCodeBuf (f b) (runtimeOrigin src) (if plan.hasSyscalls then 32 else 1) 9 0 := by
     unfold sStore storePhase; rfl
-  refine label_code h (k := 2) e rfl (by decide) (by decide) (st_load h) T
-    (r_store ir _ hf hk).tab.cb ?_
-  refine inside_first h (st_load h).tab.wf (push64_fixups _ r11) (push64_lt _ r11) ?_
-  refine Grew.trans ?_ T.reach.tab.cb
-  rw [e, withCb_cb, markTargetHere_cb]
-  haveI := grew_extFast_push true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16)
-  infer_instance
+  have push : Grew (emitPush64 src.cb r11) (f src.cb) :=
+    @grew_emitX64TranslateHelper _ ir.version plan.cfg true _ (some t.refreshWinTables)
+      (grew_extFast_push true src.cb (frameOffCtx + 16))
+  have grow : Grew src.cb (f src.cb) := Grew.trans (by infer_instance) push
+  have pad : Grew (f src.cb) (alignCodeBuf (f src.cb) (runtimeOrigin src) (if plan.hasSyscalls then 32 else 1) 9 0) :=
+    @grew_alignCodeBuf _ _ _ _ _ _ (Grew.refl _)
+  have rest := T.reach.tab.cb
+  rw [e, withCb_cb, markTargetHere_cb] at rest
+  have inside := inside_first h (st_load h).tab.wf (push64_fixups _ r11)
+    (push64_lt _ r11) (push.trans (pad.trans rest))
+  exact label_aligned h (s := src) (t := sStore ir (drvInp plan)) (tid := t.translateStore)
+    (k := 2) f (runtimeOrigin src) (if plan.hasSyscalls then 32 else 1) 9 e rfl (by decide) (by decide)
+    (st_load h) T (r_store ir _ hf hk).tab.cb grow inside
 
 /-- The syscall trampoline and what stands in front of it (`numSlots + 8`), with `emitSyscallOoc`
     emitted immediately before the label, when the program has syscalls. -/

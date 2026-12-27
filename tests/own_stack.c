@@ -20,6 +20,7 @@
  */
 #undef NDEBUG
 #include "trjitt_host.h"
+#include "multi3_regs.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -209,6 +210,155 @@ static void script(uint64_t *seed, int which, int nest) {
     free(b->stack); free(b->input); free(b);
 }
 
+/* Inspect the linked image. Earlier branches can shrink, and the scanner
+ * rounds up and adds slack, so a clean stack alone cannot detect a missing MOV. */
+static void check_image(TrjittHostProgram *p, int multiply) {
+    const uint8_t *code = trjitt_host_code_ptr(p);
+    size_t n = trjitt_host_code_len(p);
+    assert(code);
+    static const uint8_t mark[] = {0x48,0x89,0x64,0x24,0xa0}; /* mov [rsp - 96], rsp */
+    static const uint8_t epi[] = {0x48,0x8b,0x54,0x24,8,0x48,0x89,0x1a,0x48,0x89,0x7a,8};
+    static const uint8_t translate[] = {0x41,0x53,0x41,0x52,0x4c,0x8b,0x5c,0x24,40};
+    static const uint8_t meter[] = {0x4d,0x85,0xff,0x78,0xf2}; /* js back 14 bytes */
+    static const uint8_t ooc[] = {0x48,0x83,0xc4,8,0xe9};
+    unsigned marks = 0, exits = 0, helpers = 0, syscalls = 0;
+    for (size_t i = 0; i < n; i++) {
+#define AT(bytes) (n - i >= sizeof(bytes) && !memcmp(code + i, bytes, sizeof(bytes)))
+        if (AT(mark)) marks++;
+        if (AT(epi)) { assert(i % 32 == 0); exits++; }
+        if (AT(translate)) { assert(i % 16 == 0); helpers++; }
+        if (AT(meter)) {
+            assert(i % 32 == 0 && i >= 9 && !memcmp(code + i - 9, ooc, sizeof ooc));
+            syscalls++;
+        }
+#undef AT
+    }
+    assert(exits == 1 && helpers == 2);
+    if (multiply) assert(marks == 1);
+    else assert(syscalls == 1);
+}
+
+/* Pointer return and carry spill from the compiler-builtins fixtures in
+ * Arm64FundedIntrinsics.lean. Both write right up to the child frame end. */
+static const uint64_t ptr_body[] = {
+    0xfff03a7bULL, 0xfff81a7bULL, 0x21bfULL, 0x2000000167ULL, 0x2000000177ULL, 0x47bfULL,
+    0x2000000767ULL, 0x2000000777ULL, 0x26bfULL, 0x2000000677ULL, 0x73bfULL, 0x132fULL,
+    0x672fULL, 0x40bfULL, 0x2000000077ULL, 0x9bfULL, 0x192fULL, 0x91bfULL,
+    0x710fULL, 0x1000008b7ULL, 0x191adULL, 0x8b7ULL, 0x19bfULL, 0x2000000967ULL,
+    0x37bfULL, 0x970fULL, 0x1000009b7ULL, 0x137adULL, 0x9b7ULL, 0xfff8a379ULL,
+    0x737bULL, 0x2000000177ULL, 0x2000000867ULL, 0x184fULL, 0xfff0a179ULL, 0x142fULL,
+    0x252fULL, 0x602fULL, 0x800fULL, 0x450fULL, 0x900fULL, 0x500fULL,
+    0x8037bULL, 0x95ULL,
+};
+static const uint64_t spill_body[] = {
+    0xffe83a7bULL, 0xfff01a7bULL, 0x21bfULL, 0x2000000167ULL, 0x2000000177ULL, 0x47bfULL,
+    0x2000000767ULL, 0x2000000777ULL, 0x40bfULL, 0x2000000077ULL, 0x73bfULL, 0x132fULL,
+    0x8bfULL, 0x182fULL, 0x26bfULL, 0x2000000677ULL, 0x672fULL, 0x79bfULL,
+    0x890fULL, 0x1000001b7ULL, 0xfff81a7bULL, 0x1000008b7ULL, 0x1972dULL, 0x8b7ULL,
+    0x91bfULL, 0x2000000167ULL, 0x37bfULL, 0x170fULL, 0x2732dULL, 0x1b7ULL,
+    0xfff81a7bULL, 0xfff0a179ULL, 0x717bULL, 0x2000000977ULL, 0x2000000867ULL, 0x984fULL,
+    0xffe8a379ULL, 0x342fULL, 0x252fULL, 0x602fULL, 0x800fULL, 0x450fULL,
+    0xfff8a279ULL, 0x200fULL, 0x500fULL, 0x8017bULL, 0x95ULL,
+};
+
+enum Multiply { REGS, PTR, SPILL };
+
+static TrjittHostProgram *multiply_program(int ver, int depth, enum Multiply shape) {
+    uint64_t text[2 * DEPTH + 2 + 47];
+    size_t n = 0;
+    for (int j = 0; j < depth; j++) {
+        text[n++] = 0x100001085ULL; /* call the function after this exit */
+        text[n++] = 0x95;
+    }
+    if (shape != REGS) {
+        text[n++] = 0xa1bf;                 /* r1 = r10 */
+        text[n++] = 0xffffffe000000107ULL; /* r1 -= 32 */
+    }
+    text[n++] = 0x100001085ULL;
+    text[n++] = 0x95;
+    const uint64_t *body = shape == REGS ? HIGH_IN_R1 : shape == PTR ? ptr_body : spill_body;
+    size_t len = shape == REGS ? sizeof HIGH_IN_R1 : shape == PTR ? sizeof ptr_body : sizeof spill_body;
+    assert(n * 8 + len <= sizeof text);
+    memcpy(text + n, body, len);
+    if (shape == REGS && ver == 3) text[n + LAST_MOVE] = HIGH_IN_R2;
+    const TrjittHostConfig cfg = { .text_vaddr = 1ULL << 32, .max_call_depth = DEPTH,
+        .stack_frame_size = FRAME };
+    TrjittHostProgram *p = NULL;
+    assert(!trjitt_host_compile_with_config((const uint8_t *)text, n * 8 + len, 0, ver, &cfg, &p));
+    check_image(p, 1);
+    return p;
+}
+
+static int64_t unexpected_call(TrjittNativeCtx *ctx) { (void)ctx; abort(); }
+
+static void multiply(void) {
+    static const int depths[] = {0, 1, 60, 62, 63};
+    static const uint64_t inputs[][4] = {
+        {UINT64_MAX, 7, UINT64_MAX, 11},
+        {0x123456789abcdef0ULL, 9, 0x9876543210fedcbaULL, 3},
+        {0x1ffffffffULL, 5, 0x1ffffffffULL, 17},
+        {13, 23, 27, 31}
+    };
+    static const uint8_t zero[STACK];
+    uint8_t *stack = calloc(1, STACK), *expected = calloc(1, STACK);
+    assert(stack && expected);
+    unsigned count = 0;
+    for (int ver = 0; ver <= 3; ver += 3) for (int shape = REGS; shape <= SPILL; shape++)
+    for (size_t j = 0; j < sizeof depths / sizeof *depths; j++) {
+        int depth = depths[j], ptr = shape != REGS;
+        size_t child = (depth + 1) * FRAME;
+        TrjittHostProgram *p = multiply_program(ver, depth, shape);
+        for (size_t k = 0; k < sizeof inputs / sizeof *inputs; k++) {
+            const uint64_t *args = inputs[k];
+            uint64_t a = args[0], ah = args[1], b = args[2], bh = args[3];
+            uint64_t x = (b >> 32) * (uint32_t)a, y = (a >> 32) * (uint32_t)b;
+            uint64_t cross_carry = x + y < x, low_carry = a * b < (uint64_t)(uint32_t)a * (uint32_t)b;
+            uint64_t outer = a * bh + b * ah;
+            uint64_t product[] = {a * b, (uint64_t)(((__uint128_t)a * b) >> 64) + outer};
+            TrjittNativeCtx c = { .cu = 10000, .syscall_trampoline = unexpected_call,
+                .rodata_vaddr = ver ? 0 : 1ULL << 32, .stack_ptr = stack, .stack_len = STACK,
+                .stack_wptr = stack, .stack_wlen = child };
+            c.regs[10] = STACK_VA + FRAME;
+            memcpy(c.regs + 1 + ptr, args, sizeof inputs[k]);
+            uint64_t end = 0;
+            assert(trjitt_host_exec_tracked(p, &c, &end) == 1);
+            assert(c.syscall_trampoline == unexpected_call && end <= STACK && end % FRAME == 0);
+            if (depth == 63) {
+                assert(c.exit_code == TRJITT_HOST_EXIT_CALL_DEPTH);
+            } else {
+                assert(c.exit_code == TRJITT_HOST_EXIT_OK && end >= child + FRAME);
+                /* At shallow depths this also distinguishes a CALL alone from a
+                 * mark in the child header, before the bound saturates. */
+                if (depth < 2) assert(end == (uint64_t)(depth + 4) * FRAME);
+                uint64_t ret = ptr ? STACK_VA + child - 32 : a;
+                if (ptr) memcpy(expected + child - 32, product, sizeof product);
+                size_t words = shape == REGS ? child : child + FRAME - (shape == PTR ? 16 : 24);
+                memcpy(expected + words + (shape == REGS ? 8 : 0), &ah, 8);
+                memcpy(expected + words + (shape == REGS ? 0 : 8), &ret, 8);
+                if (shape == SPILL) memcpy(expected + child + FRAME - 8, &low_carry, 8);
+                uint64_t high = product[1];
+                uint64_t result[] = {ptr ? high : product[0], ptr ? ah : ver ? a >> 32 : high,
+                    ptr ? a : ver ? high : low_carry, ptr ? ret : b * ah, ptr ? b * ah : outer,
+                    ptr ? outer : high, 0, 0, 0, 0, STACK_VA + FRAME};
+                if (shape == SPILL) { result[1] = ret; result[2] = low_carry; result[3] = ah; }
+                assert(!memcmp(c.regs, result, sizeof result));
+                int charge = (ptr ? shape == SPILL ? 47 : 44 : 43) - cross_carry -
+                    (shape == SPILL ? 2 : 1) * low_carry;
+                assert(c.cu == 10000 - 2 * (depth + 1 + ptr) - charge);
+            }
+            assert(!memcmp(stack, expected, STACK));
+            memset(stack, 0, end); /* Reuse this buffer, clearing only the reported prefix. */
+            assert(!memcmp(stack, zero, STACK));
+            memset(expected, 0, STACK);
+            count++;
+        }
+        trjitt_host_free(p);
+    }
+    free(expected);
+    free(stack);
+    printf("own_stack: %u tracked __multi3 runs, v0/v3 registers, pointer and spill, depths 0/1/60/62/63\n", count);
+}
+
 static int rounds = 4000;
 static void *thread(void *arg) {
     uint64_t seed = 0x9E3779B97F4A7C15ULL * (uint64_t)(uintptr_t)arg;
@@ -220,6 +370,8 @@ int main(int argc, char **argv) {
     if (argc > 1) rounds = atoi(argv[1]);
     uint64_t base = argc > 2 ? strtoull(argv[2], NULL, 0) : 1;
     for (int i = 0; i < 4; i++) prog[i] = build(i >= 2, i % 2 ? TRJITT_HOST_FLAG_QUICK : 0);
+    for (int i = 0; i < 4; i++) check_image(prog[i], 0);
+    multiply();
     pthread_t t[4];
     for (uint64_t i = 0; i < 4; i++) assert(!pthread_create(&t[i], NULL, thread, (void *)(uintptr_t)(base * 4 + i)));
     for (int i = 0; i < 4; i++) assert(!pthread_join(t[i], NULL));

@@ -633,7 +633,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
       obtain ⟨hw',hc,he,hlen⟩ := prefix_layout h bs st.vm.pc.toUInt32 pid hw ext
       change offAt ir plan last = offAt ir plan mid + 10 at hlen
       rw [hlen] at hin ⊢
-      have run := X64FundedMulti3.Native.site_run (sys := sys) (first := start) hop hok hcu hpc hcold
+      have run := X64FundedMulti3.Native.site_run (sys := sys) (first := start) hwf hroom hop hok hcu hpc hcold
         hfund hir.operands himg (fun hb => (hcov hb).1) hFInv hstk.1 hFpos h.image hc he hin hL
       refine run.trans ?_
       intro v hv'

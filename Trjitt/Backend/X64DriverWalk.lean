@@ -1097,6 +1097,28 @@ instance grew_emitDeoptTransfer {b₀ : CodeBuf} (b : CodeBuf) (pc : UInt32) (re
 instance grew_emitDeoptEntry {b₀ : CodeBuf} (b : CodeBuf) (core : UInt32) [Grew b₀ b] : Grew b₀ (emitDeoptEntry b core) := by
   unfold emitDeoptEntry; dsimp only; infer_instance
 
+instance grew_emitOverrun {b₀ : CodeBuf} (b : CodeBuf) (n : Nat) (t : FixedTargets)
+    [Grew b₀ b] : Grew b₀ (emitOverrun b n t) := by
+  unfold emitOverrun
+  dsimp only
+  infer_instance
+
+theorem grew_emitNops (n : Nat) (b : CodeBuf) : Grew b (emitNops n b) := by
+  induction n generalizing b with
+  | zero => exact Grew.refl b
+  | succ n ih =>
+    rw [emitNops]
+    exact Grew.trans (by infer_instance) (ih (emitNop b))
+
+instance grew_alignCodeBuf {b₀ : CodeBuf} (b : CodeBuf) (origin alignment ahead gap : Nat)
+    [h : Grew b₀ b] : Grew b₀ (alignCodeBuf b origin alignment ahead gap) := by
+  unfold alignCodeBuf
+  exact h.trans (grew_emitNops _ _)
+
+#trjitt_verify_axioms grew_emitOverrun
+#trjitt_verify_axioms grew_emitNops
+#trjitt_verify_axioms grew_alignCodeBuf
+
 instance grew_emitEpilogueTest {b₀ : CodeBuf} (b : CodeBuf) (e : UInt32) [Grew b₀ b] : Grew b₀ (emitEpilogueTest b e) := by
   unfold emitEpilogueTest; infer_instance
 

@@ -356,13 +356,13 @@ instance costs_initRegionSlot {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (tblOff :
 
 theorem costs_refresh (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (c t : X64Reg)
     (ro wr : Int32) :
-    Costs b (emitRet (emitX64InitRegionTables ver cfg b c ro wr t)) 4096 := by
+    Costs b (emitRet (emitX64InitRegionTables ver cfg b c ro wr t)) 4080 := by
   unfold emitX64InitRegionTables
   dsimp only [List.foldl]
   exact Costs.mono inferInstance (by decide)
 
 theorem costs_extFast (wr : Bool) (b : CodeBuf) (off : Int32) :
-    Costs b (emitX64ExtFast wr b off) 4096 := by
+    Costs b (emitX64ExtFast wr b off) 4064 := by
   unfold emitX64ExtFast
   cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
     exact Costs.mono inferInstance (by decide)
@@ -429,20 +429,22 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
     (compileX64CodeBuf ir plan).1.bytes.size < 2 ^ 24 ∧ (compileX64CodeBuf ir plan).2.size < 2 ^ 32 := by
   obtain ⟨a1, a2, a3, a4, a5, a6⟩ := label_facts_of (t := sRefresh ir (drvInp plan))
     (s := sFaultShared ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).refreshWinTables)
-    (f := fun b => emitRet (emitX64InitRegionTables
-      ir.version plan.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi))
+    (f := fun b => alignCodeBuf (emitRet (emitX64InitRegionTables
+      ir.version plan.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi)) (runtimeOrigin (sFaultShared ir (drvInp plan))) 16 0 0)
     (by unfold sRefresh refreshPhase; rfl)
   obtain ⟨b1, b2, b3, b4, b5, b6⟩ := label_facts_of (t := sLoad ir (drvInp plan))
     (s := sRefresh ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).translateLoad)
-    (f := fun b => emitX64TranslateHelper ir.version
+    (f := fun b => alignCodeBuf (emitX64TranslateHelper ir.version
       plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
       (some (drvTargets ir (drvInp plan)).refreshWinTables))
+      (runtimeOrigin (sRefresh ir (drvInp plan))) 16 0 0)
     (by unfold sLoad loadPhase; rfl)
   obtain ⟨c1, c2, c3, c4, c5, c6⟩ := label_facts_of (t := sStore ir (drvInp plan))
     (s := sLoad ir (drvInp plan)) (tid := (drvTargets ir (drvInp plan)).translateStore)
-    (f := fun b => emitX64TranslateHelper ir.version
+    (f := fun b => alignCodeBuf (emitX64TranslateHelper ir.version
       plan.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
       (some (drvTargets ir (drvInp plan)).refreshWinTables))
+      (runtimeOrigin (sLoad ir (drvInp plan))) (if plan.hasSyscalls then 32 else 1) 9 0)
     (by unfold sStore storePhase; rfl)
   have hcr' : (drvInp plan).info.hasCallReg = false := hcr
   have hsy' : (drvInp plan).info.hasSyscalls = false := hsy
@@ -484,9 +486,14 @@ theorem size_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
   have q5 := (costs_translate ir.version plan.cfg true
     (emitX64ExtFast true (sLoad ir (drvInp plan)).cb (frameOffCtx + 16))
     (some (drvTargets ir (drvInp plan)).refreshWinTables)).le
-  replace a1 := congrArg (fun b : CodeBuf => b.bytes.size) a1
-  replace b1 := congrArg (fun b : CodeBuf => b.bytes.size) b1
-  replace c1 := congrArg (fun b : CodeBuf => b.bytes.size) c1
+  have padded {b body : CodeBuf} {o n k : Nat} (e : b = alignCodeBuf body o n k 0)
+      (hn : 0 < n ∧ n ≤ 32) : b.bytes.size ≤ body.bytes.size + 32 := by
+    rw [e]
+    have := alignCodeBuf_bound body o n k 0 hn.1
+    omega
+  replace a1 := padded a1 (by decide)
+  replace b1 := padded b1 (by decide)
+  replace c1 := padded c1 (by split <;> decide)
   replace e1 := congrArg (fun b : CodeBuf => b.bytes.size) e1
   replace g1 := congrArg (fun b : CodeBuf => b.bytes.size) g1
 

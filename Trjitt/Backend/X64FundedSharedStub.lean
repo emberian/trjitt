@@ -77,6 +77,7 @@ theorem return_run
 set_option maxHeartbeats 1200000 in
 /-- The stub alone. In the failure case even RCX and the return word are preserved. -/
 theorem stub_run {pro : UInt32}
+    (ha : AbiWf a) (hr : StackRoom a ir.cfg)
     (hop : ir.getSlot st.vm.pc = .callImm f)
     (hok : (decide (f.toNat ≥ ir.numSlots) || ir.getSlot f.toNat == .empty) = false)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -96,7 +97,7 @@ theorem stub_run {pro : UInt32}
     ExecReach p s fun u => Scratch s u (a.codeBase.add (off pro)) ∨
       Returned p a img ir vmE bias ret thunk sys st β kR u := by
   let body := bodyBytes shape (Int32.ofInt bias) d
-  let hot := body ++ Trjitt.Emit.X64Encoder.ret
+  let hot := watermark true ++ (body ++ Trjitt.Emit.X64Encoder.ret)
   let gs := guardsAt true shape d hot.length
   let cold := k + (gs ++ hot).length
   obtain ⟨piece,jump,-⟩ := hc
@@ -145,18 +146,38 @@ theorem stub_run {pro : UInt32}
     rw [List.map_append] at piece
     have tail := piece.append_right
     rw [List.length_map] at tail
-    change CodeBuf.SliceAt img (k+gs.length) ((body ++ Trjitt.Emit.X64Encoder.ret).map byteToU8) at tail
+    change CodeBuf.SliceAt img (k+gs.length) ((watermark true ++ (body ++ Trjitt.Emit.X64Encoder.ret)).map byteToU8) at tail
     rw [List.map_append] at tail
-    have r := tail.append_right
+    obtain ⟨o, ho, hup, hlo, _⟩ := (live.between ha).sp hr
+    have eqo : o = i + 8 := by
+      have hst := ha.stack_lt
+      have hsp' : a.stackBase.add (i + 8) = a.stackBase.add o := ho
+      have h1 := congrArg BitVec.toNat hsp'
+      change i + 56 ≤ a.stackDepth + 8 at hi
+      rw [addr_add_toNat _ _ (by omega), addr_add_toNat _ _ (by omega)] at h1
+      omega
+    subst eqo
+    have hlo112 : 112 ≤ i + 8 := by
+      have := pass'.2.1
+      unfold StackRoom at hr
+      omega
+    refine (watermark_run (ir := ir) (s := t) (pushed := true) ha hr himg hlo112 hup
+      (by rw [hx.gprs_eq]; exact hsp.trans (by simp)) tail.append_left live).trans ?_
+    rintro v ⟨hv',eqg,_,word⟩
+    rw [Nat.add_sub_cancel] at word
+    have pv : Passed shape v.cpu.gpr st.vm.frames.size (st.vm.getReg 10) d := by rw [eqg]; exact pass'
+    have code := tail.append_right
+    rw [List.length_map,List.map_append] at code
+    have r := code.append_right
     rw [List.length_map] at r
-    refine (body_run (sys := sys) (s := t) (sp := sp) hop hok hcu hpc hcold hfund hwf himg
-      hcov hFInv hstk hFpos cert hel pass' tail.append_left live).trans ?_
+    refine (body_run (sys := sys) (s := v) (sp := sp) hop hok hcu hpc hcold hfund hwf himg
+      hcov hFInv hstk hFpos cert hel pv code.append_left hv').trans ?_
     rintro u ⟨⟨n,vm,hn,hg,pc,fr,side,sz,wr,cu,hu⟩,esp,keep⟩
     have word : load64 u.proc.mm.mem (a.stackBase.add i) = a.codeBase.add kR := by
-      refine Eq.trans ?_ hm
+      refine Eq.trans ?_ (word.trans (by rw [hx.proc_eq]; exact hm))
       refine load64_congr fun j hj => ?_
-      rw [addr_add_add,keep _ (by omega),hx.proc_eq]
-    have usp : u.cpu.gpr.get rsp = a.stackBase.add i := by rw [esp,hx.gprs_eq]; exact hsp
+      rw [addr_add_add,keep _ (by omega)]
+    have usp : u.cpu.gpr.get rsp = a.stackBase.add i := by rw [esp,eqg,hx.gprs_eq]; exact hsp
     refine (return_run (ir := ir) (i := i) hu r usp (by omega) word hk).mono ?_
     exact fun _ ht => .inr ⟨n,vm,hn,hg,pc,fr,side,sz,wr,cu,ht⟩
 
@@ -312,7 +333,7 @@ theorem call_run {kS n first : Nat} {s0 : State}
     simp only [eligible,Bool.and_eq_true,Bool.not_eq_true',beq_iff_eq] at hel
     exact ⟨hel.1.1.1.2,hel.1.1.2,hel.1.2⟩
   exact call_run_of hwf hroom himg hop htgt hgap hfs hmax hv hcu hpc hcold hpc32 hL hsite hstub
-    (fun h1 h2 h3 h4 => (stub_run (sys := sys) hop htgt hcu hpc hcold hfund hir himg hcov hFInv hstk hFpos
+    (fun h1 h2 h3 h4 => (stub_run (sys := sys) hwf hroom hop htgt hcu hpc hcold hfund hir himg hcov hFInv hstk hFpos
       cert hel hsmall hkR hpro hI h1 h2 h3 h4).mono fun _ o => o.imp Touched.of_scratch id) hproI hpad hfault hret hth hT
 
 #trjitt_verify_axioms emits

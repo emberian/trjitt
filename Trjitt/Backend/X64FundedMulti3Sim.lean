@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.X64FundedMulti3Window
 import Trjitt.Backend.X64CallDirect
+import Trjitt.Backend.X64MemCopy
 
 /-! A guarded multiply either reaches the ordinary direct-call stub in the
     original simulation relation or resumes the caller after an exact GPath. -/
@@ -15,6 +16,7 @@ open Trjitt.Backend.X64IsaLemmas Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64Pro
 open Trjitt.Backend.X64HostOracle Trjitt.Backend.X64Adequacy Trjitt.Backend.X64Rel
 open Trjitt.Backend.X64OpSimMem Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64MemBetween
 open Trjitt.Backend.X64BlockRun (GPath)
+open Trjitt.Backend.X64CallKit
 
 variable {p : Profile} {a : X64Abi} {img : ByteArray} {ir : PackedIrProg}
   {vmE vm0 : VmState} {st : PackedIrState} {bias k l : Nat} {β : Int}
@@ -182,6 +184,59 @@ theorem boundary_view {sp : Addr} (h : X64Boundary (frameView sp s) st β) :
   have ne : ∀ j : Fin 10, rsp ≠ hostReg j := by decide
   rwa [gprs_get_set_ne _ (ne i)] at e
 
+/-- A committed multiply marks the same word as the child prologue.
+    The caller's frame starts at offset o. Even the return word just
+    below it survives, so a shared entry can still use RET. -/
+theorem watermark_run {o : Nat} {pushed : Bool}
+    (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : img.size ≤ a.codeLen)
+    (ho : 112 ≤ o) (hi : o + 264 ≤ a.stackDepth)
+    (hsp : s.cpu.gpr.get rsp = a.stackBase.add (o - (if pushed then 8 else 0)))
+    (hc : CodeBuf.SliceAt img k ((watermark pushed).map byteToU8))
+    (h : Live p a img ir.version ir.cfg vmE bias ret thunk k st β (frameView (a.stackBase.add o) s)) :
+    ExecReach p s fun t =>
+      Live p a img ir.version ir.cfg vmE bias ret thunk (k + (watermark pushed).length) st β
+        (frameView (a.stackBase.add o) t) ∧
+      t.cpu.gpr = s.cpu.gpr ∧
+      load64 t.proc.mm.mem (a.stackBase.add (o-104)) = s.cpu.gpr.get rsp ∧
+      load64 t.proc.mm.mem (a.stackBase.add (o-8)) = load64 s.proc.mm.mem (a.stackBase.add (o-8)) := by
+  have hb := h.between hwf
+  have he := hb.env himg
+  have z : RunIn p a img o s := ⟨hwf, ⟨himg,he.loaded,he.noAlias,he.ctxR,he.ctxW,
+    he.stackR,he.stackW,he.tf,he.ac,he.shstk⟩,by omega⟩
+  let F := [Fact.w64 (.stk (o-8)) (load64 s.proc.mm.mem (a.stackBase.add (o-8)))]
+  have start := CS.start (lo := 0) (c := false) (F := F) z (k := k) hb.rip (by
+    intro f hf
+    obtain rfl := List.mem_singleton.mp hf
+    exact ⟨show o-8+8 ≤ a.stackDepth+8 by omega,rfl⟩)
+  have run := start.store z rsp (if pushed then -96 else -104) rsp (.stk (o-104))
+    (show o-104+8 ≤ a.stackDepth+8 by omega) ⟨by omega,by omega⟩
+    (by
+      intro f hf
+      obtain rfl := List.mem_singleton.mp hf
+      exact Or.inr (show o-104+8 ≤ o-8 by omega))
+    (by
+      rw [hsp]
+      change _ = a.stackBase.add (o-104)
+      cases pushed <;> simp only [Bool.false_eq_true, ↓reduceIte, Nat.sub_zero]
+      · exact X64MemRoutine.addr_down (c := 104) (by decide +kernel) (by omega)
+      · exact X64MemRoutine.addr_down (c := 96) (by decide +kernel) (by omega)) hc
+  refine (ExecReach.of_steps run).mono ?_
+  intro t ht
+  refine ⟨?_,ht.gpr,(ht.held _ (List.mem_cons_self ..)).2,
+    (ht.held _ (List.mem_cons_of_mem _ (List.mem_cons_self ..))).2⟩
+  let sp := a.stackBase.add o
+  have C : CS a 0 o false (frameView sp s) (k + (watermark pushed).length)
+      (frameView sp s).cpu.gpr [] (frameView sp t) := by
+    obtain ⟨m,v,c,zf,hx,fr,_⟩ := ht
+    refine ⟨m,v,c,zf,⟨hx.rip,?_,hx.mem,hx.vec,hx.cf,hx.zf,hx.tf,hx.ac,hx.df,hx.pkru,hx.shstk⟩,
+      fr,fun _ hf => nomatch hf⟩
+    dsimp only [frameView]; rw [hx.gpr]
+  exact Live.of_wrote hwf hroom himg h
+    (hb.below hwf hroom (h.placed hwf) himg (p := o) rfl hi (Nat.le_refl _) C
+      (fun _ _ _ _ _ => rfl) hb.rel.1.2) rfl (by omega) C.wrote
+
+#trjitt_verify_axioms watermark_run
+
 set_option maxHeartbeats 950000 in
 theorem body_run {sp : Addr}
     (hop : ir.getSlot st.vm.pc = .callImm f)
@@ -288,6 +343,7 @@ set_option maxHeartbeats 750000 in
 /-- A certified prefix runs the guard, hardware body and skip. Its only other
     outcome is a live entry to the existing MOV/CALL, also used for an empty prefix. -/
 theorem site_run {first : Nat}
+    (ha : AbiWf a) (hr : StackRoom a ir.cfg)
     (hop : ir.getSlot st.vm.pc = .callImm f)
     (hok : (decide (f.toNat ≥ ir.numSlots) || ir.getSlot f.toNat == .empty) = false)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -317,7 +373,7 @@ theorem site_run {first : Nat}
     obtain ⟨q,d⟩ := z
     obtain ⟨cert,hel⟩ := site_ok hs
     let body := bodyBytes q (Int32.ofInt bias) d
-    let hot := body ++ jmpRel8 10
+    let hot := watermark false ++ (body ++ jmpRel8 10)
     let gs := guards q d hot.length
     rw [hs] at hc he
     change CodeBuf.SliceAt img k ((gs ++ hot).map byteToU8) at hc
@@ -345,20 +401,33 @@ theorem site_run {first : Nat}
       rw [List.map_append] at hc
       have hhot := hc.append_right
       rw [List.length_map] at hhot
-      change CodeBuf.SliceAt img (k+gs.length) ((body ++ jmpRel8 10).map byteToU8) at hhot
+      change CodeBuf.SliceAt img (k+gs.length) ((watermark false ++ (body ++ jmpRel8 10)).map byteToU8) at hhot
       rw [List.map_append] at hhot
-      have jump := hhot.append_right
+      obtain ⟨j,hj,hup,hlo,_⟩ := (h'.between ha).sp hr
+      have room : 112 ≤ j := by
+        have := pass.2.1
+        unfold StackRoom at hr
+        omega
+      have view : Live p a img ir.version ir.cfg vmE bias ret thunk (k+gs.length) st (β+1)
+          (frameView (a.stackBase.add j) t) := by rw [← hj]; exact h'
+      refine (watermark_run (ir := ir) (s := t) (pushed := false) ha hr himg room hup hj
+        hhot.append_left view).trans ?_
+      rintro v ⟨live,eqg,_,_⟩
+      have pv : Passed q v.cpu.gpr st.vm.frames.size (st.vm.getReg 10) d := by rw [eqg]; exact pass
+      have tail := hhot.append_right
+      rw [List.length_map,List.map_append] at tail
+      have jump := tail.append_right
       rw [List.length_map] at jump
-      have e : k + gs.length + body.length + 2 = l := by
+      have e : k + gs.length + (watermark false).length + body.length + 2 = l := by
         unfold hot at he
-        rw [List.length_append,List.length_append] at he
+        rw [List.length_append,List.length_append,List.length_append] at he
         rw [show (jmpRel8 10).length = 2 from rfl] at he
         omega
-      refine (body_run (s := t) (sp := t.cpu.gpr.get rsp) (sys := sys) hop hok hcu hpc hcold hfund hwf himg hcov hFInv hstk hFpos
-        cert hel pass hhot.append_left h').trans ?_
+      refine (body_run (s := v) (sp := a.stackBase.add j) (sys := sys) hop hok hcu hpc hcold hfund hwf himg hcov hFInv hstk hFpos
+        cert hel pv tail.append_left live).trans ?_
       intro u hu
       obtain ⟨hu,esp,-⟩ := hu
-      rw [← esp] at hu
+      rw [← hj,← eqg,← esp] at hu
       have idv : frameView (u.cpu.gpr.get rsp) u = u := rfl
       rw [idv] at hu
       obtain ⟨n,vm,hn,hg,pc,fr,side,sz,wr,cu,hu⟩ := hu

@@ -126,7 +126,7 @@ def overrunItems (n tested epi : UInt32) : List Item :=
       .ins (mov32ri rax ExitCode.executionOverrun.toUInt32), .rel [0xE9#8] epi])
 
 theorem overrun_emits (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
-    Emits st.cb (overrunPhase ir inp st).cb
+    Emits st.cb (emitOverrun st.cb ir.numSlots (drvTargets ir inp))
       (overrunItems ir.numSlots.toUInt32 (drvTargets ir inp).epilogueTested (drvTargets ir inp).epilogueCommon) := by
   have h1 : Emits st.cb (emitTest64rr (emitMov32ri st.cb rcx ir.numSlots.toUInt32) x64Cu x64Cu)
       [.ins (mov32ri rcx ir.numSlots.toUInt32), .ins (test64rr r15 r15)] := by apply Emits.via; eitems
@@ -137,8 +137,7 @@ theorem overrun_emits (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitStat
     apply Emits.via; eitems
   have s1 := h1.size
   have s2 := h2.size
-  unfold overrunPhase overrunItems
-  rw [X64LayoutProofs.withCb_cb, markTargetHere_cb]
+  unfold emitOverrun overrunItems
   dsimp only
   have hd : (((emitJmpFixup (emitMov32ri (emitJccRel8 (emitTest64rr (emitMov32ri st.cb rcx
       ir.numSlots.toUInt32) x64Cu x64Cu) .g 0) rax ExitCode.outOfCompute.toUInt32) (drvTargets ir inp).epilogueTested).bytes.size : Int) -
@@ -167,8 +166,7 @@ theorem overrun_run (h : DriverFits ir plan) (hn : ir.numSlots < 2 ^ 32) (hwf : 
     (hL : LiveIn arch a ir plan vmE (finalAt ir plan (ir.numSlots + 9)) st 0 ms.1) :
     ∃ code vm, stepPackedIr ir sys st = .halt code vm ∧ ExecReach arch.profile ms.1 (if 0 ≤ st.vm.cu.toInt
       then HaltRel a code vm else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
-  have e : sOverrun ir (drvInp plan) = overrunPhase ir (drvInp plan) (sFault ir (drvInp plan)) := by unfold sOverrun; rfl
-  have I := Emits.at_label h (compiled_overrun h) (e ▸ overrun_emits ir (drvInp plan) (sFault ir (drvInp plan)))
+  have I := Emits.at_label h (compiled_overrun h) (overrun_emits ir (drvInp plan) (sFault ir (drvInp plan)))
     fun opc t ht => by
       have : t = (drvTargets ir (drvInp plan)).epilogueTested ∨ t = (drvTargets ir (drvInp plan)).epilogueCommon := by
         simp only [overrunItems, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,

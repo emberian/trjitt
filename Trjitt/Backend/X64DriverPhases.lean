@@ -204,18 +204,8 @@ def faultPhase (st : EmitState) : EmitState :=
 
 def overrunPhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).overrunStub).withCb fun b =>
-    let b := emitMov32ri b rcx ir.numSlots.toUInt32
-    let b := emitTest64rr b x64Cu x64Cu
-    let jgOff := b.bytes.size
-    let b := emitJccRel8 b .g 0
-    let b := emitMov32ri b rax ExitCode.outOfCompute.toUInt32
-    let b := emitJmpFixup b (drvTargets ir inp).epilogueTested
-    let ovrOff := b.bytes.size
-    let delta : Int := (ovrOff : Int) - ((jgOff + 2 : Nat) : Int)
-    let b := b.withBytes fun bytes => bytes.set! (jgOff + 1) (Int8.ofInt delta).toUInt8
-    let b := emitAlu64ri32 b .sub x64Cu 1
-    let b := emitMov32ri b rax ExitCode.executionOverrun.toUInt32
-    emitJmpFixup b (drvTargets ir inp).epilogueCommon
+    let shift := runtimeShift st (drvTargets ir inp) inp.info.hasCallReg
+    alignCodeBuf (emitOverrun b ir.numSlots (drvTargets ir inp)) shift.1 32 epilogueLead (min 85 shift.2)
 
 /-- In front of the epilogue: the test every exit but a system call's comes through. -/
 def testedPhase (st : EmitState) : EmitState :=
@@ -234,18 +224,20 @@ def faultSharedPhase (st : EmitState) : EmitState :=
 
 def refreshPhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).refreshWinTables).withCb fun b =>
-    emitRet (emitX64InitRegionTables ir.version inp.info.cfg b rdi frameOffRoWinTbl
-      frameOffWrWinTbl rsi)
+    alignCodeBuf (emitRet (emitX64InitRegionTables ir.version inp.info.cfg b rdi frameOffRoWinTbl
+      frameOffWrWinTbl rsi)) (runtimeOrigin st) 16 0 0
 
 def loadPhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).translateLoad).withCb fun b =>
-    emitX64TranslateHelper ir.version inp.info.cfg false
-      (emitX64ExtFast false b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables)
+    alignCodeBuf (emitX64TranslateHelper ir.version inp.info.cfg false
+      (emitX64ExtFast false b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables))
+      (runtimeOrigin st) 16 0 0
 
 def storePhase (st : EmitState) : EmitState :=
   (st.markTargetHere (drvTargets ir inp).translateStore).withCb fun b =>
-    emitX64TranslateHelper ir.version inp.info.cfg true
-      (emitX64ExtFast true b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables)
+    alignCodeBuf (emitX64TranslateHelper ir.version inp.info.cfg true
+      (emitX64ExtFast true b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables))
+      (runtimeOrigin st) (if inp.info.hasSyscalls then 32 else 1) 9 0
 
 def syscallPhase (st : EmitState) : EmitState :=
   if inp.info.hasSyscalls then

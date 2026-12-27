@@ -133,9 +133,24 @@ theorem grown_exit (e : ExitStubTask) : Grown 64 st (exitNext ir inp e st) ∧ (
 theorem grown_fault (f : FaultStubTask) : Grown 64 st (faultNext ir inp f st) ∧ (faultNext ir inp f st).coldRawPool = st.coldRawPool :=
   grown_label st f.targetId _ (Costs.mono inferInstance (by decide))
 
+private theorem costs_aligned {b body : CodeBuf} {o n k gap m c : Nat} (h : Costs b body m)
+    (hn : 0 < n) (hc : m + gap + n ≤ c) : Costs b (alignCodeBuf body o n k gap) c := by
+  have := alignCodeBuf_bound body o n k gap hn
+  have := h.le
+  constructor
+  omega
+
 theorem grown_overrun : Grown 256 st (overrunPhase ir inp st) := by
-  unfold overrunPhase
-  exact (grown_label st _ _ (Costs.mono inferInstance (by decide))).1
+  let t := drvTargets ir inp
+  let shift := runtimeShift st t inp.info.hasCallReg
+  have body : Costs st.cb (emitOverrun st.cb ir.numSlots t) 128 := by
+    unfold emitOverrun
+    dsimp only
+    exact Costs.mono inferInstance (by decide)
+  have limit (g : Nat) : 128 + min 85 g + 32 ≤ 256 := by omega
+  exact (grown_label st t.overrunStub
+    (fun b => alignCodeBuf (emitOverrun b ir.numSlots t) shift.1 32 epilogueLead (min 85 shift.2))
+    (costs_aligned body (by decide) (limit shift.2))).1
 
 theorem grown_epilogue : Grown 1024 st (epiloguePhase ir inp st) := (grown_label st _ _ (costs_epilogue _)).1
 
@@ -146,15 +161,40 @@ theorem grown_tested : Grown 64 st (testedPhase ir inp st) :=
 
 theorem grown_oocPure : Grown 256 st (oocPurePhase ir inp st) := (grown_label st _ _ (costs_oocExit _)).1
 
-theorem grown_refresh : Grown 4096 st (refreshPhase ir inp st) := (grown_label st _ _ (costs_refresh _ _ _ _ _ _ _)).1
+private theorem grown_aligned (tid : UInt32) (f : CodeBuf → CodeBuf) (n k m c : Nat)
+    (h : Costs st.cb (f st.cb) m) (hn : 0 < n) (hc : m + 0 + n ≤ c) :
+    Grown c st ((st.markTargetHere tid).withCb fun b =>
+      alignCodeBuf (f b) (runtimeOrigin st) n k 0) :=
+  (grown_label st tid (fun b => alignCodeBuf (f b) (runtimeOrigin st) n k 0)
+    (costs_aligned (o := runtimeOrigin st) (k := k) (gap := 0) h hn hc)).1
+
+theorem grown_refresh : Grown 4096 st (refreshPhase ir inp st) :=
+  grown_aligned st (drvTargets ir inp).refreshWinTables
+    (fun b => emitRet (emitX64InitRegionTables ir.version inp.info.cfg b rdi
+      frameOffRoWinTbl frameOffWrWinTbl rsi)) 16 0 4080 4096
+    (costs_refresh ir.version inp.info.cfg st.cb rdi rsi frameOffRoWinTbl frameOffWrWinTbl)
+    (by decide) (by decide)
+
+private theorem grown_translate (tid : UInt32) (wr : Bool) (n k : Nat) (hn : 0 < n) (hn' : n ≤ 32) :
+    Grown 20480 st ((st.markTargetHere tid).withCb fun b =>
+      alignCodeBuf (emitX64TranslateHelper ir.version inp.info.cfg wr
+        (emitX64ExtFast wr b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables))
+        (runtimeOrigin st) n k 0) := by
+  let f := fun b => emitX64TranslateHelper ir.version inp.info.cfg wr
+    (emitX64ExtFast wr b (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables)
+  have h1 := costs_extFast wr st.cb (frameOffCtx + 16)
+  have h2 := costs_translate ir.version inp.info.cfg wr
+    (emitX64ExtFast wr st.cb (frameOffCtx + 16)) (some (drvTargets ir inp).refreshWinTables)
+  have cost : Costs st.cb (f st.cb) 20448 :=
+    h1.step (b' := f st.cb) (k := 16384) h2.le
+  exact grown_aligned st tid f n k 20448 20480 cost hn (by omega)
 
 theorem grown_load : Grown 20480 st (loadPhase ir inp st) :=
-  (grown_label st _ _ (.mk (Nat.le_trans (costs_translate _ _ _ _ _).le
-    (by have := (costs_extFast false st.cb (frameOffCtx + 16)).le; omega)))).1
+  grown_translate ir inp st (drvTargets ir inp).translateLoad false 16 0 (by decide) (by decide)
 
 theorem grown_store : Grown 20480 st (storePhase ir inp st) :=
-  (grown_label st _ _ (.mk (Nat.le_trans (costs_translate _ _ _ _ _).le
-    (by have := (costs_extFast true st.cb (frameOffCtx + 16)).le; omega)))).1
+  grown_translate ir inp st (drvTargets ir inp).translateStore true
+    (if inp.info.hasSyscalls then 32 else 1) 9 (by split <;> decide) (by split <;> decide)
 
 theorem grown_runEntry : Grown 256 st (runEntryPhase ir inp st) := by
   unfold runEntryPhase
@@ -336,9 +376,9 @@ private theorem stub_size (q : Shape) (bias d : Int32) :
   unfold stubBytes
   dsimp only
   rw [List.length_append]
-  refine Nat.le_trans (Nat.add_le_add (guard_bound ..) ?_) (by decide : 64 + 193 ≤ 512)
-  rw [List.length_append]
-  exact Nat.add_le_add (body_bound ..) (Nat.le_refl 1)
+  refine Nat.le_trans (Nat.add_le_add (guard_bound ..) ?_) (by decide : 64 + (5 + 193) ≤ 512)
+  rw [List.length_append,List.length_append]
+  exact Nat.add_le_add (Nat.le_refl 5) (Nat.add_le_add (body_bound ..) (Nat.le_refl 1))
 
 /-- One shared stub, whatever it is for. -/
 theorem grown_stub (key : SharedStub) (tid : UInt32) :

@@ -268,7 +268,7 @@ done
 # Helpers, standalone audits and benchmarks. Match whole filenames.
 BELONGS=(
   SkewImage.lean SkewMeter.lean LoopReentry.lean loop_reentry_fixture.c loop_reentry_inputs.py
-  run_all.sh run_lean.sh lean_ffi.c clmm_world.h elf_image.h div_bodies.h kind_host.h sim_test_util.h
+  run_all.sh run_lean.sh lean_ffi.c clmm_world.h elf_image.h div_bodies.h kind_host.h sim_test_util.h multi3_regs.h
   Arm64ExtIsaAudit.lean arm64_ext_isa_audit.c arm64_ext_isa_audit.sh run_ffi_extern_tcb_audit.sh ffi_extern_tcb_audit.c
   Arm64ImageMem.lean Arm64Multi3.lean Arm64Pubkey.lean Avx512ByteParity.lean Avx512EncoderVectors.lean
   BlockLeaders.lean EarlyKernel.lean fission_cert_mutations.c account_roles_conformance.c

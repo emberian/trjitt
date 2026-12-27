@@ -1031,6 +1031,125 @@ theorem emitLocalBranch_short (b : CodeBuf) (cc : Option X64Cond) (id target : U
   let i := targetIndex st.targets id.toNat
   if h : i < st.targetOffs.size then st.targetOffs[i] else 0
 
+/-- The overrun paths both end with a fixed-width jump. -/
+def emitOverrun (b : CodeBuf) (numSlots : Nat) (targets : FixedTargets) : CodeBuf :=
+  let b := emitMov32ri b rcx numSlots.toUInt32
+  let b := emitTest64rr b x64Cu x64Cu
+  let jgOff := b.bytes.size
+  let b := emitJccRel8 b .g 0
+  let b := emitMov32ri b rax ExitCode.outOfCompute.toUInt32
+  let b := emitJmpFixup b targets.epilogueTested
+  let ovrOff := b.bytes.size
+  let delta : Int := (ovrOff : Int) - ((jgOff + 2 : Nat) : Int)
+  let b := b.withBytes fun bytes => bytes.set! (jgOff + 1) (Int8.ofInt delta).toUInt8
+  let b := emitAlu64ri32 b .sub x64Cu 1
+  let b := emitMov32ri b rax ExitCode.executionOverrun.toUInt32
+  emitJmpFixup b targets.epilogueCommon
+
+/-- Bytes that must stay contiguous in front of the common exit. -/
+def epilogueLead : Nat := (emitOocExit (emitEpilogueTest {} 0)).bytes.size
+
+/-- Count the bytes that relaxation will remove before the runtime. Guest
+    labels still at zero get the same overrun substitution as the final table.
+    The only forward short-branch candidate in the runtime is the meter
+    exit. Keep it outside rel8 range to break the dependence of the width
+    on the padding. The overrun and test already contribute 34 + 9 bytes
+    of the required 128. A distant meter branch needs no extra space. -/
+def runtimeShift (st : EmitState) (t : FixedTargets) (callReg : Bool) : Nat × Nat :=
+  let start := st.cb.bytes.size
+  st.cb.foldFixups (fun acc (patch, id, kind) =>
+    if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
+      let next := patch.toNat + 4
+      if id == t.oocPureShared then
+        (acc.1, max acc.2 (85 - (start - next)))
+      else
+        let off := (boundOffset st id).toNat
+        let dest := if id == t.overrunStub || (!callReg && id.toNat < t.numSlots && off == 0)
+          then start else off
+        if next ≤ dest + 128 && dest ≤ next + 127 then
+          (acc.1 + (if kind == fixupKindJmpRelax then 3 else 4), acc.2)
+        else acc
+    else acc) (0,0)
+
+/-- The runtime contains no relaxable branches. Once the epilogue lands
+    on a 32-byte boundary its raw offset is an origin for the rest. -/
+def runtimeOrigin (st : EmitState) : Nat := (boundOffset st st.targets.epilogueCommon).toNat
+
+def alignPadding (offset alignment : Nat) : Nat :=
+  (alignment - offset % alignment) % alignment
+
+/-- Use the same unboxed buffer as the preceding instructions. -/
+def emitNops : Nat → CodeBuf → CodeBuf
+  | 0, b => b
+  | n+1, b => emitNops n (emitNop b)
+
+theorem emitNops_size (n : Nat) (b : CodeBuf) :
+    (emitNops n b).bytes.size = b.bytes.size + n := by
+  induction n generalizing b with
+  | zero => rfl
+  | succ n ih =>
+    rw [emitNops, ih]
+    have hs : (emitNop b).bytes.size = b.bytes.size + 1 := by
+      rcases b with ⟨bs, _, _⟩
+      simp only [emitNop, CodeBuf.withBytes, ByteArray.size_push]
+    omega
+
+/-- Append unreachable NOPs after a terminator. The label to align is
+    ahead bytes past the padding, measured relative to origin. -/
+def alignCodeBuf (b : CodeBuf) (origin alignment ahead gap : Nat) : CodeBuf :=
+  let n := gap + alignPadding (b.bytes.size - origin + gap + ahead) alignment
+  emitNops n b
+
+theorem alignCodeBuf_size (b : CodeBuf) (origin alignment ahead gap : Nat) :
+    (alignCodeBuf b origin alignment ahead gap).bytes.size = b.bytes.size + (gap +
+      alignPadding (b.bytes.size - origin + gap + ahead) alignment) := by
+  unfold alignCodeBuf
+  exact emitNops_size _ _
+
+theorem alignCodeBuf_bound (b : CodeBuf) (origin alignment ahead gap : Nat) (hp : 0 < alignment) :
+    (alignCodeBuf b origin alignment ahead gap).bytes.size < b.bytes.size + gap + alignment := by
+  rw [alignCodeBuf_size, Nat.add_assoc b.bytes.size gap alignment]
+  unfold alignPadding
+  exact Nat.add_lt_add_left (Nat.add_lt_add_left (Nat.mod_lt _ hp) gap) b.bytes.size
+
+theorem alignCodeBuf_aligned (b : CodeBuf) (origin alignment ahead gap : Nat) (hp : 0 < alignment)
+    (ho : origin ≤ b.bytes.size) :
+    ((alignCodeBuf b origin alignment ahead gap).bytes.size - origin + ahead) % alignment = 0 := by
+  rw [alignCodeBuf_size]
+  generalize hx : b.bytes.size - origin + gap + ahead = x
+  rw [show b.bytes.size + (gap + alignPadding x alignment) - origin + ahead =
+    x + alignPadding x alignment by omega]
+  unfold alignPadding
+  rw [Nat.add_mod, Nat.mod_mod, Nat.add_mod_mod,
+    Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt x hp)), Nat.mod_self]
+
+/-- Worst case for all four gaps, including a nearby meter branch. -/
+theorem runtimePadding_bound (a b c d : Nat) (sys : Bool) (gap : Nat) :
+    min 85 gap + alignPadding a 32 + alignPadding b 16 + alignPadding c 16 +
+      alignPadding d (if sys then 32 else 1) < 192 := by
+  have lt (x n : Nat) (hn : 0 < n) : alignPadding x n < n := by unfold alignPadding; exact Nat.mod_lt _ hn
+  have := lt a 32 (by decide)
+  have := lt b 16 (by decide)
+  have := lt c 16 (by decide)
+  have hd := lt d 32 (by decide)
+  have he := lt d 1 (by decide)
+  split <;> omega
+
+/-- The near-branch allowance and the backwards syscall test depend
+    on these fixed lengths. -/
+theorem runtimeWidths :
+    (emitOverrun {} 0 (mkFixedTargets 0)).bytes.size = 34 ∧
+    (emitEpilogueTest {} 0).bytes.size = 9 ∧
+    (emitSyscallOoc {} (mkFixedTargets 0)).bytes.size = 9 := by
+  exact ⟨rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms runtimeWidths
+#trjitt_verify_axioms emitNops_size
+#trjitt_verify_axioms alignCodeBuf_size
+#trjitt_verify_axioms alignCodeBuf_bound
+#trjitt_verify_axioms alignCodeBuf_aligned
+#trjitt_verify_axioms runtimePadding_bound
+
 /-- Emit CU refund + jump to target when exiting a block early (`refund > 0` rare path). -/
 def emitBranchWithOptionalRefund (b : CodeBuf) (cc? : Option X64Cond) (tgtId : UInt32)
     (refund : Nat) (target : UInt32) : CodeBuf :=
@@ -2312,20 +2431,12 @@ def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input
     return s
   -- 6. Emit shared runtime stubs (`overrunStub`, `epilogueCommon`, `faultShared`, `oocPureShared`,
   --    `translateLoad`, `translateStore`, `syscallTramp`).
+  -- Keep the test and both fallthroughs together. Only the overrun
+  -- jumps can precede the padding here.
+  let shift := runtimeShift st targets plan.hasCallReg
   let st := st.markTargetHere targets.overrunStub
   let st := st.withCb fun b =>
-    let b := emitMov32ri b rcx numSlots.toUInt32
-    let b := emitTest64rr b x64Cu x64Cu
-    let jgOff := b.bytes.size
-    let b := emitJccRel8 b .g 0
-    let b := emitMov32ri b rax ExitCode.outOfCompute.toUInt32
-    let b := emitJmpFixup b targets.epilogueTested
-    let ovrOff := b.bytes.size
-    let delta : Int := (ovrOff : Int) - ((jgOff + 2 : Nat) : Int)
-    let b := b.withBytes fun bytes => bytes.set! (jgOff + 1) (Int8.ofInt delta).toUInt8
-    let b := emitAlu64ri32 b .sub x64Cu 1
-    let b := emitMov32ri b rax ExitCode.executionOverrun.toUInt32
-    emitJmpFixup b targets.epilogueCommon
+    alignCodeBuf (emitOverrun b numSlots targets) shift.1 32 epilogueLead (min 85 shift.2)
   let st := st.markTargetHere targets.epilogueTested
   let st := st.withCb fun b => emitEpilogueTest b targets.epilogueCommon
   let st := st.markTargetHere targets.oocPureShared
@@ -2334,18 +2445,23 @@ def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input
   let st := st.withCb emitX64EpilogueCommon
   let st := st.markTargetHere targets.faultShared
   let st := st.withCb fun b => emitX64FaultShared b targets targets.epilogueTested
+  let origin := runtimeOrigin st
   let st := st.markTargetHere targets.refreshWinTables
   let st := st.withCb fun b =>
     let b := emitX64InitRegionTables ir.version plan.cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi
-    emitRet b
+    alignCodeBuf (emitRet b) origin 16 0 0
+  let origin := runtimeOrigin st
   let st := st.markTargetHere targets.translateLoad
   let st := st.withCb fun b =>
-    emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
-      (some targets.refreshWinTables)
+    alignCodeBuf (emitX64TranslateHelper ir.version plan.cfg false (emitX64ExtFast false b (frameOffCtx + 16))
+      (some targets.refreshWinTables)) origin 16 0 0
+  let origin := runtimeOrigin st
   let st := st.markTargetHere targets.translateStore
   let st := st.withCb fun b =>
-    emitX64TranslateHelper ir.version plan.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
-      (some targets.refreshWinTables)
+    -- The signed meter test at the syscall label branches back over
+    -- itself and the nine-byte exit. Never split that pair.
+    alignCodeBuf (emitX64TranslateHelper ir.version plan.cfg true (emitX64ExtFast true b (frameOffCtx + 16))
+      (some targets.refreshWinTables)) origin (if plan.hasSyscalls then 32 else 1) 9 0
   let st :=
     if plan.hasSyscalls then
       let s0 := st.withCb fun b => emitSyscallOoc b targets

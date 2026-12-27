@@ -327,8 +327,16 @@ theorem reach_label (st : EmitState) (hs : st.targets.skip = 0) (tid : UInt32)
   ((Reach.refl (fun i => i = tid.toNat) st).mark hs tid rfl).code f hf
 
 theorem reach_overrun (st : EmitState) (hs : st.targets.skip = 0) :
-    Reach (· = (drvTargets ir inp).overrunStub.toNat) st (overrunPhase ir inp st) :=
-  reach_label st hs _ _ (by infer_instance)
+    Reach (· = (drvTargets ir inp).overrunStub.toNat) st (overrunPhase ir inp st) := by
+  let t := drvTargets ir inp
+  let shift := runtimeShift st t inp.info.hasCallReg
+  -- The growth argument is independent of the scan of earlier fixups.
+  exact reach_label st hs t.overrunStub
+    (fun b => alignCodeBuf (emitOverrun b ir.numSlots t) shift.1 32 epilogueLead (min 85 shift.2))
+    (fun b => @grew_alignCodeBuf b (emitOverrun b ir.numSlots t) shift.1 32 epilogueLead
+      (min 85 shift.2) (@grew_emitOverrun b b ir.numSlots t (Grew.refl b)))
+
+#trjitt_verify_axioms reach_overrun
 
 theorem reach_epilogue (st : EmitState) (hs : st.targets.skip = 0) :
     Reach (· = (drvTargets ir inp).epilogueCommon.toNat) st (epiloguePhase ir inp st) :=

@@ -169,8 +169,8 @@ theorem emitSingleton_offs (s : EmitState) (wr : Bool) (span epi low : UInt32) (
   · rw [withCb_tasks, ← ef, mark_get (by rw [withCb_tasks, markTargetHere_targets, withCb_tasks]; exact skQ)
       (by rw [withCb_tasks, mark_size, withCb_tasks, zq, ef]; omega), X64LayoutProofs.withCb_cb, markTargetHere_cb, X64LayoutProofs.withCb_cb, c2,
       q2]
-    unfold loneBack donePart askPart lowPart loneHit X64WinProbeLayout.lookStub X64WinProbeLayout.foundPart
-      X64WinProbeLayout.rowPart X64WinProbeLayout.tagPart loneHelper X64WinProbeLayout.tblOf
+    unfold loneBack donePart askPart lowPart loneHit X64WinProbeLayout.probeLookStub X64WinProbeLayout.foundPart
+      X64WinProbeLayout.probeCmpTblPart X64WinProbeLayout.probeLoShlPart X64WinProbeLayout.tagPart loneHelper X64WinProbeLayout.tblOf
     rfl
 
 /-- The id of the translation helper of a load or a store. -/

@@ -19,7 +19,7 @@ open Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit Trjitt.Backend.X64Proofs
 open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.CodeSep Trjitt.Backend.X64LayoutProofs
 open Trjitt.Backend.X64XmmProofs Trjitt.Backend.X64OpSimCall Trjitt.Backend.X64CallKit
 open Trjitt.Backend.X64WinProbeLayout
-open Trjitt.Backend.X64StoreFault (LoneCode askHead askTail lowItems askItems doneItems askItems_end tryItems tryEnd tryItems_len)
+open Trjitt.Backend.X64StoreFault (LoneCode askHead askTail lowItems askItems doneItems askItems_end tryItems tryEnd tryItems_len tryItems_no_rel)
 
 instance em_movqXmm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) :
     Em b (emitMovqXmmFromGpr b1 6 r) (xs ++ [.ins (movqXmmFromGprBytes 6 r)]) :=
@@ -73,7 +73,7 @@ end Parts
 
 /-- The stub up to the return of a table hit. -/
 def loneHit (b : CodeBuf) (wr : Bool) (span miss : UInt32) : CodeBuf :=
-  emitRet (lookStub b rdx rcx (tblOf wr) span miss)
+  emitRet (probeLookStub b rdx rcx (tblOf wr) span miss)
 
 /-- The stub up to the return with a translated pointer. -/
 def loneBack (b : CodeBuf) (wr : Bool) (low span miss fault helper : UInt32) : CodeBuf :=
@@ -102,7 +102,7 @@ theorem emitSingleton_cb (es : EmitState) (wr : Bool) (span epi low : UInt32) :
   rw [hq]
   dsimp only
   rw [withCb_cb, markTargetHere_cb, withCb_cb, markTargetHere_cb, withCb_cb, h2, h3]
-  unfold loneStub faultPart loneBack donePart askPart lowPart loneHit lookStub foundPart rowPart tagPart loneHelper tblOf
+  unfold loneStub faultPart loneBack donePart askPart lowPart loneHit probeLookStub foundPart probeCmpTblPart probeLoShlPart tagPart loneHelper tblOf
   rfl
 
 instance grew_low {b₀ : CodeBuf} (b : CodeBuf) (low : UInt32) (op : X64AluOp) [X64DriverWalk.Grew b₀ b] :
@@ -115,7 +115,7 @@ instance grew_fault {b₀ : CodeBuf} (b : CodeBuf) (span id : UInt32) (wr : Bool
     X64DriverWalk.Grew b₀ (faultPart b span id wr) := by unfold faultPart; infer_instance
 instance grew_hit {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span miss : UInt32) [X64DriverWalk.Grew b₀ b] :
     X64DriverWalk.Grew b₀ (loneHit b wr span miss) := by
-  unfold loneHit lookStub foundPart rowPart tagPart; infer_instance
+  unfold loneHit probeLookStub foundPart probeCmpTblPart probeLoShlPart tagPart; infer_instance
 instance grew_back {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (low span miss fault helper : UInt32)
     [X64DriverWalk.Grew b₀ b] : X64DriverWalk.Grew b₀ (loneBack b wr low span miss fault helper) := by
   unfold loneBack; infer_instance
@@ -139,13 +139,13 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
   have small : ∀ x, x64RemapOff cb offs x ≤ x := fun x => x64RemapOff_le_self _ _ _
   have hsz := ext.bytes.1
   unfold loneStub loneBack loneHit at *
-  generalize hb1 : lookStub b rdx rcx (tblOf wr) span miss = b1 at *
+  generalize hb1 : probeLookStub b rdx rcx (tblOf wr) span miss = b1 at *
   generalize hb2 : emitRet b1 = b2 at *
   generalize hbt : emitGuessTry b2 wr span rdx rcx = bt at *
   generalize hb3 : askPart bt low span helper = b3 at *
   generalize hb4 : emitJccRelaxFixup b3 .e fault = b4 at *
   generalize hb5 : donePart b4 low = b5 at *
-  have g1 : X64DriverWalk.Grew b b1 := by rw [← hb1]; unfold lookStub foundPart rowPart tagPart; infer_instance
+  have g1 : X64DriverWalk.Grew b b1 := by rw [← hb1]; unfold probeLookStub foundPart probeCmpTblPart probeLoShlPart tagPart; infer_instance
   have g2 : X64DriverWalk.Grew b1 b2 := by rw [← hb2]; infer_instance
   have gt : X64DriverWalk.Grew b2 bt := by rw [← hbt]; infer_instance
   have g3 : X64DriverWalk.Grew bt b3 := by rw [← hb3]; infer_instance
@@ -168,14 +168,14 @@ theorem loneCode_final {b cb : CodeBuf} {offs : Array UInt32} {ptid : UInt32} {w
   have y1 := x2.trans y2
   have hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat := by rw [hmiss]; exact valid_of_cursor w2 y2
   have hvf : ValidX64TargetOff cb offs[fault.toNat]!.toNat := by rw [hfault]; exact valid_of_cursor w5 y5
-  obtain ⟨B, D, F, L, hF⟩ := lookCode_final (offs := offs) (ptid := ptid) hw wf hsize (by rw [hb1]; exact y1) hid hv
+  obtain ⟨B, D, F, L, hF⟩ := probeLookCode_final (offs := offs) (ptid := ptid) hw wf hsize (by rw [hb1]; exact y1) hid hv
   rw [hb1] at hF
   have e2 : Emits b1 b2 [.ins Trjitt.Emit.X64Encoder.ret] := by rw [← hb2]; exact Emits.via rfl
   obtain ⟨i2, -⟩ := seg (offs := offs) (ptid := ptid) e2 w1 wf y2 (fun opc t h => by simp at h)
   have et := tryPart_emits b2 rdx rcx span (Or.inl ⟨rfl, rfl⟩) wr
   rw [hbt] at et
-  obtain ⟨it, ot⟩ := seg (offs := offs) (ptid := ptid) et w2 wf yt (fun opc t h => by
-    cases wr <;> simp [tryItems] at h)
+  obtain ⟨it, ot⟩ := seg (offs := offs) (ptid := ptid) et w2 wf yt (fun opc t h =>
+    absurd h (tryItems_no_rel wr span rdx rcx opc t))
   rw [tryItems_len wr span (Or.inl ⟨rfl, rfl⟩)] at ot
   have e3 := askPart_emits bt low span helper
   rw [hb3] at e3

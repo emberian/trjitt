@@ -1754,6 +1754,27 @@ def emitProbeSite (st : EmitState) (g : WindowGuardPlan) (spill : Bool)
       emitMovqXmmFromGpr b (winSpillXmm g.winSlot) w
     else b
 
+/-- Shared table path for window and single-access probes. After checking the tag,
+    compare the exclusive end against the row length once. The zero-extended offset
+    and the span are both at most 32 bits, so their 64-bit sum cannot wrap. On a
+    miss the original address is still in `w` and the sibling is still saved. -/
+@[inline] abbrev emitProbeHit (b : CodeBuf) (w other : X64Reg) (tbl : Int32)
+    (span miss : UInt32) : CodeBuf :=
+  let b := emitPush64 b other
+  let b := emitMov64rr b other w
+  let b := emitShift64imm b .shr other 32
+  let b := emitAlu32ri32 b .cmp other 4
+  let b := emitJccRelaxFixup b .a miss
+  let b := emitMov32rr b rax w
+  let b := emitShift32imm b .shl other 4
+  let b := emitX64AddSpanChunks b (if span == 1 then [] else x64SpanSubChunks span)
+  let b := emitAdd64rm b other rsp (frameOffEntryRsp + 16)
+  let b := emitCmp64rm b rax other (tbl + 8)
+  let b := emitJccRelaxFixup b (if span == 1 then .ae else .a) miss
+  let b := emitAdd64rm b w other tbl
+  let b := emitPop64 b other
+  emitRet b
+
 /-- Share both halves of a window check. The saved sibling is scratch for
     the table entry pointer. It is restored on every path. A window outside the
     flat regions, which every account is, is tried against the guessed region entry
@@ -1765,21 +1786,7 @@ def emitProbe (st : EmitState) (slot : UInt8) (write : Bool) (span : UInt32) : E
   let other := if slot == 0 then x64Win1 else x64Win0
   let tbl := if write then frameOffWrWinTbl else frameOffRoWinTbl
   let resolver := if write then st.targets.winExtStore else st.targets.winExtLoad
-  let st := st.withCb fun b =>
-    let b := emitPush64 b other
-    let b := emitMov64rr b other w
-    let b := emitShift64imm b .shr other 32
-    let b := emitAlu32ri32 b .cmp other 4
-    let b := emitJccRelaxFixup b .a miss
-    let b := emitMov32rr b rax w
-    let b := emitShift32imm b .shl other 4
-    let b := emitX64AddSpanChunks b (x64SpanSubChunks span)
-    let b := emitAdd64rm b other rsp (frameOffEntryRsp + 16)
-    let b := emitCmp64rm b rax other (tbl + 8)
-    let b := emitJccRelaxFixup b .a miss
-    let b := emitAdd64rm b w other tbl
-    let b := emitPop64 b other
-    emitRet b
+  let st := st.withCb fun b => emitProbeHit b w other tbl span miss
   (st.markTargetHere miss).withCb fun b =>
     let b := emitGuessTry b write span w other
     let b := emitMov64rr b rax w
@@ -1823,20 +1830,7 @@ def emitSingleton (st : EmitState) (write : Bool) (span : UInt32) (epilogue : UI
   let (st, fault) := st.allocTarget
   let tbl := if write then frameOffWrWinTbl else frameOffRoWinTbl
   let helper := if write then st.targets.translateStore else st.targets.translateLoad
-  let st := st.withCb fun b =>
-    let b := emitPush64 b rcx
-    let b := emitMov64rr b rcx rdx
-    let b := emitShift64imm b .shr rcx 32
-    let b := emitAlu32ri32 b .cmp rcx 4
-    let b := emitJccRelaxFixup b .a miss
-    let b := emitShift32imm b .shl rcx 4
-    let b := emitAdd64rm b rcx rsp (frameOffEntryRsp + 16)
-    let b := emitMov64rm b rax rcx (tbl + 8)
-    let b := emitX64SubSpanChunks b (x64SpanSubChunks span) miss
-    let b := emitAlu32rr b .cmp rdx rax
-    let b := emitJccRelaxFixup b .a miss
-    let b := emitAdd64rm b rdx rcx tbl
-    emitRet (emitPop64 b rcx)
+  let st := st.withCb fun b => emitProbeHit b rdx rcx tbl span miss
   let st := (st.markTargetHere miss).withCb fun b =>
     let b := emitGuessTry b write span rdx rcx
     let b := emitPop64 b rcx

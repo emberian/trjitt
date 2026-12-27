@@ -28,12 +28,6 @@ open Trjitt.Backend.X64OpSimMem
 open Trjitt.Backend.X64OpSimWinGuard (is_of_stateAt table_hit entryWord entryLen_le bv_beq tagOff)
 open Trjitt.Backend.X64Adequacy (tblWords)
 
-/-- The span subtraction from `C` to `D`: `sub rax, c; jb M` for each chunk. -/
-def ChunkCode (P : Nat → List Byte → Prop) (D M : Nat) : List Int32 → Nat → Prop
-  | [], C => C = D
-  | c :: cs, C => P C (alu64ri32 .sub rax c) ∧
-      ∃ E, JccP P (C + (alu64ri32 .sub rax c).length) .b E M ∧ ChunkCode P D M cs E
-
 /-- Branchless span addition from `C` to `D`: `add rax, c` for each chunk. -/
 def AddChunkCode (P : Nat → List Byte → Prop) (D : Nat) : List Int32 → Nat → Prop
   | [], C => C = D
@@ -56,29 +50,7 @@ structure MissCode (P : Nat → List Byte → Prop) (w o : X64Reg) (span : UInt3
   mret  : P (M + 3 + (Trjitt.Emit.X64Encoder.mov32ri rcx span).length + 5 +
             (Trjitt.Emit.X64Encoder.pop64 o).length + 3 + 3) Trjitt.Emit.X64Encoder.ret
 
-/-- The table lookup of a stub: entry at `A`, table row at `B`, span test from the row to `D`, hit at
-    `F` up to the restored sibling, and every miss at `M`. -/
-structure LookCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
-    (A B D F M : Nat) : Prop where
-  push  : P A (Trjitt.Emit.X64Encoder.push64 o)
-  mov   : P (A + (Trjitt.Emit.X64Encoder.push64 o).length) (Trjitt.Emit.X64Encoder.mov64rr o w)
-  shr   : P (A + (Trjitt.Emit.X64Encoder.push64 o).length + 3) (Trjitt.Emit.X64Encoder.shift64imm .shr o 32)
-  cmpT  : P (A + (Trjitt.Emit.X64Encoder.push64 o).length + 3 + 4) (alu32ri32 .cmp o 4)
-  ja1   : JccP P (A + (Trjitt.Emit.X64Encoder.push64 o).length + 3 + 4 + (alu32ri32 .cmp o 4).length)
-            .a B M
-  shl   : P B (Trjitt.Emit.X64Encoder.shift32imm .shl o 4)
-  ent   : P (B + (Trjitt.Emit.X64Encoder.shift32imm .shl o 4).length) (add64rm o rsp 64)
-  len   : P (B + (Trjitt.Emit.X64Encoder.shift32imm .shl o 4).length + (add64rm o rsp 64).length)
-            (Trjitt.Emit.X64Encoder.mov64rm rax o (d + 8))
-  chunk : ChunkCode P D M (x64SpanSubChunks span) (B +
-            (Trjitt.Emit.X64Encoder.shift32imm .shl o 4).length + (add64rm o rsp 64).length +
-              (Trjitt.Emit.X64Encoder.mov64rm rax o (d + 8)).length)
-  cmpL  : P D (alu32rr .cmp w rax)
-  ja2   : JccP P (D + (alu32rr .cmp w rax).length) .a F M
-  adj   : P F (add64rm w o d)
-  hpop  : P (F + (add64rm w o d).length) (Trjitt.Emit.X64Encoder.pop64 o)
-
-/-- The 1-branch `lo32 + span` table lookup of `emitProbe`: entry at `A`, parallel `lo32 + span` &
+/-- The shared `lo32 + span` table lookup: entry at `A`, parallel `lo32 + span` &
     table row at `B..D`, macro-fused `cmp rax, [o + d + 8]; ja M` at `D`, and `add w, [o + d]; pop o`
     (setting `ZF = (w == 0)`) at `F`. -/
 structure ProbeLookCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) (span : UInt32)
@@ -91,12 +63,13 @@ structure ProbeLookCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int
             .a B M
   lo32  : P B (Trjitt.Emit.X64Encoder.mov32rr rax w)
   shl   : P (B + (Trjitt.Emit.X64Encoder.mov32rr rax w).length) (Trjitt.Emit.X64Encoder.shift32imm .shl o 4)
-  chunk : AddChunkCode P D (x64SpanSubChunks span)
+  chunk : AddChunkCode P D (if span == 1 then [] else x64SpanSubChunks span)
             (B + (Trjitt.Emit.X64Encoder.mov32rr rax w).length +
               (Trjitt.Emit.X64Encoder.shift32imm .shl o 4).length)
   ent   : P D (add64rm o rsp 64)
   cmpL  : P (D + (add64rm o rsp 64).length) (cmp64rm rax o (d + 8))
-  ja2   : JccP P (D + (add64rm o rsp 64).length + (cmp64rm rax o (d + 8)).length) .a F M
+  ja2   : JccP P (D + (add64rm o rsp 64).length + (cmp64rm rax o (d + 8)).length)
+            (if span == 1 then .ae else .a) F M
   adj   : P F (add64rm w o d)
   hpop  : P (F + (add64rm w o d).length) (Trjitt.Emit.X64Encoder.pop64 o)
 
@@ -109,7 +82,7 @@ structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) 
   hret  : P (F + (add64rm w o d).length + (Trjitt.Emit.X64Encoder.pop64 o).length)
             Trjitt.Emit.X64Encoder.ret
   tries : TryCode (fun k bs => P (M + k) bs) wr span w o
-  miss  : MissCode P w o span T (M + tryEnd wr)
+  miss  : MissCode P w o span T (M + tryEnd wr span)
 
 /-- The surroundings of the stub at its first instruction: the return address at `hp`, the block's
     frame header above it, and the window tables of the entry frame at `top`. -/
@@ -143,7 +116,7 @@ def ProbeRet (env : HostEnv) (hp : Nat) (w : X64Reg) (s : State) (res : BitVec 6
 section Chunks
 
 variable {prof : Profile} {X : Act} {e : Addr} {w o : X64Reg} {g : Gprs} {sp ov wv : BitVec 64}
-  {mem : ZellicX86.Memory} {vec : VecRegs} {lo D M : Nat} {vs : List (BitVec 64)}
+  {mem : ZellicX86.Memory} {vec : VecRegs} {lo D : Nat} {vs : List (BitVec 64)}
 
 theorem nonneg_sext {c : Int32} (h : 0 ≤ c.toInt) :
     c.toBitVec.signExtend 64 = BitVec.ofNat 64 c.toInt.toNat := by
@@ -152,52 +125,6 @@ theorem nonneg_sext {c : Int32} (h : 0 ≤ c.toInt) :
     rw [Int.toNat_of_nonneg h, Int32.ofInt_toInt]
   have := int32_ofNat_lt31_sext64 c.toInt.toNat (by omega)
   rwa [hc] at this
-
-theorem chunk_run (hp : Pair w o)
-    (hM : Addr.canonical prof.feat.la57 (Addr.add e M) = true) :
-    ∀ (cs : List Int32) (C v : Nat) (s : State) (cf zf : Bool), v < 2 ^ 64 →
-      (∀ c ∈ cs, 0 ≤ c.toInt) →
-      ChunkCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) D M cs C →
-      Run X s ⟨Addr.add e C, pr w o g sp ov (BitVec.ofNat 64 v) wv, mem, vec, cf, zf⟩ lo vs →
-      ExecReach prof s (fun s' =>
-        ((cs.map fun c => c.toInt.toNat).sum ≤ v ∧ ∃ cf' zf', Run X s' ⟨Addr.add e D,
-          pr w o g sp ov (BitVec.ofNat 64 (v - (cs.map fun c => c.toInt.toNat).sum)) wv, mem, vec,
-          cf', zf'⟩ lo vs) ∨
-        ∃ av cf' zf', Run X s' ⟨Addr.add e M, pr w o g sp ov av wv, mem, vec, cf', zf'⟩ lo vs) := by
-  intro cs
-  induction cs with
-  | nil =>
-    intro C v s cf zf _ _ hC h
-    have hC' : C = D := hC
-    subst hC'
-    exact ExecReach.refl (Or.inl ⟨Nat.zero_le _, _, _, h⟩)
-  | cons c cs ih =>
-    rintro C v s cf zf hv hn ⟨hc, E, hj, hrest⟩ h
-    have h0 := hn c (List.mem_cons_self ..)
-    have hlt := c.toInt_lt
-    have hs := nonneg_sext h0
-    have hvn : (BitVec.ofNat 64 v).toNat = v := by rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt hv
-    have hcn : (BitVec.ofNat 64 c.toInt.toNat).toNat = c.toInt.toNat := by
-      rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
-    have step := K.sub64ri h.is rax c _ (h.code hc) rfl
-    rw [pr_a hp, pr_set_a hp, hs, hvn, hcn] at step
-    refine ExecReach.trans (ExecReach.of_steps (Run.reg h step (by rw [pr_sp hp, pr_sp hp]))) ?_
-    intro s1 h1
-    by_cases hb : v < c.toInt.toNat
-    · exact (ExecReach.of_steps (Run.jcc_taken h1 hj rfl (cc_b_t (decide_eq_true hb)) hM)).mono
-        fun s2 h2 => Or.inr ⟨_, _, _, h2⟩
-    · refine ExecReach.trans (ExecReach.of_steps
-        (Run.jcc_fall h1 hj rfl (cc_b_f (decide_eq_false hb)))) fun s2 h2 => ?_
-      rw [ofNat_sub_ofNat (by omega) hv] at h2
-      refine (ih E (v - c.toInt.toNat) s2 _ _ (by omega)
-        (fun x hx => hn x (List.mem_cons_of_mem _ hx)) hrest h2).mono ?_
-      rintro s3 (⟨hle, cf', zf', h3⟩ | h3)
-      · refine Or.inl ⟨by simp only [List.map_cons, List.sum_cons]; omega, cf', zf', ?_⟩
-        rw [show v - (List.map (fun c => c.toInt.toNat) (c :: cs)).sum =
-          v - c.toInt.toNat - (List.map (fun c => c.toInt.toNat) cs).sum by
-            simp only [List.map_cons, List.sum_cons]; omega]
-        exact h3
-      · exact Or.inr h3
 
 theorem chunks_sum (span : UInt32) :
     ((x64SpanSubChunks span).map fun c => c.toInt.toNat).sum = span.toNat := by
@@ -408,7 +335,7 @@ theorem probe_miss {w o : X64Reg} {span : UInt32} {T M : Nat} {img : ByteArray}
 
 end Probe
 
-#trjitt_verify_axioms chunk_run
+#trjitt_verify_axioms addChunk_run
 #trjitt_verify_axioms probe_miss
 
 end Trjitt.Backend.X64StoreFault

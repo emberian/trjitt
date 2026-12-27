@@ -260,9 +260,11 @@ theorem emitAlu32rr_bytes' (b : CodeBuf) (op : X64AluOp) (dst src : X64Reg) :
 def sgA (b : CodeBuf) : CodeBuf :=
   emitAlu32ri32 (emitShift64imm (emitMov64rr (emitPush64 b rcx) rcx rdx) .shr rcx 32) .cmp rcx 4
 def sgB (d c : Int32) (b : CodeBuf) : CodeBuf :=
-  emitAlu64ri32 (emitMov64rm (emitAdd64rm (emitShift32imm b .shl rcx 4) rcx rsp
-    (frameOffEntryRsp + 16)) rax rcx (d + 8)) .sub rax c
-def sgC (b : CodeBuf) : CodeBuf := emitAlu32rr b .cmp rdx rax
+  let b := emitMov32rr b rax rdx
+  let b := emitShift32imm b .shl rcx 4
+  let b := if c == 1 then b else emitAlu64ri32 b .add rax c
+  let b := emitAdd64rm b rcx rsp (frameOffEntryRsp + 16)
+  emitCmp64rm b rax rcx (d + 8)
 def sgD (d : Int32) (b : CodeBuf) : CodeBuf := emitRet (emitPop64 (emitAdd64rm b rdx rcx d) rcx)
 
 theorem sgA_bytes (b : CodeBuf) : (sgA b).bytes = CodeBuf.pushBytes b.bytes
@@ -273,11 +275,17 @@ theorem sgA_bytes (b : CodeBuf) : (sgA b).bytes = CodeBuf.pushBytes b.bytes
   simp only [CodeBuf.pushBytes_append, List.map_append]
 
 theorem sgB_bytes (d c : Int32) (b : CodeBuf) : (sgB d c b).bytes = CodeBuf.pushBytes b.bytes
-    ((shift32imm .shl rcx 4 ++ (add64rm rcx rsp (frameOffEntryRsp + 16) ++
-      (mov64rm rax rcx (d + 8) ++ alu64ri32 .sub rax c))).map byteToU8) := by
+    ((mov32rr rax rdx ++ (shift32imm .shl rcx 4 ++ ((if c == 1 then [] else alu64ri32 .add rax c) ++
+      (add64rm rcx rsp (frameOffEntryRsp + 16) ++ cmp64rm rax rcx (d + 8))))).map byteToU8) := by
   unfold sgB
-  rw [emitAlu64ri32_bytes, emitMov64rm_bytes, emitAdd64rm_bytes, emitShift32imm_bytes]
-  simp only [CodeBuf.pushBytes_append, List.map_append]
+  by_cases h1 : (c == 1) = true
+  · simp only [h1, ↓reduceIte, List.nil_append]
+    rw [emitCmp64rm_bytes, emitAdd64rm_bytes, emitShift32imm_bytes, emitMov32rr_bytes]
+    simp only [CodeBuf.pushBytes_append, List.map_append]
+  · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte]
+    rw [emitCmp64rm_bytes, emitAdd64rm_bytes, emitAlu64ri32_bytes, emitShift32imm_bytes,
+      emitMov32rr_bytes]
+    simp only [CodeBuf.pushBytes_append, List.map_append]
 
 theorem sgD_bytes (d : Int32) (b : CodeBuf) : (sgD d b).bytes = CodeBuf.pushBytes b.bytes
     ((add64rm rdx rcx d ++ (Trjitt.Emit.X64Encoder.pop64 rcx ++ ret)).map byteToU8) := by
@@ -292,13 +300,27 @@ theorem spanChunks_small (span : UInt32) (h : span < 0x80000000) :
     x64SpanSubChunks span = [Int32.ofUInt32 span] := by
   unfold x64SpanSubChunks; rw [ite_eq_left h]
 
+theorem ofUInt32_beq_one (span : UInt32) : (Int32.ofUInt32 span == 1) = (span == 1) := by
+  cases h : span == 1
+  · have hne : span ≠ 1 := by intro heq; subst heq; cases h
+    apply beq_eq_false_iff_ne.mpr
+    intro heq
+    apply hne
+    have := congrArg Int32.toBitVec heq
+    exact UInt32.eq_of_toBitVec_eq this
+  · have heq : span = 1 := eq_of_beq h
+    subst heq; rfl
+
 theorem singletonHit_eq (wr : Bool) (span miss : UInt32) (h : span < 0x80000000) (b : CodeBuf) :
     singletonHit wr span miss b =
-      sgD (tblDisp wr) (emitJccRelaxFixup (sgC (emitJccFixup (sgB (tblDisp wr) (Int32.ofUInt32 span)
-        (emitJccRelaxFixup (sgA b) .a miss)) .b miss)) .a miss) := by
-  unfold singletonHit
-  rw [spanChunks_small span h]
-  cases wr <;> rfl
+      sgD (tblDisp wr) (emitJccRelaxFixup (sgB (tblDisp wr) (Int32.ofUInt32 span)
+        (emitJccRelaxFixup (sgA b) .a miss)) (if Int32.ofUInt32 span == 1 then .ae else .a) miss) := by
+  unfold singletonHit emitProbeHit sgB sgA sgD tblDisp
+  rw [ofUInt32_beq_one]
+  by_cases h1 : (span == 1) = true
+  · simp only [h1, ↓reduceIte, emitX64AddSpanChunks]
+  · simp only [Bool.eq_false_iff.mpr h1, Bool.false_eq_true, ↓reduceIte, spanChunks_small span h,
+      emitX64AddSpanChunks]
 
 theorem jccFixup_size (b : CodeBuf) (cc : X64Cond) (id : UInt32) :
     (emitJccFixup b cc id).bytes.size = b.bytes.size + 6 := by
@@ -314,7 +336,7 @@ theorem runtime_singleton_loaded {base : Addr} (hi : ImgOk ir owner callback tab
     (wr : Bool) (span : UInt32) (hspan : span < 0x80000000)
     (hbody : (rtSteps ir owner callback table)[i].2 = fun st => emitSingleton st wr span rtT.epilogueCommon 0) :
     ∃ missOff, SingletonHitLoaded (runtime ir owner callback table).1 base feat (tblDisp wr)
-      (Int32.ofUInt32 span) (stageOff ir owner callback table i) 6 6 6 missOff := by
+      (Int32.ofUInt32 span) (stageOff ir owner callback table i) 6 6 missOff := by
   obtain ⟨miss, fault, hm, -, hcb, hT, -⟩ := twoLabels_stage hi.patch i hlt _ _ _
     (fun st hok => by rw [hbody]; exact emitSingleton_eq wr span st hok.targets)
   have h0 := stage_img (ir := ir) (owner := owner) (callback := callback) (table := table) hi.patch i
@@ -323,58 +345,49 @@ theorem runtime_singleton_loaded {base : Addr} (hi : ImgOk ir owner callback tab
   rw [hcb] at h9
   unfold stageOff
   generalize (rtStage ir owner callback table i).cb = b at *
+  have hsgB_app : ∀ {P : UInt32 → Prop} {b₀ x : CodeBuf} (d c : Int32) [Appends P b₀ x],
+      Appends P b₀ (sgB d c x) := fun d c _ => by
+    unfold sgB; by_cases h1 : (c == 1) = true <;> simp only [h1, ↓reduceIte] <;> infer_instance
   have hF : InImg ir owner callback table (singletonHit wr span miss b) := by
     refine h0.mid h9 ?_ ?_
-    · rw [singletonHit_eq wr span miss hspan]; unfold sgA sgB sgC sgD; infer_instance
+    · rw [singletonHit_eq wr span miss hspan]; unfold sgA sgD; have := @hsgB_app; infer_instance
     · unfold singletonFault singletonMiss; infer_instance
   have hsz := hF.post.size_le
   rw [singletonHit_eq wr span miss hspan] at hF
   generalize hd : tblDisp wr = d at *
   generalize hc : Int32.ofUInt32 span = c at *
   have i1 : InImg ir owner callback table (sgA b) :=
-    h0.mid hF (by unfold sgA; infer_instance) (by unfold sgB sgC sgD; infer_instance)
+    h0.mid hF (by unfold sgA; infer_instance) (by unfold sgD; have := @hsgB_app; infer_instance)
   have i2 : InImg ir owner callback table (emitJccRelaxFixup (sgA b) .a miss) :=
-    i1.mid hF inferInstance (by unfold sgB sgC sgD; infer_instance)
+    i1.mid hF inferInstance (by unfold sgD; have := @hsgB_app; infer_instance)
   have i3 : InImg ir owner callback table (sgB d c (emitJccRelaxFixup (sgA b) .a miss)) :=
-    i2.mid hF (by unfold sgB; infer_instance) (by unfold sgC sgD; infer_instance)
-  have i4 := i3.mid hF (c := emitJccFixup (sgB d c (emitJccRelaxFixup (sgA b) .a miss)) .b miss)
-    inferInstance (by unfold sgC sgD; infer_instance)
-  have i5 := i4.mid hF (c := sgC (emitJccFixup (sgB d c (emitJccRelaxFixup (sgA b) .a miss)) .b miss))
-    (by unfold sgC; infer_instance) (by unfold sgD; infer_instance)
-  have i6 := i5.mid hF (c := emitJccRelaxFixup (sgC (emitJccFixup (sgB d c
-    (emitJccRelaxFixup (sgA b) .a miss)) .b miss)) .a miss) inferInstance
-    (by unfold sgD; infer_instance)
+    i2.mid hF (hsgB_app d c) (by unfold sgD; infer_instance)
+  have i4 := i3.mid hF (c := emitJccRelaxFixup (sgB d c (emitJccRelaxFixup (sgA b) .a miss))
+    (if c == 1 then .ae else .a) miss) inferInstance (by unfold sgD; infer_instance)
   have s1 : (sgA b).bytes.size = b.bytes.size + 1 + 10 := by
     rw [sgA_bytes, CodeBuf.pushBytes_size, List.length_map]; rfl
   have s2 := jccRelax_size (sgA b) .a miss
   generalize hb2 : emitJccRelaxFixup (sgA b) .a miss = b2 at *
-  have s3 : (sgB d c b2).bytes.size = b2.bytes.size + 8 + (mov64rm rax rcx (d + 8)).length +
-      (alu64ri32 .sub rax c).length := by
+  have s3 : (sgB d c b2).bytes.size = b2.bytes.size + 5 +
+      (if c == 1 then [] else alu64ri32 .add rax c).length +
+      5 + (cmp64rm rax rcx (d + 8)).length := by
     rw [sgB_bytes, CodeBuf.pushBytes_size, List.length_map]
     simp only [List.length_append]
-    rw [show (shift32imm .shl rcx 4).length = 3 from rfl,
+    rw [show (mov32rr rax rdx).length = 2 from rfl, show (shift32imm .shl rcx 4).length = 3 from rfl,
       show (add64rm rcx rsp (frameOffEntryRsp + 16)).length = 5 from rfl]
     omega
-  have s4 := jccFixup_size (sgB d c b2) .b miss
-  generalize hb4 : emitJccFixup (sgB d c b2) .b miss = b4 at *
-  have s5 : (sgC b4).bytes.size = b4.bytes.size + 2 := by
-    unfold sgC; rw [emitAlu32rr_bytes', CodeBuf.pushBytes_size, List.length_map]; rfl
-  have s6 := jccRelax_size (sgC b4) .a miss
+  have s4 := jccRelax_size (sgB d c b2) (if c == 1 then .ae else .a) miss
   have fx : ∀ {x y : CodeBuf}, Appends (fun _ => False) x y → y.fixups = x.fixups :=
     fun h => h.fixups_eq
-  refine ⟨(singletonHit wr span miss b).bytes.size, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨(singletonHit wr span miss b).bytes.size, ?_, ?_, ?_, ?_, ?_⟩
   · exact img_slice hi h0 i1 (fx (by unfold sgA; infer_instance)) (sgA_bytes b)
   · rw [← s1]; exact img_jcc hi feat (kind := fixupKindJccRelax) (by decide) i1 (by rw [← hb2] at i2; exact i2) hm hT hsz
   · rw [← s1, ← s2]
-    exact img_slice hi i2 i3 (fx (by unfold sgB; infer_instance)) (sgB_bytes d c b2)
+    exact img_slice hi i2 i3 (fx (hsgB_app d c)) (sgB_bytes d c b2)
   · rw [← s1, ← s2, ← s3]
-    exact img_jcc hi feat (kind := fixupKindRel32) (by decide) i3 (by rw [← hb4] at i4; exact i4) hm hT hsz
+    exact img_jcc hi feat (kind := fixupKindJccRelax) (by decide) i3 i4 hm hT hsz
   · rw [← s1, ← s2, ← s3, ← s4]
-    exact img_slice hi i4 i5 (fx (by unfold sgC; infer_instance)) (emitAlu32rr_bytes' _ _ _ _)
-  · rw [← s1, ← s2, ← s3, ← s4, ← s5]
-    exact img_jcc hi feat (kind := fixupKindJccRelax) (by decide) i5 i6 hm hT hsz
-  · rw [← s1, ← s2, ← s3, ← s4, ← s5, ← s6]
-    exact img_slice hi i6 hF (fx (by unfold sgD; infer_instance)) (sgD_bytes d _)
+    exact img_slice hi i4 hF (fx (by unfold sgD; infer_instance)) (sgD_bytes d _)
 
 /-- Stage index of the single-access probe for a mode and width. -/
 def singletonStage (wr : Bool) (w : MemWidth) : Nat :=
@@ -408,7 +421,7 @@ theorem runtime_singleton_contract (prof : Profile) (cfg : AgaveConfig) (ver : V
     (by cases w <;> decide) (by rw [hstep])
   have hw : w.bytes.toUInt32.toNat = w.bytes.toNat := by cases w <;> rfl
   have h := singleton_hit_contract prof ver cfg arena _ wr w.bytes.toUInt32 (tblDisp wr)
-    (Int32.ofUInt32 w.bytes.toUInt32) _ 6 6 6 missOff hdisj hlen hg (by cases w <;> decide)
+    (Int32.ofUInt32 w.bytes.toUInt32) _ 6 6 missOff hdisj hlen hg (by cases w <;> decide)
     (by cases wr <;> decide) (by cases wr <;> decide) (by cases w <;> decide) hL
   rw [hw] at h
   exact h

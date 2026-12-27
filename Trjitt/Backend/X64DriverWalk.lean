@@ -733,7 +733,12 @@ instance grew_emitCmp64rm {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg)
 
 instance grew_emitGuessTry {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span : UInt32) (w o : X64Reg) [h : Grew b₀ b] :
     Grew b₀ (emitGuessTry b wr span w o) := by
-  unfold emitGuessTry; cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+  unfold emitGuessTry
+  split
+  · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+  · split
+    · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+    · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
 instance grew_emitImm64Compact {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg)
     (v : UInt64) [Grew b₀ b] : Grew b₀ (emitImm64Compact b dst v) := by

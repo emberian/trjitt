@@ -639,7 +639,12 @@ instance appends_emitCmp64rm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf
 
 instance appends_emitGuessTry {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (wr : Bool) (span : UInt32) (w o : X64Reg)
     [h : Appends P b₀ b] : Appends P b₀ (emitGuessTry b wr span w o) := by
-  unfold emitGuessTry; cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+  unfold emitGuessTry
+  split
+  · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+  · split
+    · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+    · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
 
 instance appends_emitImm64Compact {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg)
     (v : UInt64) [Appends P b₀ b] : Appends P b₀ (emitImm64Compact b dst v) := by

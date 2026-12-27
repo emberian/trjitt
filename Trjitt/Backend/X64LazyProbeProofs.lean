@@ -140,6 +140,30 @@ theorem probe_tag (prof : Profile) (code sp : HostSpan) (buf : ByteArray) (spOff
   · rw [hg4, hs3.gprs_eq, hk2 _ (by decide), hrdx]
   · rw [hg4, hs3.gprs_eq, hk2 _ (by decide)]
 
+/-- Add the address of the entry frame to a scaled region tag. -/
+private theorem probe_row (prof : Profile) (arena : NativeArena) (buf : ByteArray) (spOff entryOff : Nat)
+    (ver : Version) (cfg : AgaveConfig) (m : GuestMem) (s0 s1 : State) (off tag : Nat)
+    (hT : TablesAt ver cfg arena m s0.proc.mm.mem spOff entryOff)
+    (c1 : Cur prof.feat arena.codeSpan arena.hostSpSpan buf spOff s0 s1 off)
+    (hrcx1 : s1.cpu.gpr.get rcx = BitVec.ofNat 64 (tag * 16))
+    (hcode : BytesAt prof.feat s1 (Addr.add arena.codeSpan.base off)
+      (add64rm rcx rsp (frameOffEntryRsp + 16))) :
+    ExecReach prof s1 (fun s' =>
+      Cur prof.feat arena.codeSpan arena.hostSpSpan buf spOff s0 s' (off + 5) ∧
+      s'.cpu.gpr.get rcx = Addr.add arena.hostSpSpan.base (entryOff + tag * 16) ∧
+      s'.cpu.gpr.get rdx = s1.cpu.gpr.get rdx ∧ s'.cpu.gpr.get rax = s1.cpu.gpr.get rax) := by
+  have hea : s1.cpu.gpr.get rsp + (frameOffEntryRsp + 16 : Int32).toBitVec.signExtend 64 =
+      Addr.add arena.hostSpSpan.base (spOff + 64) := by
+    rw [c1.ctx.rspAt, show (frameOffEntryRsp + 16 : Int32).toBitVec.signExtend 64 =
+      BitVec.ofNat 64 64 by decide, addr_add_bv]
+  refine (ExecReach.of_steps (step_add64rm_ac prof s1 rcx rsp (frameOffEntryRsp + 16)
+    arena.hostSpSpan (spOff + 64) c1.ctx.tf c1.ctx.ac c1.ctx.permR (by have := hT.slotIn; omega) hea
+    (by rw [c1.rip]; exact hcode))).mono fun s2 ⟨hs2, _⟩ => ?_
+  refine ⟨c1.step hs2.regStep (set_scratch (Or.inr (Or.inl rfl))), ?_, ?_, ?_⟩
+  · rw [hs2.gprs_eq, gprs_get_set_self, hrcx1, c1.proc, hT.slot, BitVec.add_comm, addr_add_bv]
+  · rw [hs2.gprs_eq, gprs_get_set_ne _ (by decide)]
+  · rw [hs2.gprs_eq, gprs_get_set_ne _ (by decide)]
+
 /-- `shl ecx, 4; add rcx, [rsp + 64]`: `rcx` points at the frame's tables, `tag` entries in. -/
 theorem probe_entry (prof : Profile) (arena : NativeArena) (buf : ByteArray) (spOff entryOff : Nat)
     (ver : Version) (cfg : AgaveConfig) (m : GuestMem) (s0 s : State) (off tag : Nat)
@@ -161,17 +185,10 @@ theorem probe_entry (prof : Profile) (arena : NativeArena) (buf : ByteArray) (sp
     rw [hs1.gpr, gprs_get_set_self, hrcx]
     have : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
     rcases this with h | h | h | h | h <;> subst h <;> decide
-  have hea : s1.cpu.gpr.get rsp + (frameOffEntryRsp + 16 : Int32).toBitVec.signExtend 64 =
-      Addr.add arena.hostSpSpan.base (spOff + 64) := by
-    rw [c1.ctx.rspAt, show (frameOffEntryRsp + 16 : Int32).toBitVec.signExtend 64 =
-      BitVec.ofNat 64 64 by decide, addr_add_bv]
-  refine (ExecReach.of_steps (step_add64rm_ac prof s1 rcx rsp (frameOffEntryRsp + 16)
-    arena.hostSpSpan (spOff + 64) c1.ctx.tf c1.ctx.ac c1.ctx.permR (by have := hT.slotIn; omega) hea
-    (by rw [c1.rip]; exact hs1.bytesAt hB1))).mono fun s2 ⟨hs2, _⟩ => ?_
-  refine ⟨c1.step hs2.regStep (set_scratch (Or.inr (Or.inl rfl))), ?_, ?_, ?_⟩
-  · rw [hs2.gprs_eq, gprs_get_set_self, hrcx1, c1.proc, hT.slot, BitVec.add_comm, addr_add_bv]
-  · rw [hs2.gprs_eq, gprs_get_set_ne _ (by decide), hs1.gpr, gprs_get_set_ne _ (by decide)]
-  · rw [hs2.gprs_eq, gprs_get_set_ne _ (by decide), hs1.gpr, gprs_get_set_ne _ (by decide)]
+  refine (probe_row prof arena buf _ entryOff ver cfg m s0 s1 _ tag hT c1 hrcx1
+    (hs1.bytesAt hB1)).mono fun s2 ⟨c2, hr, hd, ha⟩ => ?_
+  exact ⟨c2, hr, by rw [hd, hs1.gpr, gprs_get_set_ne _ (by decide)],
+    by rw [ha, hs1.gpr, gprs_get_set_ne _ (by decide)]⟩
 
 /-- The displacement of a table field, as the emitter writes it. -/
 theorem tbl_ea (arena : NativeArena) (entryOff tag : Nat) (d : Int32) (n : Nat)
@@ -373,24 +390,27 @@ theorem probe_done {prof : Profile} {ver : Version} {cfg : AgaveConfig} {arena :
 
 /-! ## The single-access probe -/
 
-/-- Placement of `singletonHit` in a linked image: four fixup-free runs and three linked
+private theorem cond_ae_sub {w : Nat} (f : Rflags) (x y : BitVec w) (ovf af : Bool) :
+    ({ f.arith (x - y) (borrowSub x y false) ovf af with rf := false } : Rflags).cond X64Cond.ae.code =
+      !decide (x.toNat < y.toNat) := by
+  simp [X64Cond.code, Rflags.cond, Rflags.arith, borrowSub]
+
+/-- Placement of `singletonHit` in a linked image: three fixup-free runs and two linked
     branches to the miss path. `d` is the table's displacement, `c` the access width. -/
 structure SingletonHitLoaded (buf : ByteArray) (base : Addr) (feat : Features) (d c : Int32)
-    (off j1 j2 j3 missOff : Nat) : Prop where
+    (off j1 j2 missOff : Nat) : Prop where
   A : CodeBuf.SliceAt buf off ((Trjitt.Emit.X64Encoder.push64 rcx ++ (mov64rr rcx rdx ++
     (shift64imm .shr rcx 32 ++ alu32ri32 .cmp rcx 4))).map byteToU8)
   jccA : X64JccResolved buf base feat (off + 1 + 10) j1 missOff .a
-  B : CodeBuf.SliceAt buf (off + 1 + 10 + j1) ((shift32imm .shl rcx 4 ++
-    (add64rm rcx rsp (frameOffEntryRsp + 16) ++ (mov64rm rax rcx (d + 8) ++
-      alu64ri32 .sub rax c))).map byteToU8)
-  jccB : X64JccResolved buf base feat (off + 1 + 10 + j1 + 8 + (mov64rm rax rcx (d + 8)).length +
-    (alu64ri32 .sub rax c).length) j2 missOff .b
-  C : CodeBuf.SliceAt buf (off + 1 + 10 + j1 + 8 + (mov64rm rax rcx (d + 8)).length +
-    (alu64ri32 .sub rax c).length + j2) ((alu32rr .cmp rdx rax).map byteToU8)
-  jccC : X64JccResolved buf base feat (off + 1 + 10 + j1 + 8 + (mov64rm rax rcx (d + 8)).length +
-    (alu64ri32 .sub rax c).length + j2 + 2) j3 missOff .a
-  D : CodeBuf.SliceAt buf (off + 1 + 10 + j1 + 8 + (mov64rm rax rcx (d + 8)).length +
-    (alu64ri32 .sub rax c).length + j2 + 2 + j3) ((add64rm rdx rcx d ++
+  B : CodeBuf.SliceAt buf (off + 1 + 10 + j1) ((mov32rr rax rdx ++ (shift32imm .shl rcx 4 ++
+    ((if c == 1 then [] else alu64ri32 .add rax c) ++ (add64rm rcx rsp (frameOffEntryRsp + 16) ++
+      cmp64rm rax rcx (d + 8))))).map byteToU8)
+  jccB : X64JccResolved buf base feat (off + 1 + 10 + j1 + 5 +
+    (if c == 1 then [] else alu64ri32 .add rax c).length +
+    5 + (cmp64rm rax rcx (d + 8)).length) j2 missOff (if c == 1 then .ae else .a)
+  D : CodeBuf.SliceAt buf (off + 1 + 10 + j1 + 5 +
+    (if c == 1 then [] else alu64ri32 .add rax c).length +
+    5 + (cmp64rm rax rcx (d + 8)).length + j2) ((add64rm rdx rcx d ++
       (Trjitt.Emit.X64Encoder.pop64 rcx ++ ret)).map byteToU8)
 
 theorem ofNat_toNat_lt {n : Nat} (h : n < 2 ^ 64) : (BitVec.ofNat 64 n).toNat = n := by
@@ -401,13 +421,13 @@ theorem ofNat_toNat_lt {n : Nat} (h : n < 2 ^ 64) : (BitVec.ofNat 64 n).toNat = 
     canonical regions, no stack-frame gaps, and a frame whose region tables are current. -/
 theorem singleton_hit_contract (prof : Profile) (ver : Version) (cfg : AgaveConfig)
     (arena : NativeArena) (buf : ByteArray) (wr : Bool) (span : UInt32) (d c : Int32)
-    (off j1 j2 j3 missOff : Nat)
+    (off j1 j2 missOff : Nat)
     (hdisj : NativeArenaDisjoint arena) (hbufLen : buf.size ≤ arena.codeSpan.len)
     (hg : cfg.enableStackFrameGaps = false) (hpos : 0 < span.toNat)
     (hd : d.toBitVec.signExtend 64 = BitVec.ofNat 64 (tblOff wr))
     (hd8 : (d + 8).toBitVec.signExtend 64 = BitVec.ofNat 64 (tblOff wr + 8))
     (hc : c.toBitVec.signExtend 64 = BitVec.ofNat 64 span.toNat)
-    (hL : SingletonHitLoaded buf arena.codeSpan.base prof.feat d c off j1 j2 j3 missOff) :
+    (hL : SingletonHitLoaded buf arena.codeSpan.base prof.feat d c off j1 j2 missOff) :
     ProbeContract prof arena buf (Addr.add arena.codeSpan.base off) wr
       (fun spanArg lw => spanArg = none ∧ lw.span = span.toNat)
       (ProbeExtra ver cfg arena prof.feat) := by
@@ -433,61 +453,102 @@ theorem singleton_hit_contract (prof : Profile) (ver : Version) (cfg : AgaveConf
   refine (probe_tag prof _ _ buf _ s0 s0 (off + 1) j1 missOff v _ _ _ _ hit hP.cur hrdx0 hB0
     hL.jccA).trans fun s2 ⟨c2, hrcx2, hrdx2, _⟩ => ?_
   have hB := bytesAt_of_sliceAt_x64 c2.ctx.loaded hL.B
-  rw [← List.append_assoc] at hB
-  refine (probe_entry prof arena buf _ entryOff ver cfg vm.mem s0 s2 _ tag hT c2 hitTag hrcx2
-    hB.append_left).trans fun s3 ⟨c3, hrcx3, hrdx3, _⟩ => ?_
-  have hB3 := (bytesAt_of_sliceAt_x64 c3.ctx.loaded hL.B)
-  rw [← List.append_assoc] at hB3
-  have hB3' := hB3.next (n := 8) rfl
-  -- mov rax, [rcx + tbl + 8]
-  refine (ExecReach.of_steps (rstep_mov64rm prof s3 rax rcx (d + 8) arena.hostSpSpan
-    (entryOff + (tblOff wr + 8) + tag * 16) c3.ctx.tf c3.ctx.ac c3.ctx.permR (by omega)
-    (by rw [hrcx3]; exact tbl_ea arena entryOff tag (d + 8) _ hd8)
-    (by rw [c3.rip]; exact hB3'.append_left))).trans fun s4 hs4 => ?_
-  have c4 := c3.step hs4 (set_scratch (Or.inr (Or.inr rfl)))
-  have hrax4 : s4.cpu.gpr.get rax = BitVec.ofNat 64 size := by
-    rw [hs4.gpr, gprs_get_set_self, c3.proc,
-      show entryOff + (tblOff wr + 8) + tag * 16 = entryOff + tblOff wr + tag * 16 + 8 by omega,
-      (hT.table wr tag hitTag).2, hentW]
-    rfl
-  have hrdx4 : s4.cpu.gpr.get rdx = v.toBitVec := by
-    rw [hs4.gpr, gprs_get_set_ne _ (by decide), hrdx3, hrdx2]
-  have hrcx4 : s4.cpu.gpr.get rcx = Addr.add arena.hostSpSpan.base (entryOff + tag * 16) := by
-    rw [hs4.gpr, gprs_get_set_ne _ (by decide), hrcx3]
-  -- sub rax, span; jb miss
-  refine (ExecReach.of_steps (rstep_sub64ri32_flags prof s4 rax c c4.ctx.tf
-    (by rw [c4.rip]; exact hs4.bytesAt (hB3'.next rfl)))).trans fun s5 ⟨hs5, hf5⟩ => ?_
-  have c5 := c4.step hs5 (set_scratch (Or.inr (Or.inr rfl)))
-  refine (c5.jccFalls hL.jccB (by
-    rw [hf5, cond_b_sub, hrax4, hc, ofNat_toNat_lt (by omega), ofNat_toNat_lt (by omega)]
-    simp only [decide_eq_false_iff_not]; omega)).trans fun s6 ⟨c6, hg6⟩ => ?_
-  have hrax6 : s6.cpu.gpr.get rax = BitVec.ofNat 64 (size - span.toNat) := by
-    rw [hg6, hs5.gpr, gprs_get_set_self, hrax4, hc]
+  refine (ExecReach.of_steps (rstep_mov32rr prof s2 rax rdx c2.ctx.tf
+    (by rw [c2.rip]; exact hB.append_left))).trans fun s3 hs3 => ?_
+  have c3 := c2.step (n := 2) hs3 (set_scratch (Or.inr (Or.inr rfl)))
+  have hB3 := hs3.bytesAt (hB.next (n := 2) rfl)
+  have hrax3 : s3.cpu.gpr.get rax = BitVec.ofNat 64 lw.hostOff := by
+    rw [hs3.gpr, gprs_get_set_self, hrdx2]
     apply BitVec.eq_of_toNat_eq
-    rw [BitVec.toNat_sub, ofNat_toNat_lt (by omega), ofNat_toNat_lt (by omega),
+    rw [BitVec.toNat_setWidth, BitVec.toNat_setWidth, UInt64.toNat_toBitVec, haddr,
       ofNat_toNat_lt (by omega)]
     omega
-  have hk6 : ∀ r, r ≠ rax → s6.cpu.gpr.get r = s4.cpu.gpr.get r := fun r hr => by
-    rw [hg6, hs5.gpr, gprs_get_set_ne _ (Ne.symm hr)]
-  -- cmp edx, eax; ja miss
-  refine (ExecReach.of_steps (step_cmp32rr prof s6 rdx rax c6.ctx.tf
-    (by rw [c6.rip]; exact bytesAt_of_sliceAt_x64 c6.ctx.loaded hL.C))).trans
-    fun s7 ⟨hs7, hf7⟩ => ?_
-  have c7 := c6.flags (n := 2) hs7.regStep
-  refine (c7.jccFalls hL.jccC (by
-    rw [hf7, cond_a_sub, hrax6, hk6 _ (by decide), hrdx4]
-    simp only [decide_eq_false_iff_not, BitVec.toNat_setWidth, UInt64.toNat_toBitVec,
-      ofNat_toNat_lt (show size - span.toNat < 2 ^ 64 by omega), haddr]
-    omega)).trans fun s8 ⟨c8, hg8⟩ => ?_
-  have hk8 : ∀ r, r ≠ rax → s8.cpu.gpr.get r = s4.cpu.gpr.get r := fun r hr => by
-    rw [hg8, hs7.gprs_eq, hk6 r hr]
-  refine (probe_return prof arena buf _ entryOff ver cfg vm.mem s0 s8 _ tag wr d hd retAddr hT c8
-    hitTag (by rw [hk8 _ (by decide), hrcx4]) hP.ret hE.retCan
-    (bytesAt_of_sliceAt_x64 c8.ctx.loaded hL.D)).mono
-    fun s9 ⟨hctx, hrip, hproc, hpkru, hrdx, hkeep⟩ => ?_
-  refine probe_done hE h16 hP hctx hrip hproc hpkru ?_ hkeep
-  rw [hrdx, hk8 _ (by decide), hrdx4, hentW]
-  exact tableHit_hostPtr hit _
+  refine (ExecReach.of_steps (rstep_shift32imm prof s3 .shl rcx 4 c3.ctx.tf
+    (by rw [c3.rip]; exact hB3.append_left))).trans fun s4 hs4 => ?_
+  have c4 := c3.step (n := 3) hs4 (set_scratch (Or.inr (Or.inl rfl)))
+  have hB4 := hs4.bytesAt (hB3.next (n := 3) rfl)
+  have hrcx4 : s4.cpu.gpr.get rcx = BitVec.ofNat 64 (tag * 16) := by
+    rw [hs4.gpr, gprs_get_set_self, hs3.gpr, gprs_get_set_ne _ (by decide), hrcx2]
+    have : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
+    rcases this with h | h | h | h | h <;> subst h <;> decide
+  have hrax4 : s4.cpu.gpr.get rax = BitVec.ofNat 64 lw.hostOff := by
+    rw [hs4.gpr, gprs_get_set_ne _ (by decide), hrax3]
+  have hrdx4 : s4.cpu.gpr.get rdx = v.toBitVec := by
+    rw [hs4.gpr, gprs_get_set_ne _ (by decide), hs3.gpr, gprs_get_set_ne _ (by decide), hrdx2]
+  have hlenW : ZellicX86.ofBytesLE 64 (readBytes s0.proc.mm.mem
+      (Addr.add arena.hostSpSpan.base (entryOff + (tblOff wr + 8) + tag * 16)) 8) =
+      BitVec.ofNat 64 size := by
+    rw [show entryOff + (tblOff wr + 8) + tag * 16 = entryOff + tblOff wr + tag * 16 + 8 by omega,
+      (hT.table wr tag hitTag).2, hentW]
+    rfl
+  by_cases hc1 : (c == 1) = true
+  · have hsp1 : span.toNat = 1 := by
+      have hcEq : c = 1 := eq_of_beq hc1
+      subst hcEq
+      have h1 : ((1 : Int32).toBitVec.signExtend 64).toNat = 1 := by decide
+      rw [hc, ofNat_toNat_lt (by omega)] at h1
+      exact h1
+    have hL_B := hL.B
+    have hL_jccB := hL.jccB
+    have hL_D := hL.D
+    simp only [hc1, ↓reduceIte, List.nil_append, List.length_nil, Nat.add_zero] at hB4 hL_B hL_jccB hL_D
+    refine (probe_row prof arena buf _ entryOff ver cfg vm.mem s0 s4 _ tag hT c4 hrcx4
+      hB4.append_left).trans fun s6 ⟨c6, hrcx6, hrdx6, hrax6⟩ => ?_
+    have hB6 := bytesAt_of_sliceAt_x64 c6.ctx.loaded hL_B
+    have hcmp := ((hB6.next (n := 2) rfl).next (n := 3) rfl).next (n := 5) rfl
+    refine (ExecReach.of_steps (step_cmp64rm_ac prof s6 rax rcx (d + 8) arena.hostSpSpan
+      (entryOff + (tblOff wr + 8) + tag * 16) c6.ctx.tf c6.ctx.ac c6.ctx.permR (by omega)
+      (by rw [hrcx6]; exact tbl_ea arena entryOff tag (d + 8) _ hd8)
+      (by rw [c6.rip]; exact hcmp))).trans fun s7 ⟨hs7, hf7⟩ => ?_
+    have c7 := c6.flags hs7.regStep
+    refine (c7.jccFalls hL_jccB (by
+      rw [hf7, cond_ae_sub, c6.proc, hlenW, hrax6, hrax4, ofNat_toNat_lt (by omega),
+        ofNat_toNat_lt (by omega)]
+      simp only [Bool.not_eq_false', decide_eq_true_eq]
+      omega)).trans fun s8 ⟨c8, hg8⟩ => ?_
+    refine (probe_return prof arena buf _ entryOff ver cfg vm.mem s0 s8 _ tag wr d hd retAddr hT c8
+      hitTag (by rw [hg8, hs7.gprs_eq, hrcx6]) hP.ret hE.retCan
+      (bytesAt_of_sliceAt_x64 c8.ctx.loaded hL_D)).mono
+      fun s9 ⟨hctx, hrip, hproc, hpkru, hrdx, hkeep⟩ => ?_
+    refine probe_done hE h16 hP hctx hrip hproc hpkru ?_ hkeep
+    rw [hrdx, hg8, hs7.gprs_eq, hrdx6, hrdx4, hentW]
+    exact tableHit_hostPtr hit _
+  · have hcf : (c == 1) = false := Bool.eq_false_iff.mpr hc1
+    have hL_B := hL.B
+    have hL_jccB := hL.jccB
+    have hL_D := hL.D
+    simp only [hcf, Bool.false_eq_true, ↓reduceIte] at hB4 hL_B hL_jccB hL_D
+    refine (ExecReach.of_steps (rstep_alu64ri32 prof s4 .add (by decide) rax c c4.ctx.tf
+      (by rw [c4.rip]; exact hB4.append_left))).trans fun s5 hs5 => ?_
+    have c5 := c4.step hs5 (set_scratch (Or.inr (Or.inr rfl)))
+    have hB5 := hs5.bytesAt (hB4.next (n := (alu64ri32 .add rax c).length) rfl)
+    have hrax5 : s5.cpu.gpr.get rax = BitVec.ofNat 64 (lw.hostOff + span.toNat) := by
+      rw [hs5.gpr, gprs_get_set_self, evalX64Alu, hrax4, hc, BitVec.ofNat_add]
+    have hrdx5 : s5.cpu.gpr.get rdx = v.toBitVec := by
+      rw [hs5.gpr, gprs_get_set_ne _ (by decide), hrdx4]
+    refine (probe_row prof arena buf _ entryOff ver cfg vm.mem s0 s5 _ tag hT c5
+      (by rw [hs5.gpr, gprs_get_set_ne _ (by decide), hrcx4]) hB5.append_left).trans
+      fun s6 ⟨c6, hrcx6, hrdx6, hrax6⟩ => ?_
+    have hB6 := bytesAt_of_sliceAt_x64 c6.ctx.loaded hL_B
+    have hcmp := (((hB6.next (n := 2) rfl).next (n := 3) rfl).next
+      (n := (alu64ri32 .add rax c).length) rfl).next (n := 5) rfl
+    refine (ExecReach.of_steps (step_cmp64rm_ac prof s6 rax rcx (d + 8) arena.hostSpSpan
+      (entryOff + (tblOff wr + 8) + tag * 16) c6.ctx.tf c6.ctx.ac c6.ctx.permR (by omega)
+      (by rw [hrcx6]; exact tbl_ea arena entryOff tag (d + 8) _ hd8)
+      (by rw [c6.rip]; exact hcmp))).trans fun s7 ⟨hs7, hf7⟩ => ?_
+    have c7 := c6.flags hs7.regStep
+    refine (c7.jccFalls hL_jccB (by
+      rw [hf7, cond_a_sub, c6.proc, hlenW, hrax6, hrax5, ofNat_toNat_lt (by omega),
+        ofNat_toNat_lt (by omega)]
+      simp only [decide_eq_false_iff_not]
+      omega)).trans fun s8 ⟨c8, hg8⟩ => ?_
+    refine (probe_return prof arena buf _ entryOff ver cfg vm.mem s0 s8 _ tag wr d hd retAddr hT c8
+      hitTag (by rw [hg8, hs7.gprs_eq, hrcx6]) hP.ret hE.retCan
+      (bytesAt_of_sliceAt_x64 c8.ctx.loaded hL_D)).mono
+      fun s9 ⟨hctx, hrip, hproc, hpkru, hrdx, hkeep⟩ => ?_
+    refine probe_done hE h16 hP hctx hrip hproc hpkru ?_ hkeep
+    rw [hrdx, hg8, hs7.gprs_eq, hrdx6, hrdx5, hentW]
+    exact tableHit_hostPtr hit _
 
 #trjitt_verify_axioms singleton_hit_contract
 

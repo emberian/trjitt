@@ -281,8 +281,14 @@ instance costs_emitGuessTry {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (wr : Bool)
   have hc : Costs b (emitGuessTry b wr span w o) 1024 := by
     haveI : Costs b b 0 := ⟨Nat.le_refl _⟩
     unfold emitGuessTry
-    cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
-      exact ⟨Nat.le_trans (inferInstance : Costs b _ _).le (by omega)⟩
+    split
+    · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+        exact ⟨Nat.le_trans (inferInstance : Costs b _ _).le (by omega)⟩
+    · split
+      · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+          exact ⟨Nat.le_trans (inferInstance : Costs b _ _).le (by omega)⟩
+      · cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+          exact ⟨Nat.le_trans (inferInstance : Costs b _ _).le (by omega)⟩
   exact hc.le
 
 

@@ -133,13 +133,13 @@ def doneItems (low : UInt32) : List Item :=
     first tries the guessed region entry, its branch from `K` to the way back at `J` or the fault path at `N`. -/
 structure LoneCode (img : ByteArray) (off : UInt32 → Nat) (d : Int32) (wr : Bool) (low span helper : UInt32)
     (A B D F M J N : Nat) : Prop where
-  look : LookCode (fun k bs => X64BytesAt img k (bs.map byteToU8)) rdx rcx d span A B D F M
+  look : ProbeLookCode (fun k bs => X64BytesAt img k (bs.map byteToU8)) rdx rcx d span A B D F M
   ret  : X64BytesAt img (F + (add64rm rdx rcx d).length + (Trjitt.Emit.X64Encoder.pop64 rcx).length)
            (Trjitt.Emit.X64Encoder.ret.map byteToU8)
   tries : ItemsAt img off M (tryItems wr span rdx rcx)
-  ask  : ItemsAt img off (M + tryEnd wr) (askItems low span helper)
+  ask  : ItemsAt img off (M + tryEnd wr span) (askItems low span helper)
   je   : JccP (fun k bs => X64BytesAt img k (bs.map byteToU8))
-           (M + tryEnd wr + X64CallKit.itemsLen (askItems low span helper))
+           (M + tryEnd wr span + X64CallKit.itemsLen (askItems low span helper))
            .e J N
   done : ItemsAt img off J (doneItems low)
   drop : X64BytesAt img N ((alu64ri32 .add rsp 8).map byteToU8)
@@ -447,7 +447,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
     (hload : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
     (C : LoneCode img off d wr low span helper A B D F M J N) (hT : off helper < img.size)
     (hH : HelperAt a H cfg img (off helper) span.toNat vk Q) (hw : s.cpu.gpr.get rdx = va.toBitVec)
-    (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add env.code.base (M + tryEnd wr),
+    (h : Run ⟨s, FastW env (q + 8), env.stack⟩ s1 ⟨Addr.add env.code.base (M + tryEnd wr span),
       pr rdx rcx s.cpu.gpr (Addr.add env.stack.base q) ov av va.toBitVec, mem, s.cpu.vec, cf, zf⟩
       q [s.cpu.gpr.get rcx]) :
     Reach a H s1 (fun t => LoneEnd ver cfg a.profile.feat env HL m (q + 8) top img low sp wr N va vk Q s t policy) := by
@@ -457,7 +457,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
   have htop := hE.topIn
   have hje := C.je
   rw [askItems_end] at hje
-  have hin : askRet (M + tryEnd wr) low span + 5 + 3 < img.size := by
+  have hin : askRet (M + tryEnd wr span) low span + 5 + 3 < img.size := by
     rcases hje with ⟨_, hb, _⟩ | ⟨_, hb, _⟩ <;>
       · have h1 := hb.1
         rw [List.length_map] at h1
@@ -468,7 +468,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
   have hk8 : ∀ o, q + 8 ≤ o → o + 8 ≤ env.stack.len →
       rd64 s8.proc.mm.mem (Addr.add env.stack.base o) = rd64 s.proc.mm.mem (Addr.add env.stack.base o) :=
     fun o h1 h2 => hf8.rd64 (fastW_above henv h1 h2)
-  have hw0 : rd64 s8.proc.mm.mem (Addr.add env.stack.base q) = Addr.add env.code.base (askRet (M + tryEnd wr) low span) := by
+  have hw0 : rd64 s8.proc.mm.mem (Addr.add env.stack.base q) = Addr.add env.code.base (askRet (M + tryEnd wr span) low span) := by
     rw [h8.is.mem]; exact h8.words 0 (by simp)
   have hE8 : Entry a.profile.feat env s8 q span.toNat :=
     { tf := h8.is.tf, ac := h8.is.ac, df := h8.is.df.trans hE.df, shstk := h8.is.shstk
@@ -520,7 +520,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
   have hC := (askTail_at C.ask).2.2
   simp only [askTail, ItemsAt] at hC
   obtain ⟨-, -, -, c8, c9, -⟩ := hC
-  have r0 : Run ⟨u, FastW env (q + 8), env.stack⟩ u ⟨Addr.add env.code.base (askRet (M + tryEnd wr) low span), u.cpu.gpr,
+  have r0 : Run ⟨u, FastW env (q + 8), env.stack⟩ u ⟨Addr.add env.code.base (askRet (M + tryEnd wr span) low span), u.cpu.gpr,
       u.proc.mm.mem, u.cpu.vec, u.cpu.rflags.cf, u.cpu.rflags.zf⟩ (q + 8) [] :=
     Run.resume R.tf R.ac R.shstk henvu.noalias (R.rip.trans hw0) R.rsp (by show q + 8 + 8 * 0 ≤ _; omega)
       (fun i hi => absurd hi (by simp))
@@ -660,15 +660,15 @@ theorem lone_run [X64OpSimWinGuard.WindowBounds policy] {wr : Bool} {va : UInt64
   have code : ∀ {k : Nat} {bs : List Byte}, X64BytesAt img k (bs.map byteToU8) →
       CodeK a.profile.feat ⟨s, FastW env hp, env.stack⟩ (Addr.add env.code.base k) bs :=
     fun h => codeK_at henv (by omega) hload hlen h
-  have hMend : M + tryEnd wr < img.size := by
+  have hMend : M + tryEnd wr span < img.size := by
     have h1 := (askTail_at C.ask).1.1.1
     rw [List.length_map] at h1
     have : 0 < (Trjitt.Emit.X64Encoder.pop64 rcx).length := by decide +kernel
     omega
   have hMin : M < img.size := by omega
-  refine X64Arch.OReach.trans (oreach_of_exec (lookup_run hwo hd hE hs0
-    (X64WinProbeSite.lookCode_imp (fun k bs h => code h) C.look) (hload _ hMin).1 hrip hw)) ?_
-  rintro s1 (⟨ov, av, mem, cf, zf, h⟩ | ⟨av, res, mem, cf, zf, h, hW⟩)
+  refine X64Arch.OReach.trans (oreach_of_exec (probe_lookup_run hwo hd hE hs0
+    (X64WinProbeSite.probeLookCode_imp (fun k bs h => code h) C.look) (hload _ hMin).1 hrip hw)) ?_
+  rintro s1 (⟨ov, av, mem, cf, zf, h⟩ | ⟨av, res, mem, cf, h, hW⟩)
   · obtain ⟨q, rfl⟩ : ∃ q, hp = q + 8 := ⟨hp - 8, by have := hE.room; omega⟩
     rw [Nat.add_sub_cancel] at h hal
     have T := (tryCode_of_items hwo C.tries).imp (Q := fun k bs => CodeK a.profile.feat ⟨s, FastW env (q + 8), env.stack⟩

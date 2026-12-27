@@ -23,8 +23,8 @@ open Trjitt.Backend.X64SliceSim Trjitt.Backend.X64BranchSites Trjitt.Backend.X64
 open Trjitt.Backend.X64OpSimTrap Trjitt.Backend.X64OpSimCall
 open Trjitt.Backend.X64HostOracle
 open Trjitt.Backend.X64CallKit (Item itemsLen ItemsAt)
-open Trjitt.Backend.X64StoreFault (tryItems tryEnd tryItems_len tryCode_of_items Pair LookCode ProbeLookCode ProbeCode MissCode ChunkCode AddChunkCode JccP CodeK Act FastW fastW_other)
-open Trjitt.Backend.X64DriverWalk (grew_emitX64SubSpanChunks grew_emitX64AddSpanChunks)
+open Trjitt.Backend.X64StoreFault (tryItems tryItemsOne tryItemsSmall tryItemsWide tryItems_no_rel tryEnd tryItems_len tryCode_of_items Pair ProbeLookCode ProbeCode MissCode AddChunkCode JccP CodeK Act FastW fastW_other)
+open Trjitt.Backend.X64DriverWalk (grew_emitX64AddSpanChunks)
 
 instance em_emitRor32ri8 {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (d : X64Reg) (i : UInt8) :
     Em b (emitRor32ri8 b1 d i) (xs ++ [.ins (ror32ri8 d i)]) :=
@@ -51,9 +51,6 @@ variable (b : CodeBuf) (w o : X64Reg) (d : Int32) (span miss res : UInt32)
 def tagPart : CodeBuf :=
   emitAlu32ri32 (emitShift64imm (emitMov64rr (emitPush64 b o) o w) .shr o 32) .cmp o 4
 
-def rowPart : CodeBuf :=
-  emitMov64rm (emitAdd64rm (emitShift32imm b .shl o 4) o rsp (frameOffEntryRsp + 16)) rax o (d + 8)
-
 def foundPart : CodeBuf := emitPop64 (emitAdd64rm b w o d) o
 
 def hitPart : CodeBuf := emitRet b
@@ -70,11 +67,6 @@ def missPart : CodeBuf :=
 
 theorem tagPart_emits : Emits b (tagPart b w o) [.ins (Trjitt.Emit.X64Encoder.push64 o), .ins (Trjitt.Emit.X64Encoder.mov64rr o w),
     .ins (Trjitt.Emit.X64Encoder.shift64imm .shr o 32), .ins (alu32ri32 .cmp o 4)] := by unfold tagPart; exact Emits.via rfl
-
-theorem rowPart_emits : Emits b (rowPart b o d) [.ins (Trjitt.Emit.X64Encoder.shift32imm .shl o 4), .ins (add64rm o rsp 64),
-    .ins (Trjitt.Emit.X64Encoder.mov64rm rax o (d + 8))] := by unfold rowPart; exact Emits.via rfl
-
-theorem cmpPart_emits : Emits b (emitAlu32rr b .cmp w rax) [.ins (alu32rr .cmp w rax)] := Emits.via rfl
 
 theorem foundPart_emits : Emits b (foundPart b w o d) [.ins (add64rm w o d),
     .ins (Trjitt.Emit.X64Encoder.pop64 o)] := by unfold foundPart; exact Emits.via rfl
@@ -94,16 +86,11 @@ theorem missPart_emits : Emits b (missPart b w o span res) [.ins (Trjitt.Emit.X6
     .rel [0xE8#8] res, .ins (Trjitt.Emit.X64Encoder.pop64 o), .ins (Trjitt.Emit.X64Encoder.mov64rr w rax), .ins (Trjitt.Emit.X64Encoder.test64rr rax rax), .ins Trjitt.Emit.X64Encoder.ret] := by
   unfold missPart; exact Emits.via rfl
 
-/-- The table lookup, up to the restored sibling (used by `emitSingleton`). -/
-def lookStub : CodeBuf :=
-  foundPart (emitJccRelaxFixup (emitAlu32rr (emitX64SubSpanChunks (rowPart (emitJccRelaxFixup
-    (tagPart b w o) .a miss) o d) (x64SpanSubChunks span) miss) .cmp w rax) .a miss) w o d
-
-/-- The tightened 1-branch `lo32 + span` table lookup of `emitProbe`. -/
+/-- The common lookup through the instruction restoring the sibling. -/
 def probeLookStub : CodeBuf :=
   foundPart (emitJccRelaxFixup (probeCmpTblPart (emitX64AddSpanChunks
     (probeLoShlPart (emitJccRelaxFixup (tagPart b w o) .a miss) w o)
-    (x64SpanSubChunks span)) o d) .a miss) w o d
+    (if span == 1 then [] else x64SpanSubChunks span)) o d) (if span == 1 then .ae else .a) miss) w o d
 
 /-- The stub up to the end of the table path. -/
 def probeHead : CodeBuf := hitPart (probeLookStub b w o d span miss)
@@ -112,6 +99,108 @@ def probeHead : CodeBuf := hitPart (probeLookStub b w o d span miss)
 def probeTry (wr : Bool) : CodeBuf := emitGuessTry (probeHead b w o d span miss) wr span w o
 
 def probeStub (wr : Bool) : CodeBuf := missPart (probeTry b w o d span miss wr) w o span res
+
+private def tryWay0OnePart (b : CodeBuf) (write : Bool) (w o : X64Reg) : CodeBuf :=
+  let b := emitMov64rm b o rsp (frameOffCtx + 16)
+  let b := emitGuessSlot b rax w o
+  let b := emitMovzx16rm b rax rax ctxOffRegionGuess
+  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+  let b := emitJccRel8 b .ae (if write then 42 else 31)
+  let b := emitShift64imm b .shl rax 5
+  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+  let b := emitSub64rm b w rax 0
+  let b := emitJccRel8 b .b (if write then 23 else 12)
+  let b := emitCmp64rm b w rax 8
+  let b := emitJccRel8 b .ae (if write then 17 else 6)
+  let b :=
+    if write then
+      let b := emitMov32rm b o rax 24
+      let b := emitAlu32ri32 b .and o 3
+      emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 6
+    else b
+  let b := emitAdd64rm b w rax 16
+  let b := emitRet (emitPop64 b o)
+  emitAdd64rm b w rax 0
+
+private def tryWay1CheckOnePart (b : CodeBuf) (write : Bool) (w o : X64Reg) : CodeBuf :=
+  let b := emitMov64rm b o rsp (frameOffCtx + 16)
+  let b := emitGuessSlot b rax w o
+  let b := emitMovzx16rm b rax rax ctxOffRegionGuessHi
+  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+  let b := emitJccRel8 b .ae (if write then 81 else 70)
+  let b := emitShift64imm b .shl rax 5
+  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+  let b := emitSub64rm b w rax 0
+  let b := emitJccRel8 b .b (if write then 62 else 51)
+  let b := emitCmp64rm b w rax 8
+  let b := emitJccRel8 b .ae (if write then 56 else 45)
+  if write then
+    let b := emitMov32rm b o rax 24
+    let b := emitAlu32ri32 b .and o 3
+    emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 45
+  else b
+
+private def tryWay0SmallPart (b : CodeBuf) (write : Bool) (span : UInt32) (w o : X64Reg) : CodeBuf :=
+  let sp := Int32.ofUInt32 span
+  let b := emitMov64rm b o rsp (frameOffCtx + 16)
+  let b := emitGuessSlot b rax w o
+  let b := emitMovzx16rm b rax rax ctxOffRegionGuess
+  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+  let b := emitJccRel8 b .ae (if write then 51 else 40)
+  let b := emitShift64imm b .shl rax 5
+  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+  let b := emitSub64rm b w rax 0
+  let b := emitJccRel8 b .b (if write then 32 else 21)
+  let b := emitMov64rm b o rax 8
+  let b := emitAlu64ri32 b .sub o sp
+  let b := emitJccRel8 b .b (if write then 22 else 11)
+  let b := emitAlu64rr b .cmp w o
+  let b := emitJccRel8 b .a (if write then 17 else 6)
+  let b :=
+    if write then
+      let b := emitMov32rm b o rax 24
+      let b := emitAlu32ri32 b .and o 3
+      emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 6
+    else b
+  let b := emitAdd64rm b w rax 16
+  let b := emitRet (emitPop64 b o)
+  emitAdd64rm b w rax 0
+
+private def tryWay1CheckSmallPart (b : CodeBuf) (write : Bool) (span : UInt32) (w o : X64Reg) : CodeBuf :=
+  let sp := Int32.ofUInt32 span
+  let b := emitMov64rm b o rsp (frameOffCtx + 16)
+  let b := emitGuessSlot b rax w o
+  let b := emitMovzx16rm b rax rax ctxOffRegionGuessHi
+  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+  let b := emitJccRel8 b .ae (if write then 90 else 79)
+  let b := emitShift64imm b .shl rax 5
+  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+  let b := emitSub64rm b w rax 0
+  let b := emitJccRel8 b .b (if write then 71 else 60)
+  let b := emitMov64rm b o rax 8
+  let b := emitAlu64ri32 b .sub o sp
+  let b := emitJccRel8 b .b (if write then 61 else 50)
+  let b := emitAlu64rr b .cmp w o
+  let b := emitJccRel8 b .a (if write then 56 else 45)
+  if write then
+    let b := emitMov32rm b o rax 24
+    let b := emitAlu32ri32 b .and o 3
+    emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 45
+  else b
+
+private def tryWay1TailSubPart (b : CodeBuf) (w o : X64Reg) : CodeBuf :=
+  let b := emitMov64rr b o w
+  let b := emitAdd64rm b o rax 0
+  let b := emitAdd64rm b w rax 16
+  let b := emitShift64imm b .shr o guessShift
+  let b := emitAlu32ri32 b .and o guessMask
+  let b := emitAdd64rm b o rsp (frameOffCtx + 16)
+  let b := emitMov32rm b rax o ctxOffRegionGuess
+  let b := emitRor32ri8 b rax 16
+  let b := emitMov32mr b o ctxOffRegionGuess rax
+  let b := emitTest64rr b w w
+  let b := emitRet (emitPop64 b o)
+  emitAdd64rm b w rax 0
 
 private def tryWay0Part (b : CodeBuf) (write : Bool) (span : UInt32) (w o : X64Reg) : CodeBuf :=
   let b := emitMov64rm b o rsp (frameOffCtx + 16)
@@ -174,6 +263,68 @@ private def tryWay1TailPart (b : CodeBuf) (w o : X64Reg) : CodeBuf :=
   let b := emitTest64rr b w w
   emitRet (emitPop64 b o)
 
+private def tryWay0OneItems (wr : Bool) (w o : X64Reg) : List Item :=
+  [.ins (Trjitt.Emit.X64Encoder.mov64rm o rsp (frameOffCtx + 16)), .ins (Trjitt.Emit.X64Encoder.mov64rr rax w),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shr rax guessShift), .ins (alu32ri32 .and rax guessMask),
+   .ins (alu64rr .add rax o), .ins (Trjitt.Emit.X64Encoder.movzx16rm rax rax ctxOffRegionGuess),
+   .ins (cmp64rm rax o ctxOffExtRegionsCount), .ins (jccRel8 .ae (if wr then 42 else 31)),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shl rax 5), .ins (add64rm rax o ctxOffExtRegionsPtr),
+   .ins (sub64rm w rax 0), .ins (jccRel8 .b (if wr then 23 else 12)),
+   .ins (cmp64rm w rax 8), .ins (jccRel8 .ae (if wr then 17 else 6))] ++
+  (if wr then [.ins (Trjitt.Emit.X64Encoder.mov32rm o rax 24), .ins (alu32ri32 .and o 3),
+      .ins (alu32ri32 .cmp o 1), .ins (jccRel8 .ne 6)] else []) ++
+  [.ins (add64rm w rax 16), .ins (Trjitt.Emit.X64Encoder.pop64 o),
+   .ins Trjitt.Emit.X64Encoder.ret, .ins (add64rm w rax 0)]
+
+private def tryWay1CheckOneItems (wr : Bool) (w o : X64Reg) : List Item :=
+  [.ins (Trjitt.Emit.X64Encoder.mov64rm o rsp (frameOffCtx + 16)), .ins (Trjitt.Emit.X64Encoder.mov64rr rax w),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shr rax guessShift), .ins (alu32ri32 .and rax guessMask),
+   .ins (alu64rr .add rax o), .ins (Trjitt.Emit.X64Encoder.movzx16rm rax rax ctxOffRegionGuessHi),
+   .ins (cmp64rm rax o ctxOffExtRegionsCount), .ins (jccRel8 .ae (if wr then 81 else 70)),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shl rax 5), .ins (add64rm rax o ctxOffExtRegionsPtr),
+   .ins (sub64rm w rax 0), .ins (jccRel8 .b (if wr then 62 else 51)),
+   .ins (cmp64rm w rax 8), .ins (jccRel8 .ae (if wr then 56 else 45))] ++
+  (if wr then [.ins (Trjitt.Emit.X64Encoder.mov32rm o rax 24), .ins (alu32ri32 .and o 3),
+      .ins (alu32ri32 .cmp o 1), .ins (jccRel8 .ne 45)] else [])
+
+private def tryWay0SmallItems (wr : Bool) (span : UInt32) (w o : X64Reg) : List Item :=
+  let sp := Int32.ofUInt32 span
+  [.ins (Trjitt.Emit.X64Encoder.mov64rm o rsp (frameOffCtx + 16)), .ins (Trjitt.Emit.X64Encoder.mov64rr rax w),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shr rax guessShift), .ins (alu32ri32 .and rax guessMask),
+   .ins (alu64rr .add rax o), .ins (Trjitt.Emit.X64Encoder.movzx16rm rax rax ctxOffRegionGuess),
+   .ins (cmp64rm rax o ctxOffExtRegionsCount), .ins (jccRel8 .ae (if wr then 51 else 40)),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shl rax 5), .ins (add64rm rax o ctxOffExtRegionsPtr),
+   .ins (sub64rm w rax 0), .ins (jccRel8 .b (if wr then 32 else 21)),
+   .ins (Trjitt.Emit.X64Encoder.mov64rm o rax 8), .ins (alu64ri32 .sub o sp),
+   .ins (jccRel8 .b (if wr then 22 else 11)), .ins (alu64rr .cmp w o),
+   .ins (jccRel8 .a (if wr then 17 else 6))] ++
+  (if wr then [.ins (Trjitt.Emit.X64Encoder.mov32rm o rax 24), .ins (alu32ri32 .and o 3),
+      .ins (alu32ri32 .cmp o 1), .ins (jccRel8 .ne 6)] else []) ++
+  [.ins (add64rm w rax 16), .ins (Trjitt.Emit.X64Encoder.pop64 o),
+   .ins Trjitt.Emit.X64Encoder.ret, .ins (add64rm w rax 0)]
+
+private def tryWay1CheckSmallItems (wr : Bool) (span : UInt32) (w o : X64Reg) : List Item :=
+  let sp := Int32.ofUInt32 span
+  [.ins (Trjitt.Emit.X64Encoder.mov64rm o rsp (frameOffCtx + 16)), .ins (Trjitt.Emit.X64Encoder.mov64rr rax w),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shr rax guessShift), .ins (alu32ri32 .and rax guessMask),
+   .ins (alu64rr .add rax o), .ins (Trjitt.Emit.X64Encoder.movzx16rm rax rax ctxOffRegionGuessHi),
+   .ins (cmp64rm rax o ctxOffExtRegionsCount), .ins (jccRel8 .ae (if wr then 90 else 79)),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shl rax 5), .ins (add64rm rax o ctxOffExtRegionsPtr),
+   .ins (sub64rm w rax 0), .ins (jccRel8 .b (if wr then 71 else 60)),
+   .ins (Trjitt.Emit.X64Encoder.mov64rm o rax 8), .ins (alu64ri32 .sub o sp),
+   .ins (jccRel8 .b (if wr then 61 else 50)), .ins (alu64rr .cmp w o),
+   .ins (jccRel8 .a (if wr then 56 else 45))] ++
+  (if wr then [.ins (Trjitt.Emit.X64Encoder.mov32rm o rax 24), .ins (alu32ri32 .and o 3),
+      .ins (alu32ri32 .cmp o 1), .ins (jccRel8 .ne 45)] else [])
+
+private def tryWay1TailSubItems (w o : X64Reg) : List Item :=
+  [.ins (Trjitt.Emit.X64Encoder.mov64rr o w), .ins (add64rm o rax 0), .ins (add64rm w rax 16),
+   .ins (Trjitt.Emit.X64Encoder.shift64imm .shr o guessShift), .ins (alu32ri32 .and o guessMask),
+   .ins (add64rm o rsp (frameOffCtx + 16)), .ins (Trjitt.Emit.X64Encoder.mov32rm rax o ctxOffRegionGuess),
+   .ins (ror32ri8 rax 16), .ins (Trjitt.Emit.X64Encoder.mov32mr o ctxOffRegionGuess rax),
+   .ins (Trjitt.Emit.X64Encoder.test64rr w w), .ins (Trjitt.Emit.X64Encoder.pop64 o),
+   .ins Trjitt.Emit.X64Encoder.ret, .ins (add64rm w rax 0)]
+
 private def tryWay0Items (wr : Bool) (span : UInt32) (w o : X64Reg) : List Item :=
   [.ins (Trjitt.Emit.X64Encoder.mov64rm o rsp (frameOffCtx + 16)), .ins (Trjitt.Emit.X64Encoder.mov64rr rax w),
    .ins (Trjitt.Emit.X64Encoder.shift64imm .shr rax guessShift), .ins (alu32ri32 .and rax guessMask),
@@ -211,6 +362,39 @@ private def tryWay1TailItems (w o : X64Reg) : List Item :=
    .ins Trjitt.Emit.X64Encoder.ret]
 
 set_option maxHeartbeats 1200000 in
+private theorem tryWay0One_emits (hwo : Pair w o) (wr : Bool) :
+    Emits b (tryWay0OnePart b wr w o) (tryWay0OneItems wr w o) := by
+  rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> cases wr <;>
+    unfold tryWay0OnePart emitGuessSlot tryWay0OneItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+    exact Emits.via rfl
+
+set_option maxHeartbeats 1200000 in
+private theorem tryWay1CheckOne_emits (hwo : Pair w o) (wr : Bool) :
+    Emits b (tryWay1CheckOnePart b wr w o) (tryWay1CheckOneItems wr w o) := by
+  rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> cases wr <;>
+    unfold tryWay1CheckOnePart emitGuessSlot tryWay1CheckOneItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+    exact Emits.via rfl
+
+set_option maxHeartbeats 1200000 in
+private theorem tryWay0Small_emits (hwo : Pair w o) (wr : Bool) :
+    Emits b (tryWay0SmallPart b wr span w o) (tryWay0SmallItems wr span w o) := by
+  rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> cases wr <;>
+    unfold tryWay0SmallPart emitGuessSlot tryWay0SmallItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+    exact Emits.via rfl
+
+set_option maxHeartbeats 1200000 in
+private theorem tryWay1CheckSmall_emits (hwo : Pair w o) (wr : Bool) :
+    Emits b (tryWay1CheckSmallPart b wr span w o) (tryWay1CheckSmallItems wr span w o) := by
+  rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> cases wr <;>
+    unfold tryWay1CheckSmallPart emitGuessSlot tryWay1CheckSmallItems <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+    exact Emits.via rfl
+
+private theorem tryWay1TailSub_emits (hwo : Pair w o) :
+    Emits b (tryWay1TailSubPart b w o) (tryWay1TailSubItems w o) := by
+  rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+    unfold tryWay1TailSubPart tryWay1TailSubItems <;> exact Emits.via rfl
+
+set_option maxHeartbeats 1200000 in
 private theorem tryWay0_emits (hwo : Pair w o) (wr : Bool) :
     Emits b (tryWay0Part b wr span w o) (tryWay0Items wr span w o) := by
   rcases hwo with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> cases wr <;>
@@ -230,13 +414,30 @@ private theorem tryWay1Tail_emits (hwo : Pair w o) :
     unfold tryWay1TailPart tryWay1TailItems <;> exact Emits.via rfl
 
 theorem tryPart_emits (hwo : Pair w o) (wr : Bool) : Emits b (emitGuessTry b wr span w o) (tryItems wr span w o) := by
-  have heq : tryItems wr span w o =
-      (tryWay0Items wr span w o ++ tryWay1CheckItems wr span w o) ++ tryWay1TailItems w o := by
-    cases wr <;> simp only [tryItems, tryWay0Items, tryWay1CheckItems, tryWay1TailItems,
-      Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
-  rw [heq]
-  exact ((tryWay0_emits b w o span hwo wr).trans
-    (tryWay1Check_emits _ w o span hwo wr)).trans (tryWay1Tail_emits _ w o hwo)
+  unfold emitGuessTry tryItems
+  split
+  · have heq : tryItemsOne wr w o =
+        (tryWay0OneItems wr w o ++ tryWay1CheckOneItems wr w o) ++ tryWay1TailSubItems w o := by
+      cases wr <;> simp only [tryItemsOne, tryWay0OneItems, tryWay1CheckOneItems, tryWay1TailSubItems,
+        Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
+    rw [heq]
+    exact ((tryWay0One_emits b w o hwo wr).trans
+      (tryWay1CheckOne_emits _ w o hwo wr)).trans (tryWay1TailSub_emits _ w o hwo)
+  · split
+    · have heq : tryItemsSmall wr span w o =
+          (tryWay0SmallItems wr span w o ++ tryWay1CheckSmallItems wr span w o) ++ tryWay1TailSubItems w o := by
+        cases wr <;> simp only [tryItemsSmall, tryWay0SmallItems, tryWay1CheckSmallItems, tryWay1TailSubItems,
+          Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
+      rw [heq]
+      exact ((tryWay0Small_emits b w o span hwo wr).trans
+        (tryWay1CheckSmall_emits _ w o span hwo wr)).trans (tryWay1TailSub_emits _ w o hwo)
+    · have heq : tryItemsWide wr span w o =
+          (tryWay0Items wr span w o ++ tryWay1CheckItems wr span w o) ++ tryWay1TailItems w o := by
+        cases wr <;> simp only [tryItemsWide, tryWay0Items, tryWay1CheckItems, tryWay1TailItems,
+          Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
+      rw [heq]
+      exact ((tryWay0_emits b w o span hwo wr).trans
+        (tryWay1Check_emits _ w o span hwo wr)).trans (tryWay1Tail_emits _ w o hwo)
 
 end Pieces
 
@@ -292,44 +493,6 @@ theorem seg (h : Emits b b' is) (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf 
   refine ⟨h.link offs ptid hw ext wf htgt, ?_⟩
   rw [fixedSpan_rigid offs hw (h.fixedSpan (by omega)) ext wf (by omega) (Nat.le_refl _), hs]
   omega
-
-theorem chunks_final {miss : UInt32} (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
-    (hid : miss.toNat < offs.size) (hb : offs[miss.toNat]!.toNat ≤ cb.bytes.size) :
-    ∀ (cs : List Int32) (b : CodeBuf), CodeBufFixupsWf b → X64Ext (emitX64SubSpanChunks b cs miss) cb →
-      ChunkCode (At (finalizeX64CodeBuf cb offs ptid).1)
-        (x64RemapOff cb offs (emitX64SubSpanChunks b cs miss).bytes.size)
-        (x64RemapOff cb offs offs[miss.toNat]!.toNat) cs (x64RemapOff cb offs b.bytes.size) := by
-  have small : ∀ x, x64RemapOff cb offs x ≤ x := fun x => x64RemapOff_le_self _ _ _
-  intro cs
-  induction cs with
-  | nil => intro b _ _; exact rfl
-  | cons c cs ih =>
-    intro b hw ext
-    unfold emitX64SubSpanChunks at ext ⊢
-    dsimp only at ext ⊢
-    have h31 := ext.bytes.1
-    have g := grew_emitX64SubSpanChunks (b₀ := emitJccFixup (emitAlu64ri32 b .sub rax c) .b miss) cs
-      (emitJccFixup (emitAlu64ri32 b .sub rax c) .b miss)
-    have g1 : X64DriverWalk.Grew b (emitJccFixup (emitAlu64ri32 b .sub rax c) .b miss) := inferInstance
-    have g0 : X64DriverWalk.Grew b (emitAlu64ri32 b .sub rax c) := inferInstance
-    have g01 : X64DriverWalk.Grew (emitAlu64ri32 b .sub rax c)
-      (emitJccFixup (emitAlu64ri32 b .sub rax c) .b miss) := inferInstance
-    have l := (g miss).le
-    have l1 := g01.le
-    have w0 := (g0.ext (by omega) hw).2
-    have w1 := (g1.ext (by omega) hw).2
-    have x1 := ((g miss).ext (by omega) w1).1.trans ext
-    have x0 := (g01.ext (by omega) w0).1.trans x1
-    obtain ⟨hA, hB⟩ := lay_bytes offs ptid hw wf (emitAlu64ri32_bytes b .sub rax c) rfl x0
-    obtain ⟨hJ, hE⟩ := lay_jcc offs ptid w0 wf x1 hid hb
-    refine ⟨hA, x64RemapOff cb offs (emitJccFixup (emitAlu64ri32 b .sub rax c) .b miss).bytes.size, ?_,
-      ih _ w1 ext⟩
-    rw [hB] at hJ hE
-    rw [hE]
-    have h1 := small (emitJccFixup (emitAlu64ri32 b .sub rax c) .b miss).bytes.size
-    have h2 := small offs[miss.toNat]!.toNat
-    have h3 := x1.bytes.1
-    exact jccP_of_relaxed hJ (by rw [← hE]; omega) (by omega)
 
 theorem addChunks_final (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31) :
     ∀ (cs : List Int32) (b : CodeBuf), CodeBufFixupsWf b → X64Ext (emitX64AddSpanChunks b cs) cb →
@@ -392,94 +555,7 @@ theorem missCode_final {w o : X64Reg} {span res : UInt32} (hw : CodeBufFixupsWf 
   exact ⟨i8.1, i8.2.1, ⟨_, i8.2.2.1, fun e => rel32_target_exact e _ _ hcallEnd hTlt⟩,
     i8.2.2.2.1, i8.2.2.2.2.1, i8.2.2.2.2.2.1, i8.2.2.2.2.2.2.1⟩
 
-/-- **The table lookup in the relaxed image.** -/
-theorem lookCode_final {w o : X64Reg} {d : Int32} {span miss : UInt32}
-    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
-    (ext : X64Ext (lookStub b w o d span miss) cb)
-    (hid : miss.toNat < offs.size)
-    (hv : ValidX64TargetOff cb offs[miss.toNat]!.toNat) :
-    ∃ B D F, LookCode (At (finalizeX64CodeBuf cb offs ptid).1) w o d span
-      (x64RemapOff cb offs b.bytes.size) B D F (x64RemapOff cb offs offs[miss.toNat]!.toNat) ∧
-      x64RemapOff cb offs (lookStub b w o d span miss).bytes.size = F + (add64rm w o d).length +
-        (Trjitt.Emit.X64Encoder.pop64 o).length := by
-  have small : ∀ x, x64RemapOff cb offs x ≤ x := fun x => x64RemapOff_le_self _ _ _
-  have hsz := ext.bytes.1
-  generalize hHead : lookStub b w o d span miss = b7 at *
-  unfold lookStub at hHead
-  generalize hb1 : tagPart b w o = b1 at hHead
-  generalize hb2 : emitJccRelaxFixup b1 .a miss = b2 at hHead
-  generalize hb3 : rowPart b2 o d = b3 at hHead
-  generalize hb4 : emitX64SubSpanChunks b3 (x64SpanSubChunks span) miss = b4 at hHead
-  generalize hb5 : emitAlu32rr b4 .cmp w rax = b5 at hHead
-  generalize hb6 : emitJccRelaxFixup b5 .a miss = b6 at hHead
-  have e1 := tagPart_emits b w o
-  rw [hb1] at e1
-  have e3 := rowPart_emits b2 o d
-  rw [hb3] at e3
-  have e5 := cmpPart_emits b4 w
-  rw [hb5] at e5
-  have e7 := foundPart_emits b6 w o d
-  rw [hHead] at e7
-  have g1 : X64DriverWalk.Grew b b1 := by rw [← hb1]; unfold tagPart; infer_instance
-  have g2 : X64DriverWalk.Grew b1 b2 := by rw [← hb2]; infer_instance
-  have g3 : X64DriverWalk.Grew b2 b3 := by rw [← hb3]; unfold rowPart; infer_instance
-  have g4 : X64DriverWalk.Grew b3 b4 := by rw [← hb4]; infer_instance
-  have g5 : X64DriverWalk.Grew b4 b5 := by rw [← hb5]; infer_instance
-  have g6 : X64DriverWalk.Grew b5 b6 := by rw [← hb6]; infer_instance
-  have g7 : X64DriverWalk.Grew b6 b7 := by rw [← hHead]; unfold foundPart; infer_instance
-  have l1 := g1.le; have l2 := g2.le; have l3 := g3.le; have l4 := g4.le
-  have l5 := g5.le; have l6 := g6.le; have l7 := g7.le
-  have w1 := (g1.ext (by omega) hw).2
-  obtain ⟨x2, w2⟩ := g2.ext (by omega) w1
-  obtain ⟨x3, w3⟩ := g3.ext (by omega) w2
-  obtain ⟨x4, w4⟩ := g4.ext (by omega) w3
-  obtain ⟨x5, w5⟩ := g5.ext (by omega) w4
-  obtain ⟨x6, w6⟩ := g6.ext (by omega) w5
-  obtain ⟨x7, -⟩ := g7.ext (by omega) w6
-  have y7 := ext
-  have y6 := x7.trans y7
-  have y5 := x6.trans y6
-  have y4 := x5.trans y5
-  have y3 := x4.trans y4
-  have y2 := x3.trans y3
-  have y1 := x2.trans y2
-  have none1 : ∀ (l : List (List Byte)) opc t, Item.rel opc t ∈ l.map Item.ins → t.toNat < offs.size ∧
-      offs[t.toNat]!.toNat ≤ cb.bytes.size := by
-    intro l opc t h
-    obtain ⟨x, -, hx⟩ := List.mem_map.mp h
-    cases hx
-  obtain ⟨i1, o1⟩ := seg (offs := offs) (ptid := ptid) e1 hw wf y1 (none1 [_, _, _, _])
-  obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 w2 wf y3 (none1 [_, _, _])
-  obtain ⟨i5, o5⟩ := seg (offs := offs) (ptid := ptid) e5 w4 wf y5 (none1 [_])
-  obtain ⟨i7, o7⟩ := seg (offs := offs) (ptid := ptid) e7 w6 wf y7 (none1 [_, _])
-  have hc := chunks_final (ptid := ptid) wf hsize hid hv.1 (x64SpanSubChunks span) b3 w3
-    (by rw [hb4]; exact y4)
-  have j2 := jccSite (offs := offs) (ptid := ptid) .a w1 wf (by rw [hb2]; exact y2) hid hv
-  have j6 := jccSite (offs := offs) (ptid := ptid) .a w5 wf (by rw [hb6]; exact y6) hid hv
-  have q1 : ∀ k, k + itemsLen [.ins (Trjitt.Emit.X64Encoder.push64 o), .ins (Trjitt.Emit.X64Encoder.mov64rr o w),
-      .ins (Trjitt.Emit.X64Encoder.shift64imm .shr o 32), .ins (alu32ri32 .cmp o 4)] =
-      k + (Trjitt.Emit.X64Encoder.push64 o).length + 3 + 4 + (alu32ri32 .cmp o 4).length := fun k => by
-    rw [len4, ← Nat.add_assoc, ← Nat.add_assoc, ← Nat.add_assoc]; rfl
-  have q3 : ∀ (k : Nat) (x y z : List Byte), k + itemsLen [.ins x, .ins y, .ins z] =
-      k + x.length + y.length + z.length := fun k x y z => by
-    rw [len3, ← Nat.add_assoc, ← Nat.add_assoc]
-  have q5 : ∀ (k : Nat) (x : List Byte), k + itemsLen [.ins x] = k + x.length := fun k x => rfl
-  rw [hb2, o1, q1] at j2
-  rw [hb6, o5, q5] at j6
-  rw [hb4, o3, q3] at hc
-  have sm := small offs[miss.toNat]!.toNat
-  have s2 := small b2.bytes.size
-  have s6 := small b6.bytes.size
-  have z2 := y2.bytes.1
-  have z6 := y6.bytes.1
-  have zm := hv.1
-  refine ⟨_, _, _, ⟨i1.1, i1.2.1, i1.2.2.1, i1.2.2.2.1, jccP_of_relaxed j2 (by omega) (by omega), i3.1,
-    i3.2.1, i3.2.2.1, hc, i5.1, jccP_of_relaxed j6 (by omega) (by omega), i7.1, i7.2.1⟩, ?_⟩
-  rw [o7]
-  simp only [itemsLen, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Item.len, Nat.add_zero,
-    Nat.add_assoc]
-
-/-- **The tightened 1-branch table lookup of `emitProbe` in the relaxed image.** -/
+/-- The table lookup in the relaxed image of either kind of probe. -/
 theorem probeLookCode_final {w o : X64Reg} {d : Int32} {span miss : UInt32}
     (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb) (hsize : cb.bytes.size < 2 ^ 31)
     (ext : X64Ext (probeLookStub b w o d span miss) cb)
@@ -496,9 +572,9 @@ theorem probeLookCode_final {w o : X64Reg} {d : Int32} {span miss : UInt32}
   generalize hb1 : tagPart b w o = b1 at hHead
   generalize hb2 : emitJccRelaxFixup b1 .a miss = b2 at hHead
   generalize hb3 : probeLoShlPart b2 w o = b3 at hHead
-  generalize hb4 : emitX64AddSpanChunks b3 (x64SpanSubChunks span) = b4 at hHead
+  generalize hb4 : emitX64AddSpanChunks b3 (if span == 1 then [] else x64SpanSubChunks span) = b4 at hHead
   generalize hb5 : probeCmpTblPart b4 o d = b5 at hHead
-  generalize hb6 : emitJccRelaxFixup b5 .a miss = b6 at hHead
+  generalize hb6 : emitJccRelaxFixup b5 (if span == 1 then .ae else .a) miss = b6 at hHead
   have e1 := tagPart_emits b w o
   rw [hb1] at e1
   have e3 := probeLoShlPart_emits b2 w o
@@ -539,10 +615,10 @@ theorem probeLookCode_final {w o : X64Reg} {d : Int32} {span miss : UInt32}
   obtain ⟨i3, o3⟩ := seg (offs := offs) (ptid := ptid) e3 w2 wf y3 (none1 [_, _])
   obtain ⟨i5, o5⟩ := seg (offs := offs) (ptid := ptid) e5 w4 wf y5 (none1 [_, _])
   obtain ⟨i7, o7⟩ := seg (offs := offs) (ptid := ptid) e7 w6 wf y7 (none1 [_, _])
-  have hc := addChunks_final (offs := offs) (ptid := ptid) wf hsize (x64SpanSubChunks span) b3 w3
+  have hc := addChunks_final (offs := offs) (ptid := ptid) wf hsize (if span == 1 then [] else x64SpanSubChunks span) b3 w3
     (by rw [hb4]; exact y4)
   have j2 := jccSite (offs := offs) (ptid := ptid) .a w1 wf (by rw [hb2]; exact y2) hid hv
-  have j6 := jccSite (offs := offs) (ptid := ptid) .a w5 wf (by rw [hb6]; exact y6) hid hv
+  have j6 := jccSite (offs := offs) (ptid := ptid) (if span == 1 then .ae else .a) w5 wf (by rw [hb6]; exact y6) hid hv
   have q1 : ∀ k, k + itemsLen [.ins (Trjitt.Emit.X64Encoder.push64 o), .ins (Trjitt.Emit.X64Encoder.mov64rr o w),
       .ins (Trjitt.Emit.X64Encoder.shift64imm .shr o 32), .ins (alu32ri32 .cmp o 4)] =
       k + (Trjitt.Emit.X64Encoder.push64 o).length + 3 + 4 + (alu32ri32 .cmp o 4).length := fun k => by
@@ -596,7 +672,7 @@ theorem probeCode_final {w o : X64Reg} (hwo : Pair w o) {d : Int32} {span miss r
   obtain ⟨i, -⟩ := seg (offs := offs) (ptid := ptid) (hitPart_emits (probeLookStub b w o d span miss)) w1 wf y2
     (fun opc t h => by simp at h)
   obtain ⟨it, ot⟩ := seg (offs := offs) (ptid := ptid) (tryPart_emits (probeHead b w o d span miss) w o span hwo wr) w2 wf yt
-    (fun opc t h => by cases wr <;> simp [tryItems] at h)
+    (fun opc t h => absurd h (tryItems_no_rel wr span w o opc t))
   rw [tryItems_len wr span hwo] at ot
   have hmc := missCode_final (offs := offs) (ptid := ptid) wt wf hsize ext hres hresB
   unfold probeTry at hmc
@@ -609,7 +685,7 @@ end Final
 
 #trjitt_verify_axioms emitProbe_cb
 #trjitt_verify_axioms missCode_final
-#trjitt_verify_axioms lookCode_final
+#trjitt_verify_axioms probeLookCode_final
 #trjitt_verify_axioms probeCode_final
 
 end Trjitt.Backend.X64WinProbeLayout

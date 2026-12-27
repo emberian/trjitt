@@ -1784,65 +1784,176 @@ def emitX64ExtFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
     Clobbers `rax` and, on the fall-through, `o`. `w` and `o` are `rdx` and `rcx` in either order: the
     jumps, to way 1 and to the end, count on their short encodings. -/
 def emitGuessTry (b : CodeBuf) (write : Bool) (span : UInt32) (w o : X64Reg) : CodeBuf :=
-  -- Way 0 (`row0` at `+0x118`)
-  let b := emitMov64rm b o rsp (frameOffCtx + 16)
-  let b := emitGuessSlot b rax w o
-  let b := emitMovzx16rm b rax rax ctxOffRegionGuess
-  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
-  let b := emitJccRel8 b .ae (if write then 55 else 44)
-  let b := emitShift64imm b .shl rax 5
-  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr         -- `rax := &ext_regions[row0]`
-  let b := emitCmp64rm b w rax 0
-  let b := emitJccRel8 b .b (if write then 39 else 28)
-  let b := emitMov32ri b o span
-  let b := emitAlu64rr b .add o w                        -- one past the access
-  let b := emitJccRel8 b .b (if write then 29 else 18)
-  let b := emitSub64rm b o rax 0
-  let b := emitCmp64rm b o rax 8
-  let b := emitJccRel8 b .a (if write then 20 else 9)
-  let b :=
-    if write then
-      let b := emitMov32rm b o rax 24
-      let b := emitAlu32ri32 b .and o 3
-      emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 9
-    else b
-  let b := emitSub64rm b w rax 0
-  let b := emitAdd64rm b w rax 16
-  let b := emitRet (emitPop64 b o)
-  -- Way 1 (`row1` at `+0x11A`, promoting `(row1, row0)` via 16-bit rotate on hit)
-  let b := emitMov64rm b o rsp (frameOffCtx + 16)
-  let b := emitGuessSlot b rax w o
-  let b := emitMovzx16rm b rax rax ctxOffRegionGuessHi
-  let b := emitCmp64rm b rax o ctxOffExtRegionsCount
-  let b := emitJccRel8 b .ae (if write then 91 else 80)
-  let b := emitShift64imm b .shl rax 5
-  let b := emitAdd64rm b rax o ctxOffExtRegionsPtr         -- `rax := &ext_regions[row1]`
-  let b := emitCmp64rm b w rax 0
-  let b := emitJccRel8 b .b (if write then 75 else 64)
-  let b := emitMov32ri b o span
-  let b := emitAlu64rr b .add o w                        -- one past the access
-  let b := emitJccRel8 b .b (if write then 65 else 54)
-  let b := emitSub64rm b o rax 0
-  let b := emitCmp64rm b o rax 8
-  let b := emitJccRel8 b .a (if write then 56 else 45)
-  let b :=
-    if write then
-      let b := emitMov32rm b o rax 24
-      let b := emitAlu32ri32 b .and o 3
-      emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 45
-    else b
-  let b := emitMov64rr b o w
-  let b := emitSub64rm b w rax 0
-  let b := emitAdd64rm b w rax 16
-  let b := emitShift64imm b .shr o guessShift
-  let b := emitAlu32ri32 b .and o guessMask
-  let b := emitAdd64rm b o rsp (frameOffCtx + 16)
-  let b := emitMov32rm b rax o ctxOffRegionGuess
-  let b := emitRor32ri8 b rax 16
-  let b := emitMov32mr b o ctxOffRegionGuess rax
-  let b := emitTest64rr b w w
-  emitRet (emitPop64 b o)
-
+  if span == 1 then
+    -- Way 0 (`span == 1`: in-place `sub w, [rax]`, `cmp w, [rax+8]; jae`, 3B restore on miss)
+    let b := emitMov64rm b o rsp (frameOffCtx + 16)
+    let b := emitGuessSlot b rax w o
+    let b := emitMovzx16rm b rax rax ctxOffRegionGuess
+    let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+    let b := emitJccRel8 b .ae (if write then 42 else 31)
+    let b := emitShift64imm b .shl rax 5
+    let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+    let b := emitSub64rm b w rax 0
+    let b := emitJccRel8 b .b (if write then 23 else 12)
+    let b := emitCmp64rm b w rax 8
+    let b := emitJccRel8 b .ae (if write then 17 else 6)
+    let b :=
+      if write then
+        let b := emitMov32rm b o rax 24
+        let b := emitAlu32ri32 b .and o 3
+        emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 6
+      else b
+    let b := emitAdd64rm b w rax 16
+    let b := emitRet (emitPop64 b o)
+    let b := emitAdd64rm b w rax 0
+    -- Way 1 (`span == 1`, promoting `(row1, row0)` on hit)
+    let b := emitMov64rm b o rsp (frameOffCtx + 16)
+    let b := emitGuessSlot b rax w o
+    let b := emitMovzx16rm b rax rax ctxOffRegionGuessHi
+    let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+    let b := emitJccRel8 b .ae (if write then 81 else 70)
+    let b := emitShift64imm b .shl rax 5
+    let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+    let b := emitSub64rm b w rax 0
+    let b := emitJccRel8 b .b (if write then 62 else 51)
+    let b := emitCmp64rm b w rax 8
+    let b := emitJccRel8 b .ae (if write then 56 else 45)
+    let b :=
+      if write then
+        let b := emitMov32rm b o rax 24
+        let b := emitAlu32ri32 b .and o 3
+        emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 45
+      else b
+    let b := emitMov64rr b o w
+    let b := emitAdd64rm b o rax 0
+    let b := emitAdd64rm b w rax 16
+    let b := emitShift64imm b .shr o guessShift
+    let b := emitAlu32ri32 b .and o guessMask
+    let b := emitAdd64rm b o rsp (frameOffCtx + 16)
+    let b := emitMov32rm b rax o ctxOffRegionGuess
+    let b := emitRor32ri8 b rax 16
+    let b := emitMov32mr b o ctxOffRegionGuess rax
+    let b := emitTest64rr b w w
+    let b := emitRet (emitPop64 b o)
+    emitAdd64rm b w rax 0
+  else if span < 128 then
+    let sp := Int32.ofUInt32 span
+    -- Way 0 (`1 < span < 128`: parallel `sub w, [rax]` & `mov o, [rax+8]; sub o, span`, macro-fused `cmp w, o; ja`)
+    let b := emitMov64rm b o rsp (frameOffCtx + 16)
+    let b := emitGuessSlot b rax w o
+    let b := emitMovzx16rm b rax rax ctxOffRegionGuess
+    let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+    let b := emitJccRel8 b .ae (if write then 51 else 40)
+    let b := emitShift64imm b .shl rax 5
+    let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+    let b := emitSub64rm b w rax 0
+    let b := emitJccRel8 b .b (if write then 32 else 21)
+    let b := emitMov64rm b o rax 8
+    let b := emitAlu64ri32 b .sub o sp
+    let b := emitJccRel8 b .b (if write then 22 else 11)
+    let b := emitAlu64rr b .cmp w o
+    let b := emitJccRel8 b .a (if write then 17 else 6)
+    let b :=
+      if write then
+        let b := emitMov32rm b o rax 24
+        let b := emitAlu32ri32 b .and o 3
+        emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 6
+      else b
+    let b := emitAdd64rm b w rax 16
+    let b := emitRet (emitPop64 b o)
+    let b := emitAdd64rm b w rax 0
+    -- Way 1 (`1 < span < 128`, promoting `(row1, row0)` on hit)
+    let b := emitMov64rm b o rsp (frameOffCtx + 16)
+    let b := emitGuessSlot b rax w o
+    let b := emitMovzx16rm b rax rax ctxOffRegionGuessHi
+    let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+    let b := emitJccRel8 b .ae (if write then 90 else 79)
+    let b := emitShift64imm b .shl rax 5
+    let b := emitAdd64rm b rax o ctxOffExtRegionsPtr
+    let b := emitSub64rm b w rax 0
+    let b := emitJccRel8 b .b (if write then 71 else 60)
+    let b := emitMov64rm b o rax 8
+    let b := emitAlu64ri32 b .sub o sp
+    let b := emitJccRel8 b .b (if write then 61 else 50)
+    let b := emitAlu64rr b .cmp w o
+    let b := emitJccRel8 b .a (if write then 56 else 45)
+    let b :=
+      if write then
+        let b := emitMov32rm b o rax 24
+        let b := emitAlu32ri32 b .and o 3
+        emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 45
+      else b
+    let b := emitMov64rr b o w
+    let b := emitAdd64rm b o rax 0
+    let b := emitAdd64rm b w rax 16
+    let b := emitShift64imm b .shr o guessShift
+    let b := emitAlu32ri32 b .and o guessMask
+    let b := emitAdd64rm b o rsp (frameOffCtx + 16)
+    let b := emitMov32rm b rax o ctxOffRegionGuess
+    let b := emitRor32ri8 b rax 16
+    let b := emitMov32mr b o ctxOffRegionGuess rax
+    let b := emitTest64rr b w w
+    let b := emitRet (emitPop64 b o)
+    emitAdd64rm b w rax 0
+  else
+      -- Way 0 (`row0` at `+0x118`)
+      let b := emitMov64rm b o rsp (frameOffCtx + 16)
+      let b := emitGuessSlot b rax w o
+      let b := emitMovzx16rm b rax rax ctxOffRegionGuess
+      let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+      let b := emitJccRel8 b .ae (if write then 55 else 44)
+      let b := emitShift64imm b .shl rax 5
+      let b := emitAdd64rm b rax o ctxOffExtRegionsPtr         -- `rax := &ext_regions[row0]`
+      let b := emitCmp64rm b w rax 0
+      let b := emitJccRel8 b .b (if write then 39 else 28)
+      let b := emitMov32ri b o span
+      let b := emitAlu64rr b .add o w                        -- one past the access
+      let b := emitJccRel8 b .b (if write then 29 else 18)
+      let b := emitSub64rm b o rax 0
+      let b := emitCmp64rm b o rax 8
+      let b := emitJccRel8 b .a (if write then 20 else 9)
+      let b :=
+        if write then
+          let b := emitMov32rm b o rax 24
+          let b := emitAlu32ri32 b .and o 3
+          emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 9
+        else b
+      let b := emitSub64rm b w rax 0
+      let b := emitAdd64rm b w rax 16
+      let b := emitRet (emitPop64 b o)
+      -- Way 1 (`row1` at `+0x11A`, promoting `(row1, row0)` via 16-bit rotate on hit)
+      let b := emitMov64rm b o rsp (frameOffCtx + 16)
+      let b := emitGuessSlot b rax w o
+      let b := emitMovzx16rm b rax rax ctxOffRegionGuessHi
+      let b := emitCmp64rm b rax o ctxOffExtRegionsCount
+      let b := emitJccRel8 b .ae (if write then 91 else 80)
+      let b := emitShift64imm b .shl rax 5
+      let b := emitAdd64rm b rax o ctxOffExtRegionsPtr         -- `rax := &ext_regions[row1]`
+      let b := emitCmp64rm b w rax 0
+      let b := emitJccRel8 b .b (if write then 75 else 64)
+      let b := emitMov32ri b o span
+      let b := emitAlu64rr b .add o w                        -- one past the access
+      let b := emitJccRel8 b .b (if write then 65 else 54)
+      let b := emitSub64rm b o rax 0
+      let b := emitCmp64rm b o rax 8
+      let b := emitJccRel8 b .a (if write then 56 else 45)
+      let b :=
+        if write then
+          let b := emitMov32rm b o rax 24
+          let b := emitAlu32ri32 b .and o 3
+          emitJccRel8 (emitAlu32ri32 b .cmp o 1) .ne 45
+        else b
+      let b := emitMov64rr b o w
+      let b := emitSub64rm b w rax 0
+      let b := emitAdd64rm b w rax 16
+      let b := emitShift64imm b .shr o guessShift
+      let b := emitAlu32ri32 b .and o guessMask
+      let b := emitAdd64rm b o rsp (frameOffCtx + 16)
+      let b := emitMov32rm b rax o ctxOffRegionGuess
+      let b := emitRor32ri8 b rax 16
+      let b := emitMov32mr b o ctxOffRegionGuess rax
+      let b := emitTest64rr b w w
+      emitRet (emitPop64 b o)
 /-! ## 7. Shared Out-Of-Line Slow-Path Memory Translation Helpers (Zero Inline Bloat!) -/
 
 /-- Emit the shared out-of-line memory translation subroutine (called via `CALL rel32`).

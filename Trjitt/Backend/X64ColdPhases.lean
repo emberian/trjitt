@@ -274,7 +274,13 @@ theorem costs_addChunks {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (span : UInt32)
     · split <;> (simp only [emitX64AddSpanChunks]; exact Costs.mono inferInstance (by decide))
   exact .mk (by have := key.le; have := h.le; omega)
 
-attribute [local instance] costs_chunks costs_addChunks
+theorem costs_addChunks_opt {b₀ : CodeBuf} {n : Nat} (b : CodeBuf) (span : UInt32) [h : Costs b₀ b n] :
+    Costs b₀ (emitX64AddSpanChunks b (if span == 1 then [] else x64SpanSubChunks span)) (n + 96) := by
+  split
+  · simp only [emitX64AddSpanChunks]; exact .mk (by have := h.le; omega)
+  · exact costs_addChunks b span
+
+attribute [local instance] costs_chunks costs_addChunks costs_addChunks_opt
 
 theorem costs_calleeFrame (b : CodeBuf) (step : Int32) : Costs b (emitX64CalleeFrame 5 step b) 288 := by
   unfold emitX64CalleeFrame; simp only [heldRegs_at, List.foldl_cons, List.foldl_nil]; exact Costs.mono inferInstance (by decide)

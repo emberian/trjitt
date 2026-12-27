@@ -147,12 +147,6 @@ structure ProbeBound (prof : Profile) (ver : Version) (env : HostEnv) (cb bs : C
   code  : ResolvesAt prof ver env (finalizeX64CodeBuf cb offs ptid).1
             (x64RemapOff cb offs offs[res.toNat]!.toNat) g.writable
 
-theorem chunkCode_imp {P Q : Nat → List Byte → Prop} {D M : Nat} (hi : ∀ k bs, P k bs → Q k bs) :
-    ∀ (cs : List Int32) (C : Nat), X64StoreFault.ChunkCode P D M cs C →
-      X64StoreFault.ChunkCode Q D M cs C
-  | [], _, h => h
-  | _ :: cs, _, ⟨h1, E, h2, h3⟩ => ⟨hi _ _ h1, E, h2.imp hi, chunkCode_imp hi cs E h3⟩
-
 theorem missCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {span : UInt32} {T M : Nat}
     (hi : ∀ k bs, P k bs → Q k bs) (c : MissCode P w o span T M) : MissCode Q w o span T M where
   marg := hi _ _ c.marg
@@ -162,24 +156,6 @@ theorem missCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {span : U
   mres := hi _ _ c.mres
   mtest := hi _ _ c.mtest
   mret := hi _ _ c.mret
-
-theorem lookCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {d : Int32} {span : UInt32}
-    {A B D F M : Nat} (hi : ∀ k bs, P k bs → Q k bs)
-    (c : X64StoreFault.LookCode P w o d span A B D F M) :
-    X64StoreFault.LookCode Q w o d span A B D F M where
-  push := hi _ _ c.push
-  mov := hi _ _ c.mov
-  shr := hi _ _ c.shr
-  cmpT := hi _ _ c.cmpT
-  ja1 := c.ja1.imp hi
-  shl := hi _ _ c.shl
-  ent := hi _ _ c.ent
-  len := hi _ _ c.len
-  chunk := chunkCode_imp hi _ _ c.chunk
-  cmpL := hi _ _ c.cmpL
-  ja2 := c.ja2.imp hi
-  adj := hi _ _ c.adj
-  hpop := hi _ _ c.hpop
 
 theorem addChunkCode_imp {P Q : Nat → List Byte → Prop} {D : Nat} (hi : ∀ k bs, P k bs → Q k bs) :
     ∀ (cs : List Int32) (C : Nat), X64StoreFault.AddChunkCode P D cs C →

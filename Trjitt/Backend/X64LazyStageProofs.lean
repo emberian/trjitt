@@ -316,20 +316,7 @@ theorem stageBody_callThunk (indirect : Bool) (dest : UInt32) :
 
 /-- The three pieces of a single-access probe: the table lookup, the slow translation, the fault. -/
 def singletonHit (write : Bool) (span : UInt32) (miss : UInt32) (b : CodeBuf) : CodeBuf :=
-  let tbl := if write then frameOffWrWinTbl else frameOffRoWinTbl
-  let b := emitPush64 b rcx
-  let b := emitMov64rr b rcx rdx
-  let b := emitShift64imm b .shr rcx 32
-  let b := emitAlu32ri32 b .cmp rcx 4
-  let b := emitJccRelaxFixup b .a miss
-  let b := emitShift32imm b .shl rcx 4
-  let b := emitAdd64rm b rcx rsp (frameOffEntryRsp + 16)
-  let b := emitMov64rm b rax rcx (tbl + 8)
-  let b := emitX64SubSpanChunks b (x64SpanSubChunks span) miss
-  let b := emitAlu32rr b .cmp rdx rax
-  let b := emitJccRelaxFixup b .a miss
-  let b := emitAdd64rm b rdx rcx tbl
-  emitRet (emitPop64 b rcx)
+  emitProbeHit b rdx rcx (if write then frameOffWrWinTbl else frameOffRoWinTbl) span miss
 
 def singletonMiss (write : Bool) (helper : UInt32) (span : UInt32) (fault : UInt32) (b : CodeBuf) : CodeBuf :=
   let b := emitGuessTry b write span rdx rcx

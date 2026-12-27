@@ -6,7 +6,8 @@ import Trjitt.Backend.X64CallImage
 `compiled_faultStub`: in the image of a compiled program, the id of a pending trap stub is bound to
 that stub's code. Ids of pending stubs are distinct (`TaskIds.faultNe`), so the loop that binds them
 binds each one once, and nothing behind it binds one again. `compiled_faultDesc` places the
-descriptors, and `trapAt_of_alloc` gives both for an `allocFaultStub` anywhere in the emission.
+descriptors. `trapAt_of_alloc_exact` ties the auxiliary byte to the two low nibbles supplied
+to `allocFaultStub`. `trapAt_of_alloc` hides that byte for callers that only need `TrapAt`.
 `trap_haltRel` then takes any slot that traps to such a stub back to the C caller.
 -/
 
@@ -343,14 +344,21 @@ theorem alloc_lists (st : EmitState) (haltPc : UInt32) (refund : Int) (code : Ex
   rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
   exact ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- **Every trap stub of a compiled program.** `st` is any state of the emission at which the stub was
-    allocated; what follows only appends (`Walk.tasks`). -/
-theorem trapAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt32) (refund : Int) (code : ExitCode)
+/-- The compiled stub and descriptor retain the allocated PC, refund and exit code.
+    The low nibble holds the low four length bits and the high nibble the low four kind bits. -/
+theorem trapAt_of_alloc_exact (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt32) (refund : Int) (code : ExitCode)
     (len kind : UInt8) (hr : refund.natAbs < 2 ^ 30)
     (hle : TasksLe (st.allocFaultStub haltPc refund code len kind).1 (sExit ir (drvInp plan))) :
-    ∃ hi idx lo aux, TrapAt ir plan (st.allocFaultStub haltPc refund code len kind).2 haltPc refund code hi idx lo aux := by
+    ∃ hi idx lo, TrapAt ir plan (st.allocFaultStub haltPc refund code len kind).2 haltPc refund code hi idx lo
+      ((len &&& (0x0F : UInt8)) ||| ((kind &&& (0x0F : UInt8)) <<< 4)) := by
   have hsum := allocFaultStub_refundSplit st haltPc refund code len kind hr
   obtain ⟨f, d, e1, e2, e3, e4, e5, e6⟩ := alloc_lists st haltPc refund code len kind
+  have aux : d.auxInfo = ((len &&& (0x0F : UInt8)) ||| ((kind &&& (0x0F : UInt8)) <<< 4)) := by
+    have last := congrArg (fun ds : Array FaultDesc => ds.back!.auxInfo) e2
+    simp only [Array.back!_push] at last
+    rw [← last]
+    rcases st with ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, _⟩
+    simp only [EmitState.allocFaultStub, Array.back!_push]
   obtain ⟨p1, p2, _⟩ := hle
   rw [e1, e2, Array.back!_push, Array.back!_push] at hsum
   rw [e1, Array.toList_push] at p1
@@ -360,10 +368,18 @@ theorem trapAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt
     (by rw [← p2, List.append_assoc]; rfl)
   obtain ⟨s1, s2⟩ := compiled_faultStub_items h (f := f) (Array.mem_toList_iff.mp (p1.subset (by simp)))
   rw [e3] at s1 s2
-  refine ⟨f.refundHigh, f.faultIdx, d.cuRefund, d.auxInfo, hsum, s1, s2, ?_, d2⟩
+  refine ⟨f.refundHigh, f.faultIdx, d.cuRefund, hsum, s1, s2, ?_, d2⟩
   rw [e4, show st.faultDescs.size.toUInt32.toNat = st.faultDescs.toList.length from toUInt32_toNat_of_lt d3]
   unfold descOf at d1
-  rwa [e5, e6] at d1
+  rwa [e5, e6, aux] at d1
+
+/-- The same placement guarantee with the auxiliary byte left existential. -/
+theorem trapAt_of_alloc (h : DriverFits ir plan) (st : EmitState) (haltPc : UInt32) (refund : Int) (code : ExitCode)
+    (len kind : UInt8) (hr : refund.natAbs < 2 ^ 30)
+    (hle : TasksLe (st.allocFaultStub haltPc refund code len kind).1 (sExit ir (drvInp plan))) :
+    ∃ hi idx lo aux, TrapAt ir plan (st.allocFaultStub haltPc refund code len kind).2 haltPc refund code hi idx lo aux := by
+  obtain ⟨hi, idx, lo, atStub⟩ := trapAt_of_alloc_exact h st haltPc refund code len kind hr hle
+  exact ⟨hi, idx, lo, _, atStub⟩
 
 /-! ## From the trap to the C caller -/
 
@@ -372,8 +388,9 @@ variable {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vmE : VmState} {bias 
   {ret : Nat → ZellicX86.Addr → Prop} {thunk : X64Rel.CallKind → ZellicX86.Addr → Prop} {k : Nat} {refund : Int} {st : PackedIrState}
   {id haltPc hi idx : UInt32} {lo : UInt16} {aux : UInt8} {code : ExitCode}
 
-/-- **A trap in a compiled program returns to the C caller**, from any slot at any call depth, with the
-    guest's exit code, pc and meter. Nothing about the image is assumed beyond `DriverFits`. -/
+/-- Given `DriverFits`, stub and descriptor placement (`TrapAt`), the slot execution
+    to that stub (`TrapStep`), and the ABI, image, `Between` and guest conditions below,
+    the guest halts and a positive native run returns to the C caller with `HaltRel`. -/
 theorem trap_haltRel (h : DriverFits ir plan) {arch : X64Arch} {sys : SyscallHandler}
     {ms : X64Arch.MachineState} {vm' : VmState}
     (T : TrapAt ir plan id haltPc refund code hi idx lo aux) (hwf : AbiWf a) (hroom : StackRoom a cfg)
@@ -393,6 +410,7 @@ end Halt
 #trjitt_verify_axioms compiled_faultStub
 #trjitt_verify_axioms compiled_faultStub_items
 #trjitt_verify_axioms compiled_faultDesc
+#trjitt_verify_axioms trapAt_of_alloc_exact
 #trjitt_verify_axioms trapAt_of_alloc
 #trjitt_verify_axioms trap_haltRel
 

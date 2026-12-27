@@ -243,6 +243,7 @@ only "$oleans && [ $OS = Linux ]" "needs Linux, with the compiled Lean library" 
 only "$oleans" "$nooleans" add Arm64SearchInterval "" "${LEANC[@]}" tests/Arm64SearchInterval.lean
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
+only "$oleans" "$nooleans" add X64AllocatedDescriptor "" "${LEANC[@]}" tests/X64AllocatedDescriptor.lean
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenLifecycle
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ClmmBytecodeCert

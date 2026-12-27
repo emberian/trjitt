@@ -823,12 +823,12 @@ def launch (fuel : Nat) (p : VmState) : VmState :=
     frames := #[]
     cu := fuel.toUInt64.toInt64 }
 
-private def hit (W : Changes) (Q : VerifiedProgram) (Y : Lay) (fuel : Nat) (q : VmState) : Option VmState :=
+def hit (W : Changes) (Q : VerifiedProgram) (Y : Lay) (fuel : Nat) (q : VmState) : Option VmState :=
   match runFuel Q (metered (veiled sys (runtimeSpec W).wide Y) Y.units) fuel q with
   | .halt .ok z => if z.getReg 0 = 1 then some z else none
   | _ => none
 
-private def result (Y : Lay) (z : VmState) : SandwichOut :=
+def result (Y : Lay) (z : VmState) : SandwichOut :=
   .graph ⟨(z.mem.load .b8 Y.ret).getD 0, (z.mem.load .b8 Y.units).getD 0,
     z.mem, z.returnData, z.returnProgramId⟩
 
@@ -857,7 +857,7 @@ def run (postStart : VmState → Option VmState) (fuel : Nat) (p : VmState) : Op
 
 end
 
-private theorem hit_some {sys : SyscallHandler} {W : Changes} {Q : VerifiedProgram} {Y : Lay}
+theorem hit_some {sys : SyscallHandler} {W : Changes} {Q : VerifiedProgram} {Y : Lay}
     {fuel : Nat} {q z : VmState} (h : hit sys W Q Y fuel q = some z) :
     runFuel Q (metered (veiled sys (runtimeSpec W).wide Y) Y.units) fuel q = .halt .ok z ∧ z.getReg 0 = 1 := by
   unfold hit at h

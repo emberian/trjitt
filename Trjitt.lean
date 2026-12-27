@@ -742,6 +742,7 @@ import Trjitt.Decompile.KindHandover
 import Trjitt.Decompile.KindStamped
 import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.KindLoopSandwich
+import Trjitt.Decompile.KindReentryStitch
 import Trjitt.Ir.SkewMeter
 import Trjitt.Backend.X64SkewMeterPlan
 import Trjitt.Ir.SkewElide

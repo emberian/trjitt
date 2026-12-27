@@ -203,6 +203,20 @@ def outer (P : VerifiedProgram) : Array Bool :=
     | n + 1, pc :: todo, s => if s.getD pc true then go n todo s else go n (nextPcs P pc ++ todo) (s.set! pc true)
   go (4 * P.numSlots + 4) [P.entryPc] (Array.replicate P.numSlots false)
 
+/-- Lower a post graph with room below it for the stack used on the way. -/
+def lowerBehind (P : Loaded) (J : KindJob) (h : Nat) (E : Midway) (base : Lims)
+    (seen : Seen) (good : List (Launch × Come)) : Except String (KeptBehind P J.changes) := do
+  let L := { base with entry := some E }
+  -- whatever ran before has left something on the stack below this
+  let deep := good.foldl (fun m q => max m q.2.deep) 0
+  let before := good.foldl (fun n q => n + q.2.steps) 0
+  let keep (k : Synth P.prog L (runtimeSpec J.changes)) : KeptBehind P J.changes := ⟨h, E, L, rfl, ⟨k, good.length, seen.steps⟩, before⟩
+  match synthesize P.prog L (runtimeSpec J.changes) seen true 60000 [(0x200000000, deep.toNat)] with
+  | .ok k => return keep k
+  | .error e => match synthesize P.prog L (runtimeSpec J.changes) seen false 60000 [(0x200000000, deep.toNat)] with
+    | .ok k => return keep k
+    | .error e' => throw s!"{e}; with one copy of every function: {e'}"
+
 /-- **Code for what comes behind the loop.** `cut`: its head and the place behind it; without one it is found. -/
 def keepBehind (P : Loaded) (J : KindJob) (cut : Option (Nat × Nat) := none) : Except String (KeptBehind P J.changes) := do
   if P.prog.version.manualStackFrameBump then throw "frames that the program moves itself"
@@ -222,16 +236,7 @@ def keepBehind (P : Loaded) (J : KindJob) (cut : Option (Nat × Nat) := none) : 
     | _ => (s, good)
   if good.isEmpty then throw "no run comes behind the loop and ends well"
   let E := entryOf b (good.reverse.map fun (l, c) => (c.st, useOf P.prog (sysOf l) l.units.toNat c.st c.calls {}))
-  let L : Lims := { J.known P seen with entry := some E }
-  -- whatever ran before has left something on the stack below this
-  let deep := good.foldl (fun m q => max m q.2.deep) 0
-  let before := good.foldl (fun n q => n + q.2.steps) 0
-  let keep (k : Synth P.prog L (runtimeSpec J.changes)) : KeptBehind P J.changes := ⟨h, E, L, rfl, ⟨k, good.length, seen.steps⟩, before⟩
-  match synthesize P.prog L (runtimeSpec J.changes) seen true 60000 [(0x200000000, deep.toNat)] with
-  | .ok k => return keep k
-  | .error e => match synthesize P.prog L (runtimeSpec J.changes) seen false 60000 [(0x200000000, deep.toNat)] with
-    | .ok k => return keep k
-    | .error e' => throw s!"{e}; with one copy of every function: {e'}"
+  lowerBehind P J h E (J.known P seen) seen good
 
 /-- A pair of compiled pieces. The prefix hands over at the very head
     selected by `keepBehind`. Its facts belong to the start, not the post. -/
@@ -243,13 +248,10 @@ structure KeptSandwich (P : Loaded) (W : Changes) where
   stack : cut.stackOk lims = true
   pre : SynthCut P.prog lims cut (runtimeSpec W)
 
-/-- Compile both sides of the chosen loop. As for the existing stop-call
-    path, the default is a loop in the outer function. A deeper cut can
-    supply the caller descriptors and the first unused stack address. -/
-def keepSandwich (P : Loaded) (J : KindJob) (points : Option (Nat × Nat) := none)
-    (hoBase : UInt64 := 0x200001000) (frames : List (Nat × UInt64) := []) :
+/-- Compile the prefix for a settlement graph's loop head. -/
+def keepBefore (P : Loaded) (J : KindJob) (post : KeptBehind P J.changes)
+    (hoBase : UInt64) (frames : List (Nat × UInt64)) :
     Except String (KeptSandwich P J.changes) := do
-  let post ← keepBehind P J points
   let cut : HandoverCut := ⟨post.head, hoBase, frames⟩
   let seen := J.runs.foldl (init := Seen.new P.prog) fun s l =>
     let sys := solanaBuiltinSyscallHandler { vm := P.prog.cfg, sysvars := l.sysvars ++ J.sysvars }
@@ -264,6 +266,15 @@ def keepSandwich (P : Loaded) (J : KindJob) (points : Option (Nat × Nat) := non
       | .error _ => synthesizeCut P.prog L cut (runtimeSpec J.changes) seen false
     return ⟨post, L, cut, rfl, hs, pre⟩
   else throw "no room for handover on the stack"
+
+/-- Compile both sides of the chosen loop. As for the existing stop-call
+    path, the default is a loop in the outer function. A deeper cut can
+    supply the caller descriptors and the first unused stack address. -/
+def keepSandwich (P : Loaded) (J : KindJob) (points : Option (Nat × Nat) := none)
+    (hoBase : UInt64 := 0x200001000) (frames : List (Nat × UInt64) := []) :
+    Except String (KeptSandwich P J.changes) := do
+  let post ← keepBehind P J points
+  keepBefore P J post hoBase frames
 
 /-- A text with the call at `b`. -/
 def stopText (ver : Version) (text : ByteArray) (b : Nat) : ByteArray :=

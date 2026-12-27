@@ -172,6 +172,9 @@ c path_stamp_words "$FISSION -Wextra -Werror"
 only "$corpus" "$nocorpus" add exact_division_conformance "" divisions
 add kind_memory "" kind_memory
 c kind_behind "-Wextra -Werror" 200
+# The router fixture is self-contained. To include Braid, run bash tests/loop_reentry.sh WINDOW braid_venues.so.
+only '[ -f "$LIB/lean/Trjitt/Decompile/KindReentryStitch.olean" ] && command -v "${CC:-cc}" > /dev/null' \
+  "needs Trjitt.Decompile.KindReentryStitch and a C compiler" add loop_reentry "" bash tests/loop_reentry.sh
 only '[ -d "${TEST_ELF:-}" ] && [ -n "${TEST_POOL:-}" ]' "needs TEST_ELF and TEST_POOL" c pool_fission_conformance "$FISSION" "${TEST_ELF:-}" ${TEST_POOL:-}
 only "$captured" "$nocaptured" add path_store_conformance "" all_traces      # with fission_cert_mutations and account_roles_conformance
 only "$captured" "$nocaptured" add shared_path_store "" shared_store
@@ -204,6 +207,7 @@ only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $noolean
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all Arm64ExtIsaAudit arm64_ext_isa_audit run-arm64-funded run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
  Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
+ LoopReentry loop_reentry_fixture loop_reentry_inputs \
  mainnet_run_bench simd_batch kind_handover_bench LoopLicmCensus "   # the last line: benchmarks, not tests
 missing=0
 for f in tests/*; do

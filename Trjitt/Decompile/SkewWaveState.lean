@@ -156,16 +156,14 @@ section MultiTileFleet
 variable {numTiles : Nat}
 variable {TileA TileM TileC : Fin numTiles → Comp}
 
-/-- **Multi-tile stacked skew fleet (`tileFleetStack`).**
-Each tile `i : Fin numTiles` stacks an upper speculative transaction bridge `U i` over a lower stitched/native machine
-bridge `L i`. Because `stackToParallelLeg` and `parallelToStackLeg` are mutually inverse, opposite layers may lead on
-different tiles at the same instant (e.g. Frontier committing block `N` on tile `i` while Wavefront leads in block `N + 1`
-on tile `j`). -/
+/-- Stack each tile's bridges, using its own tests for entry and observation.
+    This product places no timing constraints on sibling tiles. -/
 def tileFleetStack (U : ∀ i, Skew (TileA i) (TileM i)) (L : ∀ i, Skew (TileM i) (TileC i))
     (tr to : ∀ i, Test (TileM i)) :
     Skew (parallelComp TileA) (parallelComp TileC) :=
   parallelSkew fun i => Skew.compose (U i) (L i) (tr i) (to i)
 
+/-- The two state round trips. See `tileFleet_transport` for runs and tests. -/
 theorem tileFleet_commutes_with_compose
     (U : ∀ i, Skew (TileA i) (TileM i)) (L : ∀ i, Skew (TileM i) (TileC i))
     (x : (Skew.both (parallelSkew U) (parallelSkew L)).State)
@@ -173,6 +171,63 @@ theorem tileFleet_commutes_with_compose
     (parallelToStackLeg U L).at_ ((stackToParallelLeg U L).at_ x) = x ∧
     (stackToParallelLeg U L).at_ ((parallelToStackLeg U L).at_ y) = y :=
   ⟨stackToParallel_left_inv U L x, stackToParallel_right_inv U L y⟩
+
+/-- Run transport is inverse in both directions. With pointwise tests it also
+    preserves which bridge states can be used for entry and observation. -/
+theorem tileFleet_transport
+    (U : ∀ i, Skew (TileA i) (TileM i)) (L : ∀ i, Skew (TileM i) (TileC i))
+    (tr to : ∀ i, Test (TileM i)) :
+    let S := Skew.compose (parallelSkew U) (parallelSkew L)
+      (pointwiseTest TileM tr) (pointwiseTest TileM to)
+    let F := tileFleetStack U L tr to
+    let a := stackToParallelLeg U L
+    let b := parallelToStackLeg U L
+    (∀ {x y} (f : S.B.Run x y), b.run (a.run f) = f) ∧
+    (∀ {x y} (g : F.B.Run x y), a.run (b.run g) = g) ∧
+    (∀ r, ∃ q, a.at_ (S.realizeAt r) = F.realizeAt q) ∧
+    (∀ q, ∃ r, b.at_ (F.realizeAt q) = S.realizeAt r) ∧
+    (∀ o, ∃ p, a.at_ (S.observeAt o) = F.observeAt p) ∧
+    (∀ p, ∃ o, b.at_ (F.observeAt p) = S.observeAt o) := by
+  intro S F a b
+  refine ⟨fun {_ _} _ => rfl, fun {_ _} _ => rfl, ?_, ?_, ?_, ?_⟩
+  · rintro ⟨l, u, d, hd⟩
+    exact ⟨fun i => ⟨l i, u i, d i, hd i⟩, rfl⟩
+  · intro q
+    exact ⟨⟨fun i => (q i).1, fun i => (q i).2.1, fun i => (q i).2.2.1,
+      fun i => (q i).2.2.2⟩, rfl⟩
+  · rintro ⟨l, u, d, hd⟩
+    exact ⟨fun i => ⟨l i, u i, d i, hd i⟩, rfl⟩
+  · intro p
+    exact ⟨⟨fun i => (p i).1, fun i => (p i).2.1, fun i => (p i).2.2.1,
+      fun i => (p i).2.2.2⟩, rfl⟩
+
+open Trjitt.SkewSpan.Branch in
+/-- Two components go from the same question to the same endpoint with
+    different answers. The round trip retains the two nonempty traces. -/
+theorem tileFleet_two_answers :
+    let B : Fin 2 → Comp := fun _ => Branch.comp
+    let U : ∀ i, Skew (B i) (B i) := fun _ => Branch.self
+    let F := tileFleetStack U U (fun _ => Silent) (fun _ => Silent)
+    let a := stackToParallelLeg U U
+    let b := parallelToStackLeg U U
+    ∃ (r : F.RealizePt) (o : F.ObservePt) (g : F.B.Run (F.realizeAt r) (F.observeAt o)),
+      said.of ((a.run (b.run g)) 0).u = [0] ∧ said.of ((a.run (b.run g)) 1).u = [1] := by
+  intro B U F a b
+  let r : F.RealizePt := fun _ => ⟨St.ask, St.ask, comp.stay St.ask, rfl⟩
+  let o : F.ObservePt := fun _ => ⟨St.end_, St.end_, comp.stay St.end_, rfl⟩
+  let f : Fin 2 → comp.Run St.ask St.end_ := fun i =>
+    if i = 0 then ⟨[0], .all0⟩ else ⟨[1], .all1⟩
+  let g : F.B.Run (F.realizeAt r) (F.observeAt o) := fun i =>
+    ⟨f i, f i, f i, (comp.stay_seq (f i)).trans (comp.seq_stay (f i)).symm,
+      (comp.stay_seq (f i)).trans (comp.seq_stay (f i)).symm⟩
+  have h : a.run (b.run g) = g :=
+    (tileFleet_transport U U (fun _ => Silent) (fun _ => Silent)).2.1 g
+  refine ⟨r, o, g, ?_⟩
+  rw [h]
+  exact ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms tileFleet_transport
+#trjitt_verify_axioms tileFleet_two_answers
 
 /-- **Single-tile Frontier barrier flush (`fleetSelectiveFlush_sound`).**
 When the Frontier needs the speculative result executing on tile `commitTile : Fin numTiles`, flushing with selector

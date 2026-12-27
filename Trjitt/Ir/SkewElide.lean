@@ -3414,13 +3414,13 @@ private theorem drain_pending_fast (ir : PackedIrProg) (plan : ElidePlan) :
     rw [hi1]; dsimp only [Option.bind]
     exact drain_pending_fast ir plan r (el + 1) _ nextVm sv hh rfl
 
-/-- Bounded-slack observability of `elideFastSkew` (`K₁ = 16` ticks to flush any in-flight `.leaImm64`). -/
-theorem elideFast_observesWithin (ir : PackedIrProg) (plan : ElidePlan)
+/-- Any fast prefix from entry can complete an in-flight macro and reach
+    an observation point within 16 additional ticks. -/
+theorem elideFast_observes_16 (ir : PackedIrProg) (plan : ElidePlan)
     (hchk : checkElide ir plan = true) (sys : SyscallHandler) :
-    (elideFastSkew ir plan hchk sys).ObservesWithin
-      (fun _ => True) (fun r => (steps (elideFastStep ir plan)).of r) := by
+    (elideFastSkew ir plan hchk sys).Observes
+      (fun r => (steps (elideFastStep ir plan)).of r ≤ 16) := by
   let F := elideFastSkew ir plan hchk sys
-  refine ⟨16, ?_⟩
   intro r z f
   have hf2 : iter (elideFastStep ir plan) f.1 (elideInit ir r) = some z := f.2
   obtain ⟨hiterA, hrelZ⟩ := iter_elideFastStep_sim sys hchk f.1 (elideInit_inv ir plan r hchk) hf2
@@ -3428,7 +3428,7 @@ theorem elideFast_observesWithin (ir : PackedIrProg) (plan : ElidePlan)
   | none =>
     let o : F.ObservePt := ⟨z, hp, hrelZ.2⟩
     let g : F.B.Run (F.realizeAt r) (F.observeAt o) := ⟨(⟨f.1, hiterA⟩, f), rfl⟩
-    exact ⟨o, g, (elideFastComp ir plan).stay z, ⟨trivial, Nat.zero_le 16⟩, rfl⟩
+    exact ⟨o, g, (elideFastComp ir plan).stay z, Nat.zero_le 16, rfl⟩
   | some p =>
     obtain ⟨hhZ, _, hrem15, _, _⟩ := hrelZ.2.pendSpec p hp
     let z' : ElideState := { z with vm := p.nextVm, pending := none }
@@ -3441,7 +3441,13 @@ theorem elideFast_observesWithin (ir : PackedIrProg) (plan : ElidePlan)
     let o : F.ObservePt := ⟨z', rfl, hrelZ'.2⟩
     let g : F.B.Run (F.realizeAt r) (F.observeAt o) :=
       ⟨(⟨f.1 + (p.rem + 1), hiterA'⟩, ⟨f.1 + (p.rem + 1), hfk⟩), rfl⟩
-    exact ⟨o, g, k, ⟨trivial, by show p.rem + 1 ≤ 16; omega⟩, rfl⟩
+    exact ⟨o, g, k, by show p.rem + 1 ≤ 16; omega, rfl⟩
+
+theorem elideFast_observesWithin (ir : PackedIrProg) (plan : ElidePlan)
+    (hchk : checkElide ir plan = true) (sys : SyscallHandler) :
+    (elideFastSkew ir plan hchk sys).ObservesWithin
+      (fun _ => True) (fun r => (steps (elideFastStep ir plan)).of r) :=
+  ⟨16, (elideFast_observes_16 ir plan hchk sys).mono fun _ h => ⟨trivial, h⟩⟩
 
 /-- Bounded-slack observability of `deoptBaseSkew` (`K₂ = 0` ticks). -/
 theorem deoptBase_observesWithin (ir : PackedIrProg) (sys : SyscallHandler) :
@@ -4228,7 +4234,8 @@ theorem skewElide_target_sound {Arch MState : Type}
       exact Or.inr ⟨hc, hcu⟩
   · exact Or.inr htrunc
 
-/-- **Explicit x86-64 (`X64Safe.target`) Instantiation of `skewElide_target_sound` (`skewElide_x64_sound`).** -/
+/-- x86-64 exit agreement for the reindexed program, with the positive-CU
+    exception of `skewElide_target_sound`. This gives no native access trace. -/
 theorem skewElide_x64_sound
     (s : X64AdequacyBundle.Site) (ir : PackedIrProg) (hir : TargetIrWf ir)
     (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
@@ -4259,7 +4266,8 @@ theorem skewElide_x64_sound
     (code = .outOfCompute ∧ ¬ vmFinal.cu ≤ 0) :=
   skewElide_target_sound (vt := X64Safe.target) s ir hir sys hsys host hfit he habi hrun
 
-/-- **Explicit ARM64 (`Arm64Safe.target`) Instantiation of `skewElide_target_sound` (`skewElide_arm64_sound`).** -/
+/-- ARM64 exit agreement for the reindexed program, with the positive-CU
+    exception of `skewElide_target_sound`. This gives no native access trace. -/
 theorem skewElide_arm64_sound
     (s : Arm64AdequacyBundle.Arm64Site) (ir : PackedIrProg) (hir : TargetIrWf ir)
     (sys : SyscallHandler) (hsys : TargetSyscallWf sys)
@@ -4470,6 +4478,29 @@ theorem witness_skewElide_sound :
            (elideRunFuel_eq_packedRunFuel witnessProg (checkedElide witnessProg)
              defaultSyscallHandler 20 witnessVmGap).symm,
            rfl, rfl⟩⟩
+
+/-- A two-tick address computation. The first tick leaves work pending,
+    and the observation extension finishes it with one more tick. -/
+private def pendingProg : PackedIrProg :=
+  { witnessProg with
+    numSlots := 3
+    leaders := (BitSet.empty 3).set 0
+    slots := packWitnessSlots [.macroOp .leaImm64 2 2 2 0 1 0 0 7 0, .empty, .exit]
+    rawText := zeroByteArray 24 }
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 2000000 in
+theorem pending_flush :
+    let plan := planElideOf pendingProg
+    checkElide pendingProg plan = true ∧
+    ∃ s t, elideFastStep pendingProg plan (elideInit pendingProg witnessVmHot) = some s ∧
+      s.pending.isSome = true ∧ iter (elideFastStep pendingProg plan) 1 s = some t ∧
+      t.pending = none ∧ t.vm.pc = 2 ∧ t.vm.getReg 0 = 7 ∧ t.vm.cu = 98 := by
+  dsimp only
+  exact ⟨rfl, _, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+#trjitt_verify_axioms elideFast_observes_16
+#trjitt_verify_axioms pending_flush
 
 /-! ## 8. Axiom-Purity Gates (`[propext, Classical.choice, Quot.sound]` Only) -/
 

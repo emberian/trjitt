@@ -12,9 +12,10 @@ since entries may overlap. Everything else falls through into the helper.
 
 `fastPath` runs it for every table. A hit names an entry that holds the access, and for a store one
 that is writable and not copy-on-write. Whatever the search reads it ends inside the table, so a hit is
-sound even for an arbitrary guess. On a sorted table it ends at the last entry that starts at or below the
-address, as the search of the helper does. `fastPath` claims no completeness, because the helper behind it
-is complete.
+sound even for an arbitrary guess. Starting with the entire nonempty sorted table, the search selects
+the last start at or below the address, or index zero if all starts exceed it. A partial interval
+needs both bounds in `search` for that conclusion. The range check still decides whether the entry
+covers the access. `fastPath` claims no completeness.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -327,13 +328,14 @@ theorem rangeCheck (base : BitVec 64) (i d1 d2 : Nat) (rn : BitVec 5) (hrn : rn 
     congr 1
     exact propext ⟨fun h3 => ⟨h1, h2, h3⟩, fun h => h.2.2⟩
 
-/-- **The binary search ends inside the table**, whatever it reads, and on a sorted table at the last entry that starts at or below the
-    address. -/
-theorem search (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
+/-- Even for arbitrary reads, the machine selects an index inside the initial nonempty
+    interval. With sorted keys in memory, the global `EndsAt` conclusion also needs a valid
+    left candidate (or index zero) and every discarded suffix start above the query. -/
+theorem search_interval (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
     ∀ (size lo : Nat) (u : ArmState), r .PC u = wordAddr base i → r .ERR u = .None →
       HasWords base i u searchLoop → 1 ≤ size → lo + size ≤ N →
       r (.GPR xCallDepth) u = BitVec.ofNat 64 lo → r (.GPR xFrameTop) u = BitVec.ofNat 64 size →
-      ∃ t k, Cur base fastMask u (i + 10) t ∧ k < N ∧ r (.GPR xCallDepth) t = BitVec.ofNat 64 k ∧
+      ∃ t k, Cur base fastMask u (i + 10) t ∧ lo ≤ k ∧ k < lo + size ∧ r (.GPR xCallDepth) t = BitVec.ofNat 64 k ∧
         r (.GPR xTmp3) t = r (.GPR xTmp3) u ∧ r (.GPR xTmp1) t = r (.GPR xTmp1) u ∧
         ∀ key, Keys u (r (.GPR xTmp3) u) N key → (lo = 0 ∨ (key lo).toNat ≤ (r (.GPR xTmp1) u).toNat) →
           (∀ j, lo + size ≤ j → j < N → (r (.GPR xTmp1) u).toNat < (key j).toNat) → EndsAt key N (r (.GPR xTmp1) u) k := by
@@ -355,7 +357,7 @@ theorem search (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
     by_cases hs : size ≤ 1
     · obtain ⟨s2, c2, g2, _⟩ := c1.step (j := i + 10) j1 ⟨c1.pc, c1.fetch (hw 1 (by decide))⟩ (fun u hu => by
         rw [hu, z1, decide_eq_true hs, ite_eq_left rfl]; exact branch19 base (i + 1) 9 (by decide))
-      exact ⟨s2, lo, c2.widen (by decide), by omega, (c2.frame.gpr _ (by decide)).trans hlo,
+      exact ⟨s2, lo, c2.widen (by decide), Nat.le_refl _, by omega, (c2.frame.gpr _ (by decide)).trans hlo,
         c2.frame.gpr _ (by decide), c2.frame.gpr _ (by decide),
         fun key _ e1 e2 => ⟨by omega, e1, fun j h3 h4 => e2 j (by omega) h4⟩⟩
     obtain ⟨s2, c2, g2, _⟩ := c1.step (j := i + 2) j1 ⟨c1.pc, c1.fetch (hw 1 (by decide))⟩ (fun u hu => by
@@ -411,25 +413,42 @@ theorem search (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
         have h := Arm64CoreSpecs.wordAddr_add_imm26 base (i + 9) i (by omega) (by omega)
         rwa [show ((i : Nat) : Int) - ((i + 9 : Nat) : Int) = -9 by omega] at h)
     have c10' : Cur base fastMask u i s10 := c10.widen (by decide)
-    have next : ∃ lo', lo' + (size - size / 2) ≤ N ∧ r (.GPR xCallDepth) s10 = BitVec.ofNat 64 lo' ∧
+    have next : ∃ lo', lo ≤ lo' ∧ lo' ≤ lo + size / 2 ∧ r (.GPR xCallDepth) s10 = BitVec.ofNat 64 lo' ∧
         ∀ key, Keys u (r (.GPR xTmp3) u) N key →
           (if (key (lo + size / 2)).toNat ≤ (r (.GPR xTmp1) u).toNat then lo + size / 2 else lo) = lo' := by
       rw [g10.gpr _ (by decide), e9]
       cases hc : ConditionHolds Cond.cs s8
-      · exact ⟨lo, by omega, rfl, fun key hk => ite_eq_right (of_decide_eq_false ((z8 key hk).symm.trans hc))⟩
-      · exact ⟨lo + size / 2, by omega, rfl, fun key hk => ite_eq_left (of_decide_eq_true ((z8 key hk).symm.trans hc))⟩
-    obtain ⟨lo', hle', hlo', hkey⟩ := next
+      · exact ⟨lo, by omega, by omega, rfl, fun key hk => ite_eq_right (of_decide_eq_false ((z8 key hk).symm.trans hc))⟩
+      · exact ⟨lo + size / 2, by omega, by omega, rfl, fun key hk => ite_eq_left (of_decide_eq_true ((z8 key hk).symm.trans hc))⟩
+    obtain ⟨lo', left, right, hlo', hkey⟩ := next
     have a10 : r (.GPR xTmp1) s10 = r (.GPR xTmp1) u := c10.frame.gpr _ (by decide)
     have b10 : r (.GPR xTmp3) s10 = r (.GPR xTmp3) u := c10.frame.gpr _ (by decide)
-    obtain ⟨t, k, ct, hk, h19, h15, h13, hend⟩ := ih (size - size / 2) (by omega) lo' s10 c10.pc c10.frame.err (hw.keep c10)
-      (by omega) hle' hlo' (by
+    obtain ⟨t, k, ct, kl, kr, h19, h15, h13, hend⟩ := ih (size - size / 2) (by omega) lo' s10 c10.pc c10.frame.err (hw.keep c10)
+      (by omega) (by omega) hlo' (by
         rw [g10.gpr _ (by decide), g9.gpr _ (by decide), g8.gpr _ (by decide), g7.gpr _ (by decide), g6.gpr _ (by decide)]
         exact rest)
-    refine ⟨t, k, c10'.then ct, hk, h19, h15.trans b10, h13.trans a10, fun key hk e1 e2 => ?_⟩
+    refine ⟨t, k, c10'.then ct, by omega, by omega, h19, h15.trans b10, h13.trans a10, fun key hk e1 e2 => ?_⟩
     obtain ⟨-, n2, n3⟩ := halve hk.mono (by omega) hle e1 e2
     rw [hkey key hk] at n2 n3
     rw [a10, b10] at hend
     exact hend key (hk.keep c10.frame.mem_eq_of_pure) n2 n3
+
+/-- The returned index is in the table regardless of the keys. For `EndsAt`, supply
+    `Keys`, either `lo = 0` or a start at `lo` no greater than the query, and strict
+    exclusion of every index from `lo + size` to `N - 1`. For the full table the bounds
+    are automatic. If the query precedes every key, `EndsAt` selects index zero. -/
+theorem search (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
+    ∀ (size lo : Nat) (u : ArmState), r .PC u = wordAddr base i → r .ERR u = .None →
+      HasWords base i u searchLoop → 1 ≤ size → lo + size ≤ N →
+      r (.GPR xCallDepth) u = BitVec.ofNat 64 lo → r (.GPR xFrameTop) u = BitVec.ofNat 64 size →
+      ∃ t k, Cur base fastMask u (i + 10) t ∧ k < N ∧ r (.GPR xCallDepth) t = BitVec.ofNat 64 k ∧
+        r (.GPR xTmp3) t = r (.GPR xTmp3) u ∧ r (.GPR xTmp1) t = r (.GPR xTmp1) u ∧
+        ∀ key, Keys u (r (.GPR xTmp3) u) N key → (lo = 0 ∨ (key lo).toNat ≤ (r (.GPR xTmp1) u).toNat) →
+          (∀ j, lo + size ≤ j → j < N → (r (.GPR xTmp1) u).toNat < (key j).toNat) → EndsAt key N (r (.GPR xTmp1) u) k := by
+  intro size lo u pc err words pos fits low len
+  obtain ⟨t, k, run, _, upper, idx, tab, query, ends⟩ :=
+    search_interval base i N hN size lo u pc err words pos fits low len
+  exact ⟨t, k, run, Nat.lt_of_lt_of_le upper fits, idx, tab, query, ends⟩
 
 /-! ## The fast path -/
 
@@ -1590,6 +1609,7 @@ theorem rotate_guess_mru (old : BitVec 32) :
 #trjitt_verify_axioms rotate_guess_mru
 #trjitt_verify_axioms lookWords_emitted
 #trjitt_verify_axioms rangeCheck
+#trjitt_verify_axioms search_interval
 #trjitt_verify_axioms search
 #trjitt_verify_axioms atTake
 #trjitt_verify_axioms atHit

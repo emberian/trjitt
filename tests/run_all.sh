@@ -240,6 +240,7 @@ only "$oleans" "$nooleans" l SlotSpecFastIntrinsics
 only "[ -f \"\${TEST_RACE:-}/meteora_dlmm.so\" ] && $oleans" "needs TEST_RACE, or $nooleans" l X64FundedDivModRemShift "${TEST_RACE:-}"
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainnet/raydium_cpmm.so
 only "$oleans && [ $OS = Linux ]" "needs Linux, with the compiled Lean library" add Arm64FundedIntrinsics "" bash tests/run-arm64-funded.sh
+only "$oleans" "$nooleans" add Arm64SearchInterval "" "${LEANC[@]}" tests/Arm64SearchInterval.lean
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode

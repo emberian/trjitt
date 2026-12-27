@@ -45,15 +45,50 @@ open Trjitt.SvmSyscalls
 
 /-! ## 1. Recognition Soundness & Call-Site Lowering -/
 
-/-- Every static guarantee extracted from `callKeyAt ir blockStart pc tgt = some k`. -/
+/-- What the recognizer of the multiply has checked. -/
+theorem multi3KeyAt_sound {ir : PackedIrProg} {blockStart pc : Nat} {tgt : UInt32} {k : StubKey} (h : multi3KeyAt ir blockStart pc tgt = some k) :
+    ∃ q off, k = .multi3 tgt q off ∧ off ≤ 510 ∧ X64FundedMulti3.packedCert ir tgt.toNat q = true ∧ multi3Cfg ir.version ir.cfg = true ∧
+      (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false ∧ frameEntry (ir.getSlot tgt.toNat) = true := by
+  unfold multi3KeyAt at h
+  split at h
+  case isFalse => cases h
+  rename_i hc
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hc
+  split at h
+  · cases h
+  rename_i q _
+  split at h
+  case isFalse => cases h
+  rename_i cert
+  split at h
+  · cases h
+    exact ⟨q, 0, rfl, by decide, cert, hc.1.1, hc.1.2, hc.2⟩
+  split at h
+  · rename_i o _
+    obtain ⟨off, ho, rfl⟩ := Option.map_eq_some_iff.mp h
+    unfold frameWord at ho
+    dsimp only at ho
+    split at ho
+    · rename_i hb
+      cases ho
+      exact ⟨q, _, rfl, hb.2.2, cert, hc.1.1, hc.1.2, hc.2⟩
+    · cases ho
+  · cases h
+
+theorem multi3KeyAt_ne_mem (ir : PackedIrProg) (blockStart pc : Nat) (tgt : UInt32) (k : X64MemCall.Key) : multi3KeyAt ir blockStart pc tgt ≠ some (.mem k) := by
+  intro h
+  obtain ⟨_, _, e, -⟩ := multi3KeyAt_sound h
+  cases e
+
+/-- Every static guarantee extracted from `callKeyAt ir blockStart pc tgt = some (.mem k)`. -/
 theorem callKeyAt_sound {ir : PackedIrProg} {blockStart pc : Nat} {tgt : UInt32}
-    {k : X64MemCall.Key} (h : callKeyAt ir blockStart pc tgt = some k) :
+    {k : X64MemCall.Key} (h : callKeyAt ir blockStart pc tgt = some (.mem k)) :
     k.callee = tgt ∧ X64MemCall.shapeAt ir tgt.toNat = some k.kind ∧
       ir.version.manualStackFrameBump = false ∧ ir.cfg.enableStackFrameGaps = false ∧
       ir.cfg.stackFrameSize = 4096 ∧ 1 ≤ ir.cfg.maxCallDepth ∧ ir.cfg.maxCallDepth ≤ 128 := by
   unfold callKeyAt at h
   cases hca : X64MemCall.callAt ir blockStart pc with
-  | none => rw [hca] at h; cases h
+  | none => rw [hca] at h; exact absurd h (multi3KeyAt_ne_mem _ _ _ _ _)
   | some k' =>
     rw [hca] at h
     dsimp only at h
@@ -61,6 +96,7 @@ theorem callKeyAt_sound {ir : PackedIrProg} {blockStart pc : Nat} {tgt : UInt32}
     · have hb : (k'.callee == tgt) = true := beq_iff_eq.mpr hcal
       rw [ite_eq_left hb] at h
       injection h with hk
+      injection hk with hk
       subst hk
       unfold X64MemCall.callAt at hca
       cases hka : X64MemCall.kindAt ir pc with
@@ -106,6 +142,18 @@ theorem callKeyAt_sound {ir : PackedIrProg} {blockStart pc : Nat} {tgt : UInt32}
     · have hb : (k'.callee == tgt) = false := beq_false_of_ne hcal
       rw [ite_eq_right (by rw [hb]; decide)] at h
       cases h
+
+/-- Every static guarantee of a multiply key. -/
+theorem callKeyAt_multi3 {ir : PackedIrProg} {blockStart pc : Nat} {tgt f : UInt32} {q : X64FundedMulti3.Shape} {off : Nat}
+    (h : callKeyAt ir blockStart pc tgt = some (.multi3 f q off)) :
+    f = tgt ∧ off ≤ 510 ∧ X64FundedMulti3.packedCert ir tgt.toNat q = true ∧ multi3Cfg ir.version ir.cfg = true ∧
+      (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false ∧ frameEntry (ir.getSlot tgt.toNat) = true := by
+  unfold callKeyAt at h
+  split at h
+  · split at h <;> cases h
+  · obtain ⟨_, _, e, h1, h2, h3, h4⟩ := multi3KeyAt_sound h
+    cases e
+    exact ⟨rfl, h1, h2, h3, h4⟩
 
 /-- Any recognized memory wrapper target is in bounds and non-empty. -/
 theorem shapeAt_valid {ir : PackedIrProg} {t : Nat} {kd : X64MemCall.Kind}
@@ -493,7 +541,7 @@ private theorem gpath_split_one {ir : PackedIrProg} {sys : SyscallHandler} {n : 
 
 /-- Execute the call site's trailing `LDP x30, xzr, [SP], #16` after an answered wrapper call,
     restoring `SP` and `x30` and advancing `PC` to `i + depthWords cfg + 3`. -/
-private theorem memCall_pop_ret {base fb : BitVec 64} {env : HostEnv} {bBl cb : CodeBuf}
+theorem memCall_pop_ret {base fb : BitVec 64} {env : HostEnv} {bBl cb : CodeBuf}
     {offs : Array UInt32} {q : Nat} {s u t : ArmState}
     (hwBl : CodeBufFixupsWf bBl)
     (hszBl : bBl.bytes.size = 4 * q)
@@ -540,66 +588,63 @@ private theorem memCall_pop_ret {base fb : BitVec 64} {env : HostEnv} {bBl cb : 
     have hge : a.toNat ≥ (r (.GPR 31#5) s - 16#64).toNat + 16 := by omega
     simp only [hnlt, ge_iff_le, hge, ↓reduceIte]
 
-/-! ## 4. Linked Slot Theorem -/
+/-! ## 4. A site and its shared routine -/
 
-/-- **A specialized memory-wrapper `.callImm` slot in the relocated image.**
-    Either (1) the shared routine answers the wrapper directly and returns behind the call site's
-    trailing `LDP x30, xzr, [SP], #16`, matching the multi-step guest wrapper execution;
-    (2) the shared routine refuses and runs the 7-word refusal tail to `calleeBlk`, entering
-    `called ir st tgt.toNat`; or (3) the per-site depth guard traps to `depthStub` with
-    `callDepthExceeded`. -/
-theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
+/-- The words in front of the refusal tail are in the image if the tail is. -/
+theorem body_of_stub {bBody cb : CodeBuf} {offs : Array UInt32} {calleeBlk : UInt32} (R : relocOk cb offs = true)
+    (x0 : CodeBufExtends (emitMemCallRefuseTail bBody calleeBlk) cb) : CodeBufExtends bBody cb := by
+  unfold emitMemCallRefuseTail at x0
+  dsimp only at x0
+  have x6 := (fixup_ext (op := encodeB 0#26) (tgt := calleeBlk) (kind := fixupB26) R x0
+    (by rw [emitBToTarget_size]; omega)).trans x0
+  have x5 := (CodeBufExtends.emitArm64Word _ _).trans x6
+  have x4 := (CodeBufExtends.emitArm64Word _ _).trans x5
+  have x3 := (CodeBufExtends.emitArm64Word _ _).trans x4
+  have x2 := (CodeBufExtends.emitArm64Word _ _).trans x3
+  have x1 := (CodeBufExtends.emitArm64Word _ _).trans x2
+  exact (CodeBufExtends.emitArm64Word _ _).trans x1
+
+/-- The buffer of a site up to its `BL`. -/
+abbrev siteBl (b : CodeBuf) (cfg : AgaveConfig) (depthStub stubId : UInt32) : CodeBuf :=
+  emitBlToTarget
+    ((emitCallDepthCheckToBuf b cfg depthStub).emitArm64Word
+      (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))) stubId
+
+/-- **On entry to a shared routine at word `jStub`**, called from the site at word `i` in state `s`: the link register is saved under the
+    stack pointer, and of the other registers only `x14` has changed. -/
+structure AtStub (base : BitVec 64) (im : ByteArray) (i jStub : Nat) (cfg : AgaveConfig) (s u : ArmState) : Prop where
+  run : ∃ k, StepN arm64HostMachine k s u
+  err : r .ERR u = .None
+  at' : AtWord base im jStub u
+  sp  : r (.GPR 31#5) u = r (.GPR 31#5) s - 16#64
+  lr  : r (.GPR 30#5) u = wordAddr base (i + depthWords cfg + 2)
+  reg : ∀ rn, rn ≠ 30#5 → rn ≠ 31#5 → rn ≠ xTmp2 → r (.GPR rn) u = r (.GPR rn) s
+  mem : u.mem = Memory.write_bytes 16 (r (.GPR 31#5) s - 16#64) ((0#64 ++ r (.GPR 30#5) s).cast (by decide)) s.mem
+
+/-- **The site**: the guest's call is too deep and the host is at the depth stub, or both have called. -/
+theorem stub_site {ir : PackedIrProg} {arena : NativeArena}
     {env : HostEnv} {sys : SyscallHandler} {fixed : Bool}
-    (H : HostCallContract ir.version env sys)
     {base fb : BitVec 64} {ret : Stk} {st : PackedIrState} {s : ArmState}
-    {b bStub cb : CodeBuf} {offs : Array UInt32}
-    {i jStub : Nat} {tgt depthStub stubId calleeBlk : UInt32} {k : X64MemCall.Key}
+    {b cb : CodeBuf} {offs : Array UInt32}
+    {i jStub : Nat} {tgt depthStub stubId : UInt32}
     (R : relocOk cb offs = true)
-    (hkey : k.callee = tgt)
-    (hsh : X64MemCall.shapeAt ir tgt.toNat = some k.kind)
-    (hbum : ir.version.manualStackFrameBump = false)
-    (hgap : ir.cfg.enableStackFrameGaps = false)
-    (hfs : ir.cfg.stackFrameSize = 4096)
+    (hvalid : (decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) = false)
     (hop : ir.getSlot st.vm.pc = .callImm tgt)
     (hmax : ir.cfg.maxCallDepth < 2 ^ 64)
-    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
     (hcold : st.coldMidBlock = false) (hrel : Boundary s st 1)
     (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
     (ext : CodeBufExtends (memCallSiteBuf b ir.cfg depthStub stubId) cb)
     (hat : AtWord base (applyArm64Fixups cb offs) i s)
-    (wStub : CodeBufFixupsWf bStub) (pStub : bStub.bytes.size = 4 * jStub)
     (oStub : wordOf offs stubId = jStub)
-    (xStub : CodeBufExtends (emitArm64MemCallStub bStub calleeBlk k) cb)
-    (I : MemInv ir.version arena env fixed true fb ret st s)
-    (ho : ret.out st.vm.frames.size = false)
-    (deep : env.stack.base.toNat + 192 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
-    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + depthWords ir.cfg + 2)) :
-    (∃ (n' steps : Nat) (st1 stF : PackedIrState) (t : ArmState),
-        Took ir sys 1 st st1 ∧
-        GPath ir sys n' st1 stF ∧
-        StepN arm64HostMachine steps s t ∧
-        HostSide.of stF.vm = HostSide.of st.vm ∧
-        ExtMemLayoutEq st.vm.mem stF.vm.mem ∧
-        stF.vm.pc = st.vm.pc + 1 ∧
-        stF.vm.frames = st.vm.frames ∧
-        stF.vm.regs.size = st.vm.regs.size ∧
-        stF.coldMidBlock = false ∧
-        Boundary t stF 0 ∧
-        AtWord base (applyArm64Fixups cb offs) (i + depthWords ir.cfg + 3) t ∧
-        MemInv ir.version arena env fixed true fb ret stF t ∧
-        ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
-          x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x) ∨
-    (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧
-      ∃ steps t, StepN arm64HostMachine steps s t ∧
-        Boundary t (called ir st tgt.toNat) 0 ∧
-        AtWord base (applyArm64Fixups cb offs) (wordOf offs calleeBlk) t ∧
-        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧
-        ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
+    (I : MemInv ir.version arena env fixed true fb ret st s) :
     TrapStep base (applyArm64Fixups cb offs) ir sys st s .callDepthExceeded
-      { st.vm with cu := st.vm.cu - 1 } 0 (wordOf offs depthStub) := by
-  have _ := hkey
+      { st.vm with cu := st.vm.cu - 1 } 0 (wordOf offs depthStub) ∨
+    (st.vm.frames.size + 1 < ir.cfg.maxCallDepth ∧ stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧
+      CodeBufFixupsWf (siteBl b ir.cfg depthStub stubId) ∧
+      (siteBl b ir.cfg depthStub stubId).bytes.size = 4 * (i + depthWords ir.cfg + 2) ∧
+      ∃ u, AtStub base (applyArm64Fixups cb offs) i jStub ir.cfg s u) := by
   have here : Here base (applyArm64Fixups cb offs) b i s := ⟨hrel.1, hw, hsz, hat⟩
-  have hvalid := shapeAt_valid hsh
   have hg := guest_call (sys := sys) hop hvalid hcu hpc hcold
   have hroom := I.room
   have hf := fb.isLt
@@ -625,8 +670,8 @@ theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
     obtain ⟨m, hk, steps, t, hr, hf', ha⟩ :=
       (depth_host (d := st.vm.frames.size) (by omega) hmax hdep here eDepth Ld).1
         (maxDepth_le.mpr hdeep)
-    refine .inr (.inr ⟨hg, steps, t, hr, boundary_of_frame hrel hf' rfl hk.1 (fun j => ?_), ha,
-      quietFrame hf' hk.2.2 rfl⟩)
+    refine .inl ⟨hg, steps, t, hr, boundary_of_frame hrel hf' rfl hk.1 (fun j => ?_), ha,
+      quietFrame hf' hk.2.2 rfl⟩
     rw [hf'.gpr (sbpfGpr j.val) (hk.2.1 j.val j.isLt trivial), hrel.2.2 j]; rfl
   rw [ite_eq_right hdeep] at hg
   have hdepth : st.vm.frames.size + 1 < ir.cfg.maxCallDepth := by omega
@@ -676,19 +721,132 @@ theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
       ((0#64 ++ r (.GPR 30#5) s).cast (by decide)) s.mem := by
     rw [f3.mem_eq_of_pure, m2, Memory.write_mem_bytes_eq_mem_write_bytes, sp1,
       r1' 30#5 (by decide), h1.frame.mem_eq_of_pure]
+  have hwBl : CodeBufFixupsWf
+      (emitBlToTarget
+        ((emitCallDepthCheckToBuf b ir.cfg depthStub).emitArm64Word
+          (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2))))
+        stubId) :=
+    h2.wf.emitFixupWord (encodeBl 0#26) stubId fixupBl26 (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_add_right _ _) hleBl) (relocOk_small R))
+  have hszBl : (emitBlToTarget
+      ((emitCallDepthCheckToBuf b ir.cfg depthStub).emitArm64Word
+        (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2))))
+      stubId).bytes.size = 4 * (i + depthWords ir.cfg + 2) := by
+    have hp : ((emitCallDepthCheckToBuf b ir.cfg depthStub).emitArm64Word
+        (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))).bytes.size = 4 * (i + depthWords ir.cfg + 1) := h2.pos
+    rw [emitBlToTarget_size, hp]; omega
+  exact .inr ⟨hdepth, hg, hwBl, hszBl, u, ⟨_, runToU⟩, f3.err, hatU, spU, lrU, regU, memU⟩
+
+/-- **A refusal**: the tail finishes the push and the host is at the callee, with the guest behind its call. -/
+theorem stub_refused {ir : PackedIrProg} {arena : NativeArena} {env : HostEnv} {fixed : Bool}
+    {base fb : BitVec 64} {ret : Stk} {st : PackedIrState} {s u t : ArmState} {bBody cb : CodeBuf} {offs : Array UInt32}
+    {i jStub jOut : Nat} {tgt calleeBlk : UInt32} (R : relocOk cb offs = true)
+    (hbum : ir.version.manualStackFrameBump = false) (hgap : ir.cfg.enableStackFrameGaps = false) (hfs : ir.cfg.stackFrameSize = 4096)
+    (hsize : 11 ≤ st.vm.regs.size) (hrel : Boundary s st 1) (hdepth : st.vm.frames.size + 1 < ir.cfg.maxCallDepth)
+    (I : MemInv ir.version arena env fixed true fb ret st s) (ho : ret.out st.vm.frames.size = false)
+    (deep : env.stack.base.toNat + 192 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + depthWords ir.cfg + 2))
+    (U : AtStub base (applyArm64Fixups cb offs) i jStub ir.cfg s u)
+    (wBody : CodeBufFixupsWf bBody) (pBody : bBody.bytes.size = 4 * jOut)
+    (xTail : CodeBufExtends (emitMemCallRefuseTail bBody calleeBlk) cb)
+    (atOut : AtWord base (applyArm64Fixups cb offs) jOut t) (errT : r .ERR t = .None) (memT : t.mem = u.mem)
+    (gprT : ∀ rn, rn ∉ ([13#5, 14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) → r (.GPR rn) t = r (.GPR rn) u) :
+    ∃ k t', StepN arm64HostMachine k t t' ∧ Boundary t' (called ir st tgt.toNat) 0 ∧
+      AtWord base (applyArm64Fixups cb offs) (wordOf offs calleeBlk) t' ∧
+      MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t' ∧
+      ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t'.mem x = s.mem x := by
+  obtain ⟨-, -, -, spU, lrU, regU, memU⟩ := U
+  have hroom := I.room
+  have hf := fb.isLt
+  have hsr := I.stackRoom
+  have hoff := (ret.off_bound (st.vm.frames.size + 1)).2
+  have hoffl := (ret.off_bound st.vm.frames.size).1
+  obtain ⟨kRef, uEnd, rRef, errEnd, atEnd, hP, spEnd, depEnd, r10End, topEnd, lrEnd, othEnd⟩ :=
+    refuseTail_host R wBody pBody xTail errT atOut I.spAligned (by omega)
+      ((gprT 31#5 (by decide)).trans spU) (memT.trans memU)
+      (fun rn hrn => by
+        simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hrn
+        obtain ⟨n13, n14, n15, n16, n17, n30, n31⟩ := hrn
+        exact (gprT rn (by
+          simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or]
+          exact ⟨n13, n14, n15, n16, n17⟩)).trans (regU rn n30 n31 n14))
+  obtain ⟨hbEnd, IEnd⟩ := refuse_called_inv (tgt := tgt.toNat) I hbum hgap hfs hrel hsize ho
+    (by omega) errEnd hP spEnd depEnd r10End topEnd
+    (lrEnd.trans ((gprT 30#5 (by decide)).trans (lrU.trans hret.symm))) othEnd
+  exact ⟨_, uEnd, rRef, hbEnd, atEnd, IEnd, fun x hx => hP.mem x (.inr hx)⟩
+
+/-! ## 5. Linked Slot Theorem -/
+
+/-- **What a site with a shared routine does.** (1) The routine answers and returns behind the site's trailing `LDP x30, xzr, [SP], #16`, and the guest has
+    run its callee; (2) the routine refuses, and both are at the callee; or (3) the call is too deep, and the host is at the depth stub. -/
+def SiteOutcome (base : BitVec 64) (im : ByteArray) (offs : Array UInt32) (ir : PackedIrProg) (sys : SyscallHandler) (arena : NativeArena) (env : HostEnv)
+    (fixed : Bool) (fb : BitVec 64) (ret : Stk) (i : Nat) (tgt depthStub calleeBlk : UInt32) (st : PackedIrState) (s : ArmState) : Prop :=
+    (∃ (n' steps : Nat) (st1 stF : PackedIrState) (t : ArmState),
+        Took ir sys 1 st st1 ∧
+        GPath ir sys n' st1 stF ∧
+        StepN arm64HostMachine steps s t ∧
+        HostSide.of stF.vm = HostSide.of st.vm ∧
+        ExtMemLayoutEq st.vm.mem stF.vm.mem ∧
+        stF.vm.pc = st.vm.pc + 1 ∧
+        stF.vm.frames = st.vm.frames ∧
+        stF.vm.regs.size = st.vm.regs.size ∧
+        stF.coldMidBlock = false ∧
+        Boundary t stF 0 ∧
+        AtWord base im (i + depthWords ir.cfg + 3) t ∧
+        MemInv ir.version arena env fixed true fb ret stF t ∧
+        ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
+          x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x) ∨
+    (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧
+      ∃ steps t, StepN arm64HostMachine steps s t ∧
+        Boundary t (called ir st tgt.toNat) 0 ∧
+        AtWord base im (wordOf offs calleeBlk) t ∧
+        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧
+        ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
+    TrapStep base im ir sys st s .callDepthExceeded
+      { st.vm with cu := st.vm.cu - 1 } 0 (wordOf offs depthStub)
+
+/-- **A specialized memory-wrapper `.callImm` slot in the relocated image.**
+    Either (1) the shared routine answers the wrapper directly and returns behind the call site's
+    trailing `LDP x30, xzr, [SP], #16`, matching the multi-step guest wrapper execution;
+    (2) the shared routine refuses and runs the 7-word refusal tail to `calleeBlk`, entering
+    `called ir st tgt.toNat`; or (3) the per-site depth guard traps to `depthStub` with
+    `callDepthExceeded`. -/
+theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
+    {env : HostEnv} {sys : SyscallHandler} {fixed : Bool}
+    (H : HostCallContract ir.version env sys)
+    {base fb : BitVec 64} {ret : Stk} {st : PackedIrState} {s : ArmState}
+    {b bStub cb : CodeBuf} {offs : Array UInt32}
+    {i jStub : Nat} {tgt depthStub stubId calleeBlk : UInt32} {k : X64MemCall.Key}
+    (R : relocOk cb offs = true)
+    (hkey : k.callee = tgt)
+    (hsh : X64MemCall.shapeAt ir tgt.toNat = some k.kind)
+    (hbum : ir.version.manualStackFrameBump = false)
+    (hgap : ir.cfg.enableStackFrameGaps = false)
+    (hfs : ir.cfg.stackFrameSize = 4096)
+    (hop : ir.getSlot st.vm.pc = .callImm tgt)
+    (hmax : ir.cfg.maxCallDepth < 2 ^ 64)
+    (hsize : 11 ≤ st.vm.regs.size) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots)
+    (hcold : st.coldMidBlock = false) (hrel : Boundary s st 1)
+    (hw : CodeBufFixupsWf b) (hsz : b.bytes.size = 4 * i)
+    (ext : CodeBufExtends (memCallSiteBuf b ir.cfg depthStub stubId) cb)
+    (hat : AtWord base (applyArm64Fixups cb offs) i s)
+    (wStub : CodeBufFixupsWf bStub) (pStub : bStub.bytes.size = 4 * jStub)
+    (oStub : wordOf offs stubId = jStub)
+    (xStub : CodeBufExtends (emitArm64MemCallStub bStub calleeBlk (.mem k)) cb)
+    (I : MemInv ir.version arena env fixed true fb ret st s)
+    (ho : ret.out st.vm.frames.size = false)
+    (deep : env.stack.base.toNat + 192 + 80 * ir.cfg.maxCallDepth ≤ fb.toNat)
+    (hret : ret.site (st.vm.pc + 1) = wordAddr base (i + depthWords ir.cfg + 2)) :
+    SiteOutcome base (applyArm64Fixups cb offs) offs ir sys arena env fixed fb ret i tgt depthStub calleeBlk st s := by
+  have _ := hkey
+  have hroom := I.room
+  have hf := fb.isLt
+  have hoff := (ret.off_bound (st.vm.frames.size + 1)).2
+  have hoffl := (ret.off_bound st.vm.frames.size).1
+  rcases stub_site (sys := sys) R (shapeAt_valid hsh) hop hmax hcu hpc hcold hrel hw hsz ext hat oStub I with T | ⟨hdepth, hg, hwBl, hszBl, u, U⟩
+  · exact .inr (.inr T)
+  obtain ⟨⟨_, runToU⟩, errU, hatU, spU, lrU, regU, memU⟩ := id U
   -- 4. Prepare `HasWords`, `Ready`, and `SyscallCfg` for `memCallBody_exec`
-  have eBody : CodeBufExtends (bStub.emitArm64Words (memCallBodyWords k)) cb := by
-    have x0 : CodeBufExtends (emitMemCallRefuseTail (bStub.emitArm64Words (memCallBodyWords k)) calleeBlk) cb := xStub
-    unfold emitMemCallRefuseTail at x0
-    dsimp only at x0
-    have x6 := (fixup_ext (op := encodeB 0#26) (tgt := calleeBlk) (kind := fixupB26) R x0
-      (by rw [emitBToTarget_size]; omega)).trans x0
-    have x5 := (CodeBufExtends.emitArm64Word _ _).trans x6
-    have x4 := (CodeBufExtends.emitArm64Word _ _).trans x5
-    have x3 := (CodeBufExtends.emitArm64Word _ _).trans x4
-    have x2 := (CodeBufExtends.emitArm64Word _ _).trans x3
-    have x1 := (CodeBufExtends.emitArm64Word _ _).trans x2
-    exact (CodeBufExtends.emitArm64Word _ _).trans x1
+  have eBody : CodeBufExtends (bStub.emitArm64Words (memCallBodyWords k)) cb := body_of_stub R xStub
   have hcodeU : HasWords base jStub u (memCallBodyWords k) :=
     Arm64Call.hasWords_emitted hatU.1 (memCallBodyWords k) wStub pStub eBody
   obtain ⟨L, hL, hM⟩ := I.mapped
@@ -737,26 +895,13 @@ theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
         fun h => absurd h ha⟩
   -- 5. Run the shared routine body
   obtain ⟨bodySteps, t, rBody, out⟩ := memCallBody_exec (irCfg := ir.cfg) (c := c)
-    f3.err hatU hcodeU RU hcgaps hgap
+    errU hatU hcodeU RU hcgaps hgap
     ((regU 2#5 (by decide) (by decide) (by decide)).trans (hrel.2.2 1))
     ((regU 3#5 (by decide) (by decide) (by decide)).trans (hrel.2.2 2))
     ((regU 4#5 (by decide) (by decide) (by decide)).trans (hrel.2.2 3))
     ((regU 11#5 (by decide) (by decide) (by decide)).trans (hrel.2.2 10))
     ((regU 12#5 (by decide) (by decide) (by decide)).trans hrel.2.1)
     hcu
-  have hwBl : CodeBufFixupsWf
-      (emitBlToTarget
-        ((emitCallDepthCheckToBuf b ir.cfg depthStub).emitArm64Word
-          (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2))))
-        stubId) :=
-    h2.wf.emitFixupWord (encodeBl 0#26) stubId fixupBl26 (Nat.lt_of_le_of_lt (Nat.le_trans (Nat.le_add_right _ _) hleBl) (relocOk_small R))
-  have hszBl : (emitBlToTarget
-      ((emitCallDepthCheckToBuf b ir.cfg depthStub).emitArm64Word
-        (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2))))
-      stubId).bytes.size = 4 * (i + depthWords ir.cfg + 2) := by
-    have hp : ((emitCallDepthCheckToBuf b ir.cfg depthStub).emitArm64Word
-        (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))).bytes.size = 4 * (i + depthWords ir.cfg + 1) := h2.pos
-    rw [emitBlToTarget_size, hp]; omega
   have hcu1 : (1 : Int) ≤ st.vm.cu.toInt := by
     rw [Int64.le_iff_toInt_le] at hcu
     have hz : (0 : Int64).toInt = 0 := rfl
@@ -765,25 +910,12 @@ theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
     int64_sub_toUInt64_toNat (d := 1) hcu1 (by decide)
   cases out with
   | refused atOut errT memT gprT =>
-    have wBody : CodeBufFixupsWf (bStub.emitArm64Words (memCallBodyWords k)) :=
-      Arm64Call.emitWords_wf wStub (memCallBodyWords k)
     have pBody : (bStub.emitArm64Words (memCallBodyWords k)).bytes.size =
         4 * (jStub + (memCallBodyWords k).length) := by
       rw [emitArm64Words_size, pStub]; omega
-    obtain ⟨kRef, uEnd, rRef, errEnd, atEnd, hP, spEnd, depEnd, r10End, topEnd, lrEnd, othEnd⟩ :=
-      refuseTail_host R wBody pBody xStub errT atOut I.spAligned (by omega)
-        ((gprT 31#5 (by decide)).trans spU) (memT.trans memU)
-        (fun rn hrn => by
-          simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or] at hrn
-          obtain ⟨n13, n14, n15, n16, n17, n30, n31⟩ := hrn
-          exact (gprT rn (by
-            simp only [List.mem_cons, List.not_mem_nil, or_false, _root_.not_or]
-            exact ⟨n13, n14, n15, n16, n17⟩)).trans (regU rn n30 n31 n14))
-    obtain ⟨hbEnd, IEnd⟩ := refuse_called_inv (tgt := tgt.toNat) I hbum hgap hfs hrel hsize ho
-      (by omega) errEnd hP spEnd depEnd r10End topEnd
-      (lrEnd.trans ((gprT 30#5 (by decide)).trans (lrU.trans hret.symm))) othEnd
-    exact .inr (.inl ⟨hg, _, uEnd, (runToU.trans rBody).trans rRef, hbEnd, atEnd, IEnd,
-      fun x hx => hP.mem x (.inr hx)⟩)
+    obtain ⟨_, uEnd, rRef, h1, h2, h3, h4⟩ := stub_refused (tgt := tgt) R hbum hgap hfs hsize hrel hdepth I ho deep hret U
+      (Arm64Call.emitWords_wf wStub (memCallBodyWords k)) pBody xStub atOut errT memT gprT
+    exact .inr (.inl ⟨hg, _, uEnd, (runToU.trans rBody).trans rRef, h1, h2, h3, h4⟩)
   | copied hk pcT errT loadT leave cuT m' lay ans r0T rcuT gprT mapped tables ready stack _ =>
     obtain ⟨t', stPop, err', at', mem', sp', lr', oth', above'⟩ :=
       memCall_pop_ret hwBl hszBl ext I.spAligned hsr htopS memU (pcT.trans lrU) errT loadT
@@ -1012,5 +1144,8 @@ theorem memCall_slot_linked {ir : PackedIrProg} {arena : NativeArena}
 #trjitt_verify_axioms refuseTail_host
 #trjitt_verify_axioms memCall_answered_inv
 #trjitt_verify_axioms memCall_slot_linked
+#trjitt_verify_axioms stub_site
+#trjitt_verify_axioms stub_refused
+#trjitt_verify_axioms callKeyAt_multi3
 
 end Trjitt.Backend.Arm64MemCallSim

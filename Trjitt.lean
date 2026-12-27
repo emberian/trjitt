@@ -827,6 +827,7 @@ import Trjitt.Backend.Arm64FundedDivSim
 import Trjitt.Backend.Arm64FundedLayouts
 import Trjitt.Backend.Arm64FundedMulti3
 import Trjitt.Backend.Arm64FundedPaths
+import Trjitt.Backend.Arm64FundedStub
 import Trjitt.Backend.Arm64FundedTrace
 import Trjitt.Backend.Arm64FundedUdiv128
 import Trjitt.Backend.Arm64FundedWrapper

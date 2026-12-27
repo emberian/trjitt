@@ -180,7 +180,7 @@ theorem allocFaults_spec (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (
     · rw [List.map_cons, h3, List.length_cons, List.range'_succ]; rfl
 
 /-- `allocMemCall` either reuses an existing entry or appends one fresh target ID. -/
-theorem allocMemCall_spec (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+theorem allocMemCall_spec (k? : Option StubKey) (o : Array UInt32) (q : Array QueuedMemCall) :
     ((allocMemCall k? o q).2.1 = o ∧ (allocMemCall k? o q).2.2 = q ∧
         ∀ tid, (allocMemCall k? o q).1 = some tid → ∃ k, k? = some k ∧ ∃ x ∈ q.toList, x.targetId = tid ∧ x.key = k) ∨
     (∃ k, k? = some k ∧ (allocMemCall k? o q).1 = some o.size.toUInt32 ∧

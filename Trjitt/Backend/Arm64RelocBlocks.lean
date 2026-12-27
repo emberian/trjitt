@@ -162,7 +162,7 @@ theorem allocFaults_lt (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (pc
 theorem size_lt {o : Nat} {n : Nat} (h : o < n) : o.toUInt32.toNat < n := Nat.lt_of_le_of_lt (Nat.mod_le _ _) h
 
 /-- The stub a call site names has an entry in the target table. -/
-theorem allocMemCall_tid (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) (hq : ∀ x ∈ q.toList, x.targetId.toNat < o.size)
+theorem allocMemCall_tid (k? : Option StubKey) (o : Array UInt32) (q : Array QueuedMemCall) (hq : ∀ x ∈ q.toList, x.targetId.toNat < o.size)
     {tid : UInt32} (h : (allocMemCall k? o q).1 = some tid) : tid.toNat < (allocMemCall k? o q).2.1.size := by
   rcases allocMemCall_spec k? o q with ⟨m1, _, m3⟩ | ⟨_, _, m1, m2, _⟩
   · obtain ⟨_, _, x, hx, htid, _⟩ := m3 tid h
@@ -173,7 +173,7 @@ theorem allocMemCall_tid (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Ar
     rw [m2, Array.size_push]
     exact size_lt (Nat.lt_succ_self _)
 
-theorem allocMemCall_lt (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+theorem allocMemCall_lt (k? : Option StubKey) (o : Array UInt32) (q : Array QueuedMemCall) :
     ∀ x ∈ (allocMemCall k? o q).2.2.toList, x ∈ q.toList ∨ x.targetId.toNat < (allocMemCall k? o q).2.1.size := by
   intro x hx
   rcases allocMemCall_spec k? o q with ⟨_, h2, _⟩ | ⟨_, _, _, h1, h2⟩
@@ -194,7 +194,7 @@ theorem Run.alloc {C B : UInt32 → Prop} {Q : Fixup → Prop} {x : Cur} {b : Co
   | cons x l ih => exact fun h => ih h.push
 
 theorem Run.allocMemCall {C B : UInt32 → Prop} {Q : Fixup → Prop} {x : Cur} {b : CodeBuf}
-    {k? : Option X64MemCall.Key} {o : Array UInt32} {q : Array QueuedMemCall}
+    {k? : Option StubKey} {o : Array UInt32} {q : Array QueuedMemCall}
     (h : Run C B Q x (b, o)) : Run C B Q x (b, (allocMemCall k? o q).2.1) := by
   rcases allocMemCall_spec k? o q with ⟨h1, _, _⟩ | ⟨_, _, _, h1, _⟩
   · rw [h1]; exact h

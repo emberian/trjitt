@@ -319,6 +319,8 @@ def called (ir : PackedIrProg) (st : PackedIrState) (tgt : Nat) (cold : Bool := 
     { ({ st.vm with cu := st.vm.cu - 1 } : VmState).setReg 10 (st.vm.getReg 10 + callFrameBump ir.version ir.cfg) with
       frames := st.vm.frames.push (callerFrame st (st.vm.pc + 1)), pc := tgt } cold
 
+theorem called_size (vm : VmState) (x : UInt64) : (vm.setReg 10 x).regs.size = vm.regs.size := by simp [VmState.setReg]
+
 theorem maxDepth_le {cfg : AgaveConfig} {d : Nat} : maxDepth cfg ≤ d ↔ d + 1 ≥ cfg.maxCallDepth := by
   unfold maxDepth
   split

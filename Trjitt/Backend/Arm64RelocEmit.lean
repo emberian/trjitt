@@ -216,7 +216,7 @@ instance (v : Version) (c : AgaveConfig) : Em C T N a (emitCallFrameToBuf b v c)
 instance (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallDepthCheckToBuf b c t) := by unfold emitCallDepthCheckToBuf; em
 instance (v : Version) (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallPushToBuf b v c t) := by unfold emitCallPushToBuf; em
 instance (t : UInt32) [Jmp C N t] : Em C T N a (emitMemCallRefuseTail b t) := by unfold emitMemCallRefuseTail; em
-instance (t : UInt32) (k : X64MemCall.Key) [Jmp C N t] : Em C T N a (emitArm64MemCallStub b t k) := by unfold emitArm64MemCallStub; em
+instance (t : UInt32) (k : StubKey) [Jmp C N t] : Em C T N a (emitArm64MemCallStub b t k) := by unfold emitArm64MemCallStub; em
 instance : Em C T N a (emitCalleeRetHelperToBuf b) := by unfold emitCalleeRetHelperToBuf; em
 instance (c : JmpCond) (l r : BitVec 5) (m : Bool) (i : Int32) : Em C T N a (emitCmp64FlagsToBuf b c l m r i).1 := by unfold emitCmp64FlagsToBuf; em
 instance (c : JmpCond) (l r : BitVec 5) (m : Bool) (i : Int32) : Em C T N a (emitCmp32FlagsToBuf b c l m r i).1 := by unfold emitCmp32FlagsToBuf; em

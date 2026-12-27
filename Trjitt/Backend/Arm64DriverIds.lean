@@ -98,7 +98,7 @@ theorem allocFaults_keeps (X : Nat) (l : List (TrapSite × ExitCode × UInt32 ×
   | nil => intro t o q; exact .refl _ _
   | cons x l ih => intro t o q; exact KeepsO.trans (KeepsO.push (h := .refl _ _) _) (ih _ _ _)
 
-theorem allocMemCall_keeps (X : Nat) (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+theorem allocMemCall_keeps (X : Nat) (k? : Option StubKey) (o : Array UInt32) (q : Array QueuedMemCall) :
     KeepsO X o (allocMemCall k? o q).2.1 := by
   unfold allocMemCall
   cases k? with

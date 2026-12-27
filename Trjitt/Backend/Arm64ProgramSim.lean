@@ -647,6 +647,7 @@ theorem slot_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
     · exact A.step X m.2 (fit.plain hc _ str F.inS) hns (fun r h => by
         have h' : ir.getSlot st.vm.pc = .callReg r := by rw [A.pc]; exact h
         exact ⟨(X.cov.callx (A.num X) h').1, Reach.runs_callReg X.sysWf.pcWf G.reach (A.num X) h' _⟩) (G.framePos X)
+        (fun hF _ h => (G.text h ⟨rfl, rfl⟩).framePos X hF)
     · exact A.held X m.2 G.valid F.held (((fit.held hc _ str F.inS).slot.resolve_right hky).resolve_right fun h => hpr ⟨hc, h⟩) (G.framePos X)
   cases R with
   | on hc took run lay pc cu live win =>

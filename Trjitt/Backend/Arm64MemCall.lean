@@ -2,6 +2,7 @@
 import Trjitt.Backend.X64MemCall
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.Arm64MemRoutine
+import Trjitt.Backend.X64FundedMulti3Core
 
 /-!
 # Wrapper-Call Memory Routines on ARMv8-A (`Trjitt.Backend.Arm64MemCall`)
@@ -29,6 +30,10 @@ Shared per-island routine (`emitArm64MemCallStub`):
 3. On hit, executes unrolled `LDP`/`STP` (for constant lengths `≤ 256`), 16-byte `EOR`/`ORR`
    fast equality + byte-diff scan (for constant `memcmp` `16..64`), or `64B/16B/8/4/2/1B` loops,
    debits `k.kind.units` from `xCu`, sets the wrapper output registers, and returns via `RET`.
+
+A direct call of a certified `__multi3` body takes the same site and the same refusal tail. Its shared routine
+(`multi3Words`) checks the meter, the depth and the frame displacement of a result pointer, multiplies with `MUL` and
+`UMULH`, writes what the body would have written, and debits the body's exact price.
 -/
 
 namespace Trjitt.Backend.Arm64MemCall
@@ -44,11 +49,22 @@ open Trjitt.Tactics.FrameSpec
 
 /-! ## 1. Per-Island Queue & Recognition Gate -/
 
-/-- Deduplicated per-island memory-wrapper routine entry. -/
+/-- What a shared routine answers: a memory wrapper, or the `__multi3` body at `callee` with its result at word `off` of the caller's frame. -/
+inductive StubKey where
+  | mem (k : X64MemCall.Key)
+  | multi3 (callee : UInt32) (shape : X64FundedMulti3.Shape) (off : Nat)
+  deriving DecidableEq, Inhabited, Repr
+
+/-- The slot a refusal goes to. -/
+def StubKey.callee : StubKey → UInt32
+  | .mem k => k.callee
+  | .multi3 f _ _ => f
+
+/-- Deduplicated per-island shared routine entry. -/
 structure QueuedMemCall where
   targetId : UInt32
-  key      : X64MemCall.Key
-  deriving BEq, DecidableEq, Inhabited, Repr
+  key      : StubKey
+  deriving DecidableEq, Inhabited, Repr
 
 @[inline] def canonicalSide : X64MemCall.Side → X64MemCall.Side
   | .frame => .region 2
@@ -61,18 +77,46 @@ structure QueuedMemCall where
     fill := 0, apart := false, dst := canonicalSide k.dst
     src := match k.kind with | .set => .any | _ => canonicalSide k.src }
 
+/-- The frame convention the multiply routine is written for. -/
+def multi3Cfg (ver : Version) (cfg : AgaveConfig) : Bool :=
+  !ver.manualStackFrameBump && !cfg.enableStackFrameGaps && cfg.stackFrameSize == 4096 && cfg.maxCallDepth == 64
+
+/-- The word of the caller's frame at `r10 + o`, if the routine can store a pair there. -/
+def frameWord (o : Int) : Option Nat :=
+  let a := (4096 + o).toNat
+  if 0 ≤ 4096 + o ∧ a % 8 = 0 ∧ a / 8 ≤ 510 then some (a / 8) else none
+
+/-- The body saves an operand in its own frame first, without a check. A program with such a slot is entered with a stack that covers every frame. -/
+def frameEntry : IrOpView → Bool
+  | .fastFrameStoreReg .b8 _ off => decide (-((4096 : Nat) : Int) ≤ off.toInt) && decide (off.toInt + MemWidth.b8.bytes.toNat ≤ 0)
+  | _ => false
+
+/-- A call of a certified `__multi3` body. The displacement of a result pointer is a hint, which the routine compares with the registers. -/
+def multi3KeyAt (ir : PackedIrProg) (blockStart pc : Nat) (tgt : UInt32) : Option StubKey :=
+  if multi3Cfg ir.version ir.cfg && !(decide (tgt.toNat ≥ ir.numSlots) || ir.getSlot tgt.toNat == .empty) && frameEntry (ir.getSlot tgt.toNat) then
+    match X64FundedMulti3.atEntry ir tgt.toNat with
+    | none => none
+    | some q =>
+      if X64FundedMulti3.packedCert ir tgt.toNat q then
+        if q.byReg then some (.multi3 tgt q 0)
+        else match (X64MemCall.valuesAt ir blockStart pc)[1]! with
+          | .frame o => (frameWord o).map (.multi3 tgt q)
+          | _ => none
+      else none
+  else none
+
 /-- Recognize a specializable `.callImm tgt` at `pc` inside block starting at `blockStart`. -/
-def callKeyAt (ir : PackedIrProg) (blockStart pc : Nat) (tgt : UInt32) : Option X64MemCall.Key :=
+def callKeyAt (ir : PackedIrProg) (blockStart pc : Nat) (tgt : UInt32) : Option StubKey :=
   match X64MemCall.callAt ir blockStart pc with
-  | some k => if k.callee == tgt then some (canonicalKey k) else none
-  | none => none
+  | some k => if k.callee == tgt then some (.mem (canonicalKey k)) else none
+  | none => multi3KeyAt ir blockStart pc tgt
 
 /-- Look up an already-queued routine for `k` in the current island chunk. -/
-def findMemCall (q : Array QueuedMemCall) (k : X64MemCall.Key) : Option UInt32 :=
+def findMemCall (q : Array QueuedMemCall) (k : StubKey) : Option UInt32 :=
   (q.find? (fun e => e.key == k)).map (·.targetId)
 
 /-- Reuse or allocate a dense target ID for `k?` in `(offs, q)`. -/
-def allocMemCall (k? : Option X64MemCall.Key) (offs : Array UInt32) (q : Array QueuedMemCall) :
+def allocMemCall (k? : Option StubKey) (offs : Array UInt32) (q : Array QueuedMemCall) :
     Option UInt32 × Array UInt32 × Array QueuedMemCall :=
   match k? with
   | none => (none, offs, q)
@@ -504,15 +548,54 @@ theorem canonicalKey_body (k : X64MemCall.Key) :
 
 #trjitt_verify_axioms canonicalKey_body
 
+/-! ## 7. The shared `__multi3` routine -/
+
+/-- Leave for the refusal tail behind `rem` when `c` holds. -/
+def rejectOver (c : BitVec 4) (rem : List (BitVec 32)) : List (BitVec 32) := encodeBcond c (BitVec.ofNat 19 (1 + rem.length)) :: rem
+
+/-- The words of the frame at `x20` where the body saves the high half of its first operand and its `r1`. -/
+def multi3First (q : X64FundedMulti3.Shape) : Nat := (8192 + q.first.toInt).toNat / 8
+def multi3Second (q : X64FundedMulti3.Shape) : Nat := (8192 + q.second.toInt).toNat / 8
+
+/-- The multiply and its effects. `x3..x6` hold the operands `a, ah, b, bh`, `x13` and `x15` receive the low and the high half, and the two carries of
+    the body's halfword products come back into the meter. -/
+def multi3Hot (q : X64FundedMulti3.Shape) (off : Nat) : List (BitVec 32) :=
+  let out := [encodeStr64 13#5 20#5 (BitVec.ofNat 12 off), encodeStr64 15#5 20#5 (BitVec.ofNat 12 (off + 1))]
+  (if q.byReg then [encodeMovReg64 6#5 5#5, encodeMovReg64 5#5 4#5, encodeMovReg64 4#5 3#5, encodeMovReg64 3#5 2#5] else []) ++
+  [encodeStr64 4#5 20#5 (BitVec.ofNat 12 (multi3First q)), encodeStr64 2#5 20#5 (BitVec.ofNat 12 (multi3Second q)),
+   encodeSubImm64 12#5 12#5 (BitVec.ofNat 12 q.bound),
+   encodeMovReg32 13#5 3#5, encodeMovReg32 14#5 5#5, encodeLsrImm64 15#5 5#5 32#6, encodeLsrImm64 16#5 3#5 32#6,
+   encodeMul64 15#5 15#5 13#5, encodeMadd64 16#5 14#5 16#5 15#5, encodeCmpReg64 16#5 15#5, encodeCset64 16#5 Cond.cc, encodeAddReg64 12#5 12#5 16#5,
+   encodeMul64 14#5 14#5 13#5, encodeMul64 13#5 3#5 5#5, encodeCmpReg64 13#5 14#5, encodeCset64 14#5 Cond.cc, encodeAddReg64 12#5 12#5 14#5,
+   encodeUmulh64 1#5 3#5 5#5, encodeMul64 5#5 5#5 4#5, encodeMadd64 6#5 6#5 3#5 5#5, encodeAddReg64 15#5 1#5 6#5] ++
+  (match q with
+   | .regs _ false => [encodeMovReg64 1#5 13#5, encodeMovReg64 2#5 15#5, encodeMovReg64 3#5 14#5, encodeMovReg64 4#5 5#5, encodeMovReg64 5#5 6#5, encodeMovReg64 6#5 15#5]
+   | .regs _ true => [encodeMovReg64 1#5 13#5, encodeLsrImm64 2#5 3#5 32#6, encodeMovReg64 3#5 15#5, encodeMovReg64 4#5 5#5, encodeMovReg64 5#5 6#5, encodeMovReg64 6#5 15#5]
+   | .ptr _ tail => out ++ [if tail = .swap then encodeMovReg64 6#5 15#5 else encodeMovReg64 1#5 15#5,
+       encodeMovReg64 14#5 2#5, encodeMovReg64 2#5 4#5, encodeMovReg64 4#5 14#5]
+   | .spill => [encodeStr64 14#5 20#5 1023#12, encodeAddReg64 12#5 12#5 14#5, encodeMovReg64 1#5 15#5, encodeMovReg64 3#5 14#5] ++ out)
+
+/-- The routine: the meter covers the dearest path, the body's own frame fits, a result pointer is where the site said it would be. Then the multiply, and `RET`. -/
+def multi3Words (q : X64FundedMulti3.Shape) (off : Nat) : List (BitVec 32) :=
+  let hot := multi3Hot q off ++ [encodeRet 30#5]
+  let p := if q.byReg then hot else
+    [encodeSubReg64 13#5 11#5 2#5, encodeMovz64 14#5 (BitVec.ofNat 16 (4096 - 8 * off)) 0#2, encodeCmpReg64 13#5 14#5] ++ rejectOver Cond.ne hot
+  Arm64Emit.encodeCmpImm64 xCu (BitVec.ofNat 12 q.bound) :: rejectOver Cond.lt (Arm64Emit.encodeCmpImm64 xCallDepth 63#12 :: rejectOver Cond.cs p)
+
+/-- The words of a shared routine in front of its refusal tail. -/
+def stubBodyWords : StubKey → List (BitVec 32)
+  | .mem k => memCallBodyWords k
+  | .multi3 _ q off => multi3Words q off
+
 /-- Closed-form word count of `emitArm64MemCallStub`. -/
-@[inline] def measureArm64MemCallStubWords (k : X64MemCall.Key) : Nat :=
-  (memCallBodyWords k).length + 7
+@[inline] def measureArm64MemCallStubWords (k : StubKey) : Nat :=
+  (stubBodyWords k).length + 7
 
 /-- Emit the complete shared routine for `k` followed by its 7-word refusal tail to `calleeBlk`. -/
-def emitArm64MemCallStub (b : CodeBuf) (calleeBlk : UInt32) (k : X64MemCall.Key) : CodeBuf :=
-  emitMemCallRefuseTail (b.emitArm64Words (memCallBodyWords k)) calleeBlk
+def emitArm64MemCallStub (b : CodeBuf) (calleeBlk : UInt32) (k : StubKey) : CodeBuf :=
+  emitMemCallRefuseTail (b.emitArm64Words (stubBodyWords k)) calleeBlk
 
-@[simp] theorem emitArm64MemCallStub_size (b : CodeBuf) (calleeBlk : UInt32) (k : X64MemCall.Key) :
+@[simp] theorem emitArm64MemCallStub_size (b : CodeBuf) (calleeBlk : UInt32) (k : StubKey) :
     (emitArm64MemCallStub b calleeBlk k).bytes.size = b.bytes.size + 4 * measureArm64MemCallStubWords k := by
   unfold emitArm64MemCallStub measureArm64MemCallStubWords
   simp only [emitMemCallRefuseTail_size, emitArm64Words_size]

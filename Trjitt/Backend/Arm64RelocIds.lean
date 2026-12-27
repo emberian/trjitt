@@ -30,7 +30,7 @@ theorem slotFaults_le (f : UInt32 → Bool) (c : Bool) (op : IrOpView) : (slotFa
 theorem allocFaults_ids (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (pc cu : Nat) (t : TrapTargets) (o : Array UInt32) (q : Array QueuedFaultStub) :
     (allocFaults l pc cu t o q).2.1.size = o.size + l.length := (allocFaults_spec l pc cu t o q).1
 
-theorem allocMemCall_ids (k? : Option X64MemCall.Key) (o : Array UInt32) (q : Array QueuedMemCall) :
+theorem allocMemCall_ids (k? : Option StubKey) (o : Array UInt32) (q : Array QueuedMemCall) :
     (allocMemCall k? o q).2.1.size ≤ o.size + 1 := by
   rcases allocMemCall_spec k? o q with ⟨h1, _, _⟩ | ⟨_, _, _, h1, _⟩
   · rw [h1]; omega

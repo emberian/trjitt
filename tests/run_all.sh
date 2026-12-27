@@ -10,7 +10,7 @@
 #
 #   TEST_JOBS (4)  TEST_LIMIT (600 s a test)  TEST_OUT (a new directory; one log a test)  NO_SKIP (0)  LEAN_LIB_DIR (.lake/build/lib)
 #   LEAN ("lake env lean")
-#   ARM64_CC and ARM64_RUNNER (optional executables for cross-building and running arm64_image_mem)
+#   ARM64_CC and ARM64_RUNNER (optional executables for cross-building and running the arm64_* tests)
 # Recordings that are not in this repository; without them the tests that replay them are skipped:
 #   TEST_ELF       programs by address, as gpu/elf_megakernel/capture.py writes them
 #   TEST_FIXTURES  a directory of captured transactions, VENUE/*.bin (capture.py --transaction)
@@ -105,18 +105,18 @@ avx512_bytes() {
       tests/avx512_byte_parity.c ffi/trjitt_ffi.c -o "$OUT/bin/avx512_byte_parity" &&
     "$OUT/bin/avx512_byte_parity" "$OUT/simd8.bin"
 }
-arm64_words() {
-  $LEAN --run tests/Arm64ImageMem.lean "$OUT/plain.bin" "$OUT/fixed.bin" || return 1
+arm64_c() { # test arguments...: a standalone C test of ARM64 code, natively or through ARM64_CC and ARM64_RUNNER
+  local t=$1; shift
   if [ -n "${ARM64_CC:-}" ] && [ -n "${ARM64_RUNNER:-}" ]; then
-    # The image test is standalone. Only the C driver needs to target ARM64.
-    "$ARM64_CC" -O2 -Iinclude tests/arm64_image_mem.c -o "$OUT/bin/arm64_image_mem" &&
-      "$ARM64_RUNNER" "$OUT/bin/arm64_image_mem" "$OUT/plain.bin" &&
-      "$ARM64_RUNNER" "$OUT/bin/arm64_image_mem" "$OUT/fixed.bin" fixed
-  else
-    run_c arm64_image_mem "" "$OUT/plain.bin" && "$OUT/bin/arm64_image_mem" "$OUT/fixed.bin" fixed
-  fi
+    "$ARM64_CC" -O2 -Iinclude "tests/$t.c" -o "$OUT/bin/$t" && "$ARM64_RUNNER" "$OUT/bin/$t" "$@"
+  else run_c "$t" "" "$@"; fi
 }
-arm64_keys() { tests/run_lean.sh tests/Arm64Pubkey.lean "$OUT/pubkey.bin" && run_c arm64_pubkey "" "$OUT/pubkey.bin"; }
+arm64_words() {
+  $LEAN --run tests/Arm64ImageMem.lean "$OUT/plain.bin" "$OUT/fixed.bin" &&
+    arm64_c arm64_image_mem "$OUT/plain.bin" && arm64_c arm64_image_mem "$OUT/fixed.bin" fixed
+}
+arm64_keys() { tests/run_lean.sh tests/Arm64Pubkey.lean "$OUT/pubkey.bin" && arm64_c arm64_pubkey "$OUT/pubkey.bin"; }
+arm64_multiply() { tests/run_lean.sh tests/Arm64Multi3.lean "$OUT/multi3.bin" && arm64_c arm64_multi3 "$OUT/multi3.bin"; }
 kind_memory() { local t; t=$("${LEANC[@]}" --print-prefix); run_c kind_memory "-DTRJITT_KIND_CHECK -I$t/include -L$t/lib/lean -lleanshared -lInit_shared -Wl,-rpath,$t/lib/lean"; }
 bundle() { env -u LEAN_PATH scripts/package_runtime.sh "$OUT/bundle" "$LIB/libleansvm_jit.$so" &&
   "${CC:-cc}" -O2 -Wall -Wextra -Werror tests/runtime_bundle_churn.c -I"$OUT/bundle/include" -ldl -lpthread -o "$OUT/bin/churn" &&
@@ -181,7 +181,8 @@ only "$corpus" "$nocorpus" c token_fast_path ""
 arm_image=$arm
 if [ -n "${ARM64_CC:-}" ] && [ -n "${ARM64_RUNNER:-}" ]; then arm_image=true; fi
 only "$arm_image && $oleans" "needs ARM64 or ARM64_CC and ARM64_RUNNER, with the compiled Lean library" add arm64_image_mem "" arm64_words
-only "$arm && $oleans" "ARM64 only, with the compiled Lean library" add arm64_pubkey "" arm64_keys
+only "$arm_image && $oleans" "needs ARM64 or ARM64_CC and ARM64_RUNNER, with the compiled Lean library" add arm64_pubkey "" arm64_keys
+only "$arm_image && $oleans" "needs ARM64 or ARM64_CC and ARM64_RUNNER, with the compiled Lean library" add arm64_multi3 "" arm64_multiply
 add runtime_bundle_churn "" bundle
 only "$oleans" "$nooleans" add kernel_c "" kernel_headers
 only "$oleans" "$nooleans" add early_kernel "" early_rule
@@ -258,7 +259,7 @@ rv64='command -v "${QEMU_RISCV64:-qemu-riscv64-static}" > /dev/null && command -
 only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $nooleans" add rv64_multitarget "" python3 tests/rv64_multitarget.py
 
 # Custom commands name a shell function instead of a driver. Require the registration too.
-for f in block_profile_icache.c diff_fuzz_gate.c arm64_image_mem.c arm64_pubkey.c runtime_bundle_churn.c \
+for f in block_profile_icache.c diff_fuzz_gate.c arm64_image_mem.c arm64_multi3.c arm64_pubkey.c runtime_bundle_churn.c \
          early_kernel.c avx512_byte_parity.c ClmmVectors.lean exact_division_conformance.c kind_memory.c \
          path_store_conformance.c Arm64FundedIntrinsics.lean skew_image.py; do
   if contains "${f%.*}" "${NAMES[@]}"; then SOURCES+=("$f"); fi
@@ -268,7 +269,7 @@ BELONGS=(
   SkewImage.lean SkewMeter.lean LoopReentry.lean loop_reentry_fixture.c loop_reentry_inputs.py
   run_all.sh run_lean.sh lean_ffi.c clmm_world.h elf_image.h div_bodies.h kind_host.h sim_test_util.h
   Arm64ExtIsaAudit.lean arm64_ext_isa_audit.c arm64_ext_isa_audit.sh run_ffi_extern_tcb_audit.sh ffi_extern_tcb_audit.c
-  Arm64ImageMem.lean Arm64Pubkey.lean Avx512ByteParity.lean Avx512EncoderVectors.lean
+  Arm64ImageMem.lean Arm64Multi3.lean Arm64Pubkey.lean Avx512ByteParity.lean Avx512EncoderVectors.lean
   BlockLeaders.lean EarlyKernel.lean fission_cert_mutations.c account_roles_conformance.c
   mainnet_run_bench.c simd_batch.c kind_handover_bench.c LoopLicmCensus.lean
 )

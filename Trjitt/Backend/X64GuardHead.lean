@@ -29,8 +29,9 @@ open Trjitt.Backend.X64ColdSlice Trjitt.Backend.X64ColdBroke
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
 
-/-- **The guards of a slice.** The host checks the windows, or takes their pointers back from vector registers, and copies what the slice
-    keeps. It is behind the guards with every window held, or a check has failed for good and it is at the label of the replay. -/
+/-- After the guards, the hit continuation receives the held windows and
+    certificates. The other continuation receives a run to the replay label and
+    `AtGuard`, without evidence of which check failed. -/
 theorem ride_head (X : Setting arch a ir plan fast H) {i : Nat} (hi : i < plan.blocks.size) {vmE : VmState} {d : Int} {c : Nat}
     {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan}
     (h : HeadOk ir plan i sl g0 g1) (hw0 : Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) s) {pcE cuE : Nat}

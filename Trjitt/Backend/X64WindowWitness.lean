@@ -9,8 +9,9 @@ import Trjitt.Backend.X64ProgramWitness
       2: jne r2, r3, 6     5: jne r4, r5, 6
 
 After the full pipeline blocks `[0, 3)` and `[3, 6)` are guarded slices. The first checks three bytes at `r1`, one more than it reads,
-and hands the window to the second (`shape`). `windowed_run`: the image runs as the guest does, for every meter and every value of the
-registers, with nothing assumed. The shared stubs are kept in a hash map whose index is a machine word of unknown width, which the
+and hands the window to the second (`shares`, with `guard`). `shape` records the slot count,
+block count, call flags and entry PC. Given `Begins` and a guest halt, `windowed_run`
+gives `Runs` for a well-formed register-only handler. The shared stubs are kept in a hash map whose index is a machine word of unknown width, which the
 kernel cannot compute. `hot_eq` looks the one stub up with the map's laws, and leaves the rest of the emission to the kernel, for any map.
 -/
 
@@ -323,9 +324,8 @@ theorem image_small : (compileX64 ir plan).code.size < 2 ^ 31 - 4096 := by
   have h' := finalize_size_le (wf_compiled fits) (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
   omega
 
-/-- **The compiled program runs as the guest does.** On every x86-64 machine of the model, for every meter and every value of `r0..r9`:
-    `abiEntry` is a C call of the image, and it returns to the C caller with the exit code, meter, halt pc and result of the guest's
-    run, or the guest's fuel ran out first. -/
+/-- From a canonical entry with `0 ≤ vm.cu.toInt < 2^62`, the image returns with
+    `Observed` for the guest halt, or the model reports exhaustion with positive units left. -/
 theorem windowed_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys)
     (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : X64ProgramWitness.Begins ir vm) (pos : Nat)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) : X64ProgramWitness.Runs arch ir plan hsys vm code vmF pos :=

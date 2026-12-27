@@ -3,8 +3,10 @@ import Trjitt.Backend.X64ColdStore
 /-!
 # One word of the cold stepper is one guest instruction
 
-`insn_step`: from the loop head with a funded word that encodes `i`, the host reaches the step-to-next label
-in the invariant for the guest's next state, or the C caller in `HaltRel` for the guest's halt.
+`insn_step` starts at `AtDecode` for a funded word encoding `i`. It reaches the next
+instruction invariant or reports a halt through `Told`, which adjusts for the prepaid
+debit. `Stepped` also permits an early out-of-compute return when the adjusted next
+balance is negative. See `word_step` in `X64ColdSim` for execution from the loop head.
 -/
 
 namespace Trjitt.Backend.X64ColdSim

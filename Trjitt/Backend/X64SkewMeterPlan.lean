@@ -35,8 +35,9 @@ and proves real `ZellicX86` ISA machine-step soundness over `BitVec 64` `r15`:
      exact `r15 = BitVec.ofInt 64 vm.cu.toInt` (`vm.cu.toBitVec`, `pot = 0`) restoration into
      `X64ColdStepper`.
    - `emitX64SkewRefund_sound`, `emitX64MacroSlackRefund_sound`, `skewChordTransition_preserve_inv`,
-     `skewChordEdge_preserve_inv`, and `skewChordBoundary_exact_cu`: full inductive preservation of
-     `SkewX64HeadInv` across CFG edges with `0` edge instructions and exact `pot = 0` at boundaries.
+     `skewChordEdge_preserve_inv`, and `skewChordBoundary_exact_cu`. The last three derive the
+     edge invariant and exact boundary meter from cost and register equations. They do
+     not count emitted instructions.
 3. **Concrete Multi-Block Tick-Walk Loop + Diamond Code-Size & Branch-Elimination Witnesses:**
    - 5-block tick-walk loop with diamond body + exit (`tickWalkIr`, `tickWalkPlan`, `tickWalkMeter`):
      reduces headers from `5` `SUB+JL` (`50 B`, `5` conditional OOC branches, `3` on the hot heavy loop
@@ -844,13 +845,11 @@ theorem emitX64MacroSlackRefund_sound (prof : Profile) (s : State)
     · rw [hrip, addr_add_add, hsz]
     · rw [evalX64Alu, hsext]
 
-/-! ### 3.1 Cross-Block CFG Edge Invariant Preservation (`0` Edge Instructions!) -/
+/-! ### 3.1 Meter invariants at CFG edges and boundaries -/
 
-/-- **Single-edge potential invariant preservation (`skewChordTransition_preserve_inv`):**
-    After executing a block of static cost `blockCost` with actual guest cost `actualCost ≤ blockCost`
-    (so `vm'.cu.toInt = vm.cu.toInt - actualCost`) and adding any macro slack `(blockCost - actualCost)`
-    to `r15` (`0` instructions when `actualCost = blockCost`), whenever `m.behind blockCost = m'.phi`,
-    the target block-head invariant `SkewX64HeadInv vm' m' sEnd` holds with **0 edge instructions**! -/
+/-- Given the guest debit, register adjustment and matching potentials, the
+    successor satisfies the block-head invariant. This is arithmetic on the supplied
+    states and gives no instruction count. -/
 theorem skewChordTransition_preserve_inv (vm vm' : VmState) (m m' : MeterAt)
     (blockCost actualCost : Nat) (sBody sEnd : State)
     (hbody : SkewX64BodyInv vm m sBody)
@@ -873,11 +872,9 @@ theorem skewChordTransition_preserve_inv (vm vm' : VmState) (m m' : MeterAt)
     omega
   exact ⟨hr15, by omega, hhi, fun _ => hnn⟩
 
-/-- **CFG-edge transition soundness directly from `MeterOk` / `checkMeter = true` (`skewChordEdge_preserve_inv`):**
-    For any intra-function `.jump` or `.cond` block `i` and any successor block `j` with
-    `blocks[j]!.startPc.toNat ∈ (scanBlock ir blocks[i]!).1.succs`, `MeterOk` supplies
-    `ms[i]!.behind blockCost = ms[j]!.phi` automatically, establishing `SkewX64HeadInv vm' ms[j]! sEnd`
-    with **0 edge instructions**! -/
+/-- For the specified successor of a jump or conditional, `MeterOk` supplies
+    the potential match. With the guest cost and register update this yields the
+    successor invariant. The statement leaves the instruction sequence unspecified. -/
 theorem skewChordEdge_preserve_inv (ir : PackedIrProg) (blocks : Array MachBlock)
     (callee : Nat → Bool) (ms : Array MeterAt)
     (hmok : MeterOk ir blocks callee ms)
@@ -909,11 +906,8 @@ theorem skewChordEdge_preserve_inv (ir : PackedIrProg) (blocks : Array MachBlock
   exact skewChordTransition_preserve_inv vm vm' ms[i]! ms[j]!
     blocks[i]!.blockMaxCu.toNat actualCost sBody sEnd hbody hle hvmCu hslack hphiEq hhi
 
-/-- **Boundary exactness (`skewChordBoundary_exact_cu`):**
-    At every `.callSyscall`, `.callImm`, `.callReg`, or `.exit` block under `MeterOk`, after
-    consuming `actualCost ≤ blockCost` CUs and applying any macro slack (`0` instructions when
-    `actualCost = blockCost`), `r15` ALREADY equals `vm'.cu.toBitVec` (`pot = 0`) with **0**
-    boundary refund instructions! -/
+/-- At a checked boundary the supplied debit and slack equations give an exact,
+    nonnegative guest balance in `r15`. This does not count refund instructions. -/
 theorem skewChordBoundary_exact_cu (ir : PackedIrProg) (blocks : Array MachBlock)
     (callee : Nat → Bool) (ms : Array MeterAt)
     (hmok : MeterOk ir blocks callee ms)

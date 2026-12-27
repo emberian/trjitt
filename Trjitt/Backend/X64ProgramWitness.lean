@@ -9,8 +9,9 @@ import Trjitt.Ir.TargetIrWfPasses
 /-!
 # Compiled programs on an existing host
 
-`checked_run`: any covered program runs as the guest does, on a host that exists
-(`registerHost`), from a C call that exists (`callAbi_call`), for every register-only syscall handler.
+For a covered program with a small image and the stated stack configuration,
+`checked_run` gives `Runs` from `Begins` and a guest halt. It uses `registerHost`
+with a well-formed register-only syscall handler.
 
 * `small_run`: the program of `X64DriverInstance`, `mov64 r0, 7; add64 r0, r1; ja +1; exit; exit`. Nothing is
   assumed.
@@ -23,7 +24,7 @@ import Trjitt.Ir.TargetIrWfPasses
   Its two hypotheses say that the image is small. The emitter keys its shared stubs and cold words by a hash
   map, whose index is a machine word of unknown width, so the kernel cannot compute the size.
 
-Every meter a caller may pass is allowed (`UnitsOk`), however low. `X64TxRunUniversal` has the statements about every verified program.
+`UnitsOk` requires `0 ≤ vm.cu.toInt < 2^62`. `X64TxRunUniversal` has the statements about every verified program.
 -/
 
 namespace Trjitt.Backend.X64ProgramWitness
@@ -56,8 +57,9 @@ structure Begins (ir : PackedIrProg) (vm : VmState) : Prop where
   r10   : vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64
   units : UnitsOk vm
 
-/-- **The image runs as the guest does.** `abiEntry` is a C call of the image. It returns to the C caller with the exit
-    code, meter, halt pc and result of the guest's run, or the guest's fuel ran out first. -/
+/-- A native return matches the meter. Status is exact except that a syscall abort
+    may have any nonzero status. The PC is compared outside exhaustion and r0 only
+    on success. A model fuel cutoff with positive guest units requires no return. -/
 def Runs (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHandler} (hsys : RegisterSyscalls sys)
     (vm : VmState) (code : ExitCode) (vmF : VmState) (pos : Nat) : Prop :=
   (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
@@ -65,7 +67,8 @@ def Runs (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHa
       ((abiEntry (callAbi ir.cfg.maxCallDepth) (compileX64 ir plan).code 0 vm, pos), .of vm) m' ∧
     Observed (callAbi ir.cfg.maxCallDepth) code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
-/-- **Every checked program with a small image**, on every x86-64 machine of the model. -/
+/-- Under coverage, size, stack and entry hypotheses, the register-only host gives
+    `Runs` with the observation conditions above. -/
 theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
     (hC : X64ProgramSim.Covered ir plan fast)
     (hsize : (compileX64 ir plan).code.size < 2 ^ 31 - 4096) (F : StackFacts ir)

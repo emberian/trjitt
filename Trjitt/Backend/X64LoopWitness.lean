@@ -5,7 +5,7 @@ import Trjitt.Backend.X64ColdFits
 # A compiled loop
 
 `Spin.spin_loop_run`: `add64 r1, -1; jne r1, 0, 0; exit`, a verified program whose first block
-branches back to itself. For every nonzero counter and every meter from 0 up the image returns what the guest computes:
+branches back to itself. For every nonzero counter and every meter satisfying `0 ≤ cu.toInt < 2^62` the image returns what the guest computes:
 success with `2 n + 1` units used, or out of compute with an empty meter. Nothing is assumed about the size of the image.
 -/
 
@@ -209,9 +209,9 @@ theorem begins (n : UInt64) (cu : Int64) (hu : 0 ≤ cu.toInt ∧ cu.toInt < 2 ^
     rw [show ir.version = .v0 by decide +kernel, show ir.cfg.maxCallDepth * ir.cfg.stackFrameSize = 262144 by decide +kernel]
   · show (0x200001000 : UInt64) = _; decide +kernel
 
-/-- **The loop runs as the guest does, for every nonzero counter `n` and every meter `cu` from 0 to 2^62.** With `2 n + 1` units or more the image
-    returns success and that many units less, whether the guest came through the four copies or the single one. With fewer it returns
-    out of compute with an empty meter, wherever in a round the meter ran out. The host always gets back to the C caller. -/
+/-- For nonzero `n` and `0 ≤ cu.toInt < 2^62`, the compiled loop returns to the
+    caller. Success costs exactly `2 * n.toNat + 1` units. A smaller budget gives
+    out of compute with zero units left. -/
 theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSyscalls sys) (hwf : TargetSyscallWf sys) (n : UInt64) (hn : n ≠ 0)
     (cu : Int64) (h0 : 0 ≤ cu.toInt) (hi : cu.toInt < 2 ^ 62) (pos : Nat) :
     ∃ (code : ExitCode) (vmF : VmState) (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧

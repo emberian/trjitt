@@ -2,9 +2,11 @@ import Trjitt.Backend.X64PlannedSlots
 import Trjitt.Ir.TargetIrWfPasses
 
 /-!
-# Every planned program is covered
+# Coverage for admissible x86-64 plans
 
-`covered_of_planned`: the plan `buildMachPlan` makes of a well-formed program, laid out in any order, has everything the simulation of the x86-64 backend asks for.
+`covered_of_planned` assumes a well-formed target IR, sound call flags and a
+well-laid-out plan from `buildMachPlan`. The entry slot must be nonempty and the
+image must satisfy `DriverFits`.
 -/
 
 namespace Trjitt.Backend.X64PlannedCover
@@ -881,7 +883,8 @@ theorem mid_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg with r
       · right; rw [e])
     rw [h2] at this; exact this
 
-/-- **Every planned program is covered**, whatever the order its blocks are laid out in. -/
+/-- Given the planning and fit conditions and an instruction at entry, the plan
+    satisfies the simulation's coverage requirements. -/
 theorem covered_of_planned (wf : TargetIrWf ir) (flags : CallFlagsWf ir { cfg with rpoOrder := #[] }) (canon : LaidPlanWf packedSemantics ir (buildMachPlan ir cfg))
     (entry : (ir.getSlot ir.entryPc == .empty) = false) (fits : DriverFits ir (buildMachPlan ir cfg)) :
     X64ProgramSim.Covered ir (buildMachPlan ir cfg) (fastOf ir) := by

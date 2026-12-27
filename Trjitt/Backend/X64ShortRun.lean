@@ -31,14 +31,17 @@ inductive Fated (ir : PackedIrProg) (sys : SyscallHandler) (code : ExitCode) (vm
   | later {st st' : PackedIrState} {c : Nat} (h : Took ir sys c st st') (h' : Fated ir sys code vm st') :
       Fated ir sys code vm st
 
-/-- **The guest runs out of units**, some steps from here and without a system call on the way: none are left then, and what only a system call
-    touches is as it is here. -/
+/-- Eventual out-of-compute halt with zero remaining units and the initial
+    return data and program ID. Endpoint agreement allows intermediate calls,
+    including a continuing syscall that preserves those fields. -/
 def Spent (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) : Prop :=
   ∃ vm, Fated ir sys .outOfCompute vm st ∧ vm.cu = 0 ∧ HostSide.of vm = .of st.vm
 
 theorem Spent.of_zero {st : PackedIrState} (h : st.vm.cu = 0) : Spent ir sys st :=
   ⟨st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st (by rw [h]; decide))), h, rfl⟩
 
+/-- Prepend a continuing step that preserves the two host fields. The step
+    itself need not be free of syscalls. -/
 theorem Spent.later {st st' : PackedIrState} {c : Nat} (h : Took ir sys c st st') (hs : HostSide.of st'.vm = .of st.vm) (h' : Spent ir sys st') :
     Spent ir sys st := by
   obtain ⟨vm, h1, h2, h3⟩ := h'
@@ -279,7 +282,8 @@ def Runs (ir : PackedIrProg) (sys : SyscallHandler) (P : PackedIrState → Prop)
     st.vm.pc + (ir.getSlot st.vm.pc).slotSpan < endPc → Plain ir st ∧ (∃ c t, Took ir sys c (st.atCu b) t ∧ minCuOf (ir.getSlot st.vm.pc) ≤ c ∧
       t.vm.pc = st.vm.pc + (ir.getSlot st.vm.pc).slotSpan ∧ ∀ v, P (t.atCu v))
 
-/-- **A guest with fewer units than `scan` counts runs out in the block**, and meets no fault before. -/
+/-- Under `Runs` and the final-slot hypothesis, a shortfall against `scan` gives
+    eventual exhaustion as in `Spent`. That conclusion gives no bound on the halt PC. -/
 theorem scan_spent {P : PackedIrState → Prop} {endPc : Nat} (R : Runs ir sys P endPc)
     (last : ∀ st, P st → st.vm.pc < endPc → mayFault (ir.getSlot st.vm.pc) = false → ¬ st.vm.pc + (ir.getSlot st.vm.pc).slotSpan < endPc →
       0 < st.vm.cu.toInt → st.vm.cu.toInt < minCuOf (ir.getSlot st.vm.pc) → Spent ir sys st) :

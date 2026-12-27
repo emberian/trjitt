@@ -319,9 +319,9 @@ theorem back_live (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
   · rw [hg]
     exact h.regs.r15.trans hcu
 
-/-- **A slice's cold replay.** `β` are the units the guest `st` has beyond those of the guest that runs natively, and `cost` is what the block has
-    paid for this slice and what follows. Behind the call the guest has run the words and the host holds the rest; or the guest halted at one of
-    them, or the host refused a store of a guest without units, and the C caller has been told. -/
+/-- Cold replay either resumes behind the call with debit `cost + β - toks.length`,
+    reports a guest halt through `Told`, or returns out of compute through `Cut` after
+    a continuing prefix. The last alternative identifies no particular instruction. -/
 theorem deopt_run (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict bias) {deoptS : UInt32}
     (N : EntriesAt img off deoptS core) (hwf : AbiWf a) (himg : img.size ≤ a.codeLen) {k : Nat} {st : PackedIrState}
     {x pc : UInt32} {cost β : Int} (hs : cost.natAbs < 2 ^ 31) (h : Live arch.profile a img ver cfg vmE bias ret thunk k st (cost + β) s)

@@ -3,9 +3,9 @@ import Trjitt.Backend.X64ProgramDefs
 /-!
 # A lone window access inside a block
 
-`ride_lone`: in front of a lone-access item the host calls the stub, saves the pointer if the vector plan asks for it, and
-makes the access. It is behind the access with the guest one step on, or the access is refused and the host is back in the C
-caller with the guest's access violation, or with the news that the units ran out.
+`ride_lone` gives a positive guest path to the following PC with a corresponding
+host state, or a general block exit (`Out`), which can itself continue execution.
+The result specifies neither an exact guest step count nor a particular stub call.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim

@@ -4,8 +4,8 @@ import Trjitt.Backend.X64SysKit
 /-!
 # Halting in the cold stepper
 
-From the out-of-compute, division and access-violation labels to the C caller: `HaltRel` with the guest
-state of the halting word.
+The out-of-compute, division and access-violation paths report `Told`. If the adjusted
+meter is negative, the C caller observes exhaustion with zero units and PC zero.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
@@ -245,7 +245,8 @@ theorem div_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts
   exact leave_haltRel P hE hGc h h4 (fun _ hf _ => hf) (coldF_regs HL G R) L.rbx L.rsp (L.rsi.trans (by rw [hpc])) hcu hrng hvm
     (by decide) hb ql hT
 
-/-- **An access violation.** The faulting address is in `rdx`, the width in `r14d`. -/
+/-- Return from the access-violation path through `Told`. A negative adjusted meter
+    yields out of compute. The contract leaves the fault address and width unspecified. -/
 theorem av_haltRel (P : ColdPlace a p) (hE : EntryFrame a p E) (hG : StackFacts p G)
     (hGc : Fact.w64 (.stk (p + 8)) a.ctx ∈ G) (H : HaltCode img off n bias epi) {j : Nat} (hj : j = 14 ∨ j = 15)
     (h16 : off (lid n 16) < img.size)

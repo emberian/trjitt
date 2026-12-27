@@ -3,10 +3,9 @@ import Trjitt.Backend.X64ColdInsn
 /-!
 # A cold run
 
-`StreamAt` is a reference stream in the image. `cold_run` is the induction over it: from the loop head the
-host follows `runToks`, the guest's run over the words of the stream. It returns to the C caller in `HaltRel`
-where the guest halts, or stands behind the last word: at the return of a deopt run with the refund the
-words left, or at the out-of-compute halt.
+`cold_run` follows a reference stream in the image. It can reach the end of the stream
+in `Cold`, report the guest halt through `Told`, or return out of compute early through
+`Cut`. A negative adjusted meter also changes a `Told` outcome to out of compute.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
@@ -337,12 +336,14 @@ theorem word_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
 theorem back_pos {st : PackedIrState} {k : Nat} (h : ((k + 1 : Nat) : Int) ≤ st.vm.cu.toInt) : ¬ st.vm.cu ≤ 0 := by
   rw [Int64.le_iff_toInt_le, Int64.toInt_zero]; omega
 
-/-- **A run ended within the words `toks`**: the host refused the store of one of them, for which the meter had no unit left. -/
+/-- A continuing prefix leaves at least one word and the adjusted next balance is
+    negative. The host returns out of compute. The remaining opcode and any host refusal
+    are unspecified. -/
 def Cut (a : X64Abi) (p : PackedIrProg) (sys : SyscallHandler) (β : Int) (toks : List Token) (st : PackedIrState) (s : State) : Prop :=
   ∃ done rest st1, toks = done ++ rest ∧ rest ≠ [] ∧ runToks p sys done st = .cont st1 ∧ Dead a (st1.vm.cu.toInt - 1 - β) s
 
-/-- **A deopt run.** From the loop head with the stream of `toks`, for a guest with a unit for every word, `β` of which the meter may not
-    have. The meter is not looked at; a store may be refused once it is below 0. -/
+/-- From the loop head with guest funding for all words, account for a native
+    deficit of `β` units. The result admits both adjusted halts and early exhaustion. -/
 theorem cold_run (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias k0 kD p G E) {prog : PackedIrProg}
     (hver : prog.version = ver) (hcfg : prog.cfg = cfg) (hm : 1 < md.toNat) {β : Int} {toks : List Token} {rp : Nat}
     (hS : StreamAt img (off pool) toks rp) : ∀ {st : PackedIrState} {HL : HostLayout} {rf cu : BitVec 64} {s : State},

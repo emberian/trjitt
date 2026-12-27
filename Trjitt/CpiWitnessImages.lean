@@ -109,7 +109,9 @@ theorem caller_bytes : 0 < (Arm64Driver.fin callerIr (planFor callerIr)).1.bytes
 
 theorem callee_bytes : 0 < (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size ∧ (Arm64Driver.fin calleeIr (planFor calleeIr)).1.bytes.size < 2 ^ 20 := by decide +kernel
 
-/-- A small program is compiled as the optimizer left it. Stated for any program, so that nobody compares two images by running the compiler. -/
+/-- For a small, nonempty ARM64 emission the program image has nonzero
+code size. The proof uses `compile_fast` and preservation of size across
+fixups. Raw driver bytes precede those fixups. -/
 theorem made_of_ir {T : Text} {ir : PackedIrProg} (e : T.ir .full = ir)
     (h1 : 0 < (Arm64Driver.fin ir (planFor ir)).1.bytes.size ∧ (Arm64Driver.fin ir (planFor ir)).1.bytes.size < 2 ^ 20) :
     ((⟨T, .full, #[]⟩ : CpiNative.Program).image 1).code.size ≠ 0 := by

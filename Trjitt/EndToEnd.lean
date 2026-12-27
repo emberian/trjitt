@@ -548,7 +548,10 @@ theorem lcnf_abort_verifiedTarget_e2e_sound_with_pass
     · exact ⟨k, ms', vmOpt, hk, hsteps, hhalt, (hr0Opt rfl).trans hr0Sbpf, by rw [hmemOpt]; exact hmemSbpf⟩
     · cases hco
 
-/-- **Quantitative LCNF Trap → Native `VerifiedTarget` End-to-End Theorem.** -/
+/-- A source trap other than `outOfCompute` leads to a native halt related
+    by `haltRel` at the same code, given the compiled program, fit, host and
+    funded entry. For `accessViolation`, `AccessOk` requires zero frame words.
+    The quantitative upper bound concerns sBPF steps. The native count is positive. -/
 theorem lcnf_trap_verifiedTarget_e2e_sound_with_pass
     {Arch MState : Type} [vt : VerifiedTarget Arch MState packedSemantics]
     (opt : VerifiedPackedPass packedSemantics.runFuel)

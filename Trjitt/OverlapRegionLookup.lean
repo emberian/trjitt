@@ -423,8 +423,10 @@ theorem arm64_store_direct (S : ArmStore base i s t tab) (h : CoherentOverlappin
   obtain ⟨u, cu, hu⟩ := run
   exact ⟨u, cu, hu.trans (overlap_lookup_load_sound h hA (List.getElem_mem hi) hk hin hh)⟩
 
-/-- **A store is never refused on ARM64.** For a store of up to 8 bytes inside a writable account the helper either leaves with the
-    account's own host address, and then every byte is in a marked chunk, or it calls the host. -/
+/-- ARM64 helper dispatch for a store of one to eight bytes inside a
+    writable account. At `i + 40` the address is translated and all bytes
+    are marked. The other branch reaches `i + 44`. A host response and
+    completion of the store require separate arguments. -/
 theorem arm64_overlap_store (S : ArmStore base i s t tab) (h : CoherentOverlappingTable accts t) (hA : A ∈ accts)
     (hw : A.writable = true) (hk : 0 < (r (.GPR xWin1) s).toNat) (hk8 : (r (.GPR xWin1) s).toNat ≤ 8)
     (hin : A.Inside (r (.GPR xWin0) s).toNat (r (.GPR xWin1) s).toNat) :

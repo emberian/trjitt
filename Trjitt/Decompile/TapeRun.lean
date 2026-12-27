@@ -24,7 +24,9 @@ structure Compiled (Ps : Array Prog) (D : Dag) (paths : Array Path) (text : Byte
   small    : text.size / 8 < 2 ^ 23
   checked  : codeOk Ps prog D paths C = true
 
-/-- Checked stamped paths: dominating version-pure facts `assumed` are elided and verified by `codeOkAssuming`. -/
+/-- Verified text and code checked relative to `assumed`. For lowerings
+with stamped entries, `lowerTapes_stamped_compiled` supplies the separate
+dominance and account coverage checks used by `stampedEntry_sound`. -/
 structure CompiledAssuming (Ps : Array Prog) (D : Dag) (paths : Array Path) (text : ByteArray) (prog : VerifiedProgram) (C : PathCode) (assumed : List Fact) : Prop where
   verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok prog
   small    : text.size / 8 < 2 ^ 23
@@ -38,8 +40,9 @@ def Follows (Ps : Array Prog) (paths : Array Path) (C : PathCode) (M : Mem) (cod
 section
 variable {Ps : Array Prog} {D : Dag} {paths : Array Path} {text : ByteArray} {prog : VerifiedProgram} {C : PathCode} {M : Mem} {sys : SyscallHandler} {fuel : Nat} {vm vmF : VmState} {code : ExitCode}
 
-/-- **What the caller sets up** before the image runs, beside a transaction's start: the inputs lie in the frame; the accounts, and the data of programs, are mapped where the code looks at them itself; and
-the data of the program whose functions the code re-runs has its own address. -/
+/-- The caller loads the frame inputs. `Mapped` and `DataAt` constrain
+the values of successful account and program-data loads in their respective
+domains. They do not require the loads to succeed. -/
 structure Given (Ps : Array Prog) (prog : VerifiedProgram) (C : PathCode) (M : Mem) (vm : VmState) : Prop where
   loaded : C.Loaded M (stk vm)
   mapped : Mapped prog.cfg (world Ps M) vm.mem

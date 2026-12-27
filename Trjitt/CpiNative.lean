@@ -22,8 +22,8 @@ That a caller and the program it calls do not share an address space is how the 
 called program a context and a stack of its own. On x86-64 a called program is placed so that the runtime answers its memory syscalls too, and not
 the image. As for one image, the theorems say that there is such a run: a host may have choices, and a step is a relation.
 
-**How it is proved.** By induction on how deep calls may go. If calls to depth `d` run right, the runtime that makes them meets the contract that code compiled
-against the syscalls `cpi … (d + 1)` was proved with, and the theorem about one image gives a run on it.
+**How it is proved.** By induction on how deep calls may go. If calls to depth `d` run right, the runtime admits a host contract for
+`cpi … (d + 1)`. Each transition of that contract is a runtime answer, so the run supplied by the one-image theorem is a runtime run.
 -/
 
 namespace Trjitt.CpiNative
@@ -496,7 +496,9 @@ abbrev giver (W : K.Wf) (d : Nat) (c : γ) {env : HostEnv} (hw : EnvWf env)
     (hm : env.answers = true → MemSyscalls.BuiltinMem (cpi (progs X) K d c)) : HostCallContract (X c).text.ver env (cpi (progs X) K d c) :=
   Arm64SlowMem.memoryHost (X c).text.ver env hw (cpi_memory W d c) hm
 
-/-- **The runtime that runs images meets the contract** that code compiled against `cpi` was proved with. -/
+/-- There is a host contract whose calls are allowed by `answers`. On an
+invocation the construction also requires the `giver` transition. This
+suffices for existence of a run and leaves the converse inclusion open. -/
 theorem contract (W : K.Wf) (S : Starts X K) {R : Hosts X K} (d : Nat) (ih : ∀ e, d = e + 1 → Right X K R e) (c : γ) (env : HostEnv) (hw : EnvWf env)
     (hb : env.answers = true → MemSyscalls.BuiltinMem (K.base d c)) (hm : env.answers = true → MemSyscalls.BuiltinMem (cpi (progs X) K d c)) :
     ∃ N : HostCallContract (X c).text.ver env (cpi (progs X) K d c),

@@ -7,8 +7,8 @@ import Trjitt.Decompile.SlotSpecFissionBridge
 # The images that run behind a skipped prefix
 
 `trjitt_cabi_fast_prefix_resume_code` compiles `resumeIr`: the program behind the prefix, through either pipeline. `resume_on`: a host that patches the state
-as the plan says and calls that image reads what the bytecode interpreter computes for the whole program from the state before the prefix. It is
-`ExportsProved.image_on` for these images, for any verified backend.
+as the plan says gets the exit observations of `ExportsProved.image_on` for the whole program, subject to the same
+exception for out-of-compute with positive CU.
 -/
 
 set_option autoImplicit false
@@ -55,9 +55,11 @@ theorem handover_entry {env : SlotEnv} {plan : FastPrefixPlan} {sp : SparseFastP
   rw [← Array.foldl_toList, patched_regs, h]
   exact Nat.le_refl 11
 
-/-- **Native code behind a skipped prefix.** The two checks of the plan passed (`planPrepared_checked`), the call matches the plan's environment, and the
-units suffice for the prefix. The host patches the state (`sp.apply`), takes the prefix's units off, and calls the image of `resumeIr`. It reads what
-the interpreter computes from the state before the prefix. -/
+/-- For a checked, matching plan and a funded prefix, the host enters
+    `resumeIr` at the patched state after the prefix debit. A clean native
+    return gives `Reads` for the original run (CU, exit code up to the abort
+    convention, PC except on out-of-compute, and `r0` on success).
+    An out-of-compute result with positive CU need not give a native run. -/
 theorem resume_on {Arch MState : Type} (vt : VerifiedTarget Arch MState packedSemantics) (T : Text) (o : OptPreset)
     {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {env : SlotEnv} {plan : FastPrefixPlan} {sp : SparseFastPlan}
     (he : ((ir1 T).getSlot (ir1 T).entryPc == .empty) = false) (hpc : sp.resumePc < (ir1 T).numSlots)

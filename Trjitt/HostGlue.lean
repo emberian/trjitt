@@ -9,7 +9,7 @@ at once, and entries that ask the host before a store. An account that is not tr
 `shows` is the table, and `shows_table` says that it serves the guest (`TableOk`), whatever the marks are.
 
 `emberdancer` is what `trjitt_refresh_all_regions` and `trjitt_publish_regions` list, `agave` what `fill_regions` of the Agave adapters
-lists. `host_table`: the table of either serves the guest.
+lists. `host_table` proves service for a table with the specified count, entries and opening conditions.
 -/
 
 namespace Trjitt.HostGlue
@@ -437,7 +437,9 @@ theorem items_lists (hR : Regions m) (hF : C.Fits m) : Lists (C.items m) m := by
 def Choice.Opens (C : Choice) (m : GuestMem) (opened : MemRegionId → Nat) : Prop :=
   ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ opened rid ∨ (C.lead = true ∧ rid ≠ .input)
 
-/-- **The table of every host serves the guest**, however far it opened stack and heap. -/
+/-- Given `Regions` and `Fits`, a table matching `shows` in count and entries
+    serves the guest if `Opens` holds. Input must be fully open. Partial stack
+    and heap openings require `C.lead = true`, which lists both regions. -/
 theorem host_table {Q : TxPlaces} (hR : Regions m) (hF : C.Fits m) (hO : C.Opens m Q.opened) (hc : Q.count = (shows (C.items m) m).length)
     (hs : ∀ k (hk : k < (shows (C.items m) m).length), Q.shows k = (shows (C.items m) m)[k]) : TableOk (Q.layout m) m :=
   shows_table (fun rid hr => (hO rid hr).imp_right fun ⟨hl, hi⟩ => by

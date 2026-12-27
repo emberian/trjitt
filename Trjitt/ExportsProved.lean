@@ -9,8 +9,8 @@ import Trjitt.Backend.Arm64Inst
 
 `registries_export` is about `trjitt_cabi_compile_code_with_registries_preset_workers`, which `trjitt_host_compile_with_registries` calls: the bytes it returns are an
 image of `compileFor`. `image_x64` and `image_arm64`: a run of such an image ends with what the bytecode interpreter computes, for every text, both pipelines and
-every version. There is no coverage check among the premises, and the number of threads does not matter. `image_x64_ends` and `image_arm64_ends` add what a
-program that ends with `ok` leaves behind: the memory the caller finds, accounts included, and the return data on the host's side.
+every version. There is no coverage check among the premises, and the number of threads does not matter. With `SyscallsMetered`, the
+`image_x64_ends` and `image_arm64_ends` theorems also give the final memory, accounts included, and the host side on success.
 -/
 
 set_option autoImplicit false
@@ -99,10 +99,12 @@ theorem compileFor_arm64 (order : Array UInt32) : compileFor 1 order = Arm64Targ
 /-- The plan of a program, as both backends are given it. -/
 abbrev planFor (ir : PackedIrProg) : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
-/-- **x86-64.** A host that meets the contract calls the image on any state the program may start in. After some number of steps it is back behind the call and
-    reads what the interpreter computes. The other case is a step bound that ran out before the units did. `order` is any layout hint.
-    After `ok` the program's final memory is in the caller's hands, accounts included, and the return data on the host's side. A run that ends for want of units
-    leaves on the host's side what the interpreter's own system calls left there, unless the terminal syscall in this execution exhausted the budget. -/
+/-- The x86-64 image returns with `Reads`, unless the interpreter reports
+    out-of-compute with positive CU. The stronger memory and host-side
+    conclusions on the return branch require `SyscallsMetered sys`. Then
+    success gives the final memory and host side. On out-of-compute the
+    host side agrees or a `CallTrace` witnesses the terminal syscall in
+    this execution. `order` may be any layout hint. -/
 theorem image_x64_ends (T : Text) (o : OptPreset) {order : Array UInt32} (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31)
     {s : X64AdequacyBundle.Site} {sys : SyscallHandler} (hsys : TargetSyscallWf sys)
     (host : X64AdequacyBundle.Host s (compileFor 2 order (T.ir o) (planFor (T.ir o))) T.ver T.cfg sys)

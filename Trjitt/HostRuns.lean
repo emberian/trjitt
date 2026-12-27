@@ -5,12 +5,10 @@ import Trjitt.ExportsTransaction
 /-!
 # The images the C interface returns, on the memory that our hosts show them
 
-`Text.tx_runs` asks for a placement that is well formed (`TxPlacement.Wf`): nothing overlaps, and the region table serves the guest. Here the
-second part is not asked for but proved, for the tables that emberdancer and the Agave adapters build (`HostGlue.emberdancer`, `HostGlue.agave`):
-stack and heap open to stores in part and listed a second time, accounts in pieces that overlap, accounts that may grow, and an image that may answer the
-memory system calls itself. `emberdancer_runs`, `agave_runs`: whatever the accounts, the marks and the open lengths are, the image runs as the program does.
-
-What is left to assume is `Lies`: the host's memory is in user space, its parts do not overlap, and the native stack has room.
+`Text.tx_runs` requires `TxPlacement.Wf`, including a table that serves the guest.
+For `HostGlue.emberdancer` and `HostGlue.agave` the placement must satisfy `Lies`, including nonoverlap and native stack space.
+The caller also supplies `Built` for the chosen host, including region sizes, openings, the table count and the entries.
+`Built.table` derives table correctness from these obligations and the transaction memory conditions.
 -/
 
 set_option autoImplicit false
@@ -80,7 +78,9 @@ theorem Text.emberdancer_runs (bounded : Bool) (mark : Nat → Mark) (growable :
     X64ProgramWitness.TxRunsMemAt arch P T.ver (compileFor 2 order (T.ir o) (planFor (T.ir o))).code hsys vm code vmF pos :=
   T.host_runs o order hsys hwf _ hcode arch hP hC hmem hsize S pos hrun
 
-/-- **On the memory of the Agave adapters**: `tracked` says that they bound what a program writes to stack and heap. -/
+/-- For a placement satisfying `Lies` and a table satisfying `Built` for
+    the Agave choice, apply `host_runs`. The adapter must establish `Built`.
+    `tracked` selects whether to track writes to stack and heap. -/
 theorem Text.agave_runs (tracked inputGrows : Bool) (own growable : Nat → Bool)
     (hcode : 3 * (compileFor 2 order (T.ir o) (planFor (T.ir o))).code.size < 2 ^ 31) (arch : X64Arch)
     {P : X64EntryLive.TxPlacement} (hP : P.Lies T.cfg vm.mem) (hC : Built P.places (agave tracked inputGrows own growable) vm.mem)

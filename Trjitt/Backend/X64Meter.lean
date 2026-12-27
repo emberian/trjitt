@@ -477,6 +477,134 @@ def collect (cost : Array Nat) (ends : Array (End × Nat)) (n m zr : Nat) (zs : 
     collect cost ends n m zr zs up d free test calls run fn size k (i + 1)
       (out.push { phi := a, charge := charge, test := test[i]!, sure := ends[i]!.2, run := run[i]!, out := size[f]!, leaf := !calls[f]! })
 
+/- The proposal has at most two nodes per block and one for zero. On inputs
+   with 32-bit node numbers keep a node in one word. The low half is the
+   parent plus one, or zero at a root. The high half of an edge is its signed
+   displacement. A root instead holds its rank and the distances to the
+   lowest and highest members of its class. Both distances are at most room.
+   As for the general proposal, check decides whether to use the result. -/
+namespace Forest
+
+open Trjitt.FastByteSlab
+
+@[inline] private def readNode (nodes : ByteArray) (x : UInt32) : UInt64 :=
+  baReadU64LE nodes (8 * x.toNat)
+
+@[inline] private def writeNode (nodes : ByteArray) (x : UInt32) (v : UInt64) : ByteArray :=
+  baWriteU64LE nodes (8 * x.toNat) v
+
+@[inline] private def pair (x : UInt32) (d : Int32) : UInt64 :=
+  x.toUInt64 ||| (d.toUInt32.toUInt64 <<< 32)
+
+@[inline] private def delta (v : UInt64) : Int32 := Int32.ofUInt32 (v >>> 32).toUInt32
+
+@[inline] private def lower (v : UInt64) : Int32 := -Int32.ofUInt32 ((v >>> 40).toUInt32 &&& 0xfff)
+@[inline] private def upper (v : UInt64) : Int32 := Int32.ofUInt32 (v >>> 52).toUInt32
+
+@[inline] private def root (rank : UInt8) (l h : Int32) : UInt64 :=
+  (rank.toUInt64 <<< 32) ||| ((-l).toUInt32.toUInt64 <<< 40) ||| (h.toUInt32.toUInt64 <<< 52)
+
+/-- One walk returns both the representative and the displacement to it.
+    Rank increases only on joining two classes of equal rank. -/
+private def climb (nodes : ByteArray) (x : UInt32) (s : Int32) (left : UInt8) : UInt64 :=
+  let v := readNode nodes x
+  if v.toUInt32 == 0 || left == 0 then pair x s
+  else climb nodes (v.toUInt32 - 1) (s + delta v) (left - 1)
+termination_by left.toNat
+decreasing_by
+  have h : left ≠ 0 := by
+    intro he
+    subst left
+    simp at *
+  have hp : left.toNat ≠ 0 := fun h0 => h (UInt8.toNat_inj.mp h0)
+  have h1 : (1 : UInt8) ≤ left := UInt8.le_iff_toNat_le.mpr (by change 1 ≤ left.toNat; omega)
+  rw [UInt8.toNat_sub_of_le _ _ h1, show (1 : UInt8).toNat = 1 by rfl]
+  omega
+
+@[inline] private def find (nodes : ByteArray) (x : UInt32) : UInt64 :=
+  let v := readNode nodes x
+  if v.toUInt32 == 0 then x.toUInt64 else climb nodes (v.toUInt32 - 1) (delta v) 63
+
+/-- Put the first endpoint `cost` units above the second. The zero-cost
+    joins are the edge constraints. Later joins implement block release. -/
+private def join (nodes : ByteArray) (x y : UInt32) (cost : Int32) : ByteArray :=
+  let u := find nodes x
+  let v := find nodes y
+  let a := u.toUInt32
+  let b := v.toUInt32
+  if a == b then nodes else
+  let o := delta v + cost - delta u
+  let ra := readNode nodes a
+  let rb := readNode nodes b
+  let l := min (lower rb) (lower ra + o)
+  let h := max (upper rb) (upper ra + o)
+  if h - l > 400 then nodes else
+  let r := (ra >>> 32).toUInt8
+  let s := (rb >>> 32).toUInt8
+  if r ≤ s then
+    let new := root (if r == s then s+1 else s) l h
+    let nodes := if new == rb then nodes else writeNode nodes b new
+    writeNode nodes a (pair (b+1) o)
+  else
+    let new := root r (l-o) (h-o)
+    let nodes := if new == ra then nodes else writeNode nodes a new
+    writeNode nodes b (pair (a+1) (-o))
+
+private def connect (first n : UInt32) (entry : Array Bool) (kind fst snd : Array Nat) :
+    Nat → UInt32 → ByteArray → ByteArray
+  | 0, _, nodes => nodes
+  | k+1, i, nodes =>
+    let z := 2*n
+    let a := fst[i.toNat]!.toUInt32
+    let b := snd[i.toNat]!.toUInt32
+    let a := if a < n then a else z
+    let b := if b < n then b else z
+    let e := kind[i.toNat]!
+    let nodes := if i == first || entry[i.toNat]! then join nodes i z 0 else nodes
+    let nodes := join nodes (n+i) (if e < 2 then a else z) 0
+    let nodes := if e == 0 || e == 5 then nodes else if e == 1 then join nodes (n+i) b 0 else join nodes a z 0
+    connect first n entry kind fst snd k (i+1) nodes
+
+private def releaseInOrder (cost : Array Nat) (n : UInt32) (sorted : Array Nat) :
+    Nat → UInt32 → ByteArray → ByteArray
+  | 0, _, nodes => nodes
+  | k+1, j, nodes =>
+    let i := sorted[j.toNat]!.toUInt32
+    let c := cost[i.toNat]!.toUInt32
+    -- A difference larger than the entire class width cannot fit.
+    let nodes := if c > 400 then nodes else join nodes (n+i) i (Int32.ofUInt32 c)
+    releaseInOrder cost n sorted k (j+1) nodes
+
+@[inline] private def phiAt (nodes : ByteArray) (zero : UInt64) (i : UInt32) : Int :=
+  let u := find nodes i
+  (if u.toUInt32 == zero.toUInt32 then delta u - delta zero else delta u).toInt
+
+private def finish (cost : Array Nat) (ends : Array (End × Nat)) (n : UInt32) (nodes : ByteArray)
+    (zero : UInt64) (test calls : Array Bool) (run fn size : Array Nat) : Nat → UInt32 → Array At → Array At
+  | 0, _, out => out
+  | k+1, i, out =>
+    let j := i.toNat
+    let a := phiAt nodes zero i
+    -- A successful release makes this difference zero, including for
+    -- endpoints already in the same class. No separate flag is needed.
+    let charge := a + Int.ofNat cost[j]! - phiAt nodes zero (n+i)
+    let f := fn[j]!
+    finish cost ends n nodes zero test calls run fn size k (i+1)
+      (out.push { phi := a, charge, test := test[j]!, sure := ends[j]!.2, run := run[j]!, out := size[f]!, leaf := !calls[f]! })
+
+def propose (first n : Nat) (cost : Array Nat) (entry : Array Bool) (kind fst snd sorted : Array Nat)
+    (ends : Array (End × Nat)) (test calls : Array Bool) (run fn size : Array Nat) : Array At :=
+  let nodes := ElfReloc.zeroByteArray (8 * (2*n+1))
+  let nodes := connect first.toUInt32 n.toUInt32 entry kind fst snd n 0 nodes
+  let nodes := releaseInOrder cost n.toUInt32 sorted n 0 nodes
+  let zero := find nodes (2*n.toUInt32)
+  finish cost ends n.toUInt32 nodes zero test calls run fn size n 0 (Array.mkEmpty n)
+
+end Forest
+
+@[noinline] private def flags (n : Nat) (a b : Bool) :=
+  (Array.replicate n a, Array.replicate n b)
+
 /-- Separate seed arguments keep the allocator calls distinct even when all
     three initial values agree at the call site. These arrays are mutated
     independently. Inlining would let common subexpression elimination share them. -/
@@ -485,28 +613,36 @@ def collect (cost : Array Nat) (ends : Array (End × Nat)) (n m zr : Nat) (zs : 
 
 end Plan
 
-/-- A plan, from how the blocks end. Nothing is proved about it, so nothing should ever unfold it. -/
-@[irreducible] def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ends : Array (End × Nat)) : Array At :=
+private def makeAt (ir : PackedIrProg) (idx : Array Nat) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ends : Array (End × Nat)) : Array At :=
   open Plan in
   let n := hs.size
-  let idx := index ir hs
   let order := inOrder idx n ir.numSlots 0 (Array.mkEmpty n)
   let pos := Nat.fold n (fun k _ pos => pos.set! order[k]! k) (Array.replicate (n + 1) n)
   let ⟨cost, entry, kind, fst, snd, into⟩ := facts hs callee idx n ends n 0 (Array.mkEmpty n) (Array.mkEmpty n) (Array.mkEmpty n) (Array.mkEmpty n)
     (Array.mkEmpty n) (Array.mkEmpty n)
-  let (header, calls, free) := scratch3 n false false false
+  let (header, calls) := flags n false false
   let (header, depth, up) := flow n pos fst snd n 0 header (Array.replicate (n + 1) 0) (Array.range n)
   let fn := Partition.flatten n 0 up
   let (calls, size) := functions cost kind fn n 0 calls (Array.replicate n 0)
   let test := looksFirst entry kind fn size calls n 0 header
   let (run, est, weight) := scratch3 n (0 : Nat) (0 : Nat) (0 : Nat)
   let (test, run, weight) := walk n cost entry kind fst snd into order pos fn size depth n 0 0 test run est weight
+  let sorted := heaviest weight n
+  if n < 2^31 then
+    Forest.propose (blockAt idx n ir.entryPc) n cost entry kind fst snd sorted ends test calls run fn size
+  else
+  let free := Array.replicate n false
   let z := 2 * n
   let m := z + 1
   let up := straighten m m 0 (ties (blockAt idx n ir.entryPc) n entry kind fst snd n 0 (Array.replicate m m))
   let (d, lo, hi) := scratch3 m (0 : Int) (0 : Int) (0 : Int)
-  let (up, d, free) := release cost n m (heaviest weight n) n 0 up d lo hi free
+  let (up, d, free) := release cost n m sorted n 0 up d lo hi free
   collect cost ends n m (top up m 64 z) (off up d m 64 z 0) up d free test calls run fn size n 0 (Array.mkEmpty n)
+
+/-- A proposal for the meter checker. -/
+@[irreducible] def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool)
+    (ends : Array (End × Nat)) : Array At :=
+  makeAt ir (index ir hs) hs callee ends
 
 /-- No constant is further from 0 than this. -/
 def reach : Nat := 2 ^ 20
@@ -565,12 +701,13 @@ def checked (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → 
     their own array instead of letting the in-place map first copy every header. -/
 private def checkedOwned (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) : Array At :=
   let ends := hs.foldl (fun acc h => acc.push (scanOf ir h)) (Array.mkEmpty hs.size)
-  let ms := make ir hs callee ends
-  if check ir hs callee ends ms then ms else plain ir hs
+  let idx := index ir hs
+  let ms := makeAt ir idx hs callee ends
+  if ms.size == hs.size && Nat.all hs.size (fun i _ => blockOk ir hs callee ms idx ends[i]! i) then ms else plain ir hs
 
 @[csimp] theorem checked_eq_owned : checked = checkedOwned := by
   funext ir hs callee
-  unfold checked checkedOwned
+  unfold checked checkedOwned check make
   rw [Array.map_eq_foldl]
   rfl
 

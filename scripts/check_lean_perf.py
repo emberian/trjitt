@@ -53,6 +53,8 @@ def in_proof(code: str, at: int) -> bool:
 
 HOT_C_NO_CLOSURE_LOOPS = [
     "emitX64SliceBody_go",
+    "emitPackedLoop",
+    "X64Xmm_walkSlotsFast",
     "solveLVarWorklist",
 ]
 
@@ -124,7 +126,52 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
             fail("frame scan boxes the per-block window results")
     if name.endswith("_FusedPipeline_runOptimizePackedQuickLinear") and "_quickBlockBoundsLoop(" in body:
         fail("Quick materializes block bounds before lowering")
-    if name.endswith("_X64Emit_Meter_make"):
+    # The full decoders still exist for exceptional operations. The ordinary
+    # loop must branch on the tag before constructing the view or pairing
+    # the tasks with the buffer. There are two exits and one general case.
+    if name.endswith(("_X64Emit_emitOrdinaryBlock", "_X64Emit_emitX64Slice")):
+        if "_emitX64SliceBody(" in body or "_emitPackedSlice(" not in body:
+            fail("slice emission bypasses the packed slot loop")
+    if name.endswith(("_X64Emit_emitPackedLoop", "_X64Xmm_walkSlotsFast")):
+        if re.search(r"lean_alloc_ctor\([1-9]\d*, 0, ", body):
+            fail("slot loop constructs decoded operation views")
+        emit = name.endswith("_emitPackedLoop")
+        if body.count("lean_alloc_ctor(0, 2, 0)") > (3 if emit else 2):
+            fail("slot loop boxes intermediate state")
+        if body.count("_uncommonOp(" if emit else "_activeSlot(") != 1:
+            fail("expected a single general decoder fallback")
+    if name.endswith("_X64Emit_emitX64Slice"):
+        if "_clobberScan(" not in body or "_sliceClobbersWinRegs(" in body:
+            fail("window spill scan bypasses the packed clobber test")
+    if name.endswith("_X64Emit_clobberLoop"):
+        if body.count("lean_alloc_ctor(") > 2 or "_opClobbersWinRegs(" in body:
+            fail("window spill scan boxes intermediate views or clobber flags")
+    if "_putCells___at_" in name and "_X64Emit_layoutWithMeter_" in name:
+        if ("lean_apply_" in body or "lean_alloc_closure(" in body or
+                body.count("lean_alloc_ctor(") > 1 or "trjitt_ba_push_pair(" not in body):
+            fail("indirect-call cell loop boxes its accumulators or calls through a closure")
+    if name.endswith("_X64Xmm_Live_falls") and "_returnsToFast(" not in body:
+        fail("fallthrough fully decodes a predecessor before checking the opcode")
+    if name.endswith("_X64Xmm_returnsToFast") and ("lean_alloc_ctor(" in body or
+                                                  "_Sbpf_decodeAtWithMode(" in body):
+        fail("fallthrough filter allocates a decoded call")
+    if name.endswith("_X64Xmm_walkSlice") and "_X64Xmm_Live_head(" in body:
+        fail("XMM scan allocates an intermediate head result")
+    if name.endswith("_Meter_checkedOwned"):
+        if body.count("_Meter_index(") != 1 or "_Meter_makeAt(" not in body or "_Meter_check(" in body:
+            fail("meter planner and checker must share one PC index")
+    if name.endswith("_Meter_makeAt") and ("_Meter_index(" in body or "_Forest_propose(" not in body):
+        fail("meter planning rebuilds the index or bypasses the compact forest")
+    if name.endswith("_Meter_Plan_flags") and body.count("lean_mk_array(") != 2:
+        fail("meter header and call flags must have separate backing arrays")
+    if name.endswith(("_Forest_join", "_Forest_climb", "_Forest_connect", "_Forest_releaseInOrder")):
+        if any(op in body for op in ("lean_alloc_ctor(", "lean_alloc_closure(", "lean_box_uint64(",
+                                     "lean_array_set(", "_Plan_top(", "_Plan_off(")):
+            fail("meter forest boxes a node or traverses separate parent and offset arrays")
+        if name.endswith("_Forest_join") and ("trjitt_ba_write_u64_le(" not in body or
+                                               re.search(r"lean_inc(?:_ref)?\(v_nodes_\d+_\)", body)):
+            fail("meter merge must update a single owned node slab")
+    if name.endswith(("_X64Emit_Meter_make", "_X64Emit_Meter_makeAt")):
         # Mutable suffixes contain the header/calls/free flags and counters.
         # A single shared seed can occur both within and across these calls.
         owners = {}
@@ -161,10 +208,14 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
             if "Meter_checked_spec" in c_src and "_Array_mapMUnsafe_map" in c_src:
                 errors.append(f"C-IR {rel}: in-place meter map still shares headers with the checker")
 
+        if rel == pathlib.Path("Trjitt/Backend/X64Emit.c"):
+            if not re.search(r"_putCells___at_\w+_X64Emit_layoutWithMeter_\w+\(", c_src):
+                errors.append(f"C-IR {rel}: missing specialized indirect-call cell loop")
+
         # 2. Hot inner loops must not allocate heap closures
         for fname, body in extract_c_functions(c_src):
             if rel.stem in {"FusedPipeline", "DeadStoreAndCopyDce", "DomWindowHoist",
-                             "X64Meter", "X64Emit", "X64PlanDefs", "CAbiExports"}:
+                             "X64Meter", "X64Emit", "X64Xmm", "X64PlanDefs", "CAbiExports"}:
                 audit_optimizer(rel, fname, body, errors)
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
                 if "lean_alloc_closure(" in body:

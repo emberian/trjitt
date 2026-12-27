@@ -79,6 +79,68 @@ abbrev fixupKindPcTableEntry : UInt8 := 4
 @[inline] def emitPcTableFixup (b : CodeBuf) (targetId : UInt32) : CodeBuf :=
   b.emitRel32Fixup targetId fixupKindPcTableEntry
 
+/-- The cells of one indirect-call group, followed separately by the long entries. -/
+abbrev pcCells (val : Nat → UInt32) (group : Nat) (start : CodeBuf) : CodeBuf × Array UInt32 := Id.run do
+  let mut cb := start
+  let mut tail : Array UInt32 := #[]
+  for pc in [group*256 : group*256+256] do
+    let value := val pc
+    if value >= 0x40000000 && value < 0x4000ff00 then
+      cb := cb.emitU16LE value.toUInt16
+    else
+      cb := cb.emitU16LE (0xff00 + tail.size.toUInt16)
+      tail := tail.push value
+  return (cb, tail)
+
+/-- Keep both accumulators separate across short cells. Only the group's
+    final result needs a pair, and neither fixups nor labels change here. -/
+@[specialize] private def putCells (val : Nat → UInt32) :
+    Nat → Nat → ByteArray → Array UInt32 → ByteArray × Array UInt32
+  | 0, _, bytes, tail => (bytes, tail)
+  | n+1, pc, bytes, tail =>
+    let v := val pc
+    let small := v >= 0x40000000 && v < 0x4000ff00
+    let u := if small then v.toUInt16 else 0xff00 + tail.size.toUInt16
+    putCells val n (pc+1) (CodeBuf.pushPair bytes u.toUInt8 (u >>> 8).toUInt8)
+      (if small then tail else tail.push v)
+
+@[inline] private def pcCellsFast (val : Nat → UInt32) (group : Nat) (start : CodeBuf) :
+    CodeBuf × Array UInt32 :=
+  match start with
+  | ⟨bytes, pcs, fs⟩ =>
+    let (out, tail) := putCells val 256 (group*256) bytes #[]
+    (⟨out, pcs, fs⟩, tail)
+
+@[csimp] theorem pcCells_eq_fast : pcCells = pcCellsFast := by
+  funext val group start
+  rcases start with ⟨bytes, pcs, fs⟩
+  let step := fun (pc : Nat) (r : CodeBuf × Array UInt32) =>
+    let v := val pc
+    if v >= 0x40000000 && v < 0x4000ff00 then
+      (pure (.yield (r.1.emitU16LE v.toUInt16, r.2)) : Id (ForInStep (CodeBuf × Array UInt32)))
+    else
+      pure (.yield (r.1.emitU16LE (0xff00 + r.2.size.toUInt16), r.2.push v))
+  have loop : ∀ n pc b tl,
+      (forIn (List.range' pc n) (CodeBuf.mk b pcs fs, tl) step : Id _).run =
+      let (out, tail) := putCells val n pc b tl
+      (CodeBuf.mk out pcs fs, tail) := by
+    intro n
+    induction n with
+    | zero => intros; rfl
+    | succ n ih =>
+      intro pc b tl
+      rw [List.range'_succ, List.forIn_cons, putCells]
+      dsimp only [step]
+      split <;> exact ih _ _ _
+  unfold pcCells pcCellsFast
+  simp only [Id.run_bind, Id.run_pure, Std.Legacy.Range.forIn_eq_forIn_range']
+  have h := loop 256 (group*256) bytes #[]
+  simp [Std.Legacy.Range.size, step] at h ⊢
+  rw [h]
+  exact ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms pcCells_eq_fast
+
 /-- Fixed target IDs allocated in `targetOffs : Array UInt32` right after `[0 .. numSlots)`. -/
 structure FixedTargets where
   -- Workers store just [firstPC,lastPC) followed by dynamic labels.
@@ -819,6 +881,62 @@ def sliceClobbersWinRegs (ir : PackedIrProg) (startPc endPc : Nat) : Bool × Boo
         go (pc + opSlotAdvance op) fuel' (c0 || o0) (c1 || o1)
   go startPc (endPc - startPc + 1) false false
 
+/-- The clobber test only inspects the opcode and the ALU or macro kind.
+    Pass constant operands to the same table, so register division and
+    high multiplication retain their distinct spill rules. -/
+@[inline] private def clobberWord (lo : UInt64) : Bool × Bool :=
+  let a := IrOpView.byte1 lo
+  match IrOpView.byte0 lo with
+  | 1 => inline (opClobbersWinRegs (.alu64Imm (aluOpOfU8 a) 0 0))
+  | 2 => inline (opClobbersWinRegs (.alu64Reg (aluOpOfU8 a) 0 0))
+  | 3 => inline (opClobbersWinRegs (.alu32Imm (aluOpOfU8 a) 0 0))
+  | 4 => inline (opClobbersWinRegs (.alu32Reg (aluOpOfU8 a) 0 0))
+  | 7 | 8 | 9 => (false, true)
+  | 15 | 16 | 17 => (true, true)
+  | 0 | 5 | 6 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 => (false, false)
+  | _ => inline (opClobbersWinRegs (.macroOp (MacroKind.ofU8 a) 0 0 0 0 0 0 0 0 0))
+
+private theorem clobberWord_eq (lo hi : UInt64) :
+    clobberWord lo = opClobbersWinRegs (IrOpView.decodeSlot lo hi) := by
+  unfold clobberWord IrOpView.decodeSlot
+  dsimp only
+  generalize IrOpView.byte0 lo = t
+  split <;> first | rfl | (cases aluOpOfU8 (IrOpView.byte1 lo) <;> rfl) |
+    (split <;> first | contradiction | (cases MacroKind.ofU8 (IrOpView.byte1 lo) <;> rfl))
+
+private def clobberLoop (ir : PackedIrProg) (endPc : Nat) :
+    Nat → Nat → Bool → Bool → Bool × Bool
+  | _, 0, a, b => (a, b)
+  | pc, k+1, a, b =>
+    if pc ≥ endPc then (a, b) else
+    let lo := rawLoAt ir pc
+    let (x, y) := clobberWord lo
+    clobberLoop ir endPc (pc + rawStrideOf lo) k (a || x) (b || y)
+
+private def clobberScan (ir : PackedIrProg) (startPc endPc : Nat) : Bool × Bool :=
+  clobberLoop ir endPc startPc (endPc - startPc + 1) false false
+
+@[csimp] theorem sliceClobbersWinRegs_eq_scan : sliceClobbersWinRegs = clobberScan := by
+  funext ir startPc endPc
+  have loop : ∀ pc k a b, sliceClobbersWinRegs.go ir endPc pc k a b = clobberLoop ir endPc pc k a b := by
+    intro pc k
+    induction k generalizing pc with
+    | zero => intros; rfl
+    | succ k ih =>
+      intro a b
+      rw [sliceClobbersWinRegs.go, clobberLoop]
+      split
+      · rfl
+      have stride : ∀ op, opSlotAdvance op = op.slotStride := by intro op; cases op <;> rfl
+      dsimp only
+      rw [rawStrideOf_rawLoAt, stride, rawLoAt_eq_getSlotRaw, clobberWord_eq _ (ir.getSlotRaw pc).2]
+      unfold PackedIrProg.getSlot
+      cases ir.getSlotRaw pc
+      exact ih _ _ _
+  exact loop _ _ _ _
+
+#trjitt_verify_axioms sliceClobbersWinRegs_eq_scan
+
 /-- Resolve a guest jump target PC into a target ID (clamping out-of-bounds targets to `overrunStub`). -/
 @[inline] def resolveJumpTarget (targets : FixedTargets) (tgtPc : Nat) : UInt32 :=
   if tgtPc < targets.numSlots then tgtPc.toUInt32 else targets.overrunStub
@@ -1384,6 +1502,124 @@ def emitX64SliceBody (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
           else step (emitX64Alu32RegToBuf ir.version cb a d x 0 0 win0Spilled win1Spilled)
         | _ => slow ()
   go startPc cuStart (endPc - startPc + 1) st.toEmitTasks st.cb
+
+/-- Keep the complete decoder out of the packed loop. Only the fallback
+    in that loop passes a boxed operation to the general emitter. -/
+@[noinline] private def uncommonOp (lo hi : UInt64) : IrOpView := IrOpView.decodeSlot lo hi
+
+@[noinline] private def emitPackedCond (b : CodeBuf) (cond : JmpCond) (id target : UInt32) : CodeBuf :=
+  emitLocalBranch b (some (jmpCondToX64 cond)) id target
+
+/- The continuation of an ordinary slot only needs the buffer. Dispatch on the
+   packed tag before constructing an operation or pairing the tasks with it. -/
+private def emitPackedLoop (ir : PackedIrProg) (plan : MachPlan) (endPc : Nat) (paid : Int)
+    (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat)
+    (pc cu fuel : Nat) (tasks : EmitTasks) (cb : CodeBuf) : EmitState :=
+  match fuel with
+  | 0 => ⟨tasks, cb⟩
+  | k + 1 =>
+    if pc ≥ endPc then ⟨tasks, cb⟩ else
+    let lo := Meter.loAt ir pc
+    let hi := Meter.hiAt ir pc
+    let a := IrOpView.byte1 lo
+    let dst := IrOpView.byte2 lo
+    let src := IrOpView.byte3 lo
+    let off := Int16.ofUInt16 (IrOpView.half2 lo)
+    let imm := Int32.ofUInt32 (IrOpView.word0 hi)
+    let step (out : CodeBuf) :=
+      emitPackedLoop ir plan endPc paid w0 w1 slow xmm memStart (pc+1) (cu+1) k tasks out
+    let other (_ : Unit) :=
+      let op := uncommonOp lo hi
+      let ⟨ts, out⟩ := emitX64Op ir plan ⟨tasks, cb⟩ pc op paid cu w0 w1 slow none memStart
+      emitPackedLoop ir plan endPc paid w0 w1 slow xmm memStart (pc + opSlotAdvance op) (cu + opCuMax op) k ts out
+    match IrOpView.byte0 lo with
+    | 1 =>
+      if trapsOnDiv (aluOpOfU8 a) then other () else
+        step (emitX64Alu64ImmToBuf ir.version cb (aluOpOfU8 a) dst imm 0 0 w0 w1)
+    | 2 =>
+      if trapsOnDiv (aluOpOfU8 a) then other () else
+        step (emitX64Alu64RegToBuf cb (aluOpOfU8 a) dst src 0 0 w0 w1)
+    | 3 =>
+      if trapsOnDiv (aluOpOfU8 a) then other () else
+        step (emitX64Alu32ImmToBuf ir.version cb (aluOpOfU8 a) dst imm 0 0 w0 w1)
+    | 4 =>
+      if trapsOnDiv (aluOpOfU8 a) then other () else
+        step (emitX64Alu32RegToBuf ir.version cb (aluOpOfU8 a) dst src 0 0 w0 w1)
+    | 5 => step (emitX64Endian cb (endianOfU8 a) dst)
+    | 6 => emitPackedLoop ir plan endPc paid w0 w1 slow xmm memStart (pc+2) (cu+1) k tasks (emitX64Lddw cb dst hi)
+    | 10 | 11 | 12 | 13 | 14 =>
+      let id := resolveJumpTarget tasks.targets (jumpTargetPc pc off)
+      let target := boundOffset ⟨tasks, cb⟩ id
+      let cond := jmpCondOfU8 a
+      match IrOpView.byte0 lo with
+      | 10 => step (emitLocalBranch cb none id target)
+      | 11 => step (emitPackedCond (emitX64Cmp64Imm cb cond dst imm) cond id target)
+      | 12 => step (emitPackedCond (emitX64Cmp64Reg cb cond dst src) cond id target)
+      | 13 => step (emitPackedCond (emitX64Cmp32Imm cb cond dst imm) cond id target)
+      | _ => step (emitPackedCond (emitX64Cmp32Reg cb cond dst src) cond id target)
+    | 19 => emitPackedLoop ir plan endPc paid w0 w1 slow xmm memStart (pc+1)
+        (cu + if a == 0 then 1 else a.toNat) k tasks cb
+    | 21 =>
+      if slow then other () else
+      let w := memWidthOfU8 a
+      let x := if w == .b8 then (X64Xmm.hint xmm pc).frame else 0
+      if x == 0 then step (emitX64FastFrameLoad cb w dst (x64FrameDisp tasks.targets.frameBias off))
+      else step (emitMovqGprFromXmm cb (hostRegOf dst) x)
+    | 22 =>
+      if slow then other () else
+      let w := memWidthOfU8 a
+      let x := if w == .b8 then (X64Xmm.hint xmm pc).frame else 0
+      let out := emitX64FastFrameStoreReg cb w dst (x64FrameDisp tasks.targets.frameBias off)
+      step (if x == 0 then out else emitMovqXmmFromGpr out x (hostRegOf dst))
+    | 23 =>
+      if slow then other () else
+      step (emitX64FastFrameStoreImm cb (memWidthOfU8 a) (x64FrameDisp tasks.targets.frameBias off) imm)
+    | 24 => step cb
+    | 25 =>
+      if slow then other () else
+      step (emitX64FastWinLoad cb (a &&& 1) (memWidthOfU8 (a >>> 1)) dst (IrOpView.half3 lo))
+    | 26 =>
+      if slow then other () else
+      step (emitX64FastWinStoreReg cb (a &&& 1) (memWidthOfU8 (a >>> 1)) src (IrOpView.half3 lo))
+    | 27 =>
+      if slow then other () else
+      step (emitX64FastWinStoreImm cb (a &&& 1) (memWidthOfU8 (a >>> 1)) (IrOpView.half3 lo) imm)
+    | _ => other ()
+
+set_option maxHeartbeats 3000000 in
+private theorem emitPackedLoop_eq (ir : PackedIrProg) (plan : MachPlan) (endPc : Nat) (paid : Int)
+    (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat)
+    (pc cu fuel : Nat) (tasks : EmitTasks) (cb : CodeBuf) :
+    emitX64SliceBody.go ir plan endPc paid w0 w1 slow xmm memStart pc cu fuel tasks cb =
+    emitPackedLoop ir plan endPc paid w0 w1 slow xmm memStart pc cu fuel tasks cb := by
+  induction fuel generalizing pc cu tasks cb with
+  | zero => rfl
+  | succ k ih =>
+    rw [emitX64SliceBody.go, emitPackedLoop]
+    split
+    · rfl
+    simp only [ih, Meter.slot_words, uncommonOp]
+    generalize Meter.loAt ir pc = lo
+    generalize Meter.hiAt ir pc = hi
+    generalize hop : IrOpView.decodeSlot lo hi = op
+    unfold IrOpView.decodeSlot at hop
+    generalize IrOpView.byte0 lo = t at *
+    split at hop <;> subst op
+    all_goals first | rfl | skip
+    all_goals first | (cases slow <;> rfl) | skip
+    all_goals first | (cases memWidthOfU8 (IrOpView.byte1 lo) <;> cases slow <;> rfl) | skip
+    all_goals symm; split <;> first | rfl | contradiction
+
+private def emitPackedSlice (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (startPc endPc : Nat) (paid : Int) (cuStart : Nat)
+    (w0 w1 slow : Bool) (xmm : X64Xmm.Plan) (memStart : Option Nat) : EmitState :=
+  emitPackedLoop ir plan endPc paid w0 w1 slow xmm memStart startPc cuStart (endPc - startPc + 1) st.toEmitTasks st.cb
+
+@[csimp] theorem emitX64SliceBody_eq_packed : @emitX64SliceBody = @emitPackedSlice := by
+  funext ir plan st s e paid cu w0 w1 slow xmm memStart
+  exact emitPackedLoop_eq ir plan e paid w0 w1 slow xmm memStart s cu (e - s + 1) st.toEmitTasks st.cb
+
+#trjitt_verify_axioms emitX64SliceBody_eq_packed
 
 /-- Keep the virtual address in the window register until a successful
     translation. The probe returns ZF set on failure, preserving its sibling. -/
@@ -2175,8 +2411,7 @@ def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input
           let offset := (cb.bytes.size - base).toUInt32
           cb := cb.withBytes fun bytes =>
             Trjitt.FastByteSlab.baWriteU32LE bytes (base + 4 * group) offset
-          let mut tail : Array UInt32 := #[]
-          for pc in [group*256 : group*256+256] do
+          let (out, tail) := pcCells (fun pc =>
             let entry := if pc < callx.size then callx[pc]! else 0
             let value := if entry == 0 then 0x40000000 ||| emptyWordOff
               else if entry < X64Stream.midBase then
@@ -2185,11 +2420,8 @@ def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input
               else
                 let p := entry - X64Stream.midBase
                 0x40000000 ||| (if p < midSlotWordOffs.size then midSlotWordOffs[p]! else emptyWordOff)
-            if value >= 0x40000000 && value < 0x4000ff00 then
-              cb := cb.emitU16LE value.toUInt16
-            else
-              cb := cb.emitU16LE (0xff00 + tail.size.toUInt16)
-              tail := tail.push value
+            value) group cb
+          cb := out
           for value in tail do
             cb := if value >= 0x40000000 then cb.emitU32LE value else emitPcTableFixup cb value
         return cb

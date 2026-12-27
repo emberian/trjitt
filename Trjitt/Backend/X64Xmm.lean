@@ -187,7 +187,7 @@ def Live.find (L : Live) (ws : List Window) (g : WindowGuardPlan) : Option Windo
 def Window.use (w : Window) (g : WindowGuardPlan) : Use × Cert := (⟨w.x, g.minOff - w.g.minOff⟩, w.cert)
 
 /-- The pointer of guard `g` goes to the next register. -/
-def Live.keep (L : Live) (g : WindowGuardPlan) : Live :=
+@[inline] def Live.keep (L : Live) (g : WindowGuardPlan) : Live :=
   { L with wins := ⟨L.cursor, g, L.count⟩ :: L.wins.filter (·.x != L.cursor), cursor := if L.cursor == 12 then 7 else L.cursor + 1 }
 
 /-- The register a check that probes copies its pointer to, if that is window `ws`. -/
@@ -196,7 +196,7 @@ def Live.saves (L : Live) (g : WindowGuardPlan) (ws : UInt8) : UInt8 := if g.win
 /-- One guard. `lone`: the check is the slice's only access, one that always leaves a pointer. A store that probes can call the host, which may
     move a region, so no older pointer outlives it. The slices it is told apart from are replayed when a check fails. A check that serves
     one access in front of a plain rest replays that access alone, and no copy of a frame slot is carried past that. -/
-def Live.head1 (L : Live) (g : WindowGuardPlan) (pc : Nat) (single one fits : Bool) : Live × Mark :=
+@[inline] def Live.head1 (L : Live) (g : WindowGuardPlan) (pc : Nat) (single one fits : Bool) : Live × Mark :=
   match L.find L.wins g with
   | some w =>
     ({ L with copies := if single then [] else L.copies, count := L.count + 1 }, .head pc (some (w.use g)) none 0 0)
@@ -220,7 +220,7 @@ def Live.head2 (L : Live) (a b : WindowGuardPlan) (pc : Nat) : Live × Mark :=
     | none => ({ M.keep b with count := L.count + 1 }, .head pc none none (L.saves a 0 ||| M.saves b 0) (L.saves a 1 ||| M.saves b 1))
 
 /-- Over the guards of slice `sl`. -/
-def Live.head (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (L : Live) : Live × Option Mark :=
+@[inline] def Live.head (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (L : Live) : Live × Option Mark :=
   let s := sl.startPc.toNat
   match sl.kind with
   | .plain => (L, none)
@@ -374,6 +374,59 @@ private theorem rawIdleSlot_spec {lo hi : UInt64} (pc : Nat) (L : Live)
       rw [copiesKept_eq_true _ L.copies (by simp [IrOpView.defRegMask, hno10]) rfl]
       rfl
 
+/-- Transfers that end every copy regardless of the register operands. -/
+@[inline] private def clearsCopies (lo : UInt64) : Bool :=
+  match IrOpView.byte0 lo with
+  | 0 | 8 | 9 | 10 | 15 | 16 | 17 | 18 | 20 | 24 => true
+  | _ => false
+
+private theorem clearsCopies_spec (lo hi : UInt64) (pc : Nat) (L : Live)
+    (hc : clearsCopies lo = true) :
+    L.slot pc (IrOpView.decodeSlot lo hi) = ({ L with wins := [], copies := [] }, none) := by
+  unfold clearsCopies at hc
+  unfold IrOpView.decodeSlot
+  split at hc <;> first | cases hc; done | skip
+  all_goals
+    rename_i ht
+    rw [ht]
+    unfold Live.slot
+    split
+    · rename_i he
+      obtain ⟨h₁, h₂⟩ := Bool.and_eq_true_iff.mp he
+      rw [← List.isEmpty_iff.mp h₁, ← List.isEmpty_iff.mp h₂]
+      rfl
+    · rfl
+
+/-- A window store invalidates frame copies but cannot change a window base. -/
+private theorem store_slot (op : IrOpView) (pc : Nat) (L : Live)
+    (h : (match op with | .fastWinStoreReg .. | .fastWinStoreImm .. => true | _ => false) = true) :
+    L.slot pc op = ({ L with copies := [] }, none) := by
+  have drop : L.drop op = { L with copies := [] } := by
+    have hw : op.defRegMask = 0 := by cases op <;> first | rfl | cases h
+    have hk : ∀ c : Copy, c.cert.keptBy op = false := by
+      intro c
+      cases op <;> first | (cases h; done) | simp [Copy.cert, Cert.keptBy, keptOp]
+    have hws : ∀ w : Window, w.cert.keptBy op = true := by
+      intro w
+      simp [Window.cert, Cert.keptBy, hw]
+    unfold Live.drop
+    simp [hw, winsKept_zero, hws, hk]
+    cases hc : L.copies with
+    | nil => simp only [copiesKept, ↓reduceIte]; rw [← hc]
+    | cons c cs =>
+      have he : keptOp c.off op = false := hk c
+      simp [copiesKept, he]
+  cases op <;> first | cases h; done | skip
+  all_goals
+    unfold Live.slot
+    split
+    · rename_i he
+      rw [← List.isEmpty_iff.mp (Bool.and_eq_true_iff.mp he).2]
+    · simp only [carries, Bool.not_true, Bool.false_eq_true, ↓reduceIte, drop]
+
+/-- Only slots that need the general liveness rule reach this decoder. -/
+@[noinline] private def activeSlot (ir : PackedIrProg) (pc : Nat) : IrOpView := ir.getSlot pc
+
 private def walkSlotsFast (ir : PackedIrProg) (stop : Nat) :
     Nat → Nat → Live → List Mark → Live × List Mark
   | 0, _, L, ms => (L, ms)
@@ -381,8 +434,12 @@ private def walkSlotsFast (ir : PackedIrProg) (stop : Nat) :
     let lo := rawLoAt ir pc
     if rawIdleSlot lo L then
       walkSlotsFast ir stop k (pc + rawStrideOf lo) L ms
+    else if clearsCopies lo then
+      walkSlotsFast ir stop k (pc + rawStrideOf lo) { L with wins := [], copies := [] } ms
+    else if IrOpView.byte0 lo == 26 || IrOpView.byte0 lo == 27 then
+      walkSlotsFast ir stop k (pc + rawStrideOf lo) { L with copies := [] } ms
     else
-      let op := ir.getSlot pc
+      let op := activeSlot ir pc
       let r := L.slot pc op
       match r.2 with
       | some m => walkSlotsFast ir stop k (pc + op.slotStride) r.1 (m :: ms)
@@ -393,7 +450,7 @@ private def walkSlotsFast (ir : PackedIrProg) (stop : Nat) :
   induction k generalizing pc L ms with
   | zero => rfl
   | succ k ih =>
-    unfold walkSlots walkSlotsFast
+    unfold walkSlots walkSlotsFast activeSlot
     by_cases hstop : stop ≤ pc
     · simp [hstop]
     · simp only [hstop, ↓reduceIte]
@@ -409,8 +466,24 @@ private def walkSlotsFast (ir : PackedIrProg) (stop : Nat) :
         rw [hsl]
         dsimp only
         exact ih _ _ _
-      · rw [ite_eq_right hidle]
-        split <;> exact ih _ _ _
+      · rw [ite_eq_right hidle, rawStrideOf_rawLoAt]
+        rw [rawLoAt_eq_getSlotRaw]
+        unfold PackedIrProg.getSlot
+        cases ir.getSlotRaw pc with
+        | mk lo hi =>
+          dsimp only
+          symm
+          split
+          · rename_i hc
+            rw [clearsCopies_spec lo hi pc L hc]
+            exact (ih _ _ _).symm
+          · split
+            · rename_i hw
+              rw [store_slot _ pc L (by
+                unfold IrOpView.decodeSlot
+                rcases Bool.or_eq_true_iff.mp hw with h | h <;> rw [beq_iff_eq.mp h] <;> rfl)]
+              exact (ih _ _ _).symm
+            · split <;> exact (ih _ _ _).symm
 
 #trjitt_verify_axioms walkSlots_eq_fast
 
@@ -425,7 +498,7 @@ def slicesOf (blk : MachBlock) : List MachSlice :=
   if blk.slices.isEmpty then [⟨blk.startPc, blk.endPc, 0, blk.blockMaxCu, .plain⟩] else blk.slices.toList
 
 /-- At the label of a block. `falls`: the block in front of it in the image is the one that runs into it. -/
-def Live.door (L : Live) (falls : Bool) : Live :=
+@[inline] def Live.door (L : Live) (falls : Bool) : Live :=
   let wins := if falls then L.wins else []
   { L with wins, copies := [], fx := 13, slice := 0, count := if wins.isEmpty then L.count else L.count + 1 }
 
@@ -438,6 +511,93 @@ def returnsTo (ir : PackedIrProg) (pc : Nat) : Bool :=
   match decodeAtWithMode ir.version ir.rawText (pc - 1) ir.version.staticSyscalls with
     | .ok (.callImm _) | .ok (.callReg _) => true
     | _ => false
+
+/-- Avoid taking apart a raw instruction at a fallthrough unless the opcode
+    could denote a call. The decoder still decides all version-specific cases. -/
+private def callByte (raw : ByteArray) (pc : Nat) : Bool :=
+  8 * pc < raw.size && (raw.get! (8 * pc) == 0x85 || raw.get! (8 * pc) == 0x8d)
+
+private def rawReturn (ir : PackedIrProg) (q : Nat) : Bool :=
+  match decodeAtWithMode ir.version ir.rawText q ir.version.staticSyscalls with
+  | .ok (.callImm _) | .ok (.callReg _) => true
+  | _ => false
+
+private theorem call_opcode (ver : Version) (raw : ByteArray) (pc : Nat)
+    (perm : Bool) (insn : Insn)
+    (hdec : decodeAtWithMode ver raw pc perm = .ok insn)
+    (hcall : (∃ tgt, insn = .callImm tgt) ∨ (∃ r, insn = .callReg r)) :
+    let off := 8 * pc
+    off < raw.size ∧ (raw.get! off = 0x85 ∨ raw.get! off = 0x8d) := by
+  unfold decodeAtWithMode at hdec
+  dsimp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hdec
+  cases hr : readRawWord raw pc with
+  | none => rw [hr] at hdec; cases hdec
+  | some w =>
+    rw [hr] at hdec; unfold readRawWord at hr; dsimp only at hr
+    split at hr
+    · rename_i hle
+      injection hr with hw
+      have hoff : 8 * pc < raw.size := by omega
+      have hopc : raw.get! (8 * pc) = w.opc := by
+        have hcomm : pc * 8 = 8 * pc := Nat.mul_comm pc 8
+        rw [← hw]; dsimp only; rw [hcomm]
+      refine ⟨hoff, ?_⟩
+      rw [hopc]; dsimp only at hdec
+      split at hdec
+      all_goals first
+        | (left; assumption)
+        | (right; assumption)
+        | (rcases hcall with ⟨_, rfl⟩ | ⟨_, rfl⟩ <;> (repeat (first | split at hdec | cases hdec)))
+    · cases hr
+
+@[inline] private def packedCall (lo : UInt64) : Bool :=
+  match IrOpView.byte0 lo with
+  | 15 | 17 => true
+  | _ => false
+
+private theorem packedCall_eq (ir : PackedIrProg) (pc : Nat) :
+    packedCall (rawLoAt ir pc) = (match ir.getSlot pc with
+      | .callImm _ | .callReg _ => true
+      | _ => false) := by
+  rw [rawLoAt_eq_getSlotRaw]
+  unfold PackedIrProg.getSlot
+  cases ir.getSlotRaw pc with
+  | mk lo hi =>
+    dsimp only
+    generalize hop : IrOpView.decodeSlot lo hi = op
+    unfold IrOpView.decodeSlot at hop
+    unfold packedCall
+    generalize IrOpView.byte0 lo = t at *
+    split at hop <;> subst op <;> first | rfl | (split <;> first | rfl | contradiction)
+
+private def returnsToFast (ir : PackedIrProg) (pc : Nat) : Bool :=
+  let q := pc - 1
+  packedCall (rawLoAt ir q) || (callByte ir.rawText q && rawReturn ir q)
+
+@[csimp] theorem returnsTo_eq_fast : returnsTo = returnsToFast := by
+  funext ir pc
+  unfold returnsTo returnsToFast
+  dsimp only
+  rw [packedCall_eq]
+  congr 1
+  generalize pc - 1 = q
+  change rawReturn ir q = _
+  cases h : rawReturn ir q with
+  | false => simp
+  | true =>
+    have hc : callByte ir.rawText q = true := by
+      unfold rawReturn at h
+      split at h
+      · rename_i hd
+        obtain ⟨hs, ho⟩ := call_opcode _ _ _ _ _ hd (.inl ⟨_, rfl⟩)
+        simp [callByte, hs, ho]
+      · rename_i hd
+        obtain ⟨hs, ho⟩ := call_opcode _ _ _ _ _ hd (.inr ⟨_, rfl⟩)
+        simp [callByte, hs, ho]
+      · cases h
+    simp [hc]
+
+#trjitt_verify_axioms returnsTo_eq_fast
 
 /-- Whether the pointers of `L` live on in the block at `pc`. `e` is where the block in front of it ends. -/
 def Live.falls (ir : PackedIrProg) (L : Live) (e pc : UInt32) (hasPro : Nat → Bool := fun _ => false) : Bool :=
@@ -455,7 +615,7 @@ def walkBlock (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (b
     (slicesOf blk).foldl (walkSlice ir blk) (r.1.door (r.1.falls ir e blk.startPc hasPro), .door blk.startPc.toNat :: r.2)
 
 /-- `walkBlock`, which makes no list of slices for a plain block. -/
-def walkBlockFast (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark)
+@[inline] def walkBlockFast (ir : PackedIrProg) (edges : Array WindowEdges.Entry) (i : Nat) (blk : MachBlock) (e : UInt32) (r : Live × List Mark)
     (hasPro : Nat → Bool := fun _ => false) : Live × List Mark :=
   if apart edges i then ({ r.1 with wins := [], copies := [] }, r.2) else
   let L := r.1.door (r.1.falls ir e blk.startPc hasPro)

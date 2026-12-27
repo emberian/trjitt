@@ -739,6 +739,7 @@ import Trjitt.CallReads
 import Trjitt.CallReadsWitness
 import Trjitt.CpiSolanaReads
 import Trjitt.CpiSolanaReadsWitness
+import Trjitt.CpiSolanaCallMarks
 import Trjitt.Decompile.KindHandover
 import Trjitt.Decompile.KindStamped
 import Trjitt.Decompile.KindBehind

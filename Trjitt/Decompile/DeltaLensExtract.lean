@@ -465,6 +465,7 @@ structure Clean (n : Nat) (len : Nat → Nat) (F : Footprint) (marks : List (Opt
     | some b => b ∈ F.moves ∧ q.2.1 = b ∧ q.2.2.1 = .b8
     | none => ∀ b ∈ F.moves, q.2.1 + q.2.2.1.bytes.toNat ≤ b ∨ b + 8 ≤ q.2.1
 
+/-- Forward direction used by extraction. See `clean_eq_true_iff` for both directions. -/
 theorem clean_iff (h : clean n len F stores = true) : Clean n len F F.marks stores := by
   unfold clean at h
   simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq, bne_iff_ne, List.contains_iff_mem, apart_iff] at h
@@ -475,6 +476,34 @@ theorem clean_iff (h : clean n len F stores = true) : Clean n len F F.marks stor
   cases k with
   | none => simpa only [List.all_eq_true, apart_iff] using this
   | some b => simpa only [Bool.and_eq_true, List.contains_iff_mem, beq_iff_eq, decide_eq_true_eq, and_assoc] using this
+
+theorem Clean.check (h : Clean n len F F.marks stores) : clean n len F stores = true := by
+  unfold clean
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, Bool.or_eq_true, beq_iff_eq, bne_iff_ne, List.contains_iff_mem, apart_iff]
+  refine ⟨⟨⟨fun b hb => ⟨⟨⟨⟨h.slot b hb, h.place b hb⟩, h.moves b hb⟩,
+    h.reads b hb⟩, h.whole b hb⟩, h.needs⟩, h.same⟩, fun q hq => ?_⟩
+  have := h.stores q hq
+  obtain ⟨k, a, w, v⟩ := q
+  cases k with
+  | none => simpa only [List.all_eq_true, apart_iff] using this
+  | some b => simpa only [Bool.and_eq_true, List.contains_iff_mem, beq_iff_eq, decide_eq_true_eq, and_assoc] using this
+
+theorem clean_eq_true_iff : clean n len F stores = true ↔ Clean n len F F.marks stores :=
+  ⟨clean_iff, Clean.check⟩
+
+/-- A moving word, a read and an ordinary byte store just past the word.
+    Moving the ordinary store back one byte makes the check fail. -/
+theorem clean_adjacent :
+    let F : Footprint := ⟨[(16, 1)], [], [8], [], [some 8, none]⟩
+    Clean 1 (fun _ => 16) F F.marks [(8, .b8, 5), (16, .b1, 3)] ∧
+    ¬ Clean 1 (fun _ => 16) F F.marks [(8, .b8, 5), (15, .b1, 3)] := by
+  dsimp only
+  rw [← clean_eq_true_iff, ← clean_eq_true_iff]
+  decide +kernel
+
+#trjitt_verify_axioms Clean.check
+#trjitt_verify_axioms clean_eq_true_iff
+#trjitt_verify_axioms clean_adjacent
 
 theorem Clean.tail {k : Option Nat} {q : Nat × MemWidth × UInt64} {ks : List (Option Nat)} {l : List (Nat × MemWidth × UInt64)} (h : Clean n len F (k :: ks) (q :: l)) : Clean n len F ks l :=
   { h with same := by have := h.same; simpa using this

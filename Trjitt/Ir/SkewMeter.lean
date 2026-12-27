@@ -2043,39 +2043,37 @@ private def drainInSpan (ir : PackedIrProg) (blocks : Array MachBlock) (ms : Arr
       rem (done + 1) st0 m0 p0
     ⟨.cons (.step rfl) rest, .up (by show 1 + rest.cost = rem + 1 + 1; omega)⟩
 
-/-- Constructive bounded flush from any `ChordInv` state `z` to a `pot = 0` `ObservePt` in `≤ 255` steps. -/
-theorem chordFastSkew_observesWithin (ir : PackedIrProg) (blocks : Array MachBlock)
-    (callee : Nat → Bool) (ms : Array MeterAt) (sys : SyscallHandler)
-    (hmeter : MeterOk ir blocks callee ms) :
-    (chordFastSkew ir blocks callee ms sys hmeter).ObservesWithin
-      (fun _ => True) ChordPath.cost := by
-  refine ⟨255, fun r z f => ?_⟩
-  have hz : ChordInv blocks ms z := f.preserves_inv hmeter (chordInit_inv ir blocks ms r)
+/-- Any invariant state can reach a zero-potential observation in at most 255
+    path edges. This may use an optional flush after draining an in-flight span. -/
+theorem chord_flush_255 (ir : PackedIrProg) (blocks : Array MachBlock)
+    (ms : Array MeterAt) (sys : SyscallHandler) {z : ChordState} (hz : ChordInv blocks ms z) :
+    ∃ (o : { t : ChordState // ChordInv blocks ms t ∧ t.pot = 0 ∧ t.IsRest })
+      (k : ChordPath ir blocks ms sys z o.1), k.cost ≤ 255 := by
   cases hph : z.phase with
   | handover =>
     have hpot0 : z.pot = 0 := by unfold ChordInv at hz; rw [hph] at hz; exact hz.1
-    let o : (chordFastSkew ir blocks callee ms sys hmeter).ObservePt :=
+    let o : { t : ChordState // ChordInv blocks ms t ∧ t.pot = 0 ∧ t.IsRest } :=
       ⟨z, hz, hpot0, .inl hph⟩
-    exact ⟨o, f.seq (.stay z), .stay z, ⟨trivial, Nat.zero_le 255⟩, rfl⟩
+    exact ⟨o, .stay z, Nat.zero_le 255⟩
   | halted c v =>
     have hpot0 : z.pot = 0 := by unfold ChordInv at hz; rw [hph] at hz; exact hz.1
-    let o : (chordFastSkew ir blocks callee ms sys hmeter).ObservePt :=
+    let o : { t : ChordState // ChordInv blocks ms t ∧ t.pot = 0 ∧ t.IsRest } :=
       ⟨z, hz, hpot0, .inr ⟨c, v, hph⟩⟩
-    exact ⟨o, f.seq (.stay z), .stay z, ⟨trivial, Nat.zero_le 255⟩, rfl⟩
+    exact ⟨o, .stay z, Nat.zero_le 255⟩
   | atHead blkIdx =>
     have hok : (match z.phase with | .inSpan .. | .halted .. => False | _ => True) := by
       rw [hph]; trivial
     let k : ChordPath ir blocks ms sys z z.flushToHandover := .cons (.flush hok) (.stay _)
-    let o : (chordFastSkew ir blocks callee ms sys hmeter).ObservePt :=
+    let o : { t : ChordState // ChordInv blocks ms t ∧ t.pot = 0 ∧ t.IsRest } :=
       ⟨z.flushToHandover, hz.flush_inv, rfl, .inl rfl⟩
-    exact ⟨o, f.seq k, k, ⟨trivial, by show 1 ≤ 255; decide⟩, rfl⟩
+    exact ⟨o, k, by show 1 ≤ 255; decide⟩
   | inBlock blkIdx cuUsed =>
     have hok : (match z.phase with | .inSpan .. | .halted .. => False | _ => True) := by
       rw [hph]; trivial
     let k : ChordPath ir blocks ms sys z z.flushToHandover := .cons (.flush hok) (.stay _)
-    let o : (chordFastSkew ir blocks callee ms sys hmeter).ObservePt :=
+    let o : { t : ChordState // ChordInv blocks ms t ∧ t.pot = 0 ∧ t.IsRest } :=
       ⟨z.flushToHandover, hz.flush_inv, rfl, .inl rfl⟩
-    exact ⟨o, f.seq k, k, ⟨trivial, by show 1 ≤ 255; decide⟩, rfl⟩
+    exact ⟨o, k, by show 1 ≤ 255; decide⟩
   | inSpan rem done nextSt nextMeterCu nextPot nextPhase sv =>
     cases z with
     | mk st0 m0 p0 ph0 =>
@@ -2111,9 +2109,20 @@ theorem chordFastSkew_observesWithin (ir : PackedIrProg) (blocks : Array MachBlo
         have hpFlush : pFlush.cost = 1 := rfl
         rw [hpFlush]
         omega
-      let o : (chordFastSkew ir blocks callee ms sys hmeter).ObservePt :=
+      let o : { t : ChordState // ChordInv blocks ms t ∧ t.pot = 0 ∧ t.IsRest } :=
         ⟨zMid.flushToHandover, hmidInv.flush_inv, rfl, .inl rfl⟩
-      exact ⟨o, f.seq k, k, ⟨trivial, hkCost⟩, rfl⟩
+      exact ⟨o, k, hkCost⟩
+
+/-- For a path from entry the same bound applies to the observation extension. -/
+theorem chordFastSkew_observesWithin (ir : PackedIrProg) (blocks : Array MachBlock)
+    (callee : Nat → Bool) (ms : Array MeterAt) (sys : SyscallHandler)
+    (hmeter : MeterOk ir blocks callee ms) :
+    (chordFastSkew ir blocks callee ms sys hmeter).ObservesWithin
+      (fun _ => True) ChordPath.cost := by
+  refine ⟨255, fun r z f => ?_⟩
+  have hz : ChordInv blocks ms z := f.preserves_inv hmeter (chordInit_inv ir blocks ms r)
+  obtain ⟨o, k, hk⟩ := chord_flush_255 ir blocks ms sys hz
+  exact ⟨o, f.seq k, k, ⟨trivial, hk⟩, rfl⟩
 
 theorem coldBaseSkew_observesWithin (ir : PackedIrProg) (sys : SyscallHandler) :
     (coldBaseSkew ir sys).ObservesWithin (fun _ => True)
@@ -3379,6 +3388,38 @@ private theorem halt_eq {a : Option ColdState} (h : haltOk a = true) :
 
 private theorem crossed_eq {p} (h : crossed p = true) : p = .handover := by
   cases p <;> first | rfl | cases h
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 2000000 in
+/-- After charging the syscall block the machine is inside it. An empty
+    extension cannot return to an observation point. -/
+theorem charged_flush :
+    tick x = some y ∧ y.pot = -1 ∧
+    ∃ (o : { t : ChordState // ChordInv bs ms t ∧ t.pot = 0 ∧ t.IsRest })
+      (k : ChordPath witnessIr bs ms witnessPassSys y o.1), 0 < k.cost ∧ k.cost ≤ 255 := by
+  have hm : MeterOk witnessIr bs (fun _ => false) ms :=
+    plainMeter_ok _ _ _ (by
+      intro i hi
+      change i < 1 at hi
+      have : i = 0 := by omega
+      subst i
+      exact Nat.zero_lt_succ 0)
+  have e : tick x = some y := tick_eq (b := x) (by decide +kernel)
+  have pot : y.pot = -1 := by decide +kernel
+  have path : ChordPath witnessIr bs ms witnessPassSys x y := .cons (.step e) (.stay _)
+  have inv : ChordInv bs ms y := path.preserves_inv hm (chordInit_inv witnessIr bs ms vm)
+  obtain ⟨⟨t, ht, hz, hr⟩, k, hk⟩ := chord_flush_255 witnessIr bs ms witnessPassSys inv
+  refine ⟨e, pot, ⟨t, ht, hz, hr⟩, k, ?_, hk⟩
+  have pos : ∀ {u v} (p : ChordPath witnessIr bs ms witnessPassSys u v),
+      u.pot ≠ v.pot → 0 < p.cost := by
+    intro u v p ne
+    cases p with
+    | stay => exact False.elim (ne rfl)
+    | cons => simp only [ChordPath.cost]; omega
+  exact pos k (by rw [pot, hz]; decide)
+
+#trjitt_verify_axioms charged_flush
+#trjitt_verify_axioms chord_flush_255
 
 end ChargeExample
 set_option maxRecDepth 8192 in

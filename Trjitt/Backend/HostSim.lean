@@ -280,7 +280,7 @@ theorem buildMachPlan_unique_of_callFlagsWf {ir : PackedIrProg} {c1 c2 : CfgSumm
     subst hp2; subst hr2; subst hpr2; subst hs2
     rfl
   have hmask : Reach.mask ir c1 = Reach.mask ir c2 := rfl
-  unfold buildMachPlan
+  unfold buildMachPlan buildMachPlanWith
   dsimp only
   rw [hdb, hmask, hInt, hSys, hCReg]
 

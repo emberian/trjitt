@@ -630,9 +630,10 @@ private theorem word_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : 
 /-- Where the internal call `w` at `pc` goes. -/
 @[inline] private def callTo (pc : Nat) (w : UInt64) : Int := (pc : Int) + 1 + (Int32.ofUInt32 (wImm w)).toInt
 
-/-- `w` is a call by version 0 to 2 that the checks let pass. -/
+/-- Ordinary relative calls and syscalls use the same packed words in v3.
+    Leave permissive sentinels and rejected encodings to the decoder. -/
 @[inline] private def callOk (ver : Version) (text : ByteArray) (n pc : Nat) (w : UInt64) : Bool :=
-  w.toUInt32.toUInt8 == 0x85 && !ver.staticSyscalls && wSrc w ≤ 10 && wDst w ≤ 9 &&
+  w.toUInt32.toUInt8 == 0x85 && (!ver.staticSyscalls || wSrc w == 0 || wSrc w == 1) && wSrc w ≤ 10 && wDst w ≤ 9 &&
     (wSrc w != 1 || (!(callTo pc w < 0 || callTo pc w ≥ (text.size / 8 : Nat)) && decide ((callTo pc w).toNat < n)))
 
 /-- `w` is an `lddw` that the checks let pass, and `v` its second word. -/
@@ -663,7 +664,8 @@ private theorem call_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : 
     · unfold decodeAtWithMode
       rw [hr]
       dsimp only
-      simp only [hv, h1, t1, bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
+      cases hv3 : ver.staticSyscalls <;>
+        simp only [hv3, h1, t1, bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
     · unfold checkInsnStaticWithMode
       simp only [show ¬ ((pc : Int) + 1 + (Int32.ofUInt32 (wImm w)).toInt).toNat ≥ n by omega, decide_false, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
         pure, Except.pure]
@@ -673,7 +675,10 @@ private theorem call_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : 
     · unfold decodeAtWithMode
       rw [hr]
       dsimp only
-      simp only [hv, h1', bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
+      cases hv3 : ver.staticSyscalls
+      · simp only [hv3, h1', bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
+      · have h0 : (wSrc w == 0) = true := beq_iff_eq.mpr ((hv.resolve_right h1).resolve_left (by simp [hv3]))
+        simp only [hv3, h1', h0, bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
     · simp only [h1', Bool.false_eq_true, ↓reduceIte]; rfl
 
 private theorem wide_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : Bool) (hz : pc * 8 + 8 ≤ text.size)
@@ -702,19 +707,20 @@ private theorem wide_ok (ver : Version) (text : ByteArray) (n pc : Nat) (perm : 
   · unfold checkInsnStaticWithMode
     simp only [n1, n2, Bool.false_eq_true, ↓reduceIte, pure, Except.pure]
 
-/-- `decodeInto`, with the common instructions by their words. -/
-private def decodeWords (ver : Version) (text : ByteArray) (n pc : Nat) (slots : ByteArray) (perm : Bool) : Except VerifyError ByteArray :=
+/-- Decode common instructions straight into the packed slab, falling back to
+    the ordinary decoder for the remaining instructions and errors. -/
+def decodeInto (ver : Version) (text : ByteArray) (n pc : Nat) (slots : ByteArray) (perm : Bool) : Except VerifyError ByteArray :=
   if h : pc < n then
     let w := wordAt text pc
     let k := wordClass ver w.toUInt32.toUInt8
     if k != 0 && wordOk k.toUInt8 n pc (wDst w) (wSrc w) (wOff w) (wImm w) then
-      decodeWords ver text n (pc + 1) (writeU64LE (writeU64LE slots (16 * pc) (wordLo k (wDst w) (wSrc w) (wOff w))) (16 * pc + 8) (wordHi k (wImm w))) perm
+      decodeInto ver text n (pc + 1) (writeU64LE (writeU64LE slots (16 * pc) (wordLo k (wDst w) (wSrc w) (wOff w))) (16 * pc + 8) (wordHi k (wImm w))) perm
     else if callOk ver text n pc w && decide (pc * 8 + 8 ≤ text.size) then
       let near := wSrc w == 1
-      decodeWords ver text n (pc + 1) (writeU64LE (writeU64LE slots (16 * pc) (IrOpView.packLo (if near then 15 else 16) 0 0 0 0 0)) (16 * pc + 8)
+      decodeInto ver text n (pc + 1) (writeU64LE (writeU64LE slots (16 * pc) (IrOpView.packLo (if near then 15 else 16) 0 0 0 0 0)) (16 * pc + 8)
         (IrOpView.packHi (if near then (callTo pc w).toNat.toUInt32 else wImm w) 0)) perm
     else if wideOk ver text pc w (wordAt text (pc + 1)) && decide (pc * 8 + 8 ≤ text.size) then
-      decodeWords ver text n (pc + 2) (writeU64LE (writeU64LE slots (16 * pc) (IrOpView.packLo 6 0 (wDst w) 0 0 0)) (16 * pc + 8)
+      decodeInto ver text n (pc + 2) (writeU64LE (writeU64LE slots (16 * pc) (IrOpView.packLo 6 0 (wDst w) 0 0 0)) (16 * pc + 8)
         ((wImm w).toUInt64 ||| ((wImm (wordAt text (pc + 1))).toUInt64 <<< 32))) perm
     else
       match readRawWord text pc with
@@ -733,22 +739,23 @@ private def decodeWords (ver : Version) (text : ByteArray) (n pc : Nat) (slots :
               let base := 16 * pc
               have : n - (pc + insn.slots) < n - pc := by
                 have := insn.slots_pos; omega
-              decodeWords ver text n (pc + insn.slots) (writeU64LE (writeU64LE slots base lo) (base + 8) hi) perm
+              decodeInto ver text n (pc + insn.slots) (writeU64LE (writeU64LE slots base lo) (base + 8) hi) perm
   else .ok slots
 termination_by n - pc
 
 private theorem wordClass_zero (ver : Version) : wordClass ver 0 = 0 := rfl
 
-@[csimp] private theorem decodeInto_eq : @verifyRawDecodeLoop = @decodeWords := by
+/-- The unboxed loop agrees on the entire slab and on the first error for every input. -/
+@[csimp] theorem decodeInto_eq : @verifyRawDecodeLoop = @decodeInto := by
   funext ver text n pc slots perm
   suffices ∀ k pc slots, n - pc = k →
-      verifyRawDecodeLoop ver text n pc slots perm = decodeWords ver text n pc slots perm from
+      verifyRawDecodeLoop ver text n pc slots perm = decodeInto ver text n pc slots perm from
     this _ pc slots rfl
   intro k
   induction k using Nat.strongRecOn with
   | ind k ih =>
     intro pc slots hk
-    rw [verifyRawDecodeLoop, decodeWords]
+    rw [verifyRawDecodeLoop, decodeInto]
     by_cases h : pc < n
     · simp only [h, ↓reduceDIte, ↓reduceIte]
       by_cases hc : (wordClass ver (wordAt text pc).toUInt32.toUInt8 != 0 && wordOk (wordClass ver (wordAt text pc).toUInt32.toUInt8).toUInt8 n pc
@@ -824,7 +831,24 @@ private theorem wordClass_zero (ver : Version) : wordClass ver 0 = 0 := rfl
                     exact ih (n - (pc + insn.slots)) (by have := insn.slots_pos; omega) _ _ rfl
     · simp only [h, ↓reduceDIte, ↓reduceIte]
 
+/-- One v3 instruction: a relative call back to slot zero. -/
+def backCall : ByteArray := ⟨#[0x85, 0x10, 0, 0, 255, 255, 255, 255]⟩
+
+/-- A v3 relative call back to slot zero takes the direct path in both modes. -/
+theorem decodeInto_v3_call (perm : Bool) :
+    callOk .v3 backCall 1 0 (wordAt backCall 0) = true ∧
+      decodeInto .v3 backCall 1 0 (zeroByteArray 16) perm =
+        .ok (writeU64LE (writeU64LE (zeroByteArray 16) 0 15) 8 0) := by
+  refine ⟨by decide +kernel, ?_⟩
+  have two {a b x y : UInt64} (h : a = x) (k : b = y) (s : ByteArray) :
+      writeU64LE (writeU64LE s 0 a) 8 b = writeU64LE (writeU64LE s 0 x) 8 y := by rw [h, k]
+  rw [decodeInto, dite_eq_left (by decide)]
+  dsimp only
+  rw [ite_eq_right (by decide +kernel), ite_eq_left (by decide +kernel), decodeInto, dite_eq_right (by decide)]
+  exact congrArg Except.ok (two (by decide +kernel) (by decide +kernel) _)
+
 #trjitt_verify_axioms decodeInto_eq
+#trjitt_verify_axioms decodeInto_v3_call
 
 /-- **Zero-Boxing Exact Direct Verifier (`verifyRawToPackedExact`):**
     Decodes raw `.text` directly into the unboxed 16B/slot `ByteArray` slab + unboxed `BitSet`

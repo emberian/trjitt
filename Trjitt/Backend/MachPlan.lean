@@ -1005,12 +1005,10 @@ private def findEntryBlockLoop (blocks : Array MachBlock) (entryPc : Nat) : Nat 
     if blocks[bi]!.startPc.toNat == entryPc then bi.toUInt32
     else findEntryBlockLoop blocks entryPc rem (bi + 1)
 
-/-- **Build Target-Independent `MachPlan` (`buildMachPlan`):**
-    Lowers `(ir, cfg)` into 1-branch guarded/plain `MachSlice`s, `blockMaxCu` + `ColdOocBlockDesc`s,
-    compact `FaultDesc`s, and `.pc_table` `callxTable` consumed identically by `X64Target` and `Arm64Target`. -/
-def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
-  let hot := Reach.directView ir
-  let bounds := directBounds hot cfg
+/-- Finish serial planning with the partition already used to count candidates.
+    The reachability mask and indirect targets still refer to the original IR. -/
+def buildMachPlanWith (ir : PackedIrProg) (cfg : CfgSummary)
+    (hot : PackedIrProg) (bounds : CfgSummary) : MachPlan :=
   let nCand := min bounds.blockStart.size bounds.blockEnd.size
   let (blocks, coldOocDescs, faultDescs, _) :=
     buildMachBlocksLoop hot bounds (Reach.mask ir cfg) nCand 0 #[] #[] #[] 0
@@ -1029,6 +1027,20 @@ def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
     faultDescs       := faultDescs
     callxTable       := callxTable }
 
+/-- **Build Target-Independent `MachPlan` (`buildMachPlan`):**
+    Lowers `(ir, cfg)` into 1-branch guarded/plain `MachSlice`s, `blockMaxCu` + `ColdOocBlockDesc`s,
+    compact `FaultDesc`s, and `.pc_table` `callxTable` consumed identically by `X64Target` and `Arm64Target`. -/
+def buildMachPlan (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
+  let hot := Reach.directView ir
+  let bounds := directBounds hot cfg
+  buildMachPlanWith ir cfg hot bounds
+
+theorem buildMachPlanWith_eq (ir : PackedIrProg) (cfg : CfgSummary) :
+    buildMachPlanWith ir cfg (Reach.directView ir) (directBounds (Reach.directView ir) cfg) =
+      buildMachPlan ir cfg := rfl
+
+#trjitt_verify_axioms buildMachPlanWith_eq
+
 /-- Every well-bounded candidate leader selected by the reachability mask
     has an actual emitted block. IDs are allocated only after selection. -/
 theorem buildMachPlan_keeps (ir : PackedIrProg) (cfg : CfgSummary) (pc : Nat)
@@ -1043,9 +1055,24 @@ theorem buildMachPlan_keeps (ir : PackedIrProg) (cfg : CfgSummary) (pc : Nat)
 
 #trjitt_verify_axioms buildMachPlan_keeps
 
+set_option maxRecDepth 4096 in
+/-- A single EXIT gives the serial fallback a real candidate and a retained entry block. -/
+theorem buildMachPlanWith_nonempty :
+    ∃ (ir : PackedIrProg) (cfg : CfgSummary),
+      let hot := Reach.directView ir
+      let bounds := directBounds hot cfg
+      min bounds.blockStart.size bounds.blockEnd.size < 128 ∧
+        (buildMachPlanWith ir cfg hot bounds).blocks.size = 1 := by
+  refine ⟨⟨.v0, {}, 0, 1,
+    ⟨#[18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]⟩,
+    ⟨1, ⟨#[1]⟩⟩, ⟨#[0x95, 0, 0, 0, 0, 0, 0, 0]⟩⟩, default, ?_⟩
+  decide +kernel
+
+#trjitt_verify_axioms buildMachPlanWith_nonempty
+
 theorem buildMachPlan_no_callx (ir : PackedIrProg) (cfg : CfgSummary)
     (h : cfg.hasCallReg = false) : (buildMachPlan ir cfg).callxTable = #[] := by
-  simp [buildMachPlan, h]
+  simp [buildMachPlan, buildMachPlanWith, h]
 
 #trjitt_verify_axioms buildMachPlan_no_callx
 
@@ -1058,9 +1085,9 @@ theorem buildMachPlan_wf (ir : PackedIrProg) (cfg : CfgSummary)
     cfg_eq      := rfl
     entryPc_eq  := by
       have hentLt : ir.entryPc < 2 ^ 32 := Nat.lt_trans hwf.entryLt hsize
-      simp [buildMachPlan, Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hentLt]
+      simp [buildMachPlan, buildMachPlanWith, Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hentLt]
     numSlots_eq := by
-      simp [buildMachPlan, Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hsize]
+      simp [buildMachPlan, buildMachPlanWith, Nat.toUInt32, UInt32.toNat_ofNat', Nat.mod_eq_of_lt hsize]
     blocks_cov  :=
       let hot := Reach.directView ir
       let bounds := directBounds hot cfg
@@ -1104,15 +1131,15 @@ private abbrev MachBlocksChunk :=
 
 /-- **Parallel Target-Independent `MachPlan` Builder (`buildMachPlanWithWorkers`):**
     Partitions `[0, nCand)` across `workers` ranges via `ParallelEmit.orderedMap` when
-    `workers > 1 ∧ nCand ≥ 128`, falling back to zero-task-overhead `buildMachPlan` otherwise,
+    `workers > 1 ∧ nCand ≥ 128`, reusing the partition in the serial fallback,
     and producing the exact same `MachPlan` value (`buildMachPlanWithWorkers_eq`). -/
 def buildMachPlanWithWorkers (workers : Nat) (ir : PackedIrProg) (cfg : CfgSummary) : MachPlan :=
   if workers ≤ 1 then buildMachPlan ir cfg else
   let hot := Reach.directView ir
   let bounds := directBounds hot cfg
   let nCand := min bounds.blockStart.size bounds.blockEnd.size
-  if workers ≤ 1 || nCand < 128 then
-    buildMachPlan ir cfg
+  if nCand < 128 then
+    buildMachPlanWith ir cfg hot bounds
   else
     let live := Reach.mask ir cfg
     let width := max 64 ((nCand + workers - 1) / workers)
@@ -1701,12 +1728,9 @@ private theorem partition_machBlocks_fold (ir : PackedIrProg) (cfg : CfgSummary)
   split
   · rfl
   simp only []
-  by_cases hw : (decide (workers ≤ 1) ||
-      decide (min (directBounds (Reach.directView ir) cfg).blockStart.size
-                  (directBounds (Reach.directView ir) cfg).blockEnd.size < 128)) = true
-  · simp [hw]
-  · simp only [hw, Bool.false_eq_true, ↓reduceIte]
-    rw [ParallelEmit.orderedMap_eq, ParallelEmit.spans,
+  split
+  · exact buildMachPlanWith_eq ir cfg
+  · rw [ParallelEmit.orderedMap_eq, ParallelEmit.spans,
         partition_machBlocks_fold (Reach.directView ir) (directBounds (Reach.directView ir) cfg)
           (Reach.mask ir cfg) (fun x => x) _ _ 0 _ (#[], #[], #[], 0),
         Nat.sub_zero]
@@ -1758,22 +1782,31 @@ private theorem recover_one (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
   simp only [Array.map_empty, u32_add_zero_mp] at hs
   simp only [localBlock, buildOneMachBlock, header, recover, hs, Array.map_map, erase]
 
-private def plainStop (ir : PackedIrProg) (s e : UInt32) : UInt32 :=
+private def plainPrefix (ir : PackedIrProg) (s e : UInt32) : UInt64 :=
   let lo := rawLoAt ir s.toNat
   let pc := s.toNat + rawStrideOf lo
-  let pk := buildPlainSliceLoop ir e.toNat e (e.toNat - pc) pc (rawMaxCuOf lo).toUInt32
-  (pk >>> 32).toUInt32
+  buildPlainSliceLoop ir e.toNat e (e.toNat - pc) pc (rawMaxCuOf lo).toUInt32
 
 private theorem done_slices (ir : PackedIrProg) (e : UInt32) (n : Nat)
     (cu : UInt32) (xs : Array MachSlice) :
     buildSlicesOuterLoop ir e.toNat e n e.toNat cu xs 0 = (xs, 0) := by
   cases n <;> simp [buildSlicesOuterLoop]
 
-private theorem plain_slices (ir : PackedIrProg) (s e : UInt32)
-    (lt : s.toNat < e.toNat) (tag : IrOpView.byte0 (rawLoAt ir s.toNat) < 24)
-    (stop : plainStop ir s e = e) :
-    compactSlices s e ((buildSlicesOuterLoop ir e.toNat e (e.toNat-s.toNat)
-      s.toNat 0 #[] 0).1.map localSlice) = #[] := by
+/-- The scanner returns both the next PC and the debit of the first slice.
+    The outer loop has spent one unit of fuel, regardless of the prefix length. -/
+private def recoverFrom (ir : PackedIrProg) (h : Header) (pk : UInt64) : MachBlock :=
+  let stopPc := (pk >>> 32).toUInt32
+  let cu := pk.toUInt32
+  let first : MachSlice := ⟨h.startPc, stopPc, 0, cu, .plain⟩
+  let sl := buildSlicesOuterLoop ir h.endPc.toNat h.endPc (h.endPc.toNat - h.startPc.toNat - 1)
+    stopPc.toNat cu (#[].push first) 0
+  ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, compactSlices h.startPc h.endPc (sl.1.map localSlice)⟩
+
+private theorem recoverFrom_eq (ir : PackedIrProg) (h : Header)
+    (lt : h.startPc.toNat < h.endPc.toNat) (tag : IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24) :
+    recover ir h = recoverFrom ir h (plainPrefix ir h.startPc h.endPc) := by
+  rcases h with ⟨bid, s, e, cost⟩
+  dsimp only at lt tag ⊢
   have hn : e.toNat - s.toNat = (e.toNat - s.toNat - 1) + 1 := by omega
   let t := IrOpView.byte0 (rawLoAt ir s.toNat)
   have ht : t < 24 := tag
@@ -1787,21 +1820,34 @@ private theorem plain_slices (ir : PackedIrProg) (s e : UInt32)
     have h2 : 29 ≤ t.toNat := UInt8.le_iff_toNat_le.mp h
     omega
   simp only [t] at h24 h25 h26 h27 h29
-  unfold plainStop at stop
-  dsimp only at stop
+  unfold recover
+  dsimp only
   rw [hn, buildSlicesOuterLoop]
   simp only [lt, ↓reduceIte, pubkeySliceRaw?, fastWinInfoRawCPS, h29, decide_false,
     Bool.false_and, h24, h25, h26, h27, Bool.false_eq_true, Bool.false_or,
-    stop, done_slices, UInt32.ofNat_toNat, Array.map_push, Array.map_empty]
-  simp [compactSlices, localSlice]
-  rfl
+    UInt32.ofNat_toNat, u32_zero_add_mp, recoverFrom, plainPrefix]
 
-/-- Use the scalar plain scanner before allocating the first slice.
-    On a mixed block, resume with the general partitioner. -/
+/-- A plain ALU slot followed by a window load stops strictly inside the block. -/
+private theorem recoverFrom_mixed :
+    ∃ (ir : PackedIrProg) (h : Header),
+      h.startPc.toNat < h.endPc.toNat ∧ IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24 ∧
+      let stopPc := (plainPrefix ir h.startPc h.endPc >>> 32).toUInt32
+      h.startPc < stopPc ∧ stopPc < h.endPc := by
+  refine ⟨{ (default : PackedIrProg) with numSlots := 2, slots :=
+    ⟨#[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]⟩ }, ⟨0, 0, 2, 2⟩, ?_⟩
+  decide +kernel
+
+#trjitt_verify_axioms recoverFrom_eq
+#trjitt_verify_axioms recoverFrom_mixed
+
+/-- Allocate a first slice only when the plain prefix leaves a suffix. -/
 private def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
-  if h.startPc.toNat < h.endPc.toNat && IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24 &&
-      plainStop ir h.startPc h.endPc == h.endPc then
-    ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, #[]⟩
+  if h.startPc.toNat < h.endPc.toNat && IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24 then
+    let pk := plainPrefix ir h.startPc h.endPc
+    if (pk >>> 32).toUInt32 == h.endPc then
+      ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, #[]⟩
+    else recoverFrom ir h pk
   else recover ir h
 
 @[csimp] private theorem recover_eq : recover = recoverFast := by
@@ -1809,9 +1855,15 @@ private def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
   unfold recoverFast
   split
   · rename_i test
-    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at test
-    unfold recover
-    simp only [plain_slices ir h.startPc h.endPc test.1.1 test.1.2 test.2]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at test
+    rw [recoverFrom_eq ir h test.1 test.2]
+    try dsimp only
+    split
+    · rename_i stop
+      rw [beq_iff_eq] at stop
+      simp only [recoverFrom, stop, done_slices, Array.map_push, Array.map_empty]
+      simp [compactSlices, localSlice] <;> rfl
+    · rfl
   · rfl
 
 #trjitt_verify_axioms recover_eq
@@ -1947,7 +1999,7 @@ theorem build_eq (ir : PackedIrProg) (cfg : CfgSummary) :
   have h := collect_eq hot b (Reach.mask ir cfg)
     (min b.blockStart.size b.blockEnd.size) 0 #[] #[] #[] 0 (by simp)
   simp only [Array.map_empty, b, hot] at h
-  unfold build ofPlan buildMachPlan
+  unfold build ofPlan buildMachPlan buildMachPlanWith
   simp only [h.1, table_eq, apply_ite (Array.map code), Array.map_empty]
   congr 1
   funext i

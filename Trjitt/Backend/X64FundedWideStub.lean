@@ -141,6 +141,7 @@ theorem leaf_in (b : Bool) (w : Cases) (bias d : Int32) (e c : Bool) :
 
 set_option maxHeartbeats 1200000 in
 theorem stub_run {pro : UInt32}
+    (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (hop : ir.getSlot st.vm.pc = .callImm f)
     (hok : (decide (f.toNat ≥ ir.numSlots) || ir.getSlot f.toNat == .empty) = false)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
@@ -166,7 +167,7 @@ theorem stub_run {pro : UInt32}
     have hv : Touched (frameView sp s) (frameView sp t) (a.codeBase.add l) := by
       refine ⟨x, y, e.proc_eq, e.pkru_eq, e.rip_eq, e.tf_false, ?_, e.vec_eq, e.thread_eq, e.acdf_eq⟩
       dsimp only [frameView]; rw [e.gprs_eq]; rfl
-    refine (X64FundedDiv64.stub_run (sys := sys) (vm0 := vm0) hop hok hcu hpc hcold hfund himg hcov hFInv hstk hFpos cert.1 hel hsmall hk hp hc
+    refine (X64FundedDiv64.stub_run (sys := sys) (vm0 := vm0) hwf hroom hop hok hcu hpc hcold hfund himg hcov hFInv hstk hFpos cert.1 hel hsmall hk hp hc
       (by rw [e.gprs_eq]; exact hsp) hi (by rw [e.proc_eq]; exact hm) (touched_live (ir := ir) h hv)).mono ?_
     rintro u (⟨z, hu⟩ | r)
     · refine .inl ⟨z, y, ?_⟩
@@ -269,13 +270,10 @@ theorem stub_run {pro : UInt32}
   rw [List.map_append] at slice
   have rs := slice.append_right
   rw [List.length_map] at rs
-  refine (X64FundedDiv64.Wide.part_run (sys := sys) (vm0 := vm0) (ir := ir) (q := q.base) rfl hop hok hcu hpc hcold hfund himg hcov hFInv hstk hFpos
+  refine (X64FundedDiv64.Wide.part_run (sys := sys) (vm0 := vm0) (ir := ir) (q := q.base) hwf hroom rfl hop hok hcu hpc hcold hfund himg hcov hFInv hstk hFpos
     cert.1.swap cert.1.pqr (wv e c) hel pass D hIs slice.append_left hsp hi h L' kept).trans ?_
-  rintro u ⟨⟨n, vm, hn, hg, pc, fr, side, sz, wr, cu, hu⟩, esp, keep⟩
-  have word : load64 u.proc.mm.mem (a.stackBase.add i) = a.codeBase.add kR := by
-    refine Eq.trans ?_ hm
-    refine load64_congr fun j hj => ?_
-    rw [addr_add_add, keep _ (by omega)]
+  rintro u ⟨⟨n, vm, hn, hg, pc, fr, side, sz, wr, cu, hu⟩, esp, _, hret⟩
+  have word : load64 u.proc.mm.mem (a.stackBase.add i) = a.codeBase.add kR := hret.trans hm
   refine (return_run (ir := ir) (i := i) hu rs (esp.trans hsp) (by omega) word hk).mono ?_
   exact fun _ ht => .inr ⟨n, vm, hn, hg, pc, fr, side, sz, wr, cu, ht⟩
 

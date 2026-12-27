@@ -415,8 +415,8 @@ theorem select_sound {ir : PackedIrProg} {f : Nat} {byReg : Bool} {q : Plan} (h 
     exact ⟨X64FundedDiv64.select_sound hz, fun w hw => Wide.select_sound hw⟩
 
 /-- Whether calls take the stub. With `false` every site is an ordinary call. The proofs do not look at it.
-    Not to be switched on as it is: the stub writes words up to three guest frames below its caller and leaves no mark of that depth on
-    the native stack. A host that clears guest stack by the depth of native calls would hand those words to the next program. -/
+    Each committed leaf marks its guest frame depth (`1..3` frames) on the native stack at
+    `[rsp - (112 * k - 16)]`; activation remains off by default until separately approved. -/
 def live : Bool := false
 
 def targets (ir : PackedIrProg) : List (Nat × Plan) :=

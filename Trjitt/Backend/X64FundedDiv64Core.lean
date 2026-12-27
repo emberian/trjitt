@@ -463,9 +463,30 @@ def divBytes (byReg : Bool) : List Byte :=
 def Case.bytes (c : Case) (bias disp : Int32) : List Byte :=
   alu64ri32 .sub r15 (Int32.ofInt c.cost) ++ opsBytes bias disp c.ops
 
+/-- How many guest frames below the caller's `r10` the stores in `ops` reach (0 to 3). -/
+def watermarkDepth : List Op → Nat
+  | [] => 0
+  | .put (.frame i) _ :: os => min 3 (max (i / 4096 + 1) (watermarkDepth os))
+  | _ :: os => watermarkDepth os
+
+/-- Native-stack offset below the caller's `rsp` where `watermark k` writes (`k ∈ 1..3`):
+    `frameOffCtx` of callee frame `d + k` (`104`, `216`, `328`). -/
+def watermarkOff (k : Nat) : Nat := 112 * k - 8
+
+/-- Mark the context slot of frame `d + k` on the native stack so host stack-depth scanners
+    (`own_stack.h`, `trjitt_jstack_used`) clear every guest frame written below caller `r10`.
+    Shared stubs enter via `CALL` (`rsp = rsp_d - 8`), so `rsp - (112 * k - 16)` equals
+    `rsp_d - (112 * k - 8)`: `-96` (1 frame), `-208` (2 frames), `-320` (3 frames). -/
+def watermark (k : Nat) : List Byte :=
+  match k with
+  | 0 => []
+  | 1 => mov64mr rsp (-96) rsp
+  | 2 => mov64mr rsp (-208) rsp
+  | _ => mov64mr rsp (-320) rsp
+
 /-- One of the two cases, without the return. -/
 def partBytes (byReg div : Bool) (c : Case) (bias disp : Int32) : List Byte :=
-  fpBytes ++ ((if div then divBytes byReg else []) ++ c.bytes bias disp)
+  (fpBytes ++ ((if div then divBytes byReg else []) ++ c.bytes bias disp)) ++ watermark (watermarkDepth c.ops)
 
 def divPart (q : Plan) (bias disp : Int32) : List Byte :=
   partBytes q.byReg true q.div bias disp ++ Trjitt.Emit.X64Encoder.ret
@@ -552,13 +573,100 @@ theorem ops_size (bias d : Int32) (l : List Op) : (opsBytes bias d l).length ≤
     have := op_size bias d o
     omega
 
-theorem part_size (byReg dv : Bool) (c : Case) (bias d : Int32) : (partBytes byReg dv c bias d).length ≤ 26 + 10 * c.ops.length := by
+theorem watermarkDepth_le (ops : List Op) : watermarkDepth ops ≤ 3 := by
+  induction ops with
+  | nil => exact Nat.zero_le _
+  | cons o os ih =>
+    cases o with
+    | put c s =>
+      cases c with
+      | out _ => exact ih
+      | frame _ => exact Nat.min_le_left ..
+    | _ => exact ih
+
+theorem watermark_size (k : Nat) : (watermark k).length ≤ 8 := by
+  match k with
+  | 0 => exact Nat.zero_le _
+  | 1 => exact (by decide : (mov64mr rsp (-96) rsp).length ≤ 8)
+  | 2 => exact (by decide : (mov64mr rsp (-208) rsp).length ≤ 8)
+  | _ + 3 => exact (by decide : (mov64mr rsp (-320) rsp).length ≤ 8)
+
+private theorem sym_cells {F : Facts} {h h' : Host} {l l' : Cells} {o : Op}
+    (hs : sym F h l o = some (h', l')) :
+    l' = l ∨ ∃ c s, o = .put c s ∧ l' = l ++ [(c, h s)] := by
+  cases o <;> simp only [sym] at hs <;> split at hs <;> try (cases hs; done)
+  · cases hs; exact .inl rfl
+  · cases hs; exact .inl rfl
+  · obtain ⟨_, _, h2⟩ := Option.map_eq_some_iff.mp hs; cases h2; exact .inl rfl
+  · cases hs; exact .inl rfl
+  · obtain ⟨_, _, h2⟩ := Option.map_eq_some_iff.mp hs; cases h2; exact .inl rfl
+  · cases hs; exact .inl rfl
+  · cases hs; exact .inl rfl
+  · obtain ⟨_, _, h2⟩ := Option.map_eq_some_iff.mp hs; cases h2; exact .inl rfl
+  · cases hs; exact .inr ⟨_, _, rfl, rfl⟩
+
+/-- Every frame cell emitted by `symAll` (within the 3-frame window `i < 12288`) is covered by
+    `watermarkDepth ops`. -/
+theorem watermarkDepth_covers_aux {F : Facts} {h h' : Host} {l l' : Cells} {ops : List Op}
+    (hs : symAll F h l ops = some (h', l')) {i : Nat} {v : T}
+    (hi : i < 12288) (hm : (.frame i, v) ∈ l') (h0 : (.frame i, v) ∉ l) :
+    i / 4096 + 1 ≤ watermarkDepth ops := by
+  induction ops generalizing h l with
+  | nil =>
+    simp only [symAll, Option.some.injEq, Prod.mk.injEq] at hs
+    cases hs.2
+    exact absurd hm h0
+  | cons o os ih =>
+    simp only [symAll] at hs
+    cases h1 : sym F h l o with
+    | none => rw [h1] at hs; cases hs
+    | some p =>
+      rcases p with ⟨h1', l1'⟩
+      rw [h1] at hs
+      rcases sym_cells h1 with hl | ⟨c, s, rfl, hl⟩
+      · have hrec := ih hs (hl ▸ h0)
+        cases o with
+        | put c s =>
+          cases c with
+          | out _ => exact hrec
+          | frame j =>
+            unfold watermarkDepth
+            omega
+        | _ => exact hrec
+      · rw [hl] at hs
+        cases c with
+        | out j =>
+          have hnot : (.frame i, v) ∉ l ++ [(Cell.out j, h s)] := by
+            simp [List.mem_append, h0]
+          exact ih hs hnot
+        | frame j =>
+          by_cases hmem : (.frame i, v) ∈ l ++ [(Cell.frame j, h s)]
+          · simp only [List.mem_append, List.mem_singleton, h0, false_or, Prod.mk.injEq, Cell.frame.injEq] at hmem
+            obtain ⟨rfl, _⟩ := hmem
+            unfold watermarkDepth
+            omega
+          · have hrec := ih hs hmem
+            unfold watermarkDepth
+            omega
+
+theorem watermarkDepth_covers {F : Facts} {h h' : Host} {l' : Cells} {ops : List Op}
+    (hs : symAll F h [] ops = some (h', l')) {i : Nat} {v : T}
+    (hi : i < 12288) (hm : (.frame i, v) ∈ l') :
+    i / 4096 + 1 ≤ watermarkDepth ops :=
+  watermarkDepth_covers_aux hs hi hm (by simp)
+
+#trjitt_verify_axioms watermarkDepth_le
+#trjitt_verify_axioms watermark_size
+#trjitt_verify_axioms watermarkDepth_covers
+
+theorem part_size (byReg dv : Bool) (c : Case) (bias d : Int32) : (partBytes byReg dv c bias d).length ≤ 31 + 10 * c.ops.length := by
   unfold partBytes Case.bytes
   simp only [List.length_append]
   have h1 : fpBytes.length = 5 := by decide
   have h2 : (if dv then divBytes byReg else []).length ≤ 11 := by cases dv <;> cases byReg <;> decide
   have h3 := alu64ri_size .sub r15 (Int32.ofInt c.cost)
   have h4 := ops_size bias d c.ops
+  have h5 := watermark_size (watermarkDepth c.ops)
   omega
 
 theorem guarded_size (test rest : List Byte) (cc : X64Cond) : (guarded test cc rest).length ≤ test.length + 6 + rest.length := by
@@ -570,7 +678,7 @@ theorem guarded_size (test rest : List Byte) (cc : X64Cond) : (guarded test cc r
 theorem stub_size (q : Plan) (bias d : Int32) : (stubBytes q bias d).length ≤ 200 + 10 * q.opCount := by
   have a1 := part_size q.byReg true q.div bias d
   have a2 := part_size q.byReg false q.small bias d
-  have hs : (splitPart q bias d).length ≤ 80 + 10 * q.opCount := by
+  have hs : (splitPart q bias d).length ≤ 90 + 10 * q.opCount := by
     unfold splitPart divPart smallPart Plan.opCount
     dsimp only
     simp only [List.length_append]

@@ -73,8 +73,10 @@ static void operands(uint64_t *a, unsigned k) {
 
 static int run_body(int b, unsigned vectors) {
     static WrapperGateWorld ref, got;
+    uint8_t *jstack = div_probe_jstack_map();
     const int reg = BODY[b].reg, ver = reg ? 3 : 0;
-    unsigned checked = 0, ok = 0, ooc = 0, deep = 0, leaves[6] = {0};
+    unsigned checked = 0, ok = 0, ooc = 0, deep = 0, leaves[6] = {0}, tracked_leaves[6] = {0};
+    uint64_t tracked = 0, probed = 0;
     rng = UINT64_C(0x9E3779B97F4A7C15) * (b + 1);
     static const int depths[] = {0, 1, 58, 59, 60, 61, 62, 63};
     for (unsigned z = 0; z < 8; z++) {
@@ -94,51 +96,70 @@ static int run_body(int b, unsigned vectors) {
             emit_raw(&p, 0x85, 0, 1, 0, 6);
             for (int r = 1; r <= 5; r++) emit_raw(&p, 0x7b, 10, r, -200 - 8 * r, 0);
             emit_raw(&p, 0x95, 0, 0, 0, 0);
-            if (p.n_slots + BODY[b].len > sizeof(p.code) / 8) { fprintf(stderr, "no room\n"); return 2; }
+            if (p.n_slots + BODY[b].len > sizeof(p.code) / 8) { fprintf(stderr, "no room\n"); div_probe_jstack_free(jstack); return 2; }
             memcpy(p.code + 8 * p.n_slots, BODY[b].code, 8 * BODY[b].len);
             p.n_slots += BODY[b].len;
             TrjittHostProgram *progs[3] = {0};
             for (int m = 0; m < 3; m++) {
                 TrjittHostConfig cfg = {.text_vaddr = p.text_vaddr, .max_call_depth = 64, .stack_frame_size = FRAME_SIZE, .flags = ALL_MODES[m].flag};
                 int rc = trjitt_host_compile_with_config(p.code, p.n_slots * 8ULL, 0, ver, &cfg, &progs[m]);
-                if (rc) { fprintf(stderr, "compile %d body=%d mode=%d\n", rc, b, m); return 3; }
+                if (rc) { fprintf(stderr, "compile %d body=%d mode=%d\n", rc, b, m); div_probe_jstack_free(jstack); return 3; }
             }
             const int entry = depth + (reg ? 0 : 2) + 1;
             const unsigned rounds = depth ? vectors / 40 : vectors / (reg ? 1 : 3);
+            unsigned leaf_tracked_here[6] = {0};
             for (unsigned j = 0; j < rounds; j++) {
                 uint64_t args[10], *a = args + (reg ? 1 : 2);
                 for (int y = 0; y < 10; y++) args[y] = next_word();
                 operands(a, j);
-                leaves[leaf_of(a)]++;
+                const int lf = leaf_of(a);
+                leaves[lf]++;
                 // the charges of the four leaves are 294 to 372
                 const unsigned way = below(8);
                 const int left = way < 4 ? 5000 : way < 7 ? 290 + (int)below(90) : (int)below(300) - 1;
                 init_wrapper_gate_world(&ref, ver, entry + left, 0);
                 memcpy(ref.hctx.native.regs, args, sizeof args);
                 int64_t rc = 0;
-                if (!exec_checked(progs[0], &ref.hctx.native, &rc)) { fprintf(stderr, "reference rc=%ld\n", (long)rc); return 4; }
+                if (!exec_checked(progs[0], &ref.hctx.native, &rc)) { fprintf(stderr, "reference rc=%ld\n", (long)rc); div_probe_jstack_free(jstack); return 4; }
+                const int check_track = (left == 5000 && leaf_tracked_here[lf] < 4);
                 for (int m = 1; m < 3; m++) {
                     init_wrapper_gate_world(&got, ver, entry + left, 0);
                     memcpy(got.hctx.native.regs, args, sizeof args);
                     DiffKind dif = exec_checked(progs[m], &got.hctx.native, &rc) ? compare_wrapper_worlds(&ref, &got) : DIFF_HOST;
                     if (dif != DIFF_NONE) {
                         fprintf(stderr, "body=%d depth=%d disp=%d mode=%d left=%d case=%u leaf=%d diff=%x exit=%u/%u cu=%ld/%ld n=%lx:%lx d=%lx:%lx\n", b, depth,
-                            disp, m, left, j % 16, leaf_of(a), dif, ref.hctx.native.exit_code, got.hctx.native.exit_code, (long)ref.hctx.native.cu,
+                            disp, m, left, j % 16, lf, dif, ref.hctx.native.exit_code, got.hctx.native.exit_code, (long)ref.hctx.native.cu,
                             (long)got.hctx.native.cu, a[1], a[0], a[3], a[2]);
+                        div_probe_jstack_free(jstack);
                         return 5;
+                    }
+                    if (check_track) {
+                        int trc = div_check_stack_tracking(progs[m], &ref, ver, entry + left, args, jstack, &tracked, &probed);
+                        if (trc) {
+                            fprintf(stderr, "wide_div_stub stack tracking failed rc=%d body=%d depth=%d disp=%d mode=%d leaf=%d n=%lx:%lx d=%lx:%lx\n",
+                                trc, b, depth, disp, m, lf, a[1], a[0], a[3], a[2]);
+                            div_probe_jstack_free(jstack);
+                            return 7;
+                        }
                     }
                     checked++;
                     ok += got.hctx.native.exit_code == TRJITT_HOST_EXIT_OK;
                     ooc += got.hctx.native.exit_code == TRJITT_HOST_EXIT_OOC;
                     deep += got.hctx.native.exit_code == TRJITT_HOST_EXIT_CALL_DEPTH;
                 }
+                if (check_track) {
+                    leaf_tracked_here[lf]++;
+                    tracked_leaves[lf]++;
+                }
             }
             for (int m = 0; m < 3; m++) trjitt_host_free(progs[m]);
         }
     }
-    printf("wide_div_stub %d: %u runs agree (ok=%u ooc=%u depth=%u), operands by leaf %u %u %u %u, estimate too high %u, outside %u\n",
-        b, checked, ok, ooc, deep, leaves[0], leaves[1], leaves[2], leaves[3], leaves[4], leaves[5]);
-    for (int i = 0; i < 6; i++) if (!leaves[i]) { fprintf(stderr, "case %d never met\n", i); return 6; }
+    div_probe_jstack_free(jstack);
+    printf("wide_div_stub %d: %u runs agree (ok=%u ooc=%u depth=%u tracked=%lu probed=%lu), operands by leaf %u %u %u %u, estimate too high %u, outside %u\n",
+        b, checked, ok, ooc, deep, (unsigned long)tracked, (unsigned long)probed,
+        leaves[0], leaves[1], leaves[2], leaves[3], leaves[4], leaves[5]);
+    for (int i = 0; i < 6; i++) if (!leaves[i] || !tracked_leaves[i]) { fprintf(stderr, "case %d never met (leaves=%u tracked=%u)\n", i, leaves[i], tracked_leaves[i]); return 6; }
     return ok && ooc && deep ? 0 : 6;
 }
 

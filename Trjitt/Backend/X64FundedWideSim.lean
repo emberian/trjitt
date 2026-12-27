@@ -205,8 +205,26 @@ theorem wide_check {ρ : Nat → UInt64} {F : Facts} {h0 : Host} {l : T → T} {
     · rw [a4, c0, List.map_map]
       exact List.map_congr_left fun x _ => by simp only [Function.comp, hl]
 
+/-- Checked wide-division code marks at least the guest frame depth of every `.frame` store in `e.cells`. -/
+theorem check_watermark_covers {F : Facts} {h0 : Host} {l : T → T} {ops : List Op} {e : Cur}
+    (hc : check F h0 l ops e = true) {j : Nat} {v : T}
+    (hj : j < 12288) (hm : (.frame j, v) ∈ e.cells) :
+    j / 4096 + 1 ≤ watermarkDepth ops := by
+  unfold check at hc
+  cases hs : symAll F h0 [] ops with
+  | none => rw [hs] at hc; cases hc
+  | some p =>
+    rcases p with ⟨h', l'⟩
+    rw [hs] at hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    obtain ⟨⟨⟨⟨⟨⟨c0, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := hc
+    have hmem : (.frame j, l v) ∈ e.cells.map fun x => (x.1, l x.2) :=
+      List.mem_map.mpr ⟨(.frame j, v), hm, rfl⟩
+    exact watermarkDepth_covers hs hj (c0 ▸ hmem)
+
 #trjitt_verify_axioms wide_check
 #trjitt_verify_axioms den_plain
+#trjitt_verify_axioms check_watermark_covers
 
 /-! ## One leaf -/
 
@@ -217,6 +235,7 @@ theorem cost_le (w : Cases) (e c : Bool) : (w.of e c).cost ≤ w.bound := by
 set_option maxHeartbeats 1200000 in
 /-- **One leaf is the whole call**, up to the return instruction. -/
 theorem part_run {b equal c : Bool} {w : Cases} {q : X64FundedDiv64.Plan} {g0 : Gprs} {ρ : Nat → UInt64}
+    (hwf : AbiWf a) (hroom : StackRoom a ir.cfg)
     (hrho : ρ = rho b (inputs ir st f) (st.vm.getReg 10 + UInt64.ofBitVec (d.toBitVec.signExtend 64)))
     (hop : ir.getSlot st.vm.pc = .callImm f)
     (hok : (decide (f.toNat ≥ ir.numSlots) || ir.getSlot f.toNat == .empty) = false)
@@ -238,9 +257,12 @@ theorem part_run {b equal c : Bool} {w : Cases} {q : X64FundedDiv64.Plan} {g0 : 
       Returned p a img ir vmE bias ret thunk sys st β (k + (partBytes b false (w.of equal c) (Int32.ofInt bias) d).length)
         (frameView (a.stackBase.add (i + 8)) t) ∧
       t.cpu.gpr.get rsp = s.cpu.gpr.get rsp ∧
-      ∀ j, j < a.stackSpan.len → t.proc.mm.mem.readByte (a.stackBase.add j) = s.proc.mm.mem.readByte (a.stackBase.add j) := by
+      (0 < watermarkDepth (w.of equal c).ops →
+        load64 t.proc.mm.mem (a.stackBase.add (i + 8 - watermarkOff (watermarkDepth (w.of equal c).ops))) = s.cpu.gpr.get rsp) ∧
+      load64 t.proc.mm.mem (a.stackBase.add i) = load64 s.proc.mm.mem (a.stackBase.add i) := by
   simp only [eligible, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, decide_eq_true_eq] at hel
   obtain ⟨⟨⟨⟨⟨⟨hb, hbum⟩, hgap⟩, hfs⟩, hmax⟩, hdr⟩, -⟩ := hel
+  obtain ⟨hlo336, hup264⟩ := caller_sp_room hwf hroom hmax pass.depth hi h
   obtain ⟨hV, hat, HL, hI⟩ := h
   have hB := boundary_view hV
   let fp := st.vm.getReg 10
@@ -271,10 +293,16 @@ theorem part_run {b equal c : Bool} {w : Cases} {q : X64FundedDiv64.Plan} {g0 : 
   rw [addr_add_add] at hf10
   have cl : CodeBuf.LoadedX64 p.feat s a.codeBase img := hat.2
   let front := fpBytes
-  have epart : partBytes b false x (Int32.ofInt bias) d = front ++ (caseBlock p x (Int32.ofInt bias) d).bytes := by
-    rw [caseBlock_bytes]; rfl
+  have epart : partBytes b false x (Int32.ofInt bias) d =
+      (front ++ (caseBlock p x (Int32.ofInt bias) d).bytes) ++ watermark (watermarkDepth x.ops) := by
+    simp only [partBytes, front, caseBlock_bytes, Bool.false_eq_true, ↓reduceIte, List.nil_append, List.append_assoc]
   rw [epart] at hc ⊢
-  have cb : BytesAt p.feat s (a.codeBase.add k) (front ++ (caseBlock p x (Int32.ofInt bias) d).bytes) := bytesAt_of_sliceAt_x64 cl hc
+  rw [List.map_append] at hc
+  have hcMain := hc.append_left
+  have hwm := hc.append_right
+  rw [List.length_map, List.length_append, ← Nat.add_assoc] at hwm
+  have cb : BytesAt p.feat s (a.codeBase.add k) (front ++ (caseBlock p x (Int32.ofInt bias) d).bytes) :=
+    bytesAt_of_sliceAt_x64 cl hcMain
   -- the caller's `r10`
   have grsp : g0.get rsp = a.stackBase.add i := (L.keep rsp (by decide) (by decide) (by decide) (by cases b <;> decide)).trans hsp
   have tperm : X86SpanPerm p.feat t a.stackSpan .read := by
@@ -414,7 +442,7 @@ theorem part_run {b equal c : Bool} {w : Cases} {q : X64FundedDiv64.Plan} {g0 : 
     have := hu'.bytesAt (show BytesAt p.feat (frameView sp s) (a.codeBase.add (k + front.length)) _ from cr)
     rw [show (frameView sp u).cpu.rip = _ from hu.rip_eq]; exact this
   have hsz : k + front.length + (caseBlock p x (Int32.ofInt bias) d).bytes.length ≤ img.size := by
-    have he := hc.1
+    have he := hcMain.1
     rw [List.length_map, List.length_append] at he
     omega
   have rdy := ready (p := p) (ws := ws) hIu hw hfits hu.tf_false cbu hipu (Nat.le_trans hsz himg)
@@ -422,7 +450,7 @@ theorem part_run {b equal c : Bool} {w : Cases} {q : X64FundedDiv64.Plan} {g0 : 
     rw [hwr]; exact ⟨rdy.tf, rdy.ac, rdy.priv, rdy.code, rdy.writable, rdy.separate⟩)
   rw [hwr] at run
   obtain ⟨hm, code, keep⟩ := commit_inv (p := p) hIu hw hfits himg clu
-  refine (ExecReach.of_steps run).mono ?_
+  refine (ExecReach.of_steps run).trans ?_
   intro v hv
   let g' := (block p (Int32.ofInt bias) d x.ops).finish g1
   have hgv : v.cpu.gpr = g' := hv.gprs_eq
@@ -439,36 +467,50 @@ theorem part_run {b equal c : Bool} {w : Cases} {q : X64FundedDiv64.Plan} {g0 : 
     rw [gprs_get_set_self, keepG r15 (by decide)]
     rw [sext_ofInt_nat _ (by omega)]
     rfl
-  refine ⟨?_, by rw [hgv]; exact orsp, ?_⟩
-  rotate_left
-  · intro j hj
-    rw [hv.proc_eq]
-    refine (keep j hj).trans ?_
+  have hLiveV : Live p a img ir.version ir.cfg vmE bias ret thunk
+      (k + front.length + (caseBlock p x (Int32.ofInt bias) d).bytes.length)
+      { vm := resumeVm ir st f x.cost R m } β (frameView sp v) := by
+    refine ⟨?_, ⟨?_, ?_⟩, HL, ?_⟩
+    · refine resume_boundary (g := g'.set rsp sp) (R := R) m hB hv.tf_false (by dsimp only [frameView]; rw [hgv]) ?_ ?_ ?_ ?_ ?_ ?_
+        (old r11 (by decide) (by decide) (by decide) (by decide) (by decide)) (old r12 (by decide) (by decide) (by decide) (by decide) (by decide))
+        (old r13 (by decide) (by decide) (by decide) (by decide) (by decide)) (old r14 (by decide) (by decide) (by decide) (by decide) (by decide)) hcuv
+      · exact z0.trans (congrArg UInt64.toBitVec (rel.regs 0 (by decide)).symm)
+      · exact z1.trans (congrArg UInt64.toBitVec (rel.regs 1 (by decide)).symm)
+      · exact z2.trans (congrArg UInt64.toBitVec (rel.regs 2 (by decide)).symm)
+      · exact z3.trans (congrArg UInt64.toBitVec (rel.regs 3 (by decide)).symm)
+      · exact z4.trans (congrArg UInt64.toBitVec (rel.regs 4 (by decide)).symm)
+      · exact z5.trans (congrArg UInt64.toBitVec (rel.regs 5 (by decide)).symm)
+    · change v.cpu.rip = _
+      rw [hv.rip_eq, hipu, addr_add_add]
+    · exact loadedX64_of_same_mem_pkru code (by dsimp only [frameView]; rw [hv.proc_eq]; rfl) hv.pkru_eq
+    · rw [hmem]
+      exact hm.sameMem (by dsimp only [frameView]; rw [hv.proc_eq]; rfl) hv.pkru_eq (by rfl)
+        (by dsimp only [frameView]
+            rw [hgv, hu.gprs_eq]
+            exact (old rbp (by decide) (by decide) (by decide) (by decide) (by decide)).trans
+              (keepG rbp (by decide)).symm)
+        (hv.ac_eq.trans hm.inv.proc.ac) (hv.df_eq.trans hm.df)
+        (by dsimp only [frameView]; rw [hv.thread_eq]; exact hm.inv.proc.shstk) rfl rfl (resume_fp _ _ _)
+  have hvsp : v.cpu.gpr.get rsp = s.cpu.gpr.get rsp := by rw [hgv]; exact orsp
+  have hvret : load64 v.proc.mm.mem (a.stackBase.add i) = load64 s.proc.mm.mem (a.stackBase.add i) := by
+    refine load64_congr fun j hj => ?_
+    rw [hv.proc_eq, addr_add_add]
+    refine (keep (i + j) (Nat.lt_of_lt_of_le (by omega) hi)).trans ?_
     rw [show (frameView sp u).proc = s.proc from hu.proc_eq]
     rfl
-  refine ⟨x.cost + 1, resumeVm ir st f x.cost R m, by omega, path', rfl, rfl, rfl, by rw [hmem] at *; exact lay.1, by rw [hmem] at *; exact lay.2.1,
-    ⟨x.cost + 1, by omega, by omega, rfl⟩, ?_, ⟨?_, ?_⟩, HL, ?_⟩
-  · refine resume_boundary (g := g'.set rsp sp) (R := R) m hB hv.tf_false (by dsimp only [frameView]; rw [hgv]) ?_ ?_ ?_ ?_ ?_ ?_
-      (old r11 (by decide) (by decide) (by decide) (by decide) (by decide)) (old r12 (by decide) (by decide) (by decide) (by decide) (by decide))
-      (old r13 (by decide) (by decide) (by decide) (by decide) (by decide)) (old r14 (by decide) (by decide) (by decide) (by decide) (by decide)) hcuv
-    · exact z0.trans (congrArg UInt64.toBitVec (rel.regs 0 (by decide)).symm)
-    · exact z1.trans (congrArg UInt64.toBitVec (rel.regs 1 (by decide)).symm)
-    · exact z2.trans (congrArg UInt64.toBitVec (rel.regs 2 (by decide)).symm)
-    · exact z3.trans (congrArg UInt64.toBitVec (rel.regs 3 (by decide)).symm)
-    · exact z4.trans (congrArg UInt64.toBitVec (rel.regs 4 (by decide)).symm)
-    · exact z5.trans (congrArg UInt64.toBitVec (rel.regs 5 (by decide)).symm)
-  · change v.cpu.rip = _
-    rw [hv.rip_eq, hipu, addr_add_add, show (front ++ (caseBlock p x (Int32.ofInt bias) d).bytes).length =
-      front.length + (caseBlock p x (Int32.ofInt bias) d).bytes.length from List.length_append, Nat.add_assoc]
-  · exact loadedX64_of_same_mem_pkru code (by dsimp only [frameView]; rw [hv.proc_eq]; rfl) hv.pkru_eq
-  · rw [hmem]
-    exact hm.sameMem (by dsimp only [frameView]; rw [hv.proc_eq]; rfl) hv.pkru_eq (by rfl)
-      (by dsimp only [frameView]
-          rw [hgv, hu.gprs_eq]
-          exact (old rbp (by decide) (by decide) (by decide) (by decide) (by decide)).trans
-            (keepG rbp (by decide)).symm)
-      (hv.ac_eq.trans hm.inv.proc.ac) (hv.df_eq.trans hm.df)
-      (by dsimp only [frameView]; rw [hv.thread_eq]; exact hm.inv.proc.shstk) rfl rfl (resume_fp _ _ _)
+  refine (watermark_run (ir := ir) (o := i + 8) (depth := watermarkDepth x.ops) hwf hroom himg
+    (watermarkDepth_le x.ops) hlo336 hup264 (by rw [hvsp, hsp, Nat.add_sub_cancel]) hwm hLiveV).mono ?_
+  rintro w ⟨hLiveW, hgw, hmark, hwret⟩
+  rw [Nat.add_sub_cancel] at hwret
+  have hlenW : k + front.length + (caseBlock p x (Int32.ofInt bias) d).bytes.length +
+      (watermark (watermarkDepth x.ops)).length =
+      k + ((front ++ (caseBlock p x (Int32.ofInt bias) d).bytes) ++ watermark (watermarkDepth x.ops)).length := by
+    simp only [List.length_append]; omega
+  rw [hlenW] at hLiveW
+  refine ⟨⟨x.cost + 1, resumeVm ir st f x.cost R m, by omega, path', rfl, rfl, rfl,
+    by rw [hmem] at *; exact lay.1, by rw [hmem] at *; exact lay.2.1,
+    ⟨x.cost + 1, by omega, by omega, rfl⟩, hLiveW⟩,
+    by rw [hgw, hvsp], fun hpos => (hmark hpos).trans hvsp, hwret.trans hvret⟩
 
 #trjitt_verify_axioms part_run
 

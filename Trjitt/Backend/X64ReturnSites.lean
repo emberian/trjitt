@@ -495,7 +495,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
           (st := st) (kS := offAt ir plan s) (s0 := ms.1)
           (pc32 := st.vm.pc.toUInt32) (stub := tid) (pro := pro) (β := β)
           hwf hroom himg hop hok hgap hfs hmax hv hcu hpc hcold (toUInt32_toNat_of_lt (by omega)).symm hL hSiteI hstubIn
-          (fun h1 h2 h3 h4 => X64FundedWide.stub_run (sys := sys) (vm0 := vm0) hop hok hcu hpc hcold hfund himg
+          (fun h1 h2 h3 h4 => X64FundedWide.stub_run (sys := sys) (vm0 := vm0) hwf hroom hop hok hcu hpc hcold hfund himg
             (fun hb => (hcov hb).1) hFInv hstk.1 hFpos valid room h.image hkR hpidIn hmemI h1 h2 h3 h4)
           hproI D1 D2 hret' hth' (testedEpi_compiled h)
         unfold pro at hLive

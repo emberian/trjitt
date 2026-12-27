@@ -515,3 +515,164 @@ static const uint64_t DIV_BOTTOM[748] = {
   0x306full, 0x404full, 0x127full, 0x40005ull, 0x3f00000357ull, 0x327full,
   0x20bfull, 0x2b7ull, 0x21bfull, 0x95ull,
 };
+
+#ifdef WRAPPER_DEPTH
+#if defined(__x86_64__) && defined(__linux__)
+#include <stddef.h>
+#include <sys/mman.h>
+
+enum {
+    DIV_PROBE_JSTACK_SZ  = 1U << 16,
+    DIV_PROBE_WINDOW     = 8192U,
+    DIV_PROBE_CHUNK      = 256U,
+    DIV_PROBE_GAP        = 512U,
+    DIV_PROBE_FRAME_BASE = 264U,
+    DIV_PROBE_FRAME_SZ   = 112U,
+};
+
+extern void div_probe_on_stack(trjitt_fn_t fn, TrjittNativeCtx *ctx, void *top)
+    __asm__("div_probe_on_stack");
+__asm__(
+    ".text\n.p2align 4\n.type div_probe_on_stack,@function\ndiv_probe_on_stack:\n"
+    ".cfi_startproc\n"
+    "push %rbp\n.cfi_adjust_cfa_offset 8\n.cfi_offset %rbp,-16\n"
+    "mov %rsp,%rbp\n.cfi_def_cfa_register %rbp\n"
+    "mov %rdx,%rsp\n"
+    "mov %rdi,%rax\n"
+    "mov %rsi,%rdi\n"
+    "call *%rax\n"
+    "mov %rbp,%rsp\n"
+    "pop %rbp\n.cfi_def_cfa %rsp,8\nret\n.cfi_endproc\n"
+    ".size div_probe_on_stack,.-div_probe_on_stack\n");
+
+static uint8_t *div_probe_jstack_map(void) {
+    uint8_t *p = (uint8_t *)mmap(NULL, DIV_PROBE_JSTACK_SZ, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    if (mprotect(p, 4096, PROT_NONE) != 0) {
+        (void)munmap(p, DIV_PROBE_JSTACK_SZ);
+        return NULL;
+    }
+    return p;
+}
+
+static void div_probe_jstack_free(uint8_t *p) {
+    if (p) (void)munmap(p, DIV_PROBE_JSTACK_SZ);
+}
+
+static size_t div_dirty_end(const uint8_t *stack, size_t len) {
+    while (len > 0 && stack[len - 1] == 0) len--;
+    return len;
+}
+
+/* Verify both `trjitt_host_exec_tracked` (ffi/own_stack.h) and zero-slack native-stack
+ * depth scanning (matching emberdancer with TRJITT_FRAMES_UNSEEN=0 and GAP=512).
+ * Fails immediately if a division stub writes guest frames below caller r10 without
+ * leaving a matching native-stack watermark within the 512B zero-gap window. */
+static int div_check_stack_tracking(TrjittHostProgram *prog,
+                                    const WrapperGateWorld *ref,
+                                    uint32_t ver, int64_t cu,
+                                    const uint64_t args[10],
+                                    uint8_t *jstack,
+                                    uint64_t *tracked_cnt,
+                                    uint64_t *probe_cnt) {
+    static WrapperGateWorld w;
+    init_wrapper_gate_world(&w, ver, cu, 0);
+    memcpy(w.hctx.native.regs, args, 10U * sizeof(uint64_t));
+    uint64_t end = 0;
+    if (trjitt_host_exec_tracked(prog, &w.hctx.native, &end) != 1) {
+        fprintf(stderr, "div_own_stack: trjitt_host_exec_tracked returned 0\n");
+        return 1;
+    }
+    if (compare_wrapper_worlds(ref, &w) != DIFF_NONE) {
+        fprintf(stderr, "div_own_stack: tracked run diverged from reference\n");
+        return 2;
+    }
+    size_t dirty = div_dirty_end(w.stack, sizeof(w.stack));
+    if (end < FRAME_SIZE || end > sizeof(w.stack) || (end % FRAME_SIZE) != 0) {
+        fprintf(stderr, "div_own_stack: bad tracked end=%lu (stack=%zu)\n",
+                (unsigned long)end, sizeof(w.stack));
+        return 3;
+    }
+    if (dirty > end) {
+        fprintf(stderr, "div_own_stack: OWN_STACK CORRUPTION dirty=%zu > end=%lu (ver=%u cu=%ld)\n",
+                dirty, (unsigned long)end, ver, (long)cu);
+        return 4;
+    }
+    memset(w.stack, 0, (size_t)end);
+    if (div_dirty_end(w.stack, sizeof(w.stack)) != 0) {
+        fprintf(stderr, "div_own_stack: nonzero stack byte past tracked end=%lu\n",
+                (unsigned long)end);
+        return 5;
+    }
+    (*tracked_cnt)++;
+
+    trjitt_fn_t fn = trjitt_host_fn_ptr(prog);
+    if (fn && jstack) {
+        uint8_t *top = jstack + DIV_PROBE_JSTACK_SZ;
+        init_wrapper_gate_world(&w, ver, cu, 0);
+        memcpy(w.hctx.native.regs, args, 10U * sizeof(uint64_t));
+        div_probe_on_stack(fn, &w.hctx.native, top);
+        uint64_t line = 0;
+        for (uint64_t at = DIV_PROBE_CHUNK;
+             at <= DIV_PROBE_WINDOW && at - line <= DIV_PROBE_GAP;
+             at += DIV_PROBE_CHUNK) {
+            const uint64_t *q = (const uint64_t *)(const void *)(top - at);
+            uint64_t any = 0;
+            for (int k = 0; k < 32; k++) any |= q[k];
+            if (any) line = at;
+        }
+        uint64_t used = 0;
+        if (line) {
+            const uint64_t *p = (const uint64_t *)(const void *)(top - line);
+            while (!*p) p++;
+            used = (uint64_t)(top - (const uint8_t *)p);
+            memset(top - line, 0, (size_t)line);
+        }
+        for (size_t k = 0; k < DIV_PROBE_WINDOW; k++) {
+            if (top[-(ptrdiff_t)DIV_PROBE_WINDOW + (ptrdiff_t)k] != 0) {
+                fprintf(stderr, "div_own_stack: JSTACK GAP MISS at -%zu bytes (used=%lu line=%lu)\n",
+                        DIV_PROBE_WINDOW - k, (unsigned long)used, (unsigned long)line);
+                memset(top - DIV_PROBE_WINDOW, 0, DIV_PROBE_WINDOW);
+                return 6;
+            }
+        }
+        if (compare_wrapper_worlds(ref, &w) != DIFF_NONE) {
+            fprintf(stderr, "div_own_stack: probed run diverged from reference\n");
+            return 7;
+        }
+        size_t dirty2 = div_dirty_end(w.stack, sizeof(w.stack));
+        uint64_t frames = (line == DIV_PROBE_WINDOW)
+            ? 64ULL
+            : 1ULL + (used > DIV_PROBE_FRAME_BASE
+                      ? (used - DIV_PROBE_FRAME_BASE) / DIV_PROBE_FRAME_SZ
+                      : 0ULL);
+        if (frames > 64ULL) frames = 64ULL;
+        uint64_t bound = frames * FRAME_SIZE;
+        if (dirty2 > bound) {
+            fprintf(stderr, "div_own_stack: WATERMARK CORRUPTION (0-slack) dirty=%zu > bound=%lu "
+                    "(%lu frames, used=%lu, ver=%u cu=%ld)\n",
+                    dirty2, (unsigned long)bound, (unsigned long)frames, (unsigned long)used,
+                    ver, (long)cu);
+            return 8;
+        }
+        (*probe_cnt)++;
+    }
+    return 0;
+}
+#else
+static uint8_t *div_probe_jstack_map(void) { return NULL; }
+static void div_probe_jstack_free(uint8_t *p) { (void)p; }
+static int div_check_stack_tracking(TrjittHostProgram *prog,
+                                    const WrapperGateWorld *ref,
+                                    uint32_t ver, int64_t cu,
+                                    const uint64_t args[10],
+                                    uint8_t *jstack,
+                                    uint64_t *tracked_cnt,
+                                    uint64_t *probe_cnt) {
+    (void)prog; (void)ref; (void)ver; (void)cu; (void)args;
+    (void)jstack; (void)tracked_cnt; (void)probe_cnt;
+    return 0;
+}
+#endif
+#endif

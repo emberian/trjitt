@@ -11,9 +11,9 @@ import Trjitt.Backend.CodeSep
 `emitX64InitRegionTables` followed by `ret` is the code the prologue calls to fill the two
 five-entry `(adj_base, eff_len)` tables every window guard reads. This file proves what that
 code does on every placement, guest state, version and configuration (`refreshHelper_run`),
-names the table contents it leaves (`WinTables`), and re-derives the prologue with those
-contents, the write footprint (`Wrote`) and the final jump to the entry block in its
-postcondition (`prologue_ready`).
+and names the table contents it leaves (`WinTables`). `prologue_ready` reaches the byte
+after the tail loads and specifies the tables and write footprint (`Wrote`). With the
+additional entry and jump premises, `prologue_enters` reaches the entry block.
 
 Paths are followed with the tracked-state lemmas of `X64StoreFaultKit` (`Is`, `K.*`), wrapped
 in `Trk`: a tracked state whose memory differs from the entry memory only on a write set.
@@ -2150,11 +2150,13 @@ theorem TableRows.indexedRo {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm
       NativeArena.regionPtr, X64Abi.arena, slotAdj_eq, slotEff_canon, hrs, hhs, his, hrv, hhv,
       hiv, hrS, hhS, hiS, hsv, hss, effLenWord_ofNat, regionId_bne, u64_ofNat_toBitVec]
 
-/-- The write table the helper leaves is the one the window guards are proved against, when
-    the stack, heap and input regions are writable and open. -/
-theorem TableRows.indexedWr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
+/-- The write rows agree with the indexed guard table when each writable region is
+    open up to its own size. With frame gaps the stack row is disabled. The write
+    table never uses the opening limit for rodata. -/
+theorem TableRows.indexedWr_open {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
     {m : ZellicX86.Memory} (h : TableRows a ver cfg vm m) (hc : CanonRegions ver cfg vm.mem)
-    (hw : WritableRegions cfg vm.mem) (ho : ∀ rid, 2 ^ 32 ≤ a.opened rid) :
+    (hw : WritableRegions cfg vm.mem) (stack : cfg.enableStackFrameGaps = false → vm.mem.stack.data.size ≤ a.opened .stack)
+    (heap : vm.mem.heap.data.size ≤ a.opened .heap) (input : vm.mem.input.data.size ≤ a.opened .input) :
     X64IndexedTableLoaded ver cfg (a.arena vm.mem) vm.mem true (a.stackDepth - 264) 136 m := by
   intro tag ht
   show load64 m (Addr.add (a.arena vm.mem).hostSpSpan.base (a.stackDepth - 264 + 136 + tag * 16)) =
@@ -2175,15 +2177,24 @@ theorem TableRows.indexedWr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm
   have hsw := hw.stack
   have hhw := hw.heap
   have hiw := hw.input
-  have os : cfg.enableStackFrameGaps = false → openLen vm.mem.stack (a.opened .stack) = if vm.mem.stack.writable then vm.mem.stack.data.size else 0 := fun hg => openLen_all (Nat.le_trans (hc.stackS hg) (ho .stack))
-  have oh : openLen vm.mem.heap (a.opened .heap) = if vm.mem.heap.writable then vm.mem.heap.data.size else 0 := openLen_all (Nat.le_trans hc.heapS (ho .heap))
-  have oi : openLen vm.mem.input (a.opened .input) = if vm.mem.input.writable then vm.mem.input.data.size else 0 := openLen_all (Nat.le_trans hc.inputS (ho .input))
+  have os : cfg.enableStackFrameGaps = false → openLen vm.mem.stack (a.opened .stack) = if vm.mem.stack.writable then vm.mem.stack.data.size else 0 := fun hg => openLen_all (stack hg)
+  have oh : openLen vm.mem.heap (a.opened .heap) = if vm.mem.heap.writable then vm.mem.heap.data.size else 0 := openLen_all heap
+  have oi : openLen vm.mem.input (a.opened .input) = if vm.mem.input.writable then vm.mem.input.data.size else 0 := openLen_all input
   have hcases : tag = 0 ∨ tag = 1 ∨ tag = 2 ∨ tag = 3 ∨ tag = 4 := by omega
   cases hl : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
     rcases hcases with rfl | rfl | rfl | rfl | rfl <;>
     simp [wrEntry, mkRegionTableEntry, tagToRegion?, hl, hg, getRegion, os, oh, oi,
       NativeArena.regionPtr, X64Abi.arena, slotAdj_eq, hhs, his, hhv,
       hiv, hhS, hiS, hsv, hss, hsw, hhw, hiw, effLenWord_ofNat, regionId_bne, u64_ofNat_toBitVec]
+
+/-- Uniform-limit specialization of `TableRows.indexedWr_open`. This version assumes
+    at least 2^32 bytes of opening for every region ID, including rodata. -/
+theorem TableRows.indexedWr {a : X64Abi} {ver : Version} {cfg : AgaveConfig} {vm : VmState}
+    {m : ZellicX86.Memory} (h : TableRows a ver cfg vm m) (hc : CanonRegions ver cfg vm.mem)
+    (hw : WritableRegions cfg vm.mem) (ho : ∀ rid, 2 ^ 32 ≤ a.opened rid) :
+    X64IndexedTableLoaded ver cfg (a.arena vm.mem) vm.mem true (a.stackDepth - 264) 136 m := by
+  exact h.indexedWr_open hc hw (fun hg => Nat.le_trans (hc.stackS hg) (ho .stack))
+    (Nat.le_trans hc.heapS (ho .heap)) (Nat.le_trans hc.inputS (ho .input))
 
 /-- Where the two differ: for a heap that is not writable the helper's write-table entry keeps
     `adj_base = heap_ptr - 3 * 2^32` with `eff_len = 0`, while `mkRegionTableEntry` is `(0, 0)`. -/
@@ -2196,6 +2207,7 @@ theorem wrEntry_heap_readonly (a : X64Abi) (ver : Version) (cfg : AgaveConfig) (
   · simp [mkRegionTableEntry, tagToRegion?, getRegion, h, regionId_bne]
 
 #trjitt_verify_axioms TableRows.indexedRo
+#trjitt_verify_axioms TableRows.indexedWr_open
 #trjitt_verify_axioms TableRows.indexedWr
 #trjitt_verify_axioms wrEntry_heap_readonly
 

@@ -5496,6 +5496,69 @@ private def fusedCloseDefRunsLoop (defMask : UInt16) : Nat → Array UInt32 → 
 @[inline] private def fusedCloseReg (regRun : Array UInt32) (d : Reg) : Array UInt32 :=
   if regRun.size == 11 && d < 11 && regRun[d.toNat]! != noFusedRunId then regRun.set! d.toNat noFusedRunId else regRun
 
+private def assignFusedRunWinsLoop (runs : Array FusedWinRun) :
+    Nat → Nat → ByteArray →
+    UInt32 → UInt32 → UInt32 → UInt32 →
+    UInt32 → UInt32 → UInt32 → UInt32 → ByteArray
+  | 0, _, runWin, _, _, _, _, _, _, _, _ => runWin
+  | rem + 1, rid, runWin, w0Start, w0End, w0Cnt, w0Rid, w1Start, w1End, w1Cnt, w1Rid =>
+    let r := runs[rid]!
+    if r.count ≥ 1 then
+      if w0Rid == noFusedRunId || w0End < r.firstPc then
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1)
+          r.firstPc r.lastPc r.count rid.toUInt32 w1Start w1End w1Cnt w1Rid
+      else if w1Rid == noFusedRunId || w1End < r.firstPc then
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2)
+          w0Start w0End w0Cnt w0Rid r.firstPc r.lastPc r.count rid.toUInt32
+      else if w0Cnt < w1Cnt || (w0Cnt == w1Cnt && w0Start ≤ w1Start) then
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1)
+          r.firstPc r.lastPc r.count rid.toUInt32 w1Start w1End w1Cnt w1Rid
+      else
+        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2)
+          w0Start w0End w0Cnt w0Rid r.firstPc r.lastPc r.count rid.toUInt32
+    else
+      assignFusedRunWinsLoop runs rem (rid + 1) runWin
+        w0Start w0End w0Cnt w0Rid w1Start w1End w1Cnt w1Rid
+
+/-- Non-evicting count-aware LRU 2-slot (`win0`, `win1`) interval coloring over one block's
+    `r0..r10` memory runs. Every run receives `1` (`win0`) or `2` (`win1`) without ever zeroing an
+    earlier overlapping run back to slow `translateLoad`/`translateStore`; when both slots are live,
+    the lower-count slot (tie-broken by older start PC) is displaced so short runs never starve
+    hot multi-access runs. -/
+private def assignFusedRunWins (runs : Array FusedWinRun) : ByteArray :=
+  assignFusedRunWinsLoop runs runs.size 0 (zeroByteArray runs.size) 0 0 0 noFusedRunId 0 0 0 noFusedRunId
+
+/-- Pass 2 (ONLY runs on the few candidate PCs `winPcs` when `runs.size > 0`):
+    rewrites selected non-`r10` memory accesses to `.fastWin*` IN PLACE (`RC = 1`). -/
+private def fusedRewriteWinCandsLoop {p : PackedIrProg} {mprot : BitSet}
+    (hsz : p.slots.size = 16 * p.numSlots)
+    (winPcs winRunIds : Array UInt32) (runs : Array FusedWinRun) (runWin : ByteArray) :
+    Nat → Nat → FusedFrameWinAcc p mprot → FusedFrameWinAcc p mprot
+  | 0, _, acc => acc
+  | rem + 1, idx, acc =>
+    if idx < winPcs.size && idx < winRunIds.size then
+      let pc := winPcs[idx]!.toNat
+      let rid := winRunIds[idx]!.toNat
+      let tag := if rid < runs.size && rid < runWin.size then runWin.get! rid else 0
+      let acc' :=
+        if tag == 1 || tag == 2 then
+          if hunp : mprot.test pc = false then
+            let ws : UInt8 := if tag == 1 then 0 else 1
+            fusedLowerWin hsz acc pc hunp ws (by dsimp only [ws]; split <;> decide) runs[rid]!.minOff.toInt
+          else acc
+        else acc
+      fusedRewriteWinCandsLoop hsz winPcs winRunIds runs runWin rem (idx + 1) acc'
+    else acc
+
+/-- Consume a block's candidates at the end of its scan. Only the updated program
+    crosses the block boundary, including for blocks without memory accesses. -/
+@[inline] private def finishFusedBlock {p : PackedIrProg} {mprot : BitSet}
+    (hsz : p.slots.size = 16 * p.numSlots) (acc : FusedFrameWinAcc p mprot)
+    (runs : Array FusedWinRun) (winPcs winRunIds : Array UInt32) : FusedFrameWinAcc p mprot :=
+  if runs.isEmpty then acc else
+    let runWin := assignFusedRunWins runs
+    fusedRewriteWinCandsLoop hsz winPcs winRunIds runs runWin winPcs.size 0 acc
+
 /-- Pass 1 over one basic block `[cur, endPc)`:
     - Reads `acc.prog.getSlot cur` ONCE (`0` `p` retention at runtime!),
     - Lowers fixed-frame `r10` ops in `[-stackFrameSize, -w]` to `.fastFrame*` and `.frameBump` IN PLACE (`RC = 1`),
@@ -5505,8 +5568,8 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
     (hsz : p.slots.size = 16 * p.numSlots) (endPc : Nat) :
     Nat → Nat → FusedFrameWinAcc p mprot →
     Array UInt32 → Array FusedWinRun → Array UInt32 → Array UInt32 →
-    FusedFrameWinAcc p mprot × Array FusedWinRun × Array UInt32 × Array UInt32
-  | 0, _, acc, _, runs, winPcs, winRunIds => (acc, runs, winPcs, winRunIds)
+    FusedFrameWinAcc p mprot
+  | 0, _, acc, _, runs, winPcs, winRunIds => finishFusedBlock hsz acc runs winPcs winRunIds
   | rem + 1, cur, acc, regRun, runs, winPcs, winRunIds =>
     if cur < endPc then
       -- Arithmetic definitions (other than a potential stack bump) only
@@ -5584,61 +5647,7 @@ private def fusedScanAndLowerFrameLoop {p : PackedIrProg} {mprot : BitSet}
           else regRun
         fusedScanAndLowerFrameLoop hsz endPc rem (cur + stride) acc1 regRun1 runs winPcs winRunIds
     else
-      (acc, runs, winPcs, winRunIds)
-
-private def assignFusedRunWinsLoop (runs : Array FusedWinRun) :
-    Nat → Nat → ByteArray →
-    UInt32 → UInt32 → UInt32 → UInt32 →
-    UInt32 → UInt32 → UInt32 → UInt32 → ByteArray
-  | 0, _, runWin, _, _, _, _, _, _, _, _ => runWin
-  | rem + 1, rid, runWin, w0Start, w0End, w0Cnt, w0Rid, w1Start, w1End, w1Cnt, w1Rid =>
-    let r := runs[rid]!
-    if r.count ≥ 1 then
-      if w0Rid == noFusedRunId || w0End < r.firstPc then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1)
-          r.firstPc r.lastPc r.count rid.toUInt32 w1Start w1End w1Cnt w1Rid
-      else if w1Rid == noFusedRunId || w1End < r.firstPc then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2)
-          w0Start w0End w0Cnt w0Rid r.firstPc r.lastPc r.count rid.toUInt32
-      else if w0Cnt < w1Cnt || (w0Cnt == w1Cnt && w0Start ≤ w1Start) then
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 1)
-          r.firstPc r.lastPc r.count rid.toUInt32 w1Start w1End w1Cnt w1Rid
-      else
-        assignFusedRunWinsLoop runs rem (rid + 1) (runWin.set! rid 2)
-          w0Start w0End w0Cnt w0Rid r.firstPc r.lastPc r.count rid.toUInt32
-    else
-      assignFusedRunWinsLoop runs rem (rid + 1) runWin
-        w0Start w0End w0Cnt w0Rid w1Start w1End w1Cnt w1Rid
-
-/-- Non-evicting count-aware LRU 2-slot (`win0`, `win1`) interval coloring over one block's
-    `r0..r10` memory runs. Every run receives `1` (`win0`) or `2` (`win1`) without ever zeroing an
-    earlier overlapping run back to slow `translateLoad`/`translateStore`; when both slots are live,
-    the lower-count slot (tie-broken by older start PC) is displaced so short runs never starve
-    hot multi-access runs. -/
-private def assignFusedRunWins (runs : Array FusedWinRun) : ByteArray :=
-  assignFusedRunWinsLoop runs runs.size 0 (zeroByteArray runs.size) 0 0 0 noFusedRunId 0 0 0 noFusedRunId
-
-/-- Pass 2 (ONLY runs on the few candidate PCs `winPcs` when `runs.size > 0`):
-    rewrites selected non-`r10` memory accesses to `.fastWin*` IN PLACE (`RC = 1`). -/
-private def fusedRewriteWinCandsLoop {p : PackedIrProg} {mprot : BitSet}
-    (hsz : p.slots.size = 16 * p.numSlots)
-    (winPcs winRunIds : Array UInt32) (runs : Array FusedWinRun) (runWin : ByteArray) :
-    Nat → Nat → FusedFrameWinAcc p mprot → FusedFrameWinAcc p mprot
-  | 0, _, acc => acc
-  | rem + 1, idx, acc =>
-    if idx < winPcs.size && idx < winRunIds.size then
-      let pc := winPcs[idx]!.toNat
-      let rid := winRunIds[idx]!.toNat
-      let tag := if rid < runs.size && rid < runWin.size then runWin.get! rid else 0
-      let acc' :=
-        if tag == 1 || tag == 2 then
-          if hunp : mprot.test pc = false then
-            let ws : UInt8 := if tag == 1 then 0 else 1
-            fusedLowerWin hsz acc pc hunp ws (by dsimp only [ws]; split <;> decide) runs[rid]!.minOff.toInt
-          else acc
-        else acc
-      fusedRewriteWinCandsLoop hsz winPcs winRunIds runs runWin rem (idx + 1) acc'
-    else acc
+      finishFusedBlock hsz acc runs winPcs winRunIds
 
 private def fusedFrameWinBlocksLoop {p : PackedIrProg} {mprot : BitSet}
     (starts ends : Array UInt32) (hsz : p.slots.size = 16 * p.numSlots) :
@@ -5648,21 +5657,11 @@ private def fusedFrameWinBlocksLoop {p : PackedIrProg} {mprot : BitSet}
     if b < starts.size && b < ends.size then
       let s := starts[b]!.toNat
       let e := ends[b]!.toNat
-      let (acc1, runs, winPcs, winRunIds) :=
-        fusedScanAndLowerFrameLoop hsz e (e - s) s acc #[] #[] #[] #[]
-      let acc2 :=
-        if runs.size > 0 then
-          let runWin := assignFusedRunWins runs
-          fusedRewriteWinCandsLoop hsz winPcs winRunIds runs runWin winPcs.size 0 acc1
-        else acc1
-      fusedFrameWinBlocksLoop starts ends hsz rem (b + 1) acc2
+      let next := fusedScanAndLowerFrameLoop hsz e (e - s) s acc #[] #[] #[] #[]
+      fusedFrameWinBlocksLoop starts ends hsz rem (b + 1) next
     else acc
 
-/-- Run linear `RC = 1` frame lowering + candidate-only dual-window coalescing reusing `(cfg, mprot)`. -/
-@[noinline] private def lowerBlocks (p : PackedIrProg) (starts ends : Array UInt32)
-    (count : Nat) (mprot : BitSet)
-    (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
-  let initAcc : FusedFrameWinAcc p mprot := {
+@[inline] private def initialFrameWin (p : PackedIrProg) (mprot : BitSet) : FusedFrameWinAcc p mprot := {
     prog := p
     hdr := ProgHeaderEq.refl p
     emptyEq := fun _ => rfl
@@ -5670,7 +5669,12 @@ private def fusedFrameWinBlocksLoop {p : PackedIrProg} {mprot : BitSet}
     slotRel := fun _ _ => Or.inl rfl
     frameOk := fun _ => Or.inl rfl
   }
-  fusedFrameWinBlocksLoop starts ends hsz count 0 initAcc
+
+/-- Run linear `RC = 1` frame lowering + candidate-only dual-window coalescing reusing `(cfg, mprot)`. -/
+@[noinline] private def lowerBlocks (p : PackedIrProg) (starts ends : Array UInt32)
+    (count : Nat) (mprot : BitSet)
+    (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
+  fusedFrameWinBlocksLoop starts ends hsz count 0 (initialFrameWin p mprot)
 
 @[inline] private def runFusedFrameWinAccWith (p : PackedIrProg) (cfg : CfgSummary) (mprot : BitSet)
     (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
@@ -5925,22 +5929,25 @@ theorem optimizePackedForwardWin_numSlots_eq (p : PackedIrProg) :
     (optimizePackedForwardWin.run p).numSlots = p.numSlots :=
   fusedPass_numSlots_eq true p
 
-/-- Single linear pass over `p.isLeader` producing `(blockStart, blockEnd)` for `OptPreset.quick`
-    without allocating `pcToBlock`, successor edges, RPO order, or `ExactFlow`. -/
-private def quickBlockBoundsLoop (p : PackedIrProg) :
-    Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
-  | 0, _, starts, ends => (starts, ends)
-  | rem + 1, pc, starts, ends =>
-    if p.isLeader pc then
-      let ends1 := if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32 else ends
-      quickBlockBoundsLoop p rem (pc + 1) (starts.push pc.toUInt32) (ends1.push p.numSlots.toUInt32)
-    else
-      quickBlockBoundsLoop p rem (pc + 1) starts ends
+/-- Lower a block as soon as its next leader is known. The header invariant
+    preserves the leader bitmap across all slot rewrites. A start of `n`
+    means no leader has been seen, so a prefix before the first stays untouched. -/
+private def quickLowerLoop {p : PackedIrProg} {mprot : BitSet}
+    (hsz : p.slots.size = 16 * p.numSlots) (n : Nat) :
+    Nat → Nat → Nat → FusedFrameWinAcc p mprot → FusedFrameWinAcc p mprot
+  | 0, _, start, acc =>
+    if start < n then fusedScanAndLowerFrameLoop hsz n (n - start) start acc #[] #[] #[] #[] else acc
+  | rem + 1, pc, start, acc =>
+    if acc.prog.isLeader pc then
+      let acc := if start < pc then
+          fusedScanAndLowerFrameLoop hsz pc (pc - start) start acc #[] #[] #[] #[]
+        else acc
+      quickLowerLoop hsz n rem (pc + 1) pc acc
+    else quickLowerLoop hsz n rem (pc + 1) start acc
 
-@[inline] private def runQuickFrameWinAcc (p : PackedIrProg) (mprot : BitSet)
+@[noinline] private def runQuickFrameWinAcc (p : PackedIrProg) (mprot : BitSet)
     (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
-  let (starts, ends) := quickBlockBoundsLoop p p.numSlots 0 #[] #[]
-  lowerBlocks p starts ends starts.size mprot hsz
+  quickLowerLoop hsz p.numSlots p.numSlots 0 p.numSlots (initialFrameWin p mprot)
 
 private def runOptimizePackedQuickLinear (p : PackedIrProg) : PackedIrProg :=
   if h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32 then

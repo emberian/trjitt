@@ -119,6 +119,11 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
         for call in ("_Meter_checkedOwned(", "_Meter_checked(", "_buildDirectProMap(", "_buildBlockBoundsCfg("):
             if call in body:
                 fail(f"resume directory plans again through {call[:-1]}")
+    if name.endswith("_FusedPipeline_fusedScanAndLowerFrameLoop___redArg"):
+        if "lean_alloc_ctor(0, 2, 0)" in body:
+            fail("frame scan boxes the per-block window results")
+    if name.endswith("_FusedPipeline_runOptimizePackedQuickLinear") and "_quickBlockBoundsLoop(" in body:
+        fail("Quick materializes block bounds before lowering")
     if name.endswith("_X64Emit_Meter_make"):
         # Mutable suffixes contain the header/calls/free flags and counters.
         # A single shared seed can occur both within and across these calls.

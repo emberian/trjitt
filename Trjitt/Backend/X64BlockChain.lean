@@ -939,6 +939,7 @@ theorem sliced_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
         rw [eq]
         exact last_plain_chain hn hG hmeta sel hs hc hall last s
 
+set_option maxHeartbeats 400000 in
 theorem plain_chain (hn : ((drvInp plan).block i).endPc.toNat ≤ ir.numSlots)
     (hG : ∀ e, EmittedByOpMem (fun _ _ q op => Q q op) ir (loneEnv ir plan i e))
     (hmeta : ∀ q op, Q q op → op.slotStride = op.slotSpan ∧ 1 ≤ op.maxCu)

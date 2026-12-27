@@ -41,7 +41,7 @@ def drvTargets : FixedTargets :=
     frameBias := x64FrameBias ir inp.info.cfg
     directProMap := (drvPro ir inp).1
     frameCodes := FrameSaves.frameSaves ir
-    multi3 := X64FundedMulti3.Native.targets ir }
+    multi3 := X64FundedMulti3.Native.targets ir, div64 := X64FundedWide.targets ir }
 
 /-- Inline callee prologue target id of block `i`, if block `i` is a direct-call target. -/
 def proIdAt (i : Nat) : Option UInt32 :=

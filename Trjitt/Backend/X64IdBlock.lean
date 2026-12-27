@@ -210,6 +210,7 @@ theorem owes_sharedNext (ir : PackedIrProg) (inp : X64Stream.Input) (key : Share
   · infer_instance
   · infer_instance
   · infer_instance
+  · infer_instance
 
 theorem owes_shared (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) : Owes 0 st (sharedPhase ir inp st) := by
   unfold sharedPhase

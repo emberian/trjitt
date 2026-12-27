@@ -148,7 +148,7 @@ def Returned (p : Profile) (a : X64Abi) (img : ByteArray) (ir : PackedIrProg)
     vm'.pc = st.vm.pc + 1 ∧ vm'.frames = st.vm.frames ∧ HostSide.of vm' = HostSide.of st.vm ∧
     vm'.mem.stack.data.size = st.vm.mem.stack.data.size ∧
     vm'.mem.stack.writable = st.vm.mem.stack.writable ∧
-    (∃ u : Nat, 1 ≤ u ∧ u ≤ 64 ∧ vm'.cu = st.vm.cu - Int64.ofInt (u : Int)) ∧
+    (∃ u : Nat, 1 ≤ u ∧ u ≤ 1024 ∧ vm'.cu = st.vm.cu - Int64.ofInt (u : Int)) ∧
     Live p a img ir.version ir.cfg vmE bias ret thunk l {vm := vm'} β s
 
 private theorem jump_live

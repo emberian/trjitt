@@ -183,9 +183,9 @@ theorem Tells.low {code : ExitCode} {vm : VmState} {v : Int} {t : State} (h : Te
 
 /-- The guest without units in front of what its block ends with. No system call is made. -/
 theorem hand_spent (X : Setting arch a ir plan fast H) {i cu : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
-    {s : EmitState} {st : PackedIrState} {m : X64Arch.MachineState × HostSide} (h : HandAt ir plan i cu s st) (hv : -2 ^ 62 + 2 ^ 8 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β ≤ 0)
+    {s : EmitState} {st : PackedIrState} {m : X64Arch.MachineState × HostSide} (h : HandAt ir plan i cu s st) (hv : -2 ^ 62 + 2 ^ 12 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β ≤ 0)
     (G : Guest ir plan fast sys vm0 vmE st m.2) (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st (β + 1) m.1.1) :
-    Back H m ∨ ∃ (k j u : Nat) (st' : PackedIrState) (m' : X64Arch.MachineState × HostSide), StepN (arch.oracleMachine H) k m m' ∧ m'.2 = m.2 ∧ 1 ≤ u ∧ u ≤ 64 ∧
+    Back H m ∨ ∃ (k j u : Nat) (st' : PackedIrState) (m' : X64Arch.MachineState × HostSide), StepN (arch.oracleMachine H) k m m' ∧ m'.2 = m.2 ∧ 1 ≤ u ∧ u ≤ 1024 ∧
       Guest ir plan fast sys vm0 vmE st' m'.2 ∧ Stood arch a ir plan E j vmE (st'.vm.cu.toInt - (st.vm.cu.toInt - β - u)) st' m'.1.1 ∧
       ∀ n, n + 1 ≤ ((drvInp plan).block i).blockMaxCu.toNat → Way (drvInp plan).headers (drvMeter ir (drvInp plan)) i (sites ir plan st.vm.frames) j
         (sites ir plan st'.vm.frames) (n + u) := by
@@ -205,7 +205,7 @@ theorem hand_spent (X : Setting arch a ir plan fast H) {i cu : Nat} (hi : i < pl
   have hc : c.toInt = 2 ^ 40 := by decide
   have eγ : (st.atCu c).vm.cu.toInt - 1 - γ = st.vm.cu.toInt - β - 1 := by show c.toInt - 1 - (c.toInt - (st.vm.cu.toInt - β)) = _; omega
   have W := hand_run (E := E) X hi h' (fun x hx => hsys ⟨x, hx⟩) (.inr (by show 1024 ≤ c.toInt; omega)) (by rw [eγ]; omega) (by show c.toInt < 2 ^ 62; omega) (G.recu c) hL'
-  have at' : ∀ {u : Nat} {st' : PackedIrState}, u ≤ 64 → st'.vm.cu = (st.atCu c).vm.cu - Int64.ofInt (u : Int) → st'.vm.cu.toInt = c.toInt - u := fun hu e => by
+  have at' : ∀ {u : Nat} {st' : PackedIrState}, u ≤ 1024 → st'.vm.cu = (st.atCu c).vm.cu - Int64.ofInt (u : Int) → st'.vm.cu.toInt = c.toInt - u := fun hu e => by
     rw [e]; exact toInt_sub_nat (a := c) (by omega)
   cases W with
   | halts k code vm m' h1 run side same _ told => exact .inl ⟨k, m', run, side, Tells.low told (by rw [eγ]; omega)⟩

@@ -736,14 +736,10 @@ open Trjitt.Tactics Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps
 open Trjitt.Backend.X64RunKit Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64Adequacy
 open X64FundedMulti3.Native (Scratch guardJcc)
-open_private Trjitt.Backend.X64FundedMulti3.Native.Here
-  Trjitt.Backend.X64FundedMulti3.Native.Here.mk
-  Trjitt.Backend.X64FundedMulti3.Native.Here.branch
-  Trjitt.Backend.X64FundedMulti3.Native.Here.load
-  Trjitt.Backend.X64FundedMulti3.Native.Here.done
-  Trjitt.Backend.X64FundedMulti3.Native.ptrBytes
+open_private Trjitt.Backend.X64FundedMulti3.Native.ptrBytes
   Trjitt.Backend.X64FundedMulti3.Native.depBytes
   Trjitt.Backend.X64FundedMulti3.Native.ptr_exec from Trjitt.Backend.X64FundedMulti3Guards
+open Trjitt.Backend.X64FundedMulti3.Native (Here)
 
 def countReg (q : Shape) := if q.byReg then r8 else r9
 
@@ -808,13 +804,13 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
     rw [List.length_append] at he
     exact (addr_add_add ..).trans he
   have h : Here p s s endIp s.cpu.gpr (guards q d hot.length ++ hot) :=
-    mk ⟨rfl,rfl,rfl,ht,rfl,rfl,rfl,rfl⟩ code he hc hs
+    Here.mk ⟨rfl,rfl,rfl,ht,rfl,rfl,rfl,rfl⟩ code he hc hs
   let budget := alu64ri32 .cmp r15 (Int32.ofInt q.bound) ++
     (guardJcc .l (dep.length + (ptr.length + hot.length)) ++ (dep ++ ptr))
   change Here _ _ _ _ _ ((alu64ri32 .cmp (countReg q) 128 ++
     (guardJcc .ae (budget.length + hot.length) ++ budget)) ++ hot) at h
   rw [List.append_assoc,List.append_assoc,← List.length_append] at h
-  refine (branch h (flag_cmp64ri p .ge (by decide) 128
+  refine (Here.branch h (flag_cmp64ri p .ge (by decide) 128
      (x := UInt64.ofBitVec (s.cpu.gpr.get (countReg q))) rfl)).trans ?_
   rintro y (⟨_,hy⟩ | ⟨hb,hy⟩)
   · exact .refl (.inl ⟨s.cpu.gpr.rax,hy⟩)
@@ -823,7 +819,7 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
   unfold budget at hy
   rw [List.append_assoc,List.append_assoc,List.append_assoc,
     ← List.length_append,← List.length_append] at hy
-  refine (branch hy (flag_cmp64ri p .slt (by decide) _ (x := UInt64.ofBitVec s.cpu.gpr.r15) rfl)).trans ?_
+  refine (Here.branch hy (flag_cmp64ri p .slt (by decide) _ (x := UInt64.ofBitVec s.cpu.gpr.r15) rfl)).trans ?_
   rintro t (⟨_, ht'⟩ | ⟨hcu, ht'⟩)
   · exact .refl (.inl ⟨s.cpu.gpr.rax, ht'⟩)
   have hu : (q.bound : Int) ≤ s.cpu.gpr.r15.toInt := by
@@ -834,10 +830,10 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
   rw [hea, addr_add_add] at hd
   unfold dep depBytes at ht'
   rw [List.append_assoc, List.append_assoc, ← List.length_append] at ht'
-  refine (load ht' hac hr (by omega : o + 40 + 8 ≤ sp.len) ?_ hd).trans ?_
+  refine (Here.load ht' hac hr (by omega : o + 40 + 8 ≤ sp.len) ?_ hd).trans ?_
   · rw [hea, ← addr_add_add]; rfl
   intro u ha
-  refine (branch ha (flag_cmp64ri p .ge (by decide) 63 (x := UInt64.ofNat depth) rfl)).trans ?_
+  refine (Here.branch ha (flag_cmp64ri p .ge (by decide) 63 (x := UInt64.ofNat depth) rfl)).trans ?_
   rintro v (⟨_, hv⟩ | ⟨hlt, hv⟩)
   · exact .refl (.inl ⟨_,hv⟩)
   have hdep : depth < 63 := by
@@ -847,7 +843,7 @@ theorem guards_exec {p : Profile} {s : State} {endIp : Addr} {hot : List Byte} {
   unfold ptr at hv
   split at hv
   · rename_i hreg
-    exact .refl (.inr ⟨⟨hc',hu,hdep,by simp [hreg]⟩,done hv hei⟩)
+    exact .refl (.inr ⟨⟨hc',hu,hdep,by simp [hreg]⟩,Here.done hv hei⟩)
   · exact (ptr_exec hv hac hr hin hea hx hei).mono (fun _ hv' =>
       hv'.imp_right fun ⟨eq,hh⟩ => ⟨⟨hc',hu,hdep,fun _ => eq⟩,hh⟩)
 

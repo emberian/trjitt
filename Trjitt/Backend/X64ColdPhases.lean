@@ -372,6 +372,14 @@ theorem grown_stub (key : SharedStub) (tid : UInt32) :
       exact Nat.add_le_add_left (stub_size ..) _
     have hj := @costs_jmpFixup s.cb 512 (emitX64List s.cb bs) (s.targets.directProFor f.toNat) hb
     exact (pooled hm (grown_codeP _ _ hj)).imp (fun h => h.mono (by decide)) id
+  | div64 f d =>
+    let bs := X64FundedWide.shared s.targets.div64 s.targets.frameBias f.toNat d
+    have hb : Costs s.cb (emitX64List s.cb bs) 1800 := by
+      constructor
+      rw [emitX64List_bytes, CodeBuf.pushBytes_size, List.length_map]
+      exact Nat.add_le_add_left (X64FundedWide.shared_size ..) _
+    have hj := @costs_jmpFixup s.cb 1800 (emitX64List s.cb bs) (s.targets.directProFor f.toNat) hb
+    exact (pooled hm (grown_codeP _ _ hj)).imp (fun h => h.mono (by decide)) id
   | callx step maxD tv ns =>
     exact (pooled hm (grown_codeP _ _ (costs_callxStub s.cb step maxD tv ns s.targets))).imp (fun h => h.mono (by decide)) id
 

@@ -18,7 +18,7 @@ open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Proofs
 open Trjitt.Backend.X64RunKit Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64Adequacy
 
-private structure Here (p : Profile) (s t : State) (endIp : Addr) (g : Gprs) (bs : List Byte) : Prop where
+structure Here (p : Profile) (s t : State) (endIp : Addr) (g : Gprs) (bs : List Byte) : Prop where
   kept : StateAt s t t.cpu.rip g
   code : BytesAt p.feat t t.cpu.rip bs
   dest : t.cpu.rip.add bs.length = endIp
@@ -27,7 +27,7 @@ private structure Here (p : Profile) (s t : State) (endIp : Addr) (g : Gprs) (bs
 
 variable {p : Profile} {s t u : State} {endIp : Addr} {g g' : Gprs} {xs ys : List Byte}
 
-private theorem Here.drop (h : Here p s t endIp g (xs ++ ys))
+theorem Here.drop (h : Here p s t endIp g (xs ++ ys))
     (step : StateAt t u (t.cpu.rip.add xs.length) g') : Here p s u endIp g' ys := by
   have he := h.dest
   have hn := h.small
@@ -36,7 +36,7 @@ private theorem Here.drop (h : Here p s t endIp g (xs ++ ys))
     by rw [step.rip_eq]; exact step.bytesAt h.code.append_right,
     by rw [step.rip_eq, addr_add_add]; exact he, h.canon, by omega⟩
 
-private theorem Here.near {cc : X64Cond} {bad : Bool}
+theorem Here.near {cc : X64Cond} {bad : Bool}
     (h : Here p s t endIp g (xs ++ (jccRel32 cc (Int32.ofInt ys.length) ++ ys)))
     (test : FlagInsn p xs g cc bad) :
     ExecReach p t fun v => (bad = true ∧ StateAt s v endIp g) ∨
@@ -91,7 +91,7 @@ private theorem Here.short {cc : X64Cond} {bad : Bool}
   | true => exact .inl ⟨rfl, hb.kept.trans hv⟩
   | false => exact .inr ⟨rfl, hb.drop hv⟩
 
-private theorem Here.branch {cc : X64Cond} {bad : Bool}
+theorem Here.branch {cc : X64Cond} {bad : Bool}
     (h : Here p s t endIp g (xs ++ (guardJcc cc ys.length ++ ys)))
     (test : FlagInsn p xs g cc bad) :
     ExecReach p t fun v => (bad = true ∧ StateAt s v endIp g) ∨
@@ -101,7 +101,7 @@ private theorem Here.branch {cc : X64Cond} {bad : Bool}
   · exact h.short (by assumption) test
   · exact h.near test
 
-private theorem Here.load {d : Int32} {sp : HostSpan} {o : Nat} {x : BitVec 64}
+theorem Here.load {d : Int32} {sp : HostSpan} {o : Nat} {x : BitVec 64}
     (h : Here p s t endIp g (mov64rm rax rsp d ++ ys))
     (hac : s.cpu.rflags.ac = false) (hr : X86SpanPerm p.feat s sp .read)
     (hin : o + 8 ≤ sp.len) (hea : g.get rsp + d.toBitVec.signExtend 64 = Addr.add sp.base o)
@@ -119,7 +119,7 @@ private theorem Here.load {d : Int32} {sp : HostSpan} {o : Nat} {x : BitVec 64}
   rw [← hx]
   exact h.drop hv
 
-private theorem Here.add {d : Int32}
+theorem Here.add {d : Int32}
     (h : Here p s t endIp g (alu64ri32 .add rax d ++ ys)) :
     ExecReach p t fun v => Here p s v endIp (g.set rax (g.rax + d.toBitVec.signExtend 64)) ys := by
   refine (ExecReach.of_steps (step_alu64ri32 p t .add (by decide) rax d h.kept.tf_false
@@ -143,7 +143,7 @@ private def ptrBytes (pushed : Bool) (d : Int32) (n : Nat) : List Byte :=
 private def depBytes (pushed : Bool) (n : Nat) : List Byte :=
   mov64rm rax rsp (if pushed then 48 else frameOffCallDepth) ++ alu64ri32 .cmp rax 63 ++ guardJcc .ae n
 
-private theorem Here.done {hot : List Byte} {x : BitVec 64} (h : Here p s t endIp (s.cpu.gpr.set rax x) hot)
+theorem Here.done {hot : List Byte} {x : BitVec 64} (h : Here p s t endIp (s.cpu.gpr.set rax x) hot)
     {ip : Addr} (he : ip.add hot.length = endIp) : Scratch s t ip := by
   have e : t.cpu.rip = ip := by
     have hh := h.dest.trans he.symm

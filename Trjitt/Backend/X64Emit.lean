@@ -1,6 +1,7 @@
 import Trjitt.Backend.FrameSaves
 import Trjitt.Backend.ParallelEmit
 import Trjitt.Backend.X64DirectPro
+import Trjitt.Backend.X64FundedWideCore
 import Trjitt.Backend.X64FundedMulti3Core
 import Trjitt.Backend.X64MemCall
 import Trjitt.Backend.WindowEdges
@@ -113,6 +114,8 @@ structure FixedTargets where
   frameCodes          : ByteArray := .empty
   /-- Raw targets whose optimized bodies also pass the four path checks. -/
   multi3              : List (Nat × X64FundedMulti3.Shape) := []
+  /-- Callees that divide, with the checked host code of the 64-bit cases. -/
+  div64               : List (Nat × X64FundedWide.Plan) := []
   deriving Inhabited
 
 /-- Direct-call inline prologue target ID for guest PC `tgtPc`, or `0xFFFFFFFF` if none. -/
@@ -201,6 +204,7 @@ inductive SharedStub where
   | mem (key : X64MemCall.Key) (deepest : UInt8)
   | callx (step maxD : Int32) (textVaddr numSlots : UInt64)
   | multi3 (callee : UInt32) (shape : X64FundedMulti3.Shape) (disp : Int32)
+  | div64 (callee : UInt32) (disp : Int32)
   deriving BEq, Hashable, Inhabited
 
 /-- Target bindings, shared stubs and cold work survive runs of ordinary ALU ops intact. -/
@@ -1165,7 +1169,12 @@ def emitX64Op (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (pc : Nat) 
             st.withCb fun b =>
               let bs := X64FundedMulti3.Native.guardedBytes q (Int32.ofInt targets.frameBias) d
               emitCallFixup (emitMov32ri (emitX64List b bs) rcx pcU32) pro
-        | none => st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) pro
+        | none =>
+          match X64FundedWide.site ir targets.div64 targets.frameBias memStart pc tgtPc.toNat with
+          | some (_, d) =>
+            let (st, tid) := st.stubFor (.div64 tgtPc d)
+            st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) tid
+          | none => st.withCb fun b => emitCallFixup (emitMov32ri b rcx pcU32) pro
     else
       st.withCb fun b =>
         let b := emitMov32ri b rcx pcU32
@@ -1902,7 +1911,7 @@ def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input
   let (directProMap, numPros) := X64DirectPro.buildDirectProMap ir headers proBase
   let targets := { mkFixedTargets numSlots with
     frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap, frameCodes := FrameSaves.frameSaves ir,
-    multi3 := X64FundedMulti3.Native.targets ir }
+    multi3 := X64FundedMulti3.Native.targets ir, div64 := X64FundedWide.targets ir }
   let doorBase := proBase + numPros
   let initTargetsCount := doorBase + n
   let meter := Meter.checked ir headers (fun pc => targets.directProFor pc != 0xFFFFFFFF)
@@ -2035,6 +2044,9 @@ def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input
         s := s.withCb fun b =>
           emitJmpFixup (emitX64List b (X64FundedMulti3.Native.stubBytes q
             (Int32.ofInt s.targets.frameBias) d)) (s.targets.directProFor f.toNat)
+      | .div64 f d =>
+        s := s.withCb fun b =>
+          emitJmpFixup (emitX64List b (X64FundedWide.shared s.targets.div64 s.targets.frameBias f.toNat d)) (s.targets.directProFor f.toNat)
       | .callx step maxD textVaddr numSlots =>
         s := s.withCb fun b => emitX64CallxStub b step maxD textVaddr numSlots s.targets
     s := s.markTargetHere depthFault

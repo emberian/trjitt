@@ -29,7 +29,7 @@ variable {arch : X64Arch} {p : Profile} {a : X64Abi} {img : ByteArray} {ir : Pac
   {s t : State} {shape : X64FundedMulti3.Shape} {d : Int32} {f : UInt32} {off : UInt32 → Nat}
 
 /-- The caller view is a proof device. The actual RSP is not advanced until RET. -/
-private theorem caller_view {kS q : Nat} {g : Gprs} {F : List Fact}
+theorem caller_view {kS q : Nat} {g : Gprs} {F : List Fact}
     (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : img.size ≤ a.codeLen)
     (hL : Live p a img ir.version ir.cfg vmE bias ret thunk kS st β s)
     (hsp : s.cpu.gpr.get rsp = a.stackBase.add (q + 112)) (hq : q + 112 + 264 ≤ a.stackDepth)
@@ -53,7 +53,7 @@ private theorem caller_view {kS q : Nat} {g : Gprs} {F : List Fact}
     (hB.below hwf hroom (hL.placed hwf) himg hsp hq (Nat.le_refl _) C
       (fun r _ hr _ _ => G r hr) ((G _ (by decide)).trans hB.rel.1.2)) rfl (by omega) C.wrote
 
-private theorem return_run
+theorem return_run
     (h : Live p a img ir.version ir.cfg vmE bias ret thunk k st β (frameView (a.stackBase.add (i+8)) s))
     (hc : CodeBuf.SliceAt img k (Trjitt.Emit.X64Encoder.ret.map byteToU8))
     (hsp : s.cpu.gpr.get rsp = a.stackBase.add i) (hi : i+8 ≤ a.stackSpan.len)
@@ -168,7 +168,105 @@ theorem emits (b : CodeBuf) (bs : List Byte) (pro : UInt32) :
   Emits.rel (bo := (emitX64List b bs).emitU8 0xe9)
     (Emits.ins (Emits.refl b) (emitX64List_bytes b bs) rfl) rfl rfl
 
+/-- What a miss may change: RAX, RDX and the flags. The callee's prologue reads neither. -/
+def Touched (s t : State) (ip : Addr) : Prop := ∃ x y, StateAt s t ip ((s.cpu.gpr.set rax x).set rdx y)
+
+theorem Touched.of_scratch {s t : State} {ip : Addr} (h : Scratch s t ip) : Touched s t ip :=
+  let ⟨x, h⟩ := h; ⟨x, s.cpu.gpr.rdx, h⟩
+
 set_option maxHeartbeats 1400000 in
+/-- A call through any shared stub that either comes back with nothing changed but RAX or has done
+    the callee's work (`run`): the three outcomes of the live direct-call arm. A failed guard reuses the
+    existing prologue and the *same* return address. -/
+theorem call_run_of {kS n : Nat} {s0 : State}
+    {pc32 stub pro fault tested ooc epi : UInt32} {bE : CodeBuf}
+    (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) (himg : img.size ≤ a.codeLen)
+    (hop : ir.getSlot st.vm.pc = .callImm f)
+    (htgt : (decide (f.toNat ≥ ir.numSlots) || ir.getSlot f.toNat == .empty) = false)
+    (hgap : ir.cfg.enableStackFrameGaps = false) (hfs : ir.cfg.stackFrameSize = 4096) (hmax : ir.cfg.maxCallDepth = 64)
+    (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62)
+    (hcu : ¬ st.vm.cu ≤ 0)
+    (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) (hpc32 : st.vm.pc = pc32.toNat)
+    (hL : Live arch.profile a img ir.version ir.cfg vmE bias ret thunk kS st (β + 1) s0)
+    (hsite : ItemsAt img off kS (callSiteItems pc32 0 stub))
+    (hstub : off stub < img.size)
+    (run : ∀ {i : Nat} {s : State}, s.cpu.gpr.get rsp = a.stackBase.add i → i+56 ≤ a.stackSpan.len →
+      load64 s.proc.mm.mem (a.stackBase.add i) = a.codeBase.add (kS + itemsLen (callSiteItems pc32 0 stub)) →
+      Live arch.profile a img ir.version ir.cfg vmE bias ret thunk (off stub) st (β+1) (frameView (a.stackBase.add (i+8)) s) →
+      ExecReach arch.profile s fun u => Touched s u (a.codeBase.add (off pro)) ∨
+        Returned arch.profile a img ir vmE bias ret thunk sys st β (kS + itemsLen (callSiteItems pc32 0 stub)) u)
+    (hproI : ItemsAt img off (off pro) (proItems n
+      (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ir.version ir.cfg) fault))
+    (hpad : ItemsAt img off (off fault) (depthFaultItems tested))
+    (hfault : off fault < img.size)
+    (hret : ret (st.vm.pc + 1) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 0 stub))))
+    (hth : thunk (.direct n (st.vm.pc + 1)) (a.codeBase.add (kS + itemsLen (callSiteItems pc32 0 stub))))
+    (hT : TestedEpiAt img off tested ooc epi bE) :
+    ExecReach arch.profile s0 fun s' =>
+      (stepPackedIr ir sys st = .halt .callDepthExceeded { st.vm with cu := st.vm.cu - 1 } ∧
+        if 0 ≤ st.vm.cu.toInt - 1 - β then HaltRel a .callDepthExceeded { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) } s'
+        else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 } s') ∨
+      (stepPackedIr ir sys st = .cont (PackedIrState.clearWins (calledVm ir st f.toNat)) ∧
+        Live arch.profile a img ir.version ir.cfg vmE bias ret thunk
+          (off pro + itemsLen (proItems n (Int32.ofInt ((ir.cfg.maxCallDepth - 1 : Nat) : Int))
+            (x64CallFrameStep ir.version ir.cfg) fault)) { vm := calledVm ir st f.toNat } β s') ∨
+      Returned arch.profile a img ir vmE bias ret thunk sys st β
+        (kS + itemsLen (callSiteItems pc32 0 stub)) s' := by
+  have hB := hL.between hwf
+  obtain ⟨p, hsp, hp1, hp2, hH0⟩ := hB.sp hroom
+  have hst := hwf.stack_lt; have hct := hwf.ctx_lt; have hcs := hwf.ctx_stack_nat; have hD := hwf.stackRoom
+  have hroom' := hroom; unfold StackRoom at hroom'
+  have hm_dep : 112 * st.vm.frames.size ≤ 112 * ir.cfg.maxCallDepth := Nat.mul_le_mul_left _ hB.depth
+  obtain ⟨q, rfl⟩ : ∃ q, p = q + 112 := ⟨p - 112, by omega⟩
+  have henv := hB.env himg
+  have z0 : RunIn arch.profile a img (q + 112) s0 := ⟨hwf, henv, by omega⟩
+  -- Step 1: Execute `callSiteItems pc32 0 stub` (`mov rcx, pc32; call stub`)
+  let kR := kS + itemsLen (callSiteItems pc32 0 stub)
+  have hkR_eq : kR = kS + (mov32ri rcx pc32).length + 5 := by
+    dsimp only [kR]; unfold callSiteItems optIns; simp [itemsLen, Item.len, Nat.add_assoc]
+  unfold callerHeader at hH0
+  have hcs0 := CS.start (lo := q) (c := false) z0 hB.rip hH0
+  simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, ItemsAt] at hsite
+  obtain ⟨cs1, cs2, -⟩ := hsite
+  krun hcs0.mov32ri z0 rcx pc32 cs1 => s1 h1
+  krun h1.call z0 (off stub) (q + 104) hsp (by omega) (by omega) (by kclear) hstub cs2 => sT hS
+  have hwT : Wrote (Zone a q (q + 112) false) s0 sT := hS.wrote
+  have hdfT : sT.cpu.rflags.df = s0.cpu.rflags.df := hS.df
+  have hgT : sT.cpu.gpr = (s0.cpu.gpr.set rcx (pc32.toBitVec.setWidth 64)).set rsp (a.stackBase.add (q + 104)) := hS.gpr
+  have heT := hS.env z0
+  have hHT : Held a sT.proc.mm.mem (.w64 (.stk (q + 104)) (a.codeBase.add kR) ::
+      callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase) := by
+    have hT_held := hS.held
+    rw [← hkR_eq] at hT_held
+    exact fun f hf => hT_held f (by unfold callerHeader at hf; exact hf)
+  have view := caller_view (ir := ir) hwf hroom himg hL hsp hp1 hS (by
+    intro r h1 h2
+    change ((s0.cpu.gpr.set rcx (pc32.toBitVec.setWidth 64)).set rsp (a.stackBase.add (q+104))).get r = _
+    rw [gprs_get_set_ne _ (Ne.symm h2),gprs_get_set_ne _ (Ne.symm h1)])
+  have hmem : load64 sT.proc.mm.mem (a.stackBase.add (q+104)) = a.codeBase.add kR :=
+    (hHT _ (List.mem_cons_self ..)).2
+  refine (run (i := q+104) (by rw [hgT,gprs_get_set_self])
+    (by show q+104+56 ≤ a.stackDepth+8; omega) hmem view).trans ?_
+  rintro u (⟨x,y,hx⟩ | done)
+  · let g := (sT.cpu.gpr.set rax x).set rdx y
+    have isP : Is sT.cpu.pkru sT.cpu.rflags.df u
+        ⟨Addr.add (oracleEnv a).code.base (off pro),g,sT.proc.mm.mem,u.cpu.vec,u.cpu.rflags.cf,u.cpu.rflags.zf⟩ :=
+      ⟨hx.rip_eq,hx.gprs_eq,by rw [hx.proc_eq],rfl,rfl,rfl,hx.tf_false,
+        hx.ac_eq.trans heT.ac,hx.df_eq,hx.pkru_eq,by rw [hx.thread_eq]; exact heT.shstk⟩
+    have kg : Keep [rax,rcx,rdx] sT.cpu.gpr g := by
+      intro r hr
+      exact (gprs_get_set_ne _ (by intro he; subst r; simp at hr) _).trans (gprs_get_set_ne _ (by intro he; subst r; simp at hr) _)
+    by_cases hdep : st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth
+    · refine (X64MemCall.refused_depth_halt hwf hroom himg (by omega) hpc32 hv hB hdep hsp hp1 hwT
+        hgT hHT hproI hpad hfault hT isP (.refl heT.noAlias) kg rfl).mono fun _ ht =>
+        .inl ⟨guest_callImm_depth hcu hpc hcold hop htgt hdep, ?_⟩
+      split at ht <;> rename_i he <;> simp only [he,↓reduceIte] <;> exact ht
+    · refine (X64MemCall.refused_call_live (ir := ir) (t := f) hwf hroom himg rfl rfl
+        (by omega) (by rw [hgap,hfs]; decide) hL hdep hsp hp1 hwT hdfT hgT hHT hproI hfault
+        hret hth isP (.refl heT.noAlias) kg).mono ?_
+      exact fun _ ht => .inr (.inl ⟨guest_callImm hcu hpc hcold hop htgt hdep,ht⟩)
+  · exact .refl (.inr (.inr done))
+
 /-- The same three outcomes as the live direct-call arm. A failed guard
     reuses the existing prologue and the *same* return address. -/
 theorem call_run {kS n first : Nat} {s0 : State}
@@ -213,62 +311,11 @@ theorem call_run {kS n first : Nat} {s0 : State}
       ir.cfg.maxCallDepth = 64 := by
     simp only [eligible,Bool.and_eq_true,Bool.not_eq_true',beq_iff_eq] at hel
     exact ⟨hel.1.1.1.2,hel.1.1.2,hel.1.2⟩
-  have hB := hL.between hwf
-  obtain ⟨p, hsp, hp1, hp2, hH0⟩ := hB.sp hroom
-  have hst := hwf.stack_lt; have hct := hwf.ctx_lt; have hcs := hwf.ctx_stack_nat; have hD := hwf.stackRoom
-  have hroom' := hroom; unfold StackRoom at hroom'
-  have hm_dep : 112 * st.vm.frames.size ≤ 112 * ir.cfg.maxCallDepth := Nat.mul_le_mul_left _ hB.depth
-  obtain ⟨q, rfl⟩ : ∃ q, p = q + 112 := ⟨p - 112, by omega⟩
-  have henv := hB.env himg
-  have z0 : RunIn arch.profile a img (q + 112) s0 := ⟨hwf, henv, by omega⟩
-  -- Step 1: Execute `callSiteItems pc32 0 stub` (`mov rcx, pc32; call stub`)
-  let kR := kS + itemsLen (callSiteItems pc32 0 stub)
-  have hkR_eq : kR = kS + (mov32ri rcx pc32).length + 5 := by
-    dsimp only [kR]; unfold callSiteItems optIns; simp [itemsLen, Item.len, Nat.add_assoc]
-  unfold callerHeader at hH0
-  have hcs0 := CS.start (lo := q) (c := false) z0 hB.rip hH0
-  simp only [callSiteItems, optIns, beq_self_eq_true, ↓reduceIte, List.nil_append, ItemsAt] at hsite
-  obtain ⟨cs1, cs2, -⟩ := hsite
-  krun hcs0.mov32ri z0 rcx pc32 cs1 => s1 h1
-  krun h1.call z0 (off stub) (q + 104) hsp (by omega) (by omega) (by kclear) hstub cs2 => sT hS
-  have hwT : Wrote (Zone a q (q + 112) false) s0 sT := hS.wrote
-  have hdfT : sT.cpu.rflags.df = s0.cpu.rflags.df := hS.df
-  have hgT : sT.cpu.gpr = (s0.cpu.gpr.set rcx (pc32.toBitVec.setWidth 64)).set rsp (a.stackBase.add (q + 104)) := hS.gpr
-  have heT := hS.env z0
-  have hHT : Held a sT.proc.mm.mem (.w64 (.stk (q + 104)) (a.codeBase.add kR) ::
-      callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase) := by
-    have hT_held := hS.held
-    rw [← hkR_eq] at hT_held
-    exact fun f hf => hT_held f (by unfold callerHeader at hf; exact hf)
-  have view := caller_view (ir := ir) hwf hroom himg hL hsp hp1 hS (by
-    intro r h1 h2
-    change ((s0.cpu.gpr.set rcx (pc32.toBitVec.setWidth 64)).set rsp (a.stackBase.add (q+104))).get r = _
-    rw [gprs_get_set_ne _ (Ne.symm h2),gprs_get_set_ne _ (Ne.symm h1)])
-  have hmem : load64 sT.proc.mm.mem (a.stackBase.add (q+104)) = a.codeBase.add kR :=
-    (hHT _ (List.mem_cons_self ..)).2
-  refine (stub_run (sys := sys) hop htgt hcu hpc hcold hfund hir himg hcov hFInv hstk hFpos
-    cert hel hsmall hkR hpro hI (i := q+104) (by rw [hgT,gprs_get_set_self])
-    (by show q+104+56 ≤ a.stackDepth+8; omega) hmem view).trans ?_
-  rintro u (⟨x,hx⟩ | done)
-  · let g := sT.cpu.gpr.set rax x
-    have isP : Is sT.cpu.pkru sT.cpu.rflags.df u
-        ⟨Addr.add (oracleEnv a).code.base (off pro),g,sT.proc.mm.mem,u.cpu.vec,u.cpu.rflags.cf,u.cpu.rflags.zf⟩ :=
-      ⟨hx.rip_eq,hx.gprs_eq,by rw [hx.proc_eq],rfl,rfl,rfl,hx.tf_false,
-        hx.ac_eq.trans heT.ac,hx.df_eq,hx.pkru_eq,by rw [hx.thread_eq]; exact heT.shstk⟩
-    have kg : Keep [rax,rcx,rdx] sT.cpu.gpr g := by
-      intro r hr
-      exact gprs_get_set_ne _ (by intro he; subst r; simp at hr) _
-    by_cases hdep : st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth
-    · refine (X64MemCall.refused_depth_halt hwf hroom himg (by omega) hpc32 hv hB hdep hsp hp1 hwT
-        hgT hHT hproI hpad hfault hT isP (.refl heT.noAlias) kg rfl).mono fun _ ht =>
-        .inl ⟨guest_callImm_depth hcu hpc hcold hop htgt hdep, ?_⟩
-      split at ht <;> rename_i he <;> simp only [he,↓reduceIte] <;> exact ht
-    · refine (X64MemCall.refused_call_live (ir := ir) (t := f) hwf hroom himg rfl rfl
-        (by omega) (by rw [hgap,hfs]; decide) hL hdep hsp hp1 hwT hdfT hgT hHT hproI hfault
-        hret hth isP (.refl heT.noAlias) kg).mono ?_
-      exact fun _ ht => .inr (.inl ⟨guest_callImm hcu hpc hcold hop htgt hdep,ht⟩)
-  · exact .refl (.inr (.inr done))
+  exact call_run_of hwf hroom himg hop htgt hgap hfs hmax hv hcu hpc hcold hpc32 hL hsite hstub
+    (fun h1 h2 h3 h4 => (stub_run (sys := sys) hop htgt hcu hpc hcold hfund hir himg hcov hFInv hstk hFpos
+      cert hel hsmall hkR hpro hI h1 h2 h3 h4).mono fun _ o => o.imp Touched.of_scratch id) hproI hpad hfault hret hth hT
 
 #trjitt_verify_axioms emits
+#trjitt_verify_axioms call_run_of
 #trjitt_verify_axioms call_run
 end Trjitt.Backend.X64FundedSharedStub

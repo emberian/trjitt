@@ -360,13 +360,13 @@ inductive Passed (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachP
       (cost : vm.cu = st.vm.cu - 1) (told : Tells a code vm (st.vm.cu.toInt - 1 - β) m'.1.1)
   /-- At the head of block `j`. The way there is one the plan of the meter counts. -/
   | stood (c k j u : Nat) (st' : PackedIrState) (m' : X64Arch.MachineState × HostSide) (path : Goes ir sys c st st') (run : StepN (arch.oracleMachine H) k m m')
-      (G : Guest ir plan fast sys vm0 vmE st' m'.2) (side : m'.2 = m.2) (cost : 1 ≤ u ∧ u ≤ 64 ∧ st'.vm.cu = st.vm.cu - Int64.ofInt (u : Int))
+      (G : Guest ir plan fast sys vm0 vmE st' m'.2) (side : m'.2 = m.2) (cost : 1 ≤ u ∧ u ≤ 1024 ∧ st'.vm.cu = st.vm.cu - Int64.ofInt (u : Int))
       (h : Stood arch a ir plan E j vmE β st' m'.1.1)
       (way : ∀ n, n + 1 ≤ ((drvInp plan).block i).blockMaxCu.toNat → Way (drvInp plan).headers (drvMeter ir (drvInp plan)) i (sites ir plan st.vm.frames) j
         (sites ir plan st'.vm.frames) (n + u))
   /-- Behind the last slot of the program. -/
   | past (c k u : Nat) (st' : PackedIrState) (m' : X64Arch.MachineState × HostSide) (path : Goes ir sys c st st') (run : StepN (arch.oracleMachine H) k m m')
-      (G : Guest ir plan fast sys vm0 vmE st' m'.2) (side : m'.2 = m.2) (cost : 1 ≤ u ∧ u ≤ 64 ∧ st'.vm.cu = st.vm.cu - Int64.ofInt (u : Int))
+      (G : Guest ir plan fast sys vm0 vmE st' m'.2) (side : m'.2 = m.2) (cost : 1 ≤ u ∧ u ≤ 1024 ∧ st'.vm.cu = st.vm.cu - Int64.ofInt (u : Int))
       (pc : st'.vm.pc = ir.numSlots) (live : LiveIn arch a ir plan vmE (finalAt ir plan (ir.numSlots + 9)) st' β m'.1.1)
   /-- Back in the C caller for want of units, where the guest has none either. -/
   | spent (c k : Nat) (st' : PackedIrState) (m' : X64Arch.MachineState × HostSide) (path : Goes ir sys c st st') (run : StepN (arch.oracleMachine H) k m m')

@@ -506,11 +506,8 @@ namespace Native
 open ZellicX86 Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step
 open Trjitt.Backend.X64RunKit Trjitt.Backend.X64OpSimLatch Trjitt.Backend.X64IsaLemmas
 open Trjitt.Decompile.Udiv128
-open_private Trjitt.Backend.X64FundedMulti3.Native.Here
-  Trjitt.Backend.X64FundedMulti3.Native.Here.mk
-  Trjitt.Backend.X64FundedMulti3.Native.Here.near
-  Trjitt.Backend.X64FundedMulti3.Native.Here.kept
-  Trjitt.Backend.X64FundedMulti3.Native.Here.dest from Trjitt.Backend.X64FundedMulti3Guards
+open Trjitt.Backend.X64FundedMulti3.Native (Here)
+open Trjitt.Backend.X64FundedMulti3.Native.Here (near kept dest)
 
 /-! ## Read-only preflight
 
@@ -583,7 +580,7 @@ theorem guard_exec {pr : Profile} {x : State} {cold : Addr} {hot : List Byte}
       (cs.any (Check.bad x.cpu.gpr) = false ∧ y.cpu.rip.add hot.length = cold ∧
         StateAt x y y.cpu.rip x.cpu.gpr) := by
   have h : Here pr x x cold x.cpu.gpr (guarded hot cs) :=
-    mk ⟨rfl,rfl,rfl,ht,rfl,rfl,rfl,rfl⟩ hc he hn hs
+    Here.mk ⟨rfl,rfl,rfl,ht,rfl,rfl,rfl,rfl⟩ hc he hn hs
   exact (guard_chain cs h).mono fun _ hz => hz.imp_right fun ⟨e,hv⟩ =>
     ⟨e,dest hv,kept hv⟩
 

@@ -1,3 +1,4 @@
+import Trjitt.Backend.SkewPatch
 import Trjitt.Backend.X64TranslateSpec
 import Trjitt.Backend.X64RefreshProofs
 import Trjitt.Backend.X64LazyWidthSteps
@@ -1737,14 +1738,91 @@ theorem last_word_without_callback :
 
 end Whole
 
-/-- **The production store helper, for every store.** Entered with the guest address in `rax`
-    and the width in `rcx`, it returns to its caller with the translation of the guest store: `0`
-    exactly when `m.storeWithCfg` faults, otherwise the host address of the bytes, under the
-    layout in force at the return. A store that needs the host makes one call of the trampoline;
-    if the host serves it, the window tables are refreshed and one retry hits. With the meter below 0 it calls nobody
-    and returns `0` (`StoreRefused`).
+/-! ## Count fault callbacks between pure ISA segments -/
 
-    `TablesHold` is kept: the tables are those of the context at the return, whatever the host opened. -/
+section
+variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+  {tables : HostLayout → GuestMem → Prop} {H : HostCallContract ver a.profile env sys tables}
+  {s : State} {fast need : Prop} {blocked : Prop} {request retry P Q : State → Prop}
+
+/-- The only non-ISA step is the indicated contract call. A successful reply
+    reaches the refreshed retry point. A failed reply returns zero directly. -/
+def OneFault (a : X64Arch) (H : HostCallContract ver a.profile env sys tables)
+    (request retry P : State → Prop) (u : State) : Prop :=
+  request u ∧ AtCallback env u ∧ ∀ g, ∃ t, H.call u g t g ∧
+    ((env.exitCode t.proc.mm.mem = 0 ∧ ExecReach a.profile t (fun r => retry r ∧ ExecReach a.profile r P)) ∨
+     (env.exitCode t.proc.mm.mem ≠ 0 ∧ ExecReach a.profile t (fun v => v.cpu.gpr.get rax = 0 ∧ P v)))
+
+/-- An ISA prefix either returns directly or reaches a single fault callback.
+    A fast prefix can serve a different covering row before the helper search.
+    At the helper itself `fast` is false. A negative prepaid meter blocks
+    stores only. Reads can open a row even with a prepaid suffix. -/
+def HelperRun (a : X64Arch) (H : HostCallContract ver a.profile env sys tables)
+    (s : State) (blocked : Prop) (fast need : Prop) (request retry P : State → Prop) : Prop :=
+  ExecReach a.profile s fun u =>
+    (((fast ∨ ¬ need) ∨ (blocked ∧ u.cpu.gpr.get rax = 0)) ∧ P u) ∨
+    (need ∧ ¬ blocked ∧ OneFault a H request retry P u)
+
+/-- A blocked miss suppresses dispatch, including the retry.
+    The whole run is pure ISA and returns the null pointer. -/
+theorem HelperRun.refused (run : HelperRun a H s blocked fast need request retry P)
+    (miss : ¬ fast) (required : need) (low : blocked) :
+    ExecReach a.profile s (fun t => t.cpu.gpr.get rax = 0 ∧ P t) := by
+  refine ExecReach.mono run ?_
+  rintro t (⟨(skip | ⟨_, zero⟩), out⟩ | ⟨_, paid, _⟩)
+  · exact absurd required (skip.resolve_left miss)
+  · exact ⟨zero, out⟩
+  · exact absurd low paid
+
+/-- An unblocked miss reaches exactly one callback between ISA segments. -/
+theorem HelperRun.single (run : HelperRun a H s blocked fast need request retry P)
+    (miss : ¬ fast) (required : need) (paid : ¬ blocked) :
+    ExecReach a.profile s (OneFault a H request retry P) := by
+  refine ExecReach.mono run ?_
+  rintro t (⟨(skip | ⟨low, _⟩), _⟩ | ⟨_, _, call⟩)
+  · exact absurd required (skip.resolve_left miss)
+  · exact absurd low paid
+  · exact call
+
+/-- Forget the path decomposition, keeping the result of the same execution. -/
+theorem HelperRun.reach (run : HelperRun a H s blocked fast need request retry P) :
+    X64Arch.OReach a H s P := by
+  intro g pos
+  obtain ⟨k, u, r, out⟩ := X64Adequacy.X64Arch.of_execReach a run pos
+  have before := X64Arch.stepN_oracle_of_machine a H g r
+  rcases out with ⟨_, done⟩ | ⟨_, _, _, atCall, call⟩
+  · exact ⟨k, (u, g), before, done, rfl⟩
+  obtain ⟨t, step, after⟩ := call g
+  have tail : ExecReach a.profile t P := by
+    rcases after with ⟨_, served⟩ | ⟨_, failed⟩
+    · exact served.trans fun _ h => h.2
+    · exact failed.mono fun _ h => h.2
+  obtain ⟨n, v, path, result⟩ := X64Adequacy.X64Arch.of_execReach a tail u.2
+  have rest : StepN (a.oracleMachine H) (n + 1) (u, g) (v, g) :=
+    .succ (ms₁ := ((t, u.2), g)) (.inr ⟨atCall, step, rfl⟩) (X64Arch.stepN_oracle_of_machine a H g path)
+  exact ⟨_, (v, g), before.trans rest, result, rfl⟩
+
+theorem HelperRun.afterPrefix (run : HelperRun a H s blocked False need request retry P)
+    (allow : Prop) (f : ∀ t, P t → Q t) : HelperRun a H s blocked allow need request retry Q := by
+  refine ExecReach.mono run ?_
+  rintro u (⟨skip, result⟩ | ⟨required, paid, req, atCall, call⟩)
+  · exact .inl ⟨skip.imp_left (fun h => h.imp_left False.elim), f u result⟩
+  refine .inr ⟨required, paid, req, atCall, fun g => ?_⟩
+  obtain ⟨t, step, tail⟩ := call g
+  refine ⟨t, step, ?_⟩
+  rcases tail with ⟨ok, served⟩ | ⟨err, failed⟩
+  · exact .inl ⟨ok, served.mono fun _ h => ⟨h.1, h.2.mono f⟩⟩
+  · exact .inr ⟨err, failed.mono fun v h => ⟨h.1, f v h.2⟩⟩
+
+#trjitt_verify_axioms HelperRun.refused
+#trjitt_verify_axioms HelperRun.single
+#trjitt_verify_axioms HelperRun.reach
+end
+
+/-- On `NeedsHost`, a negative r15 returns zero by ISA alone. Otherwise
+    a single store callback either fails with zero or reaches a refreshed hit
+    and one pure-ISA retry. Only the refusal branch may return zero for a
+    guest-valid store. The ordinary translation path uses no callback. -/
 theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : HostLayout)
     (m : GuestMem) (s : State) (buf : ByteArray) (bRef : Trjitt.Tactics.FrameSpec.CodeBuf)
@@ -1763,17 +1841,19 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hm : GuestMapped ver a.profile.feat env L m s)
     (hserv : L.Servable a.profile.feat env m s) (hS : ServesFaults H) :
-    X64Arch.OReach a H s (fun s' => ∃ L' res,
+    HelperRun a H s ((s.cpu.gpr.get r15).toInt < 0) False (NeedsHost L addr w.bytes.toNat)
+      (fun u => FaultEntry ver a.profile.feat env L m addr w.bytes.toNat (s.cpu.gpr.get r15) u)
+      (fun r => r.cpu.rip = Addr.add env.code.base off ∧ r.cpu.gpr = s.cpu.gpr ∧
+        TablesHold ver cfg env top r.proc.mm.mem ∧
+        ∃ J, GuestMapped ver a.profile.feat env J m r ∧ J.StoreHit addr w.bytes.toNat)
+      (fun s' => ∃ L' res,
       Returned a.profile.feat env hi top s res s' ∧
       (StoreTranslated ver a.profile.feat cfg env L L' m w addr v res s s' ∨ StoreRefused ver a.profile.feat env L L' m res s s') ∧
       (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem)) := by
   have hbelow := hR.below
   have hroom := hR.room
   have henv := hE.env
-  have lift : ∀ {s0 : State} {P : State → Prop}, ExecReach a.profile s0 P →
-      X64Arch.OReach a H s0 P := fun h g pos => by
-    obtain ⟨k, t, hs, hp⟩ := X64Adequacy.X64Arch.of_execReach a h pos
-    exact ⟨k, (t, g), X64Arch.stepN_oracle_of_machine a H g hs, hp, rfl⟩
+  unfold HelperRun
   by_cases hneed : NeedsHost L addr w.bytes.toNat
   · obtain ⟨q, rfl⟩ : ∃ q, hi = q + 120 := ⟨hi - 120, by have := hE.room; omega⟩
     have htop := hE.top
@@ -1783,31 +1863,32 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       unfold StackBelow TableBytes at hb
       omega
     by_cases hlow : (s.cpu.gpr.get r15).toInt < 0
-    · refine X64Arch.OReach.mono (lift (cow_null (lo := q + 80) hE hrip hrax (storeCode_of_helperAt hload hlen hat)
-        (cowCode_of_helperAt hload hlen hat) hm hneed (ite_eq_left hlow))) ?_
+    · refine ExecReach.mono (cow_null (lo := q + 80) hE hrip hrax (storeCode_of_helperAt hload hlen hat)
+        (cowCode_of_helperAt hload hlen hat) hm hneed (ite_eq_left hlow)) ?_
       rintro s5 hx
       have hm5 := exit_mapped hE hm hx
       have hbytes : ∀ b, TableBytes env top b →
           s5.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b := fun b hb =>
         (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
-      exact ⟨L, 0, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx,
+      have ret := (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx
+      refine .inl ⟨.inr ⟨hlow, ret.rax⟩, ?_⟩
+      exact ⟨L, 0, ret,
         .inr ⟨hlow, rfl, rfl, fun h => h.frame (exit_frame hx).1 (exit_frame hx).2.1 (fun _ => rfl) rfl, hm5⟩,
         fun hT => hT.of_bytes henv hroom hm hm5 rfl rfl hbytes⟩
-    refine X64Arch.OReach.trans (lift (cow_to_callee hE hR hrip hrax
-      (storeCode_of_helperAt hload hlen hat) (cowCode_of_helperAt hload hlen hat) hm hneed hlow (X64StoreFaultGuest.memWidth_bytes_le w))) ?_
+    refine ExecReach.mono (cow_to_callee hE hR hrip hrax
+      (storeCode_of_helperAt hload hlen hat) (cowCode_of_helperAt hload hlen hat) hm hneed hlow (X64StoreFaultGuest.memWidth_bytes_le w)) ?_
     rintro s1 ⟨hF, hAt, hA⟩
     have hserv1 : L.Servable a.profile.feat env m s1 :=
       hserv.frame hA.pkru hA.frame.check (fun _ => rfl) rfl
     -- what the contract says about the call, whatever the host side
-    refine X64Arch.OReach.trans (X64Arch.OReach.call (H := H)
-      (P := fun t => SysVReturn a.profile.feat env s1 t ∧
-        FaultResult ver a.profile.feat env L m addr w.bytes.toNat (s.cpu.gpr.get r15) s1 t ∧
-        (GuestStoreOk m addr w.bytes.toNat → env.exitCode t.proc.mm.mem = 0)) hAt (fun g => ?_)) ?_
-    · obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl (Or.inl ⟨L, m, addr, w.bytes.toNat, _, hF⟩))
-      obtain ⟨hr, hg⟩ := H.fault_sound ht hF
-      subst hg
-      exact ⟨t, ht, H.sysv ht, hr, fun hok => H.fault_live ht hF hok (hS hF hserv1 hok)⟩
-    rintro t ⟨hV, hFR, hlive⟩
+    refine .inr ⟨hneed, hlow, hF, hAt, fun g => ?_⟩
+    obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl (Or.inl ⟨L, m, addr, w.bytes.toNat, _, hF⟩))
+    obtain ⟨hr, hg⟩ := H.fault_sound ht hF
+    subst hg
+    refine ⟨t, ht, ?_⟩
+    have hV := H.sysv ht
+    have hFR := hr
+    have hlive := fun hok => H.fault_live ht hF hok (hS hF hserv1 hok)
     have henvt := hV.env_ok hF.env_ok
     obtain ⟨hcu, hregs, L', hflat, hmt, hsv, hserved, hshut⟩ := hFR
     have hkeep : RegsKept env s.proc.mm.mem t.proc.mm.mem :=
@@ -1821,16 +1902,18 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
     by_cases hec : env.exitCode t.proc.mm.mem = 0
     · -- served: refresh, retry, and the second pass hits
       have hhit := (hserved hec).1
-      refine X64Arch.OReach.trans (lift (cow_served (cfg := cfg) hload hlen hat hem hdisp hE hR
-        hrip hA hV henvt hcu hec)) ?_
+      refine .inl ⟨hec, ?_⟩
+      refine ExecReach.mono (cow_served (cfg := cfg) hload hlen hat hem hdisp hE hR
+        hrip hA hV henvt hcu hec) ?_
       rintro s4 ⟨hr, hpk4, hf4, hT4⟩
       have hm4 := mapped_of_stackFrame hmt henvt hpk4 hf4 hstkT
+      refine ⟨⟨hr.rip.trans hrip, hr.gpr, hT4, L', hm4, (hserved hec).1⟩, ?_⟩
       have hE4 := hr.entry hE hbelow hroom
       have hload4 := loaded_kept hload hlen hr.pkru hr.code
-      refine X64Arch.OReach.mono (lift (store_translate_loaded a.profile ver cfg env L' m s4 buf
+      refine ExecReach.mono (store_translate_loaded a.profile ver cfg env L' m s4 buf
         off _ disp w addr v hcfg hload4 hlen hat hE4 (hr.rip.trans hrip)
         (by rw [hr.gpr]; exact hrax) hm4
-        (not_needsHost_of_storeHit hhit))) ?_
+        (not_needsHost_of_storeHit hhit)) ?_
       rintro s5 ⟨res, hx, htr⟩
       have hT5 : TablesHold ver cfg env top s5.proc.mm.mem :=
         hT4.of_bytes hr.env_ok hroom hm4 htr.mapped rfl rfl fun b hb =>
@@ -1846,8 +1929,9 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
         | none => rfl
         | some m' =>
           exact absurd (hlive ((X64StoreFaultGuest.store_isSome_iff hm hcfg w addr v).mp (by rw [hg]; rfl))) hec
-      refine X64Arch.OReach.mono (lift (cow_failed (top := top) hload hlen hat hE hA hV henvt hcu
-        hkeep hec)) ?_
+      refine .inr ⟨hec, ?_⟩
+      refine ExecReach.mono (cow_failed (top := top) hload hlen hat hE hA hV henvt hcu
+        hkeep hec) ?_
       rintro s5 ⟨hret, hpk5, hf5⟩
       have hm5 := mapped_of_stackFrame hmt henvt hpk5 hf5 (fun b hb => hstkT b (Or.inl hb))
       have hbytes : ∀ b, TableBytes env top b →
@@ -1856,20 +1940,126 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
         unfold TableBytes at hb
         exact (hf5.read b (by unfold StackBelow; omega)).trans
           ((callee_frames hE hA hV).2 b (by omega) h2.2)
+      refine ⟨hret.rax, ?_⟩
       exact ⟨L', 0, hret, .inl ⟨hflat, fun _ => hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, ⟨hret.env_ok, hm5, fun _ => rfl,
         fun m' h => (by rw [hguest] at h; cases h), fun h => absurd rfl h⟩⟩,
         fun hT => hT.of_bytes henv hroom hm hm5 hflat (hshut hec) hbytes⟩
-  · refine X64Arch.OReach.mono (lift (store_translate_loaded a.profile ver cfg env L m s buf off hi
-      disp w addr v hcfg hload hlen hat hE hrip hrax hm hneed)) ?_
+  · refine ExecReach.mono (store_translate_loaded a.profile ver cfg env L m s buf off hi
+      disp w addr v hcfg hload hlen hat hE hrip hrax hm hneed) ?_
     rintro s5 ⟨res, hx, htr⟩
     have hbytes : ∀ b, TableBytes env top b →
         s5.proc.mm.mem.readByte b = s.proc.mm.mem.readByte b := fun b hb =>
       (exit_frame hx).2.2.2 b (by unfold StackBelow; unfold TableBytes at hb; omega)
+    refine .inl ⟨.inl (.inr hneed), ?_⟩
     exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx, .inl ⟨rfl, fun h => h.frame
       (exit_frame hx).1 (exit_frame hx).2.1 (fun _ => rfl) rfl, htr⟩,
       fun hT => hT.of_bytes henv hroom hm htr.mapped rfl rfl hbytes⟩
 
 #trjitt_verify_axioms not_needsHost_of_storeHit
 #trjitt_verify_axioms store_translate_host
+
+/-- The two dispatch outcomes specialized to the store helper's entry ABI. -/
+theorem store_translate_miss (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys) (cfg : AgaveConfig) (L : HostLayout)
+    (m : GuestMem) (s : State) (buf : ByteArray) (bRef : Trjitt.Tactics.FrameSpec.CodeBuf)
+    (off refOff hi top : Nat) (disp : Int32) (w : MemWidth) (addr v : UInt64)
+    (hcfg : cfg.enableStackFrameGaps = false)
+    (hload : Trjitt.Tactics.FrameSpec.CodeBuf.LoadedX64 a.profile.feat s env.code.base buf)
+    (hlen : buf.size ≤ env.code.len)
+    (hat : X64StoreFaultLayout.StoreHelperAt buf off disp)
+    (hem : X64Proofs.EmittedAt bRef (X64CodeBuf.emitRet (X64EmitOps.emitX64InitRegionTables ver
+      cfg bRef rdi X64EmitOps.frameOffRoWinTbl X64EmitOps.frameOffWrWinTbl rsi)) buf refOff)
+    (hdisp : Addr.add env.code.base (off + 579) + disp.toBitVec.signExtend 64 =
+      Addr.add env.code.base refOff)
+    (hE : Entry a.profile.feat env s hi w.bytes.toNat)
+    (hR : CallbackReady a.profile.feat env hi top s)
+    (hrip : s.cpu.rip = Addr.add env.code.base off)
+    (hrax : s.cpu.gpr.get rax = addr.toBitVec)
+    (hm : GuestMapped ver a.profile.feat env L m s)
+    (hserv : L.Servable a.profile.feat env m s) (hS : ServesFaults H)
+    (need : NeedsHost L addr w.bytes.toNat) :
+    ((s.cpu.gpr.get r15).toInt < 0 → ExecReach a.profile s (Returned a.profile.feat env hi top s 0)) ∧
+    (0 ≤ (s.cpu.gpr.get r15).toInt → ExecReach a.profile s
+      (OneFault a H (fun u => FaultEntry ver a.profile.feat env L m addr w.bytes.toNat (s.cpu.gpr.get r15) u)
+        (fun r => r.cpu.rip = Addr.add env.code.base off ∧ r.cpu.gpr = s.cpu.gpr ∧
+          TablesHold ver cfg env top r.proc.mm.mem ∧
+          ∃ J, GuestMapped ver a.profile.feat env J m r ∧ J.StoreHit addr w.bytes.toNat)
+        (fun t => ∃ res, Returned a.profile.feat env hi top s res t))) := by
+  have path := store_translate_host a H cfg L m s buf bRef off refOff hi top disp w addr v
+    hcfg hload hlen hat hem hdisp hE hR hrip hrax hm hserv hS
+  have run := path.afterPrefix False (Q := fun t => ∃ res, Returned a.profile.feat env hi top s res t)
+    fun _ ⟨_, res, ret, _⟩ => ⟨res, ret⟩
+  refine ⟨fun low => ?_, fun paid => run.single id need (Int.not_lt.mpr paid)⟩
+  refine (run.refused id need low).mono ?_
+  rintro t ⟨zero, res, ret⟩
+  rw [← zero, ret.rax]
+  exact ret
+
+#trjitt_verify_axioms store_translate_miss
+
+/-- Change only the meter. The address, width, mapping, return address
+    and callback setup are identical for the two boundary cases. -/
+def setHelperMeter (s : State) (cu : BitVec 64) : State :=
+  { s with cpu := { s.cpu with gpr := { s.cpu.gpr with r15 := cu } } }
+
+theorem helper_entry_meter {feat : Features} {env : HostEnv} {ver : Version}
+    {s : State} {hi top width : Nat} {L : HostLayout} {m : GuestMem}
+    {tables : HostLayout → GuestMem → Prop} (cu : BitVec 64)
+    (E : Entry feat env s hi width) (C : CallbackReady feat env hi top s)
+    (M : GuestMapped ver feat env L m s tables) (V : L.Servable feat env m s) :
+    let t := setHelperMeter s cu
+    Entry feat env t hi width ∧ CallbackReady feat env hi top t ∧
+    GuestMapped ver feat env L m t tables ∧ L.Servable feat env m t ∧
+    t.cpu.gpr.get r15 = cu := by
+  intro t
+  have O := E.env
+  exact ⟨⟨E.tf, E.ac, E.df, E.shstk, E.rsp, E.room, E.top, E.ctx, E.rcx, E.wpos, E.wlt, E.ret,
+      ⟨O.ctx_canon, O.stack_canon, O.code_canon, O.ctx_stack, O.ctx_code, O.stack_code,
+       O.ctx_read, O.ctx_write, O.stack_read, O.stack_write, O.noalias⟩⟩,
+    ⟨C.align, C.below, C.room, C.entryRsp, C.tramp⟩,
+    M.frame O rfl (fun _ _ _ _ => rfl) (fun _ _ => rfl),
+    V.frame rfl (fun _ _ _ _ => rfl) (fun _ => rfl) rfl, rfl⟩
+
+/-- The actual trampoline gate used by `cow_head` and `lazy_head` differs
+    on -1 and 0 even with exactly the same nonnull trampoline. -/
+theorem helper_meter_boundary (s : State) {tr : BitVec 64} (live : tr ≠ 0) :
+    let low := (setHelperMeter s (-1)).cpu.gpr.get r15
+    let paid := (setHelperMeter s 0).cpu.gpr.get r15
+    low.toInt < 0 ∧ gated low tr = 0 ∧ 0 ≤ paid.toInt ∧ gated paid tr = tr ∧ gated paid tr ≠ 0 :=
+  ⟨by change (-1 : BitVec 64).toInt < 0; decide, rfl,
+    by change 0 ≤ (0 : BitVec 64).toInt; decide, rfl, live⟩
+
+#trjitt_verify_axioms helper_entry_meter
+#trjitt_verify_axioms helper_meter_boundary
+
+open X64HostOracle.LazyWitness in
+/-- The materialized one-byte account really does require copy-on-write
+    even though the guest accepts the store. A writable row avoids dispatch. -/
+theorem store_miss_example :
+    let L := byteLayout.reveal (fun _ => 1)
+    let J := L.setRowFlags 0 1
+    TableOk L byteMem ∧ GuestStoreOk byteMem 0x400001000 1 ∧
+    NeedsHost L 0x400001000 1 ∧ ¬ L.StoreHit 0x400001000 1 ∧
+    J.StoreHit 0x400001000 1 ∧ ¬ NeedsHost J 0x400001000 1 := by
+  intro L J
+  have closed : ¬ L.Open 0x400001000 1 := by
+    rintro ⟨rid, _, _, fits⟩
+    change _ + 1 ≤ 0 at fits
+    omega
+  have old := byte_ready.2.2.1
+  have c : Candidate L 0x400001000 0 := ⟨old.lt, old.le, old.last⟩
+  have c' : Candidate J 0x400001000 0 := ⟨c.lt, c.le, c.last⟩
+  refine ⟨byte_ready.1.logical, .inr ⟨0, by decide, rfl, by decide, by decide⟩,
+    ⟨by decide, closed, 0, c, .inl ⟨by decide +kernel, by decide⟩⟩, ?_,
+    .inr ⟨0, c', by decide, by decide +kernel⟩, ?_⟩
+  · intro ok
+    obtain ⟨j, h, flags, _⟩ := ok.resolve_left closed
+    rw [h.unique c] at flags
+    exact absurd flags (by decide)
+  · rintro ⟨_, _, j, h, why⟩
+    rw [h.unique c'] at why
+    exact absurd why (by decide +kernel)
+
+#trjitt_verify_axioms store_miss_example
 
 end Trjitt.Backend.X64StoreFault

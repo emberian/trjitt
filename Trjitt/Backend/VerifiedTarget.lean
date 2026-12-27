@@ -97,6 +97,10 @@ structure TargetAdequacyBundle {Arch MState : Type} (S : PackedSemantics)
       (hfit : codeFits arch (compile arch ir plan)) (st : PackedIrState) (ms : MState),
       (compile_sim arch ir plan sys host hir hplan hsys hfit).entryRel st ms →
       codeLoaded arch ms (compile arch ir plan)
+  /-- Every related return is clean and reports exact remaining units. Status is exact
+      except that a syscall abort may report any nonzero value. The PC is exact except
+      on guest exhaustion. Only success guarantees r0. The separate fuel cutoff in
+      `verifiedTarget_whole_run` need not yield a related return at all. -/
   sim_observes_halt :
     ∀ (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
       (host : Host arch (compile arch ir plan) ir.version ir.cfg sys)
@@ -151,6 +155,61 @@ theorem verifiedTarget_whole_run {Arch MState : Type}
   TargetCfgSim.packedSegmentSim_whole_run
     (vt.compile_sim arch ir plan sys host hir hplan hsys hfit) fuel vm ms hentry hrun
 
+/-- The observable fields by exit kind. A syscall abort still fixes the PC.
+    Exhaustion still fixes the status, including when the shared exit writes PC zero. -/
+def HaltReport (code : ExitCode) (vm : VmState) (status : UInt32) (cu : Int64) (pc r0 : UInt64) : Prop :=
+  cu = vm.cu ∧
+  (if code = .syscallAbort then status ≠ 0 else status = code.toUInt32) ∧
+  (code ≠ .outOfCompute → pc = vm.pc.toUInt64) ∧ (code = .ok → r0 = vm.getReg 0)
+
+theorem haltReport_iff {code : ExitCode} {vm : VmState} {status : UInt32} {cu : Int64} {pc r0 : UInt64} :
+    HaltReport code vm status cu pc r0 ↔
+      (code ≠ .syscallAbort → status = code.toUInt32) ∧
+      (code = .syscallAbort → status ≠ 0) ∧ cu = vm.cu ∧
+      (code ≠ .outOfCompute → pc = vm.pc.toUInt64) ∧ (code = .ok → r0 = vm.getReg 0) := by
+  constructor
+  · rintro ⟨meter, exit, halt, ret⟩
+    exact ⟨fun ne => by rwa [ite_eq_right ne] at exit, fun eq => by rwa [ite_eq_left eq] at exit, meter, halt, ret⟩
+  · rintro ⟨exit, abort, meter, halt, ret⟩
+    refine ⟨meter, ?_, halt, ret⟩
+    split
+    · exact abort ‹_›
+    · exact exit ‹_›
+
+/-- With one model step and zero guest units, even a nonzero entry PC must give
+    a real return. This instantiates `sim_observes_halt` without the fuel escape. -/
+theorem verifiedTarget_zero_units {Arch MState : Type}
+    [vt : VerifiedTarget Arch MState packedSemantics]
+    (arch : Arch) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler)
+    (host : vt.Host arch (vt.compile arch ir plan) ir.version ir.cfg sys)
+    (hir : TargetIrWf ir) (hplan : CanonicalPlanWf packedSemantics ir plan)
+    (hsys : TargetSyscallWf sys) (hfit : vt.codeFits arch (vt.compile arch ir plan))
+    (vm : VmState) (ms : MState) (zero : vm.cu = 0)
+    (entry : (vt.compile_sim arch ir plan sys host hir hplan hsys hfit).entryRel { vm := vm } ms) :
+    ∃ k t, 1 ≤ k ∧ StepN (vt.hostMachine host) k ms t ∧
+      (vt.compile_sim arch ir plan sys host hir hplan hsys hfit).haltRel .outOfCompute vm t ∧
+      vt.adequacy.atCleanReturn arch t ∧ vt.adequacy.readExitCode arch t = 1 ∧
+      vt.adequacy.readRemCu arch t = 0 := by
+  have dry : vm.cu ≤ 0 := by rw [zero]; decide
+  rcases verifiedTarget_whole_run arch ir plan sys host hir hplan hsys hfit 1 vm ms entry
+      (runState_cu_le_zero ir sys { vm := vm } dry 0) with ⟨k, t, hk, run, obs⟩ | cut
+  · obtain ⟨clean, status, _, meter, _⟩ := vt.adequacy.sim_observes_halt
+      arch ir plan sys host hir hplan hsys hfit .outOfCompute vm t obs
+    exact ⟨k, t, hk, run, obs, clean, status (by decide), meter.trans zero⟩
+  · exact absurd dry cut.2
+
+/-- Status 9 is legal on abort only with the right PC. A shared PC of zero
+    is legal for exhaustion at slot 17, but a wrong status or meter is not. -/
+theorem haltReport_examples :
+    let v := { (default : VmState) with pc := 17, cu := 0 }
+    HaltReport .syscallAbort v 9 0 17 55 ∧ ¬ HaltReport .syscallAbort v 0 0 17 55 ∧
+    ¬ HaltReport .syscallAbort v 9 0 0 55 ∧ HaltReport .outOfCompute v 1 0 0 55 ∧
+    ¬ HaltReport .outOfCompute v 9 0 0 55 ∧ ¬ HaltReport .outOfCompute v 1 1 0 55 := by
+  simp [HaltReport, ExitCode.toUInt32]
+
+#trjitt_verify_axioms haltReport_iff
+#trjitt_verify_axioms verifiedTarget_zero_units
+#trjitt_verify_axioms haltReport_examples
 #trjitt_verify_axioms verifiedTarget_whole_run
 
 end Trjitt.Backend

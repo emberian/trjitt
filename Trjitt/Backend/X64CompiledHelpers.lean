@@ -276,11 +276,13 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
     rintro s' ⟨res, h1, h2, h3, h4⟩
     exact ⟨res, h1 top, h2, h3, h4⟩
   · intro HL m s hi top width addr h232 hE hC hrip hrax hload hm hserv
-    refine X64Arch.OReach.trans (oreach_of_exec (load_prefix a.profile ver env HL m s img T hi
-      width addr hload hlen hat.1 hE hrip hrax hm)) ?_
+    unfold HelperRun
+    refine ExecReach.trans (load_prefix a.profile ver env HL m s img T hi
+      width addr hload hlen hat.1 hE hrip hrax hm) ?_
     rintro s1 (⟨res, h1, hvec, hchk, hm', ⟨i, hlt, lo, bound, rfl⟩⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
     · have hret := h1 top
-      refine X64Arch.OReach.refl ⟨HL, _, hret, fun x => xmmLo_of_vec hvec x, rfl,
+      refine ExecReach.refl (.inl ⟨.inl (.inl ⟨i, hlt, lo, bound⟩), ?_⟩)
+      refine ⟨HL, _, hret, fun x => xmmLo_of_vec hvec x, rfl,
         hserv.frame hret.pkru hchk (fun _ => rfl) rfl, hm', fun htab =>
           TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, ⟨.inr (.inl ⟨i, hlt, lo, bound, rfl⟩),
             fun w e => by subst width; exact loadTranslated_ext hm' hcfg hlt lo bound⟩⟩
@@ -304,9 +306,11 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
           unfold TableBytes at hx
           unfold FastW StackBelow
           omega)) htab
-      refine X64Arch.OReach.mono (load_helper_host a H cfg HL m s1 img bRef _ R hi top width _ addr
+      have helper := load_helper_host a H cfg HL m s1 img bRef _ R hi top width _ addr
         hload1 hlen hat.2 hem (X64SlowExec.relDisp_add _ (by omega) (by omega)) h232 hE1
-        (callbackReady_of_fall hf hE hC) hf.rip (by rw [hf.gpr]; exact hrax) hm1 hserv1) ?_
+        (callbackReady_of_fall hf hE hC) hf.rip (by rw [hf.gpr]; exact hrax) hm1 hserv1
+      rw [hf.gpr] at helper
+      refine HelperRun.afterPrefix helper _ ?_
       rintro s' ⟨HL', res, r1, rxmm, rflat, rserv, rm, rtab, rout⟩
       exact ⟨HL', res, returned_of_fall hf hE r1,
         fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rflat, rserv, rm,
@@ -353,7 +357,7 @@ theorem storesAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : 
         omega)) htab
     refine X64Arch.OReach.mono (store_translate_host a H cfg HL m s1 img bRef _ R hi top _ w addr v hcfg hload1 hlen
       hat hem (X64SlowExec.relDisp_add _ (by omega) (by omega)) hE1 (callbackReady_of_fall hf hE hC) hf.rip
-      (by rw [hf.gpr]; exact hrax) hm1 hserv1 hS) ?_
+      (by rw [hf.gpr]; exact hrax) hm1 hserv1 hS).reach ?_
     rintro s' ⟨HL', res, r1, r2, r3⟩
     refine ⟨HL', res, returned_of_fall hf hE r1, ?_, r3 htab1⟩
     rcases r2 with r2 | r2

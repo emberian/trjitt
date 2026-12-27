@@ -10,8 +10,8 @@ any slot: away from block starts the host runs the program's own text on the sha
 
 A match covers a whole block: afterwards the host stands in front of the head of the next one (`Stood`), and while the guest catches up it waits there.
 The guest may have fewer units than the block costs, and the native code may notice that only blocks later. The block is therefore run by the guest with units enough
-(`stood_run`), and `PPath.poorer_any` says what the guest itself does: the same, or it runs out on the way. Then the host comes back by itself (`spent_back`), without a
-system call in between, and the C caller is told that the units ran out.
+(`stood_run`), and `PPath.poorer_any` says what the guest itself does: the same, or it runs out on the way. Then the host comes back by itself (`spent_back`), without
+a change to the two host return fields, and the C caller is told that the units ran out.
 
 What the host does at a window item of a block is the parameter `Rides`, and on an edge into the next block's windows `EdgeLaws` (`Ways`). A syscall may move guest
 memory, so the placement `a` of a state may differ from the one the program was entered with, in the region pointers only (`Moved`).
@@ -535,7 +535,8 @@ theorem mid_stack {vmE : VmState} {st : PackedIrState} {s : State} (h : AtMid ar
   obtain ⟨-, l2, l3, -⟩ := K.layout.1
   exact ⟨l2.symm.trans g4, l3.symm.trans g5⟩
 
-/-- Out of units in the program's text only a system call can end a run that has units. -/
+/-- A decoded instruction reporting exhaustion must be the syscall itself.
+    The charged input and the reply belong to this step, with the original PC restored. -/
 theorem text_ooc {i : Insn} {st : PackedIrState} {vm : VmState} (h : stepOpView ir sys (IrOpView.ofInsn i) st true = .halt .outOfCompute vm) :
     ∃ hash w, i = .callSyscall hash ∧ sys hash (syscallVm st) = .halt .outOfCompute w ∧
       vm = { w with pc := st.vm.pc } := by
@@ -546,6 +547,15 @@ theorem text_ooc {i : Insn} {st : PackedIrState} {vm : VmState} (h : stepOpView 
     · cases h
     · rename_i hx; injection h with e ev; subst e; exact ⟨x, _, rfl, hx, ev.symm⟩
   | _ => simp only [IrOpView.ofInsn, stepOpView] at h; (repeat' split at h) <;> cases h
+
+/-- An internal immediate call has a target PC, not a syscall hash. -/
+theorem internal_call_not_syscall_ooc {target : Nat} {st : PackedIrState} {vm : VmState} :
+    stepOpView ir sys (IrOpView.ofInsn (.callImm target)) st true ≠ .halt .outOfCompute vm := by
+  intro halt
+  obtain ⟨_, _, eq, _⟩ := text_ooc halt
+  cases eq
+
+#trjitt_verify_axioms internal_call_not_syscall_ooc
 
 /-- **One guest step in the program's text**, matched. -/
 theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) {vm0 vmE : VmState} {st : PackedIrState}
@@ -709,15 +719,15 @@ theorem moves_match (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir p
     {m : X64Arch.MachineState × HostSide} (h : At arch a ir plan fast E H st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ At arch a ir plan fast E H st' m') ∨
     ∃ code vm' k m', HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
-      ObservedMem a sys code vm' m' := by
+      ObservedWith a code vm' m' (CallFrom ir sys st vm') := by
   have key : ∀ {vm0 : VmState}, Moves arch a ir plan fast E H vm0 st m →
       (∃ c st' k m', Took ir sys c st st' ∧ StepN (arch.oracleMachine H) k m m' ∧ At arch a ir plan fast E H st' m') ∨
       ∃ code vm' k m', HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
-        ObservedMem a sys code vm' m' := fun {vm0} hm => by
+        ObservedWith a code vm' m' (CallFrom ir sys st vm') := fun {vm0} hm => by
     rcases hm with ⟨c, st', k, m', a', vmE, ⟨st1, n, t, p⟩, w2, w3, w4, w5, wu, w6⟩ | ⟨code, vm, hd, k, t, hk, run, ho⟩
     · exact .inl ⟨c, st1, k, m', t, w2, .run a' vm0 vmE n st' w3 w4 p w5 wu w6⟩
     · cases hd with
-      | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho.forget⟩
+      | now h => exact .inr ⟨_, _, k, t, h, hk, run, ho⟩
       | later h h' => exact .inl ⟨_, _, 0, m, h, .zero _, .ends ⟨code, vm, h', k, t, hk, run, ho.map (fun e => e.tail h)⟩⟩
   cases h with
   | start vm hst he hu hF hg C => subst hst; exact key (start_moves X W he hu hF hg C)
@@ -753,23 +763,152 @@ def programSim (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan f
     have hs : stepPackedIr ir sys st0 = .halt code vm' := path_refl hp ▸ hs
     rcases moves_match X W h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho.forget⟩
   unit_haltSpan := fun st0 m st d code vm' short h _ hp hs => by
     have hs : stepPackedIr ir sys st0 = .haltSpan d code vm' short := path_refl hp ▸ hs
     rcases moves_match X W h with ⟨c, st1, k, m', ht, run, hA⟩ | ⟨_, _, k, m', hh, hk, run, ho⟩
     · rcases ht with ⟨ht, -⟩ | ⟨_, ht, -⟩ <;> (rw [hs] at ht; cases ht)
-    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho⟩
+    · rcases hh with hh | ⟨_, _, hh⟩ <;> rw [hs] at hh <;> cases hh; exact ⟨k, m', hk, run, ho.forget⟩
 
-/-- **Whole runs, with the final memory.** A C call of a covered program's image returns with the exit code, meter, halt pc, result and
-    final memory of the guest's run, unless the guest's own fuel ran out first. -/
+
+end Sim
+end Trjitt.Backend.X64ProgramSim
+
+namespace Trjitt.Backend.X64Safe
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Backend.TargetCfgSim
+open Trjitt.Backend.X64ProgramSim
+open Trjitt.Backend.X64ColdMacro (HaltsAt)
+open Trjitt.Backend.X64BlockRun
+open Trjitt.Backend.X64Arch (HostedState)
+variable {ir : PackedIrProg} {sys : SyscallHandler} {M : HostMachine HostedState}
+
+/-- A prefix of the paired execution. Each guest step is an actual
+    continuation, paired with its segment of host steps. -/
+inductive RunPrefix (M : HostMachine HostedState) (ir : PackedIrProg) (sys : SyscallHandler)
+    (start : VmState) (initial : HostedState) : PackedIrState → HostedState → Prop where
+  | startAt : RunPrefix M ir sys start initial { vm := start } initial
+  | step {st m st' t k} : RunPrefix M ir sys start initial st m →
+      (stepPackedIr ir sys st = .cont st' ∨ ∃ d short, stepPackedIr ir sys st = .contSpan d st' short) →
+      StepN M k m t → RunPrefix M ir sys start initial st' t
+
+/-- The last guest step issued the exhausting call. The host takes a
+    positive number of steps from the matched state to this return. -/
+def CallTrace (M : HostMachine HostedState) (ir : PackedIrProg) (sys : SyscallHandler)
+    (start : VmState) (m t : HostedState) (vm : VmState) : Prop :=
+  ∃ st u k, RunPrefix M ir sys start m st u ∧ 1 ≤ k ∧ StepN M k u t ∧ ExhaustingCall ir sys st vm
+
+/-- Retain the paired prefix as the simulation advances. -/
+def recording (S : PackedSegmentSimSpec M packedSemantics ir sys)
+    (every : ∀ pc, S.endsUnit pc = true) (matchHalt : ∀ {st m code vm},
+      S.entryRel st m → HaltsAt ir sys code vm st →
+      ∃ k t, 1 ≤ k ∧ StepN M k m t ∧ S.haltRel code vm t ∧
+        (code = .outOfCompute → t.2 = .of vm ∨ ExhaustingCall ir sys st vm))
+    (start : VmState) (initial : HostedState) : PackedSegmentSimSpec M packedSemantics ir sys where
+  endsUnit := fun _ => true
+  entryRel := fun st m => S.entryRel st m ∧ RunPrefix M ir sys start initial st m
+  haltRel := fun code vm t => S.haltRel code vm t ∧ (code = .outOfCompute →
+    t.2 = .of vm ∨ CallTrace M ir sys start initial t vm)
+  step_valid := S.step_valid
+  unit_cont := fun st0 m st st' h hv path _ hs => by
+    have hs : stepPackedIr ir sys st0 = .cont st' := path_refl path ▸ hs
+    obtain ⟨k, t, run, rel⟩ := S.unit_cont _ _ _ _ h.1 hv (.refl _) (every _) hs
+    exact ⟨k, t, run, rel, .step h.2 (.inl hs) run⟩
+  unit_span := fun st0 m st st' d short h hv path hs => by
+    have hs : stepPackedIr ir sys st0 = .contSpan d st' short := path_refl path ▸ hs
+    obtain ⟨k, t, run, rel⟩ := S.unit_span _ _ _ _ _ _ h.1 hv (.refl _) hs
+    exact ⟨k, t, run, rel, .step h.2 (.inr ⟨d, short, hs⟩) run⟩
+  unit_halt := fun st0 m st code vm h _ path hs => by
+    have hs : stepPackedIr ir sys st0 = .halt code vm := path_refl path ▸ hs
+    obtain ⟨k, t, hk, run, rel, obs⟩ := matchHalt h.1 (.now hs)
+    exact ⟨k, t, hk, run, rel, fun e => (obs e).imp_right fun call => ⟨_, _, k, h.2, hk, run, call⟩⟩
+  unit_haltSpan := fun st0 m st d code vm short h _ path hs => by
+    have hs : stepPackedIr ir sys st0 = .haltSpan d code vm short := path_refl path ▸ hs
+    obtain ⟨k, t, hk, run, rel, obs⟩ := matchHalt h.1 (.span d short hs)
+    exact ⟨k, t, hk, run, rel, fun e => (obs e).imp_right fun call => ⟨_, _, k, h.2, hk, run, call⟩⟩
+
+/-- The meter guard runs before dispatch, even for a handler that can
+    itself report exhaustion. -/
+theorem no_call_ooc (ir : PackedIrProg) (sys : SyscallHandler) (M : HostMachine HostedState)
+    (v : VmState) (m t : HostedState) (vm : VmState) :
+    ¬ CallTrace M ir sys { v with cu := 0 } m t vm := by
+  rintro ⟨st, u, _, p, _, _, call⟩
+  have stay : ∀ {q x}, RunPrefix M ir sys { v with cu := 0 } m q x → q.vm.cu = 0 := by
+    intro q x h
+    induction h with
+    | startAt => rfl
+    | @step q _ _ _ _ _ cont _ ih =>
+      have halt := stepPackedIr_cu_le_zero ir sys q (by rw [ih]; decide)
+      rcases cont with h | ⟨_, _, h⟩ <;> rw [h] at halt <;> cases halt
+  exact call.1 (by rw [stay p]; decide)
+
+end Trjitt.Backend.X64Safe
+
+namespace Trjitt.Backend.X64ProgramSim
+
+open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
+open Trjitt.Backend.X64HostOracle (HostCallContract HostSide)
+open Trjitt.Backend.X64Emit Trjitt.Backend.X64Adequacy Trjitt.Backend.X64EntryLive
+open Trjitt.Backend.X64BlockRun Trjitt.Backend.X64WholeSim Trjitt.Backend.X64SliceSim
+open Trjitt.Backend.X64ColdMacro (HaltsAt)
+open Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64CallKit Trjitt.Backend.X64OpSimCall
+section Sim
+
+variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fast : Bool} {sys : SyscallHandler}
+  {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
+
+open Trjitt.Backend.X64Safe
+variable {E : Edges}
+
+/-- Retain the terminal dispatch until the paired prefix has been attached. -/
+theorem program_match_halt (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H)
+    {st : PackedIrState} {m : X64Arch.HostedState} {code : ExitCode} {vm : VmState}
+    (h : (programSim X W).entryRel st m) (hs : HaltsAt ir sys code vm st) :
+    ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧ (programSim X W).haltRel code vm t ∧
+      (code = .outOfCompute → t.2 = .of vm ∨ ExhaustingCall ir sys st vm) := by
+  rcases moves_match X W h with ⟨_, _, _, _, ht, _⟩ | ⟨ec, w, k, t, hh, hk, run, ho⟩
+  · rcases ht with ⟨ht, _⟩ | ⟨_, ht, _⟩ <;> rcases hs with hs | ⟨_, _, hs⟩ <;>
+      rw [ht] at hs <;> cases hs
+  · have eq : code = ec ∧ vm = w := by
+      rcases hh with hh | ⟨_, _, hh⟩ <;> rcases hs with hs | ⟨_, _, hs⟩ <;>
+        rw [hs] at hh <;> cases hh <;> exact ⟨rfl, rfl⟩
+    obtain ⟨rfl, rfl⟩ := eq
+    exact ⟨k, t, hk, run, ho.forget, fun e => (ho.2.2 e).imp_right fun c => c.now hs⟩
+
+/-- The meter is exact. Abort requires nonzero status, other statuses are exact.
+    The PC is exact outside exhaustion. Success also gives r0, memory and both
+    return fields. On exhaustion those fields agree unless this paired run
+    reaches the exhausting syscall. A model fuel cutoff can still preclude a return. -/
 theorem program_run_mem (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H) (fuel : Nat)
     {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm) (hu : UnitsOk vm)
     (hF : fast = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
     (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
     (hrun : packedSemantics.runFuel ir sys fuel vm = .halt code vmF) :
     (∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧ StepN (arch.oracleMachine H) k m m' ∧
-      ObservedMem a sys code vmF m') ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
-  packedSegmentSim_whole_run (programSim X W) fuel vm m (At.start vm rfl he hu hF hg C) hrun
+      ObservedWith a code vmF m' (CallTrace (arch.oracleMachine H) ir sys vm m m' vmF)) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0) :=
+  (packedSegmentSim_whole_run
+    (recording (programSim X W) (fun _ => rfl) (program_match_halt X W) vm m) fuel vm m
+    ⟨At.start vm rfl he hu hF hg C, .startAt⟩ hrun).imp_left fun ⟨k, t, hk, run, obs, calls⟩ =>
+      ⟨k, t, hk, run, obs.1, obs.2.1, calls⟩
+
+/-- Starting empty still produces a real native return with both host fields
+    preserved, even for a handler capable of exhausting the budget elsewhere. -/
+theorem program_run_mem_zero (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H)
+    {vm : VmState} {m : X64Arch.HostedState} (he : EntryState ir vm) (hu : UnitsOk vm)
+    (hF : fast = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
+    (C : AbiCall arch.profile a (compileX64 ir plan).code ir.version ir.cfg vm m.1.1)
+    (zero : vm.cu = 0) :
+    ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧
+      Observed a .outOfCompute vm t.1.1 ∧ t.2 = .of vm := by
+  have dry : vm.cu ≤ 0 := by rw [zero]; decide
+  rcases program_run_mem X W 1 he hu hF hg C (runState_cu_le_zero ir sys { vm := vm } dry 0) with
+    ⟨k, t, hk, run, obs⟩ | cut
+  · have skip : ¬ CallTrace (arch.oracleMachine H) ir sys vm m t vm := by
+      have h := no_call_ooc ir sys (arch.oracleMachine H) vm m t vm
+      rwa [show { vm with cu := 0 } = vm by rw [← zero]] at h
+    exact ⟨k, t, hk, run, obs.1, (obs.2.2 rfl).resolve_right skip⟩
+  · exact absurd dry cut.2
+
+#trjitt_verify_axioms program_run_mem_zero
 
 /-- The same without the memory. -/
 theorem program_whole_run (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H) (fuel : Nat)

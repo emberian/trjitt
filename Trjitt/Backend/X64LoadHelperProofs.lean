@@ -2287,10 +2287,9 @@ end LazyHost
 #trjitt_verify_axioms lazy_failed
 #trjitt_verify_axioms lazy_served
 
-/-- **The production load helper, for every load width `1 ≤ width < 2^32`.**
-    When the candidate entry carries `TRJITT_EXT_REGION_LAZY_READ` (`0x8`) and is out of bounds, it
-    calls the host once with `FAULT_LOAD_AV` (`1`), refreshes the window tables, preserves all 16
-    `xmm` low qwords, retries once, and returns `LoadOut L' m addr width res`. -/
+/-- For a nonwrapping lazy miss past the flat checks, the one load callback
+    runs regardless of the sign of r15. It either fails with zero
+    or reaches a refreshed hit and one pure-ISA retry. -/
 theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     (H : HostCallContract ver a.profile env sys P) (cfg : AgaveConfig) (L : HostLayout)
     (m : GuestMem) (s : State) (buf : ByteArray) (bRef : Trjitt.Tactics.FrameSpec.CodeBuf)
@@ -2309,7 +2308,12 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
     (hrax : s.cpu.gpr.get rax = addr.toBitVec)
     (hm : GuestMapped ver a.profile.feat env L m s P)
     (hserv : L.Servable a.profile.feat env m s) :
-    X64Arch.OReach a H s (fun s' => ∃ L' res,
+    HelperRun a H s False False (LoadNeedsHost L m addr width)
+      (fun u => LoadFaultEntry ver a.profile.feat env L m addr width (s.cpu.gpr.get r15) u P)
+      (fun r => r.cpu.rip = Addr.add env.code.base off ∧ r.cpu.gpr = s.cpu.gpr ∧
+        TablesHold ver cfg env top r.proc.mm.mem ∧
+        ∃ J, GuestMapped ver a.profile.feat env J m r P ∧ J.LoadHit m addr width)
+      (fun s' => ∃ L' res,
       Returned a.profile.feat env hi top s res s' ∧
       (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
       L'.flatPtr = L.flatPtr ∧ L'.Servable a.profile.feat env m s' ∧
@@ -2319,10 +2323,7 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
   have hbelow := hR.below
   have hroom := hR.room
   have henv := hE.env
-  have lift : ∀ {s0 : State} {P : State → Prop}, ExecReach a.profile s0 P →
-      X64Arch.OReach a H s0 P := fun h g pos => by
-    obtain ⟨k, t, hs, hp⟩ := X64Adequacy.X64Arch.of_execReach a h pos
-    exact ⟨k, (t, g), X64Arch.stepN_oracle_of_machine a H g hs, hp, rfl⟩
+  unfold HelperRun
   by_cases hneed : LoadNeedsHost L m addr width
   · obtain ⟨q, rfl⟩ : ∃ q, hi = q + 232 := ⟨hi - 232, by omega⟩
     have htop := hE.top
@@ -2331,21 +2332,19 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
       intro b hb
       unfold StackBelow TableBytes at hb
       omega
-    refine X64Arch.OReach.trans (lift (lazy_to_callee hE hR hrip hrax
-      (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed)) ?_
+    refine ExecReach.mono (lazy_to_callee hE hR hrip hrax
+      (loadHelperCode_of_at hload hlen hat) (lazyCode_of_at hload hlen hat) hm hneed) ?_
     rintro s1 ⟨hF, hAt, hA⟩
     have hserv1 : L.Servable a.profile.feat env m s1 :=
       hserv.frame hA.pkru hA.frame.check (fun _ => rfl) rfl
-    refine X64Arch.OReach.trans (X64Arch.OReach.call (H := H)
-      (P := fun t => SysVReturn a.profile.feat env s1 t ∧
-        LoadFaultResult ver a.profile.feat env L m addr width (s.cpu.gpr.get r15) s1 t P ∧
-        (GuestLoadOk m addr width → env.exitCode t.proc.mm.mem = 0))
-      hAt (fun g => ?_)) ?_
-    · obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl (Or.inr ⟨L, m, addr, width, _, hF⟩))
-      obtain ⟨hr, hg⟩ := H.load_sound ht hF
-      subst hg
-      exact ⟨t, ht, H.sysv ht, hr, H.load_live ht hF⟩
-    rintro t ⟨hV, hFR, live⟩
+    refine .inr ⟨hneed, id, hF, hAt, fun g => ?_⟩
+    obtain ⟨t, g', ht⟩ := H.returns (g := g) (Or.inl (Or.inr ⟨L, m, addr, width, _, hF⟩))
+    obtain ⟨hr, hg⟩ := H.load_sound ht hF
+    subst hg
+    refine ⟨t, ht, ?_⟩
+    have hV := H.sysv ht
+    have hFR := hr
+    have live := H.load_live ht hF
     have henvt := hV.env_ok hF.env_ok
     obtain ⟨hcu, hregs, L', hflat, hmt, hsv, hserved, hshut⟩ := hFR
     have hkeep : RegsKept env s.proc.mm.mem t.proc.mm.mem :=
@@ -2358,15 +2357,17 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
     have hservt := hsv hserv1
     by_cases hec : env.exitCode t.proc.mm.mem = 0
     · have hquiet : ¬ LoadNeedsHost L' m addr width := not_loadNeedsHost_of_loadHit (hserved hec).1
-      refine X64Arch.OReach.trans (lift (lazy_served (cfg := cfg) hload hlen hat hem hdisp hE hR
-        hrip hA hV henvt hcu hec)) ?_
+      refine .inl ⟨hec, ?_⟩
+      refine ExecReach.mono (lazy_served (cfg := cfg) hload hlen hat hem hdisp hE hR
+        hrip hA hV henvt hcu hec) ?_
       rintro s4 ⟨hr, hpk4, hf4, hT4⟩
       have hm4 := mapped_of_stackFrame hmt henvt hpk4 hf4 hstkT
+      refine ⟨⟨hr.rip.trans hrip, hr.gpr, hT4, L', hm4, (hserved hec).1⟩, ?_⟩
       have hE4 := hr.toResumed.entry hE hbelow hroom
       have hload4 := loaded_kept hload hlen hr.pkru hr.code
-      refine X64Arch.OReach.mono (lift (load_helper_quiet a.profile ver env L' m s4 off (q + 232)
+      refine ExecReach.mono (load_helper_quiet a.profile ver env L' m s4 off (q + 232)
         width addr hE4 (hr.rip.trans hrip) (by rw [hr.gpr]; exact hrax)
-        (loadHelperCode_of_at hload4 hlen hat) hm4 hquiet)) ?_
+        (loadHelperCode_of_at hload4 hlen hat) hm4 hquiet) ?_
       rintro s5 ⟨res, hx, hout⟩
       obtain ⟨hpk5, hchk5, _, hrd5⟩ := exit_frame hx
       have hm5 : GuestMapped ver a.profile.feat env L' m s5 P :=
@@ -2386,8 +2387,9 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
         hm5, fun _ => hT5, ⟨hout, fun _ => hquiet⟩⟩
     · obtain ⟨hopen, hcnt, hext⟩ := hshut hec
       obtain ⟨_, hflat_miss, c, hc, hnotb, _⟩ := hneed
-      refine X64Arch.OReach.mono (lift (lazy_failed (top := top) hload hlen hat hE hA hV henvt hcu
-        hkeep hec)) ?_
+      refine .inr ⟨hec, ?_⟩
+      refine ExecReach.mono (lazy_failed (top := top) hload hlen hat hE hA hV henvt hcu
+        hkeep hec) ?_
       rintro s5 ⟨hret, hxmms, hpk5, hf5⟩
       have hm5 := mapped_of_stackFrame hmt henvt hpk5 hf5 (fun b hb => hstkT b (Or.inl hb))
       have hbytes : ∀ b, TableBytes env top b →
@@ -2406,10 +2408,11 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
         subst hic
         rw [hext]
         exact hnotb
+      refine ⟨hret.rax, ?_⟩
       exact ⟨L', 0, hret, hxmms, hflat, hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, hm5,
         fun hT => hT.of_bytes henv hroom hm hm5 hflat hopen hbytes, ⟨hout, fun ok => (hec (live ok)).elim⟩⟩
-  · refine X64Arch.OReach.mono (lift (load_helper_quiet a.profile ver env L m s off hi width addr
-      hE hrip hrax (loadHelperCode_of_at hload hlen hat) hm hneed)) ?_
+  · refine ExecReach.mono (load_helper_quiet a.profile ver env L m s off hi width addr
+      hE hrip hrax (loadHelperCode_of_at hload hlen hat) hm hneed) ?_
     rintro s5 ⟨res, hx, hout⟩
     obtain ⟨hpk5, hchk5, _, hrd5⟩ := exit_frame hx
     have hm5 : GuestMapped ver a.profile.feat env L m s5 P :=
@@ -2422,6 +2425,7 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
     have hvec5 : s5.cpu.vec = s.cpu.vec := by
       obtain ⟨_, _, _, _, his, _, _, _, _⟩ := hx
       exact his.vec
+    refine .inl ⟨.inl (.inr hneed), ?_⟩
     exact ⟨L, res, (Resumed.refl hE).returned hE hbelow hroom (fun _ _ => rfl) hx,
       fun x => by unfold xmmLo; rw [hvec5], rfl,
       hserv.frame hpk5 hchk5 (fun _ => rfl) rfl, hm5,

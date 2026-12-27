@@ -6,7 +6,7 @@ import Trjitt.Ir.OperandWf
 
 `fused_emitX64Op` is the simulation of a fused ALU-and-branch, for every ALU op an
 operand-well-formed program can put in one, both widths, immediate and register operands,
-sources in `r0..r10`, any spill flags and any refund. The guest takes the two units in one step.
+sources in `r0..r10`, any spill flags and any signed outstanding debit. A completed span consumes two guest units.
 
 A writing op runs its ALU half first. The slot theorems of `X64OpSimAluAll` and
 `X64OpSimDivMacro` are about a program whose slot is that ALU op, so the half is read off the
@@ -1132,9 +1132,10 @@ theorem span_of_end {a : X64Arch} {base : Addr} {img : ByteArray} {ir : PackedIr
 
 /-- **`fusedCmpBranch` at the bytes `emitX64Op` emits for it, without a redirect.** With the
     ALU half's result `v`, the guest charges two units and branches on the comparison of `v`; the
-    host is at the bound target with the block's unconsumed debit returned, or at the end of the
-    slot's bytes with the debit still held. A dividing half that traps halts the guest after one
-    unit with the host at the first byte of its stub. -/
+    host reaches the bound target when taken and the end of the slot otherwise.
+    Both edges carry `n` outstanding from `n + 2` at entry. Neither refunds it.
+    A division trap consumes one guest unit and reaches its stub with `n + 1`
+    outstanding. -/
 theorem fused_emitX64Op (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
     {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat} {n : Int} {w0 w1 slow : Bool}
     {w32 isImm : Bool} {op : AluOp} {cond : JmpCond} {d : Fin 10} {src : Sbpf.Reg}
@@ -1263,6 +1264,94 @@ theorem fused_emitX64Op_redirect (a : X64Arch) (base : Addr) {b cb : CodeBuf}
       span_of_end (back := 0) (fin10_ne10 d) (guest_fused_cont hcu hpc hcold hop hv' hfund)
         hrel hstep he
   · exact Or.inr (fusedTraps_ir hcu hpc hcold hop h)
+
+/-- Both successors of a direct fused branch retain exactly the same signed
+    debit. The host meter does not change as the guest consumes two units.
+    This is an equality of register bits, so it also covers negative debits. -/
+theorem fused_meter {a : X64Arch} {base : Addr} {img : ByteArray} {ir : PackedIrProg}
+    {sys : SyscallHandler} {st : PackedIrState} {ms : X64Arch.MachineState} {n : Int} {next off : Nat}
+    (entry : X64Boundary ms.1 st (n + 2))
+    (span : SpanStep a (Quiet a.profile.feat) base img ir sys st ms 2 n next off) :
+    ∃ st' mt k, (∃ short, stepPackedIr ir sys st = .contSpan 1 st' short) ∧
+      st'.vm.pc = next ∧ st'.vm.cu = st.vm.cu - 2 ∧ StepN a.machine k ms mt ∧
+      X64At a.profile.feat base img off mt.1 ∧ X64Boundary mt.1 st' n ∧
+      mt.1.cpu.gpr.get x64Cu = ms.1.cpu.gpr.get x64Cu := by
+  obtain ⟨st', mt, k, guest, pc, cu, _, _, run, rel, atEnd, _⟩ := span
+  rcases guest with ⟨_, h⟩ | ⟨short, step, _⟩
+  · cases h
+  refine ⟨st', mt, k, ⟨short, step⟩, pc, cu, run, atEnd, rel, ?_⟩
+  rw [entry.2, rel.2, cu]
+  exact (cu_debit_steps st.vm.cu n 2).symm
+
+namespace BackEdge
+open X64Machine
+
+def slot : IrOpView := .fusedCmpBranch false true .and .eq 0 0 (-2) 1 0
+def prog : PackedIrProg := aluIr .v0 0 slot
+def start : CodeBuf := emitNop {}
+def tasks : EmitTasks := { (default : EmitTasks) with targets := mkFixedTargets 1, targetOffs := #[1] }
+def body : CodeBuf := (emitX64Op prog default ⟨tasks, start⟩ 0 slot 5 0 false false false none).cb
+def buf : CodeBuf := emitRet body
+def image : ByteArray := (finalizeX64CodeBuf buf #[1] 0).1
+def guest : PackedIrState := { vm := { (default : VmState) with regs := Array.replicate 11 0, pc := 0, cu := 6 } }
+def initial : X64Arch.MachineState :=
+  let s := loadImage image ByteArray.empty ByteArray.empty
+  ({ s with cpu := { s.cpu with rip := x64CodeBase.add 1, gpr := { s.cpu.gpr with rdi := 0, r15 := 1 } } }, 0)
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 1000000 in
+/-- A taken TEST/JE back edge in an emitted image. The guest has four
+    units left, the meter holds one, and the division-trap alternative
+    is impossible. Refunding the three outstanding units would give four. -/
+theorem taken_keeps_three :
+    X64Boundary initial.1 guest (3 + 2) ∧
+    ¬ FusedTraps .and X64Target.arch x64CodeBase buf #[1] 0 tasks prog defaultSyscallHandler guest initial 4 ∧
+    ∃ st' mt k, (∃ short, stepPackedIr prog defaultSyscallHandler guest = .contSpan 1 st' short) ∧
+      st'.vm.pc = 0 ∧ st'.vm.cu = 4 ∧ StepN X64Target.arch.machine k initial mt ∧
+      X64At X64Target.arch.profile.feat x64CodeBase image 1 mt.1 ∧
+      X64Boundary mt.1 st' 3 ∧ mt.1.cpu.gpr.get x64Cu = 1 ∧ ¬ X64Boundary mt.1 st' 0 := by
+  have rel : X64Boundary initial.1 guest (3 + 2) := by
+    refine ⟨⟨rfl, Nat.le_refl _, ?_⟩, rfl⟩
+    decide +kernel
+  have here : X64At X64Target.arch.profile.feat x64CodeBase image 1 initial.1 := by
+    refine ⟨rfl, fun i hi => ?_⟩
+    rw [show image.size = 11 by decide +kernel] at hi
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10)
+      with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
+  have wf : X64RelaxFixupsWf buf :=
+    ⟨by decide +kernel, fun i h => absurd h (Nat.not_lt_zero i), fun i h => absurd h (Nat.not_lt_zero _)⟩
+  have ext : X64Ext body buf := .of_pure (X64Proofs.isPrefix_emitRet body) rfl
+  have target : TargetOk buf #[1] 0 0 1 :=
+    ⟨by decide, ⟨by decide +kernel, fun i h => absurd h (Nat.not_lt_zero i)⟩,
+      fun _ _ => rfl, by decide +kernel⟩
+  have op : prog.getSlot guest.vm.pc = .fusedCmpBranch false true .and .eq 0 0 (-2) 1 0 := rfl
+  have value : fusedVal prog.version guest.vm false true .and 0 0 1 = some 0 := rfl
+  have noTrap : ¬ FusedTraps .and X64Target.arch x64CodeBase buf #[1] 0 tasks prog defaultSyscallHandler guest initial 4 := by
+    obtain ⟨_, step⟩ := guest_fused_cont (sys := defaultSyscallHandler) (by decide) (by decide +kernel) rfl op value (by decide)
+    rintro (⟨_, _, halt, _⟩ | ⟨_, _, halt, _⟩) <;> rw [step] at halt <;> cases halt
+  have res := fused_emitX64Op X64Target.arch x64CodeBase (n := 3) (b := start) (cb := buf)
+    (offs := #[1]) (ptid := 0) (tk := tasks) (plan := default) (paid := 5) (cuB := 0)
+    (w0 := false) (w1 := false) (slow := false) (d := 0) (ir := prog) (sys := defaultSyscallHandler)
+    (st := guest) (ms := initial) (w32 := false) (isImm := true) (op := .and) (cond := .eq)
+    (src := 0) (brOff := -2) (aluImm := 1) (cmpImm := 0)
+    rfl (fun h => nomatch h) (by decide) (by decide +kernel) rfl op (by decide) rel
+    ⟨fun _ h => absurd h List.not_mem_nil, CodeBufFixupsWf.empty.sorted⟩ wf (by decide +kernel)
+    (fun h => nomatch h) ext (fun h => absurd trivial h) target (by decide +kernel) here
+  obtain ⟨v, take, val, rfl, span⟩ := res.resolve_right noTrap
+  obtain rfl := Option.some.inj (val.symm.trans value)
+  have actual : SpanStep X64Target.arch (Quiet X64Target.arch.profile.feat) x64CodeBase image
+      prog defaultSyscallHandler guest initial 2 3 0 1 := span
+  obtain ⟨st', mt, k, step, pc, cu, run, atEnd, last, same⟩ := fused_meter rel actual
+  have four : st'.vm.cu = 4 := cu
+  have one : mt.1.cpu.gpr.get x64Cu = 1 := same
+  refine ⟨rel, noTrap, st', mt, k, step, pc, four, run, atEnd, last, one, fun h => ?_⟩
+  have bad := h.2
+  rw [one, four] at bad
+  exact absurd bad (by decide)
+
+#trjitt_verify_axioms taken_keeps_three
+end BackEdge
+#trjitt_verify_axioms fused_meter
 
 #trjitt_verify_axioms exact_dec
 #trjitt_verify_axioms fused_emit

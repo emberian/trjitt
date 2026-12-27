@@ -199,14 +199,7 @@ theorem side_of_no_reply {vm : VmState} {t : HostedState} (h : ObservedMem a sys
 theorem linked_calls (X : Setting arch a ir plan fast H) : MatchesHalt (linkedSim X) := by
   refine ⟨fun {_ _} h => side_of_no_reply (a := a) (sys := sys) h, ?_⟩
   intro st m code vm h hs
-  rcases linked_match X h with ⟨_, _, _, _, ht, _⟩ | ⟨ec, w, k, t, hh, hk, run, ho⟩
-  · rcases ht with ⟨ht, _⟩ | ⟨_, ht, _⟩ <;> rcases hs with hs | ⟨_, _, hs⟩ <;>
-      rw [ht] at hs <;> cases hs
-  · have eq : code = ec ∧ vm = w := by
-      rcases hh with hh | ⟨_, _, hh⟩ <;> rcases hs with hs | ⟨_, _, hs⟩ <;>
-        rw [hs] at hh <;> cases hh <;> exact ⟨rfl, rfl⟩
-    obtain ⟨rfl, rfl⟩ := eq
-    exact ⟨k, t, hk, run, ho.forget, fun e => (ho.2.2 e).imp_right fun c => c.now hs⟩
+  exact program_match_halt X (ways X) h.1 hs
 
 end
 

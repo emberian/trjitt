@@ -1,3 +1,4 @@
+import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.X64RoundTrip
 import Trjitt.Backend.SlotSimSpec
 import Trjitt.Backend.TargetAdequacy
@@ -10,7 +11,8 @@ relation is the ABI halt relation, carries every reference run that is not cut
 short by fuel to a native return with the same observations.
 
 The simulation's halt relation only has to deliver what the caller reads:
-exit code, meter, halt pc, and `r0` on success. Registers after a failed run
+exact meter, exact status except for a nonzero syscall abort, halt PC outside
+exhaustion, and `r0` on success. Registers after a failed run
 are not part of it, so a stub that reports out-of-compute without running the
 funded prefix of a pure block still fits. -/
 
@@ -23,9 +25,9 @@ open Trjitt.Backend.X64Emit Trjitt.Backend.X64Adequacy
 open Trjitt.EndToEnd
 
 /-- What the C caller reads after the native code returns, against a guest result.
-    On out-of-compute, the halt PC is unspecified (0 on the shared OOC exit); every other
-    exit code reports the exact interpreter halt PC, and every exit code reports exact exit
-    code, remaining CU, and `r0` on `ok`. -/
+    The meter is exact. A syscall abort permits any nonzero status and requires
+    the guest PC. Exhaustion requires status 1 and permits any PC. All other
+    exits require both exact fields. Only success constrains r0. -/
 structure Observed (abi : X64Abi) (code : ExitCode) (vm : VmState) (s : ZellicX86.State) : Prop where
   clean  : atCleanReturn abi s
   exit   : code ≠ .syscallAbort → readExitCode abi s = code.toUInt32
@@ -33,6 +35,55 @@ structure Observed (abi : X64Abi) (code : ExitCode) (vm : VmState) (s : ZellicX8
   cu     : readRemCu abi s = vm.cu
   haltPc : code ≠ .outOfCompute → readHaltPc abi s = vm.pc.toUInt64
   r0     : code = .ok → readRetR0 abi s = vm.getReg 0
+
+/-- The generic report characterizes all the x86-64 observation fields. -/
+theorem observed_iff {a : X64Abi} {code : ExitCode} {vm : VmState} {s : State} :
+    Observed a code vm s ↔ atCleanReturn a s ∧
+      HaltReport code vm (readExitCode a s) (readRemCu a s) (readHaltPc a s) (readRetR0 a s) := by
+  rw [haltReport_iff]
+  exact ⟨fun h => ⟨h.clean, h.exit, h.abort, h.cu, h.haltPc, h.r0⟩,
+    fun ⟨c, e, a, u, p, r⟩ => ⟨c, e, a, u, p, r⟩⟩
+
+namespace ReturnExample
+open X64Machine
+
+def abi : X64Abi :=
+  { codeBase := x64CodeBase, codeLen := 4096, ctx := x64CtxBase, stackBase := 0x300000,
+    stackDepth := 4088, retAddr := x64RetAddr, saved := ⟨0, 0, 0, 0, 0, 0⟩,
+    rodataPtr := 0, stackPtr := x64MemBase, heapPtr := 0, inputPtr := 0,
+    syscallTramp := 0, userData := 0 }
+
+def returned (status : UInt8) : State :=
+  let s := loadImage ByteArray.empty ⟨(Array.replicate 96 0).push status⟩ ByteArray.empty
+  { s with cpu := { s.cpu with rip := x64RetAddr, gpr := { s.cpu.gpr with rsp := 0x301000 } } }
+
+def guest (pc : Nat) : VmState := { (default : VmState) with pc, cu := 0 }
+
+set_option maxRecDepth 8192 in
+/-- Actual context reads allow a stale zero PC on exhaustion and a noncanonical
+    abort status. Swapping the two exceptions would admit neither example. -/
+theorem observed_examples :
+    Observed abi .outOfCompute (guest 17) (returned 1) ∧
+    readHaltPc abi (returned 1) ≠ (guest 17).pc.toUInt64 ∧
+    Observed abi .syscallAbort (guest 0) (returned 9) ∧
+    readExitCode abi (returned 9) ≠ ExitCode.syscallAbort.toUInt32 ∧
+    ¬ Observed abi .syscallAbort (guest 17) (returned 9) ∧
+    ¬ Observed abi .outOfCompute (guest 0) (returned 9) := by
+  have clean (c : UInt8) : atCleanReturn abi (returned c) := ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  have status : readExitCode abi (returned 9) = 9 := rfl
+  have pc : readHaltPc abi (returned 9) = 0 := rfl
+  refine ⟨⟨clean _, fun _ => rfl, (fun h => nomatch h), rfl, fun h => absurd rfl h, fun h => nomatch h⟩,
+    ?_, ⟨clean _, fun h => absurd rfl h, fun _ => ?_, rfl, fun _ => rfl, fun h => nomatch h⟩,
+    ?_, fun h => ?_, fun h => ?_⟩
+  · change (0 : UInt64) ≠ 17
+    decide
+  · rw [status]; decide
+  · rw [status]; decide
+  · exact absurd (pc.symm.trans (h.haltPc (by decide))) (by decide)
+  · exact absurd (status.symm.trans (h.exit (by decide))) (by decide)
+
+#trjitt_verify_axioms observed_examples
+end ReturnExample
 
 theorem Observed.of_haltRel {abi : X64Abi} {code : ExitCode} {vm : VmState} {s : ZellicX86.State}
     (h : HaltRel abi code vm s) : Observed abi code vm s := by

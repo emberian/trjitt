@@ -46,10 +46,14 @@ theorem oreach_of_exec {a : X64Arch} {ver : Version} {env : HostEnv} {sys : Sysc
   obtain ⟨k, t, hs, hp⟩ := X64Adequacy.X64Arch.of_execReach a h pos
   exact ⟨k, (t, g), X64Arch.stepN_oracle_of_machine a H g hs, hp, rfl⟩
 
-/-- The code at image offset `T` translates load addresses. The pure-ISA
-    specialization requires an eager map. The general path may invoke the
-    `FAULT_LOAD_AV` callback when `TRJITT_EXT_REGION_LAZY_READ` is set, preserving all 16 `xmm` low
-    qwords and refreshing the window tables. -/
+/-- The leading probe can return directly on any covering physical row. -/
+def FastLoadHit (L : HostLayout) (addr : UInt64) (width : Nat) : Prop :=
+  ∃ i, i < L.count ∧ (L.ext i).vmAddr.toNat ≤ addr.toNat ∧
+    addr.toNat - (L.ext i).vmAddr.toNat + width ≤ (L.ext i).len.toNat
+
+/-- `hit` is the eager specialization. For a lazy miss past the leading probe,
+    `resolve` records one FAULT_LOAD_AV callback even below zero,
+    with a retry only on success. All paths preserve the low halves of all sixteen XMM registers. -/
 structure LoadsAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
     {tables : HostLayout → GuestMem → Prop}
     (H : HostCallContract ver a.profile env sys tables) (cfg : AgaveConfig) (img : ByteArray) (T : Nat) :
@@ -74,7 +78,12 @@ structure LoadsAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHa
       s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = addr.toBitVec →
       CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
       GuestMapped ver a.profile.feat env HL m s tables → HL.Servable a.profile.feat env m s →
-      Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
+      HelperRun a H s False (FastLoadHit HL addr width) (LoadNeedsHost HL m addr width)
+        (fun u => LoadFaultEntry ver a.profile.feat env HL m addr width (s.cpu.gpr.get r15) u tables)
+        (fun r => r.cpu.rip = Addr.add env.code.base (T + (extFastBytes false).length) ∧ r.cpu.gpr = s.cpu.gpr ∧
+          TablesHold ver cfg env top r.proc.mm.mem ∧
+          ∃ J, GuestMapped ver a.profile.feat env J m r tables ∧ J.LoadHit m addr width)
+        (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
         (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
         HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
         GuestMapped ver a.profile.feat env HL' m s' tables ∧
@@ -86,6 +95,50 @@ section LoadResults
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {tables : HostLayout → GuestMem → Prop} {H : HostCallContract ver a.profile env sys tables}
   {cfg : AgaveConfig} {img : ByteArray} {T : Nat}
+
+/-- At the compiled label the fast lookup can win before the lazy search.
+    A lazy miss invokes the host even when the block has prepaid its suffix. -/
+theorem LoadsAt.miss (h : LoadsAt a H cfg img T)
+    {HL : HostLayout} {m : GuestMem} {s : State} {hi top width : Nat} {addr : UInt64}
+    (room : 232 ≤ hi) (E : Entry a.profile.feat env s hi width)
+    (C : CallbackReady a.profile.feat env hi top s)
+    (rip : s.cpu.rip = Addr.add env.code.base T) (ax : s.cpu.gpr.get rax = addr.toBitVec)
+    (code : CodeBuf.LoadedX64 a.profile.feat s env.code.base img)
+    (hm : GuestMapped ver a.profile.feat env HL m s tables) (sv : HL.Servable a.profile.feat env m s)
+    (fast : ¬ FastLoadHit HL addr width) (need : LoadNeedsHost HL m addr width) :
+    ExecReach a.profile s
+      (OneFault a H (fun u => LoadFaultEntry ver a.profile.feat env HL m addr width (s.cpu.gpr.get r15) u tables)
+        (fun r => r.cpu.rip = Addr.add env.code.base (T + (extFastBytes false).length) ∧ r.cpu.gpr = s.cpu.gpr ∧
+          TablesHold ver cfg env top r.proc.mm.mem ∧
+          ∃ J, GuestMapped ver a.profile.feat env J m r tables ∧ J.LoadHit m addr width)
+        (fun t => ∃ res, Returned a.profile.feat env hi top s res t)) := by
+  have run := h.resolve HL m s hi top width addr room E C rip ax code hm sv
+  refine (run.single fast need id).mono ?_
+  rintro u ⟨req, atCall, call⟩
+  refine ⟨req, atCall, fun g => ?_⟩
+  obtain ⟨t, step, tail⟩ := call g
+  refine ⟨t, step, ?_⟩
+  rcases tail with ⟨ok, served⟩ | ⟨err, failed⟩
+  · exact .inl ⟨ok, served.mono fun _ h => ⟨h.1, h.2.mono fun _ ⟨_, res, ret, _⟩ => ⟨res, ret⟩⟩⟩
+  · exact .inr ⟨err, failed.mono fun _ ⟨zero, _, res, ret, _⟩ => ⟨zero, res, ret⟩⟩
+
+open X64HostOracle.LazyWitness in
+/-- The checked deferred byte has no fast escape. A length update makes
+    the same address a fast hit and rules out another host request. -/
+theorem lazy_miss_example :
+    let L := byteLayout
+    let J := L.openRow (fun _ => 1) 0
+    ¬ FastLoadHit L 0x400001000 1 ∧ LoadNeedsHost L byteMem 0x400001000 1 ∧
+    FastLoadHit J 0x400001000 1 ∧ ¬ LoadNeedsHost J byteMem 0x400001000 1 := by
+  obtain ⟨T, ok, cand, shut, flat⟩ := byte_ready
+  obtain ⟨need, _, _, _, _, hit, _⟩ := openLazyEntry_loadHit T ok (by decide) flat cand shut
+  refine ⟨?_, need, ⟨0, by decide, by decide, by decide⟩, not_loadNeedsHost_of_loadHit hit⟩
+  rintro ⟨i, hi, _, fits⟩
+  obtain rfl : i = 0 := Nat.lt_one_iff.mp hi
+  exact absurd fits (by decide)
+
+#trjitt_verify_axioms LoadsAt.miss
+#trjitt_verify_axioms lazy_miss_example
 
 /-- Bulk probes only need the returned window, and can fall back on a miss. -/
 theorem LoadsAt.run (h : LoadsAt a H cfg img T) :
@@ -102,7 +155,7 @@ theorem LoadsAt.run (h : LoadsAt a H cfg img T) :
         (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
         (LoadOut HL' m addr width res ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
   intro HL m s hi top width addr room E C rip ax code hm sv
-  refine X64Arch.OReach.mono (h.resolve HL m s hi top width addr room E C rip ax code hm sv) ?_
+  refine X64Arch.OReach.mono (h.resolve HL m s hi top width addr room E C rip ax code hm sv).reach ?_
   rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
   exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, .inl out.1⟩
 
@@ -122,7 +175,7 @@ theorem LoadsAt.translated (h : LoadsAt a H cfg img T) :
         (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
         LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables) := by
   intro HL m s hi top w addr room E C rip ax code hm sv
-  refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv) ?_
+  refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv).reach ?_
   rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
   exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out.2 w rfl⟩
 
@@ -144,7 +197,7 @@ theorem LoadsAt.scalar (h : LoadsAt a H cfg img T) :
         (LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables ∨
           (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0))) := by
   intro HL m s hi top w addr room E C rip ax code hm sv
-  refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv) ?_
+  refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv).reach ?_
   rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
   exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, .inl (out.2 w rfl)⟩
 

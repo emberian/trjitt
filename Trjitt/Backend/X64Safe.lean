@@ -44,48 +44,7 @@ open Trjitt.Tactics.FrameSpec Trjitt.Backend.X64BlockRun Trjitt.Backend.X64Progr
 open Trjitt.Backend.X64HostOracle (HostSide)
 
 section
-variable {ir : PackedIrProg} {sys : SyscallHandler} {M : HostMachine HostedState}
-
-/-- A prefix of the paired execution. Each guest step is an actual
-    continuation, paired with its segment of host steps. -/
-inductive RunPrefix (M : HostMachine HostedState) (ir : PackedIrProg) (sys : SyscallHandler)
-    (start : VmState) (initial : HostedState) : PackedIrState → HostedState → Prop where
-  | startAt : RunPrefix M ir sys start initial { vm := start } initial
-  | step {st m st' t k} : RunPrefix M ir sys start initial st m →
-      (stepPackedIr ir sys st = .cont st' ∨ ∃ d short, stepPackedIr ir sys st = .contSpan d st' short) →
-      StepN M k m t → RunPrefix M ir sys start initial st' t
-
-/-- The last guest step issued the exhausting call. The host takes a
-    positive number of steps from the matched state to this return. -/
-def CallTrace (M : HostMachine HostedState) (ir : PackedIrProg) (sys : SyscallHandler)
-    (start : VmState) (m t : HostedState) (vm : VmState) : Prop :=
-  ∃ st u k, RunPrefix M ir sys start m st u ∧ 1 ≤ k ∧ StepN M k u t ∧ ExhaustingCall ir sys st vm
-
-/-- Retain the paired prefix as the simulation advances. -/
-private def recording (S : PackedSegmentSimSpec M packedSemantics ir sys)
-    (every : ∀ pc, S.endsUnit pc = true) (calls : MatchesHalt S)
-    (start : VmState) (initial : HostedState) : PackedSegmentSimSpec M packedSemantics ir sys where
-  endsUnit := fun _ => true
-  entryRel := fun st m => S.entryRel st m ∧ RunPrefix M ir sys start initial st m
-  haltRel := fun code vm t => S.haltRel code vm t ∧ (code = .outOfCompute →
-    t.2 = .of vm ∨ CallTrace M ir sys start initial t vm)
-  step_valid := S.step_valid
-  unit_cont := fun st0 m st st' h hv path _ hs => by
-    have hs : stepPackedIr ir sys st0 = .cont st' := path_refl path ▸ hs
-    obtain ⟨k, t, run, rel⟩ := S.unit_cont _ _ _ _ h.1 hv (.refl _) (every _) hs
-    exact ⟨k, t, run, rel, .step h.2 (.inl hs) run⟩
-  unit_span := fun st0 m st st' d short h hv path hs => by
-    have hs : stepPackedIr ir sys st0 = .contSpan d st' short := path_refl path ▸ hs
-    obtain ⟨k, t, run, rel⟩ := S.unit_span _ _ _ _ _ _ h.1 hv (.refl _) hs
-    exact ⟨k, t, run, rel, .step h.2 (.inr ⟨d, short, hs⟩) run⟩
-  unit_halt := fun st0 m st code vm h _ path hs => by
-    have hs : stepPackedIr ir sys st0 = .halt code vm := path_refl path ▸ hs
-    obtain ⟨k, t, hk, run, rel, obs⟩ := calls.step h.1 (.now hs)
-    exact ⟨k, t, hk, run, rel, fun e => (obs e).imp_right fun call => ⟨_, _, k, h.2, hk, run, call⟩⟩
-  unit_haltSpan := fun st0 m st d code vm short h _ path hs => by
-    have hs : stepPackedIr ir sys st0 = .haltSpan d code vm short := path_refl path ▸ hs
-    obtain ⟨k, t, hk, run, rel, obs⟩ := calls.step h.1 (.span d short hs)
-    exact ⟨k, t, hk, run, rel, fun e => (obs e).imp_right fun call => ⟨_, _, k, h.2, hk, run, call⟩⟩
+variable {ir : PackedIrProg} {sys : SyscallHandler}
 
 /-- A run of the image with an exhaustion observation about this run. -/
 theorem SafeImage.run {art : CompiledArtifact} (A : SafeImage ir art) (s : Site)
@@ -97,22 +56,7 @@ theorem SafeImage.run {art : CompiledArtifact} (A : SafeImage ir art) (s : Site)
       (code = .outOfCompute → t.2 = .of vm ∨ CallTrace host.machine ir sys start m t vm)) ∨
       (code = .outOfCompute ∧ ¬ vm.cu ≤ 0) :=
   packedSegmentSim_whole_run (recording (A.sim s host hsys) (A.units s host hsys)
-    (A.calls s host hsys) start m) fuel start m ⟨entry, .startAt⟩ hrun
-
-/-- The meter guard runs before dispatch, even for a handler that can
-    itself report exhaustion. -/
-theorem no_call_ooc (ir : PackedIrProg) (sys : SyscallHandler) (M : HostMachine HostedState)
-    (v : VmState) (m t : HostedState) (vm : VmState) :
-    ¬ CallTrace M ir sys { v with cu := 0 } m t vm := by
-  rintro ⟨st, u, _, p, _, _, call⟩
-  have stay : ∀ {q x}, RunPrefix M ir sys { v with cu := 0 } m q x → q.vm.cu = 0 := by
-    intro q x h
-    induction h with
-    | startAt => rfl
-    | @step q _ _ _ _ _ cont _ ih =>
-      have halt := stepPackedIr_cu_le_zero ir sys q (by rw [ih]; decide)
-      rcases cont with h | ⟨_, _, h⟩ <;> rw [h] at halt <;> cases halt
-  exact call.1 (by rw [stay p]; decide)
+    (A.calls s host hsys).step start m) fuel start m ⟨entry, .startAt⟩ hrun
 
 /-- With the 100-unit handler installed and zero units at entry the only
     possible observation is agreement of both return fields. -/
@@ -134,10 +78,55 @@ theorem charge_exhausts_at_slot :
     ExhaustingCall prog X64ProgramWitness.charge guest { guest.vm with cu := 0 } :=
   ⟨by decide, by decide, rfl, 7, { guest.vm with pc := 1, cu := 0 }, rfl, rfl, rfl⟩
 
+end
+
+namespace DryRun
+open Trjitt.Backend.X64DriverTotal.Covered (ir plan)
+open Trjitt.Backend.X64ProgramWitness (charge charge_register charge_wf)
+open X64HostOracle X64EntryLive X64WholeSim X64OpSimCall
+
+/-- A real C call with nonempty return data, on the small compiled MOV/ADD
+    program. Installing a handler that can exhaust the budget does not let
+    the host discard these bytes when the entry meter is empty. -/
+def start : VmState where
+  regs := #[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x200000000 + ir.cfg.stackFrameSize.toUInt64]
+  pc := ir.entryPc
+  cu := 0
+  frames := #[]
+  mem := canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize)
+  returnData := ⟨#[42]⟩
+  returnProgramId := ⟨Array.replicate 32 7⟩
+
+set_option maxRecDepth 8192 in
+theorem charged_entry_keeps_side (arch : X64Arch) :
+    let a := callAbi ir.cfg.maxCallDepth
+    let H := registerHost ir.version arch.profile (oracleEnv a) charge_register
+    let m : X64Arch.HostedState := ((abiEntry a (compileX64 ir plan).code 0 start, 0), .of start)
+    (∃ hash v w, charge hash v = .halt .outOfCompute w) ∧
+      (∀ t, ¬ CallTrace (arch.oracleMachine H) ir charge start m t start) ∧
+      ∃ k t, 1 ≤ k ∧ StepN (arch.oracleMachine H) k m t ∧
+        Observed a .outOfCompute start t.1.1 ∧ t.2 = .of start := by
+  intro a H m
+  have cov := X64ProgramWitness.Small.covered
+  have entry : EntryState ir start := ⟨by unfold RegsWf start; simp, rfl, rfl⟩
+  have units : UnitsOk start := ⟨by decide, by decide⟩
+  have stack := stackOk_canonical (ver := ir.version) (cfg := ir.cfg) (vm := start)
+    cov.wf.noGaps cov.wf.callDepth_pos cov.wf.frameSize_lt (by decide +kernel) rfl rfl
+  have call := callAbi_call (prof := arch.profile) (cfg := ir.cfg) (ver := ir.version)
+    (vm := start) (S := ir.cfg.maxCallDepth * ir.cfg.stackFrameSize)
+    cov.wf.callDepth_lt (by decide +kernel) rfl X64ProgramWitness.Small.image_small
+  have X : Setting arch a ir plan (fastOf ir) H :=
+    ⟨cov, registerHost_serves _ _ _ charge_register, charge_wf, call.wf, call.room,
+      call.pre.env.imgFits, (fun h => nomatch h), charge_wf.units⟩
+  exact ⟨⟨7, start, start, rfl⟩, fun t => no_call_ooc ir charge _ start m t start,
+    program_run_mem_zero X (ways X) (m := m) entry units (fun _ => stack) rfl call rfl⟩
+
+#trjitt_verify_axioms charged_entry_keeps_side
+end DryRun
+
 #trjitt_verify_axioms charge_exhausts_at_slot
 #trjitt_verify_axioms SafeImage.run
 #trjitt_verify_axioms no_call_ooc
 #trjitt_verify_axioms no_call_ooc_keeps_side
-end
 
 end Trjitt.Backend.X64Safe

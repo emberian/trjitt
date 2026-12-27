@@ -11,7 +11,8 @@ alone whether the account may have the new length: it is writable, and it reache
 passed the check passes it again (`canGrowExtB_tableB`), and so serves the guest after the change (`canGrowExtB_layout_valid`).
 
 Solana leaves `maxPermittedDataIncrease` bytes free behind each account. The bound is on the length at the start of the instruction, so it is not a
-condition on one step: `canGrowExtB_upto` and `canGrowExtB_growExt` reduce every later change to one check of the longest length allowed.
+condition on one step: one check of the cap covers positive lengths from the current size to that cap
+(`canGrowExtB_upto`). Shrinking can strand part of an entry beyond the new end, as in `GrowWitness.refuses`.
 
 The bytes that a growth adds are a parameter (`tail`). The semantics of the guest has no growth by a plain store, so these theorems are about a host that
 changes the length in a callback.
@@ -318,8 +319,8 @@ theorem canGrowExtB_growExt (c : Nat) : canGrowExtB (S.growExt i n) (L.growExt S
   simp only [Shape.growExt_size, (Shape.growExt_place _).1, (Shape.growExt_place _).2, (HostLayout.growExt_place _).1,
     show (L.growExt S i n).home = L.home from rfl, show (L.growExt S i n).count = L.count from rfl, show (S.growExt i n).flat = S.flat from rfl]
 
-/-- **If an account may have `cap` bytes, it may have any length from the present one up to `cap`.** With `cap` the length at the start of the
-    instruction and `maxPermittedDataIncrease`, one check answers for every growth of the instruction (`canGrowExtB_growExt`). -/
+/-- A successful cap check covers every positive length between the present size
+    and the cap, inclusive. This implication gives no permission to shrink an account. -/
 theorem canGrowExtB_upto {cap : Nat} (h : tableB S L = true) (hc : canGrowExtB S L i cap = true) (h0 : 0 < n) (hs : (S.ext[i]!).size ≤ n)
     (hn : n ≤ cap) : canGrowExtB S L i n = true := by
   have c := canGrowExtB_iff.mp hc

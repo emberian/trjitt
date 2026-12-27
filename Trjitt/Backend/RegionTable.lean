@@ -32,7 +32,8 @@ def Has (g : MemRegion) (b : Nat) : Prop := g.vaddr.toNat ≤ b ∧ b < g.vaddr.
 /-- An owner whose bytes an entry may show. -/
 def Shown (m : GuestMem) (o : Owner) : Prop := o.Valid m ∧ o ≠ .table ∧ o ≠ .flat .rodata
 
-/-- **No two regions share an address.** -/
+/-- A byte has at most one table-visible owner. Both `Shown` premises exclude
+    rodata and the table itself. Entries for the same owner can overlap. -/
 theorem Regions.unique {m : GuestMem} (R : Regions m) {o o' : Owner} (h : Shown m o) (h' : Shown m o') {b : Nat}
     (hb : Has (regionOf m o) b) (hb' : Has (regionOf m o') b) : o = o' := by
   unfold Has at hb hb'

@@ -28,7 +28,9 @@ def AnswersMem (sys : SyscallHandler) (cfg : AgaveConfig) : Prop :=
 /-- The handler answers them as the built-in one does for a guest without stack-frame gaps. -/
 def BuiltinMem (sys : SyscallHandler) : Prop := ∃ cfg : AgaveConfig, cfg.enableStackFrameGaps = false ∧ AnswersMem sys cfg
 
-/-- The built-in handler is one. -/
+/-- Reflexivity of `AnswersMem` for the chosen configuration. The separate `BuiltinMem`
+    condition requires disabled stack-frame gaps. See `copy_answer`, `fill_answer` and
+    `compare_answer` for conditions ensuring a successful call. -/
 theorem builtin_answers (c : SyscallCfg) : AnswersMem (solanaBuiltinSyscallHandler c) c.vm := ⟨c, rfl, fun _ _ _ _ h => h⟩
 
 /-- What a compare of `n` bytes gives. -/

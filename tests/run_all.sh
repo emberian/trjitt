@@ -251,6 +251,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l X64FundedUdiv128   # no ar
 only "$oleans" "$nooleans" l KindForwardSelection
 only "$oleans" "$nooleans" l MultiTargetCompiler
 only "$oleans" "$nooleans" add X64WriteRows "" "${LEANC[@]}" tests/X64WriteRows.lean
+only "$oleans" "$nooleans" l KindCalledCut
 rv64='command -v "${QEMU_RISCV64:-qemu-riscv64-static}" > /dev/null && command -v "${CLANG:-clang-19}" > /dev/null && command -v ld.lld > /dev/null'
 only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $nooleans" add rv64_multitarget "" python3 tests/rv64_multitarget.py
 

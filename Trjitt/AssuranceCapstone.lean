@@ -369,7 +369,7 @@ private theorem checkedChunkStep (hcr : t.sys.crypto.Sized) {M : SpotAccountMap}
     unfold merged
     split
     · rename_i ha
-      have e := g2 _ (h.turn _ g1.mem.layout) a ha (B a).lam
+      have e := g2.data _ (h.turn _ g1.mem.layout) a ha (B a).lam
       obtain ⟨k1, k2, k3⟩ := h.data u.mem a
       revert e k1 k2 k3
       generalize op.leave u.mem B a = r

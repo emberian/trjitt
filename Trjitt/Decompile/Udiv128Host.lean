@@ -130,6 +130,80 @@ theorem Pre.gapped (hg : p.cfg.enableStackFrameGaps = true) (hf : p.cfg.stackFra
     · exact .inl h
     · right; left; omega
 
+namespace DivisionExample
+
+/-- A funded call frame with 32 writable output bytes in the caller,
+a frame for divmod and room for its nested helper. -/
+def input (f : Nat) (num den : UInt64) : VmState := {
+  pc := f, regs := #[0,0x200000000,num,0,den,0,0,0,0,0,0x200002000]
+  frames := #[⟨0,0,0,0,0x200001000,0⟩], cu := 1000000
+  mem := { (default : GuestMem) with stack := ⟨0x200000000, zeroByteArray 12288, true⟩ } }
+
+theorem ready (hg : p.cfg.enableStackFrameGaps = false) (hb : (bump p).toNat = 4096)
+    (hr : 2 < p.cfg.maxCallDepth) (f : Nat) (a b : UInt64) :
+    let st := input f a b
+    Pre (vm p sys) 1 32 st ((regs st).get 10) ((regs st).get 1) st.mem := by
+  intro st
+  have size : st.mem.stack.data.size = 12288 := by
+    change (input f a b).mem.stack.data.size = 12288
+    simp only [input]
+    exact zeroByteArray_size 12288
+  refine Pre.contiguous hg rfl ?_ ?_ ?_ hr (.inr ?_)
+  · rw [size]; exact (by decide : 0x200000000 + 12288 < (2 : Nat) ^ 64)
+  · exact (by decide : (0x200000000 : Nat) + 4096 ≤ 0x200002000)
+  · rw [size, hb]; exact (by decide : (0x200002000 : Nat) + 1 * 4096 ≤ 0x200000000 + 12288)
+  · exact ⟨Nat.le_refl _, by exact (by decide : (0x200000000 : Nat) + 32 + 4096 ≤ 0x200002000)⟩
+
+/-- Every listed memory divmod on this stack configuration has real
+funded instances. For 7 / 3 the quotient and remainder are 2 and 1.
+With the extra zero certificate, 7 / 0 traps and 0 / 0 returns 1 and 0. -/
+theorem scanOf_sound_nonvacuous {f : Nat} {s : Spec} (hit : (f, s) ∈ scan p)
+    (kind : s.kind = .divmod) (mem : s.regs = false) (depth : s.depth = 1) (small : s.bound ≤ 1000000)
+    (hg : p.cfg.enableStackFrameGaps = false) (hb : (bump p).toNat = 4096)
+    (hr : 2 < p.cfg.maxCallDepth) :
+    let good := input f 7 3
+    let bad := input f 7 0
+    let both := input f 0 0
+    (∃ t, Reaches p sys good (s.steps (regs good)) t ∧ Returned good t ∧
+      Post (vm p sys) s [2,0,1,0] (regs good) good.mem (regs t) t.mem) ∧
+    (certZero p (scan p) f s = true →
+      (∃ n t, n ≤ s.bound ∧ ∀ fuel, runFuel p sys (fuel + n) bad = .halt .divByZeroOrOverflow t) ∧
+      ∃ n t, n ≤ s.bound ∧ Reaches p sys both n t ∧ Returned both t ∧
+        Post (vm p sys) s [1,0,0,0] (regs both) both.mem (regs t) t.mem) := by
+  intro good bad both
+  have pre (a b : UInt64) : Pre (vm p sys) s.depth s.len (input f a b)
+      ((regs (input f a b)).get 10) ((regs (input f a b)).get 1) (input f a b).mem := by
+    rw [depth, show s.len = 32 by unfold Spec.len; rw [kind, mem]; rfl]
+    exact ready hg hb hr f a b
+  have pay (a b : UInt64) : Budget (input f a b) s.bound := by
+    change (s.bound : Int) ≤ 1000000
+    omega
+  have nz : s.ok (regs good) := by
+    intro _
+    unfold Spec.arg
+    rw [mem]
+    exact (by decide : nat2 3 0 ≠ 0)
+  have words : s.words (regs good) = [2,0,1,0] := by
+    unfold Spec.words Spec.arg
+    rw [kind, mem]
+    change Kind.words .divmod 7 0 3 0 = _
+    decide +kernel
+  obtain ⟨t, _, run, ret, _, _, _, post⟩ := Certified.of (scan_sound (vm p sys) _ _ hit)
+    good rfl (Nat.le_refl 1) rfl (pre 7 3) nz (pay 7 3)
+  rw [words] at post
+  refine ⟨⟨t, run, ret, post⟩, fun checked => ?_⟩
+  have zero := CertifiedZero.of (certZero_sound (scan_sound (vm p sys)) checked)
+  have z (a : UInt64) : bot2 s (regs (input f a 0)) = 0 := by
+    unfold bot2 Spec.arg; rw [mem]; rfl
+  obtain ⟨n, t, hn, reach, returned, _, finish⟩ :=
+    (zero both rfl (Nat.le_refl 1) rfl (pre 0 0) (pay 0 0) (z 0)).1 (by unfold top2 Spec.arg; rw [mem]; rfl)
+  exact ⟨(zero bad rfl (Nat.le_refl 1) rfl (pre 7 0) (pay 7 0) (z 7)).2
+    (by unfold top2 Spec.arg; rw [mem]; exact (by decide : nat2 7 0 ≠ 0)), n, t, hn, reach, returned, finish⟩
+
+end DivisionExample
+
+#trjitt_verify_axioms DivisionExample.scanOf_sound_nonvacuous
+
 /-! ## The shifts are shifts -/
 
 /-- What `Kind.words` says of a shift by less than 128, as arithmetic. -/

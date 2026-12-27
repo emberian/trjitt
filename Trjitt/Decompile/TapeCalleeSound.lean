@@ -5,8 +5,9 @@ import Trjitt.Decompile.TapeCalleeCount
 /-!
 # What the copy of a callee is worth
 
-`callee_sound`: a run of the copy that ends well has come back to its caller, and the re-run ends too, with the results the copy left
-and as many instructions as it counted.
+`callee_sound` recovers the exact instruction count from the stack counter.
+Replay succeeds exactly up to the replay limit. Agreement with the copy is
+restricted to registers certified by `gives`, including r0 when it is live.
 -/
 
 namespace Trjitt.Decompile.TapeCode
@@ -59,7 +60,8 @@ theorem follow_sound {nodes : Array Node} : ∀ {l : List ASt} {js : List Nat}, 
     · exact ⟨j, h.1.1, h.1.2⟩
     · exact follow_sound h.2 b hb
 
-/-- How the copy comes back: `s'` stands at the callee's own exit, with the state `r'` that the re-run ends in after `k'` instructions. -/
+/-- What holds of the machine `s'` at the callee's own exit, against a re-run state `r'` and a count `k'`. These are invariants only:
+that the re-run reaches `r'` after `k'` instructions is `list_sound`, and `ReplayResult` in `callee_sound`. -/
 structure Back (X : Site) (iv : Array UInt64) (s0 : VmState) (k' : Nat) (r' : RSt) (s' : VmState) : Prop where
   sane : Sane s'
   frames : s'.frames = s0.frames
@@ -340,6 +342,52 @@ theorem small_reg {d : Reg} (h : d.toNat < 10) : d = 0 ∨ d = 1 ∨ d = 2 ∨ d
 def begun (c : CallSpec) (rv : Array UInt64) : RSt :=
   { pc := c.entry, regs := #[0, rv.getD 0 0, rv.getD 1 0, rv.getD 2 0, rv.getD 3 0, rv.getD 4 0, 0, 0, 0, 0, c.r10], frames := #[], own := {}, out := Array.replicate c.outs.size none }
 
+/-- A run that reached its exit at count endCount cannot have
+reached it on a smaller allowance. -/
+private theorem too_short {P : Prog} {c : CallSpec} {endCount : Nat} {t : RSt} :
+    ∀ (fuel budget k : Nat) (r : RSt), rrun P c iv budget k r = some (endCount, t) →
+      k + fuel < endCount → rrun P c iv fuel k r = none := by
+  intro fuel
+  induction fuel with
+  | zero => intros; rfl
+  | succ fuel ih =>
+    rintro (_ | budget) k r run lt
+    · cases run
+    rw [rrun] at run ⊢
+    cases e : rstep P c iv r with
+    | none => rfl
+    | some next =>
+      rw [e] at run
+      cases next with
+      | inl r' => exact ih budget (k + 1) r' run (by omega)
+      | inr t' => cases run; omega
+
+/-- The counter in the copy is the admission check for bounded replay.
+The returned register suffix uses precisely the live registers of the copy. -/
+structure ReplayResult (X : Site) (nodes : Array Node) (rv iv : Array UInt64)
+    (k : Nat) (r : RSt) (s : VmState) : Prop where
+  count : (readM (stk s) (rel X.cnt) .b8).toNat = k
+  exactFuel : ∀ fuel, rrun X.P X.c iv fuel 0 (begun X.c rv) =
+    if k ≤ fuel then some (k, r) else none
+  result : replay X.P X.c rv iv = if k ≤ replayLimit then
+    some (k, r.reg 0, (r.out.map fun v => v.getD 0) ++ (X.c.rets.map r.reg).toArray) else none
+  live : ∀ q : Reg, q.toNat < 10 → gives X nodes q = true → r.reg q = s.getReg q
+
+theorem ReplayResult.admitted {nodes : Array Node} {rv : Array UInt64}
+    (h : ReplayResult X nodes rv iv k r s) :
+    (replay X.P X.c rv iv).isSome = true ↔ (readM (stk s) (rel X.cnt) .b8).toNat ≤ replayLimit := by
+  rw [h.count, h.result]
+  by_cases hk : k ≤ replayLimit <;> simp [hk]
+
+theorem ReplayResult.live_result {nodes : Array Node} {rv : Array UInt64}
+    (h : ReplayResult X nodes rv iv k r s) (limit : (readM (stk s) (rel X.cnt) .b8).toNat ≤ replayLimit)
+    (zero : gives X nodes 0 = true) (rets : ∀ q ∈ X.c.rets, q.toNat < 10 ∧ gives X nodes q = true) :
+    replay X.P X.c rv iv = some (k, s.getReg 0, (r.out.map fun v => v.getD 0) ++ (X.c.rets.map s.getReg).toArray) := by
+  have ret : X.c.rets.map r.reg = X.c.rets.map s.getReg :=
+    List.map_congr_left fun q hq => h.live q (rets q hq).1 (rets q hq).2
+  rw [h.count] at limit
+  rw [h.result, ite_eq_left limit, ret, h.live 0 (by decide) zero]
+
 /-- **A copy that comes back is the callee.** `s0`: the machine has just entered it, with the values `rv` in the registers `r1 .. r5` as
 the notes say, the cells `iv` in the stack, and 1 in the counter. -/
 theorem callee_sound {sys : SyscallHandler} {args : List AV} {cpc : Nat} {nodes : Array Node} (hok : calleeOk X args cpc nodes = true) {rv : Array UInt64}
@@ -347,8 +395,8 @@ theorem callee_sound {sys : SyscallHandler} {args : List AV} {cpc : Nat} {nodes 
     (hins : ∀ i, i < X.c.ins.size → readM (stk s0) (rel (inCells X.c)[i]!.1.toNat) (inCells X.c)[i]!.2 = iv.getD i 0) (hcnt : readM (stk s0) (rel X.cnt) .b8 = 1)
     (hD : X.mapped = true → DataAt X.P X.Q.cfg s0.mem)
     {n : Nat} {sF : VmState} (he : Ends X.Q sys n s0 sF) :
-    ∃ m k' r' s', m < n ∧ Back X iv s0 k' r' s' ∧ Ends X.Q sys m (returned s' s0.frames.back!) sF ∧ (k' ≤ replayLimit → replay X.P X.c rv iv = some (k', r'.reg 0, (r'.out.map fun v => v.getD 0) ++ (X.c.rets.map r'.reg).toArray)) ∧
-      (∀ q : Reg, q.toNat < 10 → gives X nodes q = true → r'.reg q = s'.getReg q) := by
+    ∃ m k' r' s', m < n ∧ Back X iv s0 k' r' s' ∧ Ends X.Q sys m (returned s' s0.frames.back!) sF ∧
+      ReplayResult X nodes rv iv k' r' s' := by
   simp only [calleeOk, Bool.and_eq_true, decide_eq_true_eq] at hok
   obtain ⟨⟨⟨o1, o2, o3⟩, o4⟩, o5⟩ := hok
   have hX := Site.ok_placed o1
@@ -380,11 +428,84 @@ theorem callee_sound {sys : SyscallHandler} {args : List AV} {cpc : Nat} {nodes 
       room := by have := s0.cu.toInt_lt; simpa using this
       rest := rfl }
   obtain ⟨m, k', r', s', w1, w2, w3, w4, w5, w6⟩ := list_sound (sys := sys) hX h0 hs.base hD (fun nd hnd => o5 nd hnd) n nodes[0]! 0 (begun X.c rv) s0 sF (by rw [getElem!_pos nodes 0 o3]; exact Array.getElem_mem o3) (start.le o4) he
-  refine ⟨m, k', r', s', w1, w2, by rw [← w2.frames]; exact w3, fun hk => ?_, w6⟩
-  have : replay X.P X.c rv iv = (rrun X.P X.c iv replayLimit 0 (begun X.c rv)).map fun (k, s) => (k, s.regs[0]!, (s.out.map fun v => v.getD 0) ++ (X.c.rets.map s.reg).toArray) := rfl
-  rw [this, w5 replayLimit (by omega)]
-  rfl
+  have run : ∀ fuel, rrun X.P X.c iv fuel 0 (begun X.c rv) =
+      if k' ≤ fuel then some (k', r') else none := by
+    intro fuel
+    split
+    · exact w5 fuel (by omega)
+    · exact too_short fuel k' 0 _ (w5 k' (by omega)) (by omega)
+  refine ⟨m, k', r', s', w1, w2, by rw [← w2.frames]; exact w3, ?_, run, ?_, w6⟩
+  · rw [w2.cnt]
+    exact UInt64.toNat_ofNat_of_lt' (by have := w2.small; unfold UInt64.size; omega)
+  · have eq : replay X.P X.c rv iv = (rrun X.P X.c iv replayLimit 0 (begun X.c rv)).map fun (k, s) =>
+        (k, s.regs[0]!, (s.out.map fun v => v.getD 0) ++ (X.c.rets.map s.reg).toArray) := rfl
+    rw [eq, run]
+    split <;> rfl
 
+namespace ReturnExample
+
+def code : VerifiedProgram := {
+  version := .v0, cfg := { enableStackFrameGaps := false }, entryPc := 0, numSlots := 2
+  insns := #[some .exit, some .exit], isLeader := #[true, true], blocks := #[], pcToBlock := #[] }
+def site : Site := {
+  P := ⟨code, .empty, 0⟩, Q := code, low := 0x200001000, fp0 := 0x200002000
+  cnt := 0x200001000, tmp := 0x200001008
+  c := { prog := 0, entry := 0, regs := #[0], r10 := 0x200002000, ownLo := 0x200002000
+         ins := #[], outs := #[], rets := [1] } }
+def args : List AV := [.any, .unset, .unset, .unset, .unset]
+def nodes : Array Node := #[⟨startOf site.c args 0, .run, []⟩]
+def base : VmState := {
+  regs := #[99, 37, 0, 0, 0, 0, 0, 0, 0, 0, 0x200002000], pc := 0, cu := 3
+  frames := #[⟨0, 0, 0, 0, 0x200001000, 1⟩]
+  mem := { (default : GuestMem) with stack := ⟨0x200000000, ⟨Array.replicate stackLen 0⟩, true⟩ } }
+def start := stored base (rel site.cnt) .b8 1 0
+def finish := { returned start start.frames.back! with cu := 0 }
+
+/-- A real two-exit run, with r1 live and a deliberately different dead r0. -/
+theorem callee_sound_nonvacuous :
+    calleeOk site args 0 nodes = true ∧ gives site nodes 1 = true ∧ gives site nodes 0 = false ∧
+    Ends code defaultSyscallHandler 2 start finish ∧
+    replay site.P site.c #[37] #[] = some (1, 0, #[37]) ∧ finish.getReg 0 = 99 ∧
+    ∃ k r s, Back site #[] start k r s ∧ ReplayResult site nodes #[37] #[] k r s ∧ r.reg 1 = s.getReg 1 := by
+  have h : Sane base := ⟨Nat.le_refl 11, rfl, by change (Array.replicate stackLen (0 : UInt8)).size = _; simp, rfl⟩
+  have hc : calleeOk site args 0 nodes = true := by
+    have empty : cellsOf site.c = [] := by simp [cellsOf, inCells, site]
+    have own : ownLe (startOf site.c args 0).own nodes[0]!.st.own = true := by
+      change ownLe [] [] = true
+      simp [ownLe, ownSorted, ownLeGo]
+    unfold calleeOk Site.ok ASt.le
+    rw [empty, own]
+    decide +kernel
+  have he : Ends code defaultSyscallHandler 2 start finish := by rfl
+  have cnt : readM (stk start) (rel site.cnt) .b8 = 1 := by
+    unfold start
+    rw [stored_stk h (by unfold rel stackAt stackLen; decide), readM_self]; rfl
+  have live : gives site nodes 1 = true := by decide +kernel
+  refine ⟨hc, live, by decide +kernel, he, ?_, by rfl, ?_⟩
+  · unfold replay
+    rw [show replayLimit = 23999 + 1 from rfl, rrun]
+    have hs : rstep site.P site.c #[] (begun site.c #[37]) = some (.inr (begun site.c #[37])) := by
+      have out : (begun site.c #[37]).out.all Option.isSome = true := by
+        rw [Array.all_eq_true_iff_forall_mem]
+        simp [begun, site]
+      change rexec site.P site.c #[] (begun site.c #[37]) .exit = _
+      rw [rexec, ite_eq_right (by decide), ite_eq_left out]
+    unfold begun at hs
+    rw [hs]
+    simp [begun, site, RSt.reg]
+  obtain ⟨_, k, r, s, _, back, _, result⟩ := callee_sound (s0 := start) (iv := #[]) (rv := #[37])
+    hc (stored_sane h) rfl rfl (by decide) (fun i hi => by
+      rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4) with rfl | rfl | rfl | rfl | rfl
+      · exact rfl
+      all_goals trivial)
+    (fun i hi => absurd hi (Nat.not_lt_zero i)) cnt (fun bad => by cases bad) he
+  exact ⟨k, r, s, back, result, result.live 1 (by decide) live⟩
+
+end ReturnExample
+
+#trjitt_verify_axioms ReplayResult.admitted
+#trjitt_verify_axioms ReplayResult.live_result
+#trjitt_verify_axioms ReturnExample.callee_sound_nonvacuous
 #trjitt_verify_axioms callee_sound
 end
 end Trjitt.Decompile.TapeCode

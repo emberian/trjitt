@@ -1279,7 +1279,7 @@ theorem whole_layOut {ln lim : Nat → Nat} {uses : List Use} {pid prog z : Nat}
 
 open Decompile.ChunkReads Decompile.EarlyKernel Decompile.PathWindow in
 /-- **From the masks of the accounts to the block, for Solana programs that call each other.** The early run began in `s`, as invocation `c`, and the turn finds `u` and `e`. If every account passes `accountTier` and
-`chunkMergeOk`, the run at the turn ends as the early one did, and the merged chunks are its data. Read marks are owed for what `solanaCallView` lists, `d` calls deep. -/
+`chunkMergeOk`, the run at the turn ends as the early one did, and the merged image decodes to its full account state. Read marks are owed for what `solanaCallView` lists, `d` calls deep. -/
 theorem cpiSolana_chunk_commit_sound (t : Transaction) (hcr : t.sys.crypto.Sized) {M : SpotAccountMap} {w : Nat → Words} {A B P : Bank} {x y : Nat → Bool} (d : Nat) {c e : Invocation t} (he : Same c e) (fuel : Nat)
     {s u s' : VmState} {code : ExitCode} (ha : RunReads.Alike s u) (hl : SameLayout s.mem s'.mem)
     (h : HostOwes M w (runReads c.program.program.text.prog (viewOf (CpiNative.progs fun c : Invocation t => c.program.program) (runtime t) (solanaCallView t) d c)
@@ -1291,7 +1291,8 @@ theorem cpiSolana_chunk_commit_sound (t : Transaction) (hcr : t.sys.crypto.Sized
     ∃ u', SameEnd (runWrites c.program.program.text.prog (viewOf (CpiNative.progs fun c : Invocation t => c.program.program) (runtime t) (solanaCallView t) d c)
         (cpi (CpiNative.progs fun c : Invocation t => c.program.program) (runtime t) d c) fuel s) s u code s'
         (runFuel e.program.program.text.prog (cpi (CpiNative.progs fun c : Invocation t => c.program.program) (runtime t) d e) fuel u) u' ∧
-      ∀ Q, Leaves M u'.mem B Q → ∀ a, a < M.numAccts → ∀ l, (mergeAccountChunks (w a).writtenChunks (w a).shift (P a) (B a) l).data = (Q a).data := by
+      Committed M w (runWrites c.program.program.text.prog (viewOf (CpiNative.progs fun c : Invocation t => c.program.program) (runtime t) (solanaCallView t) d c)
+        (cpi (CpiNative.progs fun c : Invocation t => c.program.program) (runtime t) d c) fuel s) s'.mem u.mem u'.mem P B := by
   have k := chunk_commit_vm_run_sound (cpiSolana_runtimeLike t hcr) d he fuel ha hl h hw hok hrun hP
   obtain ⟨-, A, rfl⟩ := he
   exact k

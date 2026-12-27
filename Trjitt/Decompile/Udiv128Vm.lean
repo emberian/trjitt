@@ -391,6 +391,32 @@ theorem CertifiedZero.of {f : Nat} {s : Spec} (h : ZeroIn (vm p sys) f s) : Cert
     refine ⟨fun h0 => absurd h0 ht, fun _ => ⟨n + 1, t, h1, fun fuel => ?_⟩⟩
     rw [show fuel + (n + 1) = (fuel + 1) + n by omega, a (fuel + 1), runFuel, htr]
 
+/-- The checked scan pays exactly the operand-dependent cost, including
+the return. No worst-case reserve is needed for the nonzero branch. -/
+theorem scanOf_funded {fs : List Nat} {f : Nat} {s : Spec} (hit : (f, s) ∈ scanOf p fs)
+    {st : VmState} (pc : st.pc = f) (frames : 0 < st.frames.size) (size : st.regs.size = 11)
+    (pre : Pre (vm p sys) s.depth s.len st ((regs st).get 10) ((regs st).get 1) st.mem)
+    (nz : s.kind.divides = true → bot2 s (regs st) ≠ 0) (paid : Budget st (s.steps (regs st))) :
+    ∃ t, s.steps (regs st) ≤ s.bound ∧ Reaches p sys st (s.steps (regs st)) t ∧ Returned st t ∧
+      t.cu = st.cu - Int64.ofInt (s.steps (regs st)) ∧
+      Post (vm p sys) s (s.words (regs st)) (regs st) st.mem (regs t) t.mem := by
+  subst f
+  obtain ⟨n, pc', R, m, cost, bound, go, fetch, post⟩ :=
+    scanOf_sound (vm p sys) fs _ _ hit st (regs st) st.mem pre nz
+  rw [← cost] at paid ⊢
+  exact ⟨leave st (n + 1) R m, bound, return_at frames size paid (Nat.le_refl _) go fetch,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, post.of_leave⟩
+
+/-- One scanZero hit supplies a single spec. Given its CU bound,
+nonzero divisors return normally, 0/0 returns [1,0,0,0], and a nonzero
+dividend over zero traps, including with excess interpreter fuel. -/
+theorem scanZero_funded {f : Nat} (hit : f ∈ scanZero p (scan p)) :
+    ∃ s, (f, s) ∈ scan p ∧ s.kind = .divmod ∧ Certified p sys f s ∧ CertifiedZero p sys f s := by
+  obtain ⟨s, mem, kind, hc, hz⟩ := scanZero_sound (vm p sys) f hit
+  exact ⟨s, mem, kind, Certified.of hc, CertifiedZero.of hz⟩
+
+#trjitt_verify_axioms scanOf_funded
+#trjitt_verify_axioms scanZero_funded
 #trjitt_verify_axioms Certified.of
 #trjitt_verify_axioms CertifiedZero.of
 

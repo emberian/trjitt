@@ -321,6 +321,74 @@ theorem slotHandler_phaseHost (c : SyscallCfg) (allow : UInt32 → Bool) (M : Sy
       rfl
     rw [this] at h; cases h
 
+namespace BudgetExample
+
+def cfg : SyscallCfg := { vm := {} }
+def allow : UInt32 → Bool := fun _ => true
+def st : VmState := {
+  regs := #[0, 0x400000000, 7, 1, 0, 0, 0, 0, 0, 0, 0], frames := #[], pc := 0, cu := 1
+  mem := { (default : GuestMem) with input := ⟨0x400000000, ⟨#[0]⟩, true⟩ } }
+def marks : Marks := ⟨⟨Array.replicate 11 0⟩, .empty, .empty, ⟨#[0]⟩, #[], #[]⟩
+def kept := (BitSet.empty 1).set 0
+def prog (h : UInt32) : PackedIrProg :=
+  ({ version := .v1, entryPc := 0, numSlots := 1, leaders := kept,
+     slots := ⟨Array.replicate 16 0⟩, rawText := .empty } : PackedIrProg).setSlot 0 (.callSyscall h)
+def cert (h : UInt32) : PhCert := ⟨prog h, ⟨1, #[]⟩, kept, {}⟩
+def last : VmState := { st with cu := 0 }
+
+theorem matches_st : PrefixRel marks st st :=
+  ⟨rfl, ⟨rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩,
+    ⟨rfl, by decide, by decide, fun _ _ => rfl⟩,
+    ⟨⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩,
+      ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, rfl, rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩⟩
+
+/-- One CU pays for the instruction. Both real calls return syscallAbort
+with zero remaining, but only the ten-unit memset was unpaid. -/
+theorem phases_sound_nonvacuous :
+    certPhases cfg allow .stop (prog SYS_ABORT) (prog SYS_ABORT) (cert SYS_ABORT) kept ⟨2, 0⟩ st marks = none ∧
+    packedSemantics.runFuel (prog SYS_ABORT) (slotHandler cfg) 1 st = .halt .syscallAbort last ∧
+    packedSemantics.runFuel (prog SYS_SOL_MEMSET) (slotHandler cfg) 1 st = .halt .syscallAbort last ∧
+    ¬ Dies cfg allow (prog SYS_ABORT) (slotHandler cfg) { vm := st } ∧
+    Dies cfg allow (prog SYS_SOL_MEMSET) (slotHandler cfg) { vm := st } ∧
+    ∃ f, packedSemantics.runFuel (prog SYS_ABORT) (slotHandler cfg) f ((cert SYS_ABORT).φ.map st) =
+      .halt .syscallAbort ((cert SYS_ABORT).φ.map last) := by
+  have hc : certPhases cfg allow .stop (prog SYS_ABORT) (prog SYS_ABORT) (cert SYS_ABORT) kept ⟨2, 0⟩ st marks = none := by decide +kernel
+  have land : KeptLand (prog SYS_ABORT) kept kept 1 (slotHandler cfg) { vm := st } := by
+    intro m v _ lt _ r eq
+    change v.pc < 1 at lt
+    rw [show v.pc = 0 by omega, show (prog SYS_ABORT).getSlot 0 = .callSyscall SYS_ABORT by rfl] at eq
+    cases eq
+  have ha : stepPackedIr (prog SYS_ABORT) (slotHandler cfg) { vm := st } = .halt .syscallAbort last := by rfl
+  have hm : stepPackedIr (prog SYS_SOL_MEMSET) (slotHandler cfg) { vm := st } = .halt .syscallAbort last := by rfl
+  have genuine : ¬ Dies cfg allow (prog SYS_ABORT) (slotHandler cfg) { vm := st } := by
+    rw [dies_iff_halt ha]
+    rintro (⟨h, _⟩ | ⟨_, _, _, _, h, k, t, T, S, S', _, op, _, _, _, _, _, price, _⟩)
+    · cases h
+    change IrOpView.callSyscall SYS_ABORT = .callSyscall h at op
+    cases op
+    have no : sysSkip cfg SYS_ABORT t T S = none := by rfl
+    rw [no] at price; cases price
+  have run : packedSemantics.runFuel (prog SYS_ABORT) (slotHandler cfg) 1 st = .halt .syscallAbort last := by
+    change packedSemantics.runState _ _ 1 { vm := st } = _
+    simp only [PackedSemantics.runState, packedSemantics, ha]
+  have runMem : packedSemantics.runFuel (prog SYS_SOL_MEMSET) (slotHandler cfg) 1 st = .halt .syscallAbort last := by
+    change packedSemantics.runState _ _ 1 { vm := st } = _
+    simp only [PackedSemantics.runState, packedSemantics, hm]
+  refine ⟨hc, run, runMem, genuine, (dies_iff_halt hm).mpr (.inr ⟨rfl, by decide, rfl, by decide, ?_⟩), ?_⟩
+  · let S := Prov.here st marks
+    let result := sysSkip cfg SYS_SOL_MEMSET st marks S
+    have price : result = some (10, (result.getD (0, S)).2) := by rfl
+    exact ⟨SYS_SOL_MEMSET, 10, st, marks, S, _, last, rfl, rfl,
+      ⟨rfl, matches_st.frames, matches_st.regs, matches_st.mem⟩, rfl, rfl, rfl, price, by decide, by decide, by decide⟩
+  · have h := phases_sound hc (slotHandler_phaseHost cfg allow .stop (SysModel.stop_sound _)) matches_st land
+    rcases h.1 1 _ _ run (by decide) with gave | ok | fail
+    · exact absurd gave.2 (by decide +kernel)
+    · exact ok
+    · exact absurd fail.1 genuine
+
+end BudgetExample
+
+#trjitt_verify_axioms BudgetExample.phases_sound_nonvacuous
 #trjitt_verify_axioms slotHandler_phaseHost
 
 end Trjitt.Ir.SlotSpec

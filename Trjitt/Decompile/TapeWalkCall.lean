@@ -358,7 +358,7 @@ theorem copy_back (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G M T 
         have s0_fr : s0.frames = u1.frames := by rw [hs0_eq, stored_frames]
         have s0_rest : ∀ g : MemRegion, { s0.mem with stack := g } = { u1.mem with stack := g } := fun g => by rw [hs0_eq, stored_rest]
         rw [← XI.Q] at es0
-        obtain ⟨mc, k', r', s', wc1, wc2, wc3, wc4, wc5⟩ := callee_sound (sys := sys) (s0 := s0) (rv := c.regs.map T) (iv := c.ins.map fun q => T q.2.2)
+        obtain ⟨mc, k', r', s', wc1, wc2, wc3, replayed⟩ := callee_sound (sys := sys) (s0 := s0) (rv := c.regs.map T) (iv := c.ins.map fun q => T q.2.2)
           hok s0_sane s0_pc (by rw [s0_regs 10, ur10, XI.cfp]) (by rw [s0_fr]; exact ufr0)
           (fun i hi => by
             have : s0.getReg (i + 1).toUInt8 = s.getReg (i + 1).toUInt8 :=
@@ -402,7 +402,7 @@ theorem copy_back (hS : Sound Ps Q C G) (hV : Values Ps D M T) (h : Holds G M T 
             have r2 := congrArg (fun m : GuestMem => { m with stack := g }) wc2.rest
             dsimp only at r2
             exact (r2.trans (s0_rest g)).trans (by show { u1.mem with stack := g } = { s.mem with stack := g }; rw [umem]; rfl)),
-          wc2.outs, wc2.size, wc4, wc5⟩) e1
+          wc2.outs, wc2.size, (fun hk => replayed.result.trans (ite_eq_left hk)), replayed.live⟩) e1
   have back : (called s 4096 K.pc).frames.back! = frameOf s (s.pc + 1) := by show (s.frames.push _).back! = _; simp [Array.back!]
   have pop_s : (called s 4096 K.pc).frames.pop = s.frames := by show (s.frames.push _).pop = _; simp
   rw [back] at tpc thi; rw [pop_s] at tfr

@@ -820,9 +820,12 @@ theorem division_sound (hl : AllCertified W l) {f : Nat} (h : division p l f = s
 
 theorem no_specs : AllCertified W [] := fun _ _ h => by cases h
 
-/-- **What the scan lists is so**, on every machine: every listed function, entered in any state that meets `Pre`, comes to its
-return with the words its kind promises, after exactly `Spec.steps` instructions, and leaves every byte outside its output and its own frames as it was. -/
-theorem scanOf_sound (W : World p) (fs : List Nat) : ∀ f s, (f, s) ∈ scanOf p fs → CertIn W f s := by
+/-- The scan's contract in an arbitrary world. Division, remainder and
+divmod need a nonzero divisor. The VM instantiation of `Go` requires fuel
+and CU for the prefix before the final return. -/
+theorem scanOf_sound (W : World p) (fs : List Nat) : ∀ f s, (f, s) ∈ scanOf p fs →
+    ∀ st R m, Pre W s.depth s.len st (R.get 10) (R.get 1) m →
+      (s.kind.divides = true → bot2 s R ≠ 0) → Returns W f s st R m := by
   have h1 := collect_sound (W := W) (find := fun _ f => helper p [] f [(.mul, false), (.mul, true), (.shl, false), (.shl, true), (.shr, false), (.shr, true)])
     (fun _ _ _ _ h => helper_sound no_specs h) fs [] no_specs
   have h2 := collect_sound (W := W) (find := division p) (fun _ _ _ hl h => division_sound hl h)
@@ -847,13 +850,28 @@ def scanZero (p : VerifiedProgram) (l : Specs) : List Nat :=
     certZero p l x.1 x.2).map (·.1)
 
 theorem scanZero_sound (W : World p) : ∀ f ∈ scanZero p (scan p),
-    ∃ s, (f, s) ∈ scan p ∧ s.kind = .divmod ∧ ZeroIn W f s := by
+    ∃ s, (f, s) ∈ scan p ∧ s.kind = .divmod ∧ CertIn W f s ∧ ZeroIn W f s := by
   intro f hf
   obtain ⟨⟨g, s⟩, hm, rfl⟩ := List.mem_map.mp hf
   obtain ⟨hm, hc⟩ := List.mem_filter.mp hm
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-  exact ⟨s, hm, hc.1.1, certZero_sound (scan_sound W) hc.2⟩
+  exact ⟨s, hm, hc.1.1, scan_sound W _ _ hm, certZero_sound (scan_sound W) hc.2⟩
 
+/-- A single scanned divmod spec covers both cases. A zero divisor
+only has a contract where the additional zero check succeeded. -/
+theorem scanZero_cases (W : World p) {f : Nat} (hit : f ∈ scanZero p (scan p)) :
+    ∃ s, (f, s) ∈ scan p ∧ s.kind = .divmod ∧ ∀ st R m,
+      Pre W s.depth s.len st (R.get 10) (R.get 1) m →
+      (bot2 s R ≠ 0 → Returns W f s st R m) ∧
+      (bot2 s R = 0 → ∃ n pc r u, n + 1 ≤ s.bound ∧ W.Go st f R m n pc r u ∧
+        ((top2 s R = 0 ∧ Fetch p pc .exit ∧ Post W s [1, 0, 0, 0] R m r u) ∨
+         (top2 s R ≠ 0 ∧ W.Trap st pc r u))) := by
+  obtain ⟨s, mem, kind, regular, zero⟩ := scanZero_sound W f hit
+  exact ⟨s, mem, kind, fun st R m pre =>
+    ⟨fun hn => regular st R m pre (fun _ => hn), zero st R m pre⟩⟩
+
+#trjitt_verify_axioms scanOf_sound
+#trjitt_verify_axioms scanZero_cases
 #trjitt_verify_axioms scan_sound
 #trjitt_verify_axioms certifyAt_sound
 #trjitt_verify_axioms scanZero_sound

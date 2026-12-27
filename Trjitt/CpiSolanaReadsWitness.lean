@@ -1058,6 +1058,8 @@ theorem two_programs :
       (bankOf early 0).data 3072 = 0 ∧ (bankOf late 0).data 3072 = 7 ∧
       ∃ s t, runFuel caller.prog (sys 1 (first early)) 20 (start early) = .halt .ok s ∧ runFuel caller.prog (sys 1 (first late)) 20 (start late) = .halt .ok t ∧ t.regs = s.regs ∧ t.cu = s.cu ∧
         (∀ a, a < 2 → ∀ l, (mergeAccountChunks (words a).writtenChunks (words a).shift (seen s early a) (bankOf late a) l).data = (seen t late a).data) ∧
+        flatAccount (commitImage map words (runWrites caller.prog (view 1 (first early)) (sys 1 (first early)) 20 (start early))
+          s.mem (start late).mem (seen s early) (bankOf late)) 8 = flatAccount (byteAt t.mem) 8 ∧
         (seen t late 0).data 72 = 5 ∧ (seen t late 0).data 3072 = 7 := by
   obtain ⟨s, h1, h2, h3, h4, h5⟩ := caller_run
   have hz : s.mem.input.data.size = 24832 := (h2.flat .input).size.symm.trans (start_input early)
@@ -1073,9 +1075,9 @@ theorem two_programs :
     · exact ⟨by rw [t1]; decide, .inl (by decide +kernel)⟩
   obtain ⟨t, g1, g2⟩ := cpiSolana_chunk_commit_sound tx crypto_default_sized 1 (first_same early late) 20 (start_alike early late) h2 (owed h4) hW ok h1 (seen_leaves s early hz)
   have hz' : t.mem.input.data.size = 24832 := (g1.mem.layout.flat .input).size.symm.trans hz
-  have g3 := g2 _ (seen_leaves t late hz')
+  have g3 := g2.data _ (seen_leaves t late hz')
   have m := g3 0 (by decide) 0
-  refine ⟨t0, t1, by decide +kernel, by decide +kernel, by decide +kernel, s, t, h1, g1.ends, g1.regs, g1.cu, g3, ?_, ?_⟩
+  refine ⟨t0, t1, by decide +kernel, by decide +kernel, by decide +kernel, s, t, h1, g1.ends, g1.regs, g1.cu, g3, congrArg (fun image => flatAccount image 8) g2.bytes, ?_, ?_⟩
   · rw [← m]
     show (if ((words 0).writtenChunks &&& chunkBit (72 : Nat).toUInt64 (words 0).shift) != 0 then (seen s early 0).data 72 else (bankOf late 0).data 72) = 5
     rw [ite_eq_left (by decide +kernel)]

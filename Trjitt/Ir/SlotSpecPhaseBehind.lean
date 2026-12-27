@@ -64,12 +64,13 @@ def checkPhased (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (env :
 def Renamed (φ : Origin) (v w : VmState) : Prop :=
   w.pc = φ.at v.pc ∧ w.cu = v.cu ∧ w.frames = (φ.map v).frames ∧ w.mem = v.mem
 
-/-- `P` cannot pay for `st`: whoever does not stop it by its fuel sees it run out of units, at an instruction or inside a system call. -/
+/-- Projection onto exit code and CU alone. Only `Dies` certifies the cause of a syscall abort.
+For an exhausted run, whoever does not stop it by its fuel sees it run out of units, at an instruction or inside a system call. -/
 def Spent (P : PackedIrProg) (sys : SyscallHandler) (st : VmState) : Prop :=
   ∀ f, ∃ e w, packedSemantics.runFuel P sys f st = .halt e w ∧ (e = .outOfCompute ∨ (e = .syscallAbort ∧ w.cu.toInt ≤ 0))
 
-theorem spent_of_dies {P : PackedIrProg} {sys : SyscallHandler} {st : VmState} {s : PackedIrState} (h : Leads P sys { vm := st } s) (d : Dies P sys s) : Spent P sys st := fun f => by
-  obtain ⟨e, w, hw, hb⟩ := h.dies d f
+theorem spent_of_dies {c : SyscallCfg} {allow : UInt32 → Bool} {P : PackedIrProg} {sys : SyscallHandler} {st : VmState} {s : PackedIrState} (h : Leads P sys { vm := st } s) (d : Dies c allow P sys s) : Spent P sys st := fun f => by
+  obtain ⟨e, w, hw, hb⟩ := (h.dies d).outcome f
   exact ⟨e, w, hw, hb.imp id fun h => ⟨h.1, h.2.1⟩⟩
 
 /-- **Phases, end to end.** Let the check accept `r`, and let `st` be a call that matches the environment and can pay `r.needs` units. The host enters `r.prog` in
@@ -86,10 +87,12 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       KeptLand r.prog r.cert.K r.L r.cert.φ.n sys { vm := s }) :
     (∀ f k v, packedSemantics.runFuel r.prog sys f (reentryState st r.state cu) = .halt k v → k ≠ .outOfCompute →
       GaveUp r.prog v ∨ (∃ f' w, packedSemantics.runFuel P sys f' st = .halt k w ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)) ∨
-        (k = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ Spent P sys st)) ∧
+        (k = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ Dies c (silent allow) r.prog sys { vm := reentryState st r.state cu } ∧
+          Dies c (silent allow) (openBase P) sys { vm := st } ∧ Spent P sys st)) ∧
     (∀ f k w, packedSemantics.runFuel P sys f st = .halt k w → k ≠ .outOfCompute →
       (∃ f' k' v, packedSemantics.runFuel r.prog sys f' (reentryState st r.state cu) = .halt k' v ∧ (GaveUp r.prog v ∨ (k' = k ∧ Renamed r.cert.φ v w ∧ (k = .ok → w.getReg 0 = v.getReg 0)))) ∨
-        (k = .syscallAbort ∧ w.cu.toInt ≤ 0 ∧ Spent r.prog sys (reentryState st r.state cu))) ∧
+        (k = .syscallAbort ∧ w.cu.toInt ≤ 0 ∧ Dies c (silent allow) (openBase P) sys { vm := st } ∧
+          Dies c (silent allow) r.prog sys { vm := reentryState st r.state cu })) ∧
     ∀ sys', SameOutside sys sys' → ∀ f k v,
       packedSemantics.runFuel r.prog sys f (reentryState st r.state cu) = .halt k v →
       k ≠ .outOfCompute → GaveUp r.prog v →
@@ -182,9 +185,11 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
     rcases q.1 _ k v hr hk with h' | ⟨f', h'⟩ | ⟨h', d⟩
     · exact .inl h'
     rotate_left
-    · rcases h' with h' | ⟨h1, h2, -⟩
+    · obtain ⟨_, _, he, why⟩ := h'.outcome (f - J2)
+      rw [hr] at he; cases he
+      rcases why with h' | ⟨h1, h2, -⟩
       · exact absurd h' hk
-      refine .inr (.inr ⟨h1, h2, fun g => ?_⟩)
+      refine .inr (.inr ⟨h1, h2, m2.dies h', m1.dies d, fun g => ?_⟩)
       obtain ⟨e, u, hu, hb⟩ := spent_of_dies m1 d g
       have ho := hbase g
       rw [hu] at ho
@@ -218,9 +223,11 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       rw [show f = J1 + (f - J1) by omega, i1] at hB
       rcases q.2.1 _ k' u hB hk with ⟨f', k2, v, h1, h2⟩ | ⟨h1, d⟩
       rotate_left
-      · rcases h1 with h1 | ⟨h1, h2, -⟩
-        · exact absurd h1 hk
-        · exact .inr ⟨h1, by rw [← x2]; exact h2, spent_of_dies m2 d⟩
+      · obtain ⟨_, _, he, why⟩ := h1.outcome (f - J1)
+        rw [hB] at he; cases he
+        rcases why with bad | ⟨hab, h2, -⟩
+        · exact absurd bad hk
+        · exact .inr ⟨hab, by rw [← x2]; exact h2, m1.dies h1, m2.dies d⟩
       refine .inl ⟨J2 + f', k2, v, (j1 f').trans h1, h2.imp id fun ⟨h3, h4⟩ => ?_⟩
       subst h4
       exact ⟨h3, ⟨x1.symm, x2.symm, x3.symm, x4.symm⟩, fun hok => (x5 hok).symm⟩
@@ -236,7 +243,7 @@ theorem checkPhased_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysMod
       exact absurd rfl hk
     rw [show f = J + (f - J) by omega, hj] at hr
     rw [show f = J + (f - J) by omega, hj']
-    exact (suffix s hs J hj).2.2 sys' hq _ k v hr hk hg
+    exact (suffix s hs J hj).2.2.2 sys' hq _ k v hr hk hg
 
 /-! ## Invocation trace
 

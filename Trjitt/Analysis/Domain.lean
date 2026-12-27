@@ -54,6 +54,41 @@ theorem ARel.getReg_eq {A : AState} {s : VmState} (h : ARel A s) (r : Reg)
     (hr : A.T.reg r = false) : s.getReg r = A.t.getReg r :=
   h.regs.vals r hr
 
+/-- Input offsets use the concrete serializer indexing, including
+headers and duplicate slots. Out-of-range reads have the same zero value. -/
+theorem ARel.input_byte {A : AState} {s : VmState} (h : ARel A s) {i : Nat}
+    (fixed : A.T.input.get! i = 0) :
+    s.mem.input.data.get! i = A.t.mem.input.data.get! i := by
+  by_cases hi : i < A.t.mem.input.data.size
+  · exact h.mem.input.bytes i hi fixed
+  · rw [get!_oob _ _ hi, get!_oob _ _ (by rw [h.mem.input.size]; exact hi)]
+
+/-- CU varies independently of every fixed field of a template. -/
+theorem ARel.with_cu {A : AState} {s : VmState} (h : ARel A s) (cu : Int64) :
+    ARel A { s with cu } := ⟨⟨h.pc, h.frames, h.regs, h.mem⟩, h.extT⟩
+
+namespace InputExample
+
+def st : VmState := {
+  pc := 0, cu := 1, frames := #[], regs := Array.replicate 11 0
+  mem := { (default : GuestMem) with input := ⟨0x400000000, ⟨#[1, 42]⟩, true⟩ } }
+def state : AState := ⟨st, ⟨⟨Array.replicate 11 0⟩, .empty, .empty, ⟨#[1, 0]⟩, #[], #[]⟩⟩
+
+theorem fixed_input_nonvacuous :
+    ARel state { st with cu := 0 } ∧ state.T.input.get! 1 = 0 ∧
+    ∀ s, ARel state s → s.mem.input.data.get! 1 = 42 := by
+  have h : ARel state st :=
+    ⟨⟨rfl, ⟨rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩,
+      ⟨rfl, by decide, by decide, fun _ _ => rfl⟩,
+      ⟨⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩,
+        ⟨rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩, rfl, rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩⟩, rfl⟩
+  exact ⟨h.with_cu 0, rfl, fun _ hs => hs.input_byte (i := 1) rfl⟩
+
+end InputExample
+
+#trjitt_verify_axioms ARel.input_byte
+#trjitt_verify_axioms InputExample.fixed_input_nonvacuous
+
 /-! ## Compute-unit arithmetic -/
 
 theorem cu_pos (cu : Int64) (h : 1 ≤ cu.toInt) : ¬ cu ≤ 0 := by

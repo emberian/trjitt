@@ -233,18 +233,20 @@ theorem written_follows {Q : VerifiedProgram} (hv : Q.version = ver) (hg : Q.cfg
     exact w.2.tracks Q _ at_ false _ hv this
 
 /-- **Synthesized code, from the program to the machine.** A graph whose answers are the program's (`knit_follows` and `trim_answers` say so of every graph
-that was made here), its code written with its notes and put into a program `Q`. However a run of `Q` ends, its journal takes the accounts back; if it ends with
+that was made here), its code written with its notes and put into a program `Q`. With a non-free layout, rollback is available on every exit. On `.ok` with
 `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
 theorem synthesized_sound {P Q : VerifiedProgram} {sys : SyscallHandler} (hS : Obeys sys C) (hv : Q.version = P.version) (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true)
     {W : Script P.version L C Y} {at_ : Array Nat} (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_) {F : Nat} (hG : Answers P sys L W.graph F) {p q z : VmState}
     (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeBegins Q L Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
     Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) :=
-  (written_follows hv hg hY h0 h).sound hS hG hp hcu hq hn hrun
+  let proof := (written_follows hv hg hY h0 h).sound hS hG hp hcu hq hn hrun
+  ⟨proof.1, fun ok hit => proof.2.2 ⟨ok, hit⟩⟩
 
 /-- **Synthesized `G_pre` code with a handover cut (`L.cut = some cut`, `Y.aboveCut L cut = true`)**:
-    however a run of `Q` ends, its journal takes accounts back; if it ends with `r0 = 1`, then either
-    `z.mem.load .b8 cut.sentinelAddr = some 0` (early exit matching `P`) or `P` reaches `cut.pc` with
-    exact registers, frames, units, and memory recorded at `cut.hoBase` (`HandoverCodeEnd`). -/
+    with a non-free layout the journal takes the accounts back on every exit. On `.ok` with `r0 = 1`, either
+    `z.mem.load .b8 cut.sentinelAddr = some 0` (early exit matching `P`) or `P` reaches `cut.pc` and `z` records that state
+    (`HandoverCodeEnd`): registers and frames at `cut.hoBase`, the units at `Y.units`, and the same memory outside the
+    journal, that save area and the code's own words. -/
 theorem synthesized_sound_cut {P Q : VerifiedProgram} {sys : SyscallHandler} (hS : Obeys sys C) (hv : Q.version = P.version) (hg : Q.cfg.enableStackFrameGaps = false) (hY : Y.wf L = true)
     {cut : HandoverCut} (hstk : cut.stackOk L = true) (hab : Y.aboveCut L cut = true)
     {W : Script P.version L C Y} {at_ : Array Nat} (h0 : (W[0]?).map (·.2.notes) = some (startNotes L Y)) (h : W.lies Q at_) {F : Nat} (hG : AnswersCut P sys L cut W.graph F) {p q z : VmState}

@@ -3,6 +3,10 @@ import Trjitt.AxiomGate
 import Trjitt.CallReads
 import Trjitt.InnerReads
 import Trjitt.Decompile.EarlyKernelSound
+import Trjitt.Decompile.AlgebraicFastLane
+import Trjitt.Analysis.SerializeLayout
+import Trjitt.Analysis.Domain
+import Trjitt.Decompile.FissionTapeMem
 
 /-!
 # From bytes of a program's memory to chunks of accounts
@@ -14,7 +18,7 @@ import Trjitt.Decompile.EarlyKernelSound
 * `HostOwes`: what a host has to keep for a run that read the bytes `R`: marks for data that was read (`MarksReads`), marks for data that others changed (`TracksDirty`), and no room for lamports that were read.
 * `spots_same`: **if every account passes `accountTier`, every byte that the early run read is the same at the turn.**
 * `chunk_tier_vm_run_sound`: so the run at the turn ends as the early one did, with calls into other programs at any depth. `chunk_tier_builtin_run_sound` for a program that calls no other.
-* `chunk_merge_select_commit_sound`: **if what the run stored is marked and `chunkMergeOk` says yes, the chunks that `chunkSelect` picks leave every byte of the data as the run at the turn would.**
+* `chunk_merge_select_commit_sound`: **if what the run stored is marked and `chunkMergeOk` says yes, whole marked chunks and bytewise header writes reconstruct the live run’s full `FastLane.AccountState`.**
 * `blind_same_value_store_must_mark_written`: a store of the value that was there needs its mark. `Wrong.diff_loses` is a run that shows it.
 * `Witness.disjoint_chunks`: two runs in different chunks of one account.
 
@@ -135,6 +139,92 @@ theorem serialized_data {h a n o : Nat} (ho : o < n) (r : List (Option (Nat × N
   rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
   simp only [Slice.origin, Origin.data.injEq, true_and]
   omega
+
+open SvmSyscalls (SolanaAccountInput serializeSolanaInput)
+
+/-- Use the serializer's own duplicate decision, with a host map from
+instruction slots to transaction accounts. -/
+def records (xs : Array SolanaAccountInput) (idOf : Nat → Nat) (i : Nat) : Option (Nat × Nat) :=
+  if dupIdx xs i = none then some (idOf i, xs[i]!.data.size) else none
+
+def SpotAccountMap.serialized (count : Nat) (xs : Array SolanaAccountInput) (idOf : Nat → Nat) : SpotAccountMap :=
+  { numAccts := count, input := ChunkReads.serialized 8 ((List.range xs.size).map (records xs idOf)) }
+
+private theorem skip_records (xs : Array SolanaAccountInput) (idOf : Nat → Nat) (i : Nat)
+    (r : List (Option (Nat × Nat))) (p : Nat) (hp : acctOff 10240 xs i ≤ p) :
+    originIn (serialized 8 (((List.range i).map (records xs idOf)) ++ r)) p =
+      originIn (serialized (acctOff 10240 xs i) r) p := by
+  induction i generalizing r with
+  | zero => rfl
+  | succ i ih =>
+    rw [List.range_succ, List.map_append, List.append_assoc, ih _ (by rw [acctOff_succ] at hp; omega)]
+    simp only [List.map_cons, List.map_nil, List.cons_append, List.nil_append, records]
+    rw [acctOff_succ] at hp ⊢
+    cases hd : dupIdx xs i with
+    | some j => simp only [hd, reduceCtorEq, ↓reduceIte, serialized, recSize]
+    | none =>
+      rw [recSize_of_none hd] at hp ⊢
+      unfold SvmSyscalls.rentOffset at hp ⊢
+      simp only [hd, ↓reduceIte, serialized, headerSlices, List.cons_append, List.nil_append, originIn]
+      rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega),
+        ite_eq_right (by omega), ite_eq_right (by omega)]
+      congr 2 <;> omega
+
+/-- Locate all fields of any nonduplicate account, including one after
+duplicate slots, using the serializer's actual byte offsets. -/
+theorem serialized_fields (count : Nat) (xs : Array SolanaAccountInput) (idOf : Nat → Nat)
+    {i : Nat} (hi : i < xs.size) (hd : dupIdx xs i = none) :
+    let origin := fun k => (SpotAccountMap.serialized count xs idOf).origin (.flat .input (acctOff 10240 xs i + k))
+    origin 3 = .exec (idOf i) ∧ (∀ k, k < 32 → origin (40 + k) = .owner (idOf i) k) ∧
+    (∀ k, k < 8 → origin (72 + k) = .lam (idOf i) k) ∧
+    (∀ k, k < 8 → origin (80 + k) = .len (idOf i) k) ∧
+    ∀ o, o < xs[i]!.data.size → origin (88 + o) = .data (idOf i) o := by
+  intro origin
+  have splitRange : ∀ n, i < n → ∃ tail, List.range n = List.range i ++ i :: tail := by
+    intro n
+    induction n with
+    | zero => omega
+    | succ n ih =>
+      intro h
+      rw [List.range_succ]
+      by_cases e : i = n
+      · subst n; exact ⟨[], rfl⟩
+      obtain ⟨t, ht⟩ := ih (by omega)
+      exact ⟨t ++ [n], by rw [ht, List.append_assoc]; rfl⟩
+  obtain ⟨tail, eq⟩ := splitRange _ hi
+  have atSlot (k : Nat) : origin k = originIn (serialized (acctOff 10240 xs i)
+      (some (idOf i, xs[i]!.data.size) :: tail.map (records xs idOf))) (acctOff 10240 xs i + k) := by
+    change originIn (serialized 8 ((List.range xs.size).map (records xs idOf))) _ = _
+    rw [eq, List.map_append, skip_records xs idOf i _ _ (by omega), List.map_cons,
+      show records xs idOf i = some (idOf i, xs[i]!.data.size) from ite_eq_left hd]
+  refine ⟨?_, fun k hk => ?_, fun k hk => ?_, fun k hk => ?_, fun o ho => ?_⟩
+  · rw [atSlot]; simp only [serialized, headerSlices, List.cons_append, List.nil_append, originIn]
+    rw [ite_eq_left (by omega)]; rfl
+  · rw [atSlot]; simp only [serialized, headerSlices, List.cons_append, List.nil_append, originIn]
+    rw [ite_eq_right (by omega), ite_eq_left (by omega)]
+    simp only [Slice.origin, Origin.owner.injEq, true_and]; omega
+  · rw [atSlot]; simp only [serialized, headerSlices, List.cons_append, List.nil_append, originIn]
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+    simp only [Slice.origin, Origin.lam.injEq, true_and]; omega
+  · rw [atSlot]; simp only [serialized, headerSlices, List.cons_append, List.nil_append, originIn]
+    rw [ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_right (by omega), ite_eq_left (by omega)]
+    simp only [Slice.origin, Origin.len.injEq, true_and]; omega
+  · rw [atSlot, ← Nat.add_assoc]; exact serialized_data ho _
+
+/-- The abstract domain transports a fixed, serialized data byte to
+the same account and offset as the concrete chunk map. -/
+theorem serialized_input_byte {D : AState} {s : VmState} (h : ARel D s)
+    (pid ix : ByteArray) (xs : Array SolanaAccountInput) (count : Nat) (idOf : Nat → Nat)
+    (image : D.t.mem.input.data = (serializeSolanaInput pid xs ix).1)
+    {i o : Nat} (hi : i < xs.size) (hd : dupIdx xs i = none) (ho : o < xs[i]!.data.size)
+    (fixed : D.T.input.get! (acctOff 10240 xs i + 88 + o) = 0) :
+    let p := Spot.flat .input (acctOff 10240 xs i + 88 + o)
+    (SpotAccountMap.serialized count xs idOf).origin p = .data (idOf i) o ∧
+      byteAt s.mem p = xs[i]!.data.get! o := by
+  refine ⟨?_, (h.input_byte fixed).trans ?_⟩
+  · rw [Nat.add_assoc]
+    exact (serialized_fields count xs idOf hi hd).2.2.2.2 o ho
+  · rw [image]; exact serialize_data_get! 10240 pid xs ix hi hd ho
 
 def InRange (m : GuestMem) (p : Spot) : Prop := p.off < (regionAt m p).data.size
 
@@ -351,7 +441,7 @@ theorem merge_disjoint {w : Words} (h : chunkMergeOk w.writtenChunks 0 w.dirtyCh
 
 /-- **The chunks that the run stored to, on top of what is there now, are what the run at the turn leaves**, at every byte of the data. `P` is what the early run left, `Q` what the run at the turn leaves; `hf` is
 what `chunk_tier_vm_run_sound` says of the two. An account whose version is the same needs no second question. -/
-theorem chunk_merge_select_commit_sound (hm : Shows M m A x) (hn : Shows M n B y) (hl : SameLayout m n) (hl' : SameLayout m m') (hd : TracksDirty w A B) (hf : Follow W m n m' n') (hw : MarksWrites M w W)
+theorem chunk_merge_select_data (hm : Shows M m A x) (hn : Shows M n B y) (hl : SameLayout m n) (hl' : SameLayout m m') (hd : TracksDirty w A B) (hf : Follow W m n m' n') (hw : MarksWrites M w W)
     (hP : Leaves M m' A P) (hQ : Leaves M n' B Q) {a : Nat} (hok : B a = A a ∨ chunkMergeOk (w a).writtenChunks 0 (w a).dirtyChunks = true) (o : Nat) :
     commitByte (w a) o ((P a).data o) ((B a).data o) = ((Q a).data o).toUInt64 := by
   have same : Marked (w a).writtenChunks (w a).shift o → (B a).data o = (A a).data o := fun g => by
@@ -384,7 +474,135 @@ theorem merge_data {w : Words} {p b q : AcctSt} (h : ∀ o, commitByte w o (p.da
   simp only [mergeAccountChunks, commitByte, chunkSelect, Nat.toUInt64_eq]
   split <;> rfl
 
-/-- **From the masks to the accounts, in one step**: every account passes `accountTier` and `chunkMergeOk`, so the run at the turn ends as the early one did, and the merged chunks are its data. -/
+/-- Apply the early writes at the turn. For named data bytes the host
+copies *whole chunks*. For headers and other memory it copies exactly the
+write set, retaining unwritten bytes from the live image. -/
+noncomputable def commitImage (M : SpotAccountMap) (w : Nat → Words) (W : Spot → Prop)
+    (post live : GuestMem) (P B : Bank) (p : Spot) : UInt8 := by
+  classical
+  exact match M.origin p with
+  | .data a o =>
+    if a < M.numAccts ∧ InRange post p then
+      (mergeAccountChunks (w a).writtenChunks (w a).shift (P a) (B a) (B a).lam).data o
+    else if W p then byteAt post p else byteAt live p
+  | _ => if W p then byteAt post p else byteAt live p
+
+/-- Decode a whole account using the aligned layout. The two address
+functions allow the header and data to be mapped in different regions. -/
+def accountAt (image : Spot → UInt8) (header data : Nat → Spot) : FastLane.AccountState :=
+  let h := fun k => image (header k)
+  let len := (FissionCert.readM h 80 .b8).toNat
+  { lamports := FissionCert.readM h 72 .b8
+    owner := ⟨Array.ofFn (n := 32) fun i => h (40 + i.val)⟩
+    executable := h 3 != 0
+    data := ⟨Array.ofFn (n := len) fun i => image (data i.val)⟩ }
+
+def flatAccount (image : Spot → UInt8) (start : Nat) : FastLane.AccountState :=
+  accountAt image (fun k => .flat .input (start + k)) (fun o => .flat .input (start + 88 + o))
+
+private theorem array_readback {f : Nat → UInt8} {n : Nat} {b : ByteArray} (size : n = b.size)
+    (h : ∀ i, i < n → f i = b.get! i) : (⟨Array.ofFn (n := n) fun i => f i.val⟩ : ByteArray) = b := by
+  cases b with
+  | mk a =>
+    congr 1
+    apply Array.ext
+    · rw [Array.size_ofFn]; exact size
+    intro i hi hi'
+    rw [Array.getElem_ofFn, h i (by simpa using hi)]
+    exact getElem!_pos a i hi'
+
+/-- The record decoder used by the commit reads back the actual serializer,
+including all 32 owner bytes and the executable flag. -/
+theorem flatAccount_serialized (pid ix : ByteArray) (xs : Array SolanaAccountInput) {i : Nat}
+    (hi : i < xs.size) (hd : dupIdx xs i = none) (owner : xs[i]!.owner.size = 32)
+    (len : xs[i]!.data.size < 2 ^ 64) {m : GuestMem} (img : m.input.data = (serializeSolanaInput pid xs ix).1) :
+    flatAccount (byteAt m) (acctOff 10240 xs i) =
+      ⟨xs[i]!.lamports, xs[i]!.data, xs[i]!.owner, xs[i]!.executable⟩ := by
+  let b := acctOff 10240 xs i
+  let h := fun j => byteAt m (.flat .input (b + j))
+  have byte (j : Nat) : h j = (serializeSolanaInput pid xs ix).1.get! (b + j) := by
+    change m.input.data.get! (b + j) = _
+    rw [img]
+  have word (j : Nat) (v : UInt64) (eq : ∀ k, k < 8 → h (j + k) = leByte v k) :
+      FissionCert.readM h j .b8 = v := by
+    apply FissionCert.word_ext
+    intro k hk
+    rw [FissionCert.readM_is _ _ _ k hk, ite_eq_left (show k < MemWidth.b8.bytes.toNat from hk)]
+    exact eq k hk
+  have lam := word 72 xs[i]!.lamports (fun k hk => by
+    rw [byte, ← Nat.add_assoc]; exact serialize_lamports_get! 10240 pid xs ix hi hd hk)
+  have size := word 80 xs[i]!.data.size.toUInt64 (fun k hk => by
+    rw [byte, ← Nat.add_assoc]; exact serialize_dataLen_get! 10240 pid xs ix hi hd hk)
+  have exe : (h 3 != 0) = xs[i]!.executable := by
+    rw [byte, show (serializeSolanaInput pid xs ix).1.get! (b + 3) = flagByte xs[i]!.executable from
+      serialize_executable 10240 pid xs ix hi hd]
+    cases xs[i]!.executable <;> rfl
+  have own := array_readback (f := fun j => h (40 + j)) owner.symm (fun j hj => by
+    rw [byte, ← Nat.add_assoc]; exact serialize_owner_get! 10240 pid xs ix hi hd hj)
+  have dl : (FissionCert.readM h 80 .b8).toNat = xs[i]!.data.size := by
+    rw [size]; exact UInt64.toNat_ofNat_of_lt' len
+  have dat := array_readback (f := fun j => byteAt m (.flat .input (b + 88 + j))) dl (fun j hj => by
+    change m.input.data.get! _ = _
+    rw [img]
+    exact serialize_data_get! 10240 pid xs ix hi hd (dl ▸ hj))
+  have assemble {l l' : UInt64} {d d' a a' : ByteArray} {x x' : Bool}
+      (el : l = l') (ed : d = d') (ea : a = a') (ex : x = x') :
+      FastLane.AccountState.mk l d a x = FastLane.AccountState.mk l' d' a' x' := by
+    rw [el, ed, ea, ex]
+  exact assemble lam dat own exe
+
+/-- The byte and record equalities need no post-bank assumption. For clients
+using an abstract bank, `data` also identifies every offset, including
+bytes outside the visible mapping. -/
+structure Committed (M : SpotAccountMap) (w : Nat → Words) (W : Spot → Prop)
+    (post live final : GuestMem) (P B : Bank) : Prop where
+  bytes : commitImage M w W post live P B = byteAt final
+  accounts : ∀ header data, accountAt (commitImage M w W post live P B) header data =
+    accountAt (byteAt final) header data
+  data : ∀ Q, Leaves M final B Q → ∀ a, a < M.numAccts → ∀ l,
+    (mergeAccountChunks (w a).writtenChunks (w a).shift (P a) (B a) l).data = (Q a).data
+
+/-- Reconstruct the actual postimage. The data-bank type omits the
+executable flag, so the header comes from the write set and live memory. -/
+theorem chunk_merge_select_commit_sound (hm : Shows M m A x) (hn : Shows M n B y)
+    (hl : SameLayout m n) (hl' : SameLayout m m') (hd : TracksDirty w A B)
+    (hf : Follow W m n m' n') (hw : MarksWrites M w W) (hP : Leaves M m' A P)
+    (hok : ∀ a, a < M.numAccts → B a = A a ∨ chunkMergeOk (w a).writtenChunks 0 (w a).dirtyChunks = true) :
+    Committed M w W m' n n' P B := by
+  classical
+  have bytes : commitImage M w W m' n P B = byteAt n' := by
+    funext p
+    have raw : (if W p then byteAt m' p else byteAt n p) = byteAt n' p := by
+      split
+      · exact hf.stored p ‹_›
+      · exact (hf.kept p ‹_›).2.symm
+    unfold commitImage
+    cases ho : M.origin p <;> try exact raw
+    rename_i a o
+    dsimp only
+    split
+    · rename_i hit
+      have hi := (inRange_iff hl' p).mpr hit.2
+      have e1 := hm p hi
+      have e2 := hn p ((inRange_iff hl p).mp hi)
+      rw [ho] at e1 e2
+      simp only [mergeAccountChunks]
+      split
+      · rename_i mark
+        have same : (B a).data o = (A a).data o := by
+          rcases hok a hit.1 with eq | ok
+          · rw [eq]
+          · exact hd.same (bne_iff_ne.mp mark) (merge_disjoint ok)
+        rw [hP.shown p a o hit.2 ho]
+        exact hf.same (e1.trans (same.symm.trans e2.symm))
+      · rename_i unmarked
+        have off : ¬ W p := fun hp => unmarked (bne_iff_ne.mpr (hw p a o hp ho))
+        exact e2.symm.trans (hf.kept p off).2.symm
+    · exact raw
+  exact ⟨bytes, fun _ _ => by rw [bytes], fun _ hQ a ha l =>
+    merge_data (chunk_merge_select_data hm hn hl hl' hd hf hw hP hQ (hok a ha)) l⟩
+
+/-- From the masks to the live VM run and its entire account image. -/
 theorem chunk_commit_vm_run_sound {γ : Type} {Pr : γ → VerifiedProgram} {V : CallView γ} {E : γ → γ → Prop} {K K' : Cpi.Runtime γ} (hK : RuntimeLike V Pr E K K') (d : Nat) {c e : γ} (he : E c e) (fuel : Nat)
     {s t s' : VmState} {code : ExitCode} (ha : RunReads.Alike s t) (hl : SameLayout s.mem s'.mem)
     (h : HostOwes M w (runReads (Pr c) (viewOf Pr K V d c) (Cpi.cpi Pr K d c) fuel s) s.mem t.mem A B x y)
@@ -392,9 +610,10 @@ theorem chunk_commit_vm_run_sound {γ : Type} {Pr : γ → VerifiedProgram} {V :
     (hok : ∀ a, a < M.numAccts → (w a).tier (B a).lam ≠ 0 ∧ ((w a).sameVer = true ∨ chunkMergeOk (w a).writtenChunks 0 (w a).dirtyChunks = true))
     (hrun : runFuel (Pr c) (Cpi.cpi Pr K d c) fuel s = .halt code s') (hP : Leaves M s'.mem A P) :
     ∃ t', SameEnd (runWrites (Pr c) (viewOf Pr K V d c) (Cpi.cpi Pr K d c) fuel s) s t code s' (runFuel (Pr c) (Cpi.cpi Pr K' d e) fuel t) t' ∧
-      ∀ Q, Leaves M t'.mem B Q → ∀ a, a < M.numAccts → ∀ l, (mergeAccountChunks (w a).writtenChunks (w a).shift (P a) (B a) l).data = (Q a).data := by
+      Committed M w (runWrites (Pr c) (viewOf Pr K V d c) (Cpi.cpi Pr K d c) fuel s) s'.mem t.mem t'.mem P B := by
   obtain ⟨-, t', ht⟩ := chunk_tier_vm_run_sound hK d he fuel ha h (fun a g => (hok a g).1) hrun
-  exact ⟨t', ht, fun Q hQ a g l => merge_data (chunk_merge_select_commit_sound h.early h.turn ha.layout hl h.dirty ht.mem hw hP hQ ((hok a g).2.imp_left fun k => (h.whole k).1)) l⟩
+  exact ⟨t', ht, chunk_merge_select_commit_sound h.early h.turn ha.layout hl h.dirty ht.mem hw hP
+    (fun a g => (hok a g).2.imp_left fun k => (h.whole k).1)⟩
 
 /-- The marks of the transactions that came between, taken together, are marks of what changed: `W` is what one of them stored to, from `m` to `m'`. -/
 theorem dirty_of_writes (hm : Shows M m A x) (hl : SameLayout m m') (hk : ∀ p, ¬ W p → byteAt m' p = byteAt m p) (hP : Leaves M m' A P)
@@ -665,7 +884,7 @@ theorem disjoint_chunks :
   have run : runOf reader before = .halt .ok (last (runOf reader before)) := endsOk_eq (by decide +kernel)
   obtain ⟨t', h1, h2⟩ := chunk_commit_vm_run_sound (Passing.like reader) 1 (SameLayout.refl before) 4 (s := start before) (t := start (after other before)) ⟨rfl, other_layout⟩ hl hR hW ok run (bank_leaves hl)
   have e : t' = last (runOf reader (after other before)) := congrArg last h1.ends.symm
-  have h3 := h2 (bank t'.mem) (bank_leaves (by rw [e]; exact layout_of (by decide +kernel)))
+  have h3 := h2.data (bank t'.mem) (bank_leaves (by rw [e]; exact layout_of (by decide +kernel)))
   refine ⟨by show (words 0).tier 500 = 3; decide +kernel, by show (words 1).tier 500 = 1; decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
     t', h1.ends, h1.regs, h1.cu, h3, ?_, ?_, ?_⟩ <;> rw [e] <;> decide +kernel
 
@@ -724,6 +943,10 @@ end Wrong
 #trjitt_verify_axioms spots_same
 #trjitt_verify_axioms chunk_tier_vm_run_sound
 #trjitt_verify_axioms chunk_tier_builtin_run_sound
+#trjitt_verify_axioms serialized_fields
+#trjitt_verify_axioms serialized_input_byte
+#trjitt_verify_axioms flatAccount_serialized
+#trjitt_verify_axioms chunk_merge_select_data
 #trjitt_verify_axioms chunk_merge_select_commit_sound
 #trjitt_verify_axioms merge_data
 #trjitt_verify_axioms chunk_commit_vm_run_sound

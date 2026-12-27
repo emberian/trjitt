@@ -1,12 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindCodeCall
+import Trjitt.Decompile.KindUndo
+import Trjitt.Decompile.KindObeys
 
 /-!
 # What the code of a graph is worth
 
-`QFollows.sound`: code that follows a graph (`QTracks`, node by node) whose answers are a program's. If a run of the code ends with `r0 = 1`, the program
+`QFollows.sound`: code that follows a graph (`QTracks`, node by node) whose answers are a program's. If a run of the code ends with `.ok` and `r0 = 1`, the program
 ends well from the same start, with the value and the units that the code left in their words, and the code has left the accounts as the program
-does. However a run ends, the journal takes the accounts back to the start (`Undoable`).
+does. With `Y.free = false`, every exit has a journal and the funded undo image restores the accounts.
 -/
 
 namespace Trjitt.Decompile.Kind
@@ -610,17 +612,22 @@ structure QFollows (Q : VerifiedProgram) (L : Lims) (C : CallSpec) (ver : Versio
   start : ∃ s, A[0]? = some s ∧ qentails Y (codeStart Q L Y) s (startArgs L) = true
   nodes : ∀ (j : Nat) (r : QSt), A[j]? = some r → QTracks Q L C Y A false r (G.nodes.getD j .miss)
 
-/-- **What such code is worth.** The program starts as the runtime starts it, the code on the same memory. However the run of the code ends, the journal
-takes the accounts back (`Undoable`); and if it ends with `r0 = 1`, the program ends well, and what it returns, its units, its return data and its accounts
-are the code's. -/
+/-- Successful code (`.ok` and r0 = 1) produces the guest result. In journal
+mode every exit, including a fault, admits actual rollback from the final memory.
+In free mode the host owns the saved account copy. -/
 theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F : Nat} (hG : Answers P sys L G F) (hN : QFollows Q L C P.version Y G A) {p q z : VmState}
     (hp : BeginsAt P L p) (hcu : 0 ≤ p.cu.toInt) (hq : CodeBegins Q L Y p q) {n : Nat} {c : ExitCode} (hn : (n + 1) * F < 2 ^ 62) (hrun : runFuel Q (metered (veiled sys C Y) Y.units) n q = .halt c z) :
-    Undoable L Y p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
+    Undoable L Y p.mem z.mem ∧
+    (Y.free = false → (∃ es, Jnl L Y p.mem es z.mem) ∧
+      ∀ u, UndoStarts Y z.mem u → ∃ k w, (∀ e, runFuel undoProg sys (k + e) u = .halt .ok w) ∧
+        SameAccounts w.mem p.mem) ∧
+    (c = .ok ∧ z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd Y y z) := by
   obtain ⟨s, hs, h0⟩ := hN.start
   have e := qentails_sound hN.lay (hN.wf 0 s hs) h0 (code_begins (Q := Q) hN.lay hp hq)
   rw [startArgs_ev hp] at e
   obtain ⟨h1, h2⟩ := code_run hN.gaps hS hN.lay hN.wf hN.nodes n 0 s _ _ q hs e hrun
-  refine ⟨h1, fun a b => ?_⟩
+  refine ⟨h1, fun hf => ⟨h1.2.resolve_left (by simp [hf]), fun _ hu => undo_sound hN.lay h1.1 hf h1 hu⟩, ?_⟩
+  rintro ⟨a, b⟩
   obtain ⟨n', out, g1, g2⟩ := h2 a b
   rw [hN.version, hq.data.1, hq.data.2] at g1
   obtain ⟨k, y, y1, y2, y3, y4, y5, y6⟩ := hG hp hn hcu g1 g2.paid
@@ -631,8 +638,151 @@ theorem QFollows.sound {P : VerifiedProgram} (hS : Obeys sys C) {G : Graph} {F :
   rw [y6.2 ix a1 a2 i hi]
   exact (w2 ix a1 a2 i (by rw [(w1.reg ix).2.1, ← (y6.1.reg ix).2.1]; exact hi)).symm
 
+namespace JournalExample
+
+def limits : Lims := { stack := 40, heap := 0 }
+/-- The result words leave a gap behind the journal: a store at its end would be taken for the next pair. -/
+def layout : Lay := {
+  ret := 0x200000018, units := 0x200000020, jnl := 0x200000000,
+  pairs := 1, own := [(0x200000018, 0x200000028)] }
+def cfg : SvmSyscalls.SyscallCfg := { vm := { enableStackFrameGaps := false } }
+def handler := SvmSyscalls.solanaBuiltinSyscallHandler cfg
+def original : VerifiedProgram := {
+  version := .v0, cfg := cfg.vm, entryPc := 0, numSlots := 2,
+  insns := #[some (.stImm .b8 1 0 9), some .exit], isLeader := #[true, false], blocks := #[], pcToBlock := #[] }
+def code : VerifiedProgram := { original with
+  numSlots := 12, isLeader := #[true,false,false,false,false,false,true,false,false,false,true,false]
+  insns := #[some (.ldx .b8 4 1 0), some (.stx .b8 10 4 (-4088)), some (.stx .b8 10 1 (-4096)),
+    some (.stImm .b8 1 0 9), some (.alu64Imm .add 3 (-2)), some (.jcc64Imm .gt 3 4 100),
+    some (.stImm .b8 10 (-4072) 0), some (.stx .b8 10 3 (-4064)), some (.alu64Imm .mov 0 1),
+    some .exit, some (.alu64Imm .mov 0 0), some .exit] }
+def leaf : GTree := .done (.k 0) (.v 1 (0 - 2))
+def tree : GTree := .op (.store .b8 (.k 0x400000000) (.k 9)) leaf
+def cert : KCert := ⟨⟨#[tree]⟩, #[startSt original limits], 3⟩
+def first := codeStart code limits layout
+def logged := (qlog code limits layout first).getD first
+def next (s : QSt) (t : GTree) := match qstep code limits layout s t with
+  | some (.one r _) => r
+  | _ => s
+
+def s1 := next logged tree
+def s2 := next s1 leaf
+def s3 := next s2 leaf
+def s4 := next s3 leaf
+def s5 := next s4 leaf
+def s6 := next s5 leaf
+
+/-- One instruction of the code is accepted while the graph waits at its end. -/
+def waits (s : QSt) : Bool := match qstep code limits layout s leaf with
+  | some (.one _ (.done a b)) => decide (a = .k 0 ∧ b = .v 1 (0 - 2))
+  | _ => false
+
+theorem waits_step {s : QSt} (h : waits s = true) :
+    qstep code limits layout s leaf = some (.one (next s leaf) leaf) := by
+  unfold waits at h
+  unfold next
+  split at h
+  · rename_i eq
+    obtain ⟨rfl, rfl⟩ := of_decide_eq_true h
+    rw [eq]; rfl
+  · cases h
+
+set_option maxRecDepth 4096 in
+theorem follows : QFollows code limits builtinSpec original.version layout cert.graph #[first] := by
+  have only : ∀ (i : Nat) (r : QSt), #[first][i]? = some r → i = 0 ∧ r = first := by
+    intro i r h
+    obtain ⟨lt, rfl⟩ := Array.getElem?_eq_some_iff.mp h
+    change i < 1 at lt
+    have : i = 0 := by omega
+    subst i; exact ⟨rfl, rfl⟩
+  refine ⟨rfl, rfl, by decide +kernel, ?_, ⟨first, rfl, by decide +kernel⟩, ?_⟩
+  · intro i r h; obtain ⟨rfl, rfl⟩ := only i r h; decide +kernel
+  intro i r h
+  obtain ⟨rfl, rfl⟩ := only i r h
+  refine .log (s' := logged) (by rfl) ?_
+  refine .one (s' := s1) (t' := leaf) (.inl (by rfl)) ?_
+  refine .one (s' := s2) (t' := leaf) (.inl (waits_step (s := s1) (by decide +kernel))) ?_
+  refine .one (s' := s3) (t' := leaf) (.inl (waits_step (s := s2) (by decide +kernel))) ?_
+  refine .one (s' := s4) (t' := leaf) (.inl (waits_step (s := s3) (by decide +kernel))) ?_
+  refine .one (s' := s5) (t' := leaf) (.inl (waits_step (s := s4) (by decide +kernel))) ?_
+  refine .one (s' := s6) (t' := leaf) (.inl (waits_step (s := s5) (by decide +kernel))) ?_
+  exact .done (by decide +kernel)
+
+def mem : GuestMem where
+  rodata := ⟨0, .empty, false⟩
+  stack := ⟨0x200000000, ⟨Array.replicate 40 0⟩, true⟩
+  heap := ⟨0x300000000, .empty, true⟩
+  input := ⟨0x400000000, ⟨#[5,0,0,0,0,0,0,0]⟩, true⟩
+
+private theorem active (ix : RIx) (i : Nat) (h : i < (regionAt mem ix).data.size) :
+    ix = .flat .stack ∨ ix = .flat .input := by
+  cases ix with
+  | ext j => rw [regionAt, getElem!_neg _ j (Nat.not_lt_zero j)] at h; exact absurd h (Nat.not_lt_zero _)
+  | flat r => cases r <;> first | exact .inl rfl | exact .inr rfl | exact absurd h (Nat.not_lt_zero _)
+
+private theorem world : World limits mem := by
+  refine ⟨?_, ?_, ⟨rfl, Nat.le_refl _, rfl⟩, ⟨rfl, Nat.le_refl _, rfl⟩, rfl,
+    (fun _ _ h => nomatch h), (fun h => nomatch h)⟩
+  · intro ix jx i j ne hi hj
+    rcases active ix i hi with rfl | rfl <;> rcases active jx j hj with rfl | rfl
+    · exact absurd rfl ne
+    · change i < 40 at hi
+      change 0x200000000 + i ≠ 0x400000000 + j
+      omega
+    · change j < 40 at hj
+      change 0x400000000 + i ≠ 0x200000000 + j
+      omega
+    · exact absurd rfl ne
+  · intro ix
+    cases ix with
+    | ext j => rw [regionAt, getElem!_neg _ j (Nat.not_lt_zero j)]; decide
+    | flat r => cases r <;> decide
+
+def guest : VmState := { regs := #[0,0x400000000,0,0,0,0,0,0,0,0,0x200001000], pc := 0, cu := 3, frames := #[], mem }
+def entry : VmState := { guest with regs := #[0,0x400000000,0,3,0,0,0,0,0,0,0x200001000], cu := 10 }
+
+theorem starts : Starts original limits guest := by
+  refine ⟨rfl, rfl, rfl, ⟨rfl, rfl, ?_, rfl⟩, rfl, world, ?_, fun _ h => nomatch h⟩
+  · intro r lo hi
+    rcases (by omega : r = 3 ∨ r = 4 ∨ r = 5 ∨ r = 6 ∨ r = 7 ∨ r = 8 ∨ r = 9) with
+      rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  · intro a ha ix i hi eq
+    rcases active ix i hi with rfl | rfl
+    · change (Array.replicate 40 (0 : UInt8))[i]! = 0
+      change i < (Array.replicate 40 (0 : UInt8)).size at hi
+      rw [getElem!_pos _ i hi, Array.getElem_replicate]
+    · change 0x400000000 + i = a at eq
+      change (0x200000000 ≤ a ∧ a < 0x200000000 + 40) ∨ (0x300000000 ≤ a ∧ a < 0x300000000 + 0) at ha
+      omega
+
+def outcome := runFuel code (metered (veiled handler builtinSpec layout) layout.units) 10 entry
+def finish := match outcome with | .halt _ z | .cont z => z
+def undo : VmState := { finish with regs := #[0,0x200000010,0x200000000,0,0,0,0,0,0,0,0], pc := 0, cu := 12 }
+
+/-- A successful compiled write logs the old word, commits 9 and admits
+a funded rollback to the guest's initial account image. -/
+theorem sound_nonvacuous :
+    layout.free = false ∧ outcome = .halt .ok finish ∧ finish.getReg 0 = 1 ∧
+    finish.mem.load .b8 0x400000000 = some 9 ∧ finish.mem.load .b8 (layout.jnl + 8) = some 5 ∧
+    (∃ es, Jnl limits layout mem es finish.mem) ∧
+    (∃ k w, (∀ e, runFuel undoProg handler (k + e) undo = .halt .ok w) ∧ SameAccounts w.mem mem) ∧
+    (∃ k y, (∀ e, runFuel original handler (k + e) guest = .halt .ok y) ∧ SameEnd layout y finish) := by
+  have obey : Obeys handler builtinSpec := solana_obeys cfg rfl rfl
+  have checked : certifyKind original limits builtinSpec cert = true := by decide +kernel
+  have beginCode : CodeStarts code layout guest entry := ⟨rfl, rfl, ⟨rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl, rfl⟩
+  have run : outcome = .halt .ok finish := by rfl
+  have one : finish.getReg 0 = 1 := by rfl
+  have res := follows.sound obey ((certify_follows checked).answers obey) starts.begins (by decide)
+    (beginCode.begins follows.lay starts) (n := 10) (by decide) run
+  have hu : UndoStarts layout finish.mem undo := ⟨rfl, rfl, ⟨rfl, rfl⟩, rfl, rfl, by decide⟩
+  exact ⟨rfl, run, one, by decide +kernel, by decide +kernel, (res.2.1 rfl).1, (res.2.1 rfl).2 undo hu, res.2.2 ⟨rfl, one⟩⟩
+
+end JournalExample
+
+#trjitt_verify_axioms JournalExample.sound_nonvacuous
+
 /-- **What synthesized `G_pre` code is worth (`L.cut = some cut`, `Y.aboveCut cut = true`)**:
-    however the run ends, accounts are undoable; if it ends with `r0 = 1`, then either
+    in journal mode every exit is undoable. On `.ok` with `r0 = 1`, then either
     `z.mem.load .b8 cut.sentinelAddr = some 0` (early exit matching `P`) or
     `z.mem.load .b8 cut.sentinelAddr = some handoverMagic` (verified handover at `cut.pc` with exact state). -/
 theorem QFollows.sound_cut {P : VerifiedProgram} (hS : Obeys sys C) {cut : HandoverCut} (hstk : cut.stackOk L = true) (hab : Y.aboveCut L cut = true)

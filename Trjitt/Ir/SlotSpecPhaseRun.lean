@@ -58,16 +58,37 @@ def Leads (P : PackedIrProg) (sys : SyscallHandler) (s s' : PackedIrState) : Pro
   ∃ J, 0 < J ∧ (∀ m, packedSemantics.runState P sys (J + m) s = packedSemantics.runState P sys m s') ∧
     ∀ f, f < J → ∃ v, packedSemantics.runState P sys f s = .halt .outOfCompute v
 
-/-- The ends of a program that cannot pay: at an instruction, or inside a system call, which leaves no units. The runtime reports the two as different
-errors. The call is not the one with which a residual gives up. -/
-def Broke (P : PackedIrProg) (e : ExitCode) (v : VmState) : Prop :=
-  e = .outOfCompute ∨ (e = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ P.getSlot v.pc ≠ .callSyscall SYS_BAIL)
+/-- A checked price for the registers and memory actually passed to the
+handler. Slot renaming can only change the PC and saved return addresses.
+The instruction itself has already consumed one unit. -/
+def Unpaid (c : SyscallCfg) (allow : UInt32 → Bool) (op : IrOpView) (regs : Array UInt64)
+    (mem : GuestMem) (cu : Int64) : Prop :=
+  ∃ hash k t T S S' u, op = .callSyscall hash ∧ allow hash = true ∧
+    PrefixRel T u t ∧ u.regs = regs ∧ u.mem = mem ∧ u.cu = cu - 1 ∧
+    sysSkip c hash t T S = some (k, S') ∧
+    0 < cu.toInt ∧ 0 ≤ u.cu.toInt ∧ u.cu.toInt < k.toNat
 
-/-- The program runs out of compute units, whatever its fuel. -/
-def Dies (P : PackedIrProg) (sys : SyscallHandler) (s : PackedIrState) : Prop :=
-  ∀ f, ∃ e v, packedSemantics.runState P sys f s = .halt e v ∧ Broke P e v
+/-- The terminal result at sufficient fuel. The syscall alternative uses
+the state just before dispatch, even if the handler overwrites its inputs. -/
+def Broke (c : SyscallCfg) (allow : UInt32 → Bool) (P : PackedIrProg) (u : VmState)
+    (e : ExitCode) (v : VmState) : Prop :=
+  (e = .outOfCompute ∧ v.cu ≤ 0) ∨
+  (e = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ v.pc = u.pc ∧ u.pc < P.numSlots ∧
+    Unpaid c allow (P.getSlot u.pc) u.regs u.mem u.cu)
+
+/-- At fuel n the interpreter still reports its cutoff. With one more
+step and arbitrarily much additional fuel the same budget failure persists. -/
+def BudgetAt (c : SyscallCfg) (allow : UInt32 → Bool) (P : PackedIrProg)
+    (sys : SyscallHandler) (s : PackedIrState) (n : Nat) : Prop :=
+  (∀ f, f ≤ n → ∃ v, packedSemantics.runState P sys f s = .halt .outOfCompute v) ∧
+  ∃ u e v, packedSemantics.runState P sys n s = .halt .outOfCompute u ∧
+    (∀ m, packedSemantics.runState P sys (n + 1 + m) s = .halt e v) ∧ Broke c allow P u e v
+
+def Dies (c : SyscallCfg) (allow : UInt32 → Bool) (P : PackedIrProg)
+    (sys : SyscallHandler) (s : PackedIrState) : Prop := ∃ n, BudgetAt c allow P sys s n
 
 variable {P : PackedIrProg} {sys : SyscallHandler} {s s' s'' : PackedIrState}
+variable {c : SyscallCfg} {allow : UInt32 → Bool}
 
 theorem Leads.trans (h : Leads P sys s s') (h' : Leads P sys s' s'') : Leads P sys s s'' := by
   obtain ⟨J, j0, j1, j2⟩ := h
@@ -78,13 +99,15 @@ theorem Leads.trans (h : Leads P sys s s') (h' : Leads P sys s' s'') : Leads P s
   · obtain ⟨v, hv⟩ := k2 (f - J) (by omega)
     exact ⟨v, by rw [← hv, ← j1]; congr 1; omega⟩
 
-theorem Leads.dies (h : Leads P sys s s') (h' : Dies P sys s') : Dies P sys s := by
-  obtain ⟨J, j0, j1, j2⟩ := h
-  intro f
-  by_cases g : f < J
-  · obtain ⟨v, hv⟩ := j2 f g; exact ⟨_, v, hv, .inl rfl⟩
-  · obtain ⟨e, v, hv, hb⟩ := h' (f - J)
-    exact ⟨e, v, by rw [← hv, ← j1]; congr 1; omega, hb⟩
+theorem Leads.dies (h : Leads P sys s s') (h' : Dies c allow P sys s') : Dies c allow P sys s := by
+  obtain ⟨J, _, run, short⟩ := h
+  obtain ⟨n, early, u, e, v, pre, post, why⟩ := h'
+  refine ⟨J + n, fun f hf => ?_, u, e, v, (run n).trans pre, fun m => ?_, why⟩
+  · by_cases g : f < J
+    · exact short f g
+    rw [show f = J + (f - J) by omega, run]
+    exact early _ (by omega)
+  · rw [show J + n + 1 + m = J + (n + 1 + m) by omega, run, post]
 
 theorem runState_zero (P : PackedIrProg) (sys : SyscallHandler) (s : PackedIrState) : packedSemantics.runState P sys 0 s = .halt .outOfCompute s.vm := by
   simp only [PackedSemantics.runState]
@@ -128,11 +151,12 @@ theorem steps_leads {sys' : SyscallHandler} (h : Steps P sys s s') (he : stepPac
 
 theorem Steps.leads (h : Steps P sys s s') : Leads P sys s s' := (steps_leads h rfl).leads
 
-theorem dies_halt {e : ExitCode} {v : VmState} (h : stepPackedIr P sys s = .halt e v) (hb : Broke P e v) : Dies P sys s := by
-  intro f
-  cases f with
-  | zero => exact ⟨_, _, runState_zero P sys s, .inl rfl⟩
-  | succ f => exact ⟨e, v, by simp only [PackedSemantics.runState, packedSemantics, h], hb⟩
+theorem dies_halt {e : ExitCode} {v : VmState} (h : stepPackedIr P sys s = .halt e v)
+    (hb : Broke c allow P s.vm e v) : Dies c allow P sys s := by
+  refine ⟨0, fun f hf => ?_, _, _, _, runState_zero P sys s, fun m => ?_, hb⟩
+  · rw [show f = 0 by omega]; exact ⟨_, runState_zero P sys s⟩
+  · rw [Nat.add_comm 1 m]
+    simp only [PackedSemantics.runState, packedSemantics, h]
 
 /-- Without units a program stops at its next instruction. -/
 theorem stops_cu (h : s.vm.cu ≤ 0) (f : Nat) : ∃ v, packedSemantics.runState P sys f s = .halt .outOfCompute v := by
@@ -140,8 +164,24 @@ theorem stops_cu (h : s.vm.cu ≤ 0) (f : Nat) : ∃ v, packedSemantics.runState
   | zero => exact ⟨_, runState_zero P sys s⟩
   | succ f => exact ⟨s.vm, by simp only [PackedSemantics.runState, packedSemantics, stepPackedIr, h, ↓reduceIte]⟩
 
-theorem dies_cu (h : s.vm.cu ≤ 0) : Dies P sys s := fun f => by
-  obtain ⟨v, hv⟩ := stops_cu (P := P) (sys := sys) h f; exact ⟨_, v, hv, .inl rfl⟩
+theorem dies_cu (h : s.vm.cu ≤ 0) : Dies c allow P sys s :=
+  dies_halt (e := .outOfCompute) (v := s.vm) (by simp only [stepPackedIr, h, ↓reduceIte]) (.inl ⟨rfl, h⟩)
+
+/-- Peel a funded prefix. If the cutoff precedes its end, the only
+possible stable result there is an OOC with no units left. -/
+theorem Leads.peel (h : Leads P sys s s') {n : Nat} (d : BudgetAt c allow P sys s n) :
+    s'.vm.cu ≤ 0 ∨ ∃ k, k < n ∧ BudgetAt c allow P sys s' k := by
+  obtain ⟨J, pos, run, _⟩ := h
+  obtain ⟨early, u, e, v, pre, post, why⟩ := d
+  by_cases g : n < J
+  · have hh := post (J - (n + 1))
+    rw [show n + 1 + (J - (n + 1)) = J + 0 by omega, run, runState_zero] at hh
+    cases hh
+    exact .inl (why.resolve_right (fun h => by cases h.1)).2
+  refine .inr ⟨n - J, by omega, fun f hf => ?_, u, e, v, ?_, fun m => ?_, why⟩
+  · rw [← run]; exact early _ (by omega)
+  · rw [← run, show J + (n - J) = n by omega]; exact pre
+  · rw [← run, show J + (n - J + 1 + m) = n + 1 + m by omega, post]
 
 /-- What a host asserts of the calls a phase may skip, with fewer units than their price: they end the program and leave no units. -/
 def ExactPoor (c : SyscallCfg) (allow : UInt32 → Bool) (sys : SyscallHandler) : Prop :=
@@ -155,15 +195,29 @@ theorem sysSkip_not_bail {c : SyscallCfg} {h : UInt32} {t : VmState} {T : Marks}
   rw [if_neg (by decide), if_neg (by decide), if_neg (by decide), if_neg (by decide), if_neg (by decide), if_neg (by decide), if_neg (by decide)] at hk
   cases hk
 
+theorem Dies.outcome (d : Dies c allow P sys s) (f : Nat) :
+    ∃ e v, packedSemantics.runState P sys f s = .halt e v ∧
+      (e = .outOfCompute ∨ (e = .syscallAbort ∧ v.cu.toInt ≤ 0 ∧ P.getSlot v.pc ≠ .callSyscall SYS_BAIL)) := by
+  obtain ⟨n, early, u, e, v, _, post, why⟩ := d
+  by_cases g : f ≤ n
+  · obtain ⟨w, hw⟩ := early f g
+    exact ⟨_, _, hw, .inl rfl⟩
+  refine ⟨e, v, by rw [show f = n + 1 + (f - (n + 1)) by omega, post], ?_⟩
+  rcases why with h | ⟨he, hz, ep, _, _, _, _, _, _, _, _, op, _, _, _, _, _, price, _⟩
+  · exact .inl h.1
+  refine .inr ⟨he, hz, ?_⟩
+  rw [ep, op]
+  exact fun eq => sysSkip_not_bail price (by injection eq)
+
 section
-variable {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {st : VmState} {I : ByteArray}
+variable {M : SysModel} {st : VmState} {I : ByteArray}
 
 theorem int64_le_zero {x : Int64} : x ≤ 0 ↔ x.toInt ≤ 0 := by rw [Int64.le_iff_toInt_le]; exact Iff.rfl
 
 /-- A no-op of `n` units. -/
 theorem nop_run {s : PackedIrState} {a : Trail} (h : On I st s a) (hle : (a.k : Int) ≤ st.cu.toInt) (n : UInt8) (hop : P.getSlot a.t.pc = .nop n) (hlt : a.t.pc < P.numSlots) :
     let b : Trail := { a with t := { a.t with pc := a.t.pc + 1 }, k := a.k + Nat.max 1 n.toNat }
-    ((b.k : Int) ≤ st.cu.toInt → ∃ s', On I st s' b ∧ Steps P sys s s') ∧ (st.cu.toInt < b.k → Dies P sys s) := by
+    ((b.k : Int) ≤ st.cu.toInt → ∃ s', On I st s' b ∧ Steps P sys s s') ∧ (st.cu.toInt < b.k → Dies c allow P sys s) := by
   intro b
   have hpc : s.vm.pc = a.t.pc := h.rel.pc
   have hcu := h.cu
@@ -204,13 +258,21 @@ theorem nop_run {s : PackedIrState} {a : Trail} (h : On I st s a) (hle : (a.k : 
       have hge : s.vm.cu.toInt < (C : Int) := by omega
       simp only [hm, hge, ↓reduceIte] at hs
       split at hs
-      · exact dies_halt hs (.inl rfl)
-      · intro f
-        cases f with
-        | zero => exact ⟨_, _, runState_zero P sys s, .inl rfl⟩
-        | succ f =>
-          simp only [PackedSemantics.runState, packedSemantics, hs]
-          split <;> exact ⟨_, _, rfl, .inl rfl⟩
+      · exact dies_halt hs (.inl ⟨rfl, by show (0 : Int64) ≤ 0; decide⟩)
+      · let j := s.vm.cu.toInt.toNat - 1
+        have cut : ∀ f, ∃ v, packedSemantics.runState P sys f s = .halt .outOfCompute v := by
+          intro f
+          cases f with
+          | zero => exact ⟨_, runState_zero P sys s⟩
+          | succ f =>
+            simp only [PackedSemantics.runState, packedSemantics, hs]
+            split <;> exact ⟨_, rfl⟩
+        obtain ⟨u, hu⟩ := cut j
+        refine ⟨j, fun f _ => cut f, u, .outOfCompute, { s.vm with cu := 0, pc := s.vm.pc + s.vm.cu.toInt.toNat },
+          hu, fun m => ?_, .inl ⟨rfl, by show (0 : Int64) ≤ 0; decide⟩⟩
+        rw [show j + 1 + m = (j + m) + 1 by omega]
+        simp only [PackedSemantics.runState, packedSemantics, hs]
+        rw [if_pos (by unfold j; omega)]
     · exact dies_cu (by rw [int64_le_zero]; omega)
 
 theorem phaseStep_k {a b : Trail} (hk : phaseStep c allow M P a = some b) : a.k ≤ b.k := by
@@ -224,7 +286,7 @@ theorem phaseStep_k {a b : Trail} (hk : phaseStep c allow M P a = some b) : a.k 
 /-- One step of a phase: the state it leads to, or the budget is too small and the program dies. -/
 theorem phaseStep_run (hM : M.Sound sys) (hX : Exact c allow sys) (hY : ExactPoor c allow sys) {s : PackedIrState} {a b : Trail} (h : On I st s a) (hle : (a.k : Int) ≤ st.cu.toInt)
     (hk : phaseStep c allow M P a = some b) :
-    ((b.k : Int) ≤ st.cu.toInt → ∃ s', On I st s' b ∧ Steps P sys s s') ∧ (st.cu.toInt < b.k → Dies P sys s) := by
+    ((b.k : Int) ≤ st.cu.toInt → ∃ s', On I st s' b ∧ Steps P sys s s') ∧ (st.cu.toInt < b.k → Dies c allow P sys s) := by
   unfold phaseStep at hk
   split at hk
   · rename_i n hop
@@ -261,9 +323,11 @@ theorem phaseStep_run (hM : M.Sound sys) (hX : Exact c allow sys) (hY : ExactPoo
       have hrel1 : PrefixRel T { s.vm with cu := s.vm.cu - 1, pc := s.vm.pc + 1 } { t with pc := t.pc + 1 } := PrefixRel.jump (T := T) (t := t) h.rel (s.vm.cu - 1) _ _ (congrArg (· + 1) hpc)
       have h1 := sub_one_toInt hp
       obtain ⟨v', hv', hc'⟩ := hY _ _ _ hal ⟨_, _, _, _, hrel1, hs⟩ (by show 0 ≤ (s.vm.cu - 1).toInt; omega) (by show (s.vm.cu - 1).toInt < _; push_cast at hb; omega)
-      refine dies_halt (e := .syscallAbort) (v := { v' with pc := s.vm.pc }) ?_ (.inr ⟨rfl, hc', by
-        show P.getSlot s.vm.pc ≠ _
-        rw [hpc, hop]; intro e; injection e with e; exact sysSkip_not_bail hs e⟩)
+      refine dies_halt (e := .syscallAbort) (v := { v' with pc := s.vm.pc }) ?_
+        (.inr ⟨rfl, hc', rfl, by rw [hpc]; exact hlt, hash, n, _, _, _, _, _,
+          by rw [hpc]; exact hop, hal, hrel1, rfl, rfl, rfl, hs, hp,
+          by show 0 ≤ (s.vm.cu - 1).toInt; omega,
+          by show (s.vm.cu - 1).toInt < _; push_cast at hb; omega⟩)
       rw [step_warm P sys s (by rw [int64_le_zero]; omega) (by rw [hpc]; exact hlt) h.warm, hpc, hop]
       simp only [stepOpView, IrOpView.slotSpan]
       rw [← hpc]
@@ -286,7 +350,7 @@ theorem phaseRun_k : ∀ (n : Nat) (a b : Trail), phaseRun c allow M P n a = som
 /-- **A phase, for every budget.** -/
 theorem phaseRun_run (hM : M.Sound sys) (hX : Exact c allow sys) (hY : ExactPoor c allow sys) : ∀ (n : Nat) (a b : Trail) (s : PackedIrState), 0 < n → phaseRun c allow M P n a = some b →
     On I st s a → (a.k : Int) ≤ st.cu.toInt →
-    ((b.k : Int) ≤ st.cu.toInt → ∃ s', On I st s' b ∧ Leads P sys s s') ∧ (st.cu.toInt < b.k → Dies P sys s)
+    ((b.k : Int) ≤ st.cu.toInt → ∃ s', On I st s' b ∧ Leads P sys s s') ∧ (st.cu.toInt < b.k → Dies c allow P sys s)
   | 0, _, _, _, h0, _, _, _ => absurd h0 (Nat.lt_irrefl 0)
   | n + 1, a, b, s, _, h, hs, hle => by
     obtain ⟨a', h1, h2⟩ := Option.bind_eq_some_iff.mp h
@@ -519,7 +583,7 @@ theorem glue_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M : SysModel} {φ
     (hX : Exact c allow sys) (hY : ExactPoor c allow sys) {n m : Nat} {x z : PrefixState} (h : glue c allow M φ B R n m x = some z) (hn : 0 < n) (hm : 0 < m) {s : PackedIrState} (hs : NoCache s)
     (hr : PrefixRel x.T s.vm x.t) :
     (∃ s', NoCache s' ∧ PrefixRel z.T s'.vm z.t ∧ Twin R sys sys' s s' ∧ Leads B sys { s with vm := φ.map s.vm } { s' with vm := φ.map s'.vm }) ∨
-      (Dies R sys s ∧ Dies B sys { s with vm := φ.map s.vm }) := by
+      (Dies c allow R sys s ∧ Dies c allow B sys { s with vm := φ.map s.vm }) := by
   unfold glue at h
   dsimp only at h
   split at h

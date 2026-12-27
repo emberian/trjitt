@@ -3,6 +3,7 @@ import Trjitt.Sbpf
 import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedSem
+import Trjitt.Ir.FusedPipeline
 import Trjitt.Ir.PackedStats
 import Trjitt.Ir.CfgSummary
 import Trjitt.Backend.MachPlan
@@ -66,6 +67,46 @@ theorem mkSolanaState_regsWf (inputData : ByteArray) (budget : Int64)
     (entryPc : Nat) (r2Init : UInt64) :
     RegsWf (mkSolanaState inputData budget entryPc r2Init) := by
   simp [RegsWf, mkSolanaState]
+
+/-- Raw text for the v1 dynamic-frame example of `witness_v1_dyn_stack_win`.
+Spill r1 and r2 in the newly reserved 64 bytes, read two words and restore r10. -/
+def dynamicFrameText : ByteArray := ⟨#[
+  0x07, 0x0a, 0, 0, 0xc0, 0xff, 0xff, 0xff,
+  0x7b, 0x1a, 0, 0, 0, 0, 0, 0,
+  0x7b, 0x2a, 8, 0, 0, 0, 0, 0,
+  0x79, 0xa0, 0, 0, 0, 0, 0, 0,
+  0x79, 0xa4, 16, 0, 0, 0, 0, 0,
+  0x0f, 0x40, 0, 0, 0, 0, 0, 0,
+  0x07, 0x0a, 0, 0, 64, 0, 0, 0,
+  0x95, 0, 0, 0, 0, 0, 0, 0]⟩
+
+def dynamicFrameProgram : VerifiedProgram :=
+  (verifyProgramWithConfig .v1 dynamicFrameText).toOption.get (by decide +kernel)
+
+set_option maxRecDepth 8192 in
+theorem dynamic_frame_raw_witness :
+    verifyProgramWithConfig .v1 dynamicFrameText = .ok dynamicFrameProgram ∧
+    dynamicFrameProgram.insns[0]? = some (some (.alu64Imm .add 10 (-64))) ∧
+    dynamicFrameProgram.insns[6]? = some (some (.alu64Imm .add 10 64)) ∧
+    (FusedPipeline.optimizePackedQuick.run (liftVerifiedProgram dynamicFrameProgram)).getSlot 0 = .frameBump (-64) ∧
+    (FusedPipeline.optimizePackedQuick.run (liftVerifiedProgram dynamicFrameProgram)).getSlot 6 = .frameBump 64 ∧
+    ∃ z, Sbpf.runFuel dynamicFrameProgram defaultSyscallHandler 8 (mkSolanaState .empty 8 0 37) = .halt .ok z ∧
+      z.getReg 10 = 0x200000080 ∧ z.getReg 0 = 0x400000000 ∧ z.cu = 0 ∧
+      z.mem.load .b8 0x200000040 = some 0x400000000 ∧ z.mem.load .b8 0x200000048 = some 37 := by
+  have accepted (r : Except VerifyError VerifiedProgram) (h : r.toOption.isSome = true) :
+      r = .ok (r.toOption.get h) := by cases r <;> first | rfl | cases h
+  let ok := fun o : StepOutcome => match o with | .halt .ok _ => true | _ => false
+  let last := fun o : StepOutcome => match o with | .halt _ t | .cont t => t
+  have done (o : StepOutcome) (h : ok o = true) : o = .halt .ok (last o) := by
+    cases o with
+    | cont _ => cases h
+    | halt c _ => cases c <;> first | rfl | cases h
+  let result := Sbpf.runFuel dynamicFrameProgram defaultSyscallHandler 8 (mkSolanaState .empty 8 0 37)
+  refine ⟨accepted _ (by decide +kernel), by decide +kernel, by decide +kernel, by decide +kernel,
+    by decide +kernel, last result, done result (by decide +kernel), ?_⟩
+  decide +kernel
+
+#trjitt_verify_axioms dynamic_frame_raw_witness
 
 /-- Append a little-endian `UInt64` onto a `ByteArray`. -/
 def pushU64LE (b : ByteArray) (v : UInt64) : ByteArray :=

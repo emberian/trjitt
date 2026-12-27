@@ -73,8 +73,9 @@ structure StoreTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) 
   serv  : L.Servable feat env m s → L'.Servable feat env m s'
   trans : Translated ver feat cfg env L' m w addr v res s'
 
-/-- The store helper's other answer: the store would need the host, and the meter is below 0. Nobody was asked, and the
-    guest's memory and the layout are as they were. -/
+/-- A zero return with a negative entry meter. The same layout maps the guest
+    memory and preserves servability if it held on entry. This predicate records neither the
+    reason for refusal nor whether a callback occurred. -/
 structure StoreRefused (ver : Version) (feat : Features) (env : HostEnv) (L L' : HostLayout) (m : GuestMem)
     (res : BitVec 64) (s s' : State) : Prop where
   low    : (s.cpu.gpr.get Trjitt.Emit.X64Encoder.r15).toInt < 0

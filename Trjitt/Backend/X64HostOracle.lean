@@ -11,10 +11,9 @@ what one such call may do (`HostCallContract`) and extends the ISA machine with 
 transition (`X64Arch.oracleMachine`).
 
 * `GuestMapped` relates a guest `GuestMem` to the host context, the four flat regions, the accounts and the
-  `TrjittExtRegion` table that shows them in pieces (`TableOk`), and fixes what `TRJITT_EXT_REGION_COW` and
-  `TRJITT_EXT_REGION_GROWABLE` mean for a guest region (`Piece`).
-* `HostCallContract` has two modes, told apart by `ctx.fault_kind` at the call: the
-  `FAULT_STORE_AV` callback and a guest syscall of a `SyscallHandler`.
+  `TrjittExtRegion` table that shows them in pieces (`TableOk`). `Piece` constrains the two low
+  permission bits. The growable flag and the path to a callback are separate concerns.
+* `HostCallContract` covers store faults, load faults and guest system calls.
 * `refusingHost` is an instance for the default syscall handler that returns from every call.
 -/
 
@@ -223,13 +222,10 @@ def flatBase : MemRegionId → UInt64
 def guestDisjoint (a b : MemRegion) : Prop :=
   a.vaddr.toNat + a.data.size ≤ b.vaddr.toNat ∨ b.vaddr.toNat + b.data.size ≤ a.vaddr.toNat
 
-/-- **Entry `e` shows a piece of the guest region `g`, whose bytes the host keeps at `p`.**
-
-    * `flags &&& 3 = 1` (`WRITABLE`, not `COW`): stores go straight to `host_ptr`.
-    * `flags &&& 3 = 2` (`COW`): the guest region is writable, but the first store asks the host.
-    * any other value of `flags &&& 3`: the guest region is read-only.
-    * `flags &&& 4 ≠ 0` (`GROWABLE`): a store past the entry asks the host too. The guest semantics has no
-      growth by a store: such a store faults, so a host that keeps the contract refuses it. -/
+/-- An entry lies within the guest region and its host pointer includes the same
+    offset. The guest region is writable exactly when the two low flag bits indicate
+    direct write (1) or copy-on-write (2). Higher bits, including GROWABLE, are free here.
+    No execution or callback follows from this predicate alone. -/
 structure Piece (g : MemRegion) (p : Addr) (e : ExtEntry) : Prop where
   lo           : g.vaddr.toNat ≤ e.vmAddr.toNat
   hi           : e.vmAddr.toNat + e.len.toNat ≤ g.vaddr.toNat + g.data.size
@@ -635,7 +631,8 @@ structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Host
     they were. If the callback reports success (`ctx.exit_code = 0`) the faulting bytes now lie in the open part of a
     flat region, or in the entry the search finds for them, which is writable and not `COW` (accounts and the table may have
     moved, and the table may show other pieces), and `fault_vaddr`, `fault_len`, `fault_kind` are zero again. Success therefore makes
-    the retried store hit. A call that reports failure opens nothing. Spare memory for every pending entry before the call leaves spare
+    the retried store hit. Failure preserves the opened lengths of flat regions. Account
+    entries may change their COW status. Spare memory for every pending entry before the call leaves spare
     memory for every entry still pending after it. -/
 structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State)
@@ -649,9 +646,9 @@ structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
               env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0) ∧
             (env.exitCode t.proc.mm.mem ≠ 0 → L'.opened = L.opened)
 
-/-- State at the first instruction of a `FAULT_LOAD_AV` (`1`) callback for a `width`-byte guest load
-    at `vaddr` on an extended region carrying `TRJITT_EXT_REGION_LAZY_READ` (`0x8`), with `cu` the
-    compute meter the emitted code wrote to `ctx.cu`. -/
+/-- The load-fault callback ABI, environment, descriptor, meter and guest mapping at
+    entry, together with the absence of a current load hit. The candidate and lazy-read bit
+    belong to the separate dispatch condition `LoadNeedsHost`. -/
 structure LoadFaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : State)
     (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
@@ -776,7 +773,8 @@ structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
   load_sound : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     LoadFaultEntry ver prof.feat env L m vaddr width cu s tables →
     LoadFaultResult ver prof.feat env L m vaddr width cu s t tables ∧ g' = g
-  /-- A store the guest semantics accepts is not refused. -/
+  /-- Given `canServe s`, a store-fault call for a guest-accepted store succeeds.
+      The contract allows a host with no such states. -/
   fault_live : ∀ {s g t g' L m vaddr width cu}, call s g t g' →
     FaultEntry ver prof.feat env L m vaddr width cu s tables →
     GuestStoreOk m vaddr width → canServe s →

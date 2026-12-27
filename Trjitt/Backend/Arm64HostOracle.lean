@@ -312,7 +312,8 @@ structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
 def RegsHeld (env : HostEnv) (s t : ArmState) : Prop :=
   ∀ x : BitVec 64, env.ctx.toNat ≤ x.toNat → x.toNat < env.ctx.toNat + 0x58 → t.mem x = s.mem x
 
-/-- State after a `FAULT_STORE_AV` callback returned. On success the retried store hits; a call that reports failure opens nothing. -/
+/-- A successful store callback makes the retry hit. Failure preserves the opened
+    lengths of the flat regions. The remapped account entries can have different COW flags. -/
 structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState)
     (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
@@ -332,8 +333,9 @@ def ArmLoadHit (L : HostLayout) (m : GuestMem) (vaddr : UInt64) (width : Nat) : 
     vaddr.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) ∨
   ∃ k, Candidate L vaddr k ∧ vaddr.toNat - (L.ext k).vmAddr.toNat + width ≤ (L.ext k).len.toNat
 
-/-- State at the first instruction of a `FAULT_LOAD_AV` (`1`) callback for a `width`-byte guest load
-    at `vaddr` on an extended region carrying `TRJITT_EXT_REGION_LAZY_READ` (`0x8`). -/
+/-- Entry to a load-fault callback records its ABI, descriptor, meter, mapping and
+    lack of a current load hit. A candidate carrying the lazy-read flag requires a separate
+    dispatch argument. -/
 structure LoadFaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : ArmState)
     (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where

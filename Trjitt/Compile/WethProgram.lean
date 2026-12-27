@@ -43,9 +43,36 @@ set_option autoImplicit false
     least fuel that suffices; any larger one gives the same outcome). -/
 def wethFuel : Nat := 256
 
-/-- The variables of `wethTransfer` fit in registers: nothing is kept in the stack frame. -/
-theorem wethTransfer_frameWords : frameWords wethTransferLcnf = 0 :=
-  frameWords_eq_zero (by decide +kernel)
+/-- Register allocation succeeds on the first plan and emits at least one instruction.
+    ELF construction and the step bound remain separate hypotheses of `wethElf_runs`. -/
+theorem wethTransfer_alloc :
+    ∃ (pl : AllocPlan) (code : List Insn),
+      compileWith pl wethTransferLcnf = .ok code ∧
+      compileAlloc wethTransferLcnf = .ok (pl, code) ∧
+      pl.frame = 0 ∧ pl.spills = ∅ ∧ code ≠ [] := by
+  let pl : AllocPlan :=
+    { frame := 0, affine := affinity [] (eraseZeroQtyFun wethTransferLcnf).body ∅ }
+  have h : (match compileWith pl wethTransferLcnf with
+    | .ok (_ :: _) => true
+    | _ => false) = true := by decide +kernel
+  cases hc : compileWith pl wethTransferLcnf with
+  | error _ => rw [hc] at h; cases h
+  | ok code =>
+    refine ⟨pl, code, hc, ?_, rfl, rfl, ?_⟩
+    · unfold compileAlloc
+      dsimp only
+      rw [show compileWith { frame := 0, affine := affinity [] (eraseZeroQtyFun wethTransferLcnf).body ∅ }
+        wethTransferLcnf = .ok code from hc]
+    · intro he
+      rw [hc, he] at h
+      cases h
+
+#trjitt_verify_axioms wethTransfer_alloc
+
+/-- The successful allocation in `wethTransfer_alloc` reserves no frame words. -/
+theorem wethTransfer_frameWords : frameWords wethTransferLcnf = 0 := by
+  obtain ⟨pl, code, _, h, hz, _⟩ := wethTransfer_alloc
+  simp only [frameWords, h, hz]
 
 theorem wethElf_runs (out : CompiledElf) (h : compileToElf wethTransferLcnf = .ok out)
     (B : Nat) (hB : stepBound out.prog = some B)

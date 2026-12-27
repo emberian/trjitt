@@ -636,9 +636,9 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
 
 /-! ## 5. Cold indirect-call door (`add r15, phi; jmp label`) and shifted `callReg` -/
 
-/-- **From the pc-table entry of block `id` to its label**, shifting `r15` by `phi` through its cold
-    door when `phi ≠ 0` (0 steps when `phi = 0`). -/
-theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
+/-- Entering through a zero-potential table entry takes zero machine steps
+    and leaves the state unchanged. Otherwise the add and jump take two steps. -/
+theorem door_enter_exact (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
     (hs : StartsWf ir (drvInp plan)) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
     (htlt : tgt < ir.numSlots)
     (htgt : (drvInp plan).targets[tgt]! = id + 1) (hb : id + 1 < X64Stream.midBase)
@@ -646,7 +646,10 @@ theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : 
     (hphi : -(2 ^ 31 : Int) ≤ (meterAt ir plan id).phi ∧ (meterAt ir plan id).phi < 2 ^ 31)
     {d : Int} {ms : X64Arch.MachineState}
     (hL : LiveIn arch a ir plan vmE (finalAt ir plan (tableValue ir plan tgt).toNat) st d ms.1) :
-    ∃ k mt, StepN arch.machine k ms mt ∧ LiveIn arch a ir plan vmE (finalAt ir plan tgt) st (d - (meterAt ir plan id).phi) mt.1 := by
+    ∃ (k : Nat) (mt : X64Arch.MachineState),
+      (((meterAt ir plan id).phi = 0 ∧ k = 0 ∧ mt = ms) ∨
+       ((meterAt ir plan id).phi ≠ 0 ∧ k = 2)) ∧
+      StepN arch.machine k ms mt ∧ LiveIn arch a ir plan vmE (finalAt ir plan tgt) st (d - (meterAt ir plan id).phi) mt.1 := by
   have ev : tableValue ir plan tgt = (sDoors ir (drvInp plan)).2[id]! := by
     unfold tableValue pcValue
     have e0 : ((id + 1 == 0) = false) := beq_eq_false_iff_ne.mpr (by omega)
@@ -668,7 +671,7 @@ theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : 
     rcases hAt with ⟨-, hv⟩ | ⟨h1, -⟩
     · rw [hv, hhd] at hL
       rw [hphi0', Int.sub_zero]
-      exact ⟨0, ms, .zero _, hL⟩
+      exact ⟨0, ms, .inl ⟨rfl, rfl, rfl⟩, .zero _, hL⟩
     · rw [hphi0] at h1; cases h1
   | false =>
     let sj := (doorState ir (drvInp plan) (sMid ir (drvInp plan)).1 id).1
@@ -700,7 +703,23 @@ theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : 
     have hI' : MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL
         (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) st mt.1 :=
       memInv_quiet hq hI
-    exact ⟨2, mt, hstep, hrel, hat, HL, hI'⟩
+    have hn : (meterAt ir plan id).phi ≠ 0 := beq_eq_false_iff_ne.mp hphi0
+    exact ⟨2, mt, .inr ⟨hn, rfl⟩, hstep, hrel, hat, HL, hI'⟩
+
+/-- Reach the block label with the adjusted debit, forgetting the step count
+    given by `door_enter_exact`. -/
+theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
+    (hs : StartsWf ir (drvInp plan)) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
+    (htlt : tgt < ir.numSlots)
+    (htgt : (drvInp plan).targets[tgt]! = id + 1) (hb : id + 1 < X64Stream.midBase)
+    (hpc : ((drvInp plan).block id).startPc.toNat = tgt) (hhd : (drvInp plan).headers[id]!.startPc.toNat = tgt)
+    (hphi : -(2 ^ 31 : Int) ≤ (meterAt ir plan id).phi ∧ (meterAt ir plan id).phi < 2 ^ 31)
+    {d : Int} {ms : X64Arch.MachineState}
+    (hL : LiveIn arch a ir plan vmE (finalAt ir plan (tableValue ir plan tgt).toNat) st d ms.1) :
+    ∃ k mt, StepN arch.machine k ms mt ∧ LiveIn arch a ir plan vmE (finalAt ir plan tgt) st (d - (meterAt ir plan id).phi) mt.1 := by
+  obtain ⟨k, mt, -, steps, live⟩ :=
+    door_enter_exact h hcr T hs hid htlt htgt hb hpc hhd hphi hL
+  exact ⟨k, mt, steps, live⟩
 
 /-- **An indirect call at the end of its block**, at every call depth and for every target, for a guest with `β` units more than the meter. -/
 theorem callReg_run_beta {s : EmitState} {ms : X64Arch.MachineState} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan))
@@ -812,6 +831,7 @@ theorem callReg_run_beta {s : EmitState} {ms : X64Arch.MachineState} (h : Driver
 end Compiled
 
 #trjitt_verify_axioms mid_step_run
+#trjitt_verify_axioms door_enter_exact
 #trjitt_verify_axioms door_enter
 #trjitt_verify_axioms callReg_run_beta
 #trjitt_verify_axioms mid_return

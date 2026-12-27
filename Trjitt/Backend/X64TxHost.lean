@@ -142,7 +142,10 @@ theorem _root_.Trjitt.Backend.X64ServingHost.Quiet.trans {a b : ZellicX86.Memory
   ⟨h.same.trans k.same, fun x h1 h2 h3 => (k.ctx x h1 h2 h3).trans (h.ctx x h1 h2 h3), fun x h1 h2 => (k.stack x h1 h2).trans (h.stack x h1 h2),
     fun x h1 h2 => (k.code x h1 h2).trans (h.code x h1 h2)⟩
 
-/-- The first `k` accounts are private wherever `P` asks for it; everything else is as in `s`. -/
+/-- Selected in-range accounts below `k` are no longer pending.
+    `Quiet`, the mapping, flat pointers and spare space constrain the result.
+    Properties closed under arbitrary `moveAcct` calls survive. Unselected
+    accounts may also move or cease to be pending. -/
 structure Private (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout) (m : GuestMem) (s : State) (P : Nat → Prop) (k : Nat)
     (L1 : HostLayout) (mem : ZellicX86.Memory) : Prop where
   quiet  : Quiet env s mem
@@ -151,6 +154,14 @@ structure Private (ver : Version) (feat : Features) (env : HostEnv) (L : HostLay
   room   : L1.Servable feat env m (s.withMem mem)
   preserve : ∀ {Q : HostLayout → Prop}, Q L → (∀ {K}, Q K → ∀ i a, Q (moveAcct K i a)) → Q L1
   done   : ∀ i, i < k → i < m.extRegions.size → P i → ¬ L1.Pending i
+
+/-- Privatizing a prefix cannot introduce a pending account, even
+    outside that prefix. A pending account in the result was pending before. -/
+theorem Private.pending_before {P : Nat → Prop} {k i : Nat} {L1 : HostLayout} {mem : ZellicX86.Memory}
+    (h : Private ver feat env L m s P k L1 mem) (hp : L1.Pending i) : L.Pending i := by
+  refine h.preserve (Q := fun K => K.Pending i → L.Pending i) id ?_ hp
+  intro K prev j base pending
+  exact prev (moved_pending pending).2
 
 theorem privatize (henv : EnvOk feat env s) (hm : GuestMapped ver feat env L m s) (hs : L.Servable feat env m s) (P : Nat → Prop) :
     ∀ k, ∃ L1 mem, Private ver feat env L m s P k L1 mem := by
@@ -557,6 +568,7 @@ theorem memoryHost_serves (ver : Version) (prof : Profile) (env : HostEnv) {sys 
 end
 
 #trjitt_verify_axioms sameMem_of_mapped
+#trjitt_verify_axioms Private.pending_before
 #trjitt_verify_axioms privatize
 #trjitt_verify_axioms written_mapped
 #trjitt_verify_axioms answer_exists

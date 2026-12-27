@@ -1228,16 +1228,26 @@ theorem fault_entry : FaultEntry .v3 X64Machine.zellicBaseProfile.feat faultEnv 
     cu := by decide +kernel
     mapped := fault_mapped }
 
-/-- A callback state with a one-entry table pending copy-on-write, a store the guest accepts, and
-    spare memory to serve it. -/
+/-- A pending entry for the only external account covers a writable
+    eight-byte guest store. The host has space to serve the fault. -/
+theorem fault_state_external : ∃ (env : HostEnv) (L : HostLayout) (m : GuestMem) (s : State),
+    FaultEntry .v3 X64Machine.zellicBaseProfile.feat env L m 0x500000000 8 0 s ∧
+    L.Servable X64Machine.zellicBaseProfile.feat env m s ∧
+    GuestExtStoreOk m 0x500000000 8 ∧ m.extRegions.size = 1 ∧ L.count = 1 ∧ L.Pending 0 :=
+  ⟨faultEnv, faultLayout, faultGuest, faultState, fault_entry, fault_servable,
+    ⟨0, by decide, rfl, by decide +kernel, by decide +kernel⟩, rfl, rfl, ⟨0, by decide, rfl, by decide⟩⟩
+
+/-- The general store witness keeps the guest account count. See
+    `fault_state_external` for the table count, address, width and external store. -/
 theorem fault_state_exists : ∃ (env : HostEnv) (L : HostLayout) (m : GuestMem) (vaddr : UInt64)
     (width : Nat) (cu : BitVec 64) (s : State),
     FaultEntry .v3 X64Machine.zellicBaseProfile.feat env L m vaddr width cu s ∧
     L.Servable X64Machine.zellicBaseProfile.feat env m s ∧ GuestStoreOk m vaddr width ∧
-    m.extRegions.size = 1 ∧ L.Pending 0 :=
-  ⟨faultEnv, faultLayout, faultGuest, 0x500000000, 8, 0, faultState, fault_entry, fault_servable,
-    .inr ⟨0, by decide, rfl, by decide +kernel, by decide +kernel⟩, rfl, ⟨0, by decide, rfl, by decide⟩⟩
+    m.extRegions.size = 1 ∧ L.Pending 0 := by
+  obtain ⟨env, L, m, s, entry, room, ext, size, -, pending⟩ := fault_state_external
+  exact ⟨env, L, m, 0x500000000, 8, 0, s, entry, room, .inr ext, size, pending⟩
 
+#trjitt_verify_axioms fault_state_external
 #trjitt_verify_axioms fault_state_exists
 
 #trjitt_verify_axioms flat_size_le

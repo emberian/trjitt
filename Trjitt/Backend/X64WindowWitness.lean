@@ -379,6 +379,8 @@ theorem short_on_the_edge (arch : X64Arch) : Returns arch 4 0x200000000 .outOfCo
 /-- No region holds address 0: the check fails for good, and the replay reports the first load. -/
 theorem no_window (arch : X64Arch) : Returns arch 10 0 .accessViolation 9 0 := returns_of arch (by decide +kernel) (by decide) (by decide)
 
+#trjitt_verify_axioms shape
+#trjitt_verify_axioms shares
 #trjitt_verify_axioms hot_eq
 #trjitt_verify_axioms covered
 #trjitt_verify_axioms windowed_run

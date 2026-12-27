@@ -13,8 +13,8 @@ or a window register, or a call of a translation helper followed by the access.
 
 `MemInv` is the block invariant these slots rely on and keep: `X64Rel.Inv` for the registers,
 frame headers and flat regions, `GuestMapped` for all guest memory including the ext-region
-table, and where `rsp` stands in the native stack. `MemInv.stored` is the one place where a guest
-store is shown to keep it.
+table, and where `rsp` stands in the native stack. `MemInv.stored` reconstructs this invariant
+after a framed write given a mapping for the updated guest memory.
 -/
 
 namespace Trjitt.Backend.X64OpSimMem
@@ -465,9 +465,10 @@ theorem SameExts.of_layout {m m' : GuestMem} (h : ExtMemLayoutEq m m') : SameExt
     rw [getElem!_pos m.extRegions i hi, getElem!_pos m'.extRegions i (by rw [← h.2.1]; exact hi)]
     exact this.2.1.symm⟩
 
-/-- **A guest store keeps the invariant.** `t` is `s` after the `w` low bytes of `v` were written
-    at `sp.base + o`, inside a span that holds guest data, and `m'` is the guest memory the host
-    then holds. -/
+/-- Rebuild `MemInv` after writing the list `bs` into an owned span.
+    The caller supplies the post-write guest mapping and the region, frame
+    and register facts. In `slot_stored`, the store site and the machine step
+    connect these bytes to the low bytes of a particular value. -/
 theorem MemInv.stored {sp : HostSpan} {o : Nat} {bs : List Byte}
     (hI : MemInv ver cfg feat env HL L top st s)
     (hexts : SameExts st.vm.mem st'.vm.mem) (hsp : HL.Owns st.vm.mem sp) (hw : X64StoreFaultGuest.WroteIn s t sp o bs)

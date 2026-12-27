@@ -6,9 +6,9 @@ import Trjitt.Backend.X64PubkeySlow
 /-!
 # A block that ends in a pubkey comparison
 
-`ride_pubkey`: in front of the comparison the host checks the windows of both keys. If they are good it compares 32 bytes at once and branches.
-If a check fails for good, the replay is the comparison again with a check at each of its eight loads: it branches, or the guest halts at the
-first load that faults and the host reports it. Neither path changes a guest register, as the guest's own step does not.
+The comparison can use the checked windows or replay the loads. `ride_pubkey`
+summarizes the outcome through `Rode`. The outcome records neither the access
+trace nor which guard sent execution to replay.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
@@ -335,7 +335,9 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {E : Nat → VmState →
 
 /-! ## The slice -/
 
-/-- **A pubkey comparison behind its checks.** -/
+/-- A positive guest path and a native run can continue at the slice end
+    with the certificates restored. The alternative is a general block exit
+    through `Out`. Neither case promises equality of the full guest register file. -/
 theorem ride_pubkey (X : Setting arch a ir plan fast H) {E : Nat → VmState → Int → PackedIrState → State → Prop} {i : Nat} (hi : i < plan.blocks.size)
     {vm0 vmE : VmState} {β : Int}
     {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g0 g1 : WindowGuardPlan}

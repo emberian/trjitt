@@ -4,8 +4,9 @@ import Trjitt.Backend.X64HaltSide
 /-!
 # A run behind the end of the units comes back
 
-`Went`: where a block's way out leads. `spent_back`: a guest whose units ran out before the head of a block runs on for finitely many blocks, asks the host for no
-system call, and the C caller is told that the units ran out.
+`Went` describes exits from a block. `spent_back` gives a finite oracle run
+returning out of compute with the same host return data and program ID.
+These endpoint equalities leave intermediate host events unspecified.
 -/
 
 set_option linter.unusedSimpArgs false
@@ -181,7 +182,9 @@ theorem Told0.of_low {β : Int} {code : ExitCode} {vm : VmState} {t : State} (h 
 theorem Tells.low {code : ExitCode} {vm : VmState} {v : Int} {t : State} (h : Tells a code vm v t) (hl : v < 0) : Told0 a t := by
   unfold Tells at h; rw [ite_eq_right (by omega)] at h; exact h
 
-/-- The guest without units in front of what its block ends with. No system call is made. -/
+/-- With a nonpositive adjusted balance at the final slot, the host
+    returns through `Back` or reaches `Stood` with a bounded positive debit.
+    Both runs preserve `HostSide` at the endpoint. They do not count calls. -/
 theorem hand_spent (X : Setting arch a ir plan fast H) {i cu : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
     {s : EmitState} {st : PackedIrState} {m : X64Arch.MachineState × HostSide} (h : HandAt ir plan i cu s st) (hv : -2 ^ 62 + 2 ^ 12 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β ≤ 0)
     (G : Guest ir plan fast sys vm0 vmE st m.2) (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st (β + 1) m.1.1) :

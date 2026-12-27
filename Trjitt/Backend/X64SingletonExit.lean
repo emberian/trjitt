@@ -259,11 +259,11 @@ inductive LoneOp (gd : WindowGuardPlan) : IrOpView → (CodeBuf → CodeBuf) →
 theorem LoneOp.grew {gd : WindowGuardPlan} {op : IrOpView} {out : CodeBuf → CodeBuf} (h : LoneOp gd op out)
     (b : CodeBuf) : Grew b (out b) := by cases h <;> infer_instance
 
-/-- **A singleton slice's first operation in a compiled program, from joint state to joint state.** The guest
-    takes one step and the host is `Live` behind the access; or the guest halts with an access violation and
-    the host is back in the C caller; or it is there out of units, where the guest pays the access only with the `β` units the meter
-    does not have. `x` is the vector register `saveWindows` copies the pointer to, or 0. The copy is
-    the pointer of the guard's window. A load moves nothing in guest memory's layout `HL` and keeps the other vector registers. -/
+/-- The access continues after one guest step, reports an access violation
+    with a nonnegative adjusted meter, or returns out of compute with a negative
+    one. On continuation a nonzero `x` saves the window pointer. For a load,
+    the layout is unchanged and `VecKept` preserves only the low halves outside
+    XMM6 and the optional save destination. -/
 theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias : Nat}
     {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop} {sys : SyscallHandler} {HL : HostLayout}
     {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {st : PackedIrState} {ms : X64Arch.MachineState}

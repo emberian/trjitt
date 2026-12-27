@@ -5,9 +5,9 @@ import Trjitt.Backend.X64LoadHelperProofs
 /-!
 # The translation helpers of a compiled program
 
-`compiled_loadsAt` and `compiled_storesAt`: in the image of every compiled program that meets
-`DriverFits`, the code at the `translateLoad` and `translateStore` labels translates guest
-addresses, for every entry state. The driver says where the emitted code lies
+`compiled_loadsAt` and `compiled_storesAt` require `DriverFits`, disabled frame gaps
+and the image bounds. Each helper has its own entry and mapping requirements.
+The store result also assumes a host that serves store faults. The driver says where the emitted code lies
 (`compiled_translateLoad`, `compiled_translateStore`, `compiled_refresh`). The store helper has one
 relocated field, the call of the window-table refresh; `storeTarget_emits` writes the helper as an
 item list, so `Emits.at_label` resolves that call. `compiled_imageOk` is everything `run_slots` asks
@@ -416,8 +416,11 @@ theorem compiled_refresh_emitted (h : DriverFits ir plan) :
   exact (emittedAt_final (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable L.wf (refresh_fixups _ _ _ _ _ _ _)
     (by rw [hb, CodeBuf.pushBytes_size]; omega) L.ext (wf_compiled h)).1
 
-/-- **Every compiled program translates its loads**, the lazy-read callback and the relocated call of
-    the window-table refresh included. -/
+/-- With frame gaps disabled, the image must fit the code span and have
+    size below `2^31`. At a mapped, servable entry with callback space, a lazy
+    miss without a fast hit gives the call in `LoadsAt.miss` even for negative
+    `r15`. A successful retry has valid tables and a load hit. The retry
+    predicate leaves the instruction sequence used to refresh the tables open. -/
 theorem compiled_loadsAt (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHandler}
     {P : HostLayout → GuestMem → Prop} [ReadableTable P]
     {H : HostCallContract ir.version a.profile env sys P}

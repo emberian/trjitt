@@ -8,7 +8,8 @@ syscall and store-fault callbacks, from the C call to the return to the C caller
 programs: arithmetic, memory, branches, direct and indirect calls at any depth, syscalls and `exit`. An indirect call may go to
 any slot: away from block starts the host runs the program's own text on the shared stepper (`Here.mid`).
 
-A match covers a whole block: afterwards the host stands in front of the head of the next one (`Stood`), and while the guest catches up it waits there.
+A continuing match reaches a block head or a position in the shared stepper.
+The host can wait there while the guest catches up.
 The guest may have fewer units than the block costs, and the native code may notice that only blocks later. The block is therefore run by the guest with units enough
 (`stood_run`), and `PPath.poorer_any` says what the guest itself does: the same, or it runs out on the way. Then the host comes back by itself (`spent_back`), without
 a change to the two host return fields, and the C caller is told that the units ran out.
@@ -411,7 +412,9 @@ theorem hand_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir pl
     rw [ec, ← cost] at at_
     exact .inl ⟨1, st', k, m', a, vmE, goes, run, .inl rfl, X.abi, G', goes_units X goes hu, .mid hcr cold at_⟩
 
-/-- **From in front of the head of a block** to the head of the next one, or to the end of the run. -/
+/-- From a block head, `Moves` gives progress to a later `Here` or an
+    eventual halt. The continuation can be a block head or a mid-block target
+    of an indirect call. It need not be the first head reached. -/
 theorem stood_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H) {i : Nat} {vm0 vmE : VmState} {st : PackedIrState}
     {m : X64Arch.MachineState × HostSide} (hu : UnitsOk st.vm) (G : Guest ir plan fast sys vm0 vmE st m.2) (S : Stood arch a ir plan (E a) i vmE 0 st m.1.1) :
     Moves arch a ir plan fast E H vm0 st m := by
@@ -660,7 +663,8 @@ theorem mid_moves (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan) 
 
 /-! ## 5. The C call -/
 
-/-- **From the C caller** to the entry block. -/
+/-- From an ABI call, match guest progress to a `Here` state or a halt.
+    This does not expose an intermediate `Stood` at the entry block. -/
 theorem start_moves (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H) {vm : VmState} (he : EntryState ir vm) (hu : UnitsOk vm)
     (hF : fast = true → StackOk ir.version ir.cfg vm)
     {m : X64Arch.MachineState × HostSide} (hg : m.2 = .of vm)
@@ -910,7 +914,11 @@ theorem program_run_mem_zero (X : Setting arch a ir plan fast H) (W : WaysAll ar
 
 #trjitt_verify_axioms program_run_mem_zero
 
-/-- The same without the memory. -/
+/-- A native return takes at least one step and matches the remaining units.
+    The status is exact except for a syscall abort, when it must be nonzero.
+    `Observed` checks the PC outside exhaustion and r0 on success. It omits
+    memory agreement. A model fuel cutoff reported as exhaustion with positive
+    units left requires no native return. -/
 theorem program_whole_run (X : Setting arch a ir plan fast H) (W : WaysAll arch a ir plan fast E H) (fuel : Nat)
     {vm vmF : VmState} {code : ExitCode} {m : X64Arch.MachineState × HostSide} (he : EntryState ir vm) (hu : UnitsOk vm)
     (hF : fast = true → StackOk ir.version ir.cfg vm) (hg : m.2 = .of vm)
@@ -923,6 +931,7 @@ theorem program_whole_run (X : Setting arch a ir plan fast H) (W : WaysAll arch 
 end Sim
 
 #trjitt_verify_axioms stood_moves
+#trjitt_verify_axioms start_moves
 #trjitt_verify_axioms mid_moves
 #trjitt_verify_axioms programSim
 #trjitt_verify_axioms program_run_mem

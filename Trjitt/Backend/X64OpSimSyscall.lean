@@ -4,7 +4,9 @@ import Trjitt.Backend.X64SyscallFar
 /-!
 # `callSyscall` over the oracle machine
 
-`callSyscall_done`: site, trampoline, one contract step, trampoline, and back.
+`syscall_host_call` starts at the callback entry. It exhibits a contract
+transition and a native suffix for either handler outcome. `syscall_host`
+composes them into an oracle run. The call site is handled in `X64MemServe`.
 -/
 
 namespace Trjitt.Backend.X64OpSimCall
@@ -69,12 +71,10 @@ theorem held_moved {L : HostLayout} {m : ZellicX86.Memory} {F : List Fact} (h : 
   | w64 l v => cases l <;> exact ⟨h1, h2⟩
   | w32 l v => cases l <;> exact ⟨h1, h2⟩
 
-/-- **From the callback to the end of a syscall, over the oracle machine.** `s0` is the call site, `s1` the callback's first
-    instruction, with the guest synced into the context and the block's debit refunded. One contract step answers as the handler `sys`
-    does; the trampoline at `K` refills the window tables when regions may have moved, reloads the guest and
-    either returns to the call site, between slots again, or unwinds to the C caller with the
-    handler's exit code. -/
-theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
+/-- At the supplied callback state, the syscall entry contract holds.
+    One host transition followed by pure native execution reaches the endpoint
+    for the handler's answer. -/
+theorem syscall_host_call {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     {HL : HostLayout} {q K kS kR : Nat} {refund : Int} {s0 s1 : State} {gC : Gprs} {T X : BitVec 64} {hash pc32 refresh epi : UInt32}
     {bR bE : CodeBuf}
     (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
@@ -98,9 +98,11 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
       frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
     (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
-    arch.OReachSide H s1 (.of st.vm)
-      (SyscallDone arch a img ver cfg bias ret thunk HL st
-        kR (sys hash (syscallVm st)) s0) := by
+    SyscallEntry ver arch.profile.feat (oracleEnv a) HL (syscallVm st) hash s1 ∧
+    AtCallback (oracleEnv a) s1 ∧
+    ∃ t g', H.call s1 (.of st.vm) t g' ∧
+      ExecReach arch.profile t (fun u =>
+        SyscallDone arch a img ver cfg bias ret thunk HL st kR (sys hash (syscallVm st)) s0 u g') := by
   have hi : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) s0 := h.rel.2
   have hst := hwf.stack_lt
@@ -119,10 +121,7 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hp1 hal hrefund hgm hsv htr hT h1 gC1 gC2
   obtain ⟨t, g', hcall⟩ := H.returns (s := s1) (g := .of (syscallVm st))
     (Or.inr ⟨HL, syscallVm st, hash, hent, rfl⟩)
-  refine X64Arch.OReachSide.trans (X64Arch.OReachSide.call hat hcall) ?_
-  rintro u gu ⟨hu, hgu⟩
-  rw [hu, hgu]
-  clear hu hgu u gu
+  refine ⟨hent, hat, t, g', hcall, ?_⟩
   have hsysv := H.sysv hcall
   obtain ⟨hres, hside⟩ := H.sys_sound hcall hent
   -- the state after the callback
@@ -186,18 +185,18 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     · exact ⟨show 0x58 + 8 ≤ 2328 by decide, hhold.2⟩
     · exact ⟨show 0x78 + 8 ≤ 2328 by decide, hgmN.flat_ptr .stack⟩
     · exact ⟨show 0x60 + 4 ≤ 2328 by decide, rfl⟩
-  refine X64Arch.OReachSide.trans ((oreach_of_execReach H (sysBack_run (a := movedAbi a HL')
+  refine ExecReach.trans (sysBack_run (a := movedAbi a HL')
     (ver := ver) (cfg := cfg) (kR := kR)
     (v := fun i => (vmN.getReg i.toUInt8).toBitVec) (pcv := pc32.toBitVec.setWidth 64)
     (r10v := (st.vm.getReg 10).toBitVec) (cu := vmN.cu.toBitVec) (spv := HL'.flatPtr .stack)
     (ec := (oracleEnv a).exitCode t.proc.mm.mem) (fk := (oracleEnv a).faultKind t.proc.mm.mem) hwf' he2' hp1 hrip2 hrsp2 (held_moved hF2) htramp hrf
-    hemR)) _) ?_
-  rintro s3 _ ⟨⟨e3, r3, i3, p3, F3, w3, d3, t3, n3⟩, rfl⟩
+    hemR) ?_
+  rintro s3 ⟨e3, r3, i3, p3, F3, w3, d3, t3, n3⟩
   have z3 : RunIn arch.profile (movedAbi a HL') img (q + 24) s3 :=
     ⟨hwf', e3, by show q + 24 ≤ a.stackDepth + 8; omega⟩
-  refine X64Arch.OReachSide.trans ((oreach_of_execReach H (sysResume_run (a := movedAbi a HL') z3 r3
-    i3 p3 F3 htramp hbias hkR hepi)) _) ?_
-  rintro s4 _ ⟨h4, rfl⟩
+  refine ExecReach.trans (sysResume_run (a := movedAbi a HL') z3 r3
+    i3 p3 F3 htramp hbias hkR hepi) ?_
+  intro s4 h4
   -- facts common to both ends, once the run `s3 → s4` is known to stay in its zone
   have far : ∀ {k : Nat} {g : Gprs}, CS (movedAbi a HL') q (q + 24) true s3 k g [] s4 →
       FarSide arch a img ver HL' vmN q t s4 := by
@@ -234,7 +233,7 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     replace h4 := (ite_eq_left (show (oracleEnv a).exitCode t.proc.mm.mem = 0#32 from hec)).mp h4
     have hf := far h4
     have hstk' : HL'.flatPtr .stack = a.stackPtr := hstk.trans hHL.2.1
-    refine X64Arch.OReachSide.refl ⟨hside _ hs, HL', between_of_farSide hwf hroom h hsp hp1 hf (keep0 hf) hstk'
+    refine ExecReach.refl ⟨hside _ hs, HL', between_of_farSide hwf hroom h hsp hp1 hf (keep0 hf) hstk'
       ⟨k1, k3, k4⟩ h4.rip (fun i => ?_) (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl)
       (by rw [h4.gpr]; rfl) hdf2 ?_, hwf', placed_of_mapped hwf hgmN, hf.mapped,
       fun hsv => hf.serve (hfix (hsv.frame w1.pkru w1.frame.check (fun _ => rfl) rfl)), hstk',
@@ -280,13 +279,52 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
         exact resumeGprs_regs (v := fun i => (vm'.getReg i.toUInt8).toBitVec) (fun _ _ => rfl) i)
       (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl) hec hcode
       (by rw [h4.gpr]; exact hbandpc)
-    exact X64Arch.OReachSide.mono (oreach_of_execReach H (ExecReach.of_steps
-      (epilogue_haltRel arch.profile a img bE (off epi) ec _ _ s4 hwf hemE h4.rip hent4)) _)
-      fun _ _ hx => ⟨fun e => hec ((hcode (by rw [e]; decide)).trans (by rw [e]; rfl)), hx.1⟩
+    exact ExecReach.mono (ExecReach.of_steps
+      (epilogue_haltRel arch.profile a img bE (off epi) ec _ _ s4 hwf hemE h4.rip hent4))
+      fun _ hx => ⟨fun e => hec ((hcode (by rw [e]; decide)).trans (by rw [e]; rfl)), hx⟩
+
+/-- The oracle run from callback entry reaches `SyscallDone`. The separate
+    host transition and native suffix are available in `syscall_host_call`. -/
+theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
+    {HL : HostLayout} {q K kS kR : Nat} {refund : Int} {s0 s1 : State} {gC : Gprs} {T X : BitVec 64} {hash pc32 refresh epi : UInt32}
+    {bR bE : CodeBuf}
+    (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
+    (hrefund : refund.natAbs < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
+    (hkeeps : SyscallKeeps sys)
+    (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
+    (hHL : LayoutOf a HL)
+    (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
+    (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
+    (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
+    (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hp1 : q + 24 + 264 ≤ a.stackDepth)
+    (hT : T = load64 s0.proc.mm.mem (a.ctx.add 0xB0))
+    (h1 : SysAt arch.profile a img q s0 (T - a.codeBase).toNat gC
+      (callbackFacts a s0.cpu.gpr q (oHint K) kR (pc32.toBitVec.setWidth 64) (st.vm.getReg 10).toBitVec
+        (BitVec.ofNat 64 st.vm.frames.size) a.frameBase
+        (s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64) T X hash) s1)
+    (gC1 : gC.rdi = a.ctx) (gC2 : gC.rsp = a.stackBase.add q)
+    (htramp : TrampAt img off K bias refresh epi)
+    (hkR : kR < img.size)
+    (hrf : off refresh < img.size) (hepi : off epi < img.size)
+    (hemR : EmittedAt bR (emitRet (emitX64InitRegionTables ver cfg bR rdi
+      frameOffRoWinTbl frameOffWrWinTbl rsi)) img (off refresh))
+    (hemE : EmittedAt bE (emitX64EpilogueCommon bE) img (off epi)) :
+    arch.OReachSide H s1 (.of st.vm)
+      (SyscallDone arch a img ver cfg bias ret thunk HL st
+        kR (sys hash (syscallVm st)) s0) := by
+  obtain ⟨-, hat, t, g', call, suffix⟩ :=
+    syscall_host_call (H := H) hwf hroom himg hrefund hbias hpc hkeeps h hHL hgm hsv htr
+      hsp hp1 hT h1 gC1 gC2 htramp hkR hrf hepi hemR hemE
+  refine X64Arch.OReachSide.trans (X64Arch.OReachSide.call hat call) ?_
+  rintro u gu ⟨hu, hgu⟩
+  rw [hu, hgu]
+  exact X64Arch.OReachSide.mono (oreach_of_execReach H suffix g')
+    fun _ _ ⟨done, same⟩ => same.symm ▸ done
 
 
 end
 
+#trjitt_verify_axioms syscall_host_call
 #trjitt_verify_axioms syscall_host
 
 end Trjitt.Backend.X64OpSimCall

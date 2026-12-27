@@ -528,7 +528,9 @@ theorem find_any_way {va out : X64Reg} {store : Bool} {v : UInt64} {disp : Int32
     have hl5 : (mov64rr out va).length = 3 := rfl
     simp only [midAsm, ↓reduceIte, asmLen, List.map, List.sum_cons, List.sum_nil, Asm.len, hl5]; omega
 
-/-- Cold 2-way path of `find .any` for `va >>> 32 ≤ 4`: tries `row0` (`+0x118`) then `row1` (`+0x11A`). -/
+/-- For a tag at most four, the cold lookup reaches the return label
+    with a covering pointer or branches to `lOut`. The endpoint leaves open
+    which guesses were tried and why the lookup took the exit. -/
 theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     (R : FindRegs va out)
     (C : ImgCode prof s0 img env.code.base M)
@@ -565,11 +567,23 @@ theorem find_any_cold {va out : X64Reg} {store : Bool} {v : UInt64}
     (by rw [k1 va R.va_not_mem, hva]) (by rw [k1 rsp R.rsp_not_mem, hsp])).mono fun s2 ⟨g2, k2, h2⟩ => ?_
   exact ⟨g2, k1.trans k2, h2⟩
 
+/-- At either lookup exit, a memory predicate fixing the original memory
+    gives equality of the actual machine memories, including bytes outside the operand. -/
+theorem find_mem_eq {e : Addr} {k' : Nat} {g' : Gprs} {t : State}
+    (fixed : ∀ {mem vec}, M mem vec → mem = s0.proc.mm.mem)
+    (entry : At s0 e M k g s) (exit : At s0 e M k' g' t) :
+    t.proc.mm.mem = s.proc.mm.mem := by
+  obtain ⟨_, _, _, _, hs, ms⟩ := entry
+  obtain ⟨_, _, _, _, ht, mt⟩ := exit
+  exact (ht.mem.trans (fixed mt)).trans (hs.mem.trans (fixed ms)).symm
+
 /-! ## 4. Unified `find_run` for `.frame`, `.region i`, and `.any` -/
 
 set_option maxHeartbeats 800000 in
-/-- **Operand resolution (`find`)**: resolves `[v, v + n)` into host pointer `out` (`WinPtr`),
-    or branches to `lOut`. Clobbers only `rax` and `out`, and never writes memory. -/
+/-- Resolve the operand to a `WinPtr` or branch to `lOut`. Both endpoints
+    keep general registers other than `rax` and `out`. The memory predicate
+    implies equality with the initial memory at either endpoint by `find_mem_eq`.
+    It imposes no frame on intermediate steps. -/
 theorem find_run {va out : X64Reg} {sd : Side} {store : Bool} {v : UInt64}
     (R : FindRegs va out)
     (C : ImgCode prof s0 img env.code.base M)
@@ -959,6 +973,7 @@ end FindRun
 
 #trjitt_verify_axioms sideValid_of_valsHold
 #trjitt_verify_axioms find_any_cold
+#trjitt_verify_axioms find_mem_eq
 #trjitt_verify_axioms find_run
 
 end Trjitt.Backend.X64MemCall

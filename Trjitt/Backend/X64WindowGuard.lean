@@ -5,9 +5,9 @@ import Trjitt.Backend.X64PubkeySlice
 /-!
 # A guarded slice inside a block
 
-`ride_guarded`: in front of a guarded slice the host checks the windows, or takes their pointers back from vector registers. If they are
-good it runs the slice on their host pointers. If a check fails, the shared stepper or an unguarded copy replays the slice and the repair behind it makes the certificates good again. Either way the host is behind the slice with the guest behind the slice's operations, or the guest halts in the slice and
-the host reports it. `rides`: every window item of a covered program.
+A guarded slice can reuse certified pointers, check its windows or replay
+the guest operations. `ride_guarded` summarizes the outcomes of these paths.
+`rides` covers every window item of a covered program.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
@@ -35,7 +35,10 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-! ## The slice -/
 
-/-- **A guarded slice.** -/
+/-- A positive guest path can continue at `guardStop` with a corresponding
+    native state and certificates. The alternative `Out` includes transfers
+    to other blocks. The result identifies neither a failed guard nor a replay,
+    and does not force a halt inside the slice. -/
 theorem ride_guarded (X : Setting arch a ir plan fast H) {i : Nat}
     (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
     {st : PackedIrState} {m : X64Arch.MachineState × HostSide} {s e : EmitState} {sl : MachSlice} {g0 : WindowGuardPlan} {g1 : Option WindowGuardPlan}

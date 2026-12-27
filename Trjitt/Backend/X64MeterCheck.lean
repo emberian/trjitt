@@ -9,7 +9,8 @@ about it. `Meter.check` checks the finished plan, and `Meter.checked` falls back
 (every block pays its own cost and tests) if `check` returns `false`.
 
 This module proves:
-1. `checked_ok`: `Meter.checked ir hs callee` unconditionally satisfies `MeterOk ir hs callee`.
+1. `checked_ok_iff` characterizes when `Meter.checked ir hs callee` satisfies
+   `MeterOk ir hs callee`. Every header must have positive cost, including on fallback.
    In particular:
    - Every local edge agrees on the potential `phi` (`behind = m.phi - m.charge + cost`).
    - Every syscall (`.host`), internal call (`.call`), indirect call (`.callx`), and `.exit` ends
@@ -17,8 +18,8 @@ This module proves:
    - Every test-free path strictly increases `run` up to `bound = 1024`, and any untested callee is a
      leaf with `out ≤ bound`.
 2. `scanOf_sure_pos`: `1 ≤ (scanOf ir h).2` for every block.
-3. `stackRank_*_lt`: a single-`Nat` overrun rank showing that once `cu < -2 * reach`, every
-   non-halting block transition (local, leaf call, or exit) strictly decreases the rank.
+3. The `stackRank` lemmas prove strict decrease under the stated test, cost and
+   leaf conditions for local edges, leaf calls and exits.
 -/
 
 set_option autoImplicit false
@@ -393,6 +394,13 @@ theorem checked_ok (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : N
       rw [getElem!_pos _ i (by simp [hi]), Array.getElem_map, getElem!_pos _ i hi]) hc
   · exact plain_ok ir hs callee hpos
 
+/-- Positive header costs are necessary even when the checker falls back
+    to the plain plan, and sufficient for the checked plan. -/
+theorem checked_ok_iff (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) :
+    MeterOk ir hs callee (checked ir hs callee) ↔
+      ∀ i, i < hs.size → 0 < hs[i]!.blockMaxCu.toNat :=
+  ⟨fun ok i hi => (ok.block i hi).cost_pos, checked_ok ir hs callee⟩
+
 /-! ## 5. Exact pre-syscall and pre-exit meter, and bounded overrun measure -/
 
 /-- A syscall leaves zero residual potential in the plan. The corresponding
@@ -463,7 +471,20 @@ def stackRank (m : At) (retStack : List At) : Nat :=
 theorem frameRem_le_bound (m : At) : frameRem m ≤ bound := by
   unfold frameRem; split <;> omega
 
-/-- On any local edge `i -> j` to an untested block `j`, `stackRank` strictly decreases. -/
+/-- For untested blocks of the same leaf class, while the source has
+    budget left, strict rank decrease is equivalent to strict run growth. -/
+theorem stackRank_local_iff (m m' : At) (src : m.test = false) (dst : m'.test = false)
+    (leaf : m'.leaf = m.leaf) (room : m.run < bound) (retStack : List At) :
+    stackRank m' retStack < stackRank m retStack ↔ m.run < m'.run := by
+  have rem : frameRem m = bound - m.run := by simp [frameRem, src]
+  have rem' : frameRem m' = bound - m'.run := by simp [frameRem, dst]
+  unfold stackRank
+  rw [leaf, rem, rem']
+  unfold bound at room ⊢
+  cases m.leaf <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
+
+/-- Between two untested blocks with the same leaf flag, increasing
+    the run by at least the positive source cost strictly decreases the rank. -/
 theorem stackRank_local_lt {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool}
     {ms : Array At} {i j : Nat} (hi : BlockMeterOk ir hs callee ms i)
     (ht_i : ms[i]!.test = false) (ht_j : ms[j]!.test = false)
@@ -472,13 +493,7 @@ theorem stackRank_local_lt {ir : PackedIrProg} {hs : Array X64Stream.Header} {ca
     stackRank ms[j]! retStack < stackRank ms[i]! retStack := by
   have hpos := hi.cost_pos
   have hrb := hi.run_bound.resolve_left (by rw [ht_i]; decide)
-  have hlt : frameRem ms[j]! < frameRem ms[i]! := by
-    unfold frameRem; rw [ht_i, ht_j]; simp only [Bool.false_eq_true, ↓reduceIte]; omega
-  unfold stackRank
-  rw [hstep.2]
-  cases ms[i]!.leaf <;> simp only [Bool.false_eq_true, ↓reduceIte]
-  · exact Nat.mul_lt_mul_of_pos_right (Nat.add_lt_add_right hlt _) (by decide)
-  · exact Nat.add_lt_add_left hlt _
+  exact (stackRank_local_iff _ _ ht_i ht_j hstep.2 (by omega) retStack).mpr (by omega)
 
 /-- Calling an untested leaf callee `j` from untested non-leaf `i` (returning to block `r`)
     strictly decreases `stackRank`. -/
@@ -656,10 +671,12 @@ theorem scan_sure_doomed {ir : PackedIrProg} {sys : SyscallHandler} {endPc : Nat
 #trjitt_verify_axioms scanOf_sure_pos
 #trjitt_verify_axioms plain_ok
 #trjitt_verify_axioms check_ok
+#trjitt_verify_axioms checked_ok_iff
 #trjitt_verify_axioms checked_ok
 #trjitt_verify_axioms BlockMeterOk.host_residual_zero
 #trjitt_verify_axioms BlockMeterOk.exit_exact
 #trjitt_verify_axioms BlockMeterOk.tested_fails_of_cu_low
+#trjitt_verify_axioms stackRank_local_iff
 #trjitt_verify_axioms stackRank_local_lt
 #trjitt_verify_axioms stackRank_call_leaf_lt
 #trjitt_verify_axioms stackRank_exit_lt

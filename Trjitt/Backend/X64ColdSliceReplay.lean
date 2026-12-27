@@ -3,10 +3,9 @@ import Trjitt.Backend.X64ColdSliceLayout
 /-!
 # The cold replay of a slice, on compiled code
 
-A guarded slice whose window check failed leaves the hot code for the code `deoptNext` wrote for it. `slice_replay`: from the
-label the guards branch to, the host runs the slice's words on the shared stepper, repairs the vector registers the plan forwards
-through, and stands at the slice's rejoin label. If the
-guest halts at one of the words, the host is back in the C caller with its exit code, pc and meter.
+`slice_replay` starts at the replay label. A continuing replay can rejoin
+the hot code after repair. A halt is reported through `Told`, which substitutes
+exhaustion when the adjusted meter is negative. An early `Cut` is also possible.
 -/
 
 namespace Trjitt.Backend.X64ColdSlice
@@ -225,9 +224,10 @@ structure Replays (ir : PackedIrProg) (plan : MachPlan) (F : Nat) (d : ColdDeopt
   small    : (owed d).natAbs < 2 ^ 31
   slots    : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true
 
-/-- **The cold replay of a slice.** The host stands at the label the slice's guards branch to, with the debit in front of the slice
-    outstanding and the slice funded, by `β` units that only `st` has if need be. The host follows the guest over the slice's words:
-    to the rejoin label, or to a halt that it reports to the C caller. A store's copy-on-write callback may run on the way. -/
+/-- Replay the slice with `β` more units on the guest side. The result permits
+    `Rejoined`, a halt through `Told`, or exhaustion through `Cut`. With `β = 0`,
+    guest funding rules out the last case by `Cut.shortfall`, and `told_zero`
+    recovers the guest halt for a nonnegative final balance. -/
 theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
     (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) {F : Nat} (R : Replays ir plan F d) {st : PackedIrState} {s : State}

@@ -330,6 +330,7 @@ theorem scan_spent {P : PackedIrState → Prop} {endPc : Nat} (R : Runs ir sys P
         dsimp only [Option.getD] at h
         exact last st hP hlt hf hn (by omega) (by omega)
 
+#trjitt_verify_axioms Spent.later
 #trjitt_verify_axioms Took.poorer
 #trjitt_verify_axioms PPath.poorer
 #trjitt_verify_axioms scan_spent

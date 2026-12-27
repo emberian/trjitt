@@ -51,7 +51,8 @@ variable {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version} {cfg : 
   {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop} {thunk : CallKind → Addr → Prop}
   {k : Nat} {n : Int} {st : PackedIrState} {s : State}
 
-/-- `ExitSite` reads the registers, the program counter and the meter of its guest state. -/
+/-- Only the guest registers and meter must agree to transfer `ExitSite`.
+    In particular the two program counters may differ. -/
 theorem exitSite_congr {vm vm' : VmState} {refund : Int} {p : Nat} (h : ExitSite prof a img vm refund p s)
     (hr : vm'.regs = vm.regs) (hcu : vm'.cu = vm.cu) : ExitSite prof a img vm' refund p s := by
   have hg : ∀ r, vm'.getReg r = vm.getReg r := fun r => by unfold VmState.getReg; rw [hr]
@@ -190,16 +191,18 @@ theorem EndKept.of_run {lo hi : Nat} {s0 s t : State} (hw : Wrote (Zone a lo hi 
   · omega
   · cases hz
 
-/-- **From `oocPureShared`**: clears fault fields, zeroes `rcx` and `r15`, sets `eax := outOfCompute`,
-    and falls straight into `epilogueCommon`, returning `HaltRel a .outOfCompute {vm with cu := 0, pc := 0}`. -/
-theorem oocExit_haltRel {vm : VmState} {d : Int} {p lo hi : Nat} {c : Bool} {s0 : State}
+/-- The shared exhaustion path returns with zero units and PC zero.
+    It also clears the fault address, length and kind before returning. -/
+theorem oocExit_cleared {vm : VmState} {d : Int} {p lo hi : Nat} {c : Bool} {s0 : State}
     {g : Gprs} {F : List Fact} {off : UInt32 → Nat} {tested ooc epi : UInt32} {bE : CodeBuf}
     (hwf : AbiWf a) (h0 : ExitSite prof a img vm d p s0) (hhi : hi ≤ p)
     (hc : CS a lo hi c s0 (off ooc) g F s)
     (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
     (hsp : g.rsp = s0.cpu.gpr.rsp)
     (hT : TestedEpiAt img off tested ooc epi bE) :
-    ExecReach prof s (HaltRel a .outOfCompute { vm with cu := 0, pc := 0 }) := by
+    ExecReach prof s (fun t => HaltRel a .outOfCompute { vm with cu := 0, pc := 0 } t ∧
+      rd64 t.proc.mm.mem (a.ctx.add 0xF8) = 0 ∧ rd32 t.proc.mm.mem (a.ctx.add 0x100) = 0 ∧
+      rd32 t.proc.mm.mem (a.ctx.add 0x104) = 0) := by
   have hfit := h0.spFits
   have z : RunIn prof a img hi s0 := ⟨hwf, h0.env, by omega⟩
   have hctx : load64 s.proc.mm.mem (a.stackBase.add (p + 8)) = a.ctx :=
@@ -244,12 +247,45 @@ theorem oocExit_haltRel {vm : VmState} {d : Int} {p lo hi : Nat} {c : Bool} {s0 
         (w _ (by omega) (by omega)).trans hs0.r13, (w _ (by omega) (by omega)).trans hs0.r12,
         (w _ (by omega) (by omega)).trans hs0.rbp, (w _ (by omega) (by omega)).trans hs0.rbx,
         (w _ (by omega) (by omega)).trans hs0.ret⟩ }
-  refine ExecReach.of_steps (epilogue_haltRel prof a img bE (off epi) .outOfCompute
-    { vm with cu := 0, pc := 0 } p s7 hwf hT.epiAt hripE ?_)
+  have clearedAddr : rd64 s7.proc.mm.mem (a.ctx.add 0xF8) = 0 :=
+    (h7.held (.w64 (.ctx 0xF8) 0) (by kmem)).2
+  have clearedLen : rd32 s7.proc.mm.mem (a.ctx.add 0x100) = 0 :=
+    (h7.held (.w32 (.ctx 0x100) 0) (by kmem)).2
+  have clearedKind : rd32 s7.proc.mm.mem (a.ctx.add 0x104) = 0 :=
+    (h7.held (.w32 (.ctx 0x104) 0) (by kmem)).2
+  have keep : ∀ t : State, CtxOnly a s7.proc.mm.mem t.proc.mm.mem →
+      ∀ o : Nat, 0xF8 ≤ o → o < 0x108 →
+        t.proc.mm.mem.readByte (a.ctx.add o) = s7.proc.mm.mem.readByte (a.ctx.add o) := by
+    intro t hf o hlow hhigh
+    have := hwf.ctx_lt
+    have hb := addr_add_toNat a.ctx o (by omega)
+    exact hf _ (by omega) (by omega)
+  refine ExecReach.of_steps ((epilogue_run prof a img bE (off epi) .outOfCompute
+    { vm with cu := 0, pc := 0 } p s7 hwf hT.epiAt hripE ?_).mono fun t ht =>
+      ⟨ht.1, (X64HostOracle.rd64_congr (a := a.ctx.add 0xF8) (fun i hi => by
+        rw [addr_add_add]
+        exact keep t ht.2 _ (by omega) (by omega))).trans clearedAddr,
+        (X64HostOracle.rd32_congr (a := a.ctx.add 0x100) (fun i hi => by
+          rw [addr_add_add]
+          exact keep t ht.2 _ (by omega) (by omega))).trans clearedLen,
+        (X64HostOracle.rd32_congr (a := a.ctx.add 0x104) (fun i hi => by
+          rw [addr_add_add]
+          exact keep t ht.2 _ (by omega) (by omega))).trans clearedKind⟩)
   refine epilogueEntry_of_run_cu hwf h0s (Nat.le_refl _) h7 (fun i => ?_) rfl rfl
     ⟨fun _ => rfl, fun he => by cases he⟩ rfl
   · match i with
     | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ | ⟨5, _⟩ | ⟨6, _⟩ | ⟨7, _⟩ | ⟨8, _⟩ | ⟨9, _⟩ => rfl
+
+/-- The `HaltRel` projection of `oocExit_cleared` omits the fault fields. -/
+theorem oocExit_haltRel {vm : VmState} {d : Int} {p lo hi : Nat} {c : Bool} {s0 : State}
+    {g : Gprs} {F : List Fact} {off : UInt32 → Nat} {tested ooc epi : UInt32} {bE : CodeBuf}
+    (hwf : AbiWf a) (h0 : ExitSite prof a img vm d p s0) (hhi : hi ≤ p)
+    (hc : CS a lo hi c s0 (off ooc) g F s)
+    (hregs : ∀ i : Fin 10, g.get (hostReg i) = s0.cpu.gpr.get (hostReg i))
+    (hsp : g.rsp = s0.cpu.gpr.rsp)
+    (hT : TestedEpiAt img off tested ooc epi bE) :
+    ExecReach prof s (HaltRel a .outOfCompute { vm with cu := 0, pc := 0 }) :=
+  (oocExit_cleared hwf h0 hhi hc hregs hsp hT).mono fun _ ht => ht.1
 
 /-- **From `epilogueTested`, negative meter (`r15 < 0`)**: falls through to `oocPureShared` and
     returns `HaltRel a .outOfCompute {vm with cu := 0, pc := 0}`, ignoring `rax` and `rcx`. -/
@@ -276,9 +312,9 @@ theorem epilogueTested_ooc {vm : VmState} {d : Int} {p lo hi : Nat} {c : Bool} {
     h1.cast (by rw [hT.oocOff]; unfold epilogueTestItems; klen) rfl fun _ hf => hf
   exact oocExit_haltRel hwf h0 hhi h1' hregs hsp hT
 
-/-- **From `epilogueTested`, nonnegative meter (`r15 ≥ 0`)**: branches to `epilogueCommon` and
-    returns `HaltRel a ec {vm with cu := Int64.ofInt v}`, writing nothing outside `Zone` and the
-    epilogue context fields. -/
+/-- A nonnegative adjusted meter gives `HaltRel` with that balance.
+    For `c = false`, `EndKept` permits changes anywhere on the host stack and
+    in the epilogue result fields. For `c = true` there is no extra memory frame. -/
 theorem epilogueTested_pos {vm : VmState} {ec : ExitCode} {d v : Int} {p lo hi : Nat} {c : Bool}
     {s0 : State} {g : Gprs} {F : List Fact} {off : UInt32 → Nat} {tested ooc epi : UInt32}
     {bE : CodeBuf} (hwf : AbiWf a) (h0 : ExitSite prof a img vm d p s0) (hhi : hi ≤ p)
@@ -883,8 +919,10 @@ theorem exit_top_haltRel {off : UInt32 → Nat} {n kX : Nat} {refund : Int} {ste
 
 end
 
+#trjitt_verify_axioms exitSite_congr
 #trjitt_verify_axioms Between.exitSite
 #trjitt_verify_axioms epilogueEntry_of_run
+#trjitt_verify_axioms oocExit_cleared
 #trjitt_verify_axioms oocExit_haltRel
 #trjitt_verify_axioms epilogueTested_ooc
 #trjitt_verify_axioms epilogueTested_pos

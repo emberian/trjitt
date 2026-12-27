@@ -109,8 +109,9 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 /-- What the emitter's loop is told for the copy. -/
 abbrev slowEnv (ir : PackedIrProg) (plan : MachPlan) (e : Nat) (paid : Int) : SliceEnv := ⟨(drvInp plan).info, e, paid, false, false, true, #[], none⟩
 
-/-- **The copy, slot by slot**, for a guest with `β` units more than the meter. The host is behind the last slot with the guest behind the slice, or it is
-    back in the C caller for a slot that halts or for which the units ran out. -/
+/-- The normal path reaches `e` with `Within`. An early return follows
+    a guest prefix costing strictly less than the slice budget to a plain slot
+    before `e`. The host reports a halt through `Told` or exhaustion under `Short`. -/
 theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
     (P : Placed (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2 (mkFixedTargets ir.numSlots).pcTable
       (drvTargets ir (drvInp plan)) (fixedIds ir (drvInp plan)) (dynEnd ir plan) S0 S1)
@@ -128,7 +129,8 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
       StepN (arch.oracleMachine H) k m (mt, m.2) ∧ st'.vm.pc = e ∧ st'.coldMidBlock = false ∧
       Host arch a ir plan fast vmE (offAt ir plan (goE ir (slowEnv ir plan e paid) st.vm.pc cu f s.toEmitTasks s.cb))
         (paid - (cu + blockCuSum ir st.vm.pc e : Nat) + β) st' mt.1) ∨
-    ∃ (n : Nat) (st1 : PackedIrState), PPath ir sys n st st1 ∧ Plain ir st1 ∧ ∃ (mt : X64Arch.MachineState) (k : Nat), StepN (arch.oracleMachine H) k m (mt, m.2) ∧
+    ∃ (n : Nat) (st1 : PackedIrState), n < blockCuSum ir st.vm.pc e ∧ Strides ir s0 st1.vm.pc ∧
+      st1.vm.pc < e ∧ PPath ir sys n st st1 ∧ Plain ir st1 ∧ ∃ (mt : X64Arch.MachineState) (k : Nat), StepN (arch.oracleMachine H) k m (mt, m.2) ∧
       ((∃ code vm vm', HaltsAt ir sys code vm' st1 ∧ Alike code vm vm' ∧ code ≠ .ok ∧ code ≠ .syscallAbort ∧ X64ColdSim.Told a β code vm mt.1) ∨
         (Short ir sys β st1 ∧ ∃ vm : VmState, HaltRel a .outOfCompute { vm with cu := 0, pc := 0 } mt.1)) := by
   have hF := X.cov.fits
@@ -203,17 +205,17 @@ theorem slow_body (X : Setting arch a ir plan fast H) {S0 S1 : EmitState}
         exact .inl ⟨c, st1, mt, k, t1, by omega, X64Arch.stepN_oracle_of_machine arch H m.2 t2, t3, t4, ⟨t6, t7, ⟨HL, t8⟩,
           fun hq' => framePos_of hI t8 (stepPackedIr_r10 X.cov.wf.operands hcold (guarded_r10 ‹_›) (cont_of_took t1)) (C.inv.frame hq')⟩⟩
     rcases one with ⟨c, st1, mt, k, t1, t0, t2, hp1, hcold1, C1⟩ | ⟨mt, k, r1, r2⟩
-    case inr => exact .inr ⟨0, st, .refl _, P1, mt, k, r1, r2⟩
+    case inr => exact .inr ⟨0, st, by omega, hd, hlt, .refl _, P1, mt, k, r1, r2⟩
     have hd1 : Strides ir s0 st1.vm.pc := by rw [hp1, ← hst]; exact hd.snoc
     have hl1 : Strides ir st1.vm.pc e := by rw [hp1, ← hst]; exact X64Native.strides_next hl hlt
     have hsp := slotSpan_pos (ir.getSlot st.vm.pc)
     have hx := (Took.exact P1 t1).2.2.2
     rw [← hp1] at wE hc hfund hr ⊢
     rcases ih y st1 (mt, m.2) (cu + q) (w.trans wy) wE hd1 hl1 (by omega) (by omega) (valid_took hv t1) (hca.took t1) hcold1 (by omega) ⟨by omega, by omega⟩ C1 with
-      ⟨n, st', mu, k', u0, u1, u2, u3, u4, u5, u6⟩ | ⟨n, st', u1, u2, mu, k', u3, u4⟩
+      ⟨n, st', mu, k', u0, u1, u2, u3, u4, u5, u6⟩ | ⟨n, st', bound, stride, before, u1, u2, mu, k', u3, u4⟩
     · refine .inl ⟨n + c, st', mu, _, by omega, .step P1 l1 t1 u1, .step hlt t1 u2, t2.trans u3, u4, u5, ?_⟩
       rwa [Nat.add_assoc] at u6
-    · exact .inr ⟨n + c, st', .step P1 l1 t1 u1, u2, mu, _, t2.trans u3, u4⟩
+    · exact .inr ⟨n + c, st', by omega, stride, before, .step P1 l1 t1 u1, u2, mu, _, t2.trans u3, u4⟩
 
 /-- **The code of a replay the stepper does not take**: the slice again without its guards, the repair and the jump back. -/
 theorem copy_split {l1 : List ColdDeoptTask} {d : ColdDeoptTask} (hk : d.look = none)
@@ -278,7 +280,7 @@ theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTa
     (by rw [hpc, ← hy]; exact wr.trans wj) (by rw [hpc]; exact .refl _) (by rw [hpc]; exact lands) (by rw [hpc]; exact Nat.lt_succ_self _)
     (by rw [hpc]; exact hc) hv hca hcold (by rw [hpc]; exact hfund) (by rw [hpc]; exact hr) ⟨h1, by unfold offAt; rw [ecb, ← lab]; exact h2, h3, hfr⟩
   rw [hpc, ← hy] at B
-  rcases B with ⟨n, t1, mt, k, u0, u1, u2, u3, -, u4, C1⟩ | ⟨n, t1, u1, u2, mt, k, u3, h | h⟩
+  rcases B with ⟨n, t1, mt, k, u0, u1, u2, u3, -, u4, C1⟩ | ⟨n, t1, -, -, -, u1, u2, mt, k, u3, h | h⟩
   · rw [show d.paid - ((d.cuConsumedBefore.toNat + blockCuSum ir d.startPc.toNat d.endPc.toNat : Nat) : Int) + β =
       owed d + β - blockCuSum ir d.startPc.toNat d.endPc.toNat by unfold owed; omega] at C1
     obtain ⟨k', mu, r1, r2, r3⟩ := repair_run (H := H) (vmE := vmE) (ret := RetAt ir plan a.codeBase) (thunk := ThunkAt ir plan a.codeBase) h

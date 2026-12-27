@@ -14,7 +14,7 @@ falls in is copy-on-write or may grow. This file follows that path:
 * `cow_to_callee`: the seven register saves, the fault arguments in the context, the two vector
   spills and `call r14`. The callee starts in a `FaultEntry` state at the trampoline address.
 * `cow_failed`, `cow_served`: after the host returns, either the helper returns `0`, or it
-  refreshes the window tables and is back at its first byte with every register restored.
+  refreshes the window tables and restarts with the register guarantees of `Resumed`.
 * `store_translate_host`: the whole helper, for every store. After a served fault the second
   pass finds the bytes in a writable entry, so there is exactly one retry.
 -/
@@ -1320,8 +1320,10 @@ theorem cow_failed
         exact ⟨(hf.read _ hn).trans k1, fun f p c => (hf.check f p c _).trans (k2 f p c)⟩
       frames := fun a h1 h2 _ => (hf.read a (by unfold StackBelow; omega)).trans (hfr a h1 h2) }
 
-/-- **A served fault.** When the host reports success, the helper refreshes the window tables and
-    is back at its first byte with every register restored. -/
+/-- After a successful callback, the helper restarts with valid tables.
+    `Resumed` restores the general registers and the low halves of XMM5 and
+    XMM6. The remaining vector contents are unspecified. The memory frame
+    compares the restart with the state returned by the callback. -/
 theorem cow_served
     (hload : Trjitt.Tactics.FrameSpec.CodeBuf.LoadedX64 prof.feat s env.code.base buf)
     (hlen : buf.size ≤ env.code.len) (hat : X64StoreFaultLayout.StoreHelperAt buf off disp)

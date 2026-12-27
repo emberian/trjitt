@@ -225,15 +225,17 @@ theorem spin_loop_run (arch : X64Arch) {sys : SyscallHandler} (hsys : RegisterSy
     (by show cu.toInt = _; omega) rfl
   have R : Runs arch ir plan hsys (start n cu) code vmF pos := checked_run covered (under_of image_small) (lifted_stack verified) arch hsys hwf
     fuel (begins n cu ⟨h0, hi⟩) pos h1
-  rcases R with ⟨k, m', r1, r2, r3⟩ | ⟨hc, hp⟩
-  · refine ⟨code, vmF, k, m', r1, r2, r3, ?_⟩
-    rcases h2 with ⟨a, b, c⟩ | ⟨a, b, c⟩
-    · exact .inl ⟨by omega, b, by omega⟩
-    · exact .inr ⟨by omega, b, c⟩
-  · exfalso
+  have depleted : code = .outOfCompute → vmF.cu ≤ 0 := by
+    intro hc
     rcases h2 with ⟨-, b, -⟩ | ⟨-, -, c⟩
     · rw [hc] at b; cases b
-    · exact hp (by rw [Int64.le_iff_toInt_le, c]; exact Int.le_refl _)
+    · rw [Int64.le_iff_toInt_le, c]
+      exact Int.le_refl _
+  obtain ⟨k, m', r1, r2, r3⟩ := R.return_of_depleted depleted
+  refine ⟨code, vmF, k, m', r1, r2, r3, ?_⟩
+  rcases h2 with ⟨a, b, c⟩ | ⟨a, b, c⟩
+  · exact .inl ⟨by omega, b, by omega⟩
+  · exact .inr ⟨by omega, b, c⟩
 
 #trjitt_verify_axioms guest_run
 #trjitt_verify_axioms spin_loop_run

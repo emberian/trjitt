@@ -67,6 +67,17 @@ def Runs (arch : X64Arch) (ir : PackedIrProg) (plan : MachPlan) {sys : SyscallHa
       ((abiEntry (callAbi ir.cfg.maxCallDepth) (compileX64 ir plan).code 0 vm, pos), .of vm) m' ∧
     Observed (callAbi ir.cfg.maxCallDepth) code vmF m'.1.1) ∨ (code = .outOfCompute ∧ ¬ vmF.cu ≤ 0)
 
+/-- When exhaustion implies a depleted guest meter, the fuel-cutoff
+    alternative is impossible and the compiled image must return. -/
+theorem Runs.return_of_depleted {arch : X64Arch} {ir : PackedIrProg} {plan : MachPlan}
+    {sys : SyscallHandler} {hsys : RegisterSyscalls sys} {vm vmF : VmState} {code : ExitCode} {pos : Nat}
+    (run : Runs arch ir plan hsys vm code vmF pos) (depleted : code = .outOfCompute → vmF.cu ≤ 0) :
+    ∃ (k : Nat) (m' : X64Arch.MachineState × HostSide), 1 ≤ k ∧
+      StepN (arch.oracleMachine (registerHost ir.version arch.profile (oracleEnv (callAbi ir.cfg.maxCallDepth)) hsys)) k
+        ((abiEntry (callAbi ir.cfg.maxCallDepth) (compileX64 ir plan).code 0 vm, pos), .of vm) m' ∧
+      Observed (callAbi ir.cfg.maxCallDepth) code vmF m'.1.1 :=
+  Or.resolve_right run (fun cutoff => cutoff.2 (depleted cutoff.1))
+
 /-- Under coverage, size, stack and entry hypotheses, the register-only host gives
     `Runs` with the observation conditions above. -/
 theorem checked_run {ir : PackedIrProg} {plan : MachPlan} {fast : Bool}
@@ -228,6 +239,7 @@ theorem charged_run (hcode : 3 * (compileX64 ir plan).code.size < 2 ^ 31) (hids 
     (hrun : packedSemantics.runFuel ir charge fuel vm = .halt code vmF) : Runs arch ir plan charge_register vm code vmF pos :=
   witness_run hcode hids arch charge_register charge_wf fuel S pos hrun
 
+#trjitt_verify_axioms Runs.return_of_depleted
 #trjitt_verify_axioms checked_run
 #trjitt_verify_axioms Small.small_run
 #trjitt_verify_axioms charged_run

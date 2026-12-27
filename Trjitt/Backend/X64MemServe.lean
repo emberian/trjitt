@@ -860,11 +860,10 @@ theorem syscall_from {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   replace h3 := h3.cast (k' := off tramp + 5) (ite_eq_right fun e => Bool.false_ne_true (hmsb.symm.trans e)) rfl fun _ hf => hf
   exact front_run hwf hroom himg hrefund hbias hpc hkeeps hgap hmem hcu h hHL hgm hsv htr hsp hp1 rfl rfl hX h3 FR hkR hrf hepi hemR hemE
 
-/-- **`callSyscall`, the whole call over the oracle machine.** From between slots at a syscall
-    site the call ends as the handler `sys` answers it: a memory call may be answered by the image itself, if the host gave its
-    leave; every other one reaches the callback, and one contract step answers. The run
-    returns to the call site, between slots again, or unwinds to the C caller with the
-    handler's exit code. -/
+/-- From the placed syscall site, the oracle machine reaches `SyscallDone`
+    for the handler's answer. A continuing answer resumes between slots and a halt
+    returns to the C caller. A memory call can be answered locally. This endpoint
+    does not count callbacks. See `syscall_host_call` for the path from callback entry. -/
 theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     {HL : HostLayout} {kS : Nat} {refund : Int} {s0 : State} {hash pc32 tramp ooc refresh epi l s tl : UInt32}
     {bR bE : CodeBuf}

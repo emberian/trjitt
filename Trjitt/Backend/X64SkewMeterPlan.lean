@@ -1087,8 +1087,8 @@ def tickWalkMeter : Array MeterAt :=
   checkedMeter tickWalkIr tickWalkPlan.blocks (fun _ => false)
 
 set_option maxRecDepth 16384 in
-/-- **Non-vacuous 5-block tick-walk loop + diamond x86-64 code-size & branch-elimination theorem:**
-    Proved purely by kernel reduction (`decide`/`rfl`, `0` `native_decide`, `0` `bv_decide`):
+/-- Header sizes and test counts for the five-block loop and diamond.
+    Kernel reduction checks the following properties.
     1. `checkMeter` accepts `planMeter` on `tickWalkIr` / `tickWalkPlan`, yielding `MeterOk`;
     2. Standard per-block `X64Emit` emits **`5` `SUB+JL` headers (`50` bytes, `5` conditional OOC branches,
        `3` along the hot heavy-arm loop path `B0 → B1 → B2`)**;

@@ -596,8 +596,10 @@ theorem savedVal_guest (h : Between prof a img ver cfg vmE bias ret thunk k st n
   · exact hg ⟨9, by decide⟩
   · exact hi.top
 
-/-- **`callImm`, call depth in range.** From between slots at a direct call, the site and the callee's prologue
-    run to the callee's first slot, one guest frame deeper. -/
+/-- Run the supplied direct call site and prologue within the depth limit.
+    At the end of the prologue, `Between` holds for `calledVm ir st tgt` one frame
+    deeper. Placement alone does not link `tgt` to the stub. The slot proof
+    `callImm_slot` supplies the guest target and `X64HandOver` handles the transfer. -/
 theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {n kS tgt : Nat} {refund : Int} {s0 : State}
     {pc32 stub fault : UInt32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
     (hpl : Placed a (.ofMem vmE.mem)) (himg : img.size ≤ a.codeLen)

@@ -386,9 +386,9 @@ theorem lext_hit (F : ExtFrame prof.feat X ctx lo n tab ext)
   kit_norm at h8
   exact ⟨_, _, _, by kit_norm_goal; exact h8, hf⟩
 
-/-- The `flags & 8` check at `k0 + 523` on an out-of-bounds candidate entry `i`:
-    when `(ext i).flags &&& 8 = 0` it jumps to `k0 + 178` (`lext_fail`); otherwise it jumps to
-    the callback block at `k0 + 191`. -/
+/-- Test the lazy-read bit at `k0 + 523`. A clear bit 3 gives `ExtExit`
+    with result zero via the internal failure label at `k0 + 178`. A set bit
+    reaches the callback block at `k0 + 191`. Neither case establishes growth. -/
 theorem lext_grow_check (F : ExtFrame prof.feat X ctx lo n tab ext)
     (C : LExtCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) k0)
     {r10v r12v r13v r14v v11 : BitVec 64} {i : Nat} (hi : i < n)

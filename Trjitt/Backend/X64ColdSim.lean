@@ -342,6 +342,19 @@ theorem back_pos {st : PackedIrState} {k : Nat} (h : ((k + 1 : Nat) : Int) ≤ s
 def Cut (a : X64Abi) (p : PackedIrProg) (sys : SyscallHandler) (β : Int) (toks : List Token) (st : PackedIrState) (s : State) : Prop :=
   ∃ done rest st1, toks = done ++ rest ∧ rest ≠ [] ∧ runToks p sys done st = .cont st1 ∧ Dead a (st1.vm.cu.toInt - 1 - β) s
 
+/-- An early return requires a strict shortfall against the full stream
+    after the debit. Each token of the continuing prefix costs one unit. -/
+theorem Cut.shortfall {prog : PackedIrProg} {β : Int} {toks : List Token} {st : PackedIrState}
+    (h : Cut a prog sys β toks st s) (valid : ∀ t ∈ toks, ColdTok prog.version t) :
+    st.vm.cu.toInt - β < (toks.length : Int) := by
+  obtain ⟨done, rest, st1, split, nonempty, ran, neg, -⟩ := h
+  have cost := (runToks_ran sys (fun t ht => valid t (by
+    rw [split]
+    exact List.mem_append_left _ ht)) ran).cu
+  have := List.length_pos_iff.mpr nonempty
+  rw [split, List.length_append]
+  omega
+
 /-- From the loop head with guest funding for all words, account for a native
     deficit of `β` units. The result admits both adjusted halts and early exhaustion. -/
 theorem cold_run (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias k0 kD p G E) {prog : PackedIrProg}
@@ -412,6 +425,7 @@ end
 #trjitt_verify_axioms ColdTok.step
 #trjitt_verify_axioms runToks_ran
 #trjitt_verify_axioms word_step
+#trjitt_verify_axioms Cut.shortfall
 #trjitt_verify_axioms cold_run
 
 end Trjitt.Backend.X64ColdSim

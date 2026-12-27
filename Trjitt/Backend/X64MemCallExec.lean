@@ -553,14 +553,14 @@ private theorem prefix_run {L : Nat → Nat} {kOut : Nat}
        dep + 1 < maxD ∧ k.kind.units ≤ (s0.cpu.gpr.get r15).toNat ∧
        At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
          (J + asmLen (gate ++ depth deepest ++ budget k.kind.units))
-         (s0.cpu.gpr.set rdx memLeaveWord) s')) := by
+         (s0.cpu.gpr.set rdx env.ctx) s')) := by
   have henv := E.probe.env_ok; have hhp56 := E.hp56
   have C : ImgCode prof s0 img env.code.base (fun mem _ => mem = s0.proc.mm.mem) := imgCode_eq hload
   have hcanOut : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L lOut)) = true :=
     canonical_in_code (henv := henv) (hfit := hfit) (by rw [hLout]; omega)
   rw [asmAt_append, asmAt_append] at hc
   obtain ⟨⟨hgate, hdepth⟩, hbud⟩ := hc
-  have lgate : asmLen gate = 22 := by decide +kernel
+  have lgate : asmLen gate = 19 := by decide +kernel
   have ldep : asmLen (depth deepest) = 12 := by simp [depth, asmLen, Asm.len, cmpRsp8]
   have lbud : asmLen (budget k.kind.units) ≤ 14 := by cases k.kind <;> decide +kernel
   have hsp0 : s0.cpu.gpr.get rsp = Addr.add env.stack.base hp := E.probe.rsp
@@ -576,7 +576,7 @@ private theorem prefix_run {L : Nat → Nat} {kOut : Nat}
       (keep_set (Keep.refl _ _) (by simp)) (fun _ => gprs_get_set_ne _ (by decide) _) h1).mono fun _ => .inl
   simp only [hlv, ↓reduceIte, Nat.zero_add] at h1
   -- 2. depth
-  have hsp1 : (s0.cpu.gpr.set rdx memLeaveWord).get rsp = Addr.add env.stack.base hp := by
+  have hsp1 : (s0.cpu.gpr.set rdx env.ctx).get rsp = Addr.add env.stack.base hp := by
     rw [gprs_get_set_ne _ (by decide), hsp0]
   have hdeep128 : deepest.toNat < 128 := by have := E.deep_eq; have := E.maxD_lt; have := E.maxD_pos; omega
   refine ExecReach.trans (depth_run (deepest := deepest) C (fun h => h) henv (by omega)
@@ -592,7 +592,7 @@ private theorem prefix_run {L : Nat → Nat} {kOut : Nat}
   have hdep_lt : dep + 1 < maxD := by have := E.deep_eq; have := E.maxD_pos; omega
   -- 3. budget
   have hcu_lt : (s0.cpu.gpr.get r15).toNat < 2 ^ 64 := BitVec.isLt _
-  have h15 : (s0.cpu.gpr.set rdx memLeaveWord).get r15 = BitVec.ofNat 64 (s0.cpu.gpr.get r15).toNat := by
+  have h15 : (s0.cpu.gpr.set rdx env.ctx).get r15 = BitVec.ofNat 64 (s0.cpu.gpr.get r15).toNat := by
     rw [gprs_get_set_ne _ (by decide)]; exact (ofNat_toNat64 _).symm
   have hu128 : k.kind.units < 128 := by cases k.kind <;> decide
   refine ExecReach.trans (budget_run C hu128 hcu_lt
@@ -629,7 +629,7 @@ private theorem wholeCopy_exec {s3 : State}
     (hdep_lt : dep + 1 < maxD) (hcu_ok : 14 ≤ (s0.cpu.gpr.get r15).toNat)
     (hI : ItemsAt img off J (memCallItems k deepest bias load store pro))
     (h3 : At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
-      (J + asmLen (gate ++ depth deepest ++ budget 14)) (s0.cpu.gpr.set rdx memLeaveWord) s3) :
+      (J + asmLen (gate ++ depth deepest ++ budget 14)) (s0.cpu.gpr.set rdx env.ctx) s3) :
     ExecReach prof s3 (MemOutcome prof ver env HL m k pro off hp dep maxD r10 s0) := by
   let cs := code k deepest bias load store
   let L : Nat → Nat := fun x => labelAt x 0 (cs ++ [.lbl lOut])
@@ -754,7 +754,7 @@ private theorem wholeCopy_exec {s3 : State}
   have hVx1' : AsmAt img off L J kV1 vx1 := by simpa [asmLen_append, kV1, kD, kCM, k2, k1, kB, kE, Nat.add_assoc] using hVx1
   have hVx2' : AsmAt img off L J kV2 vx2 := by simpa [asmLen_append, kV2, kV1, kD, kCM, k2, k1, kB, kE, Nat.add_assoc] using hVx2
   have hUndo' : AsmAt img off L J kU undo := by simpa [asmLen_append, kU, kV2, kV1, kD, kCM, k2, k1, kB, kE, Nat.add_assoc] using hUndo
-  let g3 := s0.cpu.gpr.set rdx memLeaveWord
+  let g3 := s0.cpu.gpr.set rdx env.ctx
   have hsp3 : g3.get rsp = Addr.add env.stack.base hp := by rw [gprs_get_set_ne _ (by decide), E.probe.rsp]
   have kg3 : Keep [rax, rcx, rdx] s0.cpu.gpr g3 := keep_set (Keep.refl _ _) (by simp)
   have hlt_u : kU + asmLen undo < 2 ^ 30 := by dsimp only [kU, kV2, kV1, kD, kCM, k2, k1, kB, kE]; omega
@@ -972,7 +972,7 @@ private theorem wholeSet_exec {s3 : State}
     (hdep_lt : dep + 1 < maxD) (hcu_ok : 15 ≤ (s0.cpu.gpr.get r15).toNat)
     (hI : ItemsAt img off J (memCallItems k deepest bias load store pro))
     (h3 : At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
-      (J + asmLen (gate ++ depth deepest ++ budget 15)) (s0.cpu.gpr.set rdx memLeaveWord) s3) :
+      (J + asmLen (gate ++ depth deepest ++ budget 15)) (s0.cpu.gpr.set rdx env.ctx) s3) :
     ExecReach prof s3 (MemOutcome prof ver env HL m k pro off hp dep maxD r10 s0) := by
   let cs := code k deepest bias load store
   let L : Nat → Nat := fun x => labelAt x 0 (cs ++ [.lbl lOut])
@@ -1102,7 +1102,7 @@ private theorem wholeSet_exec {s3 : State}
   have hTail' : AsmAt img off L J kD tailDone := by simpa [asmLen_append, kD, kSF, k1, kB, kE, Nat.add_assoc] using hTail
   have hVx1' : AsmAt img off L J kV1 vx1 := by simpa [asmLen_append, kV1, kD, kSF, k1, kB, kE, Nat.add_assoc] using hVx1
   have hUndo' : AsmAt img off L J kU undo := by simpa [asmLen_append, kU, kV1, kD, kSF, k1, kB, kE, Nat.add_assoc] using hUndo
-  let g3 := s0.cpu.gpr.set rdx memLeaveWord
+  let g3 := s0.cpu.gpr.set rdx env.ctx
   have hsp3 : g3.get rsp = Addr.add env.stack.base hp := by rw [gprs_get_set_ne _ (by decide), E.probe.rsp]
   have kg3 : Keep [rax, rcx, rdx] s0.cpu.gpr g3 := keep_set (Keep.refl _ _) (by simp)
   have hlt_u : kU + asmLen undo < 2 ^ 30 := by dsimp only [kU, kV1, kD, kSF, k1, kB, kE]; omega
@@ -1221,7 +1221,7 @@ private theorem wholeCmp_exec {s3 : State}
     (hdep_lt : dep + 1 < maxD) (hcu_ok : 18 ≤ (s0.cpu.gpr.get r15).toNat)
     (hI : ItemsAt img off J (memCallItems k deepest bias load store pro))
     (h3 : At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
-      (J + asmLen (gate ++ depth deepest ++ budget 18)) (s0.cpu.gpr.set rdx memLeaveWord) s3) :
+      (J + asmLen (gate ++ depth deepest ++ budget 18)) (s0.cpu.gpr.set rdx env.ctx) s3) :
     ExecReach prof s3 (MemOutcome prof ver env HL m k pro off hp dep maxD r10 s0) := by
   let cs := code k deepest bias load store
   let L : Nat → Nat := fun x => labelAt x 0 (cs ++ [.lbl lOut])
@@ -1369,11 +1369,11 @@ private theorem wholeCmp_exec {s3 : State}
   have hlt_u : kU + asmLen undo < 2 ^ 30 := by dsimp only [kU, kV2, kV1, kT, kCD, kCl, k2, k1, kB, kE, kA]; omega
   have hle_u : kU ≤ asmLen cs := by dsimp only [kU, kV2, kV1, kT, kCD, kCl, k2, k1, kB, kE, kA]; omega
   -- Step 1: cmpAlign
-  have hsp3 : (s0.cpu.gpr.set rdx memLeaveWord).get rsp = Addr.add env.stack.base hp := by
+  have hsp3 : (s0.cpu.gpr.set rdx env.ctx).get rsp = Addr.add env.stack.base hp := by
     rw [gprs_get_set_ne _ (by decide), E.probe.rsp]
   refine ExecReach.trans (cmpAlign_run C (fun h => h) henv (by omega) E.hr10 hAlg'
     (by dsimp only [kA]; omega) (by rw [hLout]; exact hOutLt) hcanOut h3 hsp3) fun sA hA => ?_
-  let gA := (s0.cpu.gpr.set rdx memLeaveWord).set rax r10.toBitVec
+  let gA := (s0.cpu.gpr.set rdx env.ctx).set rax r10.toBitVec
   have kgA : Keep [rax, rcx, rdx] s0.cpu.gpr gA := keep_set (keep_set (Keep.refl _ _) (by simp)) (by simp)
   have hspA : gA.get rsp = Addr.add env.stack.base hp := by dsimp only [gA]; rw [gprs_get_set_ne _ (by decide), hsp3]
   by_cases halign : r10.toNat % 4 = 0
@@ -1605,7 +1605,7 @@ private theorem constCopy_exec {s3 : State}
     (hdep_lt : dep + 1 < maxD) (hcu_ok : 14 ≤ (s0.cpu.gpr.get r15).toNat)
     (hI : ItemsAt img off J (memCallItems k deepest bias load store pro))
     (h3 : At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
-      (J + asmLen (gate ++ depth deepest ++ budget 14)) (s0.cpu.gpr.set rdx memLeaveWord) s3) :
+      (J + asmLen (gate ++ depth deepest ++ budget 14)) (s0.cpu.gpr.set rdx env.ctx) s3) :
     ExecReach prof s3 (MemOutcome prof ver env HL m k pro off hp dep maxD r10 s0) := by
   let cs := code k deepest bias load store
   let L : Nat → Nat := fun x => labelAt x 0 (cs ++ [.lbl lOut])
@@ -1833,7 +1833,7 @@ private theorem constSet_exec {s3 : State}
     (hdep_lt : dep + 1 < maxD) (hcu_ok : 15 ≤ (s0.cpu.gpr.get r15).toNat)
     (hI : ItemsAt img off J (memCallItems k deepest bias load store pro))
     (h3 : At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
-      (J + asmLen (gate ++ depth deepest ++ budget 15)) (s0.cpu.gpr.set rdx memLeaveWord) s3) :
+      (J + asmLen (gate ++ depth deepest ++ budget 15)) (s0.cpu.gpr.set rdx env.ctx) s3) :
     ExecReach prof s3 (MemOutcome prof ver env HL m k pro off hp dep maxD r10 s0) := by
   let cs := code k deepest bias load store
   let L : Nat → Nat := fun x => labelAt x 0 (cs ++ [.lbl lOut])
@@ -1992,7 +1992,7 @@ private theorem constCmp_exec {s3 : State}
     (hdep_lt : dep + 1 < maxD) (hcu_ok : 18 ≤ (s0.cpu.gpr.get r15).toNat)
     (hI : ItemsAt img off J (memCallItems k deepest bias load store pro))
     (h3 : At s0 env.code.base (fun mem _ => mem = s0.proc.mm.mem)
-      (J + asmLen (gate ++ depth deepest ++ budget 18)) (s0.cpu.gpr.set rdx memLeaveWord) s3) :
+      (J + asmLen (gate ++ depth deepest ++ budget 18)) (s0.cpu.gpr.set rdx env.ctx) s3) :
     ExecReach prof s3 (MemOutcome prof ver env HL m k pro off hp dep maxD r10 s0) := by
   let cs := code k deepest bias load store
   let L : Nat → Nat := fun x => labelAt x 0 (cs ++ [.lbl lOut])
@@ -2051,7 +2051,7 @@ private theorem constCmp_exec {s3 : State}
   -- Step 1: cmpAlign
   refine ExecReach.trans (cmpAlign_run C (fun h => h) henv (by omega) E.hr10 hAlg'
     (by dsimp only [kA]; omega) (by rw [hLout]; exact hOutLt) hcanOut h3 (by rw [gprs_get_set_ne _ (by decide), E.probe.rsp])) fun sA hA => ?_
-  have kgA : Keep [rax, rcx, rdx] s0.cpu.gpr ((s0.cpu.gpr.set rdx memLeaveWord).set rax r10.toBitVec) :=
+  have kgA : Keep [rax, rcx, rdx] s0.cpu.gpr ((s0.cpu.gpr.set rdx env.ctx).set rax r10.toBitVec) :=
     keep_set (keep_set (Keep.refl _ _) (by simp)) (by simp)
   by_cases halign : r10.toNat % 4 = 0
   case neg =>

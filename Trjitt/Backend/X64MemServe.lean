@@ -109,9 +109,9 @@ theorem memItems_len (l s tl : UInt32) : itemsLen (memItems l s tl) = 1643 := by
   rw [← memItems_aim, itemsLen_aim3]
   decide +kernel
 
-theorem gateItems_len : itemsLen (gateItems 1643) = 22 := by decide +kernel
+theorem gateItems_len : itemsLen (gateItems 1643) = 19 := by decide +kernel
 
-theorem frontItems_len (l s tl : UInt32) : itemsLen (frontItems l s tl) = 1665 := by
+theorem frontItems_len (l s tl : UInt32) : itemsLen (frontItems l s tl) = 1662 := by
   unfold frontItems
   rw [show itemsLen (gateItems 1643 ++ memItems l s tl) =
       itemsLen (gateItems 1643) + itemsLen (memItems l s tl) by simp [itemsLen],
@@ -124,7 +124,7 @@ structure FrontAt (arch : X64Arch) {ver : Version} {env : HostEnv} {sys : Syscal
     (img : ByteArray) (off : UInt32 → Nat) (F bias : Nat)
     (refresh epi l s tl : UInt32) : Prop where
   items   : ItemsAt img off F (frontItems l s tl)
-  tramp   : TrampAt img off (F + 1665) bias refresh epi
+  tramp   : TrampAt img off (F + 1662) bias refresh epi
   inside  : ∀ w, off (if w = true then s else l) < img.size
   answers : ∀ w, ResolvesAt arch.profile ver env img (off (if w = true then s else l)) w
   tlIn    : off tl < img.size
@@ -145,7 +145,7 @@ variable {arch : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {refresh epi l s tl : UInt32}
 
 theorem FrontAt.lt (h : FrontAt arch H cfg img off F bias refresh epi l s tl) :
-    F + 1665 < img.size := by
+    F + 1662 < img.size := by
   have := h.tramp.entry.1.1
   have hp : 0 < (Trjitt.Emit.X64Encoder.push64 rcx).length := by decide
   rw [List.length_map] at this
@@ -154,7 +154,7 @@ theorem FrontAt.lt (h : FrontAt arch H cfg img off F bias refresh epi l s tl) :
 theorem FrontAt.lazyPlaced (h : FrontAt arch H cfg img off F bias refresh epi l s tl)
     {s0 : State} (hfit : img.size ≤ env.code.len) (hreach : env.code.len < 2 ^ 31)
     (hload : CodeBuf.LoadedX64 arch.profile.feat s0 env.code.base img) :
-    LazyPlaced arch H cfg img (F + 22) (fun w => off (if w = true then s else l)) (off tl) s0 := by
+    LazyPlaced arch H cfg img (F + 19) (fun w => off (if w = true then s else l)) (off tl) s0 := by
   have hi := (itemsAt_append.mp h.items).2
   rw [gateItems_len] at hi
   have hl := h.lt
@@ -192,30 +192,89 @@ section
 
 variable {prof : Profile} {a : X64Abi} {img : ByteArray} {off : UInt32 → Nat}
 
+open Trjitt.Backend.BitVecBridges
+
+private theorem decode_cmpMemLeave (feat : Features) (fetch : Nat → Option Byte)
+    (hf : FetchMatches fetch cmpMemLeave) :
+    Decode.decode feat fetch =
+      .ok ⟨.cmp, 64,
+           [.mem ⟨none, some 2, none, 1, 0xC0, false, false, 64⟩,
+            .imm 64 (Decode.sext 8 64 0xFE)],
+           8, none, false, none, false, 0⟩ := by
+  change FetchMatches fetch [0x48#8, 0x83#8, 0xBA#8, 0xC0#8, 0#8, 0#8, 0#8, 0xFE#8] at hf
+  have hb0 := hf 0 (by decide)
+  have hb1 := hf 1 (by decide)
+  have hb2 := hf 2 (by decide)
+  have hb3 := hf 3 (by decide)
+  have hb4 := hf 4 (by decide)
+  have hb5 := hf 5 (by decide)
+  have hb6 := hf 6 (by decide)
+  have hb7 := hf 7 (by decide)
+  simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3 hb4 hb5 hb6 hb7
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (by decide) (by decide)
+  have hle := readLE4_u32 fetch 3 (by omega) 0xC0 hb3 hb4 hb5 hb6
+  trjitt_x86_decode
+  all_goals rfl
+
+variable {pk : BitVec 32} {df : Bool} {s : State} {e : Addr} {k : Nat}
+  {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
+
+/-- Compare the host permission word in place, preserving the context pointer. -/
+theorem step_cmpMemLeave (h : Is pk df s ⟨Addr.add e k, g, mem, vec, cf, zf⟩)
+    (sp : HostSpan) (hc : BytesAt prof.feat s (Addr.add e k) cmpMemLeave)
+    (hperm : X86SpanPerm prof.feat s sp .read) (hin : 0xC0 + 8 ≤ sp.len)
+    (hea : g.get rdx = sp.base) :
+    ExecSteps prof 1 s (fun s' => Is pk df s'
+      ⟨Addr.add e (k + 8), g, mem, vec,
+        decide ((rd64 mem (Addr.add sp.base 0xC0)).toNat < memLeaveWord.toNat),
+        rd64 mem (Addr.add sp.base 0xC0) == memLeaveWord⟩) := by
+  kit_open h
+  rw [← hrip] at hc
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_cmpMemLeave prof.feat f) ?_
+  dsimp only [exec, Sem.cmp, alu, readOp, memRef, effOffset, Prog.read]
+  trjitt_x86_req
+  have haddr : s.cpu.gpr.get ⟨2, by decide⟩ + 0 * BitVec.ofNat 64 1 + BitVec.ofNat 64 0xC0 =
+      Addr.add sp.base 0xC0 := by
+    simpa [rdx, Addr.add] using congrArg (· + BitVec.ofNat 64 0xC0) hea
+  rw [haddr, show (64 / 8 : Nat) = 8 by decide,
+      X64OpSimFault.checkAccess_rip_rf prof.feat s sp .read _ 0xC0 8 _ false hac hperm hin]
+  trjitt_x86_req
+  refine ⟨_, rfl, ⟨rip_step hrip rfl, rfl, rfl, rfl, ?_, ?_, by simp [Rflags.arith, htf],
+    by simp [Rflags.arith, hac], by simp [Rflags.arith], rfl, hss⟩⟩
+  · simp only [Rflags.arith, borrowSub, rd64, Bool.toNat_false, Nat.add_zero]
+    rfl
+  · simp only [Rflags.arith, rd64]
+    rw [show (BitVec.ofBool false).setWidth 64 = 0#64 from rfl, BitVec.sub_zero]
+    exact KY.sub_beq_zero _ _
+
 /-- **The gate**: behind it if the host gave its leave, at the trampoline otherwise. -/
 theorem gate_run {q F : Nat} {s0 s : State} {g : Gprs} {FF : List Fact} {w : BitVec 64} (z : RunIn prof a img (q + 24) s0)
     (h : CS a q (q + 24) true s0 F g FF s) (hsp : g.get rsp = a.stackBase.add (q + 16))
     (h1 : Fact.w64 (.stk (q + 32)) a.ctx ∈ FF) (h2 : Fact.w64 (.ctx 0xC0) w ∈ FF)
-    (hg : ItemsAt img off F (gateItems 1643)) (hF : F + 1665 < img.size) :
-    ExecReach prof s (CS a q (q + 24) true s0 (if w = memLeaveWord then F + 22 else F + 1665) (g.set rdx w) FF) := by
-  obtain ⟨c1, c2, c3, c4, -⟩ := hg
+    (hg : ItemsAt img off F (gateItems 1643)) (hF : F + 1662 < img.size) :
+    ExecReach prof s (CS a q (q + 24) true s0 (if w = memLeaveWord then F + 19 else F + 1662) (g.set rdx a.ctx) FF) := by
+  obtain ⟨c1, c2, c3, -⟩ := hg
   have l1 : (mov64rm rdx rsp 16).length = 5 := by decide +kernel
-  have l2 : (mov64rm rdx rdx memLeave).length = 7 := by decide +kernel
-  have l3 : (alu64ri32 .cmp rdx (-2)).length = 4 := by decide +kernel
+  have l2 : cmpMemLeave.length = 8 := by decide +kernel
   refine ExecReach.trans (ExecReach.of_steps (h.load z rdx rsp 16 (.stk (q + 32)) a.ctx h1 (by
     rw [hsp]; exact addr_up (c := 16) (by decide +kernel) (by omega)) c1)) fun s1 t1 => ?_
-  refine ExecReach.trans (ExecReach.of_steps (t1.load z rdx rdx memLeave (.ctx 0xC0) w h2 (by
-    rw [gprs_get_set_self]; exact congrArg (a.ctx + ·) (by decide +kernel)) c2)) fun s2 t2 => ?_
-  rw [l1] at t2 c3 c4
-  rw [l2] at t2 c3 c4
-  rw [l3] at c4
-  have e : Int32.ofInt ((1643 : Nat) : Int) = rel32Disp (F + 5 + 7 + 4 + 6) (F + 1665) :=
+  rw [l1] at t1 c2 c3
+  rw [l2] at c3
+  have e : Int32.ofInt ((1643 : Nat) : Int) = rel32Disp (F + 5 + 8 + 6) (F + 1662) :=
     congrArg Int32.ofInt (by omega)
-  rw [e] at c4
-  have t3 := t2.flagJcc z (alu64ri32 .cmp rdx (-2)) .ne (F + 1665) _ _ rfl hF
-    (fun _ _ _ _ is => K.cmp64ri is rdx (-2) _ (t2.code z c3) rfl) (by rw [l3]; exact c4)
-  refine ExecReach.of_steps (t3.mono fun s3 t => ?_)
-  rw [gprs_get_set_self, show (-2 : Int32).toBitVec.signExtend 64 = memLeaveWord by decide +kernel, l3] at t
+  rw [e] at c3
+  have t2 := t1.flagJcc z cmpMemLeave .ne (F + 1662)
+    (decide (w.toNat < memLeaveWord.toNat)) (w == memLeaveWord) rfl hF
+    (fun mem _ _ _ is => by
+      have hv : rd64 s1.proc.mm.mem (Addr.add a.ctx 0xC0) = w := (t1.held _ h2).2
+      rw [is.mem] at hv
+      have t := step_cmpMemLeave is a.ctxSpan (t1.code z c2) (t1.env z).ctxR
+        (show 0xC0 + 8 ≤ 0x918 by decide) (gprs_get_set_self _ _ _)
+      change rd64 mem (Addr.add a.ctxSpan.base 0xC0) = w at hv
+      rw [hv, ← l2] at t
+      exact t) (by rw [l2]; exact c3)
+  refine ExecReach.of_steps (t2.mono fun _ t => ?_)
+  rw [l2] at t
   refine t.cast ?_ rfl fun _ hf => hf
   by_cases hw : w = memLeaveWord
   · subst hw; simp [ccVal]
@@ -504,7 +563,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   have henv := h.env himg
   have z : RunIn arch.profile a img (q + 24) s0 := ⟨hwf, henv, by omega⟩
   have hstk := hwf.stack_lt
-  -- the trampoline from any `(HLBase, sBase)` at `F + 1665`
+  -- the trampoline from any `(HLBase, sBase)` at `F + 1662`
   have goBase : ∀ {vmEB : VmState} {HLBase : HostLayout} {sBase sM : State} {gM : Gprs}
       {TB XB : BitVec 64},
       Between arch.profile a img ver cfg vmEB bias ret thunk kS st (refund + 1) sBase →
@@ -517,7 +576,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
       XB ≠ BitVec.allOnes 64 →
       HostEnv arch.profile a img sM → Wrote (SysW a q) sBase sM →
       sM.cpu.rflags.df = sBase.cpu.rflags.df → sM.cpu.gpr = gM →
-      sM.cpu.rip = a.codeBase.add (F + 1665) →
+      sM.cpu.rip = a.codeBase.add (F + 1662) →
       (∀ r : X64Reg, r ∉ [rdx] → gM.get r = (arrivedGprs a s0.cpu.gpr q refund hash pc32).get r) →
       Held a sM.proc.mm.mem (frameWords a q kR st TB XB) →
       arch.OReachSide H sM (.of st.vm)
@@ -559,7 +618,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
   · rw [ite_eq_left hon] at h4
     have hans : a.answers = true := hgm.leave (hw.symm.trans hon)
     obtain ⟨c, hcv, hsys⟩ := hmem hans
-    have A : Arrived a hash st q (F + 22) kR s0 s4 := {
+    have A : Arrived a hash st q (F + 19) kR s0 s4 := {
       cs := ⟨_, h4.cast rfl rfl fun f hf => by
         rcases List.mem_cons.mp hf with rfl | hf
         · exact List.mem_cons_self
@@ -692,7 +751,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
         · exact rebased_stk_holds hwf hp1 facts4 hReb _ _ (by omega) (by omega) (by unfold callerHeader; kmem)
         · exact rebased_stk_holds hwf hp1 facts4 hReb _ _ (by omega) (by omega) (by unfold callerHeader; kmem)
         · exact rebased_stk_holds hwf hp1 facts4 hReb _ _ (by omega) (by omega) (by unfold callerHeader; kmem)
-      have cs0' : CS a q (q + 24) true sBase (F + 22) s0'.cpu.gpr
+      have cs0' : CS a q (q + 24) true sBase (F + 19) s0'.cpu.gpr
           (.w64 (.stk (q + 16)) (a.codeBase.add kR) ::
             callerHeader (q + 24) a.ctx (BitVec.ofNat 64 st.vm.frames.size)
               (st.vm.getReg 10).toBitVec a.frameBase) s0' :=
@@ -701,7 +760,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
             hReb.probe.tf, hReb.probe.ac,
             (by rw [hReb.cpu]; exact h4.df), hpk0', hReb.probe.shstk⟩,
           MemFrame.refl heB.noAlias, fun f hf => hheldA' f hf⟩
-      have A' : Arrived a hash st q (F + 22) kR sBase s0' :=
+      have A' : Arrived a hash st q (F + 19) kR sBase s0' :=
         { cs := ⟨_, cs0'⟩
           keep := by rw [hReb.cpu]; exact A.keep
           rax := by rw [hReb.cpu]; exact A.rax
@@ -843,6 +902,7 @@ theorem callSyscall_done {H : HostCallContract ver arch.profile (oracleEnv a) sy
 
 end
 
+#trjitt_verify_axioms step_cmpMemLeave
 #trjitt_verify_axioms gate_run
 #trjitt_verify_axioms front_run
 #trjitt_verify_axioms syscall_from

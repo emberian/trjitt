@@ -205,7 +205,7 @@ private theorem quiet_find (va out : X64Reg) (s : Side) (store : Bool) (n : Int3
     constructor
     · intro c hc
       simp only [find, List.mem_cons, List.not_mem_nil, or_false] at hc
-      rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+      rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
     · intro c hc
       simp only [find] at hc
       rcases List.mem_append.mp hc with hc | hc
@@ -214,7 +214,7 @@ private theorem quiet_find (va out : X64Reg) (s : Side) (store : Bool) (n : Int3
 
 private theorem quiet_gate : ∀ c ∈ gate, c.quiet = true := by
   intro c hc; simp only [gate, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl <;> rfl
+  rcases hc with rfl | rfl | rfl <;> rfl
 
 private theorem quiet_depth (d : UInt8) : ∀ c ∈ depth d, c.quiet = true := by
   intro c hc; simp only [depth, List.mem_cons, List.not_mem_nil, or_false] at hc

@@ -28,7 +28,8 @@ open Trjitt.Backend.X64StoreFault Trjitt.Backend.X64CallKit
 open Trjitt.Backend.X64SsePubkey (getX setX getX_setX_self getX_setX_ne rd128 step_movups byteMask
   byteMask_bit ofBytes_bit fetch4)
 open Trjitt.Backend.X64MemFill (step_movupsMr InBuf FillOk Fill)
-open Trjitt.Backend.X64MemRoutine (Asm resolve labelAt toward At memLeave)
+open Trjitt.Backend.X64MemRoutine (Asm resolve labelAt toward At cmpMemLeave)
+open Trjitt.Backend.X64OpSimCall (step_cmpMemLeave)
 open Trjitt.Backend.X64OpSimMem (WinPtr)
 open Trjitt.Backend.X64OpSimWinGuard (table_hit entryWord entryLen_le)
 open Trjitt.Backend.X64Adequacy (tblWords)
@@ -588,14 +589,13 @@ theorem gate_run (C : ImgCode prof s0 img env.code.base M)
     (hcan : Addr.canonical prof.feat.la57 (Addr.add env.code.base (J + L lOut)) = true)
     (h0 : At s0 env.code.base M (J + k) g s) (hsp : g.get rsp = Addr.add env.stack.base hp) :
     ExecReach prof s (At s0 env.code.base M
-      (J + if w = memLeaveWord then k + asmLen gate else L lOut) (g.set rdx w)) := by
+      (J + if w = memLeaveWord then k + asmLen gate else L lOut) (g.set rdx env.ctx)) := by
   unfold gate at hc
-  rw [asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_jcc] at hc
-  obtain ⟨c1, c2, c3, c4, -⟩ := hc
+  rw [asmAt_cons_ins, asmAt_cons_ins, asmAt_cons_jcc] at hc
+  obtain ⟨c1, c2, c3, -⟩ := hc
   have l1 : (mov64rm rdx rsp 16).length = 5 := by decide +kernel
-  have l2 : (mov64rm rdx rdx memLeave).length = 7 := by decide +kernel
-  have l3 : (alu64ri32 .cmp rdx (-2)).length = 4 := by decide +kernel
-  have hlen : asmLen gate = 22 := by decide +kernel
+  have l2 : cmpMemLeave.length = 8 := by decide +kernel
+  have hlen : asmLen gate = 19 := by decide +kernel
   have permOf : ∀ (t : State) (k' : Nat) (g' : Gprs), At s0 env.code.base M k' g' t →
       ∀ (sp : HostSpan) (acc : Access), X86SpanPerm prof.feat s0 sp acc → X86SpanPerm prof.feat t sp acc :=
     fun _ _ _ ht _ _ hspP i hi => by
@@ -608,27 +608,18 @@ theorem gate_run (C : ImgCode prof s0 img env.code.base M)
     have hctx' : rd64 mem (Addr.add env.stack.base (hp + 16)) = env.ctx := by rw [hM_mem hM]; exact hctx
     rw [hctx', Nat.add_assoc] at t1
     exact t1.mono fun _ h' => ⟨cf, zf, h'⟩
-  refine ExecReach.trans (ExecReach.of_steps (h1.reg (k' := J + (k + (mov64rm rdx rsp 16).length + (mov64rm rdx rdx memLeave).length)) (g' := (g.set rdx env.ctx).set rdx w) fun mem vec cf zf is hM => ?_)) fun s2 h2 => ?_
-  · have t2 := K.mov64rm is rdx rdx memLeave _ env.ctxSpan 0xC0 (C h1 c2) (permOf _ _ _ h1 _ _ henv.ctx_read)
-      (show 0xC0 + 8 ≤ 0x918 by decide)
-      (by rw [gprs_get_set_self]; exact congrArg (env.ctx + ·) (by decide)) rfl
-    have hlv' : rd64 mem (Addr.add env.ctxSpan.base 0xC0) = w := by rw [hM_mem hM]; exact hlv
-    rw [hlv', Nat.add_assoc] at t2
-    exact t2.mono fun _ h' => ⟨cf, zf, h'⟩
-  have h2' : At s0 env.code.base M (J + (k + (mov64rm rdx rsp 16).length + (mov64rm rdx rdx memLeave).length))
-      (g.set rdx w) s2 := by
-    have hrr : (g.set rdx env.ctx).set rdx w = g.set rdx w := by cases g; rfl
-    rwa [hrr] at h2
-  have t3 := at_jcc_step C h2' .ne lOut (k1 := k + (mov64rm rdx rsp 16).length + (mov64rm rdx rdx memLeave).length + (alu64ri32 .cmp rdx (-2)).length)
-    (fun _ _ _ _ is _ => by
-      have t := K.cmp64ri is rdx (-2) _ (C h2' c3) rfl
-      rw [Nat.add_assoc] at t; exact t)
-    c4 (by rw [l1, l2, l3]; omega) hl hcan rfl
-  refine ExecReach.of_steps (t3.mono fun s3 h3 => ?_)
-  rw [gprs_get_set_self, show (-2 : Int32).toBitVec.signExtend 64 = memLeaveWord by decide +kernel] at h3
-  refine h3.cast ?_ rfl
+  have t2 := at_jcc_step C h1 .ne lOut
+    (k1 := k + (mov64rm rdx rsp 16).length + cmpMemLeave.length)
+    (fun mem _ _ _ is hM => by
+      have t := step_cmpMemLeave is env.ctxSpan (C h1 c2) (permOf _ _ _ h1 _ _ henv.ctx_read)
+        (show 0xC0 + 8 ≤ 0x918 by decide) (gprs_get_set_self _ _ _)
+      have hv : rd64 mem (Addr.add env.ctxSpan.base 0xC0) = w := by rw [hM_mem hM]; exact hlv
+      rw [hv, Nat.add_assoc, ← l2] at t
+      exact t)
+    c3 (by rw [l1, l2]; omega) hl hcan rfl
+  refine ExecReach.of_steps (t2.mono fun _ h2 => h2.cast ?_ rfl)
   by_cases hw : w = memLeaveWord
-  · subst hw; simp [ccVal, hlen, l1, l2, l3]
+  · subst hw; simp [ccVal, hlen, l1, l2]
   · simp [ccVal, hw]
 
 /-- **Call-depth guard**: checks `[rsp + 48] < deepest`, branching to `lOut` if `≥ deepest`.

@@ -215,8 +215,7 @@ def xorps (a b : Fin 8) : List Byte := [0x0F#8, 0x57#8, modrmByte 3 a.val b.val]
 
 /-- Host-leave gate: without `TRJITT_HOST_ANSWER_MEM` (`ctx.halt_pc == -2`), jump to `lOut`. -/
 def gate : List Asm := [
-  .ins (mov64rm rdx rsp 16), .ins (mov64rm rdx rdx memLeave),
-  .ins (alu64ri32 .cmp rdx (-2)), .jcc .ne lOut]
+  .ins (mov64rm rdx rsp 16), .ins cmpMemLeave, .jcc .ne lOut]
 
 /-- Call-depth guard: caller may go one frame deeper (`call_depth < maxCallDepth - 1`). -/
 def depth (deepest : UInt8) : List Asm := [.ins (cmpRsp8 48 deepest), .jcc .ae lOut]
@@ -260,12 +259,14 @@ def find (va out : X64Reg) (s : Side) (store : Bool) (n : Int32) (l : Nat) : Lis
       .ins (cmp64rm rax out (e + 8)), .jcc .a lOut,
       .ins (mov64rm out out e), .ins (alu64rr .add out va)], [])
   | .any =>
+    -- Row 4 covers the flat input prefix. Check the full span against the
+    -- selected read or write row before trying the external regions.
     ([.ins (mov64rr out va), .ins (shift64imm .shr out 32), .ins (alu32ri32 .cmp out 4),
-      .jcc .a lOut, .jcc .e l,
+      .jcc .a lOut,
       .ins (shift32imm .shl out 4), .ins (add64rm out rsp 56),
       .ins (mov32rr rax va), .ins (alu64ri32 .add rax n), .ins (cmp64rm rax out (tbl + 8)),
-      .jcc .a lOut, .ins (mov64rm out out tbl), .ins (alu64rr .add out va), .lbl (l + 1)],
-     -- External account region (`va >>> 32 == 4`): 2-way packed 16-bit `(row0, row1)` guess probe.
+      .jcc .a l, .ins (mov64rm out out tbl), .ins (alu64rr .add out va), .lbl (l + 1)],
+     -- A flat miss still needs a checked external mapping to succeed.
      findExtWay va out store n ctxOffRegionGuess l (l + 20) (l + 1) ++
      findExtWay va out store n ctxOffRegionGuessHi (l + 20) lOut (l + 1))
 

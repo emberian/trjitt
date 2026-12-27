@@ -323,9 +323,13 @@ def memItems (extLoad extStore translateLoad : UInt32) : List Item :=
     value there. -/
 def memLeave : Int32 := 0xC0
 
+/-- `CMP qword [rdx + memLeave], -2`. The imm8 is sign extended to the full word. -/
+def cmpMemLeave : List Byte :=
+  [0x48#8, 0x83#8] ++ encodeMemRM 7 rdx memLeave ++ [0xFE#8]
+
 /-- Without the host's leave the call goes on to the trampoline, behind `len` more bytes. -/
 def gateItems (len : Nat) : List Item := [
-  .ins (mov64rm rdx rsp 16), .ins (mov64rm rdx rdx memLeave), .ins (alu64ri32 .cmp rdx (-2)),
+  .ins (mov64rm rdx rsp 16), .ins cmpMemLeave,
   .ins (jccRel32 .ne (Int32.ofInt len))]
 
 def frontItems (extLoad extStore translateLoad : UInt32) : List Item :=

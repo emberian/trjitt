@@ -5,8 +5,9 @@ import Trjitt.Backend.Arm64ExtFastSim
 
 The driver puts `emitArm64ExtFast` in front of both region lookup helpers, and a slot's `BL` goes to
 that prefix. `HelperAt` says that a call target holds the helper, alone or behind the prefix.
-`loadHelperAt` is the load helper from such a target: a hit of the fast path is the answer the helper's
-own search would give, because no two guest regions overlap.
+For the four-register `loadHelperWords` body, `loadHelperAt` relates a prefix hit to the
+first-match answer. The current no-gap driver places `lazyLoadHelperWords` instead.
+See `Fits.loadHelper` and `lazyLoadHelperAt` for that call target.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -173,7 +174,8 @@ structure Answered (s t : ArmState) : Prop where
   gpr     : ∀ rn, rn ≠ xTmp1 → rn ≠ xTmp2 → rn ≠ xTmp3 → r (.GPR rn) t = r (.GPR rn) s
   mem     : Quieted (r (.GPR xCtx) s) (r (.GPR 31#5) s) s t
 
-/-- **The load helper from a slot's call target.** -/
+/-- Execution of the four-register load helper at its call target, with or without
+    the fast prefix. This body runs on the pure host machine. -/
 theorem loadHelperAt (ver : Version) (base : BitVec 64) (j : Nat) (s : ArmState)
     (hpc : r .PC s = wordAddr base j) (herr : r .ERR s = .None) (hsp : CheckSPAlignment s)
     (room : env.stack.base.toNat + 32 ≤ (r (.GPR 31#5) s).toNat ∧

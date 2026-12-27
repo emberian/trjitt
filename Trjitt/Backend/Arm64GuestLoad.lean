@@ -5,8 +5,9 @@ import Trjitt.Backend.GuestStore
 /-!
 # Guest loads and the ARM64 lookup
 
-The guest semantics and the load helper search the same regions in the same order: stack, input,
-heap, rodata, then the ext regions. `load_served` states that they agree on every access.
+The first-match model `serve` checks stack, input, heap, rodata and then the extended regions.
+`load_served` compares its answer with the guest load. The current lazy helper searches by
+last start and may call the host. See `loadAll_found` and `armLoadOut_memWidth` in `Arm64LoadLazy`.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -313,9 +314,8 @@ theorem firstLoad_placed (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UI
     omega
   · exact e
 
-/-- **The lookup is the guest's translation.** For every address and width, the helper's search
-    refuses exactly the loads the guest faults on, and otherwise names the region the guest reads
-    and the host address of the first byte. -/
+/-- For each address and width, failure of the wrap-checked first-match lookup implies
+    guest failure. A match identifies the guest bytes and the host address of their first byte. -/
 theorem load_served (hm : GuestMapped ver env L m s) (w : MemWidth) (v : UInt64) :
     match (if 2 ^ 64 ≤ v.toBitVec.toNat + (BitVec.ofNat 64 w.bytes.toNat - 1#64).toNat then none
       else serve ((placed L m).map entryOf) v.toBitVec (BitVec.ofNat 64 w.bytes.toNat)) with

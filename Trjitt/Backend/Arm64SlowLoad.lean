@@ -5,8 +5,9 @@ import Trjitt.Backend.Arm64FastEntry
 # The ARM64 slow load
 
 `emitSlowLoadToBuf` puts the guest address in `xTmp1`, saves the link register, calls the load
-helper and either branches to the fault stub or loads through the host address. `slowLoad` runs it
-from the address on and matches it with the guest's load.
+helper and either branches to the fault stub or loads through the host address. `slowLoad` models
+the earlier four-register helper. For the current no-gap image, `Arm64LdxSlot` uses the lazy
+helper results `slowLoadLazy_hit` and `slowLoadLazy_miss` in `Arm64LoadLazy`.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
@@ -104,7 +105,7 @@ theorem mapped_below48 {P : HostLayout → GuestMem → Prop} (hm : GuestMapped 
     rw [hwf.ctx_add (by omega)]
     omega
 
-/-- **The slow load from its address.** Word `i` moves the width into `xTmp2`; the helper is at word
+/-- **The slow load with the four-register `loadHelperWords` body.** Word `i` moves the width into `xTmp2`; the helper is at word
     `H` and the fault stub at word `F`. If the guest load succeeds the host is at word `i + 6` with
     the loaded value in `dst`. If it faults the host is at the stub with the guest address in
     `xTmp3`. -/

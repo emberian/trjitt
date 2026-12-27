@@ -13,7 +13,7 @@ last entry at or below `vaddr`, and when that candidate entry does not cover `[v
 and carries `TRJITT_EXT_REGION_LAZY_READ` (`flags & 8 != 0`), one `FAULT_LOAD_AV` (`1`) host callback
 followed by `[roTbl, wrTbl]` refresh (`tableFillWords`) and retry.
 
-* `lazyLoadHelper` / `lazyLoadHelperAt`: full specification on `oracleMachine H` for any load width
+* `lazyLoadHelper` / `lazyLoadHelperAt` give return states on `oracleMachine H` for any load width
   `1 ≤ width < 2 ^ 32` (covering both `1..8`-byte `ldx` / cold-stepper / pubkey loads and
   `1..2749`-byte `Arm64MemRoutine` slice lookups).
 * `lazyLoadHelperAt_quiet` / `slowLoadLazy_hit`: under `GuestMapped`, any `1..8`-byte load with
@@ -1996,7 +1996,9 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
         intro hneed2 _
         exact absurd hneed2 hquiet2
 
-/-- **Full `lazyLoadHelperAt` (including `emitArm64ExtFast false` prefix) on `oracleMachine H`.** -/
+/-- From the placed call target, including any fast prefix, an oracle run returns
+    with the same host side and `LazyLoadOut`. This endpoint leaves the branch and number
+    of callbacks unspecified. -/
 theorem lazyLoadHelperAt {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
     {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout} {m : GuestMem}
     (H : HostCallContract ver env sys P) (base : BitVec 64) (j F : Nat)

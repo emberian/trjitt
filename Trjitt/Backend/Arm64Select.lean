@@ -12,7 +12,7 @@ open Trjitt.Emit.Arm64Encoder Trjitt.Tactics.FrameSpec
   else b
 
 /-- Use the unsigned addressing mode for naturally aligned fixed offsets
-    and the signed helper for unaligned or manual accesses. -/
+    and aligned manual offsets above the signed imm9 range. -/
 inductive FrameAddr where
   | signed (v : Int16)
   | scaled (d : Nat)
@@ -22,7 +22,19 @@ inductive FrameAddr where
     let v := off.toInt + 4096
     if 0 ≤ v && v.toNat % memWidthScale w == 0 then .scaled v.toNat
     else .signed (Int16.ofInt v)
+  else if 255 < off.toInt && off.toInt.toNat % memWidthScale w == 0 then
+    .scaled off.toInt.toNat
   else .signed off
+
+theorem frameAddr_scaled (w : MemWidth) (off : Int16) (hi : 255 < off.toInt)
+    (aligned : off.toInt.toNat % memWidthScale w = 0) :
+    frameAddr false w off = .scaled off.toInt.toNat := by
+  have ok : (decide (255 < off.toInt) && off.toInt.toNat % memWidthScale w == 0) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+    exact ⟨hi, aligned⟩
+  simp only [frameAddr, Bool.false_eq_true, ↓reduceIte, ok]
+
+#trjitt_verify_axioms frameAddr_scaled
 
 /-- A selected pair has one common base and ascending register order in
     memory, even if the instructions appear in descending order. -/

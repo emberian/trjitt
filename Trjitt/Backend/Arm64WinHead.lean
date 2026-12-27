@@ -31,7 +31,7 @@ section Placed
 variable {cb : CodeBuf} {offs : Array UInt32}
 
 theorem delta_fixups (b : CodeBuf) (rd rn : BitVec 5) (d : Int32) : (emitAddImm64DeltaToBuf b rd rn d).fixups = b.fixups := by
-  unfold emitAddImm64DeltaToBuf
+  unfold emitAddImm64DeltaToBuf emitAddFarToBuf
   dsimp only
   repeat' split
   all_goals first | rfl | exact mov_fixups _ _ _

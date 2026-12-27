@@ -335,6 +335,22 @@ theorem run_mov {rd : BitVec 5} (hrd : rd ≠ 31#5) (u : UInt64)
     h.wf.of_appendBytes (mov_fixups _ _ _) hle, by rw [emitMovImm64ToBuf_size, h.pos]; omega,
     hl, hp⟩, hv⟩
 
+/-- `rd := rn + delta` for a step outside the unshifted 12 bits. -/
+theorem run_addFar {rd rn : BitVec 5} (hrd : rd ≠ 31#5) (hrn : rn ≠ 31#5) (hn : rn ≠ xTmp1) (delta : Int32)
+    (h : Here base (applyArm64Fixups cb offs) b i s) (ext : CodeBufExtends (emitAddFarToBuf b rd rn delta) cb) :
+    ∃ t, HostRun base (applyArm64Fixups cb offs) (regBit rd.toNat ||| regBit xTmp1.toNat) s (emitAddFarToBuf b rd rn delta)
+        (i + measureAddFarWords delta) t ∧ r (.GPR rd) t = r (.GPR rn) s + (sext32To64 delta).toBitVec := by
+  unfold emitAddFarToBuf at ext ⊢; unfold measureAddFarWords
+  split at ext <;> rename_i c <;> simp only [c, ↓reduceIte, Bool.false_eq_true]
+  · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addPage _ _ rd rn delta.toInt hrd c) h ext
+    exact ⟨t, ⟨hr.run, hr.frame.weaken (Arm64CoreSpecs.regBit_left _ _) (by decide), hr.here⟩, ht⟩
+  · obtain ⟨t, hr, ht⟩ := run_mov (rd := xTmp1) (by decide) (sext32To64 delta) h ((CodeBufExtends.emitArm64Word _ _).trans ext)
+    obtain ⟨u, hr', hu⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ rd rn xTmp1 hrd hrn (by decide)) hr.here ext
+    have hh := hr.trans hr'
+    have e : regBit xTmp1.toNat ||| regBit rd.toNat = regBit rd.toNat ||| regBit xTmp1.toNat := by
+      apply UInt32.toBitVec_inj.mp; simp [UInt32.toBitVec_or, BitVec.or_comm]
+    exact ⟨u, ⟨hh.run, e ▸ hh.frame, hh.here⟩, by rw [hu, ht, hr.frame.gpr rn (regBit_disj_of_ne (Ne.symm hn))]⟩
+
 end Runs
 
 /-! ## The host half of an ALU op -/
@@ -507,8 +523,8 @@ theorem alu64Imm_host {ver : Version} {aop : AluOp} {imm : Int32} {a v : UInt64}
     · simp only [Bool.and_eq_true, decide_eq_true_eq] at c2
       exact alu_word hd (.of_step fun _ => stepSpec_subImm64 _ _ _ _ _ h1) h ext
         (by rw [hda, immNeg imm c2.1 c2.2, UInt64.toBitVec_add]; trjitt_bv_arith)
-    · exact alu_tmp hd _ (.of_step fun _ => stepSpec_addReg64 _ _ _ _ _ h1 h1 ht1) h ext
-        (fun t e1 e2 => by rw [e1, e2, hda]; rfl)
+    · obtain ⟨t, hr, ht⟩ := run_addFar h1 h1 (sbpfGpr_ne_xTmp1 (by omega)) imm h ext
+      exact ⟨_, t, hr, (keeps_dst (by omega) (by omega)).or (keeps_tmp1 _), ht.trans (by rw [hda]; rfl)⟩
   case sub =>
     unfold emitAlu64ImmToBuf at ext ⊢; unfold measureAlu64ImmWords; dsimp only at ext ⊢
     cases hsw : ver.swapSubImm <;>

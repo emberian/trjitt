@@ -25,7 +25,7 @@ set_option maxRecDepth 8192
 theorem slotFaults_le (f : UInt32 → Bool) (c : Bool) (op : IrOpView) : (slotFaults f c op).length ≤ 2 := by
   unfold slotFaults
   dsimp only
-  (repeat' split) <;> simp
+  (repeat' split) <;> first | simp | (unfold divImmFaults; (repeat' split) <;> simp)
 
 theorem allocFaults_ids (l : List (TrapSite × ExitCode × UInt32 × UInt32)) (pc cu : Nat) (t : TrapTargets) (o : Array UInt32) (q : Array QueuedFaultStub) :
     (allocFaults l pc cu t o q).2.1.size = o.size + l.length := (allocFaults_spec l pc cu t o q).1

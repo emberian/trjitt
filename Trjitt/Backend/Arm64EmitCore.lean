@@ -88,6 +88,7 @@ abbrev fixupBcond19 : UInt8 := 2  -- `B.cond imm19` (preserves `cond` in bits `[
 abbrev fixupCbz64   : UInt8 := 3  -- `CBZ Xt, imm19` (preserves `Rt` in bits `[4:0]`)
 abbrev fixupCbnz64  : UInt8 := 4  -- `CBNZ Xt, imm19` (preserves `Rt` in bits `[4:0]`)
 abbrev fixupAdr21   : UInt8 := 5  -- `ADR Xd, imm21` (preserves `Rd` in bits `[4:0]`)
+abbrev fixupCbz32   : UInt8 := 6  -- `CBZ Wt, imm19` (preserves `Rt` in bits `[4:0]`)
 
 /-- Register index for an sBPF register `r ∈ 0..10` (`x1..x11`). -/
 @[inline] def gprOf (r : Reg) : BitVec 5 := sbpfGpr r.toNat
@@ -259,6 +260,10 @@ abbrev fixupAdr21   : UInt8 := 5  -- `ADR Xd, imm21` (preserves `Rd` in bits `[4
     let b1 := b.emitArm64Word (encodeCbnz64 rt 2#19)
     emitBToTarget b1 targetId
 
+/-- Emit `CBZ Wt, targetId` (1 word): the upper half of the register does not matter. -/
+@[inline] def emitCbz32ToTarget (b : CodeBuf) (rt : BitVec 5) (targetId : UInt32) : CodeBuf :=
+  emitFixupWord b (encodeCbz32 rt 0#19) targetId fixupCbz32
+
 /-- Emit `CBNZ Xt, targetId` (1 word if `near`, else 2-word `CBZ Xt, +2; B target`). -/
 @[inline] def emitCbnzToTarget (b : CodeBuf) (rt : BitVec 5) (targetId : UInt32) (near : Bool) : CodeBuf :=
   if near then
@@ -282,6 +287,10 @@ abbrev fixupAdr21   : UInt8 := 5  -- `ADR Xd, imm21` (preserves `Rd` in bits `[4
 @[simp] theorem emitCbzToTarget_size (b : CodeBuf) (rt : BitVec 5) (t : UInt32) (near : Bool) :
     (emitCbzToTarget b rt t near).bytes.size = b.bytes.size + 4 * measureBcondWords near := by
   cases near <;> simp [emitCbzToTarget, measureBcondWords] <;> omega
+
+@[simp] theorem emitCbz32ToTarget_size (b : CodeBuf) (rt : BitVec 5) (t : UInt32) :
+    (emitCbz32ToTarget b rt t).bytes.size = b.bytes.size + 4 := by
+  simp [emitCbz32ToTarget]
 
 @[simp] theorem emitCbnzToTarget_size (b : CodeBuf) (rt : BitVec 5) (t : UInt32) (near : Bool) :
     (emitCbnzToTarget b rt t near).bytes.size = b.bytes.size + 4 * measureBcondWords near := by
@@ -352,7 +361,98 @@ def emitMovImm64ToBuf (b : CodeBuf) (rd : BitVec 5) (imm : UInt64) : CodeBuf :=
           · simp
           · split <;> split <;> split <;> simp <;> omega
 
+/-! The compiled code reads the lanes with machine shifts. `imm.toNat` allocates a big number for every constant with the top
+bit set, which every negative immediate has. -/
+
+/-- The 16 bits of `imm` from bit `sh` on. -/
+@[inline] def movLane (imm sh : UInt64) : BitVec 16 := (imm >>> sh).toUInt16.toBitVec
+
+theorem movLane_eq (imm sh : UInt64) (h : sh.toNat < 64) : movLane imm sh = BitVec.ofNat 16 ((imm.toNat / 2 ^ sh.toNat) % 65536) := by
+  apply BitVec.eq_of_toNat_eq
+  have e : (movLane imm sh).toNat = (imm >>> sh).toNat % 2 ^ 16 := UInt64.toNat_toUInt16 _
+  rw [e, UInt64.toNat_shiftRight, Nat.mod_eq_of_lt h, Nat.shiftRight_eq_div_pow, BitVec.toNat_ofNat]
+  exact (Nat.mod_mod _ 65536).symm
+
+theorem movLane_0 (imm : UInt64) : movLane imm 0 = BitVec.ofNat 16 (imm.toNat % 65536) :=
+  (movLane_eq imm 0 (by decide)).trans (congrArg (fun n => BitVec.ofNat 16 (n % 65536)) (Nat.div_one _))
+theorem movLane_16 (imm : UInt64) : movLane imm 16 = BitVec.ofNat 16 ((imm.toNat / 65536) % 65536) := movLane_eq imm 16 (by decide)
+theorem movLane_32 (imm : UInt64) : movLane imm 32 = BitVec.ofNat 16 ((imm.toNat / 4294967296) % 65536) := movLane_eq imm 32 (by decide)
+theorem movLane_48 (imm : UInt64) : movLane imm 48 = BitVec.ofNat 16 ((imm.toNat / 281474976710656) % 65536) := movLane_eq imm 48 (by decide)
+
+@[inline] def measureMovImm64Lanes (imm : UInt64) : Nat :=
+  let h0 : BitVec 16 := movLane imm 0
+  let h1 : BitVec 16 := movLane imm 16
+  let h2 : BitVec 16 := movLane imm 32
+  let h3 : BitVec 16 := movLane imm 48
+  if h1 == 0xFFFF#16 && h2 == 0xFFFF#16 && h3 == 0xFFFF#16 then
+    1
+  else if h2 == 0xFFFF#16 && h3 == 0xFFFF#16 then
+    2
+  else if h0 == 0#16 && h1 == 0#16 && h3 == 0#16 && h2 != 0#16 then
+    1
+  else if h0 == 0#16 && h2 == 0#16 && h3 == 0#16 && h1 != 0#16 then
+    1
+  else if h0 == 0#16 && h1 == 0#16 && h2 == 0#16 && h3 != 0#16 then
+    1
+  else
+    1 + (if h1 == 0#16 then 0 else 1) +
+        (if h2 == 0#16 then 0 else 1) +
+        (if h3 == 0#16 then 0 else 1)
+
+@[csimp] theorem measureMovImm64Words_eq_lanes : @measureMovImm64Words = @measureMovImm64Lanes := by
+  funext imm
+  unfold measureMovImm64Words measureMovImm64Lanes
+  rw [movLane_0, movLane_16, movLane_32, movLane_48]
+
+def emitMovImm64Lanes (b : CodeBuf) (rd : BitVec 5) (imm : UInt64) : CodeBuf :=
+  let h0 : BitVec 16 := movLane imm 0
+  let h1 : BitVec 16 := movLane imm 16
+  let h2 : BitVec 16 := movLane imm 32
+  let h3 : BitVec 16 := movLane imm 48
+  if h1 == 0xFFFF#16 && h2 == 0xFFFF#16 && h3 == 0xFFFF#16 then
+    b.emitArm64Word (encodeMovn64 rd (~~~h0) 0#2)
+  else if h2 == 0xFFFF#16 && h3 == 0xFFFF#16 then
+    (b.emitArm64Word (encodeMovn64 rd (~~~h1) 1#2)).emitArm64Word (encodeMovk64 rd h0 0#2)
+  else if h0 == 0#16 && h1 == 0#16 && h3 == 0#16 && h2 != 0#16 then
+    b.emitArm64Word (encodeMovz64 rd h2 2#2)
+  else if h0 == 0#16 && h2 == 0#16 && h3 == 0#16 && h1 != 0#16 then
+    b.emitArm64Word (encodeMovz64 rd h1 1#2)
+  else if h0 == 0#16 && h1 == 0#16 && h2 == 0#16 && h3 != 0#16 then
+    b.emitArm64Word (encodeMovz64 rd h3 3#2)
+  else
+    let b0 := b.emitArm64Word (encodeMovz64 rd h0 0#2)
+    let b1 := if h1 == 0#16 then b0 else b0.emitArm64Word (encodeMovk64 rd h1 1#2)
+    let b2 := if h2 == 0#16 then b1 else b1.emitArm64Word (encodeMovk64 rd h2 2#2)
+    if h3 == 0#16 then b2 else b2.emitArm64Word (encodeMovk64 rd h3 3#2)
+
+@[csimp] theorem emitMovImm64ToBuf_eq_lanes : @emitMovImm64ToBuf = @emitMovImm64Lanes := by
+  funext b rd imm
+  unfold emitMovImm64ToBuf emitMovImm64Lanes
+  rw [movLane_0, movLane_16, movLane_32, movLane_48]
+
 /-! ## 5. Arithmetic, Endian, & Guarded Division Emitters + Closed-Form Measures -/
+
+/-- A step one `ADD`/`SUB #imm12, LSL #12` takes: a multiple of 4096 below 16 MiB. -/
+@[inline] def isPageStep (v : Int) : Bool := v % 4096 == 0 && v.natAbs / 4096 < 4096
+
+/-- `rd := rn + v` for a page step `v`. -/
+@[inline] def encodeAddPage (rd rn : BitVec 5) (v : Int) : BitVec 32 :=
+  if v < 0 then encodeSubImm64 rd rn (BitVec.ofNat 12 (v.natAbs / 4096)) 1#1
+  else encodeAddImm64 rd rn (BitVec.ofNat 12 (v.natAbs / 4096)) 1#1
+
+/-- Exact word count of `emitAddFarToBuf`. -/
+def measureAddFarWords (delta : Int32) : Nat :=
+  if isPageStep delta.toInt then 1 else measureMovImm64Words (sext32To64 delta) + 1
+
+/-- `rd := rn + sext32To64(delta)` for a step outside the unshifted 12 bits. Any but a page step goes through `xTmp1`. -/
+def emitAddFarToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) : CodeBuf :=
+  if isPageStep delta.toInt then b.emitArm64Word (encodeAddPage rd rn delta.toInt)
+  else (emitMovImm64ToBuf b xTmp1 (sext32To64 delta)).emitArm64Word (encodeAddReg64 rd rn xTmp1)
+
+@[simp] theorem emitAddFarToBuf_size (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) :
+    (emitAddFarToBuf b rd rn delta).bytes.size = b.bytes.size + 4 * measureAddFarWords delta := by
+  unfold emitAddFarToBuf measureAddFarWords
+  split <;> simp <;> omega
 
 /-- Exact closed-form word count for `emitAddImm64DeltaToBuf` (`rd := rn + delta`). -/
 @[inline] def measureAddImm64DeltaWords (rd rn : BitVec 5) (delta : Int32) : Nat :=
@@ -361,7 +461,7 @@ def emitMovImm64ToBuf (b : CodeBuf) (rd : BitVec 5) (imm : UInt64) : CodeBuf :=
     if rd == rn then 0 else 1
   else if 0 < v && v < 4096 then 1
   else if -4096 < v && v < 0 then 1
-  else measureMovImm64Words (sext32To64 delta) + 1
+  else measureAddFarWords delta
 
 /-- Emit `rd := rn + sext32To64(delta)` using 1-word `ADD`/`SUB #imm12` whenever possible. -/
 def emitAddImm64DeltaToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) : CodeBuf :=
@@ -372,9 +472,7 @@ def emitAddImm64DeltaToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) : Co
     b.emitArm64Word (encodeAddImm64 rd rn (BitVec.ofNat 12 v.toNat))
   else if -4096 < v && v < 0 then
     b.emitArm64Word (encodeSubImm64 rd rn (BitVec.ofNat 12 (-v).toNat))
-  else
-    let b1 := emitMovImm64ToBuf b xTmp1 (sext32To64 delta)
-    b1.emitArm64Word (encodeAddReg64 rd rn xTmp1)
+  else emitAddFarToBuf b rd rn delta
 
 @[simp] theorem emitAddImm64DeltaToBuf_size (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) :
     (emitAddImm64DeltaToBuf b rd rn delta).bytes.size =
@@ -387,7 +485,7 @@ def emitAddImm64DeltaToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) : Co
     · simp
     · split
       · simp
-      · simp; omega
+      · simp
 
 /-- Measure 64-bit `alu64Imm` words (`divZeroStub`/`divOvfStub` are island-local `imm19`-near). -/
 def measureAlu64ImmWords (ver : Version) (op : AluOp) (imm : Int32) : Nat :=
@@ -399,7 +497,7 @@ def measureAlu64ImmWords (ver : Version) (op : AluOp) (imm : Int32) : Nat :=
     if v == 0 then 0
     else if 0 < v && v < 4096 then 1
     else if -4096 < v && v < 0 then 1
-    else measureMovImm64Words u64 + 1
+    else measureAddFarWords imm
   | .sub =>
     if ver.swapSubImm then
       measureMovImm64Words u64 + 1
@@ -451,8 +549,7 @@ def emitAlu64ImmToBuf (b : CodeBuf) (ver : Version) (op : AluOp) (dst : Reg) (im
       b.emitArm64Word (encodeAddImm64 rd rd (BitVec.ofNat 12 v.toNat))
     else if -4096 < v && v < 0 then
       b.emitArm64Word (encodeSubImm64 rd rd (BitVec.ofNat 12 (-v).toNat))
-    else
-      (emitMovImm64ToBuf b xTmp1 u64).emitArm64Word (encodeAddReg64 rd rd xTmp1)
+    else emitAddFarToBuf b rd rd imm
   | .sub =>
     if ver.swapSubImm then
       (emitMovImm64ToBuf b xTmp1 u64).emitArm64Word (encodeSubReg64 rd xTmp1 rd)
@@ -746,17 +843,17 @@ def emitAlu32ImmToBuf (b : CodeBuf) (ver : Version) (op : AluOp) (dst : Reg) (im
   all_goals simp [measureBcondWords]
   all_goals omega
 
-/-- Exact closed-form word count for `alu32Reg` (using `MOV Wtmp1, Wrs; CBZ xTmp1` for 32-bit zero guard). -/
+/-- Exact closed-form word count for `alu32Reg` (`CBZ Wrs` for the 32-bit zero guard). -/
 def measureAlu32RegWords (ver : Version) (op : AluOp) : Nat :=
   let extW := if alu32NeedsSext ver op false then 1 else 0
   match op with
   | .add | .sub | .mul => 1 + extW
   | .mov => 1
   | .or | .and | .lsh | .rsh | .neg | .xor | .arsh => 1
-  | .div => 3
-  | .mod => 4
-  | .sdiv => 8
-  | .smod => 9
+  | .div => 2
+  | .mod => 3
+  | .sdiv => 7
+  | .smod => 8
   | .uhmul | .shmul | .hor64 => 0
 
 /-- Emit 32-bit `alu32Reg` directly into `CodeBuf` (exact 32-bit zero & `INT32_MIN / -1` guards). -/
@@ -781,17 +878,14 @@ def emitAlu32RegToBuf (b : CodeBuf) (ver : Version) (op : AluOp) (dst src : Reg)
   | .arsh => b.emitArm64Word (encodeAsrv32 rd rd rs)
   | .neg  => b.emitArm64Word (encodeSubReg32 rd 31#5 rd)
   | .div  =>
-    let b1 := b.emitArm64Word (encodeMovReg32 xTmp1 rs)
-    let b2 := emitCbzToTarget b1 xTmp1 divZeroStub true
+    let b2 := emitCbz32ToTarget b rs divZeroStub
     b2.emitArm64Word (encodeUdiv32 rd rd rs)
   | .mod  =>
-    let b1 := b.emitArm64Word (encodeMovReg32 xTmp1 rs)
-    let b2 := emitCbzToTarget b1 xTmp1 divZeroStub true
+    let b2 := emitCbz32ToTarget b rs divZeroStub
     let b3 := b2.emitArm64Word (encodeUdiv32 xTmp2 rd rs)
     b3.emitArm64Word (encodeMsub32 rd xTmp2 rs rd)
   | .sdiv =>
-    let b1 := b.emitArm64Word (encodeMovReg32 xTmp1 rs)
-    let b2 := emitCbzToTarget b1 xTmp1 divZeroStub true
+    let b2 := emitCbz32ToTarget b rs divZeroStub
     let b3 := b2.emitArm64Word (encodeAddsImm32 31#5 rs 1#12)
     let b4 := b3.emitArm64Word (encodeBcond Cond.ne 4#19)
     let b5 := b4.emitArm64Word (encodeMovz32 xTmp1 0x8000#16 1#2)
@@ -799,8 +893,7 @@ def emitAlu32RegToBuf (b : CodeBuf) (ver : Version) (op : AluOp) (dst src : Reg)
     let b7 := emitBcondToTarget b6 Cond.eq divOvfStub true
     b7.emitArm64Word (encodeSdiv32 rd rd rs)
   | .smod =>
-    let b1 := b.emitArm64Word (encodeMovReg32 xTmp1 rs)
-    let b2 := emitCbzToTarget b1 xTmp1 divZeroStub true
+    let b2 := emitCbz32ToTarget b rs divZeroStub
     let b3 := b2.emitArm64Word (encodeAddsImm32 31#5 rs 1#12)
     let b4 := b3.emitArm64Word (encodeBcond Cond.ne 4#19)
     let b5 := b4.emitArm64Word (encodeMovz32 xTmp1 0x8000#16 1#2)
@@ -961,6 +1054,7 @@ def emitFastFrameStoreImmToBuf (b : CodeBuf) (w : MemWidth) (off : Int16) (imm :
   if v == 0 then 0
   else if 0 < v && v < 4096 then 2
   else if -4096 < v && v < 0 then 2
+  else if isPageStep v then 2
   else measureMovImm64Words (sext32To64 delta) + 2
 
 /-- Emit dynamic stack frame bump (`r10 += delta; xFrameTop += delta`). -/
@@ -976,6 +1070,8 @@ def emitFrameBumpToBuf (b : CodeBuf) (delta : Int32) : CodeBuf :=
     let imm12 := BitVec.ofNat 12 (-v).toNat
     (b.emitArm64Word (encodeSubImm64 r10 r10 imm12)).emitArm64Word
       (encodeSubImm64 xFrameTop xFrameTop imm12)
+  else if isPageStep v then
+    (b.emitArm64Word (encodeAddPage r10 r10 v)).emitArm64Word (encodeAddPage xFrameTop xFrameTop v)
   else
     let b1 := emitMovImm64ToBuf b xTmp1 (sext32To64 delta)
     let b2 := b1.emitArm64Word (encodeAddReg64 r10 r10 xTmp1)
@@ -985,11 +1081,7 @@ def emitFrameBumpToBuf (b : CodeBuf) (delta : Int32) : CodeBuf :=
     (emitFrameBumpToBuf b delta).bytes.size = b.bytes.size + 4 * measureFrameBumpWords delta := by
   unfold emitFrameBumpToBuf measureFrameBumpWords
   dsimp only
-  split
-  · simp
-  · split
-    · simp
-    · split <;> simp <;> omega
+  (repeat' split) <;> simp <;> omega
 
 /-- Byte alignment scale (`1, 2, 4, 8`) of `MemWidth` for ARMv8-A scaled unsigned offset `LDR`/`STR`. -/
 @[inline] def memWidthScale : MemWidth → Nat
@@ -999,6 +1091,7 @@ def emitFrameBumpToBuf (b : CodeBuf) (delta : Int32) : CodeBuf :=
 @[inline] def measureFastWinAccessWords (w : MemWidth) (delta : Nat) : Nat :=
   let sc := memWidthScale w
   if delta % sc == 0 && delta / sc < 4096 then 1
+  else if delta < 256 then 1
   else if delta < 4096 then 2
   else measureMovImm64Words (UInt64.ofNat delta) + 2
 
@@ -1010,6 +1103,8 @@ def emitFastWinLoadToBuf (b : CodeBuf) (winReg : BitVec 5) (w : MemWidth) (dst :
   let tmp := if dst == winReg then xTmp1 else dst
   if delta % sc == 0 && delta / sc < 4096 then
     b.emitArm64Word (encodeLoadWidth w dst winReg (BitVec.ofNat 12 (delta / sc)))
+  else if delta < 256 then
+    b.emitArm64Word (encodeLdurWidth w dst winReg (BitVec.ofNat 9 delta))
   else if delta < 4096 then
     let b1 := b.emitArm64Word (encodeAddImm64 tmp winReg (BitVec.ofNat 12 delta))
     b1.emitArm64Word (encodeLoadWidth w dst tmp 0#12)
@@ -1024,6 +1119,8 @@ def emitFastWinStoreRegToBuf (b : CodeBuf) (winReg : BitVec 5) (w : MemWidth) (s
   let sc := memWidthScale w
   if delta % sc == 0 && delta / sc < 4096 then
     b.emitArm64Word (encodeStoreWidth w src winReg (BitVec.ofNat 12 (delta / sc)))
+  else if delta < 256 then
+    b.emitArm64Word (encodeSturWidth w src winReg (BitVec.ofNat 9 delta))
   else if delta < 4096 then
     let b1 := b.emitArm64Word (encodeAddImm64 xTmp1 winReg (BitVec.ofNat 12 delta))
     b1.emitArm64Word (encodeStoreWidth w src xTmp1 0#12)
@@ -1031,6 +1128,31 @@ def emitFastWinStoreRegToBuf (b : CodeBuf) (winReg : BitVec 5) (w : MemWidth) (s
     let b1 := emitMovImm64ToBuf b xTmp1 (UInt64.ofNat delta)
     let b2 := b1.emitArm64Word (encodeAddReg64 xTmp1 winReg xTmp1)
     b2.emitArm64Word (encodeStoreWidth w src xTmp1 0#12)
+
+/-- The scaled field counts accesses, including byte deltas above 4095.
+    Both directions must select the same one-word addressing mode. -/
+theorem fastWin_scaled (b : CodeBuf) (w : MemWidth) (rt rn : BitVec 5) (d : Nat)
+    (aligned : d % memWidthScale w = 0) (fits : d / memWidthScale w < 4096) :
+    measureFastWinAccessWords w d = 1 ∧
+    emitFastWinLoadToBuf b rn w rt d =
+      b.emitArm64Word (encodeLoadWidth w rt rn (BitVec.ofNat 12 (d / memWidthScale w))) ∧
+    emitFastWinStoreRegToBuf b rn w rt d =
+      b.emitArm64Word (encodeStoreWidth w rt rn (BitVec.ofNat 12 (d / memWidthScale w))) := by
+  simp [measureFastWinAccessWords, emitFastWinLoadToBuf, emitFastWinStoreRegToBuf, aligned, fits]
+
+/-- Windows are based at their low address. A small non-aligned byte
+    displacement fits the nonnegative half of the signed imm9 field. -/
+theorem fastWin_unscaled (b : CodeBuf) (w : MemWidth) (rt rn : BitVec 5) (d : Nat)
+    (unaligned : d % memWidthScale w ≠ 0) (fits : d < 256) :
+    measureFastWinAccessWords w d = 1 ∧
+    emitFastWinLoadToBuf b rn w rt d =
+      b.emitArm64Word (encodeLdurWidth w rt rn (BitVec.ofNat 9 d)) ∧
+    emitFastWinStoreRegToBuf b rn w rt d =
+      b.emitArm64Word (encodeSturWidth w rt rn (BitVec.ofNat 9 d)) := by
+  simp [measureFastWinAccessWords, emitFastWinLoadToBuf, emitFastWinStoreRegToBuf, unaligned, fits]
+
+#trjitt_verify_axioms fastWin_scaled
+#trjitt_verify_axioms fastWin_unscaled
 
 @[inline] def measureFastWinStoreImmWords (w : MemWidth) (delta : Nat) (imm : Int32) : Nat :=
   (if imm == 0 then 0 else measureMovImm64Words (sext32To64 imm)) + measureFastWinAccessWords w delta
@@ -1050,9 +1172,7 @@ def emitFastWinStoreImmToBuf (b : CodeBuf) (winReg : BitVec 5) (w : MemWidth) (d
       b.bytes.size + 4 * measureFastWinAccessWords w delta := by
   unfold emitFastWinLoadToBuf measureFastWinAccessWords
   dsimp only
-  split
-  · simp
-  · split <;> simp <;> omega
+  (repeat' split) <;> simp <;> omega
 
 @[simp] theorem emitFastWinStoreRegToBuf_size (b : CodeBuf) (wr : BitVec 5) (w : MemWidth)
     (src : BitVec 5) (delta : Nat) :
@@ -1060,9 +1180,7 @@ def emitFastWinStoreImmToBuf (b : CodeBuf) (winReg : BitVec 5) (w : MemWidth) (d
       b.bytes.size + 4 * measureFastWinAccessWords w delta := by
   unfold emitFastWinStoreRegToBuf measureFastWinAccessWords
   dsimp only
-  split
-  · simp
-  · split <;> simp <;> omega
+  (repeat' split) <;> simp <;> omega
 
 @[simp] theorem emitFastWinStoreImmToBuf_size (b : CodeBuf) (wr : BitVec 5) (w : MemWidth)
     (delta : Nat) (imm : Int32) :
@@ -1368,42 +1486,75 @@ def emitArm64InitRegionSlot (b : CodeBuf) (tblOff : Nat) (tag : Nat)
   let imm7 := BitVec.ofInt 7 (Int.ofNat ((tblOff + tag * 16) / 8))
   b6.emitArm64Word (encodeStp64Signed xTmp1 xTmp2 tblBase imm7)
 
+/-- Emit ARMv8-A code populating one 16-byte table slot `[tblBase + tblOff + tag * 16]`
+    from `(ptrCtxOff, lenCtxOff)` in `xCtx` (`x0`), clamping `eff_len := 0` when `len > 2^32`.
+    `xWin0` holds `2^32` on entry and keeps it: it is the limit, the base of tag 1, and the address `checkRoVaddr` (for tag 1 alone)
+    compares `ctx.rodata_vaddr` with.
+    Defaults `tblBase := 29#5` (`x29` permanent entry frame pointer, valid at ALL call depths
+    and inside `helperSyscall`!). Clobbers only `xTmp1`, `xTmp2`, `xTmp3`, and NZCV. -/
+def emitRegionSlotWithLimit (b : CodeBuf) (tblOff : Nat) (tag : Nat)
+    (ctxPairImm7 : BitVec 7) (checkRoVaddr : Bool := false) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
+  -- `LDP xTmp1, xTmp2, [xCtx, #ctxPairImm7 * 8]` -> `xTmp1 = host_ptr`, `xTmp2 = len`
+  let b1 := b.emitArm64Word (encodeLdp64Signed xTmp1 xTmp2 xCtx ctxPairImm7)
+  -- `CMP xTmp2, xWin0; CSEL xTmp2, xTmp2, XZR, LS` (`eff_len := if len ≤ 2^32 then len else 0`)
+  let b3 := b1.emitArm64Word (encodeCmpReg64 xTmp2 xWin0)
+  let b4 := b3.emitArm64Word (encodeCsel64 xTmp2 xTmp2 31#5 Cond.ls)
+  let b5 :=
+    if checkRoVaddr then
+      -- `LDR xTmp3, [xCtx, #0xA8]` (`ctxOffRodataVaddr = 21 * 8`); verify `== 1 << 32`
+      let c1 := b4.emitArm64Word (encodeLdr64 xTmp3 xCtx 21#12)
+      let c3 := c1.emitArm64Word (encodeCmpReg64 xTmp3 xWin0)
+      c3.emitArm64Word (encodeCsel64 xTmp2 xTmp2 31#5 Cond.eq)
+    else b4
+  -- `adj_base := host_ptr - (tag << 32)` (no-op when `tag == 0`)
+  let b6 :=
+    if tag == 0 then b5
+    else if tag == 1 then b5.emitArm64Word (encodeSubReg64 xTmp1 xTmp1 xWin0)
+    else
+      let d1 := b5.emitArm64Word (encodeMovz64 xTmp3 (BitVec.ofNat 16 tag) 2#2)
+      d1.emitArm64Word (encodeSubReg64 xTmp1 xTmp1 xTmp3)
+  -- `STP xTmp1, xTmp2, [tblBase, #(tblOff + tag * 16)]`
+  let imm7 := BitVec.ofInt 7 (Int.ofNat ((tblOff + tag * 16) / 8))
+  b6.emitArm64Word (encodeStp64Signed xTmp1 xTmp2 tblBase imm7)
+
 /-- Emit ARMv8-A initializer populating BOTH 5-entry tables `roTbl` (`[tblBase + roTblOff]`)
     and `wrTbl` (`[tblBase + wrTblOff]`) once in prologue and on syscall return
-    (requires `roTblOff, wrTblOff` 16-byte aligned with `roTblOff + 80 ≤ 512`, `wrTblOff + 80 ≤ 512`). -/
+    (requires `roTblOff, wrTblOff` 16-byte aligned with `roTblOff + 80 ≤ 512`, `wrTblOff + 80 ≤ 512`).
+    `2^32` is materialized once, in `xWin0`. -/
 def emitArm64InitRegionTables (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
     (roTblOff wrTblOff : Nat) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
   let zeroSlot (bIn : CodeBuf) (off : Nat) : CodeBuf :=
     bIn.emitArm64Word (encodeStp64Signed 31#5 31#5 tblBase (BitVec.ofInt 7 (Int.ofNat (off / 8))))
+  let b := b.emitArm64Word (encodeMovz64 xWin0 1#16 2#2)
   -- `roTbl`: tag 0/1 = rodata (inactive slot zeroed), tag 2 = stack (zeroed if gaps), tag 3 = heap, tag 4 = input
   let b :=
     if ver.lowerRodataVaddr then
-      let b := emitArm64InitRegionSlot b roTblOff 0 13#7 false tblBase  -- rodata (+0x68/+0x70) at tag 0
+      let b := emitRegionSlotWithLimit b roTblOff 0 13#7 false tblBase  -- rodata (+0x68/+0x70) at tag 0
       zeroSlot b (roTblOff + 16)                                        -- tag 1 unused in v3
     else
       let b := zeroSlot b roTblOff                                      -- tag 0 unused in v0..v2
-      emitArm64InitRegionSlot b roTblOff 1 13#7 true tblBase            -- rodata (+0x68/+0x70) at tag 1
+      emitRegionSlotWithLimit b roTblOff 1 13#7 true tblBase            -- rodata (+0x68/+0x70) at tag 1
   let b :=
     if cfg.enableStackFrameGaps then zeroSlot b (roTblOff + 32)
-    else emitArm64InitRegionSlot b roTblOff 2 15#7 false tblBase        -- stack (+0x78/+0x80) at tag 2
-  let b := emitArm64InitRegionSlot b roTblOff 3 17#7 false tblBase      -- heap  (+0x88/+0x90) at tag 3
-  let b := emitArm64InitRegionSlot b roTblOff 4 19#7 false tblBase      -- input (+0x98/+0xA0) at tag 4
+    else emitRegionSlotWithLimit b roTblOff 2 15#7 false tblBase        -- stack (+0x78/+0x80) at tag 2
+  let b := emitRegionSlotWithLimit b roTblOff 3 17#7 false tblBase      -- heap  (+0x88/+0x90) at tag 3
+  let b := emitRegionSlotWithLimit b roTblOff 4 19#7 false tblBase      -- input (+0x98/+0xA0) at tag 4
   -- `wrTbl`: tags 0, 1 always zeroed (rodata RO), tag 2 = stack_w (zeroed if gaps), tag 3 = heap_w, tag 4 = input_w
   let b := zeroSlot b wrTblOff
   let b := zeroSlot b (wrTblOff + 16)
   let b :=
     if cfg.enableStackFrameGaps then zeroSlot b (wrTblOff + 32)
-    else emitArm64InitRegionSlot b wrTblOff 2 25#7 false tblBase        -- stack wptr/wlen (+0xC8/+0xD0)
-  let b := emitArm64InitRegionSlot b wrTblOff 3 27#7 false tblBase      -- heap  wptr/wlen (+0xD8/+0xE0)
-  emitArm64InitRegionSlot b wrTblOff 4 29#7 false tblBase               -- input wptr/wlen (+0xE8/+0xF0)
+    else emitRegionSlotWithLimit b wrTblOff 2 25#7 false tblBase        -- stack wptr/wlen (+0xC8/+0xD0)
+  let b := emitRegionSlotWithLimit b wrTblOff 3 27#7 false tblBase      -- heap  wptr/wlen (+0xD8/+0xE0)
+  emitRegionSlotWithLimit b wrTblOff 4 29#7 false tblBase               -- input wptr/wlen (+0xE8/+0xF0)
 
-/-- The words of `emitArm64InitRegionTables`: 5 for an entry, 2 more for a tag above 0, 4 more for the check of the read-only address, 1 for an empty entry. -/
+/-- The words of `emitArm64InitRegionTables`: 1 for the limit, 4 for an entry, 1 more for tag 1 and 2 more for a tag above it, 3 more for the check of the read-only address, 1 for an empty entry. -/
 def measureArm64InitRegionTablesWords (ver : Version) (cfg : AgaveConfig) : Nat :=
-  (if ver.lowerRodataVaddr then 6 else 12) + (if cfg.enableStackFrameGaps then 1 else 7) + 14 + 2 + (if cfg.enableStackFrameGaps then 1 else 7) + 14
+  1 + (if ver.lowerRodataVaddr then 5 else 9) + (if cfg.enableStackFrameGaps then 1 else 6) + 12 + 2 + (if cfg.enableStackFrameGaps then 1 else 6) + 12
 
 theorem emitArm64InitRegionTables_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) (x y : Nat) (r : BitVec 5) :
     (emitArm64InitRegionTables b ver cfg x y r).bytes.size = b.bytes.size + 4 * measureArm64InitRegionTablesWords ver cfg := by
-  unfold emitArm64InitRegionTables measureArm64InitRegionTablesWords emitArm64InitRegionSlot
+  unfold emitArm64InitRegionTables measureArm64InitRegionTablesWords emitRegionSlotWithLimit
   cases ver.lowerRodataVaddr <;> cases cfg.enableStackFrameGaps <;> simp
 
 /-- Exact closed-form word count for subtracting `span` from `xTmp3` and setting NZCV flags. -/
@@ -1893,5 +2044,11 @@ def emitMacroToBuf (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : UInt8)
 #trjitt_verify_axioms emitArm64SubSpanFlagsToBuf_size
 #trjitt_verify_axioms emitArm64IndexedWinGuard_size
 #trjitt_verify_axioms emitMacroToBuf_size
+
+#trjitt_verify_axioms measureMovImm64Words_eq_lanes
+#trjitt_verify_axioms emitMovImm64ToBuf_eq_lanes
+#trjitt_verify_axioms emitAddFarToBuf_size
+#trjitt_verify_axioms emitCbz32ToTarget_size
+#trjitt_verify_axioms emitArm64InitRegionTables_size
 
 end Trjitt.Backend.Arm64Emit

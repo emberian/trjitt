@@ -697,6 +697,9 @@ theorem Live.memTrap_fields (X : Setting ir plan H base fb) (A : Live ir plan en
   dsimp only
   cases store <;> cases w <;> decide +kernel
 
+-- A signed immediate can have a singleton overflow row. Keep the
+-- extra case local to this proof of both fault-kind paths.
+set_option maxHeartbeats 600000 in
 /-- The table path of a faulting division at a covered slot. -/
 theorem At.div_kind (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n)
     (g : HostSide) (hop : divSlot (ir.getSlot u.pc) = true) (hn : n < 65536)
@@ -736,16 +739,22 @@ theorem At.div_kind (X : Setting ir plan H base fb) (A : At ir plan env base sp 
     rw [ite_eq_right (by decide)] at ff
     rcases hk with rfl | rfl <;> unfold readArm64 <;> rw [ff (by decide +kernel)] <;> dsimp only <;> decide +kernel
   let targets := (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1
+  have sites := Arm64OpSimDiv.trap_sites (sys := sys) X.cov.wf.operands (by rw [A.pc]; exact hop) (A.funded (by omega)) (A.num X) A.live.cold
+  rw [A.pc] at sites
   rcases h with h | T | T
   · obtain ⟨_, _, _, hc, _⟩ := h
     rw [hs] at hc
     contradiction
-  · rcases div_faults (ir := ir) (plan := plan) hop with ⟨hl, -⟩ | hl
-    · exact finish (tr := targets.divZero) (kind := FAULT_DIV_BY_ZERO) (.inl rfl) T (A.stub1 X hl hc.2.2)
-    · exact finish (tr := targets.divZero) (kind := FAULT_DIV_BY_ZERO) (.inl rfl) T (A.stub2 X hl (by decide) hc.2.2).1
-  · rcases div_faults (ir := ir) (plan := plan) hop with ⟨-, hu⟩ | hl
-    · exact absurd T.1 (unsigned_div (vm := { st.vm with cu := st.vm.cu - 1 }) (by rw [A.pc]; exact hu) (A.funded (by omega)) (A.num X) A.live.cold)
-    · exact finish (tr := targets.divOvf) (kind := FAULT_DIV_OVERFLOW) (.inr rfl) T (A.stub2 X hl (by decide) hc.2.2).2
+  · rcases zero_faults (ir := ir) (plan := plan) hop (sites.1 T.1) with hl | hl
+    · have row := (A.stub1 X hl hc.2.2)
+      exact finish (tr := targets.divZero) (kind := FAULT_DIV_BY_ZERO) (.inl rfl) T row
+    · have row := (A.stub2 X hl (by decide) hc.2.2).1
+      exact finish (tr := targets.divZero) (kind := FAULT_DIV_BY_ZERO) (.inl rfl) T row
+  · rcases ovf_faults (ir := ir) (plan := plan) hop (sites.2 T.1) with hl | hl
+    · have row := (A.stub1 X hl hc.2.2)
+      exact finish (tr := targets.divOvf) (kind := FAULT_DIV_OVERFLOW) (.inr rfl) T row
+    · have row := (A.stub2 X hl (by decide) hc.2.2).2
+      exact finish (tr := targets.divOvf) (kind := FAULT_DIV_OVERFLOW) (.inr rfl) T row
 
 #trjitt_verify_axioms Live.memTrap_fields
 #trjitt_verify_axioms At.div_kind

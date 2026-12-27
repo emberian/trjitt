@@ -55,34 +55,32 @@ structure DivHost (base : BitVec 64) (im : ByteArray) (dst : Reg) (s : ArmState)
 
 /-! ### By a register -/
 
-/-- Leave for `dz` when the divisor `rs` is zero. The 32-bit form tests a zero-extended copy. -/
+/-- Leave for `dz` when the divisor `rs` is zero, in its low half for the 32-bit form. -/
 def zeroGuard (w32 : Bool) (b : CodeBuf) (rs : BitVec 5) (dz : UInt32) : CodeBuf :=
-  if w32 then emitCbzToTarget (b.emitArm64Word (encodeMovReg32 xTmp1 rs)) xTmp1 dz true
+  if w32 then emitCbz32ToTarget b rs dz
   else emitCbzToTarget b rs dz true
-
-def zeroWords (w32 : Bool) : Nat := if w32 then 2 else 1
 
 /-- The words of a division by the register `rs`. -/
 def divReg (w32 sg q : Bool) (b : CodeBuf) (rd rs : BitVec 5) (dz dov : UInt32) : CodeBuf :=
   divTail w32 sg q (if sg then ovfGuard w32 (zeroGuard w32 b rs dz) rd rs dov else zeroGuard w32 b rs dz) rd rs
 
-def divRegWords (w32 sg q : Bool) : Nat :=
-  zeroWords w32 + (if sg then 5 else 0) + (if q then 1 else 2)
+def divRegWords (sg q : Bool) : Nat :=
+  1 + (if sg then 5 else 0) + (if q then 1 else 2)
 
 theorem emitAlu64Reg_div (b : CodeBuf) (sg q : Bool) (dst src : Reg) (dz dov : UInt32) :
     emitAlu64RegToBuf b (divOp sg q) dst src dz dov = divReg false sg q b (gprOf dst) (gprOf src) dz dov ∧
-      measureAlu64RegWords (divOp sg q) dst src = divRegWords false sg q := by
+      measureAlu64RegWords (divOp sg q) dst src = divRegWords sg q := by
   cases sg <;> cases q <;> constructor <;>
     simp only [divOp, emitAlu64RegToBuf, measureAlu64RegWords,
-      divReg, divRegWords, zeroWords, zeroGuard, ovfGuard, minGuard, divTail, divWord, msubWord, ↓reduceIte,
+      divReg, divRegWords, zeroGuard, ovfGuard, minGuard, divTail, divWord, msubWord, ↓reduceIte,
       Bool.false_eq_true]
 
 theorem emitAlu32Reg_div (b : CodeBuf) (ver : Version) (sg q : Bool) (dst src : Reg) (dz dov : UInt32) :
     emitAlu32RegToBuf b ver (divOp sg q) dst src dz dov = divReg true sg q b (gprOf dst) (gprOf src) dz dov ∧
-      measureAlu32RegWords ver (divOp sg q) = divRegWords true sg q := by
+      measureAlu32RegWords ver (divOp sg q) = divRegWords sg q := by
   cases sg <;> cases q <;> constructor <;>
     simp only [divOp, emitAlu32RegToBuf, measureAlu32RegWords,
-      divReg, divRegWords, zeroWords, zeroGuard, ovfGuard, minGuard, divTail, divWord, msubWord, ↓reduceIte,
+      divReg, divRegWords, zeroGuard, ovfGuard, minGuard, divTail, divWord, msubWord, ↓reduceIte,
       Bool.false_eq_true]
 
 theorem divTail_ext (w32 sg q : Bool) (b : CodeBuf) (rd rs : BitVec 5) :
@@ -96,48 +94,38 @@ theorem ovfGuard_ext (w32 : Bool) (b : CodeBuf) (rd rs : BitVec 5) (dov : UInt32
   ((CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitArm64Word _ _)).trans (minGuard_ext _ _ _ _ hfit)
 
 theorem zeroGuard_size (w32 : Bool) (b : CodeBuf) (rs : BitVec 5) (dz : UInt32) :
-    (zeroGuard w32 b rs dz).bytes.size = b.bytes.size + 4 * zeroWords w32 := by
-  cases w32 <;> simp [zeroGuard, zeroWords, measureBcondWords]
+    (zeroGuard w32 b rs dz).bytes.size = b.bytes.size + 4 := by
+  cases w32 <;> simp [zeroGuard, measureBcondWords]
 
 theorem zeroGuard_host (w32 : Bool) {src : Reg} {y : UInt64} (hs : src.toNat < 11)
     (hy : r (.GPR (gprOf src)) s = y.toBitVec) (h : Here base img b i s)
     (ext : CodeBufExtends (zeroGuard w32 b (gprOf src) tgt) cb)
-    (L : Link cb offs tgt i (zeroWords w32) j 18) :
+    (L : Link cb offs tgt i 1 j 18) :
     (isZero w32 y = true → Leaves base img s j) ∧
-    (isZero w32 y = false → Passes base img s (zeroGuard w32 b (gprOf src) tgt) (i + zeroWords w32)) := by
+    (isZero w32 y = false → Passes base img s (zeroGuard w32 b (gprOf src) tgt) (i + 1)) := by
   have h2 : gprOf src ≠ 31#5 := sbpfGpr_ne_31 hs
   cases w32
-  · simp only [zeroGuard, zeroWords, Bool.false_eq_true, ↓reduceIte] at ext L ⊢
+  · simp only [zeroGuard, Bool.false_eq_true, ↓reduceIte] at ext ⊢
     have hz : isZero false y = decide (r (.GPR (gprOf src)) s = 0#64) := by
       rw [hy]; exact beq_zero64 y
     obtain ⟨g1, g2⟩ := run_cbz h2 h ext L
     rw [hz]
     exact ⟨fun h => g1 (of_decide_eq_true h), fun h => g2 (of_decide_eq_false h)⟩
-  · simp only [zeroGuard, zeroWords, ↓reduceIte] at ext L ⊢
-    have ext' := ext
-    have hle := ext'.bytesPrefix.1
-    have e1 : CodeBufExtends (b.emitArm64Word (encodeMovReg32 xTmp1 (gprOf src))) cb :=
-      (CodeBufExtends.emitFixupWord _ (encodeCbz64 xTmp1 0#19) tgt fixupCbz64
-        (Nat.lt_of_le_of_lt (by simp [measureBcondWords] at hle ⊢; omega) L.small)).trans ext'
-    obtain ⟨t, hr, hv⟩ := run_word (.of_step fun _ => stepSpec_movReg32 _ _ xTmp1 (gprOf src) (by decide) h2) h e1
-    have hz : isZero true y = decide (r (.GPR xTmp1) t = 0#64) := by
-      rw [hv, hy, ← uint64_toUInt32_toBitVec, ← uint32_toUInt64_toBitVec, ← beq_zero64]
+  · simp only [zeroGuard, ↓reduceIte] at ext ⊢
+    have hz : isZero true y = decide (setWidth 32 (r (.GPR (gprOf src)) s) = 0#32) := by
+      rw [hy, ← uint64_toUInt32_toBitVec]
       show (y.toUInt32 == 0) = _
-      rw [Bool.eq_iff_iff]; simp only [beq_iff_eq]
-      exact ⟨fun h0 => by rw [h0]; rfl, fun h0 => by
-        have := congrArg UInt64.toUInt32 h0; rwa [toUInt32_toUInt64] at this⟩
-    obtain ⟨g1, g2⟩ := run_cbz (by decide) hr.here ext' (L.sub (by omega) (by omega))
+      rw [Bool.eq_iff_iff]
+      simp only [beq_iff_eq, decide_eq_true_eq]
+      exact ⟨fun h0 => by rw [h0]; rfl, fun h0 => UInt32.toBitVec_inj.mp h0⟩
+    obtain ⟨g1, g2⟩ := run_cbz32 h2 h ext L
     rw [hz]
-    exact ⟨fun h => leaves_after hr (keeps_tmp1 _) (g1 (of_decide_eq_true h)),
-      fun h => passes_after hr (keeps_tmp1 _) (g2 (of_decide_eq_false h))⟩
+    exact ⟨fun h => g1 (of_decide_eq_true h), fun h => g2 (of_decide_eq_false h)⟩
 
 theorem zeroGuard_ext (w32 : Bool) (b : CodeBuf) (rs : BitVec 5) (dz : UInt32)
     (hfit : (zeroGuard w32 b rs dz).bytes.size < 2 ^ 32) : CodeBufExtends b (zeroGuard w32 b rs dz) := by
   rw [zeroGuard_size] at hfit
-  cases w32
-  · exact CodeBufExtends.emitFixupWord _ _ _ _ (by omega)
-  · exact (CodeBufExtends.emitArm64Word _ _).trans (CodeBufExtends.emitFixupWord _ _ _ _ (by
-      rw [emitArm64Word_size]; simp only [zeroWords, ↓reduceIte] at hfit; omega))
+  cases w32 <;> exact CodeBufExtends.emitFixupWord _ _ _ _ (by omega)
 
 theorem reads_of {w32 : Bool} {x : BitVec 64} {y : UInt64} (h : x = y.toBitVec) : Reads w32 x y := by
   cases w32
@@ -150,10 +138,10 @@ theorem divReg_host (w32 sg q : Bool) {src : Reg} {x y : UInt64} {dz dov : UInt3
     (hx : r (.GPR (gprOf dst)) s = x.toBitVec) (hy : r (.GPR (gprOf src)) s = y.toBitVec)
     (h : Here base img b i s)
     (ext : CodeBufExtends (divReg w32 sg q b (gprOf dst) (gprOf src) dz dov) cb)
-    (Lz : Link cb offs dz i (divRegWords w32 sg q) jz 18)
-    (Lo : sg = true → Link cb offs dov i (divRegWords w32 sg q) jo 18) :
+    (Lz : Link cb offs dz i (divRegWords sg q) jz 18)
+    (Lo : sg = true → Link cb offs dov i (divRegWords sg q) jo 18) :
     DivHost base img dst s (divReg w32 sg q b (gprOf dst) (gprOf src) dz dov)
-      (i + divRegWords w32 sg q) jz jo (isZero w32 y) (sg && isMin w32 x && isM1 w32 y)
+      (i + divRegWords sg q) jz jo (isZero w32 y) (sg && isMin w32 x && isM1 w32 y)
       (divVal w32 sg q x y) := by
   have h2 : gprOf src ≠ 31#5 := sbpfGpr_ne_31 hs
   have hs2 : gprOf src ≠ xTmp2 := sbpfGpr_ne_xTmp2 hs
@@ -162,22 +150,22 @@ theorem divReg_host (w32 sg q : Bool) {src : Reg} {x y : UInt64} {dz dov : UInt3
   have fit3 := Nat.lt_of_le_of_lt e3.bytesPrefix.1 Lz.small
   cases sg
   · simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_and] at ext e3 ⊢
-    have hW : divRegWords w32 false q = zeroWords w32 + if q then 1 else 2 := rfl
+    have hW : divRegWords false q = 1 + if q then 1 else 2 := rfl
     obtain ⟨g1, g2⟩ := zeroGuard_host w32 hs hy h e3 (Lz.sub (Nat.le_refl _) (by omega))
     refine ⟨g1, fun _ h => absurd h (by decide), fun hz _ => ?_⟩
     obtain ⟨m, t, hk, hr⟩ := g2 hz
     exact (AluHost.prepend hr hk (divTail_host w32 false q hd h2 hs2 ((keeps_gpr hr hk (by omega)).trans hx)
       (reads_of ((keeps_gpr hr hk hs).trans hy)) hz hr.here ext)).cast (by omega)
   · simp only [↓reduceIte, Bool.true_and] at ext e3 fit3 ⊢
-    have hW : divRegWords w32 true q = zeroWords w32 + 5 + if q then 1 else 2 := rfl
+    have hW : divRegWords true q = 1 + 5 + if q then 1 else 2 := rfl
     have e2 := (ovfGuard_ext w32 _ _ _ _ fit3).trans e3
     obtain ⟨g1, g2⟩ := zeroGuard_host w32 hs hy h e2 (Lz.sub (Nat.le_refl _) (by omega))
-    have L := (Lo rfl).sub (i' := i + zeroWords w32) (len' := 5) (by omega) (by omega)
+    have L := (Lo rfl).sub (i' := i + 1) (len' := 5) (by omega) (by omega)
     have second : isZero w32 y = false → ∃ m t, Keeps m (fun _ => True) ∧
-        HostRun base img m s (zeroGuard w32 b (gprOf src) dz) (i + zeroWords w32) t ∧
+        HostRun base img m s (zeroGuard w32 b (gprOf src) dz) (i + 1) t ∧
         ((isMin w32 x && isM1 w32 y) = true → Leaves base img t jo) ∧
         ((isMin w32 x && isM1 w32 y) = false → Passes base img t
-          (ovfGuard w32 (zeroGuard w32 b (gprOf src) dz) (gprOf dst) (gprOf src) dov) (i + zeroWords w32 + 5)) := by
+          (ovfGuard w32 (zeroGuard w32 b (gprOf src) dz) (gprOf dst) (gprOf src) dov) (i + 1 + 5)) := by
       intro hz
       obtain ⟨m, t, hk, hr⟩ := g2 hz
       exact ⟨m, t, hk, hr, ovfGuard_host w32 hd ((keeps_gpr hr hk (by omega)).trans hx)
@@ -396,7 +384,7 @@ theorem guest_imm64 {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrSta
     · cases q <;> rfl
     · rfl
 
-/-- The slot divides signed, so it has an overflow stub as well. -/
+/-- Only signed division can overflow. A constant must also be minus one. -/
 def signedSlot : IrOpView → Bool
   | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _ => aop == .sdiv || aop == .smod
   | _ => false
@@ -431,6 +419,82 @@ def ovfSite (ver : Version) (op : IrOpView) : Bool :=
   signedSlot op && match op with
   | .alu64Imm _ _ imm | .alu32Imm _ _ imm => imm == -1 && !zeroSite ver op
   | _ => true
+
+/-- The divisor behind each trap of the guest. -/
+theorem guest_sites {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {w32 sg q : Bool} {d : Fin 10} {y : UInt64}
+    (g : DivGuest ir sys st w32 sg q d y) :
+    (stepPackedIr ir sys st = .halt .divByZeroOrOverflow { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_DIV_BY_ZERO } → isZero w32 y = true) ∧
+    (stepPackedIr ir sys st = .halt .divByZeroOrOverflow { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_DIV_OVERFLOW } →
+      isZero w32 y = false ∧ sg = true ∧ isM1 w32 y = true) := by
+  obtain ⟨g1, g2, g3⟩ := g
+  have ne : FAULT_DIV_BY_ZERO ≠ FAULT_DIV_OVERFLOW := by decide
+  cases hz : isZero w32 y
+  · cases ho : (sg && isMin w32 (st.vm.getReg d.val.toUInt8) && isM1 w32 y)
+    · exact ⟨fun h => (nomatch (g1 hz ho).symm.trans h), fun h => (nomatch (g1 hz ho).symm.trans h)⟩
+    · refine ⟨fun h => ?_, fun _ => ?_⟩
+      · have e := h.symm.trans (g3 ho)
+        injection e with _ e
+        exact absurd (congrArg VmState.faultKind e) ne
+      · simp only [Bool.and_eq_true] at ho
+        exact ⟨rfl, ho.1.1, ho.2⟩
+  · refine ⟨fun _ => rfl, fun h => ?_⟩
+    have e := (g2 hz).symm.trans h
+    injection e with _ e
+    exact absurd (congrArg VmState.faultKind e) ne
+
+/-- **A trap has its branch.** Where the guest divides by zero, the words of the slot branch to the zero-divisor stub, and where it
+    overflows, to the overflow stub. -/
+theorem trap_sites {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} (hwf : OperandWf ir)
+    (hdiv : divSlot (ir.getSlot st.vm.pc) = true) (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false) :
+    (stepPackedIr ir sys st = .halt .divByZeroOrOverflow { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_DIV_BY_ZERO } →
+      zeroSite ir.version (ir.getSlot st.vm.pc) = true) ∧
+    (stepPackedIr ir sys st = .halt .divByZeroOrOverflow { st.vm with cu := st.vm.cu - 1, faultKind := FAULT_DIV_OVERFLOW } →
+      ovfSite ir.version (ir.getSlot st.vm.pc) = true) := by
+  have hok := hwf _ hpc
+  generalize hop : ir.getSlot st.vm.pc = op at hdiv hok ⊢
+  cases op <;> simp only [divSlot, Bool.false_eq_true, Bool.not_eq_true'] at hdiv
+  case alu64Imm aop dst imm =>
+    obtain ⟨sg, q, rfl, hsg⟩ := divOp_of hdiv
+    simp only [IrOpView.operandOk, wregOk, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok
+    obtain ⟨d, rfl⟩ := fin_of (hok.elim id fun h => absurd h.1.2 (by cases sg <;> cases q <;> decide))
+    obtain ⟨g1, g2⟩ := guest_sites (guest_imm64 (sys := sys) hcu hpc hcold hop)
+    simp only [ovfSite, zeroSite, signedSlot, hsg]
+    refine ⟨g1, fun h => ?_⟩
+    obtain ⟨z, rfl, m⟩ := g2 h
+    have m' : (imm == -1) = true := (X64OpSimDivMacro.imm_neg1 imm).1.symm.trans m
+    rw [show (immDivisor ir.version true imm == 0) = false from z, m']
+    rfl
+  case alu32Imm aop dst imm =>
+    obtain ⟨sg, q, rfl, hsg⟩ := divOp_of hdiv
+    simp only [IrOpView.operandOk, wregOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨d, rfl⟩ := fin_of hok.1
+    obtain ⟨g1, g2⟩ := guest_sites (X64OpSimDivMacro.DivGuest.imm (sys := sys) (w32 := true) rfl hcu hpc hcold hop)
+    have ez : isZero true (sext32To64 imm) = (imm.toUInt32 == 0) := by
+      show (_ == _) = _
+      rw [low32_sext]
+    have em : isM1 true (sext32To64 imm) = (imm == -1) := by
+      show (_ == _) = _
+      rw [low32_sext]
+      exact (X64OpSimDivMacro.imm_neg1 imm).2.1
+    rw [ez, em] at g2
+    rw [ez] at g1
+    simp only [ovfSite, zeroSite, signedSlot, hsg]
+    refine ⟨g1, fun h => ?_⟩
+    obtain ⟨z, rfl, m⟩ := g2 h
+    rw [z, m]
+    rfl
+  case alu64Reg aop dst src =>
+    obtain ⟨sg, q, rfl, hsg⟩ := divOp_of hdiv
+    simp only [IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨d, rfl⟩ := fin_of hok.1.1
+    simp only [ovfSite, zeroSite, signedSlot, hsg, Bool.and_true]
+    exact ⟨fun _ => trivial, fun h => ((guest_sites (X64OpSimDivMacro.DivGuest.reg (w32 := false) hcu hpc hcold hop)).2 h).2.1⟩
+  case alu32Reg aop dst src =>
+    obtain ⟨sg, q, rfl, hsg⟩ := divOp_of hdiv
+    simp only [IrOpView.operandOk, wregOk, rregOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    obtain ⟨d, rfl⟩ := fin_of hok.1.1
+    simp only [ovfSite, zeroSite, signedSlot, hsg, Bool.and_true]
+    exact ⟨fun _ => trivial, fun h => ((guest_sites (X64OpSimDivMacro.DivGuest.reg (w32 := true) hcu hpc hcold hop)).2 h).2.1⟩
 
 /-- **Every dividing slot** of an operand-well-formed program, wherever its words sit in the relocated
     image: 64- and 32-bit `div`, `mod`, `sdiv`, `smod`, by a register or an immediate. The two stubs
@@ -509,5 +573,6 @@ end Runs
 #trjitt_verify_axioms divReg_host
 #trjitt_verify_axioms divImm_host
 #trjitt_verify_axioms sim_div
+#trjitt_verify_axioms trap_sites
 
 end Trjitt.Backend.Arm64OpSimDiv

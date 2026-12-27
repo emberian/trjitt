@@ -350,6 +350,24 @@ theorem run_cbz {rt : BitVec 5} (hr : rt ≠ 31#5) (h : Here base img b i s)
       (Nat.lt_of_le_of_lt (by rw [hs] at hle; rw [h.pos]; omega) L.small)) hs
     exact ⟨0, t, keeps_zero _, ht⟩
 
+/-- `CBZ Wt` to a near stub: a zero low half leaves, any other passes. -/
+theorem run_cbz32 {rt : BitVec 5} (hr : rt ≠ 31#5) (h : Here base img b i s)
+    (ext : CodeBufExtends (emitCbz32ToTarget b rt tgt) cb) (L : Link cb offs tgt i 1 j 18) :
+    (setWidth 32 (r (.GPR rt) s) = 0#32 → Leaves base img s j) ∧
+    (setWidth 32 (r (.GPR rt) s) ≠ 0#32 → Passes base img s (emitCbz32ToTarget b rt tgt) (i + 1)) := by
+  have he : emitZeroBranch b true false rt tgt true = emitCbz32ToTarget b rt tgt := rfl
+  have hj := run_zero hr true false true h (he ▸ ext) (by simpa only [measureBcondWords, condBits, ↓reduceIte] using L)
+  have hle := ext.bytesPrefix.1
+  have hs : (emitCbz32ToTarget b rt tgt).bytes.size = 4 * (i + 1) := by
+    rw [emitCbz32ToTarget_size, h.pos]; omega
+  constructor <;> intro hz
+  · simp only [zeroHolds, hz, Bool.false_eq_true, ↓reduceIte, decide_true] at hj
+    exact ⟨0, keeps_zero _, hj⟩
+  · simp only [zeroHolds, hz, Bool.false_eq_true, ↓reduceIte, decide_false] at hj
+    obtain ⟨t, ht⟩ := fall hj (h.wf.emitFixupWord _ _ _
+      (Nat.lt_of_le_of_lt (by rw [hs] at hle; rw [h.pos]; omega) L.small)) hs
+    exact ⟨0, t, keeps_zero _, ht⟩
+
 /-- `B.cond` to a near stub, on flags already computed. -/
 theorem run_bstub {cc : BitVec 4} (hc : RealCond cc) (h : Here base img b i s)
     (ext : CodeBufExtends (emitBcondToTarget b cc tgt true) cb) (L : Link cb offs tgt i 1 j 18) :
@@ -475,6 +493,7 @@ end Runs
 
 #trjitt_verify_axioms divTail_host
 #trjitt_verify_axioms run_cbz
+#trjitt_verify_axioms run_cbz32
 #trjitt_verify_axioms minGuard_host
 #trjitt_verify_axioms ovfGuard_host
 

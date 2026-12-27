@@ -96,7 +96,7 @@ theorem and_le (w m : Bool) (c : JmpCond) (i j : Int32) (n : Bool) : 1 ≤ measu
   (repeat' split) <;> omega
 
 theorem alu64Imm_le (v : Version) (o : AluOp) (i : Int32) : measureAlu64ImmWords v o i ≤ 12 := by
-  unfold measureAlu64ImmWords
+  unfold measureAlu64ImmWords measureAddFarWords
   cases o <;> dsimp only <;> (repeat' split) <;> leaf
 
 theorem alu32Imm_le (v : Version) (o : AluOp) (i : Int32) : measureAlu32ImmWords v o i ≤ 12 := by

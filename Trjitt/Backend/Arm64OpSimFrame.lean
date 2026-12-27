@@ -216,7 +216,7 @@ theorem frameAddr_cases {fixed : Bool} {mw : MemWidth} {off : Int16} (h : off.to
   have hlo : -32768 ≤ off.toInt := off.toBitVec.le_toInt
   unfold frameAddr
   cases fixed <;> simp only [Bool.false_eq_true, ↓reduceIte]
-  · exact .inl ⟨off, rfl, by omega⟩
+  · exact .inl ⟨off, by simp [show ¬ 255 < off.toInt by omega], by omega⟩
   · split
     · rename_i hc
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
@@ -466,6 +466,11 @@ theorem slot_frameBump {b cb : CodeBuf} {offs : Array UInt32} {env : EmitEnv} {i
       refine ⟨_, u, hr.trans hr', by decide, ?_, ?_⟩
       · rw [hr'.frame.gpr (gprOf 10) (by decide), ht, he, sub12_ofInt _ _ (by omega) (by omega)]
       · rw [hu, hr.frame.gpr xFrameTop (by decide), he, sub12_ofInt _ _ (by omega) (by omega)]
+    split at ext <;> rename_i c3 <;> simp only [c3, ↓reduceIte, Bool.false_eq_true]
+    · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addPage _ _ (gprOf 10) (gprOf 10) delta.toInt h10 c3) here
+        ((CodeBufExtends.emitArm64Word _ _).trans ext)
+      obtain ⟨u, hr', hu⟩ := run_word (.of_step fun _ => stepSpec_addPage _ _ xFrameTop xFrameTop delta.toInt hft c3) hr.here ext
+      exact ⟨_, u, hr.trans hr', by decide, by rw [hr'.frame.gpr (gprOf 10) (by decide), ht, he], by rw [hu, hr.frame.gpr xFrameTop (by decide), he]⟩
     · have e2 := (CodeBufExtends.emitArm64Word _ _).trans ext
       obtain ⟨t, hr, ht⟩ := run_mov ht1 (sext32To64 delta) here
         ((CodeBufExtends.emitArm64Word _ _).trans e2)

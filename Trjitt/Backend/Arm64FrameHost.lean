@@ -233,6 +233,8 @@ theorem loadScaled_host {dst : Reg} (hd : dst.toNat < 10) {rn : BitVec 5} (hft :
   split at ext <;> rename_i c0 <;> simp only [c0, ↓reduceIte, Bool.false_eq_true]
   · simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at c0
     exact alu_word hd (word_ldr mw _ h1 hft) h ext (by rw [scaledOff_ofNat mw d c0.1 c0.2]; exact hv)
+  split at ext <;> rename_i cu <;> simp only [cu, ↓reduceIte]
+  · exact alu_word hd (word_ldur mw _ h1 hft) h ext (by rw [Arm64CoreSpecs.imm9_ofNat d cu]; exact hv)
   split at ext <;> rename_i c1 <;> simp only [c1, ↓reduceIte]
   · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ (gprOf dst) rn
       (BitVec.ofNat 12 d) h1) h ((CodeBufExtends.emitArm64Word _ _).trans ext)
@@ -380,6 +382,9 @@ theorem storeScaled_host {rn : BitVec 5} (hft : rn ≠ 31#5) (hr1 : rn ≠ xTmp1
   · simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at c0
     exact store_after (store_str mw _ hft) (.refl h) (keeps_zero _)
       (by rw [scaledOff_ofNat mw d c0.1 c0.2]) rfl ext
+  split at ext <;> rename_i cu <;> simp only [cu, ↓reduceIte]
+  · exact store_after (store_stur mw _ hft) (.refl h) (keeps_zero _)
+      (by rw [Arm64CoreSpecs.imm9_ofNat d cu]) rfl ext
   split at ext <;> rename_i c1 <;> simp only [c1, ↓reduceIte]
   · obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ xTmp1 rn
       (BitVec.ofNat 12 d) ht1) h ((CodeBufExtends.emitArm64Word _ _).trans ext)

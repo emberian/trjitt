@@ -236,15 +236,14 @@ theorem zeroGuard_link (R : relocOk cb offs = true) {w32 : Bool} {rs : BitVec 5}
   · simp only [zeroGuard, Bool.false_eq_true, ↓reduceIte] at ext
     exact relocOk_link (op := encodeCbz64 rs 0#19) (kind := fixupCbz64) R ext rfl hs (Nat.le_refl _) (by omega) hlen
   · simp only [zeroGuard, ↓reduceIte] at ext
-    exact relocOk_link (q := i + 1) (op := encodeCbz64 xTmp1 0#19) (kind := fixupCbz64) R ext rfl
-      (by rw [emitArm64Word_size, hs]; omega) (by omega) (by omega) hlen
+    exact relocOk_link (op := encodeCbz32 rs 0#19) (kind := fixupCbz32) R ext rfl hs (Nat.le_refl _) (by omega) hlen
 
 theorem divReg_links (R : relocOk cb offs = true) {w32 sg q : Bool} {rd rs : BitVec 5} {dz dov : UInt32}
     (ext : CodeBufExtends (divReg w32 sg q b rd rs dz dov) cb) (hs : b.bytes.size = 4 * i) :
-    Link cb offs dz i (divRegWords w32 sg q) (wordOf offs dz) 18 ∧
-    (sg = true → Link cb offs dov i (divRegWords w32 sg q) (wordOf offs dov) 18) := by
-  have hW : 2 ≤ divRegWords w32 sg q ∧ divRegWords w32 sg q ≤ slack :=
-    (by decide : ∀ w32 sg q, 2 ≤ divRegWords w32 sg q ∧ divRegWords w32 sg q ≤ slack) w32 sg q
+    Link cb offs dz i (divRegWords sg q) (wordOf offs dz) 18 ∧
+    (sg = true → Link cb offs dov i (divRegWords sg q) (wordOf offs dov) 18) := by
+  have hW : 2 ≤ divRegWords sg q ∧ divRegWords sg q ≤ slack :=
+    (by decide : ∀ sg q, 2 ≤ divRegWords sg q ∧ divRegWords sg q ≤ slack) sg q
   unfold divReg at ext
   have e3 := (divTail_ext _ _ _ _ _ _).trans ext
   have fit3 := Nat.lt_of_le_of_lt e3.bytesPrefix.1 (relocOk_small R)
@@ -255,7 +254,7 @@ theorem divReg_links (R : relocOk cb offs = true) {w32 sg q : Bool} {rd rs : Bit
     have e2 := (ovfGuard_ext w32 _ _ _ _ fit3).trans e3
     refine ⟨zeroGuard_link R e2 hs hW.1 hW.2, fun _ => ?_⟩
     unfold ovfGuard at e3
-    exact minGuard_link (q := i + zeroWords w32 + 2) R e3
+    exact minGuard_link (q := i + 1 + 2) R e3
       (by simp only [emitArm64Word_size, zeroGuard_size, hs]; omega) (by omega)
       (by simp only [divRegWords, ↓reduceIte]; split <;> omega) hW.2
 

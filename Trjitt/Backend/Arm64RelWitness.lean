@@ -211,12 +211,12 @@ theorem arm64Rel_of_checks {arena : NativeArena} {fixed calls : Bool} {fb x30 : 
 
 /-! ## The internal-call program -/
 
-def callEntryHost : ArmState := runSteps stepi_arm64_ext 67 (entry callBytes)
-def calleeHost : ArmState := runSteps stepi_arm64_ext 84 (entry callBytes)
+def callEntryHost : ArmState := runSteps stepi_arm64_ext 61 (entry callBytes)
+def calleeHost : ArmState := runSteps stepi_arm64_ext 78 (entry callBytes)
 def calleeSt : PackedIrState := (contN callIr 4 { vm := nonVacSbpfVm0 }).getD default
 
 /-- Return address of the call at guest pc 3: the word after its `BL`. -/
-def callRet (pc : Nat) : BitVec 64 := if pc = 4 then 0x10150#64 else 0#64
+def callRet (pc : Nat) : BitVec 64 := if pc = 4 then 0x10138#64 else 0#64
 
 set_option maxRecDepth 32768 in
 set_option maxHeartbeats 8000000 in
@@ -226,13 +226,13 @@ theorem call_checks :
      calleeSt.vm.pc = 6 ∧ calleeSt.vm.frames.size = 1 ∧ calleeSt.vm.frames[0]!.returnPc = 4 ∧
      calleeSt.vm.regs.size = 11 ∧ calleeSt.coldMidBlock = false ∧
      calleeSt.vm.mem.stack.data.size = 0) ∧
-    (r .PC callEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 67) ∧
+    (r .PC callEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 61) ∧
      fetch_inst (r .PC callEntryHost) callEntryHost = some (encodeSubsImm64 xCu xCu 3#12) ∧
      Checks (witnessArena 0#64 0) true true 0x3ff40#64 0#64 callEntryHost
        { vm := nonVacSbpfVm0 }) ∧
-    (r .PC calleeHost = 0x10000#64 + BitVec.ofNat 64 (4 * 93) ∧
+    (r .PC calleeHost = 0x10000#64 + BitVec.ofNat 64 (4 * 87) ∧
      fetch_inst (r .PC calleeHost) calleeHost = some (encodeSubsImm64 xCu xCu 4#12) ∧
-     Checks (witnessArena 0#64 0) true true 0x3ff40#64 0x10150#64 calleeHost calleeSt) := by
+     Checks (witnessArena 0#64 0) true true 0x3ff40#64 0x10138#64 calleeHost calleeSt) := by
   decide +kernel
 
 /-- **After the real prologue.** At the entry block header of the compiled internal-call
@@ -241,13 +241,13 @@ theorem call_checks :
     (`0x40000 - 192 = 0x3ff40`). -/
 theorem call_entry_rel (ret : Nat → BitVec 64) :
     fixedFrame4K callIr.version callIr.cfg = true ∧ callPlan.hasInternalCalls = true ∧
-    StepN arm64HostMachine 67 (entry callBytes) callEntryHost ∧
-    r .PC callEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 67) ∧
+    StepN arm64HostMachine 61 (entry callBytes) callEntryHost ∧
+    r .PC callEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 61) ∧
     fetch_inst (r .PC callEntryHost) callEntryHost = some (encodeSubsImm64 xCu xCu 3#12) ∧
     Arm64Rel (witnessArena 0#64 0) true true 0x3ff40#64 { site := ret } callEntryHost
       { vm := nonVacSbpfVm0 } 0 := by
   obtain ⟨⟨hfix, hcalls, _⟩, ⟨hpc, hfetch, hchk⟩, _⟩ := call_checks
-  exact ⟨hfix, hcalls, stepN_arm64HostMachine_of_runSteps 67 _, hpc, hfetch,
+  exact ⟨hfix, hcalls, stepN_arm64HostMachine_of_runSteps 61 _, hpc, hfetch,
     arm64Rel_of_checks ret (fun h => absurd h (by decide))
       (fun i hi => absurd hi (Nat.not_lt_zero i)) hchk⟩
 
@@ -261,14 +261,14 @@ theorem callee_header_rel :
     contN callIr 4 { vm := nonVacSbpfVm0 } = some calleeSt ∧
     calleeSt.vm.pc = 6 ∧ calleeSt.vm.frames.size = 1 ∧ calleeSt.vm.regs.size = 11 ∧
     calleeSt.coldMidBlock = false ∧
-    StepN arm64HostMachine 84 (entry callBytes) calleeHost ∧
-    r .PC calleeHost = 0x10000#64 + BitVec.ofNat 64 (4 * 93) ∧
+    StepN arm64HostMachine 78 (entry callBytes) calleeHost ∧
+    r .PC calleeHost = 0x10000#64 + BitVec.ofNat 64 (4 * 87) ∧
     fetch_inst (r .PC calleeHost) calleeHost = some (encodeSubsImm64 xCu xCu 4#12) ∧
     Arm64Rel (witnessArena 0#64 0) true true 0x3ff40#64 { site := callRet } calleeHost
       calleeSt 0 := by
   obtain ⟨⟨_, _, hsome, hpcg, hsize, hretpc, hregs, hcold, hstk⟩, _, ⟨hpc, hfetch, hchk⟩⟩ :=
     call_checks
-  refine ⟨contN_get hsome, hpcg, hsize, hregs, hcold, stepN_arm64HostMachine_of_runSteps 84 _,
+  refine ⟨contN_get hsome, hpcg, hsize, hregs, hcold, stepN_arm64HostMachine_of_runSteps 78 _,
     hpc, hfetch, arm64Rel_of_checks callRet (fun h => ?_) (fun i hi => ?_) hchk⟩
   · rw [(getElem!_pos calleeSt.vm.frames 0 h).symm, hretpc]
     rfl
@@ -277,8 +277,8 @@ theorem callee_header_rel :
 
 /-! ## The stack-loop program -/
 
-def loopEntryHost : ArmState := runSteps stepi_arm64_ext 66 (entryWithStack loopBytes)
-def loopStoredHost : ArmState := runSteps stepi_arm64_ext 82 (entryWithStack loopBytes)
+def loopEntryHost : ArmState := runSteps stepi_arm64_ext 60 (entryWithStack loopBytes)
+def loopStoredHost : ArmState := runSteps stepi_arm64_ext 76 (entryWithStack loopBytes)
 def loopStoredSt : PackedIrState := (contN loopIr 9 { vm := loopVm0 }).getD default
 
 set_option maxRecDepth 65536 in
@@ -316,11 +316,11 @@ theorem loop_checks :
      loopStoredSt.vm.pc = 4 ∧ loopStoredSt.vm.getReg 0 = 5 ∧
      loopStoredSt.vm.mem.stack.data.get! 4088 = 5 ∧ loopStoredSt.vm.frames.size = 0 ∧
      loopVm0.mem.stack.data.size = 4096 ∧ loopStoredSt.vm.mem.stack.data.size = 4096) ∧
-    (r .PC loopEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 66) ∧
+    (r .PC loopEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 60) ∧
      fetch_inst (r .PC loopEntryHost) loopEntryHost = some (encodeSubsImm64 xCu xCu 3#12) ∧
      Checks (witnessArena 0x60000#64 4096) true false 0x3ff40#64 0#64 loopEntryHost
        { vm := loopVm0 }) ∧
-    (r .PC loopStoredHost = 0x10000#64 + BitVec.ofNat 64 (4 * 73) ∧
+    (r .PC loopStoredHost = 0x10000#64 + BitVec.ofNat 64 (4 * 67) ∧
      fetch_inst (r .PC loopStoredHost) loopStoredHost = some (encodeSubsImm64 xCu xCu 1#12) ∧
      Checks (witnessArena 0x60000#64 4096) true false 0x3ff40#64 0#64 loopStoredHost
        loopStoredSt) := by
@@ -332,8 +332,8 @@ theorem loop_checks :
     pointer at the region's host address plus the offset of `r10`, less the fixed-frame bias. -/
 theorem loop_entry_rel (ret : Nat → BitVec 64) :
     fixedFrame4K loopIr.version loopIr.cfg = true ∧ loopPlan.hasInternalCalls = false ∧
-    StepN arm64HostMachine 66 (entryWithStack loopBytes) loopEntryHost ∧
-    r .PC loopEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 66) ∧
+    StepN arm64HostMachine 60 (entryWithStack loopBytes) loopEntryHost ∧
+    r .PC loopEntryHost = 0x10000#64 + BitVec.ofNat 64 (4 * 60) ∧
     fetch_inst (r .PC loopEntryHost) loopEntryHost = some (encodeSubsImm64 xCu xCu 3#12) ∧
     Arm64Rel (witnessArena 0x60000#64 4096) true false 0x3ff40#64 { site := ret } loopEntryHost
       { vm := loopVm0 } 0 := by
@@ -343,7 +343,7 @@ theorem loop_entry_rel (ret : Nat → BitVec 64) :
   have hd : loopVm0.mem.stack.data = zeroByteArray 4096 := by simp only [loopVm0]
   have hstack : RegionBytesSynced 0x60000#64 loopVm0.mem.stack loopEntryHost :=
     regionSynced_zero4K hd ⟨a0, a1, a2, a3, a4, a5, a6, a7⟩
-  exact ⟨hfix, hcalls, stepN_arm64HostMachine_of_runSteps 66 _, hpc, hfetch,
+  exact ⟨hfix, hcalls, stepN_arm64HostMachine_of_runSteps 60 _, hpc, hfetch,
     arm64Rel_of_checks ret (fun h => absurd h (by decide)) hstack hchk⟩
 
 /-- **After a store through the pinned frame pointer.** Nine guest steps in, the loop body has
@@ -355,8 +355,8 @@ theorem loop_stored_checks :
     contN loopIr 9 { vm := loopVm0 } = some loopStoredSt ∧
     loopStoredSt.vm.pc = 4 ∧ loopStoredSt.vm.getReg 0 = 5 ∧
     loopStoredSt.vm.mem.stack.data.get! 4088 = 5 ∧
-    StepN arm64HostMachine 82 (entryWithStack loopBytes) loopStoredHost ∧
-    r .PC loopStoredHost = 0x10000#64 + BitVec.ofNat 64 (4 * 73) ∧
+    StepN arm64HostMachine 76 (entryWithStack loopBytes) loopStoredHost ∧
+    r .PC loopStoredHost = 0x10000#64 + BitVec.ofNat 64 (4 * 67) ∧
     fetch_inst (r .PC loopStoredHost) loopStoredHost = some (encodeSubsImm64 xCu xCu 1#12) ∧
     Checks (witnessArena 0x60000#64 4096) true false 0x3ff40#64 0#64 loopStoredHost
       loopStoredSt ∧
@@ -365,7 +365,7 @@ theorem loop_stored_checks :
     read_mem_bytes 8 0x60ff8#64 loopStoredHost = 5#64 := by
   obtain ⟨⟨_, _, hsome, hpcg, hr0, hbyte, _⟩, _, ⟨hpc, hfetch, hchk⟩⟩ := loop_checks
   obtain ⟨hw, hrd⟩ := loop_stored_word
-  exact ⟨contN_get hsome, hpcg, hr0, hbyte, stepN_arm64HostMachine_of_runSteps 82 _, hpc,
+  exact ⟨contN_get hsome, hpcg, hr0, hbyte, stepN_arm64HostMachine_of_runSteps 76 _, hpc,
     hfetch, hchk, fun i h1 h2 => syncedFrom_sound hw i h1 (by omega), hrd⟩
 
 #trjitt_verify_axioms contN_get

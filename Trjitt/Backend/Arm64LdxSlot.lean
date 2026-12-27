@@ -52,12 +52,8 @@ theorem address_host {rn : BitVec 5} {delta : Int32} (h31 : rn ≠ 31#5) (h1 : r
     obtain ⟨t, hr, ht⟩ := run_word (.of_step fun _ => stepSpec_subImm64 _ _ xTmp1 rn
       (BitVec.ofNat 12 (-delta.toInt).toNat) ht1) here ext
     exact ⟨t, hr, by rw [ht, he, sub12_ofInt _ _ (by omega) (by omega)]⟩
-  · obtain ⟨t, hr, ht⟩ := run_mov ht1 (sext32To64 delta) here ((CodeBufExtends.emitArm64Word _ _).trans ext)
-    obtain ⟨u, hr', hu⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ xTmp1 rn xTmp1 ht1 h31 ht1)
-      hr.here ext
-    have hh := hr.trans hr'
-    refine ⟨u, ⟨hh.run, hh.frame.weaken (by decide) (by decide), hh.here⟩, ?_⟩
-    rw [hu, ht, hr.frame.gpr rn (regBit_disj_of_ne (a := xTmp1) (b := rn) (Ne.symm h1))]
+  · obtain ⟨t, hr, ht⟩ := run_addFar ht1 h31 h1 delta here ext
+    exact ⟨t, ⟨hr.run, hr.frame.weaken (by decide) (by decide), hr.here⟩, ht⟩
 
 /-! ## Relocated words -/
 

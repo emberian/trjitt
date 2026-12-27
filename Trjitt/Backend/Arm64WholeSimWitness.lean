@@ -422,7 +422,7 @@ def movExitDualCfgSim : Arm64CfgSim MovExit.ir MovExit.plan defaultSyscallHandle
       change findMachBlock MovExit.plan 0 = some blk at hblk
       rw [hblk] at hl
       have hb : blk.blockMaxCu = 2 := Option.some.inj hl
-      refine ⟨68, MovExit.afterHeader, stepN_arm64HostMachine_of_runSteps 68 _, ?_⟩
+      refine ⟨62, MovExit.afterHeader, stepN_arm64HostMachine_of_runSteps 62 _, ?_⟩
       rw [hb]
       exact .step_cont MovExit.execution.2.2.2.1 MovExit.layout.2 MovExit.packed_steps.1
         (stepN_arm64HostMachine_of_runSteps 1 MovExit.afterHeader)

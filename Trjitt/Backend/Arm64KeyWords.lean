@@ -74,6 +74,9 @@ theorem key_fetch {rt rn : BitVec 5} {d : Nat} (hrt : rt = 13#5 ∨ rt = 14#5 �
   · simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at c0
     obtain ⟨w, R, e⟩ := run_word (word_ldr .b8 _ h1 h2) h.here ext
     exact done R (e.trans (by rw [wide hm, en, scaledOff_ofNat .b8 d c0.1 c0.2]))
+  split at ext <;> rename_i cu <;> simp only [cu, ↓reduceIte]
+  · obtain ⟨w, R, e⟩ := run_word (word_ldur .b8 _ h1 h2) h.here ext
+    exact done R (e.trans (by rw [wide hm, en, Arm64CoreSpecs.imm9_ofNat d cu]))
   split at ext <;> rename_i c1 <;> simp only [c1, ↓reduceIte]
   · obtain ⟨w, R, e⟩ := run_word (.of_step fun _ => stepSpec_addImm64 _ _ rt rn (BitVec.ofNat 12 d) h1) h.here ((CodeBufExtends.emitArm64Word _ _).trans ext)
     obtain ⟨w', R', e'⟩ := last R (e.trans (by

@@ -84,6 +84,7 @@ include g
 
 instance (c : BitVec 4) (t : UInt32) (n : Bool) : Grew a (emitBcondToTarget b c t n) := by unfold emitBcondToTarget; infer_instance
 instance (c : BitVec 5) (t : UInt32) (n : Bool) : Grew a (emitCbzToTarget b c t n) := by unfold emitCbzToTarget; infer_instance
+instance (c : BitVec 5) (t : UInt32) : Grew a (emitCbz32ToTarget b c t) := by unfold emitCbz32ToTarget; infer_instance
 instance (c : BitVec 5) (t : UInt32) (n : Bool) : Grew a (emitCbnzToTarget b c t n) := by unfold emitCbnzToTarget; infer_instance
 
 instance (ws : List (BitVec 32)) : Grew a (b.emitArm64Words ws) := by
@@ -92,6 +93,7 @@ instance (ws : List (BitVec 32)) : Grew a (b.emitArm64Words ws) := by
   | cons w ws ih => exact ih
 
 instance (rd : BitVec 5) (u : UInt64) : Grew a (emitMovImm64ToBuf b rd u) := by unfold emitMovImm64ToBuf; infer_instance
+instance (rd rn : BitVec 5) (u : Int32) : Grew a (emitAddFarToBuf b rd rn u) := by unfold emitAddFarToBuf; grow
 instance (rd rn : BitVec 5) (u : Int32) : Grew a (emitAddImm64DeltaToBuf b rd rn u) := by unfold emitAddImm64DeltaToBuf; infer_instance
 instance (v : Version) (o : AluOp) (d : Reg) (i : Int32) (x y : UInt32) : Grew a (emitAlu64ImmToBuf b v o d i x y) := by unfold emitAlu64ImmToBuf; grow
 instance (o : AluOp) (d r : Reg) (x y : UInt32) : Grew a (emitAlu64RegToBuf b o d r x y) := by unfold emitAlu64RegToBuf; grow
@@ -107,6 +109,7 @@ instance (r : BitVec 5) (w : MemWidth) (d : BitVec 5) (n : Nat) : Grew a (emitFa
 instance (r : BitVec 5) (w : MemWidth) (n : Nat) (i : Int32) : Grew a (emitFastWinStoreImmToBuf b r w n i) := by unfold emitFastWinStoreImmToBuf; grow
 instance (c : BitVec 4) (x y : UInt8) : Grew a (emitCuDeltaToBuf b c x y) := by unfold emitCuDeltaToBuf; grow
 instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Grew a (emitArm64InitRegionSlot b t g i c r) := by unfold emitArm64InitRegionSlot; grow
+instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Grew a (emitRegionSlotWithLimit b t g i c r) := by unfold emitRegionSlotWithLimit; grow
 instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Grew a (emitArm64InitRegionTables b v c x y r) := by unfold emitArm64InitRegionTables; grow
 instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Grew a (emitSlowLoadToBuf b e w d r o t) := by unfold emitSlowLoadToBuf; grow
 instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Grew a (emitSlowStoreRegToBuf b e w d r o t) := by unfold emitSlowStoreRegToBuf; grow

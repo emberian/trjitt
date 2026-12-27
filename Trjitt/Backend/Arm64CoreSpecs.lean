@@ -520,6 +520,51 @@ private theorem neg_int32_toBitVec_eq (delta : Int32) (hlo : -4096 < delta.toInt
     (sext32To64 delta).toBitVec = -(BitVec.zeroExtend 64 (BitVec.ofNat 12 (-delta.toInt).toNat)) := by
   trjitt_bv_arith
 
+theorem regBit_left (a b : UInt32) : ((a &&& (a ||| b)) == a) = true := by
+  rw [beq_iff_eq]; apply UInt32.toBitVec_inj.mp; simp [UInt32.toBitVec_and, UInt32.toBitVec_or]
+  apply BitVec.eq_of_getLsbD_eq; intro i _; simp; cases a.toBitVec.getLsbD i <;> simp
+
+/-- A step outside the unshifted 12 bits. -/
+theorem emitAddFarToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
+    (b : CodeBuf) (wOff : Nat) (rd rn : BitVec 5) (delta : Int32)
+    (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) (h_rn_t1 : rn ≠ xTmp1)
+    (hsz : b.bytes.size = 4 * wOff)
+    (hpre : CodeBuf.IsPrefix (emitAddFarToBuf b rd rn delta).bytes finalBuf) :
+    Arm64StepSpec stepi_arm64_ext zones (measureAddFarWords delta)
+      (regBit rd.toNat ||| regBit xTmp1.toNat) 0
+      (fun s => CodeBuf.LoadedArm64 s base finalBuf ∧ r .PC s = wordAddr base wOff)
+      (fun s s' => CodeBuf.LoadedArm64 s' base finalBuf ∧
+        r .PC s' = wordAddr base (wOff + measureAddFarWords delta) ∧
+        r (.GPR rd) s' = r (.GPR rn) s + (sext32To64 delta).toBitVec) := by
+  unfold emitAddFarToBuf at hpre
+  unfold measureAddFarWords
+  by_cases hp : isPageStep delta.toInt = true
+  · simp only [hp, ↓reduceIte] at hpre ⊢
+    exact weakenRegs
+      ((liftLoaded1 (stepSpec_addPage zones (wordAddr base wOff) rd rn delta.toInt h_rd hp) hsz hpre).conseq
+        (fun _ h => h)
+        (fun _ _ _ _ _ ⟨hl', hpc', hrd'⟩ => ⟨hl', by rw [hpc', wordAddr_succ], hrd'⟩))
+      (regBit_left _ _)
+  · simp only [hp, Bool.false_eq_true, ↓reduceIte] at hpre ⊢
+    let b1 := emitMovImm64ToBuf b xTmp1 (sext32To64 delta)
+    have hpre1 : CodeBuf.IsPrefix b1.bytes finalBuf := (isPrefix_emitArm64Word b1 _).trans hpre
+    have hsz1 : b1.bytes.size = 4 * (wOff + measureMovImm64Words (sext32To64 delta)) := by
+      simp [b1, hsz]; omega
+    have sp1 := emitMovImm64ToBuf_spec zones base finalBuf b wOff xTmp1 (sext32To64 delta)
+      (by decide) hsz hpre1
+    have sp2 := liftLoaded1
+      (stepSpec_addReg64 zones (wordAddr base (wOff + measureMovImm64Words (sext32To64 delta)))
+        rd rn xTmp1 h_rd h_rn (by decide))
+      hsz1 hpre
+    have hcomm : (regBit xTmp1.toNat ||| regBit rd.toNat) = (regBit rd.toNat ||| regBit xTmp1.toNat) := by
+      apply UInt32.toBitVec_inj.mp; simp [UInt32.toBitVec_or, BitVec.or_comm]
+    rw [← hcomm]
+    exact sp1.seq sp2
+      (fun _ _ _ _ _ ⟨hl1, hpc1, _⟩ => ⟨hl1, hpc1⟩)
+      (fun s s1 _ _ _ hf1 ⟨_, _, ht1⟩ _ ⟨hl2, hpc2, hrd2⟩ => by
+        have hrn1 : r (.GPR rn) s1 = r (.GPR rn) s := hf1.gpr rn (regBit_disj_of_ne h_rn_t1.symm)
+        exact ⟨hl2, by rw [hpc2, wordAddr_succ, Nat.add_assoc], by rw [hrd2, hrn1, ht1]⟩)
+
 /-- **Single-Source Direct `Arm64StepSpec` on `emitAddImm64DeltaToBuf`:** -/
 theorem emitAddImm64DeltaToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf : ByteArray)
     (b : CodeBuf) (wOff : Nat) (rd rn : BitVec 5) (delta : Int32)
@@ -535,9 +580,7 @@ theorem emitAddImm64DeltaToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalB
   unfold emitAddImm64DeltaToBuf at hpre
   unfold measureAddImm64DeltaWords
   dsimp only at hpre ⊢
-  have hsubR : ((regBit rd.toNat &&& (regBit rd.toNat ||| regBit xTmp1.toNat)) == regBit rd.toNat) = true := by
-    rw [beq_iff_eq]; apply UInt32.toBitVec_inj.mp; simp [UInt32.toBitVec_and, UInt32.toBitVec_or]
-    apply BitVec.eq_of_getLsbD_eq; intro i _; simp; cases (regBit rd.toNat).toBitVec.getLsbD i <;> simp
+  have hsubR := regBit_left (regBit rd.toNat) (regBit xTmp1.toNat)
   by_cases hz : (delta.toInt == 0) = true
   · simp only [hz, ↓reduceIte] at hpre ⊢
     have hd0 : delta = 0 := by
@@ -581,24 +624,7 @@ theorem emitAddImm64DeltaToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalB
               ⟨hl', by rw [hpc', wordAddr_succ], by rw [hrd', hsext, BitVec.sub_eq_add_neg]⟩))
           hsubR
       · simp only [hneg, Bool.false_eq_true, ↓reduceIte] at hpre ⊢
-        let b1 := emitMovImm64ToBuf b xTmp1 (sext32To64 delta)
-        have hpre1 : CodeBuf.IsPrefix b1.bytes finalBuf := (isPrefix_emitArm64Word b1 _).trans hpre
-        have hsz1 : b1.bytes.size = 4 * (wOff + measureMovImm64Words (sext32To64 delta)) := by
-          simp [b1, hsz]; omega
-        have sp1 := emitMovImm64ToBuf_spec zones base finalBuf b wOff xTmp1 (sext32To64 delta)
-          (by decide) hsz hpre1
-        have sp2 := liftLoaded1
-          (stepSpec_addReg64 zones (wordAddr base (wOff + measureMovImm64Words (sext32To64 delta)))
-            rd rn xTmp1 h_rd h_rn (by decide))
-          hsz1 hpre
-        have hcomm : (regBit xTmp1.toNat ||| regBit rd.toNat) = (regBit rd.toNat ||| regBit xTmp1.toNat) := by
-          apply UInt32.toBitVec_inj.mp; simp [UInt32.toBitVec_or, BitVec.or_comm]
-        rw [← hcomm]
-        exact sp1.seq sp2
-          (fun _ _ _ _ _ ⟨hl1, hpc1, _⟩ => ⟨hl1, hpc1⟩)
-          (fun s s1 _ _ _ hf1 ⟨_, _, ht1⟩ _ ⟨hl2, hpc2, hrd2⟩ => by
-            have hrn1 : r (.GPR rn) s1 = r (.GPR rn) s := hf1.gpr rn (regBit_disj_of_ne h_rn_t1.symm)
-            exact ⟨hl2, by rw [hpc2, wordAddr_succ, Nat.add_assoc], by rw [hrd2, hrn1, ht1]⟩)
+        exact emitAddFarToBuf_spec zones base finalBuf b wOff rd rn delta h_rd h_rn h_rn_t1 hsz hpre
 
 private theorem zext64_add32_eq_evalAlu32_add (ver : Version) (a : UInt64) (imm : Int32)
     (h0 : 0 ≤ imm.toInt) (h1 : imm.toInt < 4096) :
@@ -843,6 +869,11 @@ private theorem scaled_imm12_eq_ofNat (mw : MemWidth) (delta : Nat)
                 BitVec.toNat_ofNat, Nat.shiftLeft_eq];
      omega)
 
+/-- A displacement below 256 in the signed 9-bit field of `LDUR` and `STUR`. -/
+theorem imm9_ofNat (d : Nat) (h : d < 256) : BitVec.signExtend 64 (BitVec.ofNat 9 d) = BitVec.ofNat 64 d := by
+  revert h
+  exact (by decide +kernel : ∀ d < 256, BitVec.signExtend 64 (BitVec.ofNat 9 d) = BitVec.ofNat 64 d) d
+
 /-- **Single-Source Direct `Arm64StepSpec` on `emitFastWinLoadToBuf` (Zero `xTmp1` Clobber!):**
     Loads `[winReg + delta]` into `dst` (using `dst` itself as scratch when `dst ≠ winReg`)
     with footprint strictly `regBit dst.toNat` across ALL 4 widths and ALL offsets! -/
@@ -876,6 +907,14 @@ theorem emitFastWinLoadToBuf_spec (zones : ZoneMap) (base : BitVec 64) (finalBuf
           have heq := scaled_imm12_eq_ofNat mw delta hsc.1 hsc.2
           cases mw <;> exact congrArg (r (.GPR winReg) _ + ·) heq⟩)
   · simp only [hsc, Bool.false_eq_true, ↓reduceIte] at hpre ⊢
+    by_cases hun : delta < 256
+    · simp only [hun, ↓reduceIte] at hpre ⊢
+      exact (liftLoaded1 (stepSpec_ldurWidth zones (wordAddr base wOff) mw dst winReg
+          (BitVec.ofNat 9 delta) h_dst h_win) hsz hpre).conseq
+        (fun _ h => h)
+        (fun _ _ _ _ _ ⟨hl', hpc', hrd'⟩ =>
+          ⟨hl', by rw [hpc', wordAddr_succ], by rw [hrd', imm9_ofNat delta hun]⟩)
+    simp only [hun, ↓reduceIte] at hpre ⊢
     by_cases hlt : delta < 4096
     · simp only [hlt, ↓reduceIte] at hpre ⊢
       let b1 := b.emitArm64Word (encodeAddImm64 dst winReg (BitVec.ofNat 12 delta))

@@ -512,32 +512,9 @@ theorem regionSlot_long (b : CodeBuf) (t g : Nat) (i : BitVec 7) (c : Bool) (r :
 theorem start_long : 128 ≤ (start ir plan).buf.bytes.size := by
   have tables : ∀ (b : CodeBuf) (v : Version) (c : AgaveConfig) (x y : Nat), b.bytes.size + 80 ≤ (emitArm64InitRegionTables b v c x y).bytes.size := by
     intro b v c x y
-    unfold emitArm64InitRegionTables
-    extract_lets z c1 c2 b1 b2 b3 b4 b5 b6 b7 b8
-    have hz : ∀ b n, b.bytes.size ≤ (z b n).bytes.size := fun b n => (grew_word b _).le
-    have s := regionSlot_long
-    have h1 : b.bytes.size ≤ b1.bytes.size := by
-      dsimp only [b1]
-      split
-      · exact Nat.le_trans (Nat.le_trans (Nat.le_add_right _ _) (s _ _ _ _ _ _)) (hz _ _)
-      · exact Nat.le_trans (Nat.le_trans (hz _ _) (Nat.le_add_right _ _)) (s _ _ _ _ _ _)
-    have h2 : b1.bytes.size ≤ b2.bytes.size := by
-      dsimp only [b2]
-      split
-      · exact hz _ _
-      · exact Nat.le_trans (Nat.le_add_right _ _) (s _ _ _ _ _ _)
-    have h3 : b2.bytes.size + 20 ≤ b3.bytes.size := s _ _ _ _ _ _
-    have h4 : b3.bytes.size + 20 ≤ b4.bytes.size := s _ _ _ _ _ _
-    have h5 : b4.bytes.size ≤ b5.bytes.size := hz _ _
-    have h6 : b5.bytes.size ≤ b6.bytes.size := hz _ _
-    have h7 : b6.bytes.size ≤ b7.bytes.size := by
-      dsimp only [b7]
-      split
-      · exact hz _ _
-      · exact Nat.le_trans (Nat.le_add_right _ _) (s _ _ _ _ _ _)
-    have h8 : b7.bytes.size + 20 ≤ b8.bytes.size := s _ _ _ _ _ _
-    refine Nat.le_trans ?_ (s b8 _ _ _ _ _)
-    omega
+    rw [emitArm64InitRegionTables_size]
+    unfold measureArm64InitRegionTablesWords
+    (repeat' split) <;> omega
   show 128 ≤ (emitPrologueToBuf _ _ _ _ _).bytes.size
   unfold emitPrologueToBuf
   dsimp only

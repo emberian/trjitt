@@ -1603,16 +1603,16 @@ theorem entry_context (buf : ByteArray) : contextRegs 0x20000#64 (entry buf) non
 /-- Boundaries are just before MOV, before EXIT and after RET.
 The guest CU is 100 and 99 at the first two points. The native register
 already holds 98 at both because the header charged both slots. -/
-def afterHeader := runSteps stepi_arm64_ext 68 (entry bytes)
+def afterHeader := runSteps stepi_arm64_ext 62 (entry bytes)
 def afterMov := stepi_arm64_ext afterHeader
 def returned := runSteps stepi_arm64_ext 17 afterMov
 def stopped := haltRel 0x20000#64 0x40000#64 0x80000#64
 
 def Execution : Prop :=
   bytes.size < 65536 ∧
-  r .PC (runSteps stepi_arm64_ext 66 (entry bytes)) = 0x10108#64 ∧
-  r .PC afterHeader = 0x10110#64 ∧ Boundary afterHeader start 2 ∧
-  r .PC afterMov = 0x10114#64 ∧ Boundary afterMov moved 1 ∧
+  r .PC (runSteps stepi_arm64_ext 60 (entry bytes)) = 0x100F0#64 ∧
+  r .PC afterHeader = 0x100F8#64 ∧ Boundary afterHeader start 2 ∧
+  r .PC afterMov = 0x100FC#64 ∧ Boundary afterMov moved 1 ∧
   stopped .ok result returned
 
 theorem layout :
@@ -1636,7 +1636,7 @@ private def simulation (cert : Execution) : Arm64BlockSim ir plan defaultSyscall
     | some blk =>
       rw [he] at hl
       have hb : blk.blockMaxCu = 2 := Option.some.inj hl
-      refine ⟨rfl,blk,he,?_,68,afterHeader,stepN_arm64HostMachine_of_runSteps _ _,?_⟩
+      refine ⟨rfl,blk,he,?_,62,afterHeader,stepN_arm64HostMachine_of_runSteps _ _,?_⟩
       · rw [hb]; decide
       · rw [hb]
         exact .next cert.2.2.2.1 layout.2 packed_steps.1
@@ -1676,10 +1676,10 @@ theorem compileArm64_e2e :
     result.getReg 0 = 42 ∧ result.cu = 98 ∧ result.pc = 1 ∧
     CodeBuf.LoadedArm64 (entry bytes) 0x10000#64 bytes ∧
     contextRegs 0x20000#64 (entry bytes) nonVacSbpfVm0 ∧
-    StepN arm64HostMachine 86 (entry bytes) returned ∧
+    StepN arm64HostMachine 80 (entry bytes) returned ∧
     haltRel 0x20000#64 0x40000#64 0x80000#64 .ok result returned :=
   ⟨accepted,compiled,guest,by decide,by decide,rfl,blockSim.loaded start _ ⟨rfl,rfl⟩,
-    entry_context _,(stepN_arm64HostMachine_of_runSteps 68 (entry bytes)).trans
+    entry_context _,(stepN_arm64HostMachine_of_runSteps 62 (entry bytes)).trans
       ((stepN_arm64HostMachine_of_runSteps 1 afterHeader).trans
         (stepN_arm64HostMachine_of_runSteps 17 afterMov)), execution.2.2.2.2.2.2⟩
 

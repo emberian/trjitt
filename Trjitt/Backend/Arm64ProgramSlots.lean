@@ -881,13 +881,6 @@ def unsignedDiv : IrOpView → Bool
   | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _ => aop == .div || aop == .mod
   | _ => false
 
-theorem div_faults {op : IrOpView} (h : divSlot op = true) :
-    (slotFaults (baseEnv ir plan).isInvalidCallImm false op = [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0)] ∧ unsignedDiv op = true) ∨
-    slotFaults (baseEnv ir plan).isInvalidCallImm false op =
-      [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0), (.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)] := by
-  cases op <;> simp only [divSlot, Bool.false_eq_true] at h <;> rename_i aop _ _ <;> cases aop <;>
-    first | exact absurd h (by decide) | exact .inl ⟨rfl, rfl⟩ | exact .inr rfl
-
 theorem udiv_cases {aop : AluOp} : (aop == .div || aop == .mod) = true → aop = .div ∨ aop = .mod := by
   cases aop <;> first | exact fun h => absurd h (by decide) | exact fun _ => .inl rfl | exact fun _ => .inr rfl
 
@@ -900,6 +893,65 @@ theorem unsigned_div {vm : VmState} (h : unsignedDiv (ir.getSlot st.vm.pc) = tru
     (have ha := udiv_cases h) <;>
     rcases ha with rfl | rfl <;> simp only [stepOpView] <;> split <;> intro e <;> injection e <;> rename_i e <;>
     exact absurd (congrArg VmState.faultKind e) (show FAULT_DIV_BY_ZERO ≠ FAULT_DIV_OVERFLOW by decide)
+
+/-- Exact trap list at any division, including an empty list for a safe constant. -/
+theorem div_faults {op : IrOpView} (h : divSlot op = true) :
+    slotFaults (baseEnv ir plan).isInvalidCallImm false op =
+    match op with
+    | .alu64Imm _ _ imm | .alu32Imm _ _ imm =>
+      if imm == 0 then [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0)]
+      else if signedSlot op && imm == -1 then [(.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)]
+      else []
+    | _ =>
+      if unsignedDiv op then [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0)]
+      else [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0), (.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)] := by
+  cases op <;> simp only [divSlot, Bool.false_eq_true] at h <;> rename_i aop _ _ <;> cases aop <;>
+    first | exact absurd h (by decide) | rfl
+
+#trjitt_verify_axioms div_faults
+
+/-- A constant divisor is zero in the emitter's sense exactly if the constant is. -/
+theorem imm_zero {ver : Version} {sg : Bool} {imm : Int32} (h : (immDivisor ver sg imm == 0) = true) : imm = 0 := by
+  have low : (immDivisor ver sg imm).toUInt32 = imm.toUInt32 := by
+    unfold immDivisor
+    split
+    · exact low32_sext imm
+    split
+    · exact UInt32.toUInt32_toUInt64 _
+    · exact low32_sext imm
+  rw [eq_of_beq h] at low
+  exact Int32.toBitVec_inj.mp (congrArg UInt32.toBitVec low.symm)
+
+/-- A slot with a branch to the zero-divisor stub has that stub. -/
+theorem zero_faults {op : IrOpView} (hd : divSlot op = true) (h : zeroSite ir.version op = true) :
+    slotFaults (baseEnv ir plan).isInvalidCallImm false op = [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0)] ∨
+    slotFaults (baseEnv ir plan).isInvalidCallImm false op =
+      [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0), (.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)] := by
+  cases op <;> simp only [divSlot, Bool.false_eq_true] at hd
+  case alu64Imm aop _ imm =>
+    obtain rfl := imm_zero h
+    cases aop <;> first | exact absurd hd (by decide) | exact .inl rfl
+  case alu32Imm aop _ imm =>
+    obtain rfl : imm = 0 := Int32.toBitVec_inj.mp (congrArg UInt32.toBitVec (eq_of_beq h))
+    cases aop <;> first | exact absurd hd (by decide) | exact .inl rfl
+  all_goals rename_i aop _ _; cases aop <;> first | exact absurd hd (by decide) | exact .inl rfl | exact .inr rfl
+
+/-- A slot with a branch to the overflow stub has that stub. -/
+theorem ovf_faults {op : IrOpView} (hd : divSlot op = true) (h : ovfSite ir.version op = true) :
+    slotFaults (baseEnv ir plan).isInvalidCallImm false op = [(.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)] ∨
+    slotFaults (baseEnv ir plan).isInvalidCallImm false op =
+      [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0), (.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)] := by
+  cases op <;> simp only [divSlot, Bool.false_eq_true] at hd <;> simp only [ovfSite, signedSlot, Bool.and_eq_true] at h
+  case alu64Imm aop _ imm =>
+    obtain rfl : imm = -1 := eq_of_beq h.2.1
+    cases aop <;> first | exact absurd hd (by decide) | exact absurd h.1 (by decide) | exact .inl rfl
+  case alu32Imm aop _ imm =>
+    obtain rfl : imm = -1 := eq_of_beq h.2.1
+    cases aop <;> first | exact absurd hd (by decide) | exact absurd h.1 (by decide) | exact .inl rfl
+  all_goals rename_i aop _ _; cases aop <;> first | exact absurd hd (by decide) | exact absurd h.1 (by decide) | exact .inr rfl
+
+#trjitt_verify_axioms zero_faults
+#trjitt_verify_axioms ovf_faults
 
 /-- **A division**, with its two traps. -/
 theorem At.div (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb isl i t si u st s n) (g : HostSide) (hop : divSlot (ir.getSlot u.pc) = true) :
@@ -917,15 +969,17 @@ theorem At.div (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
       ∃ k t', StepN (oracleMachine H) k (s, g) (t', g) ∧ Stopped ir plan env base sp ra fb vm n q t' := fun T => by
     obtain ⟨-, k, t', hk, hb, ha, hf⟩ := T
     exact ⟨k, t', stepN_oracle H g hk, A.live.quietStop hb ha hf⟩
+  have sites := trap_sites (sys := sys) X.cov.wf.operands (by rw [A.pc]; exact hop) (A.funded (by omega)) (A.num X) A.live.cold
+  rw [A.pc] at sites
   rcases h with h | T | T
   · exact A.computed X H' hc.1 rfl (by rw [hc.2.1]; rw [A.pc] at h; exact h)
   · obtain ⟨k, t', run, S⟩ := stop T
-    rcases div_faults (ir := ir) (plan := plan) hop with ⟨hl, -⟩ | hl
+    rcases zero_faults (ir := ir) (plan := plan) hop (sites.1 T.1) with hl | hl
     · exact A.halted X T.1 run (A.stub1 X hl hc.2.2) S A.pc (by decide)
     · exact A.halted X T.1 run (A.stub2 X hl (by decide) hc.2.2).1 S A.pc (by decide)
   · obtain ⟨k, t', run, S⟩ := stop T
-    rcases div_faults (ir := ir) (plan := plan) hop with ⟨-, hu⟩ | hl
-    · exact absurd T.1 (unsigned_div (vm := { st.vm with cu := st.vm.cu - 1 }) (by rw [A.pc]; exact hu) (A.funded (by omega)) (A.num X) A.live.cold)
+    rcases ovf_faults (ir := ir) (plan := plan) hop (sites.2 T.1) with hl | hl
+    · exact A.halted X T.1 run (A.stub1 X hl hc.2.2) S A.pc (by decide)
     · exact A.halted X T.1 run (A.stub2 X hl (by decide) hc.2.2).2 S A.pc (by decide)
 
 /-! ### Memory -/

@@ -267,6 +267,16 @@ private theorem emitMovImm64ToBuf_pushBytes (rd : BitVec 5) (imm : UInt64) :
             split <;> split <;> split <;>
               simp [emitArm64Word_pushBytes, CodeBuf.pushBytes_append]
 
+private theorem emitAddFarToBuf_pushBytes (rd rn : BitVec 5) (delta : Int32) :
+    ∃ ws : List UInt8,
+      ∀ b' : CodeBuf, (emitAddFarToBuf b' rd rn delta).bytes = CodeBuf.pushBytes b'.bytes ws := by
+  unfold emitAddFarToBuf
+  split
+  · exact ⟨_, fun b' => emitArm64Word_pushBytes b' _⟩
+  · obtain ⟨ws1, h1⟩ := emitMovImm64ToBuf_pushBytes xTmp1 (sext32To64 delta)
+    exact ⟨ws1 ++ CodeBuf.u32LEBytes (UInt32.ofBitVec (encodeAddReg64 rd rn xTmp1)), fun b' => by
+      rw [emitArm64Word_pushBytes, h1, CodeBuf.pushBytes_append]⟩
+
 /-- `emitAddImm64DeltaToBuf` appends a `b`-independent byte list. -/
 private theorem emitAddImm64DeltaToBuf_pushBytes (rd rn : BitVec 5) (delta : Int32) :
     ∃ ws : List UInt8,
@@ -280,9 +290,7 @@ private theorem emitAddImm64DeltaToBuf_pushBytes (rd rn : BitVec 5) (delta : Int
     · exact ⟨_, fun b' => emitArm64Word_pushBytes b' _⟩
     · split
       · exact ⟨_, fun b' => emitArm64Word_pushBytes b' _⟩
-      · obtain ⟨ws1, h1⟩ := emitMovImm64ToBuf_pushBytes xTmp1 (sext32To64 delta)
-        exact ⟨ws1 ++ CodeBuf.u32LEBytes (UInt32.ofBitVec (encodeAddReg64 rd rn xTmp1)), fun b' => by
-          rw [emitArm64Word_pushBytes, h1, CodeBuf.pushBytes_append]⟩
+      · exact emitAddFarToBuf_pushBytes rd rn delta
 
 /-- Lift `emitAddImm64DeltaToBuf_spec` onto ANY patched `finalBuf` containing the emitted slice at
     word index `wOff` (`EmittedAt b (emitAddImm64DeltaToBuf b rd rn delta) finalBuf (4 * wOff)`). -/

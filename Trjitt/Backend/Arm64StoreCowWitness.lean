@@ -34,15 +34,15 @@ theorem cowBranch_emitted :
 set_option maxRecDepth 20000 in
 /-- The rebuild of the read table, in place. -/
 theorem cowReadTable_emitted :
-    storeHelperHas 115 (((tableItems .v3).take 5).flatMap Item.words) = true := by decide +kernel
+    storeHelperHas 115 (encodeMovz64 xWin0 1#16 2#2 :: ((tableItems .v3).take 5).flatMap Item.hoistedWords) = true := by decide +kernel
 
 #trjitt_verify_axioms cowReadTable_emitted
 
 set_option maxRecDepth 20000 in
 /-- The rebuild of the write table, in place. -/
 theorem cowWriteTable_emitted :
-    storeHelperHas (115 + (((tableItems .v3).take 5).flatMap Item.words).length)
-      (((tableItems .v3).drop 5).flatMap Item.words) = true := by decide +kernel
+    storeHelperHas (116 + (((tableItems .v3).take 5).flatMap Item.hoistedWords).length)
+      (((tableItems .v3).drop 5).flatMap Item.hoistedWords) = true := by decide +kernel
 
 #trjitt_verify_axioms cowWriteTable_emitted
 

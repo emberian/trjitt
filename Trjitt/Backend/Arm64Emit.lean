@@ -1161,6 +1161,23 @@ def rungsOf (stop : Bool → Nat → Nat) : Nat → List (Nat × Nat)
   | 0 => []
   | m + 1 => rungsOf stop m ++ [(2 * (m + 1), stop false (m + 1)), (2 * (m + 1) + 1, stop true (m + 1))]
 
+/-- The rungs in front of `l`, built from the last one back. -/
+def rungsFrom (stop : Bool → Nat → Nat) : Nat → List (Nat × Nat) → List (Nat × Nat)
+  | 0, l => l
+  | m + 1, l => rungsFrom stop m ((2 * (m + 1), stop false (m + 1)) :: (2 * (m + 1) + 1, stop true (m + 1)) :: l)
+
+theorem rungsFrom_eq (stop : Bool → Nat → Nat) (m : Nat) (l : List (Nat × Nat)) : rungsFrom stop m l = rungsOf stop m ++ l := by
+  induction m generalizing l with
+  | zero => rfl
+  | succ m ih => rw [rungsFrom, ih, rungsOf, List.append_assoc]; rfl
+
+/-- What the compiled code runs for `rungsOf`, which copies its list once for every rung. -/
+def rungsLoop (stop : Bool → Nat → Nat) (m : Nat) : List (Nat × Nat) := rungsFrom stop m []
+
+@[csimp] theorem rungsOf_eq_loop : @rungsOf = @rungsLoop := by
+  funext stop m
+  exact (List.append_nil _).symm.trans (rungsFrom_eq stop m []).symm
+
 /-- `x13` becomes the slot of the rung whose key is in `x15`. -/
 def emitRungsToBuf (b : CodeBuf) : List (Nat × Nat) → CodeBuf
   | [] => b
@@ -1499,6 +1516,13 @@ def TrapTargets.set (t : TrapTargets) (site : TrapSite) (id : UInt32) : TrapTarg
   | .invalidCall => { t with invalidCall := id }
   | .sysAbort => { t with sysAbort := id }
 
+/-- The faults of a division by the constant `imm`. Zero always faults, and `-1` can only overflow, in a signed division. No other
+    divisor has a branch to a stub. -/
+def divImmFaults (sg : Bool) (imm : Int32) : List (TrapSite × ExitCode × UInt32 × UInt32) :=
+  if imm == 0 then [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0)]
+  else if sg && imm == -1 then [(.divOvf, .divByZeroOrOverflow, faultKindDivOverflow, 0)]
+  else []
+
 /-- Every fault the native code of a slot can take: where it is raised, its exit code, kind and
     access length. In a cold replay the frame and window accesses go through the checked helpers, so
     they can fault as well. -/
@@ -1507,8 +1531,12 @@ def slotFaults (isInvalidCallImm : UInt32 → Bool) (cold : Bool) (op : IrOpView
   let load (w : MemWidth) := [(.avLoad, .accessViolation, faultKindLoadAv, w.bytes.toUInt32)]
   let store (w : MemWidth) := [(.avStore, .accessViolation, faultKindStoreAv, w.bytes.toUInt32)]
   match op with
-  | .alu64Imm aop _ _ | .alu64Reg aop _ _ | .alu32Imm aop _ _ | .alu32Reg aop _ _
-  | .fusedCmpBranch _ _ aop _ _ _ _ _ _ =>
+  | .alu64Imm aop _ imm | .alu32Imm aop _ imm =>
+    match aop with
+    | .div | .mod => divImmFaults false imm
+    | .sdiv | .smod => divImmFaults true imm
+    | _ => []
+  | .alu64Reg aop _ _ | .alu32Reg aop _ _ | .fusedCmpBranch _ _ aop _ _ _ _ _ _ =>
     match aop with
     | .div | .mod => [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0)]
     | .sdiv | .smod => [(.divZero, .divByZeroOrOverflow, faultKindDivByZero, 0),
@@ -2152,5 +2180,7 @@ def compileArm64 (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
 #trjitt_verify_axioms emitCallxHelperToBuf_size
 #trjitt_verify_axioms emitResolvePcHelperToBuf_size
 #trjitt_verify_axioms applyArm64Fixups_size
+
+#trjitt_verify_axioms rungsOf_eq_loop
 
 end Trjitt.Backend.Arm64Emit

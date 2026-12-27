@@ -177,7 +177,6 @@ theorem lea_host {imm : Int32} {a : UInt64} (hd : dst.toNat < 10) (hs : src.toNa
     AluHost base img dst s (emitAddImm64DeltaToBuf b (gprOf dst) (gprOf src) imm) (i + measureAddImm64DeltaWords (gprOf dst) (gprOf src) imm) (a + sext32To64 imm) := by
   have h1 : gprOf dst ≠ 31#5 := sbpfGpr_ne_31 (by omega)
   have h2 : gprOf src ≠ 31#5 := sbpfGpr_ne_31 hs
-  have ht1 : xTmp1 ≠ 31#5 := by decide
   unfold emitAddImm64DeltaToBuf at ext ⊢
   unfold measureAddImm64DeltaWords
   dsimp only at ext ⊢
@@ -194,12 +193,8 @@ theorem lea_host {imm : Int32} {a : UInt64} (hd : dst.toNat < 10) (hs : src.toNa
   · simp only [Bool.and_eq_true, decide_eq_true_eq] at c2
     exact alu_word hd (.of_step fun _ => stepSpec_subImm64 _ _ _ _ _ h1) h ext
       (by rw [ha, immNeg imm c2.1 c2.2, UInt64.toBitVec_add]; trjitt_bv_arith)
-  · obtain ⟨t, hr, ht⟩ := run_mov (rd := xTmp1) (by decide) (sext32To64 imm) h ((CodeBufExtends.emitArm64Word _ _).trans ext)
-    obtain ⟨t', hr', ht'⟩ := run_word (.of_step fun _ => stepSpec_addReg64 _ _ (gprOf dst) (gprOf src) xTmp1 h1 h2 ht1) hr.here ext
-    refine ⟨_, t', hr.trans hr', (keeps_tmp1 _).or (keeps_dst (by omega) (by omega)), ht'.trans ?_⟩
-    have e : r (.GPR (gprOf src)) t = r (.GPR (gprOf src)) s := hr.frame.gpr _ (spares_regBit (Ne.symm (sbpfGpr_ne_xTmp1 hs)))
-    rw [e, ht, ha]
-    rfl
+  · obtain ⟨t, hr, ht⟩ := run_addFar h1 h2 (sbpfGpr_ne_xTmp1 hs) imm h ext
+    exact ⟨_, t, hr, (keeps_dst (by omega) (by omega)).or (keeps_tmp1 _), ht.trans (by rw [ha]; rfl)⟩
 
 end Host
 

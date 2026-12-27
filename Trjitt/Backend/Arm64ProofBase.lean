@@ -156,6 +156,13 @@ theorem isPrefix_emitMovImm64ToBuf (b : CodeBuf) (rd : BitVec 5) (imm : UInt64) 
               · exact isPrefix_emitArm64Word _ _
             exact h0.trans (h1.trans (h2.trans h3))
 
+theorem isPrefix_emitAddFarToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) :
+    CodeBuf.IsPrefix b.bytes (emitAddFarToBuf b rd rn delta).bytes := by
+  unfold emitAddFarToBuf
+  split
+  · exact isPrefix_emitArm64Word _ _
+  · exact (isPrefix_emitMovImm64ToBuf _ _ _).trans (isPrefix_emitArm64Word _ _)
+
 theorem isPrefix_emitAddImm64DeltaToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta : Int32) :
     CodeBuf.IsPrefix b.bytes (emitAddImm64DeltaToBuf b rd rn delta).bytes := by
   unfold emitAddImm64DeltaToBuf; dsimp only
@@ -167,7 +174,7 @@ theorem isPrefix_emitAddImm64DeltaToBuf (b : CodeBuf) (rd rn : BitVec 5) (delta 
     · exact isPrefix_emitArm64Word _ _
     · split
       · exact isPrefix_emitArm64Word _ _
-      · exact (isPrefix_emitMovImm64ToBuf _ _ _).trans (isPrefix_emitArm64Word _ _)
+      · exact isPrefix_emitAddFarToBuf _ _ _ _
 
 theorem isPrefix_emitFastFrameLoadToBuf (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) :
     CodeBuf.IsPrefix b.bytes (emitFastFrameLoadToBuf b w dst off).bytes := by
@@ -199,6 +206,8 @@ theorem isPrefix_emitFastWinLoadToBuf (b : CodeBuf) (wr : BitVec 5) (w : MemWidt
   unfold emitFastWinLoadToBuf; dsimp only
   split
   · exact isPrefix_emitArm64Word _ _
+  split
+  · exact isPrefix_emitArm64Word _ _
   · split
     · exact (isPrefix_emitArm64Word _ _).trans (isPrefix_emitArm64Word _ _)
     · exact ((isPrefix_emitMovImm64ToBuf _ _ _).trans (isPrefix_emitArm64Word _ _)).trans
@@ -208,6 +217,8 @@ theorem isPrefix_emitFastWinStoreRegToBuf (b : CodeBuf) (wr : BitVec 5) (w : Mem
     (src : BitVec 5) (delta : Nat) :
     CodeBuf.IsPrefix b.bytes (emitFastWinStoreRegToBuf b wr w src delta).bytes := by
   unfold emitFastWinStoreRegToBuf; dsimp only
+  split
+  · exact isPrefix_emitArm64Word _ _
   split
   · exact isPrefix_emitArm64Word _ _
   · split
@@ -608,6 +619,37 @@ theorem stepSpec_subImm64 (zones : ZoneMap) (addr : BitVec 64)
     rw [heq, stepi_encodeSubImm64 s addr rd rn imm12 h_rd herr hpc hf]
     refine ⟨arm64Frame_w_gpr_w_pc zones rd h_rd _ _ herr, ?_, r_of_w_same⟩
     rw [r_of_w_different (fun h => StateField.noConfusion h), r_of_w_same]
+
+/-- The 12-bit field of a page step, shifted, is its size. -/
+theorem page_size (v : Int) (h : isPageStep v = true) :
+    (BitVec.zeroExtend 64 (BitVec.ofNat 12 (v.natAbs / 4096)) <<< 12 : BitVec 64) = BitVec.ofNat 64 v.natAbs := by
+  simp only [isPageStep, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth, BitVec.toNat_ofNat, Nat.shiftLeft_eq]
+  omega
+
+theorem stepSpec_addPage (zones : ZoneMap) (addr : BitVec 64)
+    (rd rn : BitVec 5) (v : Int) (h_rd : rd ≠ 31#5) (h : isPageStep v = true) :
+    Arm64StepSpec stepi_arm64_ext zones 1 (regBit rd.toNat) 0
+      (fun s => r .PC s = addr ∧ fetch_inst addr s = some (encodeAddPage rd rn v))
+      (fun s s' => r .PC s' = addr + 4#64 ∧
+        r (.GPR rd) s' = r (.GPR rn) s + BitVec.ofInt 64 v) :=
+  Arm64StepSpec.of_single fun s herr ⟨hpc, hf⟩ => by
+    unfold encodeAddPage at hf
+    split at hf <;> rename_i hv
+    · have heq := stepi_ext_eq_stepi_of_decode herr hpc hf (decode_encodeSubImm64 rd rn _ 1#1)
+        ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
+      rw [heq, stepi_encodeSubImm64_sh1 s addr rd rn _ h_rd herr hpc hf, page_size v h]
+      refine ⟨arm64Frame_w_gpr_w_pc zones rd h_rd _ _ herr, ?_, ?_⟩
+      · rw [r_of_w_different (fun h => StateField.noConfusion h), r_of_w_same]
+      · rw [r_of_w_same, BitVec.sub_eq_add_neg, show v = -(v.natAbs : Int) by omega, BitVec.ofInt_neg, BitVec.ofInt_natCast, Int.natAbs_neg,
+          Int.natAbs_natCast]
+    · have heq := stepi_ext_eq_stepi_of_decode herr hpc hf (decode_encodeAddImm64 rd rn _ 1#1)
+        ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
+      rw [heq, stepi_encodeAddImm64_sh1 s addr rd rn _ h_rd herr hpc hf, page_size v h]
+      refine ⟨arm64Frame_w_gpr_w_pc zones rd h_rd _ _ herr, ?_, ?_⟩
+      · rw [r_of_w_different (fun h => StateField.noConfusion h), r_of_w_same]
+      · rw [r_of_w_same, show v = (v.natAbs : Int) by omega, BitVec.ofInt_natCast, Int.natAbs_natCast]
 
 theorem stepSpec_addImm32 (zones : ZoneMap) (addr : BitVec 64)
     (rd rn : BitVec 5) (imm12 : BitVec 12) (h_rd : rd ≠ 31#5) :

@@ -165,6 +165,8 @@ instance (c : BitVec 5) (t : UInt32) (n : Bool) [h : Near C N n t] : Em C T N a 
   cases n
   · exact inferInstanceAs (Em C T N a (emitBToTarget (b.emitArm64Word _) t))
   · exact .fix _ ⟨h.lt, .inr (.inl ⟨by decide, h.ok rfl⟩)⟩
+instance (c : BitVec 5) (t : UInt32) [h : Near C N true t] : Em C T N a (emitCbz32ToTarget b c t) :=
+  .fix _ ⟨h.lt, .inr (.inl ⟨by decide, h.ok rfl⟩)⟩
 instance (c : BitVec 5) (t : UInt32) (n : Bool) [h : Near C N n t] : Em C T N a (emitCbnzToTarget b c t n) := by
   haveI := h.toJmp
   cases n
@@ -192,6 +194,7 @@ instance (ws : List (BitVec 32)) : Em C T N a (b.emitArm64Words ws) := by
   | cons w ws ih => exact ih
 
 instance (rd : BitVec 5) (u : UInt64) : Em C T N a (emitMovImm64ToBuf b rd u) := by unfold emitMovImm64ToBuf; em
+instance (rd rn : BitVec 5) (u : Int32) : Em C T N a (emitAddFarToBuf b rd rn u) := by unfold emitAddFarToBuf; em
 instance (rd rn : BitVec 5) (u : Int32) : Em C T N a (emitAddImm64DeltaToBuf b rd rn u) := by unfold emitAddImm64DeltaToBuf; em
 instance (v : Version) (o : AluOp) (d : Reg) (i : Int32) (x y : UInt32) [Cnd C N x] [Cnd C N y] : Em C T N a (emitAlu64ImmToBuf b v o d i x y) := by unfold emitAlu64ImmToBuf; em
 instance (o : AluOp) (d r : Reg) (x y : UInt32) [Cnd C N x] [Cnd C N y] : Em C T N a (emitAlu64RegToBuf b o d r x y) := by unfold emitAlu64RegToBuf; em
@@ -207,6 +210,7 @@ instance (r : BitVec 5) (w : MemWidth) (d : BitVec 5) (n : Nat) : Em C T N a (em
 instance (r : BitVec 5) (w : MemWidth) (n : Nat) (i : Int32) : Em C T N a (emitFastWinStoreImmToBuf b r w n i) := by unfold emitFastWinStoreImmToBuf; em
 instance (c : BitVec 4) (x y : UInt8) : Em C T N a (emitCuDeltaToBuf b c x y) := by unfold emitCuDeltaToBuf; em
 instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Em C T N a (emitArm64InitRegionSlot b t g i c r) := by unfold emitArm64InitRegionSlot; em
+instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Em C T N a (emitRegionSlotWithLimit b t g i c r) := by unfold emitRegionSlotWithLimit; em
 instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Em C T N a (emitArm64InitRegionTables b v c x y r) := by unfold emitArm64InitRegionTables; em
 instance (v : Version) (c : AgaveConfig) : Em C T N a (emitCallFrameToBuf b v c) := by unfold emitCallFrameToBuf; em
 instance (c : AgaveConfig) (t : UInt32) [Cnd C N t] : Em C T N a (emitCallDepthCheckToBuf b c t) := by unfold emitCallDepthCheckToBuf; em

@@ -795,6 +795,7 @@ import Trjitt.Backend.Arm64SkewRunWitness
 import Trjitt.Backend.X64SkewReadRun
 import Trjitt.Backend.X64SkewReadSlot
 import Trjitt.Backend.Arm64SkewReadPair
+import Trjitt.Backend.SkewReadEntry
 import Trjitt.Backend.SkewImageWitness
 import Trjitt.Backend.X64FundedMulti3
 import Trjitt.Backend.X64FundedSharedStub

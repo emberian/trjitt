@@ -597,7 +597,9 @@ theorem alu64Reg_hiForm (b : CodeBuf) {op : AluOp} (hhi : isHiMul op = true) (d 
     | exact absurd hhi (by decide)
     | simp only [emitX64Alu64Reg, fin10_not_ge10 d, ↓reduceIte, hostRegOf_fin10, h3]
 
-/-- **A high multiply by a register**, `r0..r10`. -/
+/-- Compose the register loads and a supplied sequence with the guest step. The
+    caller proves that the sequence computes the same value the guest writes. This
+    composition is independent of the particular high-product operation. -/
 theorem hiMul_slot (a : X64Arch) (base : Addr) {b b2 cb : CodeBuf} {offs : Array UInt32}
     {ptid : UInt32} {n : Int} {next : Nat} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {d : Fin 10} {src : Sbpf.Reg} {v : UInt64}

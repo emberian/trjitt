@@ -738,9 +738,10 @@ theorem sim_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : A
     quietFrame hf (mask_dst02f_hot d), rfl, rfl, ?_⟩
   exact vmState_getReg_setReg_ne _ d.val.toUInt8 10 _ (fun h => fin10_ne10 d (by rw [← h]; rfl))
 
-/-- **64-bit `div`/`mod` by a register holding zero**: `test s, s; je zero` reaches the first
-    byte of the divide-by-zero stub in two steps with every register as before, and the guest
-    halts with `FAULT_DIV_BY_ZERO`. -/
+/-- For 64-bit unsigned register division or remainder by zero, `TrapStep` pairs
+    the guest fault with a positive-length run to the stub. It relates guest registers
+    and meter and preserves the frame outside `hotMask`. See `udiv64_head` for the
+    instruction-level result. -/
 theorem trap_alu64Reg_udiv (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : Array UInt32}
     {ptid : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {ms : X64Arch.MachineState} {aop : AluOp} {d s : Fin 10} {zero ovf : UInt32} {w1 : Bool}
@@ -1186,9 +1187,9 @@ theorem alu64ImmToBuf_zero (ver : Version) (b : CodeBuf) {aop : AluOp}
   rcases hdm with rfl | rfl <;>
     simp [emitX64Alu64ImmToBuf, emitX64Alu64Imm, reloadWindows, hdm', hz]
 
-/-- **64-bit `div`/`mod` by an immediate whose divisor is zero, at the bytes `emitX64Op`
-    emits for it**: one jump to the first byte of the divide-by-zero stub with every register
-    as before, and the guest halts with `FAULT_DIV_BY_ZERO`. -/
+/-- For 64-bit unsigned immediate division or remainder by zero, the guest faults
+    and the host reaches the stub. `TrapStep` leaves the positive step count and the
+    scratch registers inside its write mask unspecified. -/
 theorem trap_emitX64Op_alu64Imm_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}

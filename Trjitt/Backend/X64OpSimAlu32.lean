@@ -2180,8 +2180,8 @@ theorem alu32ImmToBuf_zero (ver : Version) (b : CodeBuf) {aop : AluOp} (ht : ¬ 
     | exact absurd trivial ht
     | simp [emitX64Alu32ImmToBuf, emitX64Alu32Imm, reloadWindows, hdm', h0]
 
-/-- **64-bit `sdiv`/`smod` by the immediate zero, at the bytes `emitX64Op` emits**: one jump
-    to the divide-by-zero stub, and the guest halts with `FAULT_DIV_BY_ZERO`. -/
+/-- For signed 64-bit immediate division or remainder by zero, the guest records
+    `FAULT_DIV_BY_ZERO`. The host reaches the stub in a positive number of steps. -/
 theorem trap_emitX64Op_alu64Imm_szero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}
@@ -2212,9 +2212,8 @@ theorem trap_emitX64Op_alu64Imm_szero (a : X64Arch) (base : Addr) {b cb : CodeBu
   rw [sext32_zero, divFaultKind64_zero] at hguest
   exact trap_jmpStub a base hguest hrel hw wf ext htid hbound hsize hj hat
 
-/-- **32-bit `div`/`mod`/`sdiv`/`smod` by the immediate zero, at the bytes `emitX64Op`
-    emits**: one jump to the divide-by-zero stub, and the guest halts with
-    `FAULT_DIV_BY_ZERO`. -/
+/-- For 32-bit immediate division or remainder by zero, signed or unsigned, the
+    guest records `FAULT_DIV_BY_ZERO`. The host reaches the stub in a positive number of steps. -/
 theorem trap_emitX64Op_alu32Imm_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     {offs : Array UInt32} {ptid : UInt32} {tk : EmitTasks} {plan : MachPlan} {paid : Int} {cuB : Nat}
     {w0 w1 slow : Bool} {redirect : Option (UInt32 × Bool)} {n : Int} {ir : PackedIrProg}

@@ -3,8 +3,9 @@ import Trjitt.Backend.X64CondBranch
 /-!
 # Conditional branch slots and the fused latch of the x86-64 backend
 
-`jcc_emitX64Op` is the slot simulation of every conditional branch: both widths, immediate and
-register operands, operands in `r0..r10`, with and without a redirect, and any refund.
+`jcc_emitX64Op` handles a conditional branch without redirection and
+`jcc_emitX64Op_redirect` handles the redirected case. Both retain the outstanding
+debit on either edge. The separate host lemma `cond_host` takes a refund parameter.
 
 `fused_emitX64Op` is the simulation of `fusedCmpBranch`, for every ALU op an operand-well-formed
 program can put in one. A writing op runs its ALU half (`AluSlot` or `DivSlot`), and then the

@@ -191,8 +191,9 @@ theorem sim_alu64Imm_shift (a : X64Arch) (base : Addr) {b cb : CodeBuf} {offs : 
       (fun s htf hb => step_shift64imm a.profile s sop (hostReg d) _ htf hb)
       (fun s hrel' => by rw [hrel'.2.2 d, hbv]) hem)
 
-/-- **An immediate shift whose masked count is zero** emits nothing: the guest register keeps
-    its value and the host takes no step. -/
+/-- A masked count of zero gives a `SlotStep` at the original host offset. The
+    proof uses the unchanged machine and zero native steps. The interface hides the
+    count and makes no assertion about emitted bytes. -/
 theorem sim_alu64Imm_shift_zero (a : X64Arch) (base : Addr) {b cb : CodeBuf}
     {offs : Array UInt32} {tid : UInt32} {n : Int} {ir : PackedIrProg} {sys : SyscallHandler}
     {st : PackedIrState} {ms : X64Arch.MachineState} {aop : AluOp} {sop : X64ShiftOp}
@@ -837,8 +838,9 @@ theorem sliceOp_nop {ir : PackedIrProg} {env : SliceEnv} {pc cuCur : Nat} {tk : 
   simp only [ge_iff_le, Nat.not_le.mpr hlt, ↓reduceIte, hop]
   rfl
 
-/-- **`nop c`** emits nothing. The guest consumes `max 1 c` units in one step, which a block
-    holding that many units of debit has funded; the host takes no step. -/
+/-- A funded `nop c` consumes `max 1 c` guest units and gives a `SpanStep` at the
+    same host offset. Its proof chooses zero host steps. For the buffer equality see
+    `emitX64Op_nop`. -/
 theorem sim_nop (a : X64Arch) (base : Addr) {img : ByteArray} {off : Nat} {n : Int}
     {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState}
     {ms : X64Arch.MachineState} {c : UInt8}

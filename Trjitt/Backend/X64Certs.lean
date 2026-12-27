@@ -166,8 +166,9 @@ variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {c
   {tid : UInt32} {L : X64Site} {top : Nat} {st : PackedIrState} {ms : X64Arch.MachineState}
   {ir : PackedIrProg} {n : Int} {HL : HostLayout}
 
-/-- **A slot with a vector register, on the host.** The registers are kept but `rax` and the one written, the vector registers but
-    the one a copy goes to, and that copy is good. -/
+/-- A mirror slot advances the guest, keeps the boundary and memory invariant and
+    preserves `rdx` and `rcx`. For each vector register outside the copy destination
+    the low 64 bits agree. Any produced copy satisfies its certificate. -/
 theorem mirror_host {s : EmitState} (hop : MirrorOp fast F xmm cs st.vm.pc (ir.getSlot st.vm.pc))
     (hg : ir.cfg.enableStackFrameGaps = false) (hbias : s.targets.frameBias = L.bias)
     (hb : L.bias ≤ 3968) (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)

@@ -201,7 +201,8 @@ theorem exit_emits (hcalls : plan.hasInternalCalls = true) :
 
 end Arms
 
-/-- The window registers are reloaded; nothing `Between` relates moves. -/
+/-- The reload sequence preserves `Between` at the advanced offset and satisfies
+    the stated write bound. The postcondition leaves the reloaded window values implicit. -/
 theorem Between.reload {prof : Profile} {a : X64Abi} {img : ByteArray} {ver : Version}
     {cfg : AgaveConfig} {vmE : VmState} {bias : Nat} {ret : Nat → Addr → Prop}
     {thunk : CallKind → Addr → Prop} {k : Nat} {n : Int} {st : PackedIrState} {s : State}

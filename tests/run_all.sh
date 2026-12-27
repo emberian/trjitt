@@ -246,6 +246,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenLifecycle
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ClmmBytecodeCert
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l X64FundedUdiv128   # no argument: the divisions of raydium_cpmm.so and jupiter_v6.so
+only "$oleans" "$nooleans" l KindForwardSelection
 only "$oleans" "$nooleans" l MultiTargetCompiler
 only "$oleans" "$nooleans" add X64WriteRows "" "${LEANC[@]}" tests/X64WriteRows.lean
 rv64='command -v "${QEMU_RISCV64:-qemu-riscv64-static}" > /dev/null && command -v "${CLANG:-clang-19}" > /dev/null && command -v ld.lld > /dev/null'

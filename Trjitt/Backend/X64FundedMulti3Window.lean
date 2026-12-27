@@ -82,7 +82,7 @@ private theorem shape_range (q : Shape) :
     (q.first.toInt + 8 ≤ q.second.toInt ∨ q.second.toInt + 8 ≤ q.first.toInt) ∧
     (q = .spill → q.second.toInt ≤ -16) := by
   cases q with
-  | regs b => cases b <;> decide
+  | regs b w => cases b <;> cases w <;> decide
   | ptr b t => cases b <;> cases t <;> decide
   | spill => decide
 

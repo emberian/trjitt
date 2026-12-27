@@ -84,7 +84,7 @@ private theorem reload {cfg : AgaveConfig} {r : Regs} {m out : GuestMem} {a x : 
 def words (q : Shape) (r : Regs) (i j k u : Nat) : Words :=
   let out := [(u, (route q r).lo.val r), (u+8, (route q r).hi.val r)]
   (i,argAH q r) :: (j,r.r1) :: match q with
-    | .regs _ => []
+    | .regs .. => []
     | .ptr .. => out
     | .spill => (k, if carryL r.r2 r.r4 then 1 else 0) :: out
 
@@ -123,7 +123,7 @@ theorem words_ok {cfg : AgaveConfig} {m : GuestMem} {r : Regs} {q : Shape} {i j 
     (hk : k + 8 ≤ m.stack.data.size) :
     MemoryOK cfg r (route q r).events m (applyWords m (words q r i j k u)) := by
   cases q with
-  | regs z =>
+  | regs z w =>
     refine save hg hv hw a (by omega)
       (save hg (by simp only [put_addr,hv]) (by simp only [put_writable,hw]) b (by rw [put_size]; omega) ?_)
     refine reload hg (by simp only [put_addr,hv]) a (by simp only [put_size]; omega) ?_

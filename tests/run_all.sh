@@ -169,6 +169,7 @@ c pubkey_deopt ""
 c region_mem ""
 c window_cow_alias ""
 only "$x86" "x86-64 only" c x64_xmm_cow ""
+only "$x86" "x86-64 only" c multi3_regs "-ftrivial-auto-var-init=zero"
 only "$corpus" "$nocorpus" c zero_stall_tiering ""
 tokens='have_files corpus/mainnet/{spl_token,spl_token_2022}.so'
 only "$tokens" "needs both SPL Token programs in corpus/mainnet" c slot_spec_conformance ""

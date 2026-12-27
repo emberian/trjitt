@@ -211,7 +211,7 @@ theorem path_words (q : Shape) (r : Regs) :
   have hl := highLate (argA q r) (argAH q r) (argB q r) (argBH q r)
   have hs := (UInt64.add_comm _ _).trans hl
   cases q with
-  | regs b => exact ⟨rfl, he⟩
+  | regs b w => exact ⟨rfl, he⟩
   | ptr b t =>
     cases t
     · exact ⟨rfl, he⟩
@@ -271,7 +271,7 @@ private theorem both (x y : UInt64) : decide (y + x < y) = decide (x + y < x) :=
 
 private theorem tests_ok (q : Shape) (r : Regs) : Tests r (route q r).events := by
   cases q with
-  | regs b => exact ⟨rfl, rfl, trivial⟩
+  | regs b w => exact ⟨rfl, rfl, trivial⟩
   | ptr b t => exact ⟨rfl, rfl, trivial⟩
   | spill =>
     have hx := both (Multi3.hi32 r.r4 * Multi3.lo32 r.r2) (Multi3.lo32 r.r4 * Multi3.hi32 r.r2)
@@ -458,10 +458,14 @@ private def combine (p : Profile) (q : Shape) : Code p :=
   regsCode [iAlu64rr p .add (by decide) rdx r10] (by intro; exact ⟨trivial,trivial⟩)
 
 private def restore (p : Profile) : Shape → Code p
-  | .regs _ => regsCode [
+  | .regs _ false => regsCode [
       iMov64rr p rbx rax, iMov64rr p rdi rdx, iMov64rr p rsi rcx,
       iMov64rr p r8 r9, iMov64rr p r9 r10, iMov64rr p r10 rdx]
       (by intro; exact ⟨trivial,trivial,trivial,trivial,trivial,trivial,trivial⟩)
+  | .regs _ true => regsCode [
+      iMov64rr p rbx rax, iMov64rr p rdi rsi, iShift64imm p .shr rdi 32, iMov64rr p rsi rdx,
+      iMov64rr p r8 r9, iMov64rr p r9 r10, iMov64rr p r10 rdx]
+      (by intro; exact ⟨trivial,trivial,trivial,trivial,trivial,trivial,trivial,trivial⟩)
   | .ptr _ t => regsCode [
       iMov64rr p (if t = .swap then r10 else rbx) rdx,
       iMov64rr p rcx rdi, iMov64rr p rdi r8, iMov64rr p r8 rcx]
@@ -635,11 +639,12 @@ private theorem to_mid (p : Profile) (q : Shape) (g : Gprs) (r : Regs) :
         { w with r15 := w.r15 + v, rcx := v } := by rw [BitVec.zero_add]
     cases z with
     | ptr _ _ => rfl
-    | regs _ | spill => exact eq (wideDone q g r) (dFlag (argA q r) (argB q r))
+    | regs _ _ | spill => exact eq (wideDone q g r) (dFlag (argA q r) (argB q r))
   rw [h2]
   cases q with
   | ptr b t => cases t <;> rfl
-  | regs _ | spill => rfl
+  | regs _ w => cases w <;> rfl
+  | spill => rfl
 
 def result (q : Shape) (g : Gprs) (r : Regs) : Gprs :=
   let a := argA q r
@@ -685,6 +690,9 @@ private theorem rawHigh (a b : UInt64) :
   have h := highLate a 0 b 0
   rwa [UInt64.zero_mul, UInt64.mul_zero, UInt64.add_zero, UInt64.add_zero] at h
 
+private theorem set_rdi {A B : Gprs} (x : BitVec 64) (h : A = { B with rdi := x }) (e : x = B.rdi) : A = B := by
+  subst e; exact h
+
 private theorem restored (p : Profile) (q : Shape) (g : Gprs) (r : Regs) :
     (restore p q).run (complete q g r) = result q g r := by
   unfold result debit
@@ -696,7 +704,10 @@ private theorem restored (p : Profile) (q : Shape) (g : Gprs) (r : Regs) :
   dsimp only
   rw [← hw.1, ← hw.2, ← hi]
   cases q with
-  | regs b => rfl
+  | regs b w =>
+    cases w
+    · rfl
+    · exact set_rdi (r.r1.toBitVec >>> 32) rfl (hiZ_eq r.r1)
   | ptr b t => cases t <;> rfl
   | spill => rfl
 
@@ -847,7 +858,7 @@ end Block
 def stores (p : Profile) (q : Shape) (bias disp : Int32) : Block p :=
   let out := Block.put (bias + disp) rax (.put (bias + disp + 8) rdx (.done : Block p))
   let last := match q with
-    | .regs _ => Block.done
+    | .regs .. => Block.done
     | .ptr .. => out
     | .spill => Block.put (bias + 4088) rcx out
   .put (bias + Int32.ofInt (4096 + q.first.toInt)) (if q.byReg then rsi else r8)
@@ -861,7 +872,7 @@ def log (q : Shape) (bias disp : Int32) (g : Gprs) (r : Regs) : List Write :=
   (dst (bias + Int32.ofInt (4096 + q.first.toInt)), (argAH q r).toBitVec) ::
     (dst (bias + Int32.ofInt (4096 + q.second.toInt)), r.r1.toBitVec) ::
     match q with
-    | .regs _ => []
+    | .regs .. => []
     | .ptr .. => out
     | .spill => (dst (bias+4088), flag (carryL r.r2 r.r4)) :: out
 
@@ -935,6 +946,7 @@ theorem bodyBytes_eq (p : Profile) (q : Shape) (bias disp : Int32) :
     bodyBytes q bias disp = (stores p q bias disp).bytes := by
   cases q
   case' ptr b t => cases t
+  case' regs b w => cases w
   all_goals dsimp only [bodyBytes, stores, Block.bytes, kernel, alignArgs, crosses, wide, combine,
     restore, cmpAdd, crossAdd, lowPay, Code.thenDo, regsCode, RegInsn.bytes, Shape.byReg, Bool.false_eq_true,
     ↓reduceIte, iMov64rr, iMov32rr, iMov32ri, iAlu64rr, iAlu64ri, iImul64rr, iShift64imm, iMul64,

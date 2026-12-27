@@ -109,26 +109,27 @@ inductive Tail where
   deriving Repr, DecidableEq, Hashable
 
 inductive Shape where
-  | regs (bottom : Bool)
+  /-- `inR2`: newer platform tools return the high word in `r2`, older ones in `r1`. -/
+  | regs (bottom inR2 : Bool)
   | ptr (bottom : Bool) (tail : Tail)
   | spill
   deriving Repr, DecidableEq, Hashable
 
 def Shape.bound : Shape → Nat
-  | .regs _ => 43
+  | .regs .. => 43
   | .ptr .. => 44
   | .spill => 47
 
 def Shape.byReg : Shape → Bool
-  | .regs _ => true
+  | .regs .. => true
   | _ => false
 
 def Shape.first : Shape → Int16
-  | .regs b | .ptr b _ => if b then -4088 else -16
+  | .regs b _ | .ptr b _ => if b then -4088 else -16
   | .spill => -24
 
 def Shape.second : Shape → Int16
-  | .regs b | .ptr b _ => if b then -4096 else -8
+  | .regs b _ | .ptr b _ => if b then -4096 else -8
   | .spill => -16
 
 /-- Charges include exit. The direct caller pays a separate unit. -/
@@ -175,12 +176,13 @@ def path (q : Shape) (c d : Bool) : Path :=
   let out := [Event.load fp q.second ret, .store ret 0 low, .load fp q.first ah]
   let finish := Event.store ret 8 high
   let events := match q with
-    | .regs _ => spills ++ tests ++ [.load fp q.first ah, .load fp q.second a]
+    | .regs .. => spills ++ tests ++ [.load fp q.first ah, .load fp q.second a]
     | .ptr .. => spills ++ tests ++ out ++ [finish]
     | .spill => spills ++ [.store fp (-8) (.lit 1)] ++ tests ++
       (if d then [] else [.store fp (-8) (.lit 0)]) ++ out ++ [.load fp (-8) (bit d), finish]
   let result := match q with
-    | .regs _ => Result.mk low high (bit d) p outer high
+    | .regs _ false => Result.mk low high (bit d) p outer high
+    | .regs _ true => ⟨low, shr a, high, p, outer, high⟩
     | .ptr _ .swap => ⟨partialHi, ah, a, ret, p, high⟩
     | .ptr .. => ⟨high, ah, a, ret, p, outer⟩
     | .spill => ⟨high, ret, bit d, ah, p, outer⟩
@@ -197,7 +199,8 @@ def guess (v : Version) (text : ByteArray) (f : Nat) : Option Shape := do
   let op := text.get! (f * 8)
   if op != (if v.moveMemClasses then 0x9f else 0x7b) then return ← none
   let some (.stx .b8 10 src off) := raw v text f | none
-  if src == 2 && (off == -16 || off == -4088) then return .regs (off == -4088)
+  if src == 2 && (off == -16 || off == -4088) then
+    return .regs (off == -4088) (decide (raw v text (f+41) = some (.alu64Reg .mov 2 5)))
   if src != 3 then return ← none
   if off == -24 then return .spill
   if off != -16 && off != -4088 then return ← none
@@ -298,8 +301,10 @@ def bodyBytes (q : Shape) (bias disp : Int32) : List Byte :=
     mov64rr r10 r9 ++ mov64rr r9 r8 ++ mov64rr r8 rsi ++ mov64rr rsi rdi else []
   let out := mov64mr rbp (bias + disp) rax ++ mov64mr rbp (bias + disp + 8) rdx
   let finish := match q with
-    | .regs _ => mov64rr rbx rax ++ mov64rr rdi rdx ++ mov64rr rsi rcx ++
+    | .regs _ false => mov64rr rbx rax ++ mov64rr rdi rdx ++ mov64rr rsi rcx ++
         mov64rr r8 r9 ++ mov64rr r9 r10 ++ mov64rr r10 rdx
+    | .regs _ true => mov64rr rbx rax ++ mov64rr rdi rsi ++ shift64imm .shr rdi 32 ++
+        mov64rr rsi rdx ++ mov64rr r8 r9 ++ mov64rr r9 r10 ++ mov64rr r10 rdx
     | .ptr _ t => mov64rr (if t = .swap then r10 else rbx) rdx ++
         mov64rr rcx rdi ++ mov64rr rdi r8 ++ mov64rr r8 rcx ++ out
     | .spill => alu64rr .add r15 rcx ++ mov64rr rbx rdx ++ mov64rr rsi rcx ++

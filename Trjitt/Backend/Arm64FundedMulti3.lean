@@ -74,7 +74,8 @@ def kernel (bound : Nat) : List I :=
 def finish (q : Shape) (off : Nat) : List I :=
   let out := [str64I 13 20 (BitVec.ofNat 12 off), str64I 15 20 (BitVec.ofNat 12 (off+1))]
   match q with
-  | .regs _ => [movR 1 13, movR 2 15, movR 3 14, movR 4 5, movR 5 6, movR 6 15]
+  | .regs _ false => [movR 1 13, movR 2 15, movR 3 14, movR 4 5, movR 5 6, movR 6 15]
+  | .regs _ true => [movR 1 13, lsrI 2 3 32, movR 3 15, movR 4 5, movR 5 6, movR 6 15]
   | .ptr _ tail => out ++ [if tail = .swap then movR 6 15 else movR 1 15,
       movR 14 2, movR 2 4, movR 4 14]
   | .spill => [str64I 14 20 1023, addR 12 12 14, movR 1 15, movR 3 14] ++ out
@@ -109,7 +110,8 @@ def outcome (q : Shape) (off : Nat) (z : Sy) (r : Regs)
   let saved := put (put z.M (first q) ah) (second q) ret
   let output := fun m => put (put m off lo) (off+1) hi
   match q with
-  | .regs _ => ⟨lo,hi,d,p,outer,hi,cu,saved⟩
+  | .regs _ false => ⟨lo,hi,d,p,outer,hi,cu,saved⟩
+  | .regs _ true => ⟨lo,a >>> 32,hi,p,outer,hi,cu,saved⟩
   | .ptr _ .swap => ⟨partialHi,ah,a,ret,p,hi,cu,output saved⟩
   | .ptr .. => ⟨hi,ah,a,ret,p,outer,cu,output saved⟩
   | .spill => ⟨hi,ret,d,ah,p,outer,cu,output (put saved 1023 d)⟩
@@ -133,6 +135,7 @@ def model (q : Shape) (off : Nat) (z : Sy) (r : Regs) : View :=
 theorem body_pre (q : Shape) (off : Nat) (z : Sy) : pre (body q off) z := by
   cases q with
   | ptr b t => cases t <;> repeat' first | constructor | rfl
+  | regs b w => cases w <;> repeat' first | constructor | rfl
   | _ => repeat' first | constructor | rfl
 
 set_option maxHeartbeats 800000 in
@@ -140,12 +143,14 @@ theorem body_eval (q : Shape) (off : Nat) (z : Sy) (r : Regs) :
     view (exec (body q off) (pin z r)) = model q off z r := by
   cases q with
   | ptr b t => cases t <;> rfl
+  | regs b w => cases w <;> rfl
   | _ => rfl
 
 theorem body_keeps (q : Shape) (off : Nat) (z : Sy) :
     Same [1,2,3,4,5,6,12,13,14,15,16] z.G (exec (body q off) z).G := by
   cases q with
   | ptr b t => cases t <;> same
+  | regs b w => cases w <;> same
   | _ => same
 
 #trjitt_verify_axioms word_madd
@@ -220,11 +225,11 @@ theorem outcome_eq (q : Shape) (off : Nat) (z : Sy) (r : Regs) (ho : off ≤ 510
       (z.G 12 - BitVec.ofNat 64 (debit q (argA q r) (argB q r)))
       (flag (carryL (argA q r) (argB q r))) = result q off z r := by
   have a : first q < 4096 := by cases q with
-    | regs b => cases b <;> decide
+    | regs b w => cases b <;> cases w <;> decide
     | ptr b t => cases b <;> cases t <;> decide
     | spill => decide
   have b : second q < 4096 := by cases q with
-    | regs b => cases b <;> decide
+    | regs b w => cases b <;> cases w <;> decide
     | ptr b t => cases b <;> cases t <;> decide
     | spill => decide
   have raw := rawHigh (argA q r) (argB q r)
@@ -238,7 +243,13 @@ theorem outcome_eq (q : Shape) (off : Nat) (z : Sy) (r : Regs) (ho : off ≤ 510
   rw [f]
   cases q with
   | ptr _ t => cases t <;> rfl
-  | _ => rfl
+  | regs _ w =>
+    cases w
+    · rfl
+    · have e := (limbs r.r1).2
+      change (⟨_, r.r1.toBitVec >>> 32, _, _, _, _, _, _⟩ : View) = _
+      rw [e]; rfl
+  | spill => rfl
 
 theorem model_eq (q : Shape) (off : Nat) (z : Sy) (r : Regs) (ho : off ≤ 510) :
     model q off z r = result q off z r := by
@@ -305,7 +316,7 @@ theorem geometry (q : Shape) :
     (q = .spill → 8*second q ≤ 8176) ∧
     (8*first q : Int) = 8192 + q.first.toInt ∧ (8*second q : Int) = 8192 + q.second.toInt := by
   cases q with
-  | regs b => cases b <;> decide
+  | regs b w => cases b <;> cases w <;> decide
   | ptr b t => cases b <;> cases t <;> decide
   | spill => decide
 

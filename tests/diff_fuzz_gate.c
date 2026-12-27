@@ -2537,7 +2537,9 @@ static int run_same_page_mru_and_bad_guess_gate(void) {
 }
 
 /* The frames both wrapper programs may use: their greatest call depth, and all of the stack the host advertises. */
-enum { WRAPPER_DEPTH = 8 };
+#ifndef WRAPPER_DEPTH // div64_stub.c includes this file and goes to the depth limit
+#define WRAPPER_DEPTH 8
+#endif
 
 typedef struct {
     TrjittHostCtx   hctx;

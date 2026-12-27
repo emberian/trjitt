@@ -324,6 +324,7 @@ private theorem body_bound (q : Shape) (bias d : Int32) :
       else []).length ≤ 12 := by split <;> exact Nat.le_of_ble_eq_true rfl
   cases q
   case' ptr _ t => cases t
+  case' regs _ w => cases w
   all_goals
     unfold bodyBytes
     dsimp only

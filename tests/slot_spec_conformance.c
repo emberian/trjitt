@@ -19,10 +19,10 @@
  *      between two calls' initial inputs or a call changes it; everything else is frozen;
  *   3. `trjitt_host_specialize_for_slot` is called with call 0 as the template; the result must
  *      be certified for spl_token.so (Token-2022 may return the unspecialized program);
- *   4. the specialized program must reproduce exit code, compute units, r0, halt pc, input, stack
- *      and heap of the generic program on every call, and exit code, compute units, halt pc and
- *      input at the compute budgets of call 0 from 0 to used + 1 (all of them when the call uses
- *      at most 8192 units);
+ *   4. on every call and at selected budgets of call 0 from 0 to used + 1 (all of them when
+ *      used <= 8192), compare rc, exit code and remaining CU. Except on out-of-compute (OOC),
+ *      also require halt pc, input, stack and heap, plus r0 on success. The budget sweep
+ *      reports differences in the other fields separately;
  *   5. a control flips one frozen instruction-data byte and reports whether the two programs
  *      then agree (informational: such a context is outside the environment);
  *   6. `trjitt_host_specialize_resume` is called with the same template and mask, once with
@@ -676,8 +676,10 @@ static unsigned diff_outcomes(const Outcome *a, const Outcome *b, size_t input_l
     return d;
 }
 
-/* `r0` is part of the outcome only when the reference run exits successfully. */
-/* An image that runs out of units answers for the code and the meter: place, r0 and memory mean nothing then. */
+/* Test the slot and resume APIs' memory promise (input, stack and heap) before rollback.
+ * specializeProg_sound and specializeResume_sound use OutcomeObsEq (r0 on success).
+ * Native Reads excludes OOC pc, and image_x64_ends only gives memory on success.
+ * Non-OOC error memory is an ABI check here. OOC requires only rc, exit and CU. */
 static unsigned required_bits(const Outcome *ref, unsigned bits) {
     if (ref->exit_code == TRJITT_HOST_EXIT_OOC) return bits & (unsigned)(D_RC | D_EXIT | D_CU);
     return ref->exit_code == TRJITT_HOST_EXIT_OK ? bits : (bits & ~(unsigned)D_R0);
@@ -830,6 +832,62 @@ static const uint64_t SRC_BALANCES[N_CALLS] = {
 static const uint64_t DST_BALANCES[N_CALLS] = {
     500000ULL, 0ULL, 7ULL, 4242ULL, 18000000000000000ULL, 1ULL, 500000ULL, 123456789ULL
 };
+
+typedef struct BudgetStats {
+    int64_t tested, mismatched, fallback;
+    int64_t ooc, other_errors;
+    int64_t diagnostic_only, mixed;
+    int64_t ooc_pc, ooc_input, ooc_stack, ooc_heap, ooc_r0, other_error_r0;
+} BudgetStats;
+
+static void check_budget(BudgetStats *s, const char *name, int64_t budget,
+                         const Outcome *ref, const Outcome *got, size_t input_len) {
+    unsigned diff = diff_outcomes(ref, got, input_len);
+    unsigned required = diff & required_bits(ref, D_ALL);
+    unsigned diagnostic = diff & ~required;
+    s->tested++;
+    if (ref->exit_code == TRJITT_HOST_EXIT_OOC) {
+        s->ooc++;
+        s->ooc_pc    += (diagnostic & D_HALT) != 0;
+        s->ooc_input += (diagnostic & D_INPUT) != 0;
+        s->ooc_stack += (diagnostic & D_STACK) != 0;
+        s->ooc_heap  += (diagnostic & D_HEAP) != 0;
+        s->ooc_r0    += (diagnostic & D_R0) != 0;
+    } else if (ref->exit_code != TRJITT_HOST_EXIT_OK) {
+        s->other_errors++;
+        s->other_error_r0 += (diagnostic & D_R0) != 0;
+    }
+    if (!required) {
+        s->diagnostic_only += diagnostic != 0;
+        return;
+    }
+    s->mixed += diagnostic != 0;
+    if (++s->mismatched <= 5) {
+        fail("%s: budget %" PRId64 " differs (required 0x%02x, diagnostic 0x%02x)",
+             name, budget, required, diagnostic);
+        describe_diff("generic", ref, name, got, input_len);
+    } else {
+        g_failures++;
+    }
+}
+
+static void report_budgets(const BudgetStats *s, const ResumeVariant *r, int64_t last) {
+    printf("  budgets: %s: %" PRId64 " budgets in [0, %" PRId64 "], ",
+           r ? r->name : "specialized", s->tested, last);
+    if (r) {
+        printf("%" PRId64 " fallback (budget < skipped_steps = %" PRId64 "), %" PRId64 " %s, ",
+               s->fallback, r->skipped, s->tested - s->fallback, r->info.ok ? "resumed" : "unspecialized");
+    }
+    printf("%" PRId64 " mismatched (reference: %" PRId64 " OK, %" PRId64 " OOC, %" PRId64 " other errors)\n",
+           s->mismatched, s->tested - s->ooc - s->other_errors, s->ooc, s->other_errors);
+    if (s->diagnostic_only || s->mixed) {
+        printf("    diagnostic differences: %" PRId64 " budgets without a mismatch, %" PRId64 " with one"
+               " (OOC: halt pc=%" PRId64 " input=%" PRId64 " stack=%" PRId64 " heap=%" PRId64
+               " r0=%" PRId64 ", other errors: r0=%" PRId64 ")\n",
+               s->diagnostic_only, s->mixed, s->ooc_pc, s->ooc_input, s->ooc_stack, s->ooc_heap,
+               s->ooc_r0, s->other_error_r0);
+    }
+}
 
 /* Every budget of a short run; for a long one the ends, the end of the prefix and every 7th. */
 static int budget_selected(int64_t budget, int64_t used, int64_t prefix_steps) {
@@ -1232,9 +1290,7 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
 
     /* 6. Compute-unit boundaries on call 0. */
     {
-        int64_t tested = 0, mismatched = 0, stack_heap_only = 0;
-        int64_t r_resumed[N_RESUME] = {0}, r_fallback[N_RESUME] = {0}, r_mismatched[N_RESUME] = {0};
-        int64_t r_stack_heap_only[N_RESUME] = {0};
+        BudgetStats spec_stats = {0}, resume_stats[N_RESUME] = {0};
         for (int64_t budget = 0; budget <= used + 1; budget++) {
             int selected = budget_selected(budget, used, (int64_t)info.prefix_steps);
             for (int v = 0; v < N_RESUME; v++) {
@@ -1244,61 +1300,19 @@ static void run_envelope(const char *label, const char *elf_path, int token_2022
             if (!selected) continue;
             run_host(&fx, generic, inputs[0], budget, &tmp_a);
             run_host(&fx, specialized, inputs[0], budget, &tmp_b);
-            unsigned d = diff_outcomes(&tmp_a, &tmp_b, lay.len);
-            unsigned req = d & required_bits(&tmp_a, D_RC | D_EXIT | D_CU | D_R0 | D_HALT | D_INPUT);
-            tested++;
-            if (req != 0) {
-                if (mismatched < 5) {
-                    fail("budget %" PRId64 " differs (mask 0x%02x)", budget, req);
-                    describe_diff("generic", &tmp_a, "specialized", &tmp_b, lay.len);
-                } else {
-                    g_failures++;
-                }
-                mismatched++;
-            } else if ((d & (D_STACK | D_HEAP)) != 0) {
-                /* Counted only. After a run that failed or ended nobody reads its stack and heap, and both hosts drop what a failed
-                 * transaction wrote: Agave 4.5.1 stores its rollback accounts alone (solana-runtime, account_saver.rs), Firedancer the
-                 * nonce account and the payer as they were before (fd_runtime.c, `txn_out->err.txn_err`). */
-                stack_heap_only++;
-            }
+            check_budget(&spec_stats, "specialized", budget, &tmp_a, &tmp_b, lay.len);
             for (int v = 0; v < N_RESUME; v++) {
                 const ResumeVariant *r = &rv[v];
                 if (r->prog == NULL) continue;
-                if (run_resume(&fx, generic, r, inputs[0], budget, &tmp_b)) r_fallback[v]++;
-                else r_resumed[v]++;
-                d = diff_outcomes(&tmp_a, &tmp_b, lay.len);
-                req = d & required_bits(&tmp_a, D_RC | D_EXIT | D_CU | D_R0 | D_HALT | D_INPUT);
-                if (req != 0) {
-                    if (r_mismatched[v] < 5) {
-                        fail("%s: budget %" PRId64 " differs (mask 0x%02x)", r->name, budget, req);
-                        describe_diff("generic", &tmp_a, r->name, &tmp_b, lay.len);
-                    } else {
-                        g_failures++;
-                    }
-                    r_mismatched[v]++;
-                } else if ((d & (D_STACK | D_HEAP)) != 0) {
-                    r_stack_heap_only[v]++;
-                }
+                resume_stats[v].fallback += run_resume(&fx, generic, r, inputs[0], budget, &tmp_b);
+                check_budget(&resume_stats[v], r->name, budget, &tmp_a, &tmp_b, lay.len);
             }
         }
-        printf("  budgets: specialized: %" PRId64 " budgets in [0, %" PRId64 "], %" PRId64
-               " mismatched (exit code, CU, halt pc, input; r0 on success)\n",
-               tested, used + 1, mismatched);
-        if (stack_heap_only > 0) {
-            printf("  budgets: note: %" PRId64 " budget(s) agree on the above but leave different stack or heap bytes\n",
-                   stack_heap_only);
-        }
+        printf("  budgets: require rc, exit and CU, plus halt pc, input, stack and heap unless OOC,"
+               " and r0 on success\n");
+        report_budgets(&spec_stats, NULL, used + 1);
         for (int v = 0; v < N_RESUME; v++) {
-            if (rv[v].prog == NULL) continue;
-            printf("  budgets: %s: %" PRId64 " budgets in [0, %" PRId64 "]: %" PRId64
-                   " fallback (budget < skipped_steps = %" PRId64 ", generic program), %" PRId64
-                   " resumed, %" PRId64 " mismatched\n",
-                   rv[v].name, r_fallback[v] + r_resumed[v], used + 1, r_fallback[v], rv[v].skipped,
-                   r_resumed[v], r_mismatched[v]);
-            if (r_stack_heap_only[v] > 0) {
-                printf("  budgets: note: %s: %" PRId64 " budget(s) agree on the above but leave different"
-                       " stack or heap bytes\n", rv[v].name, r_stack_heap_only[v]);
-            }
+            if (rv[v].prog != NULL) report_budgets(&resume_stats[v], &rv[v], used + 1);
         }
     }
 

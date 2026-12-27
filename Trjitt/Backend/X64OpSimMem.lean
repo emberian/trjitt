@@ -1,3 +1,4 @@
+import Trjitt.Backend.X64Machine
 import Trjitt.Backend.X64StoreCallback
 import Trjitt.Backend.X64OpSimTrap
 import Trjitt.Backend.X64LazyWidthSteps
@@ -62,16 +63,19 @@ theorem step_loadW (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (w : MemWidth) 
     hb.tf_false, hb.ac_eq.trans hac, by rw [hf], hb.pkru_eq, by rw [hb.thread_eq]; exact hss⟩
 
 /-- `MOV [base + disp], r8`. -/
-theorem step_mov8mr (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg) (disp : Int32)
-    (src : X64Reg) (sp : HostSpan) (off : Nat) (hc : BytesAt prof.feat s r (mov8mr base disp src))
+private theorem step_mov8mr_of_decode {bs : List Byte} (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg) (disp : Int32)
+    (src : X64Reg) (sp : HostSpan) (off : Nat) (hc : BytesAt prof.feat s r bs)
     (hperm : X86SpanPerm prof.feat s sp .write) (hin : off + 1 ≤ sp.len)
-    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off) :
-    ExecSteps prof 1 s (fun s' => Is pk df s' ⟨r.add (mov8mr base disp src).length, g,
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
+    (hdec : ∀ f, FetchMatches f bs → Decode.decode prof.feat f = .ok ⟨.mov, 8,
+      [.mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 8⟩,
+       .reg ⟨8, src.val, false⟩], bs.length, none, false, none, false, 0⟩) :
+    ExecSteps prof 1 s (fun s' => Is pk df s' ⟨r.add bs.length, g,
       writeBytes mem (Addr.add sp.base off) (toBytesLE ((g.get src).setWidth 8) 1), vec, cf, zf⟩) := by
   obtain ⟨hrip, hg, hmem, hvec, hcf, hzf, htf, hac, hdf, hpk, hss⟩ := h
   dsimp only at hrip hg hmem hvec hcf hzf
   subst hrip hg hmem hvec hcf hzf hdf hpk
-  refine ExecSteps.one_of_bytesAt htf hc (fun f => decode_mov8mr prof.feat f base disp src) ?_
+  refine ExecSteps.one_of_bytesAt htf hc hdec ?_
   have hsext := decode_sext32_64_toNat disp.toUInt32
   have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
   dsimp only [exec, Sem.mov, readOp, writeOp, memRef, effOffset, Prog.write]
@@ -83,6 +87,49 @@ theorem step_mov8mr (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg
       X64Lazy.x86_checkAccess_rip_rf_w prof.feat s sp .write _ off 1 _ false hac hperm hin]
   trjitt_x86_req
   exact ⟨_, rfl, ⟨rfl, rfl, by simp [State.withMem], rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+
+theorem step_mov8mr (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg) (disp : Int32)
+    (src : X64Reg) (sp : HostSpan) (off : Nat) (hc : BytesAt prof.feat s r (mov8mr base disp src))
+    (hperm : X86SpanPerm prof.feat s sp .write) (hin : off + 1 ≤ sp.len)
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off) :
+    ExecSteps prof 1 s (fun s' => Is pk df s' ⟨r.add (mov8mr base disp src).length, g,
+      writeBytes mem (Addr.add sp.base off) (toBytesLE ((g.get src).setWidth 8) 1), vec, cf, zf⟩) := by
+  exact step_mov8mr_of_decode h base disp src sp off hc hperm hin hea
+    (fun f => decode_mov8mr prof.feat f base disp src)
+
+theorem step_mov8mrCompact (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg) (disp : Int32)
+    (src : X64Reg) (sp : HostSpan) (off : Nat) (hc : BytesAt prof.feat s r (mov8mrCompact base disp src))
+    (hperm : X86SpanPerm prof.feat s sp .write) (hin : off + 1 ≤ sp.len)
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off) :
+    ExecSteps prof 1 s (fun s' => Is pk df s' ⟨r.add (mov8mrCompact base disp src).length, g,
+      writeBytes mem (Addr.add sp.base off) (toBytesLE ((g.get src).setWidth 8) 1), vec, cf, zf⟩) := by
+  exact step_mov8mr_of_decode h base disp src sp off hc hperm hin hea
+    (fun f => decode_mov8mrCompact prof.feat f base disp src)
+
+theorem step_mov8mrCompact_nonvacuous :
+    ∃ s : State, Is s.cpu.pkru s.cpu.rflags.df s
+        ⟨s.cpu.rip, s.cpu.gpr, s.proc.mm.mem, s.cpu.vec, s.cpu.rflags.cf, s.cpu.rflags.zf⟩ ∧
+      BytesAt X64Machine.zellicBaseProfile.feat s s.cpu.rip (mov8mrCompact rdi 0 rbx) ∧
+      X86SpanPerm X64Machine.zellicBaseProfile.feat s ⟨s.cpu.gpr.get rdi, 1⟩ .write := by
+  refine ⟨X64Machine.loadImage (emitMov8mr {} rdi 0 rbx).bytes .empty .empty, Is.of_state rfl rfl rfl, ?_, ?_⟩
+  · unfold BytesAt
+    decide +kernel
+  · unfold X86SpanPerm
+    decide +kernel
+
+theorem step_movzx8_64_nonvacuous :
+    ∃ s : State, s.cpu.rflags.tf = false ∧
+      BytesAt X64Machine.zellicBaseProfile.feat s s.cpu.rip (movzx8_64 rbx rbx) := by
+  refine ⟨X64Machine.loadImage (emitMovzx8_64 {} rbx rbx).bytes .empty .empty, rfl, ?_⟩
+  unfold BytesAt
+  decide +kernel
+
+theorem step_movzx16_64_nonvacuous :
+    ∃ s : State, s.cpu.rflags.tf = false ∧
+      BytesAt X64Machine.zellicBaseProfile.feat s s.cpu.rip (movzx16_64 rbx rbx) := by
+  refine ⟨X64Machine.loadImage (emitMovzx16_64 {} rbx rbx).bytes .empty .empty, rfl, ?_⟩
+  unfold BytesAt
+  decide +kernel
 
 /-- `MOV [base + disp], r16`. -/
 theorem step_mov16mr (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg) (disp : Int32)
@@ -130,6 +177,42 @@ theorem step_mov32mi (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Re
   trjitt_x86_req
   exact ⟨_, rfl, ⟨rfl, rfl, by simp [State.withMem], rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
 
+theorem step_mov64mi (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (base : X64Reg) (disp : Int32)
+    (imm : Int32) (sp : HostSpan) (off : Nat) (hc : BytesAt prof.feat s r (mov64mi base disp imm))
+    (hperm : X86SpanPerm prof.feat s sp .write) (hin : off + 8 ≤ sp.len)
+    (hea : g.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off) :
+    ExecSteps prof 1 s (fun s' => Is pk df s' ⟨r.add (mov64mi base disp imm).length, g,
+      writeBytes mem (Addr.add sp.base off) (toBytesLE (sext32To64 imm).toBitVec 8), vec, cf, zf⟩) := by
+  obtain ⟨hrip, hg, hmem, hvec, hcf, hzf, htf, hac, hdf, hpk, hss⟩ := h
+  dsimp only at hrip hg hmem hvec hcf hzf
+  subst hrip hg hmem hvec hcf hzf hdf hpk
+  refine ExecSteps.one_of_bytesAt htf hc (fun f => X64Lazy.decode_mov64mi prof.feat f base disp imm) ?_
+  have hsext := decode_sext32_64_toNat disp.toUInt32
+  have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
+  dsimp only [exec, Sem.mov, readOp, writeOp, memRef, effOffset, Prog.write]
+  trjitt_x86_req
+  have haddr : s.cpu.gpr.get base + 0 * BitVec.ofNat 64 1 +
+      BitVec.ofNat 64 (Decode.sext 32 64 disp.toUInt32.toNat) = Addr.add sp.base off := by
+    simpa [hsext, heq] using hea
+  rw [haddr, show (64 / 8 : Nat) = 8 by decide,
+      X64Lazy.x86_checkAccess_rip_rf_w prof.feat s sp .write _ off 8 _ false hac hperm hin]
+  trjitt_x86_req
+  have hu := decode_sext32_64_toNat imm.toUInt32
+  have he : imm.toUInt32.toBitVec = imm.toBitVec := rfl
+  rw [sext32To64_toBitVec]
+  exact ⟨_, rfl, ⟨rfl, rfl, by simp [State.withMem, hu, he, setWidth_64_self], rfl, rfl, rfl, htf, hac, rfl, rfl, hss⟩⟩
+
+theorem step_mov64mi_nonvacuous :
+    ∃ s : State, Is s.cpu.pkru s.cpu.rflags.df s
+        ⟨s.cpu.rip, s.cpu.gpr, s.proc.mm.mem, s.cpu.vec, s.cpu.rflags.cf, s.cpu.rflags.zf⟩ ∧
+      BytesAt X64Machine.zellicBaseProfile.feat s s.cpu.rip (mov64mi rdi 0 (-1)) ∧
+      X86SpanPerm X64Machine.zellicBaseProfile.feat s ⟨s.cpu.gpr.get rdi, 8⟩ .write := by
+  refine ⟨X64Machine.loadImage (emitMov64mi {} rdi 0 (-1)).bytes .empty .empty, Is.of_state rfl rfl rfl, ?_, ?_⟩
+  · unfold BytesAt
+    decide +kernel
+  · unfold X86SpanPerm
+    decide +kernel
+
 /-- A `w`-byte store of the low bytes of `src`. -/
 theorem step_storeW (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (w : MemWidth) (base : X64Reg)
     (disp : Int32) (src : X64Reg) (sp : HostSpan) (off : Nat)
@@ -143,7 +226,7 @@ theorem step_storeW (h : Is pk df s ⟨r, g, mem, vec, cf, zf⟩) (w : MemWidth)
   have hc0 : BytesAt prof.feat s (Addr.add r 0) (memStoreWidth w base disp src) := by
     rw [addr_add_zero]; exact hc
   cases w
-  · exact step_mov8mr h base disp src sp off hc hperm hin hea
+  · exact step_mov8mrCompact h base disp src sp off hc hperm hin hea
   · exact step_mov16mr h base disp src sp off hc hperm hin hea
   · refine (X64StoreFault.K.mov32mr h0 base disp src _ sp off hc0 hperm hin hea (Nat.zero_add _)).mono
       fun s' hs => hs
@@ -851,6 +934,35 @@ theorem slot_store32mi {m' : GuestMem} {sp : HostSpan} {base : X64Reg}
   exact slot_stored (w := .b4) hI hrel hlen hat S (Keep.refl _ _)
     (fun r hr => Or.inl (List.mem_singleton.mp hr)) hrun ht guest
 
+theorem slot_store64mi {m' : GuestMem} {sp : HostSpan} {base : X64Reg}
+    {disp : Int32} {o : Nat} {imm : Int32}
+    (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1) (hrel : X64Boundary ms.1 st (n + 1))
+    (hw : CodeBufFixupsWf b) (wf : X64RelaxFixupsWf cb)
+    (hlen : (finalizeX64CodeBuf cb offs tid).1.size ≤ env.code.len)
+    (ext : X64Ext (emitMov64mi b base disp imm) cb)
+    (hat : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
+      (x64RemapOff cb offs b.bytes.size) ms.1)
+    (S : StoreSite ver a.profile.feat env HL st.vm.mem m' sp o .b8 (sext32To64 imm) ms.1)
+    (hea : ms.1.cpu.gpr.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base o)
+    (guest : stepPackedIr ir sys st = .cont (storedTo st m')) :
+    SlotStep a (MemEff ver cfg a.profile.feat env HL L top [rax]) env.code.base
+      (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
+      (x64RemapOff cb offs (emitMov64mi b base disp imm).bytes.size) := by
+  have hbytes := X64Lazy.emitMov64mi_bytes b base disp imm
+  obtain ⟨hem, hoff⟩ := emittedAt_final offs tid hw (b := b)
+    (b' := emitMov64mi b base disp imm) rfl
+    (by rw [hbytes, CodeBuf.pushBytes_size]; omega) ext wf
+  obtain ⟨hc, hsz⟩ := hem.to_bytesAt hat.2 hbytes
+  have hp := hI.inv.proc
+  have h0 := Is.of_state hrel.1.1 hp.ac hp.shstk
+  rw [hat.1] at h0
+  obtain ⟨mt, hrun, ht⟩ := a.of_execSteps (step_mov64mi h0 base disp imm _ 0 hc S.perm
+    (Nat.le_of_eq (Nat.zero_add _)) (by rw [addr_add_zero]; exact hea)) ms.2
+  rw [addr_add_add, addr_add_zero] at ht
+  rw [hoff, hsz]
+  exact slot_stored (w := .b8) hI hrel hlen hat S (Keep.refl _ _)
+    (fun r hr => Or.inl (List.mem_singleton.mp hr)) hrun ht guest
+
 /-- `r0..r10`: the emitted value step before a register store records no fixup. -/
 theorem src_ext (b : CodeBuf) (r : Sbpf.Reg) :
     X64Ext b (resolveGuestSrc b r rax).1 ∧
@@ -904,9 +1016,7 @@ theorem slot_storeReg {m' : GuestMem} {sp : HostSpan} {w : MemWidth}
 
 /-- What the emitter writes for an immediate store at `[base + disp]`. -/
 def emitStoreImmAt (b : CodeBuf) (w : MemWidth) (base : X64Reg) (disp imm : Int32) : CodeBuf :=
-  match w with
-  | .b4 => emitMov32mi b base disp imm.toUInt32
-  | _ => emitMemStoreWidth (emitSext32Compact b rax imm) w base disp rax
+  emitFastStoreImmAt b w base disp imm
 
 /-- **An immediate store slot.** -/
 theorem slot_storeImm {m' : GuestMem} {sp : HostSpan} {w : MemWidth}
@@ -939,7 +1049,11 @@ theorem slot_storeImm {m' : GuestMem} {sp : HostSpan} {w : MemWidth}
   · exact gen ext S
   · exact gen ext S
   · exact slot_store32mi hI hrel hw wf hlen ext hat S hea guest
-  · exact gen ext S
+  · by_cases hz : (imm == 0) = true
+    · simp only [emitStoreImmAt, emitFastStoreImmAt, hz, ↓reduceIte] at ext ⊢
+      exact gen ext S
+    · simp only [emitStoreImmAt, emitFastStoreImmAt, hz, ↓reduceIte] at ext ⊢
+      exact slot_store64mi hI hrel hw wf hlen ext hat S hea guest
 
 /-- **`fastFrameStoreReg`** from any of `r0..r10`, every width. -/
 theorem sim_fastFrameStoreReg {w : MemWidth} {r : Sbpf.Reg} {off : Int16} (hr : r.toNat < 11)
@@ -1522,8 +1636,14 @@ end WinSlots
 
 #trjitt_verify_axioms step_loadW
 #trjitt_verify_axioms step_mov8mr
+#trjitt_verify_axioms step_mov8mrCompact
+#trjitt_verify_axioms step_mov8mrCompact_nonvacuous
+#trjitt_verify_axioms step_movzx8_64_nonvacuous
+#trjitt_verify_axioms step_movzx16_64_nonvacuous
 #trjitt_verify_axioms step_mov16mr
 #trjitt_verify_axioms step_mov32mi
+#trjitt_verify_axioms step_mov64mi
+#trjitt_verify_axioms step_mov64mi_nonvacuous
 #trjitt_verify_axioms step_storeW
 #trjitt_verify_axioms storeBytes_eq
 #trjitt_verify_axioms gmem_of_mapped
@@ -1556,6 +1676,7 @@ end WinSlots
 #trjitt_verify_axioms slot_storeVia
 #trjitt_verify_axioms sext_low32
 #trjitt_verify_axioms slot_store32mi
+#trjitt_verify_axioms slot_store64mi
 #trjitt_verify_axioms src_ext
 #trjitt_verify_axioms sext_prefix
 #trjitt_verify_axioms sext_ext

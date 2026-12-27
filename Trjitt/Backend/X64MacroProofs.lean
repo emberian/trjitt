@@ -937,24 +937,20 @@ theorem x64Spec_macro_zextShift64 (prof : Profile) (zones : ZoneMap)
   simp only [fin10_not_ge10 dst, fin10_lt10 src, ↓reduceIte, hostRegOf_fin10] at hem ⊢
   rcases hw with rfl | rfl | rfl
   · obtain ⟨hsl, hsz⟩ := hem.to_sliceAt (emitMovzx8_64_bytes b (hostReg dst) (hostReg src))
-    have hlen : (movzx8_64 (hostReg dst) (hostReg src)).length = 4 := rfl
     refine (x64Spec_reg_of_bytes (prof := prof) (zones := zones) (dst := hostReg dst)
       (base := base) (buf := buf) (off := off) (bs := movzx8_64 (hostReg dst) (hostReg src))
       (valFn := fun s => ((s.cpu.gpr.get (hostReg src)).setWidth 8).setWidth 64)
-      (fun s htf hb => (step_movzx8_64 prof s (hostReg dst) (hostReg src) htf hb).mono fun _ h => by
-        rw [hlen]; exact h.1) hsl).conseq (fun _ ⟨hrip, hload, _⟩ => ⟨hrip, hload⟩) ?_
+      (fun s htf hb => (step_movzx8_64 prof s (hostReg dst) (hostReg src) htf hb).mono fun _ h => h.1) hsl).conseq (fun _ ⟨hrip, hload, _⟩ => ⟨hrip, hload⟩) ?_
     intro s s' _ ⟨_, _, hrel⟩ hf ⟨hrip', hload', hdst⟩
     rw [hsz]
     refine ⟨hrip', hload', x64SimRel_update_of_frame hrel hf
       (hostReg_mask_disj_other dst flagsBit (by decide)) ?_⟩
     rw [hdst, hrel.2.2 src, bv_setWidth8_64_eq_and_ff]; rfl
   · obtain ⟨hsl, hsz⟩ := hem.to_sliceAt (emitMovzx16_64_bytes b (hostReg dst) (hostReg src))
-    have hlen : (movzx16_64 (hostReg dst) (hostReg src)).length = 4 := rfl
     refine (x64Spec_reg_of_bytes (prof := prof) (zones := zones) (dst := hostReg dst)
       (base := base) (buf := buf) (off := off) (bs := movzx16_64 (hostReg dst) (hostReg src))
       (valFn := fun s => ((s.cpu.gpr.get (hostReg src)).setWidth 16).setWidth 64)
-      (fun s htf hb => (step_movzx16_64 prof s (hostReg dst) (hostReg src) htf hb).mono fun _ h => by
-        rw [hlen]; exact h.1) hsl).conseq (fun _ ⟨hrip, hload, _⟩ => ⟨hrip, hload⟩) ?_
+      (fun s htf hb => (step_movzx16_64 prof s (hostReg dst) (hostReg src) htf hb).mono fun _ h => h.1) hsl).conseq (fun _ ⟨hrip, hload, _⟩ => ⟨hrip, hload⟩) ?_
     intro s s' _ ⟨_, _, hrel⟩ hf ⟨hrip', hload', hdst⟩
     rw [hsz]
     refine ⟨hrip', hload', x64SimRel_update_of_frame hrel hf

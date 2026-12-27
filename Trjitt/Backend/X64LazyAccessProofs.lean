@@ -430,30 +430,44 @@ theorem sext32Compact_step (prof : Profile) (s : State) (b : CodeBuf) (buf : Byt
         by rw [hfl]; exact hac⟩
       rw [hst.gprs_eq, sext32To64_toBitVec]
 
-/-- The code both `emitX64FastFrameStoreImm` and `emitX64FastWinStoreImm` emit, as a function of
-    the base register and displacement. -/
-def emitStoreImmWidth (b : CodeBuf) (w : MemWidth) (base : X64Reg) (disp : Int32) (imm : Int32) :
-    CodeBuf :=
+/-- Host steps an immediate store takes: one `MOV [m], imm32` for a dword and for a nonzero qword,
+    or a constant load into `rax` followed by the store. -/
+def storeImmSteps (w : MemWidth) (imm : Int32) : Nat :=
   match w with
-  | .b4 => emitMov32mi b base disp imm.toUInt32
-  | _ => emitMemStoreWidth (emitSext32Compact b rax imm) w base disp rax
-
-theorem emitX64FastFrameStoreImm_eq (b : CodeBuf) (w : MemWidth) (off : Int16) (imm : Int32) :
-    emitX64FastFrameStoreImm b w off imm =
-      emitStoreImmWidth b w x64FrameTop (Int32.ofInt off.toInt) imm := by
-  cases w <;> rfl
-
-theorem emitX64FastWinStoreImm_eq (b : CodeBuf) (ws : UInt8) (w : MemWidth) (delta : UInt16)
-    (imm : Int32) :
-    emitX64FastWinStoreImm b ws w delta imm =
-      emitStoreImmWidth b w (winHostReg ws) (Int32.ofInt delta.toNat) imm := by
-  cases w <;> rfl
-
-/-- Host steps an immediate store takes: one `MOV dword [m], imm32`, or a constant load into
-    `rax` followed by the store. -/
-def storeImmSteps : MemWidth → Nat
   | .b4 => 1
+  | .b8 => if imm == 0 then 2 else 1
   | _ => 2
+
+/-- `MOV qword [base + disp], imm32`: the immediate is sign-extended. -/
+theorem step_mov64mi (prof : Profile) (s : State) (base : X64Reg) (disp imm : Int32)
+    (sp : HostSpan) (off : Nat)
+    (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
+    (hperm : X86SpanPerm prof.feat s sp .write)
+    (hin : off + 8 ≤ sp.len)
+    (hea : s.cpu.gpr.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
+    (hcode : BytesAt prof.feat s s.cpu.rip (mov64mi base disp imm)) :
+    ExecSteps prof 1 s (fun s' =>
+      s'.proc = (s.withMem (writeBytes s.proc.mm.mem (Addr.add sp.base off)
+        (ZellicX86.toBytesLE (sext32To64 imm).toBitVec 8))).proc ∧
+      s'.cpu.pkru = s.cpu.pkru ∧
+      s'.cpu.rip = s.cpu.rip.add (mov64mi base disp imm).length ∧
+      s'.cpu.rflags.tf = false ∧
+      s'.cpu.rflags.ac = false ∧
+      s'.cpu.gpr = s.cpu.gpr) := by
+  refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov64mi prof.feat f base disp imm) ?_
+  have hsext := decode_sext32_64_toNat disp.toUInt32
+  have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
+  dsimp only [exec, Sem.mov, readOp, writeOp, memRef, effOffset, Prog.write]
+  trjitt_x86_req
+  have haddr : s.cpu.gpr.get base + 0 * BitVec.ofNat 64 1 +
+      BitVec.ofNat 64 (Decode.sext 32 64 disp.toUInt32.toNat) = Addr.add sp.base off := by
+    simpa [hsext, heq] using hea
+  rw [haddr, show (64 / 8 : Nat) = 8 by decide,
+      x86_checkAccess_rip_rf_w prof.feat s sp .write _ off 8 _ false hac hperm hin]
+  trjitt_x86_req
+  have hu := decode_sext32_64_toNat imm.toUInt32
+  rw [sext32To64_toBitVec]
+  exact ⟨_, rfl, ⟨by simp [State.withMem, hu], rfl, rfl, htf, hac, rfl⟩⟩
 
 theorem isPrefix_emitSext32Compact (b : CodeBuf) (dst : X64Reg) (imm : Int32) :
     CodeBuf.IsPrefix b.bytes (emitSext32Compact b dst imm).bytes := by
@@ -485,6 +499,45 @@ theorem toBytesLE_imm32_eq_u64ByteLE (imm : Int32) (k : Nat)
   congr 1
   rw [hw]
 
+/-- One instruction that wrote the little-endian bytes of `v` and moved on is a finished store. -/
+private theorem storeDone_of_write {prof : Profile} {arena : NativeArena} {buf : ByteArray} {m : GuestMem} {s s' : State}
+    {rip' : Addr} {rid : MemRegionId} {regOff : Nat} {w : MemWidth} {v : UInt64} (bs : List Byte)
+    (hneRo : rid ≠ .rodata) (hdisj : NativeArenaDisjoint arena)
+    (hload : CodeBuf.LoadedX64 prof.feat s arena.codeSpan.base buf) (hbufLen : buf.size ≤ arena.codeSpan.len)
+    (hna : X86PrivNoAlias s.proc.mm.mem) (hmap : X86GuestMemMapped arena m s.proc.mm.mem)
+    (hperm : X86SpanPerm prof.feat s (arena.regionSpan rid) .write)
+    (hin : regOff + w.bytes.toNat ≤ (getRegion m rid).data.size)
+    (hblen : bs.length = w.bytes.toNat)
+    (hbs : ∀ (k : Nat) (hk : k < bs.length), bs[k] = (u64ByteLE v k).toBitVec)
+    (hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (arena.regionPtr rid) regOff) bs)
+    (hpkru : s'.cpu.pkru = s.cpu.pkru) (hrip' : s'.cpu.rip = rip')
+    (htf' : s'.cpu.rflags.tf = false) (hac' : s'.cpu.rflags.ac = false) (hgpr' : s'.cpu.gpr = s.cpu.gpr) :
+    StoreDone prof arena buf (writeRegionBytes m rid regOff w v) s s' rip' true := by
+  have hlenR : (getRegion m rid).data.size = arena.regionLen rid := (hmap.region_synced rid).1
+  have hmapped : ∀ k, k < w.bytes.toNat →
+      (s.proc.mm.mem.map (pageOf (Addr.add (Addr.add (arena.regionPtr rid) regOff) k))).isSome = true := by
+    intro k hk
+    have hchk := (hperm (regOff + k) (by dsimp only [NativeArena.regionSpan]; omega)).2
+    rw [← addr_add_add] at hchk
+    exact x86_mapped_of_check_none hchk
+  have hinT : regOff + bs.length ≤ (arena.regionSpan rid).len := by
+    rw [hblen]; dsimp only [NativeArena.regionSpan]; omega
+  have h2 : CodeBuf.LoadedX64 prof.feat s' arena.codeSpan.base buf :=
+    loadedX64_writeBytes_disjoint_span (targetSpan := arena.regionSpan rid)
+      (codeSpan := arena.codeSpan) (off := regOff) (bs := bs) hmem' hpkru hna
+      (hdisj.region_canonical rid) hdisj.code_canonical (hdisj.region_disjoint_code rid)
+      hinT hbufLen hload
+  have h4 : X86GuestMemMapped arena (writeRegionBytes m rid regOff w v) s'.proc.mm.mem := by
+    rw [hmem']
+    exact x86_guestMemMapped_writeRegionW arena m s.proc.mm.mem rid hneRo regOff w v bs hblen hbs hdisj hna hmap hin hmapped
+  refine ⟨hrip', h2, htf', hac', by rw [hmem']; exact x86_writeBytes_preserves_noAlias _ _ _ hna, h4,
+    fun r _ => by rw [hgpr'], hpkru, ?_⟩
+  intro sp acc hp i hi
+  obtain ⟨hcan, hchk⟩ := hp i hi
+  refine ⟨hcan, ?_⟩
+  rw [hmem', hpkru, x86_writeBytes_preserves_check _ prof.feat _ acc _ _ bs hna]
+  exact hchk
+
 /-- A `w`-byte store of `sext32To64 imm` through a host register other than `rax` that points
     `regOff` bytes into a writable guest region. -/
 theorem memStoreImm_sound (prof : Profile) (arena : NativeArena)
@@ -492,7 +545,7 @@ theorem memStoreImm_sound (prof : Profile) (arena : NativeArena)
     (w : MemWidth) (base : X64Reg) (hbase : base ≠ rax) (disp : Int32) (imm : Int32)
     (rid : MemRegionId) (hneRo : rid ≠ .rodata) (regOff : Nat)
     (hdisj : NativeArenaDisjoint arena)
-    (hem : EmittedAt b (emitStoreImmWidth b w base disp imm) buf off)
+    (hem : EmittedAt b (emitFastStoreImmAt b w base disp imm) buf off)
     (hrip : s.cpu.rip = Addr.add arena.codeSpan.base off)
     (hload : CodeBuf.LoadedX64 prof.feat s arena.codeSpan.base buf)
     (hbufLen : buf.size ≤ arena.codeSpan.len)
@@ -503,13 +556,13 @@ theorem memStoreImm_sound (prof : Profile) (arena : NativeArena)
     (hin : regOff + w.bytes.toNat ≤ (getRegion m rid).data.size)
     (hea : s.cpu.gpr.get base + disp.toBitVec.signExtend 64 =
       Addr.add (arena.regionPtr rid) regOff) :
-    ExecSteps prof (storeImmSteps w) s (fun s' =>
+    ExecSteps prof (storeImmSteps w imm) s (fun s' =>
       StoreDone prof arena buf (writeRegionBytes m rid regOff w (sext32To64 imm)) s s'
         (Addr.add arena.codeSpan.base
-          (off + ((emitStoreImmWidth b w base disp imm).bytes.size - b.bytes.size))) true) := by
+          (off + ((emitFastStoreImmAt b w base disp imm).bytes.size - b.bytes.size))) true) := by
   by_cases hw4 : w = .b4
   · subst hw4
-    simp only [emitStoreImmWidth, storeImmSteps] at hem ⊢
+    simp only [emitFastStoreImmAt, storeImmSteps] at hem ⊢
     obtain ⟨hb, hsz⟩ := hem.to_bytesAt hload (emitMov32mi_bytes b base disp imm.toUInt32)
     have hrgn := hmap.region_synced rid
     have hlenR : (getRegion m rid).data.size = arena.regionLen rid := hrgn.1
@@ -517,47 +570,34 @@ theorem memStoreImm_sound (prof : Profile) (arena : NativeArena)
     refine (step_mov32mi prof s base disp imm.toUInt32 (arena.regionSpan rid) regOff htf hac hperm
       (by dsimp only [NativeArena.regionSpan]; omega) hea (by rw [hrip]; exact hb)).mono
       fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr'⟩ => ?_
-    have hblen : (ZellicX86.toBytesLE imm.toUInt32.toBitVec 4).length = MemWidth.b4.bytes.toNat :=
-      zellicX86_toBytesLE_length _ _
-    have hbs := toBytesLE_imm32_eq_u64ByteLE imm
-    have hmem' : s'.proc.mm.mem = writeBytes s.proc.mm.mem (Addr.add (arena.regionPtr rid) regOff)
-        (ZellicX86.toBytesLE imm.toUInt32.toBitVec 4) := by
-      rw [hproc]; rfl
-    generalize ZellicX86.toBytesLE imm.toUInt32.toBitVec 4 = bs at hblen hbs hmem'
-    have hmapped : ∀ k, k < MemWidth.b4.bytes.toNat →
-        (s.proc.mm.mem.map (pageOf (Addr.add (Addr.add (arena.regionPtr rid) regOff) k))).isSome = true := by
-      intro k hk
-      have hk4 : k < 4 := hk
-      have hchk := (hperm (regOff + k) (by dsimp only [NativeArena.regionSpan]; omega)).2
-      rw [← addr_add_add] at hchk
-      exact x86_mapped_of_check_none hchk
-    have hinT : regOff + bs.length ≤ (arena.regionSpan rid).len := by
-      rw [hblen]; dsimp only [NativeArena.regionSpan]
-      have : MemWidth.b4.bytes.toNat = 4 := rfl
-      omega
-    have h2 : CodeBuf.LoadedX64 prof.feat s' arena.codeSpan.base buf :=
-      loadedX64_writeBytes_disjoint_span (targetSpan := arena.regionSpan rid)
-        (codeSpan := arena.codeSpan) (off := regOff) (bs := bs) hmem' hpkru hna
-        (hdisj.region_canonical rid) hdisj.code_canonical (hdisj.region_disjoint_code rid)
-        hinT hbufLen hload
-    have h4 : X86GuestMemMapped arena (writeRegionBytes m rid regOff .b4 (sext32To64 imm))
-        s'.proc.mm.mem := by
-      rw [hmem']
-      exact x86_guestMemMapped_writeRegionW arena m s.proc.mm.mem rid hneRo regOff .b4
-        (sext32To64 imm) bs hblen hbs hdisj hna hmap hin hmapped
-    refine ⟨by rw [hrip', hrip, addr_add_add, hsz], h2, htf', hac',
-      by rw [hmem']; exact x86_writeBytes_preserves_noAlias _ _ _ hna, h4,
-      fun r _ => by rw [hgpr'], hpkru, ?_⟩
-    intro sp acc hp i hi
-    obtain ⟨hcan, hchk⟩ := hp i hi
-    refine ⟨hcan, ?_⟩
-    rw [hmem', hpkru, x86_writeBytes_preserves_check _ prof.feat _ acc _ _ bs hna]
-    exact hchk
-  · have hform : emitStoreImmWidth b w base disp imm =
+    exact storeDone_of_write (ZellicX86.toBytesLE imm.toUInt32.toBitVec 4) hneRo hdisj hload hbufLen hna hmap hperm hin
+      (zellicX86_toBytesLE_length _ _) (toBytesLE_imm32_eq_u64ByteLE imm) (by rw [hproc]; rfl) hpkru
+      (by rw [hrip', hrip, addr_add_add, hsz]) htf' hac' hgpr'
+  by_cases hw8 : w = .b8 ∧ (imm == 0) = false
+  · obtain ⟨rfl, hz⟩ := hw8
+    simp only [emitFastStoreImmAt, storeImmSteps, hz, Bool.false_eq_true, ↓reduceIte] at hem ⊢
+    obtain ⟨hb, hsz⟩ := hem.to_bytesAt hload (emitMov64mi_bytes b base disp imm)
+    have hlenR : (getRegion m rid).data.size = arena.regionLen rid := (hmap.region_synced rid).1
+    have hin8 : regOff + 8 ≤ (getRegion m rid).data.size := hin
+    refine (step_mov64mi prof s base disp imm (arena.regionSpan rid) regOff htf hac hperm
+      (by dsimp only [NativeArena.regionSpan]; omega) hea (by rw [hrip]; exact hb)).mono
+      fun s' ⟨hproc, hpkru, hrip', htf', hac', hgpr'⟩ => ?_
+    refine storeDone_of_write (ZellicX86.toBytesLE (sext32To64 imm).toBitVec 8) hneRo hdisj hload hbufLen hna hmap hperm hin
+      (zellicX86_toBytesLE_length _ _) (fun k hk => ?_) (by rw [hproc]; rfl) hpkru
+      (by rw [hrip', hrip, addr_add_add, hsz]) htf' hac' hgpr'
+    have hk8 : k < 8 := by rwa [zellicX86_toBytesLE_length] at hk
+    have h := zellicX86_toBytesLE_setWidth_eq_u64ByteLE (sext32To64 imm) 8 k (Nat.le_refl 8) hk8
+    simp only [show (sext32To64 imm).toBitVec.setWidth (8 * 8) = (sext32To64 imm).toBitVec from BitVec.setWidth_eq _] at h
+    exact h
+  · have hzero (e : w = .b8) : (imm == 0) = true := by
+      cases h : imm == 0
+      · exact absurd ⟨e, h⟩ hw8
+      · rfl
+    have hform : emitFastStoreImmAt b w base disp imm =
         emitMemStoreWidth (emitSext32Compact b rax imm) w base disp rax := by
-      cases w <;> first | rfl | exact absurd rfl hw4
-    have hsteps : storeImmSteps w = 1 + 1 := by
-      cases w <;> first | rfl | exact absurd rfl hw4
+      cases w <;> first | rfl | exact absurd rfl hw4 | simp only [emitFastStoreImmAt, hzero rfl, ↓reduceIte]
+    have hsteps : storeImmSteps w imm = 1 + 1 := by
+      cases w <;> first | rfl | exact absurd rfl hw4 | simp only [storeImmSteps, hzero rfl, ↓reduceIte]
     rw [hform] at hem ⊢
     rw [hsteps]
     obtain ⟨hem1, hem2⟩ := emittedAt_split (isPrefix_emitSext32Compact b rax imm).1
@@ -782,11 +822,11 @@ theorem fastFrameStoreImm_sound (prof : Profile) (arena : NativeArena)
     (hin : stackOff + w.bytes.toNat ≤ m.stack.data.size)
     (hea : s.cpu.gpr.get x64FrameTop + BitVec.ofInt 64 disp.toInt =
       Addr.add arena.stackPtr stackOff) :
-    ExecSteps prof (storeImmSteps w) s (fun s' =>
+    ExecSteps prof (storeImmSteps w imm) s (fun s' =>
       StoreDone prof arena buf (writeRegionBytes m .stack stackOff w (sext32To64 imm)) s s'
         (Addr.add arena.codeSpan.base
           (off + ((emitX64FastFrameStoreImm b w disp imm).bytes.size - b.bytes.size))) true) := by
-  rw [emitX64FastFrameStoreImm_eq] at hem ⊢
+  unfold emitX64FastFrameStoreImm at hem ⊢
   exact memStoreImm_sound prof arena b buf off m s w x64FrameTop (by decide)
     (Int32.ofInt disp.toInt) imm .stack (by decide) stackOff hdisj hem hrip hload hbufLen htf hac
     hna hmap hperm hin (by rw [int32_ofInt16_sext64]; exact hea)
@@ -929,7 +969,7 @@ theorem fastFrameStoreImm_simulates (prof : Profile) (arena : NativeArena) (b : 
       stepOpView prog sys (.fastFrameStoreImm w adj imm) st cold = .cont st' ∧
       st'.vm.pc = st.vm.pc + 1 ∧ st'.vm.cu = st.vm.cu - 1 ∧ st'.vm.regs = st.vm.regs ∧
       FrameMapped prog.cfg st'.vm top ∧
-      ExecSteps prof (storeImmSteps w) s (fun s' =>
+      ExecSteps prof (storeImmSteps w imm) s (fun s' =>
         StoreDone prof arena buf st'.vm.mem s s'
           (Addr.add arena.codeSpan.base
             (off + ((emitX64FastFrameStoreImm b w adj imm).bytes.size - b.bytes.size))) true ∧
@@ -1076,12 +1116,12 @@ theorem fastWinStoreImm_sound (prof : Profile) (arena : NativeArena)
     (hperm : X86SpanPerm prof.feat s (arena.regionSpan rid) .write)
     (hin : winOff + delta.toNat + w.bytes.toNat ≤ (getRegion m rid).data.size)
     (hwin : s.cpu.gpr.get (winHostReg ws) = Addr.add (arena.regionPtr rid) winOff) :
-    ExecSteps prof (storeImmSteps w) s (fun s' =>
+    ExecSteps prof (storeImmSteps w imm) s (fun s' =>
       StoreDone prof arena buf
         (writeRegionBytes m rid (winOff + delta.toNat) w (sext32To64 imm)) s s'
         (Addr.add arena.codeSpan.base
           (off + ((emitX64FastWinStoreImm b ws w delta imm).bytes.size - b.bytes.size))) true) := by
-  rw [emitX64FastWinStoreImm_eq] at hem ⊢
+  unfold emitX64FastWinStoreImm at hem ⊢
   exact memStoreImm_sound prof arena b buf off m s w (winHostReg ws) (winHostReg_ne_rax ws)
     (Int32.ofInt delta.toNat) imm rid hneRo (winOff + delta.toNat) hdisj hem hrip hload hbufLen
     htf hac hna hmap hperm (by omega)
@@ -1250,7 +1290,7 @@ theorem run_storeImm_simulates (prof : Profile) (arena : NativeArena) (b : CodeB
     ∃ st' : PackedIrState,
       stepOpView prog sys (.stImm w lw.baseReg off imm) st cold = .cont st' ∧
       st'.vm.pc = st.vm.pc + 1 ∧ st'.vm.cu = st.vm.cu - 1 ∧ st'.vm.regs = st.vm.regs ∧
-      ExecSteps prof (storeImmSteps w) s (fun s' =>
+      ExecSteps prof (storeImmSteps w imm) s (fun s' =>
         StoreDone prof arena buf st'.vm.mem s s'
           (Addr.add arena.codeSpan.base
             (o + ((emitX64FastWinStoreImm b 0 w delta imm).bytes.size - b.bytes.size))) true ∧
@@ -1823,6 +1863,7 @@ theorem memory_load_simulates (prof : Profile) (arena : NativeArena) (buf : Byte
 #trjitt_verify_axioms emitOp_fastWinLoad
 #trjitt_verify_axioms memLoadWidth_sound
 #trjitt_verify_axioms memStoreWidth_sound
+#trjitt_verify_axioms step_mov64mi
 #trjitt_verify_axioms memStoreImm_sound
 #trjitt_verify_axioms FrameMapped.offset
 #trjitt_verify_axioms fastFrameLoad_sound

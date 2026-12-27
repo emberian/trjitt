@@ -771,12 +771,10 @@ theorem x64Spec_emitX64Endian (prof : Profile) (zones : ZoneMap)
       unfold emitX64Endian; simp only [hnotge, ↓reduceIte, hhr]
     rw [heqEmit] at hem ⊢
     obtain ⟨hslice, hsz⟩ := hem.to_sliceAt (emitMovzx16_64_bytes b (hostReg dst) (hostReg dst))
-    have hlen4 : (movzx16_64 (hostReg dst) (hostReg dst)).length = 4 := rfl
     have h1 := x64Spec_reg_of_bytes (prof := prof) (zones := zones) (dst := hostReg dst)
       (base := base) (buf := buf) (off := off) (bs := movzx16_64 (hostReg dst) (hostReg dst))
       (valFn := fun s => ((s.cpu.gpr.get (hostReg dst)).setWidth 16).setWidth 64)
-      (fun s htf hb => (step_movzx16_64 prof s (hostReg dst) (hostReg dst) htf hb).mono fun s' hst => by
-        rw [hlen4]; exact hst.1) hslice
+      (fun s htf hb => (step_movzx16_64 prof s (hostReg dst) (hostReg dst) htf hb).mono fun s' hst => hst.1) hslice
     refine h1.conseq (fun _ ⟨hrip, hload, _⟩ => ⟨hrip, hload⟩) ?_
     intro s s' _ ⟨_, _, hrel⟩ hf ⟨hrip', hload', hdst⟩
     rw [hsz]
@@ -847,7 +845,6 @@ theorem x64Spec_emitX64Endian (prof : Profile) (zones : ZoneMap)
         bs1.length + bs2.length := by
       simpa [List.length_append] using hsz0
     have hlen1 : bs1.length = 5 := rfl
-    have hlen2 : bs2.length = 4 := rfl
     have hs1 := x64Spec_reg_of_bytes (prof := prof) (zones := zones) (dst := hostReg dst)
       (base := base) (buf := buf) (off := off) (bs := bs1)
       (valFn := fun s =>
@@ -858,8 +855,7 @@ theorem x64Spec_emitX64Endian (prof : Profile) (zones : ZoneMap)
     have hs2 := x64Spec_reg_of_bytes (prof := prof) (zones := zones) (dst := hostReg dst)
       (base := base) (buf := buf) (off := off + bs1.length) (bs := bs2)
       (valFn := fun s => ((s.cpu.gpr.get (hostReg dst)).setWidth 16).setWidth 64)
-      (fun s htf hb => (step_movzx16_64 prof s (hostReg dst) (hostReg dst) htf hb).mono fun s' hst => by
-        rw [hlen2]; exact hst.1) (by simpa [List.length_map] using hslAll.append_right)
+      (fun s htf hb => (step_movzx16_64 prof s (hostReg dst) (hostReg dst) htf hb).mono fun s' hst => hst.1) (by simpa [List.length_map] using hslAll.append_right)
     have hseq : X64StepSpec prof zones (1 + 1)
         ((regBit (hostReg dst).val ||| flagsBit) ||| (regBit (hostReg dst).val ||| flagsBit)) (0 ||| 0)
         (fun s => s.cpu.rip = base.add off ∧ CodeBuf.LoadedX64 prof.feat s base buf ∧ X64SimRel vm s)

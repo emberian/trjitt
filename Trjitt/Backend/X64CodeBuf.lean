@@ -224,13 +224,15 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitMovzx8_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xB6
-        |>.push (modrmU8 3 dst.val src.val)
+    let b0 := if legacyByteOperands dst src then bytes
+              else bytes.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
+    CodeBuf.pushTriple b0 0x0F 0xB6 (modrmU8 3 dst.val src.val)
 
 @[inline] def emitMovzx16_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F 0xB7
-        |>.push (modrmU8 3 dst.val src.val)
+    let b0 := if legacyWordOperands dst src then bytes
+              else bytes.push (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8))
+    CodeBuf.pushTriple b0 0x0F 0xB7 (modrmU8 3 dst.val src.val)
 
 @[inline] def emitMovsx8_64 (b : CodeBuf) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
@@ -294,8 +296,14 @@ abbrev fixupKindRel8  : UInt8 := 1
 
 @[inline] def emitMov8mr (b : CodeBuf) (base : X64Reg) (disp : Int32) (src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
-    let b0 := (bytes.push (rexU8 false (src.val ≥ 8) false (base.val ≥ 8))).push 0x88
-    pushMemRM b0 src.val base disp
+    let b0 := if legacyByteOperands base src then bytes
+              else bytes.push (rexU8 false (src.val ≥ 8) false (base.val ≥ 8))
+    pushMemRM (b0.push 0x88) src.val base disp
+
+@[inline] def emitMov64mi (b : CodeBuf) (base : X64Reg) (disp imm : Int32) : CodeBuf :=
+  b.withBytes fun bytes =>
+    let b0 := CodeBuf.pushPair bytes (rexU8 true false false (base.val ≥ 8)) 0xC7
+    pushLe32 (pushMemRM b0 0 base disp) imm.toUInt32
 
 @[inline] def emitMov32mi (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : UInt32) : CodeBuf :=
   b.withBytes fun bytes =>
@@ -599,10 +607,18 @@ theorem emitMovsxd_bytes (b : CodeBuf) (dst src : X64Reg) :
     (emitMovsxd b dst src).bytes = CodeBuf.pushBytes b.bytes ((movsxd dst src).map byteToU8) := rfl
 
 theorem emitMovzx8_64_bytes (b : CodeBuf) (dst src : X64Reg) :
-    (emitMovzx8_64 b dst src).bytes = CodeBuf.pushBytes b.bytes ((movzx8_64 dst src).map byteToU8) := rfl
+    (emitMovzx8_64 b dst src).bytes = CodeBuf.pushBytes b.bytes ((movzx8_64 dst src).map byteToU8) := by
+  unfold emitMovzx8_64 movzx8_64
+  cases b
+  dsimp only [CodeBuf.withBytes]
+  split <;> rfl
 
 theorem emitMovzx16_64_bytes (b : CodeBuf) (dst src : X64Reg) :
-    (emitMovzx16_64 b dst src).bytes = CodeBuf.pushBytes b.bytes ((movzx16_64 dst src).map byteToU8) := rfl
+    (emitMovzx16_64 b dst src).bytes = CodeBuf.pushBytes b.bytes ((movzx16_64 dst src).map byteToU8) := by
+  unfold emitMovzx16_64 movzx16_64
+  cases b
+  dsimp only [CodeBuf.withBytes]
+  split <;> rfl
 
 theorem emitMovsx8_64_bytes (b : CodeBuf) (dst src : X64Reg) :
     (emitMovsx8_64 b dst src).bytes = CodeBuf.pushBytes b.bytes ((movsx8_64 dst src).map byteToU8) := rfl
@@ -879,33 +895,53 @@ theorem step_setcc8r (prof : Profile) (s : State) (cc : X64Cond) (dst : X64Reg)
   refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], ?_, rfl, rfl, rfl⟩, rfl⟩⟩
   simp [hcond_eq, hmask, hbool]
 
-/-- `MOVZX r64, r8` (`REX.W 0F B6 /r`, preserves RFLAGS). -/
 theorem step_movzx8_64 (prof : Profile) (s : State) (dst src : X64Reg)
     (htf : s.cpu.rflags.tf = false)
     (hcode : BytesAt prof.feat s s.cpu.rip (movzx8_64 dst src)) :
     ExecSteps prof 1 s (fun s' =>
-      StateAtFlags s s' (s.cpu.rip.add 4)
+      StateAtFlags s s' (s.cpu.rip.add (movzx8_64 dst src).length)
         (s.cpu.gpr.set dst (((s.cpu.gpr.get src).setWidth 8).setWidth 64))
         (fun f' => f' = { s.cpu.rflags with rf := false })) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_movzx8_64 prof.feat f dst src) ?_
-  dsimp only [exec, Sem.movzx]
-  trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], ?_, rfl, rfl, rfl⟩, rfl⟩⟩
-  simp [setWidth_64_self]
+  by_cases h : legacyByteOperands dst src = true
+  · simp only [h, ↓reduceIte]
+    dsimp only [exec, Sem.movzx]
+    trjitt_x86_req
+    refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
+    have hz (v : BitVec 8) : (v.setWidth 32).setWidth 64 = v.setWidth 64 := by
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (show v.toNat < 2^32 from
+        Nat.lt_trans v.isLt (by decide))]
+    simp [setWidth_64_self, hz]
+  · simp only [h, ↓reduceIte]
+    dsimp only [exec, Sem.movzx]
+    trjitt_x86_req
+    refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
+    simp [setWidth_64_self]
 
-/-- `MOVZX r64, r16` (`REX.W 0F B7 /r`, preserves RFLAGS). -/
 theorem step_movzx16_64 (prof : Profile) (s : State) (dst src : X64Reg)
     (htf : s.cpu.rflags.tf = false)
     (hcode : BytesAt prof.feat s s.cpu.rip (movzx16_64 dst src)) :
     ExecSteps prof 1 s (fun s' =>
-      StateAtFlags s s' (s.cpu.rip.add 4)
+      StateAtFlags s s' (s.cpu.rip.add (movzx16_64 dst src).length)
         (s.cpu.gpr.set dst (((s.cpu.gpr.get src).setWidth 16).setWidth 64))
         (fun f' => f' = { s.cpu.rflags with rf := false })) := by
   refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_movzx16_64 prof.feat f dst src) ?_
-  dsimp only [exec, Sem.movzx]
-  trjitt_x86_req
-  refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, by simp [htf], ?_, rfl, rfl, rfl⟩, rfl⟩⟩
-  simp [setWidth_64_self]
+  by_cases h : legacyWordOperands dst src = true
+  · simp only [h, ↓reduceIte]
+    dsimp only [exec, Sem.movzx]
+    trjitt_x86_req
+    refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
+    have hz (v : BitVec 16) : (v.setWidth 32).setWidth 64 = v.setWidth 64 := by
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (show v.toNat < 2^32 from
+        Nat.lt_trans v.isLt (by decide))]
+    simp [setWidth_64_self, hz]
+  · simp only [h, ↓reduceIte]
+    dsimp only [exec, Sem.movzx]
+    trjitt_x86_req
+    refine ⟨_, rfl, ⟨⟨rfl, rfl, rfl, htf, ?_, rfl, rfl, rfl⟩, rfl⟩⟩
+    simp [setWidth_64_self]
 
 /-- `MOVSX r64, r8` (`REX.W 0F BE /r`). -/
 theorem step_movsx8_64 (prof : Profile) (s : State) (dst src : X64Reg)

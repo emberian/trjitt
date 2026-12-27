@@ -189,6 +189,46 @@ theorem decode_mov32mi (feat : Features) (fetch : Nat → Option Byte) (base : X
       | rw [show 1 + (encodeMemRM 0 base disp).length + 4 =
           (encodeMemRM 0 base disp).length + 4 + 1 by omega]
 
+theorem decode_mov64mi (feat : Features) (fetch : Nat → Option Byte) (base : X64Reg) (disp : Int32)
+    (imm : Int32) (hf : FetchMatches fetch (mov64mi base disp imm)) :
+    Decode.decode feat fetch =
+      .ok ⟨.mov, 64,
+           [.mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 64⟩,
+            .imm 64 (Decode.sext 32 64 imm.toUInt32.toNat)],
+           (mov64mi base disp imm).length, none, false, none, false, 0⟩ := by
+  have hlen := encodeMemRM_len_le 0 base disp
+  unfold mov64mi at hf ⊢
+  simp only [List.cons_append, List.nil_append] at hf ⊢
+  have hf : FetchMatches fetch ((rexByte true false false (base.val ≥ 8) :: 0xC7#8 ::
+      encodeMemRM 0 base disp) ++ le32 imm.toUInt32) := by simpa using hf
+  have hfl := hf.append_left
+  have hb0 := hfl 0 (by simp); have hb1 := hfl 1 (by simp)
+  simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1
+  have hrm_f : ∀ i (hi : i < (encodeMemRM 0 base disp).length),
+      fetch (2 + i) = some (encodeMemRM 0 base disp)[i] := by
+    intro i hi; have h2 := hfl (i + 2) (by simp; omega); simpa [Nat.add_comm] using h2
+  have hb2 := hrm_f 0 (by omega)
+  have hi0 := fetchMatches_append_right hf 0 (by simp [le32])
+  have hi1 := fetchMatches_append_right hf 1 (by simp [le32])
+  have hi2 := fetchMatches_append_right hf 2 (by simp [le32])
+  have hi3 := fetchMatches_append_right hf 3 (by simp [le32])
+  simp only [le32, List.length_cons, List.getElem_cons_zero, List.getElem_cons_succ,
+    Nat.add_zero] at hi0 hi1 hi2 hi3
+  have hle := readLE4_u32 fetch (2 + (encodeMemRM 0 base disp).length) (by omega) imm.toUInt32
+    (by rw [← hi0]; congr 1; omega) (by rw [← hi1]; congr 1; omega)
+    (by rw [← hi2]; congr 1; omega) (by rw [← hi3]; congr 1; omega)
+  have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
+  have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch { rex := (rexByte true false false (base.val ≥ 8)).toNat }
+    2 0 base disp rfl rfl (by simp [pfx_x_rexByte]) (by simp [pfx_b_rexByte]) (by omega) hrm_f
+  trjitt_x86_decode
+  simp [D_pure, hreg, le32]
+  trjitt_x86_decode
+  first
+    | rw [show 2 + (encodeMemRM 0 base disp).length + 4 =
+        (encodeMemRM 0 base disp).length + 4 + 1 + 1 by omega]
+    | rw [show 1 + (encodeMemRM 0 base disp).length + 4 =
+        (encodeMemRM 0 base disp).length + 4 + 1 by omega]
+
 /-! ## Single-step rules -/
 
 
@@ -295,16 +335,16 @@ theorem step_mov8mr (prof : Profile) (s : State) (base : X64Reg) (disp : Int32) 
     (hperm : X86SpanPerm prof.feat s sp .write)
     (hin : off + 1 ≤ sp.len)
     (hea : s.cpu.gpr.get base + disp.toBitVec.signExtend 64 = Addr.add sp.base off)
-    (hcode : BytesAt prof.feat s s.cpu.rip (mov8mr base disp src)) :
+    (hcode : BytesAt prof.feat s s.cpu.rip (mov8mrCompact base disp src)) :
     ExecSteps prof 1 s (fun s' =>
       s'.proc = (s.withMem (writeBytes s.proc.mm.mem (Addr.add sp.base off)
         (ZellicX86.toBytesLE ((s.cpu.gpr.get src).setWidth 8) 1))).proc ∧
       s'.cpu.pkru = s.cpu.pkru ∧
-      s'.cpu.rip = s.cpu.rip.add (mov8mr base disp src).length ∧
+      s'.cpu.rip = s.cpu.rip.add (mov8mrCompact base disp src).length ∧
       s'.cpu.rflags.tf = false ∧
       s'.cpu.rflags.ac = false ∧
       s'.cpu.gpr = s.cpu.gpr) := by
-  refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov8mr prof.feat f base disp src) ?_
+  refine ExecSteps.one_of_bytesAt htf hcode (fun f => decode_mov8mrCompact prof.feat f base disp src) ?_
   have hsext := decode_sext32_64_toNat disp.toUInt32
   have heq : disp.toUInt32.toBitVec = disp.toBitVec := rfl
   dsimp only [exec, Sem.mov, readOp, writeOp, memRef, effOffset, Prog.write]
@@ -427,13 +467,19 @@ theorem emitMov16mr_bytes (b : CodeBuf) (base : X64Reg) (disp : Int32) (src : X6
              pushByteList, byteToU8]; rfl
 
 theorem emitMov8mr_bytes (b : CodeBuf) (base : X64Reg) (disp : Int32) (src : X64Reg) :
-    (emitMov8mr b base disp src).bytes = CodeBuf.pushBytes b.bytes ((mov8mr base disp src).map byteToU8) := by
-  simp only [emitMov8mr, mov8mr, pushMemRM_eq, ← pushByteList_eq_pushBytes, pushByteList_append,
-             pushByteList, byteToU8]; rfl
+    (emitMov8mr b base disp src).bytes = CodeBuf.pushBytes b.bytes ((mov8mrCompact base disp src).map byteToU8) := by
+  by_cases h : legacyByteOperands base src = true <;>
+    simp only [emitMov8mr, mov8mrCompact, h, ↓reduceIte, mov8mr, pushMemRM_eq,
+      ← pushByteList_eq_pushBytes, pushByteList_append, pushByteList, byteToU8] <;> rfl
 
 theorem emitMov32mi_bytes (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : UInt32) :
     (emitMov32mi b base disp imm).bytes = CodeBuf.pushBytes b.bytes ((mov32mi base disp imm).map byteToU8) := by
   simp only [emitMov32mi, mov32mi, pushMemRM_eq, pushRexOpt_eq, pushLe32_eq, ← pushByteList_eq_pushBytes, pushByteList_append,
+             pushByteList, byteToU8]; rfl
+
+theorem emitMov64mi_bytes (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : Int32) :
+    (emitMov64mi b base disp imm).bytes = CodeBuf.pushBytes b.bytes ((mov64mi base disp imm).map byteToU8) := by
+  simp only [emitMov64mi, mov64mi, pushMemRM_eq, pushLe32_eq, ← pushByteList_eq_pushBytes, pushByteList_append,
              pushByteList, byteToU8]; rfl
 
 /-! ## One rule per direction, uniform in the access width -/
@@ -449,7 +495,7 @@ def memLoadWidth (w : MemWidth) (dst base : X64Reg) (disp : Int32) : List Byte :
 /-- The instruction `emitMemStoreWidth` emits for a `w`-byte store. -/
 def memStoreWidth (w : MemWidth) (base : X64Reg) (disp : Int32) (src : X64Reg) : List Byte :=
   match w with
-  | .b1 => mov8mr base disp src
+  | .b1 => mov8mrCompact base disp src
   | .b2 => mov16mr base disp src
   | .b4 => mov32mr base disp src
   | .b8 => mov64mr base disp src
@@ -664,12 +710,14 @@ theorem x86_guestMemMapped_writeRegionW (arena : NativeArena) (m : Sbpf.GuestMem
 
 #trjitt_verify_axioms decode_mov16mr
 #trjitt_verify_axioms decode_mov32mi
+#trjitt_verify_axioms decode_mov64mi
 #trjitt_verify_axioms step_memLoadWidth_ac
 #trjitt_verify_axioms step_memStoreWidth
 #trjitt_verify_axioms step_mov32mi
 #trjitt_verify_axioms emitMemLoadWidth_bytes
 #trjitt_verify_axioms emitMemStoreWidth_bytes
 #trjitt_verify_axioms emitMov32mi_bytes
+#trjitt_verify_axioms emitMov64mi_bytes
 #trjitt_verify_axioms readBytesW_of_regionSynced
 #trjitt_verify_axioms x86_guestMemMapped_writeRegionW
 

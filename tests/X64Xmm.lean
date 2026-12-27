@@ -112,7 +112,29 @@ private def checkPlan : IO Unit := do
     throw <| IO.userError "live frame"
   unless (hints #[st,ld] 1)[0]!.frame == 0 do throw <| IO.userError "frame escaped block"
 
+open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps in
+private def checkCompact : IO Unit := do
+  let check (b : ByteArray) (expected : Array UInt8) : IO Unit := do
+    unless b.data == expected do
+      throw <| IO.userError s!"x64 expected {expected}, got {b.data}"
+  check (emitMovzx8_64 {} rbx rbx).bytes #[0x0F, 0xB6, 0xDB]
+  check (emitMovzx8_64 {} rax rsp).bytes #[0x48, 0x0F, 0xB6, 0xC4]
+  check (emitMovzx8_64 {} r9 rdi).bytes #[0x4C, 0x0F, 0xB6, 0xCF]
+  check (emitMovzx16_64 {} rsi rdi).bytes #[0x0F, 0xB7, 0xF7]
+  check (emitMovzx16_64 {} rax r8).bytes #[0x49, 0x0F, 0xB7, 0xC0]
+  check (emitMov8mr {} rbp 0 rbx).bytes #[0x88, 0x5D, 0]
+  check (emitMov8mr {} rdx 0 rsi).bytes #[0x40, 0x88, 0x32]
+  check (emitMov8mr {} r13 0 rax).bytes #[0x41, 0x88, 0x45, 0]
+  check (emitMov8mr {} rsp (-128) rcx).bytes #[0x88, 0x4C, 0x24, 0x80]
+  check (emitMov8mr {} rsp 128 r8).bytes #[0x44, 0x88, 0x84, 0x24, 0x80, 0, 0, 0]
+  check (emitX64FastFrameStoreImm {} .b8 (-8) (-1)).bytes #[0x48, 0xC7, 0x45, 0xF8, 255, 255, 255, 255]
+  check (emitX64FastWinStoreImm {} 0 .b8 0 2147483647).bytes #[0x48, 0xC7, 2, 255, 255, 255, 127]
+  check (emitMov64mi {} r12 0 (-2147483648)).bytes #[0x49, 0xC7, 4, 0x24, 0, 0, 0, 128]
+  check (emitX64FastWinStoreImm {} 0 .b8 0 0).bytes #[0x31, 0xC0, 0x48, 0x89, 2]
+  check (emitX64FastWinStoreImm {} 0 .b4 0 1).bytes #[0xC7, 2, 1, 0, 0, 0]
+
 def main (args : List String) : IO Unit := do
+  checkCompact
   let bytes ← encodings
   if let some path := args.head? then IO.FS.writeBinFile path bytes
   checkPlan

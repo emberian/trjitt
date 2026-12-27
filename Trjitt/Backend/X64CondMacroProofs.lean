@@ -499,13 +499,12 @@ theorem x64Spec_macro_boolCset64 (prof : Profile) (zones : ZoneMap)
         hflm
     have hfAll := ((hf1.weaken (z₂ := 0) (condMacroMask_sub_f dst) (by decide)).trans
       (hf23.weaken (z₂ := 0) (condMacroMask_sub_dstf dst) (by decide))).weaken (z₂ := 0) (u32_self_subset _) (by decide)
-    have hhd3_len : (movzx8_64 (hostReg dst) (hostReg dst)).length = 4 := rfl
     refine ⟨hfAll, ?_, x64Frame_preserve_loadedX64_pure hfAll hpre.2.1,
       x64SimRel_update_of_frame hrel1 (hf23.weaken (z₂ := 0) (condMacroMask_sub_dstf dst) (by decide))
         (condMacroMask_disj_other dst) ?_,
       by rw [hf23.gpr x64Cu (condMacroMask_disj_cu_of_dstf dst), hf1.gpr x64Cu condMacroMask_disj_cu_of_f],
       by rw [hfl3, hfl2, rflags_cond_rf_false, rflags_cond_rf_false, hfl1]⟩
-    · rw [hst3.rip_eq, hrip2, addr_add_add, hsz123, hd3, hhd3_len]; congr 1; omega
+    · rw [hst3.rip_eq, hrip2, addr_add_add, hsz123, hd3]; congr 1; omega
     · rw [hst3.gprs_eq, gprs_get_set_self, hst2.gprs_eq, gprs_get_set_self]
       have hcondSet : s1.cpu.rflags.cond setCc.code = (taken != invert) := by
         dsimp only [setCc]

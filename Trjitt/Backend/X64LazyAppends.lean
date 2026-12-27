@@ -303,6 +303,11 @@ instance appends_emitMov32mi {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf
   h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitMov32mi; x64_prefix))
 
+instance appends_emitMov64mi {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : Int32)
+    [h : Appends P b₀ b] : Appends P b₀ (emitMov64mi b base disp imm) :=
+  h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
+    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitMov64mi; x64_prefix))
+
 instance appends_emitXor64rm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg) (disp : Int32)
     [h : Appends P b₀ b] : Appends P b₀ (emitXor64rm b dst base disp) :=
   h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
@@ -675,7 +680,7 @@ instance appends_emitX64FastFrameStoreReg {P : UInt32 → Prop} {b₀ : CodeBuf}
 instance appends_emitX64FastFrameStoreImm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
     (w : MemWidth) (off : Int16) (imm : Int32) [Appends P b₀ b] :
     Appends P b₀ (emitX64FastFrameStoreImm b w off imm) := by
-  unfold emitX64FastFrameStoreImm; cases w <;> infer_instance
+  unfold emitX64FastFrameStoreImm emitFastStoreImmAt; cases w <;> infer_instance
 
 instance appends_emitX64FastWinLoad {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
     (ws : UInt8) (w : MemWidth) (dst : Reg) (delta : UInt16) [Appends P b₀ b] :
@@ -690,7 +695,7 @@ instance appends_emitX64FastWinStoreReg {P : UInt32 → Prop} {b₀ : CodeBuf} (
 instance appends_emitX64FastWinStoreImm {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf)
     (ws : UInt8) (w : MemWidth) (delta : UInt16) (imm : Int32) [Appends P b₀ b] :
     Appends P b₀ (emitX64FastWinStoreImm b ws w delta imm) := by
-  unfold emitX64FastWinStoreImm; cases w <;> infer_instance
+  unfold emitX64FastWinStoreImm emitFastStoreImmAt; cases w <;> infer_instance
 
 instance appends_emitX64WinStart {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (wReg : X64Reg)
     (baseReg : Reg) (minOff : Int32) [Appends P b₀ b] :

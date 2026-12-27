@@ -236,14 +236,19 @@ theorem x64FrameBias_bound (ir : PackedIrProg) (cfg : AgaveConfig) :
   let (b1, hSrc) := resolveGuestSrc b src rax
   emitMemStoreWidth b1 w x64FrameTop (Int32.ofInt off.toInt) hSrc
 
+/-- A dword immediate already has the desired encoding. REX.W C7 sign extends
+    a nonzero immediate for a qword store. For zero, XOR plus MOV saves two bytes. -/
+@[inline] def emitFastStoreImmAt (b : CodeBuf) (w : MemWidth) (base : X64Reg)
+    (disp imm : Int32) : CodeBuf :=
+  match w with
+  | .b4 => emitMov32mi b base disp imm.toUInt32
+  | .b8 => if imm == 0 then emitMemStoreWidth (emitSext32Compact b rax imm) .b8 base disp rax
+           else emitMov64mi b base disp imm
+  | _ => emitMemStoreWidth (emitSext32Compact b rax imm) w base disp rax
+
 /-- Emit a `fastFrameStoreImm`: `mem[rbp + off] := sext32(imm)` (`0` bounds check!). -/
 @[inline] def emitX64FastFrameStoreImm (b : CodeBuf) (w : MemWidth) (off : Int16) (imm : Int32) : CodeBuf :=
-  let disp := Int32.ofInt off.toInt
-  match w with
-  | .b4 => emitMov32mi b x64FrameTop disp imm.toUInt32
-  | _ =>
-    let b1 := emitSext32Compact b rax imm
-    emitMemStoreWidth b1 w x64FrameTop disp rax
+  emitFastStoreImmAt b w x64FrameTop (Int32.ofInt off.toInt) imm
 
 /-- Emit a 1-instruction `fastWinLoad`: `dst := mem[winReg + delta]` (`0` `test rcx; je`!). -/
 @[inline] def emitX64FastWinLoad (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (dst : Reg) (delta : UInt16) : CodeBuf :=
@@ -258,13 +263,7 @@ theorem x64FrameBias_bound (ir : PackedIrProg) (cfg : AgaveConfig) :
 
 /-- Emit a `fastWinStoreImm`: `mem[winReg + delta] := sext32(imm)` (`0` `test rcx; je`!). -/
 @[inline] def emitX64FastWinStoreImm (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (delta : UInt16) (imm : Int32) : CodeBuf :=
-  let disp := Int32.ofInt delta.toNat
-  let wr := winHostReg winSlot
-  match w with
-  | .b4 => emitMov32mi b wr disp imm.toUInt32
-  | _ =>
-    let b1 := emitSext32Compact b rax imm
-    emitMemStoreWidth b1 w wr disp rax
+  emitFastStoreImmAt b w (winHostReg winSlot) (Int32.ofInt delta.toNat) imm
 
 /-! ## 2. Granlund-Montgomery Constant Division & Modulo on Zen 5 (`0` 30-Cycle `DIV`!) -/
 

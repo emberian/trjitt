@@ -359,6 +359,11 @@ instance grew_emitMov32mi {b₀ : CodeBuf} (b : CodeBuf) (base : X64Reg) (disp :
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitMov32mi; x64_prefix)
 
+instance grew_emitMov64mi {b₀ : CodeBuf} (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : Int32)
+    [h : Grew b₀ b] : Grew b₀ (emitMov64mi b base disp imm) :=
+  h.pure (by rcases b with ⟨_, _, _⟩; rfl)
+    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitMov64mi; x64_prefix)
+
 instance grew_emitXor64rm {b₀ : CodeBuf} (b : CodeBuf) (dst base : X64Reg) (disp : Int32)
     [h : Grew b₀ b] : Grew b₀ (emitXor64rm b dst base disp) :=
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
@@ -769,7 +774,7 @@ instance grew_emitX64FastFrameStoreReg {b₀ : CodeBuf} (b : CodeBuf)
 instance grew_emitX64FastFrameStoreImm {b₀ : CodeBuf} (b : CodeBuf)
     (w : MemWidth) (off : Int16) (imm : Int32) [Grew b₀ b] :
     Grew b₀ (emitX64FastFrameStoreImm b w off imm) := by
-  unfold emitX64FastFrameStoreImm; cases w <;> infer_instance
+  unfold emitX64FastFrameStoreImm emitFastStoreImmAt; cases w <;> infer_instance
 
 instance grew_emitX64FastWinLoad {b₀ : CodeBuf} (b : CodeBuf)
     (ws : UInt8) (w : MemWidth) (dst : Reg) (delta : UInt16) [Grew b₀ b] :
@@ -784,7 +789,7 @@ instance grew_emitX64FastWinStoreReg {b₀ : CodeBuf} (b : CodeBuf)
 instance grew_emitX64FastWinStoreImm {b₀ : CodeBuf} (b : CodeBuf)
     (ws : UInt8) (w : MemWidth) (delta : UInt16) (imm : Int32) [Grew b₀ b] :
     Grew b₀ (emitX64FastWinStoreImm b ws w delta imm) := by
-  unfold emitX64FastWinStoreImm; cases w <;> infer_instance
+  unfold emitX64FastWinStoreImm emitFastStoreImmAt; cases w <;> infer_instance
 
 instance grew_emitX64WinStart {b₀ : CodeBuf} (b : CodeBuf) (wReg : X64Reg)
     (baseReg : Reg) (minOff : Int32) [Grew b₀ b] :

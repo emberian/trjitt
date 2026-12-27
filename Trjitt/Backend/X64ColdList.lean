@@ -195,9 +195,9 @@ instance en_emitRor16imm (b : CodeBuf) (r : X64Reg) (i : UInt8) :
 instance em_emitRor16imm {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (r : X64Reg) (i : UInt8) :
     Em b (emitRor16imm b1 r i) (xs ++ [.ins (ror16imm r i)]) := ⟨h.out.trans (EN.out (b' := emitRor16imm b1 r i))⟩
 instance en_emitMov8mr (b : CodeBuf) (s : X64Reg) (o : Int32) (r : X64Reg) :
-    EN b (emitMov8mr b s o r) [.ins (mov8mr s o r)] := ⟨ins_emits (X64Lazy.emitMov8mr_bytes b s o r) (by rcases b with ⟨_, _, _⟩; rfl)⟩
+    EN b (emitMov8mr b s o r) [.ins (mov8mrCompact s o r)] := ⟨ins_emits (X64Lazy.emitMov8mr_bytes b s o r) (by rcases b with ⟨_, _, _⟩; rfl)⟩
 instance em_emitMov8mr {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (s : X64Reg) (o : Int32) (r : X64Reg) :
-    Em b (emitMov8mr b1 s o r) (xs ++ [.ins (mov8mr s o r)]) := ⟨h.out.trans (EN.out (b' := emitMov8mr b1 s o r))⟩
+    Em b (emitMov8mr b1 s o r) (xs ++ [.ins (mov8mrCompact s o r)]) := ⟨h.out.trans (EN.out (b' := emitMov8mr b1 s o r))⟩
 instance en_emitMov16mr (b : CodeBuf) (s : X64Reg) (o : Int32) (r : X64Reg) :
     EN b (emitMov16mr b s o r) [.ins (mov16mr s o r)] := ⟨ins_emits (X64Lazy.emitMov16mr_bytes b s o r) (by rcases b with ⟨_, _, _⟩; rfl)⟩
 instance em_emitMov16mr {b b1 : CodeBuf} {xs : List Item} [h : Em b b1 xs] (s : X64Reg) (o : Int32) (r : X64Reg) :

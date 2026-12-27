@@ -202,12 +202,28 @@ def movsxd (dst src : X64Reg) : List Byte :=
   [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x63#8, modrmByte 3 dst.val src.val]
 
 /-- `MOVZX r64, r8` (`REX.W 0F B6 /r`, zero-extending low 8 bits of `src` to 64 bits). -/
-def movzx8_64 (dst src : X64Reg) : List Byte :=
+def movzx8_64Rex (dst src : X64Reg) : List Byte :=
   [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x0F#8, 0xB6#8, modrmByte 3 dst.val src.val]
 
+/-- Only AL through BL keep their meaning without REX. -/
+@[inline] def legacyByteOperands (dst src : X64Reg) : Bool := dst.val < 8 && src.val < 4
+
+/-- A 32-bit destination already clears the upper 32 bits. -/
+def movzx8_64 (dst src : X64Reg) : List Byte :=
+  if legacyByteOperands dst src then [0x0F#8, 0xB6#8, modrmByte 3 dst.val src.val]
+  else movzx8_64Rex dst src
+
 /-- `MOVZX r64, r16` (`REX.W 0F B7 /r`, zero-extending low 16 bits of `src` to 64 bits). -/
-def movzx16_64 (dst src : X64Reg) : List Byte :=
+def movzx16_64Rex (dst src : X64Reg) : List Byte :=
   [rexByte true (dst.val ≥ 8) false (src.val ≥ 8), 0x0F#8, 0xB7#8, modrmByte 3 dst.val src.val]
+
+/-- Word operands allow all eight legacy registers. -/
+@[inline] def legacyWordOperands (dst src : X64Reg) : Bool := dst.val < 8 && src.val < 8
+
+/-- A 32-bit destination already clears the upper 32 bits. -/
+def movzx16_64 (dst src : X64Reg) : List Byte :=
+  if legacyWordOperands dst src then [0x0F#8, 0xB7#8, modrmByte 3 dst.val src.val]
+  else movzx16_64Rex dst src
 
 /-- `MOVSX r64, r8` (`REX.W 0F BE /r`, sign-extending low 8 bits of `src` to 64 bits). -/
 def movsx8_64 (dst src : X64Reg) : List Byte :=
@@ -264,6 +280,15 @@ def mov16mr (base : X64Reg) (disp : Int32) (src : X64Reg) : List Byte :=
 /-- `MOV byte [base + disp], r8` (`REX 88 /r` — REX always emitted so regs 4..7 are `spl/bpl/sil/dil`). -/
 def mov8mr (base : X64Reg) (disp : Int32) (src : X64Reg) : List Byte :=
   [rexByte false (src.val ≥ 8) false (base.val ≥ 8), 0x88#8] ++ encodeMemRM src.val base disp
+
+/-- A guest byte store needs REX for an extended base or a source other than AL through BL. -/
+def mov8mrCompact (base : X64Reg) (disp : Int32) (src : X64Reg) : List Byte :=
+  if legacyByteOperands base src then 0x88#8 :: encodeMemRM src.val base disp
+  else mov8mr base disp src
+
+/-- Store a sign-extended immediate as a qword (REX.W C7 /0 id). -/
+def mov64mi (base : X64Reg) (disp : Int32) (imm : Int32) : List Byte :=
+  [rexByte true false false (base.val ≥ 8), 0xC7#8] ++ encodeMemRM 0 base disp ++ le32 imm.toUInt32
 
 /-- `MOV dword [base + disp], imm32` (`[REX] C7 /0 id`). -/
 def mov32mi (base : X64Reg) (disp : Int32) (imm : UInt32) : List Byte :=
@@ -1721,6 +1746,34 @@ theorem decode_mov8mr (feat : Features) (fetch : Nat → Option Byte) (base : X6
   simp [hreg, hmlen, hrex_ne, reg_recombine_prop]
   rfl
 
+theorem decode_mov8mrCompact (feat : Features) (fetch : Nat → Option Byte) (base : X64Reg) (disp : Int32) (src : X64Reg)
+    (hf : FetchMatches fetch (mov8mrCompact base disp src)) :
+    Decode.decode feat fetch =
+      .ok ⟨.mov, 8,
+           [.mem ⟨none, some base.val, none, 1, Decode.sext 32 64 disp.toUInt32.toNat, false, false, 8⟩,
+            .reg ⟨8, src.val, false⟩],
+           (mov8mrCompact base disp src).length, none, false, none, false, 0⟩ := by
+  by_cases h : legacyByteOperands base src = true
+  · simp only [mov8mrCompact, h, ↓reduceIte] at hf ⊢
+    simp only [legacyByteOperands, Bool.and_eq_true, decide_eq_true_eq] at h
+    have hlen := encodeMemRM_len_le src.val base disp
+    have hmlen : (0x88#8 :: encodeMemRM src.val base disp).length =
+        1 + (encodeMemRM src.val base disp).length := by simp; omega
+    have hb0 := hf 0 (by omega)
+    simp only [List.getElem_cons_zero] at hb0
+    have hrm_f : ∀ i (hi : i < (encodeMemRM src.val base disp).length),
+        fetch (1 + i) = some (encodeMemRM src.val base disp)[i] := by
+      intro i hi; have h2 := hf (i + 1) (by omega); simpa [Nat.add_comm] using h2
+    have hb1 := hrm_f 0 (by omega)
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    have ⟨hrm, hreg⟩ := decodeRM_encodeMemRM fetch {} 1 src.val base disp rfl rfl
+      (by simp [Pfx.x]) (by simp [Pfx.b, show ¬ base.val ≥ 8 by omega]) (by omega) hrm_f
+    trjitt_x86_decode
+    simp [D_pure, hreg, hmlen, show src.val % 8 = src.val by omega, show ¬ 4 ≤ src.val by omega] <;>
+      first | rfl | omega
+  · simp only [mov8mrCompact, h, ↓reduceIte] at hf ⊢
+    exact decode_mov8mr feat fetch base disp src hf
+
 /-- Universal decode certification for `XOR r64, [base + disp]` (`REX.W 33 /r`). -/
 theorem decode_xor64rm (feat : Features) (fetch : Nat → Option Byte) (dst base : X64Reg) (disp : Int32)
     (hf : FetchMatches fetch (xor64rm dst base disp)) :
@@ -1745,29 +1798,69 @@ theorem decode_xor64rm (feat : Features) (fetch : Nat → Option Byte) (dst base
   simp [hreg, hmlen, reg_recombine_prop]
 
 /-- Universal decode certification for `MOVZX r64, r8` (`REX.W 0F B6 /r`). -/
-theorem decode_movzx8_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
-    (hf : FetchMatches fetch (movzx8_64 dst src)) :
+theorem decode_movzx8_64Rex (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movzx8_64Rex dst src)) :
     Decode.decode feat fetch =
       .ok ⟨.movzx, 64, [.reg ⟨64, dst.val, false⟩, .reg ⟨8, src.val, false⟩], 4, none, false, none, false, 0⟩ := by
-  have hb0 := hf 0 (by simp [movzx8_64]); have hb1 := hf 1 (by simp [movzx8_64])
-  have hb2 := hf 2 (by simp [movzx8_64]); have hb3 := hf 3 (by simp [movzx8_64])
-  simp only [movzx8_64, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hb0 := hf 0 (by simp [movzx8_64Rex]); have hb1 := hf 1 (by simp [movzx8_64Rex])
+  have hb2 := hf 2 (by simp [movzx8_64Rex]); have hb3 := hf 3 (by simp [movzx8_64Rex])
+  simp only [movzx8_64Rex, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
   have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
   have hrex_ne : (rexByte true (dst.val ≥ 8) false (src.val ≥ 8)).toNat ≠ 0 := by
     have := (rexByte_bounds true (dst.val ≥ 8) false (src.val ≥ 8)).1; omega
   trjitt_x86_decode
   simp [hrex_ne]
 
+theorem decode_movzx8_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movzx8_64 dst src)) :
+    let width := if legacyByteOperands dst src then 32 else 64
+    Decode.decode feat fetch = .ok ⟨.movzx, width,
+      [.reg ⟨width, dst.val, false⟩, .reg ⟨8, src.val, false⟩],
+      (movzx8_64 dst src).length, none, false, none, false, 0⟩ := by
+  by_cases h : legacyByteOperands dst src = true
+  · simp only [movzx8_64, h, ↓reduceIte, List.length_cons, List.length_nil] at hf ⊢
+    have hb0 := hf 0 (by simp)
+    have hb1 := hf 1 (by simp)
+    have hb2 := hf 2 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    simp only [legacyByteOperands, Bool.and_eq_true, decide_eq_true_eq] at h
+    have hsrc : src.val % 8 = src.val := Nat.mod_eq_of_lt (by omega)
+    trjitt_x86_decode
+    simp [Nat.mod_eq_of_lt h.1, hsrc, show ¬ (4 ≤ src.val) by omega]
+  · simp only [movzx8_64, h, ↓reduceIte] at hf ⊢
+    exact decode_movzx8_64Rex feat fetch dst src hf
+
 /-- Universal decode certification for `MOVZX r64, r16` (`REX.W 0F B7 /r`). -/
-theorem decode_movzx16_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
-    (hf : FetchMatches fetch (movzx16_64 dst src)) :
+theorem decode_movzx16_64Rex (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movzx16_64Rex dst src)) :
     Decode.decode feat fetch =
       .ok ⟨.movzx, 64, [.reg ⟨64, dst.val, false⟩, .reg ⟨16, src.val, false⟩], 4, none, false, none, false, 0⟩ := by
-  have hb0 := hf 0 (by simp [movzx16_64]); have hb1 := hf 1 (by simp [movzx16_64])
-  have hb2 := hf 2 (by simp [movzx16_64]); have hb3 := hf 3 (by simp [movzx16_64])
-  simp only [movzx16_64, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
+  have hb0 := hf 0 (by simp [movzx16_64Rex]); have hb1 := hf 1 (by simp [movzx16_64Rex])
+  have hb2 := hf 2 (by simp [movzx16_64Rex]); have hb3 := hf 3 (by simp [movzx16_64Rex])
+  simp only [movzx16_64Rex, List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2 hb3
   have hp := prefixes_rex_opc fetch _ _ hb0 hb1 (rexByte_bounds _ _ _ _) (by decide)
   trjitt_x86_decode
+
+theorem decode_movzx16_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)
+    (hf : FetchMatches fetch (movzx16_64 dst src)) :
+    let width := if legacyWordOperands dst src then 32 else 64
+    Decode.decode feat fetch = .ok ⟨.movzx, width,
+      [.reg ⟨width, dst.val, false⟩, .reg ⟨16, src.val, false⟩],
+      (movzx16_64 dst src).length, none, false, none, false, 0⟩ := by
+  by_cases h : legacyWordOperands dst src = true
+  · simp only [movzx16_64, h, ↓reduceIte, List.length_cons, List.length_nil] at hf ⊢
+    have hb0 := hf 0 (by simp)
+    have hb1 := hf 1 (by simp)
+    have hb2 := hf 2 (by simp)
+    simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hb0 hb1 hb2
+    have hp := prefixes_no_rex_opc fetch _ hb0 (by decide)
+    simp only [legacyWordOperands, Bool.and_eq_true, decide_eq_true_eq] at h
+    have hsrc : src.val % 8 = src.val := Nat.mod_eq_of_lt (by omega)
+    trjitt_x86_decode
+    simp [Nat.mod_eq_of_lt h.1, hsrc, show ¬ (8 ≤ src.val) by omega]
+  · simp only [movzx16_64, h, ↓reduceIte] at hf ⊢
+    exact decode_movzx16_64Rex feat fetch dst src hf
 
 /-- Universal decode certification for `MOVSX r64, r8` (`REX.W 0F BE /r`). -/
 theorem decode_movsx8_64 (feat : Features) (fetch : Nat → Option Byte) (dst src : X64Reg)

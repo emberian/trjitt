@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # tests/run_all.sh [NAME...]: build and run every test of this directory, or those named; from anywhere, after `lake build` (README, "Build and check").
 #
-# One line a test: ok, RED or skip, with the reason. The exit code is 1 when a test is red, when a file of tests/ is not in the table below, or, with
-# NO_SKIP=1, when anything was skipped. What a test needs and does not find is a skip, never an ok.
+# Each distinct name runs once. Unknown names reject the whole request before any test runs.
+# One line a test: ok, RED or skip (including exit 77). Exit 1 on a RED, an unlisted test source,
+# or, with NO_SKIP=1, any skip. Reusing TEST_OUT puts the next run in a fresh subdirectory.
 #
 # A time limit says something on a quiet machine only: the tests that have one report it, and enforce it with TRJITT_TEST_TIMING=1.
 #
@@ -16,11 +17,12 @@
 #   TEST_POOL      "SELL.bin BUY.bin": two of them on one PumpSwap pool
 #   TEST_RUNS      a directory of recorded program runs (the format is in tests/keep_run_replay.c), for the replays of kinds
 #   TEST_ENVELOPES "PROGRAM.so FILE.env...": recorded calls of one program (scripts/slot-spec-envelopes)
+#     kind_facts_replay, slot_spec_conformance_recorded and slotspec_fission_tree_recorded
 #   TEST_CLMM      a world of concentrated-liquidity transactions (scripts/block-replay/clmm_world.py)
 #   TEST_RACE      the programs of scripts/complected-defi-race (fetch_programs.py), a directory of NAME.so
 set -uo pipefail
 cd "$(dirname "$0")/.."
-LIB=${LEAN_LIB_DIR:-$PWD/.lake/build/lib}; OUT=${TEST_OUT:-$(mktemp -d)}; mkdir -p "$OUT/bin" "$OUT/obj"
+LIB=${LEAN_LIB_DIR:-$PWD/.lake/build/lib}
 export LEAN=${LEAN:-lake env lean}
 read -ra LEANC <<< "$LEAN"
 OS=$(uname); case $(uname -m) in x86_64|amd64) ARCH=x86;; *) ARCH=arm;; esac
@@ -29,12 +31,35 @@ ENGINE="ffi/trjitt_simd_batch.c sim/trjitt_sim_engine.c"
 FISSION="$(ls sim/pool_fission*.c | grep -v clmm | tr '\n' ' ') sim/trjitt_sim_engine.c"
 FLAGS="-std=gnu17 -O2 -Wall -pthread -Iinclude -Isim -Iffi -Itests"
 
-NAMES=(); declare -a WHAT=() WHY=()
-add() { NAMES+=("$1"); WHY+=("$2"); shift 2; WHAT+=("$(printf '%q ' "$@")"); }
+contains() {
+  local key=$1 item; shift
+  for item; do [[ $item == "$key" ]] && return 0; done
+  return 1
+}
+NAMES=(); declare -a WHAT=() WHY=() SOURCES=()
+add() {
+  local f
+  if contains "$1" "${NAMES[@]}"; then echo "duplicate test: $1"; exit 1; fi
+  NAMES+=("$1"); WHY+=("$2"); shift 2; WHAT+=("$(printf '%q ' "$@")")
+  # For c/l only the driver is a source. Its other arguments may be recording paths.
+  case ${1:-} in
+    run_c) SOURCES+=("$2.c");;
+    tests/run_lean.sh) SOURCES+=("${2#tests/}");;
+    *) for f; do case $f in tests/*) SOURCES+=("${f#tests/}");; esac; done;;
+  esac
+}
 c() { local n=$1; shift; add "$n" "" run_c "$n" "$@"; }              # c NAME "more sources and flags" ARGUMENT...
 l() { local n=$1; shift; add "$n" "" tests/run_lean.sh "tests/$n.lean" "$@"; }
-# only CONDITION REASON TEST...: a skip unless the condition holds
-only() { local cond=$1 why=$2; shift 2; if eval "$cond"; then "$@"; else add "$2" "$why"; fi; }
+# only CONDITION REASON {c|l|add} ...: register the source even when the test will skip.
+only() {
+  local cond=$1 why=$2 i=${#NAMES[@]}; shift 2
+  "$@"
+  if ! eval "$cond"; then WHY[i]=$why; fi
+}
+have_files() {
+  local f
+  for f; do [ -f "$f" ] && [ -r "$f" ] || return 1; done
+}
 
 object() { # a source file that several tests link is compiled once: prints the object, when it is there
   local o=$OUT/obj/${1//\//_}.o
@@ -145,8 +170,10 @@ c region_mem ""
 c window_cow_alias ""
 only "$x86" "x86-64 only" c x64_xmm_cow ""
 only "$corpus" "$nocorpus" c zero_stall_tiering ""
-only "$corpus" "$nocorpus" c slot_spec_conformance ""
-only "$corpus" "$nocorpus" c slotspec_fission_tree ""
+tokens='have_files corpus/mainnet/{spl_token,spl_token_2022}.so'
+only "$tokens" "needs both SPL Token programs in corpus/mainnet" c slot_spec_conformance ""
+only "$tokens && have_files corpus/mainnet/{lean_proof_market,jupiter_v6}.so" \
+  "needs both SPL Token programs, lean_proof_market and jupiter_v6 in corpus/mainnet" c slotspec_fission_tree ""
 only "$corpus" "$nocorpus" c token_fast_path ""
 arm_image=$arm
 if [ -n "${ARM64_CC:-}" ] && [ -n "${ARM64_RUNNER:-}" ]; then arm_image=true; fi
@@ -190,7 +217,18 @@ only '[ -f "${TEST_CLMM:-}" ]' "needs TEST_CLMM" c clmm_batch_conformance "sim/p
 for t in keep_run_replay kind_run_replay kind_live_replay kind_behind_replay; do
   only '[ -d "${TEST_ELF:-}" ] && [ -d "${TEST_RUNS:-}" ]' "needs TEST_ELF and TEST_RUNS" c $t "" "${TEST_ELF:-}" "${TEST_RUNS:-/none}"/*
 done
-only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}
+# Preserve word splitting and globs. Only kind_facts_replay accepts the optional --must-hit.
+# Both --recorded CLIs fall through to their default workloads without at least one envelope.
+# shellcheck disable=SC2206
+facts=( ${TEST_ENVELOPES:-} )
+envelopes=("${facts[@]}")
+if [[ ${facts[0]:-} == --must-hit ]]; then envelopes=("${facts[@]:1}"); fi
+recorded='[ ${#envelopes[@]} -ge 2 ] && have_files "${envelopes[@]}"'
+norecorded="needs TEST_ENVELOPES (readable PROGRAM.so FILE.env...)"
+only "$recorded" "$norecorded" c kind_facts_replay "" "${facts[@]}"
+for t in slot_spec_conformance slotspec_fission_tree; do
+  only "$recorded" "$norecorded" add "${t}_recorded" "" run_c "$t" "" --recorded "${envelopes[@]}"
+done
 only "python3 -c 'import unicorn' 2> /dev/null && [ -f \"\$LIB/lean/Trjitt/Backend/SkewImageWitness.olean\" ]" \
   "needs the Python module unicorn and Trjitt.Backend.SkewImageWitness" add skew_image "" skew_images
 # Lean tests, in Lean's interpreter.
@@ -211,16 +249,56 @@ only "$oleans" "$nooleans" l MultiTargetCompiler
 rv64='command -v "${QEMU_RISCV64:-qemu-riscv64-static}" > /dev/null && command -v "${CLANG:-clang-19}" > /dev/null && command -v ld.lld > /dev/null'
 only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $nooleans" add rv64_multitarget "" python3 tests/rv64_multitarget.py
 
-# Every file of tests/ is above, belongs to a test above, or says here what it is.
-BELONGS=" run_all Arm64ExtIsaAudit arm64_ext_isa_audit run-arm64-funded run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
- SkewImage SkewMeter Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
- LoopReentry loop_reentry_fixture loop_reentry_inputs \
- mainnet_run_bench simd_batch kind_handover_bench LoopLicmCensus "   # the last line: benchmarks, not tests
+# Custom commands name a shell function instead of a driver. Require the registration too.
+for f in block_profile_icache.c diff_fuzz_gate.c arm64_image_mem.c arm64_pubkey.c runtime_bundle_churn.c \
+         early_kernel.c avx512_byte_parity.c ClmmVectors.lean exact_division_conformance.c kind_memory.c \
+         path_store_conformance.c Arm64FundedIntrinsics.lean skew_image.py; do
+  if contains "${f%.*}" "${NAMES[@]}"; then SOURCES+=("$f"); fi
+done
+# Helpers, standalone audits and benchmarks. Match whole filenames.
+BELONGS=(
+  SkewImage.lean SkewMeter.lean LoopReentry.lean loop_reentry_fixture.c loop_reentry_inputs.py
+  run_all.sh run_lean.sh lean_ffi.c clmm_world.h elf_image.h kind_host.h sim_test_util.h
+  Arm64ExtIsaAudit.lean arm64_ext_isa_audit.c arm64_ext_isa_audit.sh run_ffi_extern_tcb_audit.sh ffi_extern_tcb_audit.c
+  Arm64ImageMem.lean Arm64Pubkey.lean Avx512ByteParity.lean Avx512EncoderVectors.lean
+  BlockLeaders.lean EarlyKernel.lean fission_cert_mutations.c account_roles_conformance.c
+  mainnet_run_bench.c simd_batch.c kind_handover_bench.c LoopLicmCensus.lean
+)
 missing=0
 for f in tests/*; do
-  n=$(basename "$f"); n=${n%.*}
-  case " ${NAMES[*]} $BELONGS" in *" $n "*) ;; *) echo "RED  $f is in no test of tests/run_all.sh"; missing=1;; esac
+  n=${f#tests/}
+  if [ -d "$f" ]; then
+    case $n in fixtures|conformance|__pycache__) continue;; esac
+  else
+    [ -f "$f" ] || continue
+    case $n in
+      *.c|*.h|*.cc|*.cpp|*.lean|*.py|*.sh|*.bash|*.bats|*.rs|*.pl|*.rb|*.zsh) ;;
+      *) [ -x "$f" ] || { IFS= read -r -n 2 magic < "$f" && [ "$magic" = '#!' ]; } || continue;;
+    esac
+    contains "$n" "${SOURCES[@]}" "${BELONGS[@]}" && continue
+  fi
+  echo "RED  $f is in no test of tests/run_all.sh"; missing=1
 done
+
+unknown=0
+for n; do
+  if ! contains "$n" "${NAMES[@]}"; then printf 'no such test: %s\n' "$n"; unknown=1; fi
+done
+[ "$unknown" = 0 ] || exit 1
+picked=()
+for i in "${!NAMES[@]}"; do
+  if [ $# = 0 ] || contains "${NAMES[$i]}" "$@"; then picked+=("$i"); fi
+done
+[ ${#picked[@]} -gt 0 ] || { echo "no such test: $*"; exit 1; }
+
+# Claim a fresh status directory. Keep previous results and logs intact on reuse.
+OUT=${TEST_OUT:-$(mktemp -d)} || exit 1
+mkdir -p "$OUT" || exit 1
+if [ -e "$OUT/results" ] || ! mkdir "$OUT/status" 2>/dev/null; then
+  OUT=$(mktemp -d "$OUT/run.XXXXXXXX") || exit 1
+  mkdir "$OUT/status" || exit 1
+fi
+mkdir -p "$OUT/bin" "$OUT/obj" || exit 1
 
 one() { # index -> one line
   local i=$1 n=${NAMES[$1]} t0=$SECONDS rc
@@ -230,17 +308,34 @@ one() { # index -> one line
   local pid=$!; ( sleep "${TEST_LIMIT:-600}"; echo "over the limit of ${TEST_LIMIT:-600} s" >> "$OUT/$n.log"; kill -- -"$pid" ) > /dev/null 2>&1 & local dog=$!
   trap 'kill -- -$pid -$dog 2> /dev/null; exit 1' TERM INT HUP
   wait $pid; rc=$?; kill -- -$dog 2> /dev/null
-  [ $rc = 0 ] && echo "ok   $n $((SECONDS - t0)) s | $(tail -n 1 "$OUT/$n.log" | cut -c1-140)" || echo "RED  $n rc=$rc $((SECONDS - t0)) s | $(tail -n 1 "$OUT/$n.log" | cut -c1-140) | $OUT/$n.log"
+  local last
+  last=$(tail -n 1 "$OUT/$n.log" | cut -c1-140)
+  case $rc in
+    0)  echo "ok   $n $((SECONDS - t0)) s | $last";;
+    77) echo "skip $n: rc=77 | $last";;
+    *)  echo "RED  $n rc=$rc $((SECONDS - t0)) s | $last | $OUT/$n.log";;
+  esac
 }
-picked=(); for i in "${!NAMES[@]}"; do if [ $# = 0 ] || [[ " $* " == *" ${NAMES[$i]} "* ]]; then picked+=("$i"); fi; done
-[ ${#picked[@]} -gt 0 ] || { echo "no such test: $*"; exit 1; }
 trap 'kill $(jobs -p) 2> /dev/null; wait; echo "stopped; logs in $OUT"; exit 1' TERM INT HUP
 for i in "${picked[@]}"; do
   while [ "$(jobs -rp | wc -l)" -ge "${TEST_JOBS:-4}" ]; do sleep 0.2; done
-  one "$i" >> "$OUT/results" &
+  one "$i" > "$OUT/status/${NAMES[$i]}" &
 done
 wait
-sort "$OUT/results"
-ok=$(grep -c '^ok' "$OUT/results"); red=$(grep -c '^RED' "$OUT/results"); skip=$(grep -c '^skip' "$OUT/results")
+# Check the identity and cardinality of every result, even if a worker printed nothing.
+ok=0 red=0 skip=0
+for i in "${picked[@]}"; do
+  n=${NAMES[$i]}
+  lines=()
+  while IFS= read -r line; do lines+=("$line"); done < "$OUT/status/$n"
+  case "${#lines[@]}:${lines[0]-}" in
+    "1:ok   $n "*) ok=$((ok + 1));;
+    "1:skip $n: "*) skip=$((skip + 1));;
+    "1:RED  $n "*) red=$((red + 1));;
+    *) red=$((red + 1)); echo "RED  $n expected one result, see $OUT/status/$n"; continue;;
+  esac
+  printf '%s\n' "${lines[0]}"
+done > "$OUT/results" || exit 1
+sort "$OUT/results" || exit 1
 echo "$ok ok, $red red, $skip skipped; logs in $OUT"
 [ "$red" = 0 ] && [ $missing = 0 ] && { [ "${NO_SKIP:-0}" = 0 ] || [ "$skip" = 0 ]; }

@@ -754,6 +754,7 @@ import Trjitt.AssuranceCapstone
 import Trjitt.ElfExportsProved
 import Trjitt.Ir.BaseOffsetFoldWf
 import Trjitt.UnifiedCapstone
+import Trjitt.SkewReplay
 import Trjitt.Ir.SlotSpecLogObs
 import Trjitt.FfiSlabModelSound
 import Trjitt.Decompile.CKernelVerifiedEmit

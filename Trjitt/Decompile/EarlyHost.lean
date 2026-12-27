@@ -35,8 +35,8 @@ structure Held (Name : Type) where
 
 /-- **A turn of the host that compares names**: from the bank `B` to `B'`, with the names `now` that the accounts have when it compares. -/
 structure VersionTurn {Name : Type} (t : Tx) (h : Held Name) (now : Nat → Name) (B B' : Bank) (r : Receipt) : Prop where
-  /-- **Names**: while an account has the name that came with a copy, it is that copy, in all of its lamports, owner, length, data and flags. A name does not come back for other contents while a result
-  that has it is held. No account is a name as well.
+  /-- **Names**: while an account has the name that came with a copy, it is that copy, in the fields of `AcctSt` (lamports, owner, length and data).
+  Flags outside this model require a separate host check. A name must not be reused for different contents while the copy is held.
   emberdancer: `fd_accdb_read_named`, `fd_accdb_names`. `test_named_vs_commit`, `test_named_weave`, `test_named_class_full`, `test_named_recycled`. -/
   names : ∀ g, t.names g = true → now g = h.name g → B g = h.copy g
   /-- **Inputs**: what the transaction comes to is a function of the accounts that it names, and that function is the same for the early run and at the turn. `names` therefore has more than
@@ -198,11 +198,37 @@ def busy : Bank := fun g => if g = 7 then acct 5 1 2 else early g
 
 def left : Bank × Receipt := (payTx.run early).getD (early, ⟨0, none⟩)
 
+/-- The special case where the contents themselves serve as names. For independent
+    counters, see `byVersionNumbers`. -/
 theorem byVersions : ∃ B' r, VersionTurn payTx (Name := AcctSt) ⟨early, early, left.1, left.2⟩ busy busy B' r ∧ (B' 7).lam = 5 ∧ (B' 1).lam = 101 := by
   have h7 : ∀ g, payTx.names g = true → busy g = early g := fun g hg => by
     have : g < 3 := by simpa [payTx] using hg
     simp only [busy, show g ≠ 7 by omega, ↓reduceIte]
   refine ⟨_, _, ⟨fun g _ e => e, ⟨payQ, payTx_runs⟩, rfl, h7, rfl, rfl⟩, ?_, ?_⟩ <;> decide
+
+/-- A write to slot 7 increments just that slot's version. The version test
+    detects the changed account, and all three named accounts still pass. -/
+theorem byVersionNumbers :
+    let saved := fun g : Nat => 10 + g
+    let now := fun g => if g = 7 then saved g + 1 else saved g
+    now 7 ≠ saved 7 ∧ (busy 7).lam ≠ (early 7).lam ∧
+    (∀ g, now g = saved g → busy g = early g) ∧
+    ∃ B' r, VersionTurn payTx ⟨early, saved, left.1, left.2⟩ now busy B' r ∧
+      (B' 7).lam = 5 ∧ (B' 1).lam = 101 := by
+  intro saved now
+  have sound : ∀ g, now g = saved g → busy g = early g := by
+    intro g he
+    by_cases hg : g = 7
+    · simp [now, hg] at he
+    · simp [busy, hg]
+  have same : ∀ g, payTx.names g = true → now g = saved g := by
+    intro g hg
+    have : g < 3 := by simpa [payTx] using hg
+    simp [now, show g ≠ 7 by omega]
+  refine ⟨by decide, by decide, sound, _, _,
+    ⟨fun g _ => sound g, ⟨payQ, payTx_runs⟩, rfl, same, rfl, rfl⟩, ?_, ?_⟩ <;> decide
+
+#trjitt_verify_axioms byVersionNumbers
 
 /-- By marks: the payer has less than on the bank of the early run, account 1 has more, and another byte of account 2 has changed. Byte 0 is read, byte 1 stored to. -/
 def later : Bank := bank 700 60 3 41 9

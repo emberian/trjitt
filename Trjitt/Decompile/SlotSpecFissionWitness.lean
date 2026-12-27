@@ -279,10 +279,28 @@ theorem any_batch (bank0 : BankState) (txs : List Tx) (h : txs.Pairwise fun a b 
 def bank : BankState := fun k => ⟨0, word (if k = pool then 200 else 5), ⟨#[]⟩, false⟩
 def txs : List Tx := [⟨10, ⟨#[1]⟩⟩, ⟨150, ⟨#[2]⟩⟩, ⟨95, ⟨#[3]⟩⟩]
 
-/-- Three transactions in one batch, and each of the three ends: the first is paid and leaves 190; the second, which no leaf holds, leaves 40; for
-the third that is too little. -/
+/-- Outcomes and final reserve of the three-transaction batch. The intermediate
+    reserves and dispatch decisions appear in `batch_routes`. -/
 theorem batch_ends : (seqExec sem bank txs).2 = [some 0, some 2, some 1] ∧ ((seqExec sem bank txs).1 pool).data = word 40 ∧
     txs.Pairwise (fun a b => a.who ≠ b.who ∧ b.who ≠ pool ∧ a.who ≠ pool) := by decide +kernel
+
+/-- Use each preceding transaction's actual output bank for the next lookup.
+    The middle amount exceeds the tree limit. The last exceeds the new reserve. -/
+theorem batch_routes :
+    let a : Tx := ⟨10, ⟨#[1]⟩⟩
+    let b : Tx := ⟨150, ⟨#[2]⟩⟩
+    let c : Tx := ⟨95, ⟨#[3]⟩⟩
+    let afterA := (sem.step bank a).1
+    let afterB := (sem.step afterA b).1
+    txs = [a, b, c] ∧
+      plan.hit #[] (enter a bank) = some 0 ∧ (afterA pool).data = word 190 ∧
+      plan.hit #[] (enter b afterA) = none ∧ (afterB pool).data = word 40 ∧
+      plan.hit #[] (enter c afterB) = some 1 ∧
+      ((sem.step afterB c).1 pool).data = word 40 := by
+  refine ⟨rfl, ?_⟩
+  decide +kernel
+
+#trjitt_verify_axioms batch_routes
 
 end Trjitt.Decompile.SlotSpecFission.Witness
 

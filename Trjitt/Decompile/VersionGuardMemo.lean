@@ -345,7 +345,10 @@ theorem Run.hit_partition {R : Registry} {shiftOf : Nat → UInt64} {a : GAcct} 
 /-- Commits one after the other: what each left, and the chunks that it wrote. -/
 def Rec.commits (r : Rec) (l : List (GAcct × UInt64)) : Rec := l.foldl (fun r q => ⟨q.1, r.ver + 1, r.stamp.commit true q.2⟩) r
 
-/-- **Commits that write none of the chunks that the guards read, however many, leave a hit a hit.** -/
+/-- The fold assumes unchanged headers and takes the dirty masks as supplied.
+    A hit survives while the counter stays below `overlay_` and both the prior
+    dirt and all supplied writes miss the guarded chunks. For the link to
+    actual table steps see `hit_commits_run`. -/
 theorem hit_commits (want : UInt64) : ∀ (l : List (GAcct × UInt64)) (r : Rec), (∀ q ∈ l, (r.stamp.chunks &&& q.2) = 0) →
     r.ver.toNat + l.length < overlay_.toNat → (r.stamp.chunks &&& r.stamp.dirty) = 0 → r.hit want = true → (r.commits l).hit want = true
   | [], _, _, _, _, h => h
@@ -361,6 +364,36 @@ theorem hit_commits (want : UInt64) : ∀ (l : List (GAcct × UInt64)) (r : Rec)
         have := congrArg UInt64.toNat e; rw [succ_ver hv1] at this; omega
       simp only [Rec.hit, guardMemoOk, Stamp.commit, ↓reduceIte, Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, beq_iff_eq]
       exact ⟨⟨h.1.1, hne⟩, .inr ⟨trivial, h1⟩⟩
+
+/-- Evidence for the `true` argument of each `Stamp.commit` in `Rec.commits`,
+    and coverage of the bytes changed since the immediately preceding account. -/
+def ValidChanges (shiftOf : Nat → UInt64) : GAcct → List (GAcct × UInt64) → Prop
+  | _, [] => True
+  | a, (b, d) :: l =>
+    SameHead b a ∧ Dirtied (shiftOf a.len) d b a ∧ ValidChanges shiftOf b l
+
+theorem hit_commits_run {R : Registry} {shiftOf : Nat → UInt64} {first r : Rec}
+    {want : UInt64} {l : List (GAcct × UInt64)}
+    (run : Run R shiftOf first r) (valid : ValidChanges shiftOf r.acct l)
+    (fresh : ∀ q ∈ l, (r.stamp.chunks &&& q.2) = 0)
+    (room : r.ver.toNat + l.length < overlay_.toNat)
+    (clean : (r.stamp.chunks &&& r.stamp.dirty) = 0) (hit : r.hit want = true) :
+    Run R shiftOf first (r.commits l) ∧ (r.commits l).hit want = true := by
+  refine ⟨?_, hit_commits want l r fresh room clean hit⟩
+  clear hit clean fresh
+  induction l generalizing r with
+  | nil => exact run
+  | cons q l ih =>
+    obtain ⟨a, d⟩ := q
+    obtain ⟨hs, hd, tail⟩ := valid
+    rw [List.length_cons] at room
+    have hv : r.ver.toNat + 1 < overlay_.toNat := by omega
+    have step : Step R shiftOf r ⟨a, r.ver + 1, r.stamp.commit true d⟩ :=
+      .commit (fun _ => hs) (fun _ => hd) hv
+    exact ih (.tail run step) tail (by
+      show (r.ver + 1).toNat + l.length < overlay_.toNat
+      rw [succ_ver hv]
+      omega)
 
 /-! ## A pool -/
 
@@ -401,6 +434,29 @@ theorem swap_step (r : Rec) (x y : UInt8) (hr : r.acct = pool x) (hv : r.ver.toN
     by_cases e : o = 64
     · subst e; decide
     · exact absurd (by simp [pool, e]) hne
+
+/-- The reserve changes twice in chunk 1 while the five guards on chunk 0
+    keep answering from the stamp at version 5. -/
+theorem two_swaps :
+    let r := start.commits [(pool 2, 2), (pool 3, 2)]
+    Run registry (fun _ => 6) ⟨pool 1, 5, {}⟩ r ∧ r.hit 1 = true ∧
+      r.ver = 7 ∧ r.acct.data 64 ≠ start.acct.data 64 ∧ evalGuards parts.1 r.acct = true := by
+  have dirty : ∀ x y, Dirtied 6 2 (pool x) (pool y) := by
+    intro x y o h
+    by_cases e : o = 64
+    · subst e; decide
+    · exact absurd (by simp [pool, e]) h
+  have ok : ValidChanges (fun _ => 6) start.acct [(pool 2, 2), (pool 3, 2)] :=
+    ⟨⟨⟨fun _ => rfl, rfl⟩, rfl⟩, dirty 2 1,
+     ⟨⟨fun _ => rfl, rfl⟩, rfl⟩, dirty 3 2, trivial⟩
+  obtain ⟨run, hit⟩ := hit_commits_run (want := 1) stamped ok
+    (by intro q h; simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl <;> decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  exact ⟨run, hit, by decide +kernel, by decide +kernel, run.hit_sound rfl hit⟩
+
+#trjitt_verify_axioms two_swaps
+#trjitt_verify_axioms hit_commits_run
 
 end Witness
 

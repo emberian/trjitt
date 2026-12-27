@@ -404,7 +404,7 @@ theorem loadRelocatedElf_wf {elf : ByteArray} {rel : RelocatedElf}
       obtain ⟨hentry, h⟩ := peel_guard h
       have hrel := ok_inj h
       subst hrel
-      have him := ro_image_size elf (roSections.qsort fun a b => shRelBase a < shRelBase b)
+      have him := ro_image_size elf (sortRoSections roSections)
         (shRelBase textSh) textSh.shSize
       have htagsz := tagLegacyInternalCallsWithFlag_size htag
       have hrsz : rodata.size = rodataTagged.size := by
@@ -940,7 +940,7 @@ theorem loadRelocatedElf_sizes {elf : ByteArray} {rel : RelocatedElf}
       obtain ⟨hentry, h⟩ := peel_guard h
       have hrel := ok_inj h
       subst hrel
-      have him := ro_image_size elf (roSections.qsort fun a b => shRelBase a < shRelBase b)
+      have him := ro_image_size elf (sortRoSections roSections)
         (shRelBase textSh) textSh.shSize
       have htagsz := tagLegacyInternalCallsWithFlag_size htag
       have hrsz : rodata.size = rodataTagged.size := by
@@ -1022,7 +1022,7 @@ def sectionImage (elf : ByteArray) (sortedRo : Array ElfShdr) (tb ts : Nat) : By
 
 /-- The read-only sections in the order the loader copies them. -/
 def sortRo (ro : Array ElfShdr) : Array ElfShdr :=
-  ro.qsort fun a b => shRelBase a < shRelBase b
+  sortRoSections ro
 
 /-- The lowest mapped address, where the image starts. -/
 def imageBase (ro : Array ElfShdr) (textSh : ElfShdr) : Nat :=

@@ -883,6 +883,96 @@ def copyBytesInto (dst : ByteArray) (dstOff : Nat) (src : ByteArray) (srcOff len
 @[inline] def shRelBase (sh : ElfShdr) : Nat :=
   if sh.shAddr != 0 then sh.shAddr.toNat else sh.shOffset
 
+/-- Merge two runs of section headers sorted by `shRelBase` in front of the reversed `acc`; of
+    equal addresses the header of `xs` comes first. `fuel` is at least `xs.length + ys.length`. -/
+def mergeRoRuns : Nat → List ElfShdr → List ElfShdr → List ElfShdr → List ElfShdr
+  | 0, xs, ys, acc => acc.reverseAux (xs ++ ys)
+  | _ + 1, [], ys, acc => acc.reverseAux ys
+  | _ + 1, x :: xs, [], acc => acc.reverseAux (x :: xs)
+  | fuel + 1, x :: xs, y :: ys, acc =>
+    if shRelBase y < shRelBase x then mergeRoRuns fuel (x :: xs) ys (y :: acc)
+    else mergeRoRuns fuel xs (y :: ys) (x :: acc)
+
+/-- Merge neighbouring runs, in front of the reversed `acc`. -/
+def mergeRoPairs : List (List ElfShdr) → List (List ElfShdr) → List (List ElfShdr)
+  | [], acc => acc.reverse
+  | [xs], acc => (xs :: acc).reverse
+  | xs :: ys :: rest, acc =>
+    mergeRoPairs rest (mergeRoRuns (xs.length + ys.length) xs ys [] :: acc)
+
+/-- Merge runs until one is left; `fuel` is at least the number of runs. -/
+def mergeRoAll : Nat → List (List ElfShdr) → List ElfShdr
+  | _, [] => []
+  | _, [xs] => xs
+  | 0, xs :: ys :: rest => (xs :: ys :: rest).flatten
+  | fuel + 1, xs :: ys :: rest => mergeRoAll fuel (mergeRoPairs (xs :: ys :: rest) [])
+
+/-- Stable merge sort of the read-only sections by address. An ELF file may name 65,535 sections
+    `.rodata`, so the sort must not be quadratic. Every step is structurally recursive, so that the
+    kernel evaluates it, which it does not do for `Array.qsort`. -/
+def sortRoSections (xs : Array ElfShdr) : Array ElfShdr :=
+  (mergeRoAll xs.size (xs.toList.map ([·]))).toArray
+
+theorem mergeRoRuns_perm (fuel : Nat) (xs ys acc : List ElfShdr) :
+    (mergeRoRuns fuel xs ys acc).Perm (acc ++ (xs ++ ys)) := by
+  have rev (l r : List ElfShdr) : (l.reverseAux r).Perm (l ++ r) := by
+    rw [List.reverseAux_eq]; exact (List.reverse_perm l).append_right r
+  induction fuel generalizing xs ys acc with
+  | zero => exact rev _ _
+  | succ fuel ih =>
+    match xs, ys with
+    | [], ys => exact rev _ _
+    | x :: xs, [] => simpa [mergeRoRuns] using rev acc (x :: xs)
+    | x :: xs, y :: ys =>
+      unfold mergeRoRuns
+      split
+      · refine (ih _ _ _).trans ?_
+        have h : (y :: ((x :: xs) ++ ys)).Perm ((x :: xs) ++ y :: ys) := List.perm_middle.symm
+        exact List.perm_middle.symm.trans (h.append_left acc)
+      · refine (ih _ _ _).trans ?_
+        exact List.perm_middle.symm
+
+theorem mergeRoPairs_perm (runs acc : List (List ElfShdr)) :
+    (mergeRoPairs runs acc).flatten.Perm (acc.flatten ++ runs.flatten) := by
+  have rev (l : List (List ElfShdr)) : l.reverse.flatten.Perm l.flatten :=
+    (List.reverse_perm l).flatten
+  match runs with
+  | [] => simpa [mergeRoPairs] using rev acc
+  | [xs] =>
+    refine (rev (xs :: acc)).trans ?_
+    simpa using (List.perm_append_comm : (xs ++ acc.flatten).Perm _)
+  | xs :: ys :: rest =>
+    refine (mergeRoPairs_perm rest _).trans ?_
+    have h := mergeRoRuns_perm (xs.length + ys.length) xs ys []
+    simp only [List.flatten_cons, List.nil_append] at h ⊢
+    refine ((h.append_right acc.flatten).append_right rest.flatten).trans ?_
+    refine ((List.perm_append_comm : ((xs ++ ys) ++ acc.flatten).Perm _).append_right _).trans ?_
+    simp [List.append_assoc]
+
+theorem mergeRoAll_perm (fuel : Nat) (runs : List (List ElfShdr)) :
+    (mergeRoAll fuel runs).Perm runs.flatten := by
+  induction fuel generalizing runs with
+  | zero => match runs with
+    | [] => simp [mergeRoAll]
+    | [xs] => simp [mergeRoAll]
+    | xs :: ys :: rest => simp [mergeRoAll]
+  | succ fuel ih => match runs with
+    | [] => simp [mergeRoAll]
+    | [xs] => simp [mergeRoAll]
+    | xs :: ys :: rest =>
+      unfold mergeRoAll
+      refine (ih _).trans ?_
+      simpa using mergeRoPairs_perm (xs :: ys :: rest) []
+
+/-- Sorting loses no section and adds none. -/
+theorem sortRoSections_perm (xs : Array ElfShdr) :
+    (sortRoSections xs).toList.Perm xs.toList := by
+  have h : (xs.toList.map ([·])).flatten = xs.toList := by
+    induction xs.toList with
+    | nil => rfl
+    | cons x l ih => simpa using ih
+  simpa [sortRoSections, h] using mergeRoAll_perm xs.size (xs.toList.map ([·]))
+
 /-- Keep the original register bytes available without retaining the whole mapped
     image across relocation. If another section overlaps the text, the loader's
     copy order matters. Save only byte 1 of each mapped slot in that case. -/
@@ -1315,7 +1405,7 @@ def loadRelocatedElf (elf : @& ByteArray) : Except String RelocatedElf := do
       throw "invalid .text section size"
 
     -- Sort read-only sections by effective address and compute contiguous `[lowestAddr, highestAddr)` span
-    let sortedRo := roSections.qsort fun a b => shRelBase a < shRelBase b
+    let sortedRo := sortRoSections roSections
     let rodataFileOff := if sortedRo.isEmpty then textSh.shOffset else sortedRo[0]!.shOffset
     -- Both bounds are folded over the array the copy loop below walks, starting from `.text`.
     let lowestAddr : Nat := sortedRo.foldl (fun lo sh => min lo (shRelBase sh)) (shRelBase textSh)

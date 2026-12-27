@@ -784,6 +784,8 @@ import Trjitt.Backend.LoopWindowHoist
 import Trjitt.Backend.Arm64IsaAuditSound
 import Trjitt.Backend.SkewGrowthView
 import Trjitt.Backend.SkewReadTrace
+import Trjitt.Backend.SkewReadNative
+import Trjitt.Backend.SkewReadWitness
 import Trjitt.Backend.SkewNative
 import Trjitt.Backend.SkewImageWitness
 import Trjitt.Backend.X64FundedMulti3

@@ -730,7 +730,7 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hcfg
             simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false, reduceCtorEq,
               false_or, Item.rel.injEq] at ht <;> exact ht.2
         rw [e']; exact fixed_target h (by decide))
-    obtain ⟨p, p1, p2, x⟩ := Between.exitSite hwf hroom himg (hL.between hwf)
+    obtain ⟨p, p1, p2, x⟩ := Between.exitSite hroom himg (hL.between hwf)
     have z : RunIn arch.profile a (compileX64 ir plan).code 0 ms.1 := ⟨hwf, x.env, by omega⟩
     have e : (st.vm.cu - 1).toInt = st.vm.cu.toInt - 1 := Arm64SliceSim.cu_pred_toInt (by
       rw [Int64.le_iff_toInt_le, Int64.toInt_zero] at hcu; omega)

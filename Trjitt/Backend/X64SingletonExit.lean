@@ -79,7 +79,7 @@ theorem loneTrap_haltRel {off : UInt32 → Nat} {kF : Nat} {vm' : VmState} {pc s
   obtain ⟨m1, k1, hg, run1, ⟨HL', hM⟩, hR, hA, hpk⟩ := h
   obtain ⟨v1, v2, v3⟩ := hvm
   have hB := (between_of_memInv (img := img) (k := kF + (alu64ri32 .add rsp 8).length) (n := β + 1) hwf hM hR hA).2
-  obtain ⟨p, hp1, hp2, x0⟩ := Between.exitSite (refund := β) hwf hroom himg hB
+  obtain ⟨p, hp1, hp2, x0⟩ := Between.exitSite (refund := β) hroom himg hB
   have x := exitSite_congr (vm' := vm') x0 v1 v3
   have hr15 : m1.1.cpu.gpr.r15 = BitVec.ofInt 64 (st.vm.cu.toInt - 1 - β) := by
     have e := meter_back st.vm.cu 0 (1 + β)

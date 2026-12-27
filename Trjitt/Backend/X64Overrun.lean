@@ -188,7 +188,7 @@ theorem overrun_run (h : DriverFits ir plan) (hn : ir.numSlots < 2 ^ 32) (hwf : 
   have hB' : Between arch.profile a (compileX64 ir plan).code ir.version ir.cfg st.vm (x64FrameBias ir plan.cfg)
       (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) (finalAt ir plan (ir.numSlots + 9)) st (-1 + 1) ms.1 :=
     { hB with rel := ⟨⟨hB.rel.1.1, by rw [hB.rel.1.2]; rfl⟩, hB.rel.2⟩ }
-  obtain ⟨p, p1, p2, x⟩ := Between.exitSite hwf hroom himg hB'
+  obtain ⟨p, p1, p2, x⟩ := Between.exitSite hroom himg hB'
   have z : RunIn arch.profile a (compileX64 ir plan).code 0 ms.1 := ⟨hwf, x.env, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
   have hcu : ms.1.cpu.gpr.r15 = st.vm.cu.toBitVec := by

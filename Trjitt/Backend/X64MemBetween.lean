@@ -436,7 +436,7 @@ theorem trap_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRoom
   obtain ⟨s0, len, kind, rfl, hle⟩ := hT
   obtain ⟨hi, idx, lo, aux, T⟩ := trapAt_of_alloc h s0 pc.toUInt32 refund code len kind hrf (hle.trans hE)
   have hB := (between_of_memInv (n := refund + β + 1) hwf hI (by rwa [show refund + β + 1 = refund + 1 + β by omega]) hat).2
-  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hroom himg
   have h3 := (compiled_faultShared h).inside
   have hn : ir.numSlots < 2 ^ 32 := by have := fixedIds_lt h; unfold fixedIds at this; omega
   obtain ⟨j, t, ht, hhalt⟩ := of_execReach arch (faultStub_tested_haltRel (idx := idx) (aux := aux) (vm := vm') hwf hB.codeR
@@ -486,7 +486,7 @@ theorem runLost_haltRel (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackR
   obtain ⟨s0, len, kind, rfl, hle⟩ := hT
   obtain ⟨hi, idx, lo, aux, T⟩ := trapAt_of_alloc h s0 haltPc refund code len kind hrf (hle.trans hE)
   have hB := (between_of_memInv (n := refund + β + 1) hwf hI (by rwa [show refund + β + 1 = refund + 1 + β by omega]) hat).2
-  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hroom himg
   have h3 := (compiled_faultShared h).inside
   obtain ⟨j, t, ht, hhalt⟩ := of_execReach arch (faultStub_lost_haltRel (idx := idx) (aux := aux) (ec := code)
     (vm := { st.vm with cu := st.vm.cu - 1 }) hwf hB.codeR x (by omega) (by omega) hat.1 T.sum hlow T.stub (compiled_faultShared_items h) T.desc

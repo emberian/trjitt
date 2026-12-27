@@ -62,7 +62,7 @@ theorem exitSite_congr {vm vm' : VmState} {refund : Int} {p : Nat} (h : ExitSite
 
 /-- Between two slots at any call depth, the frame the epilogue unwinds from is in place, for the
     guest state after this slot's unit charge. -/
-theorem Between.exitSite {refund : Int} (hwf : AbiWf a) (hroom : StackRoom a cfg)
+theorem Between.exitSite {refund : Int} (hroom : StackRoom a cfg)
     (himg : img.size ≤ a.codeLen)
     (h : Between prof a img ver cfg vmE bias ret thunk k st (refund + 1) s) :
     ∃ p, 264 ≤ p ∧ p + 264 ≤ a.stackDepth ∧
@@ -594,7 +594,7 @@ theorem trapStep_haltRel {arch : X64Arch} {ir : PackedIrProg} {sys : SyscallHand
     stepPackedIr ir sys st = .halt ec vm' ∧
     ∃ j t, 1 ≤ j ∧ StepN arch.machine j ms t ∧ HaltRel a ec vm' t.1 := by
   obtain ⟨mt, j, hg, hsteps, hf, hfr⟩ := ht
-  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
   have hi : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) ms.1 := h.rel.2
   have hm : ∀ o, load64 mt.1.proc.mm.mem (a.stackBase.add o) =
@@ -656,7 +656,7 @@ theorem callImm_depth_tested_haltRel {off : UInt32 → Nat} {n kS : Nat} {refund
     ExecReach prof s0 (if 0 ≤ st.vm.cu.toInt - 1 - β
       then HaltRel a .callDepthExceeded { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) }
       else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
-  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
   obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
@@ -828,7 +828,7 @@ theorem exit_top_tested_haltRel {off : UInt32 → Nat} {n kX : Nat} {refund β :
     ExecReach prof s0 (if 0 ≤ st.vm.cu.toInt - 1 - β
       then (fun t => HaltRel a .ok { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) } t ∧ EndKept a s0 t)
       else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
-  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
   have hdep : load64 s0.proc.mm.mem (a.stackBase.add (p + 40)) = 0#64 := by
     have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
       (st.vm.getReg 10) s0 := h.rel.2

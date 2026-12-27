@@ -218,7 +218,7 @@ theorem callImm_invalid_slot {kS : Nat} {refund : Int} {s0 : State} {t inv : UIn
   constructor
   · rw [stepPackedIr_hot hcu hpc hcold hop]
     simp only [stepOpView, hbad, ↓reduceIte]
-  · obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  · obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
     have z : RunIn arch.profile a img 0 s0 := ⟨hwf, h.env himg, by omega⟩
     have h0 := CS.start (lo := 0) (c := false) (F := []) z h.rip (fun _ hf => nomatch hf)
     refine ExecReach.step (h0.jmp z (off inv) hinv hcode.1) fun s1 h1 => ExecReach.refl ?_
@@ -268,7 +268,7 @@ theorem callSyscall_lost {kS : Nat} {refund β : Int} {s0 : State} {hash pc32 tr
     (hsite : ItemsAt img off kS (sysSiteItems hash pc32 refund tramp))
     (LK : LookAt img off (off tramp) ooc) (hT : TestedEpiAt img off tested ooc epi bE) :
     ExecReach arch.profile s0 (HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
-  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
   have hst := hwf.stack_lt
   obtain ⟨q, rfl⟩ : ∃ q, p = q + 8 := ⟨p - 8, by omega⟩
   have z : RunIn arch.profile a img (q + 8) s0 := ⟨hwf, h.env himg, by omega⟩

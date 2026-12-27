@@ -418,7 +418,7 @@ theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {
       then HaltRel a (if st.vm.frames.size + 1 ≥ cfg.maxCallDepth then .callDepthExceeded else .invalidCallTarget)
         { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) }
       else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
-  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
   obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'

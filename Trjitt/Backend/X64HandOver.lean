@@ -87,7 +87,7 @@ theorem spent_run (X : Setting arch a ir plan fast H) {vmE : VmState} {d : Int} 
   have h := X.cov.fits
   have hB : Between arch.profile a (compileX64 ir plan).code ir.version ir.cfg st.vm (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)
       (finalAt ir plan (ir.numSlots + 5)) st (d - 1 + 1) s := by rw [show d - 1 + 1 = d by omega]; exact hL.between X.abi
-  obtain ⟨p, p1, p2, x⟩ := hB.exitSite X.abi X.room X.img
+  obtain ⟨p, p1, p2, x⟩ := hB.exitSite X.room X.img
   have z : RunIn arch.profile a (compileX64 ir plan).code 0 s := ⟨X.abi, x.env, by omega⟩
   have hT := testedEpi_compiled h
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)

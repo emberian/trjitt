@@ -548,7 +548,7 @@ theorem memTrap_fields (h : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRo
   obtain ⟨ms1, k, hs, r1, at1, ⟨HL, hI⟩, ha⟩ := hm
   obtain ⟨hi, idx, lo, T⟩ := trapAt_of_alloc_aux h E _ _ _ _ _ hrf hle
   have hB := (between_of_memInv hwf hI (boundary_of_stub at1 v1 v3) at1.host).2
-  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := hB.exitSite hroom himg
   have h3 := (compiled_faultShared h).inside
   have hn : ir.numSlots < 2 ^ 32 := by have := fixedIds_lt h; unfold fixedIds at this; omega
   obtain ⟨j, t, r2, halt, fields⟩ := of_execReach arch (faultStub_fields (idx := idx) (vm := v) hwf hB.codeR
@@ -584,7 +584,7 @@ theorem divTrap_kind (fit : DriverFits ir plan) (hwf : AbiWf a) (hroom : StackRo
   have hn : ir.numSlots < 2 ^ 32 := by have := fixedIds_lt fit; unfold fixedIds at this; omega
   have hp : vm'.pc = st.vm.pc.toUInt32.toNat := (toUInt32_toNat_of_lt (show st.vm.pc < 2 ^ 32 by omega)).symm
   obtain ⟨mt, j, hg, hsteps, hf, hfr⟩ := ht
-  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
+  obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hroom himg
   have hi : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) ms.1 := h.rel.2
   have hm : ∀ o, load64 mt.1.proc.mm.mem (a.stackBase.add o) =

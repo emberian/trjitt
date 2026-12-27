@@ -141,7 +141,7 @@ theorem jmp_haltRel (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size �
     (hT : TestedEpiAt img off epi ooc com bE) :
     ExecReach arch.profile t (fun u => HaltRel a ec { st.vm with cu := st.vm.cu - 1 } u ∧ X64ProgramMem.HostReads a st.vm.mem u) := by
   have hB := h.between hwf
-  obtain ⟨p, p1, p2, x⟩ := Between.exitSite (refund := 0) hwf hroom himg hB
+  obtain ⟨p, p1, p2, x⟩ := Between.exitSite (refund := 0) hroom himg hB
   have z : RunIn arch.profile a img 0 t := ⟨hwf, x.env, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
   refine ExecReach.step (h0.jmp z _ hT.testedIn hc) fun s1 h1 => ?_

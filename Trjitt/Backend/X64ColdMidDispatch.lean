@@ -264,7 +264,7 @@ theorem dispatch_run {n : Nat} {epi c0 c1 c2 : UInt32} {mc : X64ColdMidConfig} {
       krun h4.mov32ri z rax _ v2 => s5 h5
       krun h5.jmp z _ hT.testedIn v3 => s6 h6
       have hB' : Between arch.profile a img ver cfg st.vm bias ret thunk (off (lid n 21)) st (-1 + 1) s0 := hB
-      obtain ⟨p', p1, p2, x⟩ := Between.exitSite hwf hroom himg hB'
+      obtain ⟨p', p1, p2, x⟩ := Between.exitSite hroom himg hB'
       have x' : ExitSite arch.profile a img st.vm 0 p' s0 := { x with cu := h15.trans (by simp) }
       have hpp : o + 8 = p' := by
         have h2 := congrArg BitVec.toNat (hsp.symm.trans x.sp)

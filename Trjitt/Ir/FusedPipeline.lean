@@ -2533,6 +2533,31 @@ private def writableTable (t zero : ByteArray) (_hz : zeroByteArray zero.size = 
 
 #trjitt_verify_axioms writableTable_eq
 
+/-- On the last kill, an owned table can be reused by the next insertion.
+    Shared predecessor snapshots are left alone. Replace every byte, including
+    any unmasked data, so even malformed tables give the same result. -/
+private def resetTable (_t zero : ByteArray) : ByteArray := zero
+
+private theorem resetTable_copy (t zero : ByteArray) (h : t.size = zero.size) :
+    zero.copySlice 0 t 0 zero.size false = zero := by
+  simp [ByteArray.copySlice_eq_append, h]
+
+@[inline] private def resetOwned (t zero : ByteArray) : ByteArray :=
+  if h : t.size = zero.size then
+    withIsExclusive t (fun own => if own then zero.copySlice 0 t 0 zero.size false else zero)
+      (by simp only [resetTable_copy t zero h, ite_self])
+  else zero
+
+@[csimp] private theorem resetTable_eq : resetTable = resetOwned := by
+  funext t zero
+  unfold resetTable resetOwned
+  split
+  · rename_i h
+    simp only [withIsExclusive, resetTable_copy t zero h, ite_self]
+  · rfl
+
+#trjitt_verify_axioms resetTable_eq
+
 /-- 92-byte C-slab: 11 × `UInt64` entries at bytes `0..87` + `UInt32` active mask at byte `88`. -/
 abbrev FastOriginTable := ByteArray
 
@@ -2648,7 +2673,7 @@ private theorem fastOriginWord_empty (r : Nat) : fastOriginWord emptyFastOrigin 
   if r < 11 && 92 ≤ t.size then
     let m := baReadU32LE t 88
     let m' := if w == 0 then m &&& ~~~fMaskBit32 r else m ||| fMaskBit32 r
-    if m' == 0 then emptyFastOrigin
+    if m' == 0 then resetTable t emptyFastOrigin
     else
       let t1 := baWriteU64LE (writableTable t emptyFastOrigin (by simp [emptyFastOrigin])) (8 * r) w
       baWriteU32LE t1 88 m'
@@ -2684,7 +2709,7 @@ private theorem fastOriginSet_zero_spec (p : PackedIrProg) (t : FastOriginTable)
     fastOriginValid (fastOriginWord t' k) = false ∧
     ∀ j < 11, j ≠ k → fastOriginValid (fastOriginWord t' j) = true → fastOriginWord t' j = fastOriginWord t j := by
   have hsz : 92 ≤ t.size := hh.1.1
-  unfold fastOriginSet writableTable
+  unfold fastOriginSet writableTable resetTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, beq_self_eq_true]
   by_cases hm0 : (baReadU32LE t 88 &&& ~~~fMaskBit32 k == 0) = true
   · simp only [hm0, ↓reduceIte]
@@ -2727,7 +2752,7 @@ private theorem fastOriginSet_valid_holds (p : PackedIrProg) (t : FastOriginTabl
     apply beq_false_of_ne; intro h0
     have hbit := fMaskBit32_set_self (baReadU32LE t 88) k (by omega)
     rw [h0] at hbit; simp at hbit
-  unfold fastOriginSet writableTable
+  unfold fastOriginSet writableTable resetTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, hwne, Bool.false_eq_true, hmNe0]
   have hsz1 : 92 ≤ (baWriteU64LE t (8 * k) w).size := by rw [baWriteU64LE_size]; exact hsz
   have hsz2 : 92 ≤ (baWriteU32LE (baWriteU64LE t (8 * k) w) 88 (baReadU32LE t 88 ||| fMaskBit32 k)).size := by
@@ -3511,7 +3536,7 @@ private theorem fastSlotWord_empty (i : Nat) : fastSlotWord emptyFastSlot i = 0 
   if idx < 16 && 68 ≤ t.size then
     let m := baReadU32LE t 64
     let m' := if w == 0 then m &&& ~~~fMaskBit32 idx else m ||| fMaskBit32 idx
-    if m' == 0 then emptyFastSlot
+    if m' == 0 then resetTable t emptyFastSlot
     else
       let t1 := baWriteU32LE (writableTable t emptyFastSlot (by simp [emptyFastSlot])) (4 * idx) w
       baWriteU32LE t1 64 m'
@@ -3575,7 +3600,7 @@ private theorem fastSlotSet_zero_spec (P : PackedIrProg → VmState → Int16 �
     fastSlotValid (fastSlotWord t' k) = false ∧
     ∀ j < 16, j ≠ k → fastSlotValid (fastSlotWord t' j) = true → fastSlotWord t' j = fastSlotWord t j := by
   have hsz : 68 ≤ t.size := hh.1.1
-  unfold fastSlotSet writableTable
+  unfold fastSlotSet writableTable resetTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, beq_self_eq_true]
   by_cases hm0 : (baReadU32LE t 64 &&& ~~~fMaskBit32 k == 0) = true
   · simp only [hm0, ↓reduceIte]
@@ -3618,7 +3643,7 @@ private theorem fastSlotSet_valid_holds (P : PackedIrProg → VmState → Int16 
     apply beq_false_of_ne; intro h0
     have hbit := fMaskBit32_set_self (baReadU32LE t 64) k (by omega)
     rw [h0] at hbit; simp at hbit
-  unfold fastSlotSet writableTable
+  unfold fastSlotSet writableTable resetTable
   simp only [hk, hsz, decide_true, Bool.and_self, ↓reduceIte, hwne, Bool.false_eq_true, hmNe0]
   have hsz1 : 68 ≤ (baWriteU32LE t (4 * k) w).size := by rw [baWriteU32LE_size]; exact hsz
   have hsz2 : 68 ≤ (baWriteU32LE (baWriteU32LE t (4 * k) w) 64 (baReadU32LE t 64 ||| fMaskBit32 k)).size := by
@@ -4734,56 +4759,121 @@ private theorem noChange {spec : HeaderRpoSpec} {p : PackedIrProg} {cfg : CfgSum
   unfold headerRpoMaybeWriteSlot headerRpoWriteSlot
   split <;> simp only [irOpView_beq_refl_fp, ↓reduceDIte]
 
+/-- The four facts saved at a block exit. Keep the copy mask unboxed.
+    The public product spec remains the reference for transfers and joins. -/
+private structure ForwardSnapshot where
+  copies : FastCopyTable
+  origins : FastOriginTable
+  spills : FastSlotTable
+  stores : FastSlotTable
+
+@[inline] private def ForwardSnapshot.view (s : ForwardSnapshot) : ForwardState :=
+  (s.copies, s.origins, s.spills, s.stores)
+
+@[inline] private def snapshot (s : ForwardState) : ForwardSnapshot :=
+  ⟨s.1, s.2.1, s.2.2.1, s.2.2.2⟩
+
+@[inline] private def snapshotStep (p : PackedIrProg) (s : ForwardSnapshot) (op : IrOpView) :
+    IrOpView × ForwardSnapshot :=
+  let next := forwardStep p s.view op
+  (next.1, snapshot next.2)
+
+private def snapshotSpec : HeaderRpoSpec where
+  name := fusedForwardSpec.name
+  State := ForwardSnapshot
+  instInhab := ⟨snapshot fusedForwardSpec.empty⟩
+  empty := snapshot fusedForwardSpec.empty
+  holds := fun p s => fusedForwardSpec.holds p s.view
+  holds_empty := fusedForwardSpec.holds_empty
+  holds_hdr := fun {p' p s vm} => fusedForwardSpec.holds_hdr (p' := p') (p := p) (s := s.view) (vm := vm)
+  meet := fun s t => snapshot (fusedForwardSpec.meet s.view t.view)
+  meet_left := fun p s t => fusedForwardSpec.meet_left p s.view t.view
+  meet_right := fun p s t => fusedForwardSpec.meet_right p s.view t.view
+  rewriteOp := fun p s => fusedForwardSpec.rewriteOp p s.view
+  rewrite_hdr := fun s op h => fusedForwardSpec.rewrite_hdr s.view op h
+  rewrite_wf := fun p s => fusedForwardSpec.rewrite_wf p s.view
+  rewrite_emp := fun p s => fusedForwardSpec.rewrite_emp p s.view
+  rewrite_calls := fun p s => fusedForwardSpec.rewrite_calls p s.view
+  rewrite_flow := fun p s => fusedForwardSpec.rewrite_flow p s.view
+  rewrite_step := fun p' p sys s => fusedForwardSpec.rewrite_step p' p sys s.view
+  transferOp := fun p s op => snapshot (fusedForwardSpec.transferOp p s.view op)
+  transfer_hdr := fun s op h => congrArg snapshot (fusedForwardSpec.transfer_hdr s.view op h)
+  transfer_sound := fun p sys s => fusedForwardSpec.transfer_sound p sys s.view
+  stepOp := snapshotStep
+  stepOp_eq := fun _ _ _ => rfl
+
+private theorem snapshotSpec_eq (p : PackedIrProg) (s t : ForwardState) (op : IrOpView) :
+    (snapshotSpec.meet (snapshot s) (snapshot t) : ForwardSnapshot).view = fusedForwardSpec.meet s t ∧
+    snapshotSpec.stepOp p (snapshot s) op =
+      ((fusedForwardSpec.stepOp p s op).1, snapshot (fusedForwardSpec.stepOp p s op).2) :=
+  ⟨rfl, rfl⟩
+
+#trjitt_verify_axioms snapshotSpec
+#trjitt_verify_axioms snapshotSpec_eq
+
+/-- One temporary record per block. Only the four facts in the state are
+    kept in the predecessor table. Inline the projection into the generic
+    walker so it consumes the fields directly. -/
+private structure ForwardResult (α : Type) where
+  acc : α
+  pc : Nat
+  state : ForwardSnapshot
+  complete : Bool
+
+@[inline] private def ForwardResult.unpack {α : Type} (x : ForwardResult α) :
+    α × Nat × ForwardSnapshot × Bool :=
+  (x.acc, x.pc, x.state, x.complete)
+
 -- A shared join point for the two successful exits. Keeping this call
 -- out of line prevents the compiler from constructing the result state
 -- before the terminator and end-of-block tests.
 @[noinline] private def forwardExit {p : PackedIrProg} {cfg : CfgSummary}
-    {flow : ExactFlow} {mp : BitSet} (acc : HeaderRpoAcc fusedForwardSpec p cfg flow mp)
+    {flow : ExactFlow} {mp : BitSet} (acc : HeaderRpoAcc snapshotSpec p cfg flow mp)
     (pc : Nat) (c : FastCopyTable) (o : FastOriginTable) (l r : FastSlotTable) :
-    HeaderRpoAcc fusedForwardSpec p cfg flow mp × Nat × ForwardState × Bool :=
-  (acc, pc, (c, o, l, r), true)
+    ForwardResult (HeaderRpoAcc snapshotSpec p cfg flow mp) :=
+  ⟨acc, pc, ⟨c, o, l, r⟩, true⟩
 
 /-- Split the four tables at block entry. Only block exits materialize the
-    product used by the predecessor array. -/
+    snapshot used by the predecessor array. -/
 private def walkForwardLoop (p : PackedIrProg) (cfg : CfgSummary)
     (flow : ExactFlow) (hflow : ExactFlowSound p cfg flow) (mprot : BitSet)
     (hszSlots : p.slots.size = 16 * p.numSlots) (endPc : Nat) (hend : endPc ≤ p.numSlots) :
-    ∀ (_fuel cur : Nat) (acc : HeaderRpoAcc fusedForwardSpec p cfg flow mprot)
+    ∀ (_fuel cur : Nat) (acc : HeaderRpoAcc snapshotSpec p cfg flow mprot)
       (copy : FastCopyTable) (origin : FastOriginTable) (spill store : FastSlotTable),
-      (cur < endPc → acc.specState.val cur = (copy, origin, spill, store) ∧ acc.prog.getSlot cur = p.getSlot cur) →
-      (∀ x, cur < x → x < endPc → acc.specState.val x = fusedForwardSpec.empty ∧ acc.prog.getSlot x = p.getSlot x) →
-      HeaderRpoAcc fusedForwardSpec p cfg flow mprot × Nat × ForwardState × Bool
-  | 0, cur, acc, c, o, l, r, _, _ => (acc, cur, (c, o, l, r), false)
+      (cur < endPc → acc.specState.val cur = ⟨copy, origin, spill, store⟩ ∧ acc.prog.getSlot cur = p.getSlot cur) →
+      (∀ x, cur < x → x < endPc → acc.specState.val x = snapshotSpec.empty ∧ acc.prog.getSlot x = p.getSlot x) →
+      ForwardResult (HeaderRpoAcc snapshotSpec p cfg flow mprot)
+  | 0, cur, acc, c, o, l, r, _, _ => ⟨acc, cur, ⟨c, o, l, r⟩, false⟩
   | fuel + 1, cur, acc, copy, origin, spill, store, hcurC, htailClean =>
-    let curS : ForwardState := (copy, origin, spill, store)
+    let curS : ForwardSnapshot := ⟨copy, origin, spill, store⟩
     if hlt : cur < endPc then
       if resetsForward acc.prog cur then
-        (acc, cur, (0, emptyFastOrigin, emptyFastSlot, emptyFastSlot), true)
+        ⟨acc, cur, ⟨0, emptyFastOrigin, emptyFastSlot, emptyFastSlot⟩, true⟩
       else
         have hcurN : cur < p.numSlots := Nat.lt_of_lt_of_le hlt hend
         have hcurS : acc.specState.val cur = curS := (hcurC hlt).1
         have hcurProg : acc.prog.getSlot cur = p.getSlot cur := (hcurC hlt).2
         let op := acc.prog.getSlot cur
-        let stepPair : IrOpView × ForwardState := forwardStep acc.prog curS op
+        let stepPair : IrOpView × ForwardSnapshot := snapshotStep acc.prog curS op
         let newOp := stepPair.1
         let nextS := stepPair.2
-        have hstepEq : stepPair = (fusedForwardSpec.rewriteOp p curS (p.getSlot cur), fusedForwardSpec.transferOp p curS (p.getSlot cur)) := by
+        have hstepEq : stepPair = (snapshotSpec.rewriteOp p curS (p.getSlot cur), snapshotSpec.transferOp p curS (p.getSlot cur)) := by
           dsimp only [stepPair, op]
-          change fusedForwardSpec.stepOp acc.prog curS (acc.prog.getSlot cur) = _
-          erw [hcurProg, fusedForwardSpec.stepOp_hdr curS (p.getSlot cur) acc.inv.hdr, fusedForwardSpec.stepOp_eq]
-        have hNew : newOp = fusedForwardSpec.rewriteOp p (acc.specState.val cur) op := by
-          have h1 : newOp = fusedForwardSpec.rewriteOp p curS (p.getSlot cur) := congrArg Prod.fst hstepEq
+          change snapshotSpec.stepOp acc.prog curS (acc.prog.getSlot cur) = _
+          erw [hcurProg, snapshotSpec.stepOp_hdr curS (p.getSlot cur) acc.inv.hdr, snapshotSpec.stepOp_eq]
+        have hNew : newOp = snapshotSpec.rewriteOp p (acc.specState.val cur) op := by
+          have h1 : newOp = snapshotSpec.rewriteOp p curS (p.getSlot cur) := congrArg Prod.fst hstepEq
           exact h1.trans (by dsimp only [op]; erw [hcurS, hcurProg])
-        have hNext : nextS = fusedForwardSpec.transferOp p curS (p.getSlot cur) := congrArg Prod.snd hstepEq
+        have hNext : nextS = snapshotSpec.transferOp p curS (p.getSlot cur) := congrArg Prod.snd hstepEq
         let acc1 := headerRpoMaybeWriteSlot acc cur op newOp hcurProg hNew (by erw [hszSlots]; omega)
         have hprops1 := headerRpoMaybeWriteSlot_props acc cur op newOp hcurProg hNew (by erw [hszSlots]; omega)
-        have htail1 : ∀ x, cur < x → x < endPc → acc1.specState.val x = fusedForwardSpec.empty ∧ acc1.prog.getSlot x = p.getSlot x :=
+        have htail1 : ∀ x, cur < x → x < endPc → acc1.specState.val x = snapshotSpec.empty ∧ acc1.prog.getSlot x = p.getSlot x :=
           fun x hgt hxe => ⟨by erw [hprops1.1]; exact (htailClean x hgt hxe).1,
                             by erw [hprops1.2.2.2 x (by omega)]; exact (htailClean x hgt hxe).2⟩
         let stride := op.slotSpan
         let nextPc := cur + stride
         if hterm : cfgOpIsTerminator op = true then
-          forwardExit acc1 cur nextS.1 nextS.2.1 nextS.2.2.1 nextS.2.2.2
+          forwardExit acc1 cur nextS.copies nextS.origins nextS.spills nextS.stores
         else if hnextLt : nextPc < endPc then
           if hseqCond : isSeqFusedOp op = true ∧ flow.inDegOf nextPc = 1 ∧ acc1.prog.isLeader nextPc = false then
             have hcurLtNext : cur < nextPc := by dsimp only [nextPc, stride]; have := slotSpan_pos_fp op; omega
@@ -4798,7 +4888,7 @@ private def walkForwardLoop (p : PackedIrProg) (cfg : CfgSummary)
             let acc2 := headerRpoStepSeqAcc hflow acc1 cur hcurN curS nextS
               (by erw [hprops1.1]; exact hcurS) hNext (hnextPcEq ▸ hnextN) hseqCondP (hnextPcEq ▸ hnextClean)
             walkForwardLoop p cfg flow hflow mprot hszSlots endPc hend fuel nextPc acc2
-              nextS.1 nextS.2.1 nextS.2.2.1 nextS.2.2.2
+              nextS.copies nextS.origins nextS.spills nextS.stores
               (fun _ => ⟨by dsimp only [acc2, headerRpoStepSeqAcc]; erw [headerRpoSetSpecState_specState_val]; simp [hnextPcEq]; rfl,
                          by dsimp only [acc2, headerRpoStepSeqAcc]; erw [headerRpoSetSpecState_prog]; exact hnextClean.2⟩)
               (fun x hgx hxe => by
@@ -4818,15 +4908,16 @@ private def walkForwardLoop (p : PackedIrProg) (cfg : CfgSummary)
               (fun _ => htail1 nextPc hcurLtNext hnextLt)
               (fun x hgx hxe => htail1 x (by omega) hxe)
         else
-          forwardExit acc1 cur nextS.1 nextS.2.1 nextS.2.2.1 nextS.2.2.2
+          forwardExit acc1 cur nextS.copies nextS.origins nextS.spills nextS.stores
     else
-      (acc, cur, curS, false)
+      ⟨acc, cur, curS, false⟩
 
-private def walkForward : BlockWalker fusedForwardSpec :=
-  fun p cfg flow hf mp hs e he fuel cur acc s =>
-    walkForwardLoop p cfg flow hf mp hs e he fuel cur acc s.1 s.2.1 s.2.2.1 s.2.2.2
+@[inline] private def walkForward : BlockWalker snapshotSpec :=
+  fun p cfg flow hf mp hs e he fuel cur acc s hc ht =>
+    (walkForwardLoop p cfg flow hf mp hs e he fuel cur acc
+      (ForwardSnapshot.copies s) (ForwardSnapshot.origins s) (ForwardSnapshot.spills s) (ForwardSnapshot.stores s) hc ht).unpack
 
-private theorem walkForward_eq : walkForward = walkFusedRpoBlockLoop fusedForwardSpec := by
+private theorem walkForward_eq : walkForward = walkFusedRpoBlockLoop snapshotSpec := by
   funext p cfg flow hf mp hs e he fuel cur acc s hc ht
   induction fuel generalizing cur acc s with
   | zero => rfl
@@ -4836,9 +4927,10 @@ private theorem walkForward_eq : walkForward = walkFusedRpoBlockLoop fusedForwar
     dsimp only
     split
     · by_cases hb : resetsForward acc.prog cur = true
-      · obtain ⟨hterm, hs'⟩ := resetsForward_spec acc.prog cur s hb
-        have hs' : fusedForwardSpec.stepOp acc.prog s (acc.prog.getSlot cur) =
-            (acc.prog.getSlot cur, fusedForwardSpec.empty) := hs'
+      · obtain ⟨hterm, hs'⟩ := resetsForward_spec acc.prog cur (ForwardSnapshot.view s) hb
+        have hs' : snapshotSpec.stepOp acc.prog s (acc.prog.getSlot cur) =
+            (acc.prog.getSlot cur, snapshotSpec.empty) :=
+          congrArg (fun x : IrOpView × ForwardState => (x.1, snapshot x.2)) hs'
         erw [ite_eq_left hb, dite_eq_left hterm]
         apply Prod.ext
         · exact (noChange _ _ _ _ _ _ _ (congrArg Prod.fst hs')).symm
@@ -4850,10 +4942,10 @@ private theorem walkForward_eq : walkForward = walkFusedRpoBlockLoop fusedForwar
           · split
             · rename_i hseq
               erw [dite_eq_left hseq]
-              exact ih _ _ (forwardStep acc.prog s (acc.prog.getSlot cur)).2 _ _
+              exact ih _ _ (snapshotStep acc.prog s (acc.prog.getSlot cur)).2 _ _
             · rename_i hseq
               erw [dite_eq_right hseq]
-              exact ih _ _ fusedForwardSpec.empty _ _
+              exact ih _ _ snapshotSpec.empty _ _
           · rfl
     · rfl
 
@@ -5252,11 +5344,11 @@ private theorem runHeaderRpoPass_hdr (spec : HeaderRpoSpec)
 /-- **Standalone 4-Way Fused Forward Pass (`fusedForwardPass`):**
     Runs `copyProp ⊗ affineOrigins ⊗ spillForward ⊗ redStoreElim` in ONE single RPO walk. -/
 def fusedForwardPass : VerifiedPackedPass packedSemantics.runFuel :=
-  mkHeaderRpoPassWith fusedForwardSpec walkForward walkForward_eq
+  mkHeaderRpoPassWith snapshotSpec walkForward walkForward_eq
 
 theorem fusedForwardPass_numSlots_eq (p : PackedIrProg) :
     (fusedForwardPass.run p).numSlots = p.numSlots :=
-  (runHeaderRpoPass_hdr fusedForwardSpec walkForward walkForward_eq p).numSlots_eq
+  (runHeaderRpoPass_hdr snapshotSpec walkForward walkForward_eq p).numSlots_eq
 
 /-! ## 4. Single-CFG Fused Pipeline (`runFusedFrameWinAccWith`, `optimizePackedFused`, `optimizePackedFusedFull`) -/
 
@@ -5804,7 +5896,7 @@ private def runOptimizePackedFused (quick : Bool) (p : PackedIrProg) : PackedIrP
     have hbw := buildFusedCfg_blocks_wf p h.2
     have hdisj := buildFusedCfg_blocks_disjoint p h.2
     have hflow := buildExactFlow_sound p cfg
-    let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+    let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
       ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
     let p1 := acc1.prog
     have hhdr1 := acc1.inv.hdr
@@ -5835,7 +5927,7 @@ private def fusedPass (quick : Bool) : VerifiedPackedPass packedSemantics.runFue
       have hbw := buildFusedCfg_blocks_wf p h.2
       have hdisj := buildFusedCfg_blocks_disjoint p h.2
       have hflow := buildExactFlow_sound p cfg
-      let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+      let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
         ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
       have hhdr1 := acc1.inv.hdr
       have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
@@ -5856,7 +5948,7 @@ private def fusedPass (quick : Bool) : VerifiedPackedPass packedSemantics.runFue
       have hbw := buildFusedCfg_blocks_wf p h.2
       have hdisj := buildFusedCfg_blocks_disjoint p h.2
       have hflow := buildExactFlow_sound p cfg
-      let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+      let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
         ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
       have hhdr1 := acc1.inv.hdr
       have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
@@ -5878,15 +5970,15 @@ private def fusedPass (quick : Bool) : VerifiedPackedPass packedSemantics.runFue
       have hdisj := buildFusedCfg_blocks_disjoint p h.2
       have hflow := buildExactFlow_sound p cfg
       have hmprot := buildFusedMacroProt_spec p
-      let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+      let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
         ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
       have hhdr1 := acc1.inv.hdr
       have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
       have hmprot1 : FusedMacroProtectedSpec acc1.prog mprot :=
-        macroProtected_of_headerRpo fusedForwardSpec p cfg flow mprot acc1 hmprot
+        macroProtected_of_headerRpo snapshotSpec p cfg flow mprot acc1 hmprot
       let acc2 := runFusedFrameWinAccWith acc1.prog cfg mprot hsz1
       have hrel3 := rewriteDomWindowsWith_rel acc2.prog cfg flow
-      have h1 := headerRpoAcc_sound fusedForwardSpec p cfg flow hflow mprot hmprot h.1 acc1 sys hsys fuel vm hentry
+      have h1 := headerRpoAcc_sound snapshotSpec p cfg flow hflow mprot hmprot h.1 acc1 sys hsys fuel vm hentry
       have h2 := fusedFrameWinAcc_sound acc1.prog mprot hmprot1 hsz1 acc2 sys fuel vm
       split
       · exact OutcomeObsEq.trans h2 h1
@@ -5911,7 +6003,7 @@ private theorem fusedPass_numSlots_eq (quick : Bool) (p : PackedIrProg) :
     have hbw := buildFusedCfg_blocks_wf p h.2
     have hdisj := buildFusedCfg_blocks_disjoint p h.2
     have hflow := buildExactFlow_sound p cfg
-    let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+    let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
       ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
     have hhdr1 := acc1.inv.hdr
     have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
@@ -6033,7 +6125,7 @@ def runOptimizePackedFusedPreDce (p : PackedIrProg)
   have hbw := buildFusedCfg_blocks_wf p h.2
   have hdisj := buildFusedCfg_blocks_disjoint p h.2
   have hflow := buildExactFlow_sound p cfg
-  let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+  let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
     ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
   let p1 := acc1.prog
   have hhdr1 := acc1.inv.hdr
@@ -6358,7 +6450,7 @@ private theorem runOptimizePackedFused_quick_spec (quick : Bool) (hquick : quick
     have hbw := buildFusedCfg_blocks_wf p h.2
     have hdisj := buildFusedCfg_blocks_disjoint p h.2
     have hflow := buildExactFlow_sound p cfg
-    let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+    let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
       ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
     have hhdr1 := acc1.inv.hdr
     have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by
@@ -6368,7 +6460,7 @@ private theorem runOptimizePackedFused_quick_spec (quick : Bool) (hquick : quick
     · refine ⟨acc2.hdr.version_eq.trans hhdr1.version_eq, fun q hq => ⟨acc1.prog.getSlot q, ?_, ?_⟩⟩
       · rcases acc1.inv.slotRewritten q hq with h1 | h1
         · rw [h1]; exact ForwardSlotRel.refl _
-        · rw [h1]; exact fusedForwardSpec_rewriteOp_rel p _ _
+        · rw [h1]; exact fusedForwardSpec_rewriteOp_rel p (ForwardSnapshot.view (acc1.specState.val q)) _
       · exact acc2.slotRel q (by rw [hhdr1.numSlots_eq]; exact hq)
     · rename_i hnq; exact absurd hquick hnq
   · exact ⟨rfl, fun q _ => ⟨_, ForwardSlotRel.refl _, Or.inl rfl⟩⟩
@@ -6396,7 +6488,7 @@ private theorem runOptimizePackedFused_quick_frame (p : PackedIrProg)
     have hbw := buildFusedCfg_blocks_wf p h.2
     have hdisj := buildFusedCfg_blocks_disjoint p h.2
     have hflow := buildExactFlow_sound p cfg
-    let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+    let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
       ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
     have hhdr1 := acc1.inv.hdr
     have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by
@@ -6405,7 +6497,7 @@ private theorem runOptimizePackedFused_quick_frame (p : PackedIrProg)
     have h1 : FrameOpOk p.version p.cfg (acc1.prog.getSlot q) := by
       rcases acc1.inv.slotRewritten q hq with h1 | h1
       · rw [h1]; exact hf
-      · rw [h1]; exact forwardSlotRel_frameOp (fusedForwardSpec_rewriteOp_rel p _ _) hf
+      · rw [h1]; exact forwardSlotRel_frameOp (fusedForwardSpec_rewriteOp_rel p (ForwardSnapshot.view (acc1.specState.val q)) _) hf
     change FrameOpOk p.version p.cfg (acc2.prog.getSlot q)
     rcases acc2.frameOk q with h2 | h2
     · rw [h2]; exact h1
@@ -6424,7 +6516,7 @@ private theorem runOptimizePackedFused_quick_hdr (p : PackedIrProg) :
     have hbw := buildFusedCfg_blocks_wf p h.2
     have hdisj := buildFusedCfg_blocks_disjoint p h.2
     have hflow := buildExactFlow_sound p cfg
-    let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+    let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
       ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
     have hhdr1 := acc1.inv.hdr
     have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by
@@ -6606,7 +6698,7 @@ private theorem runOptimizePackedFusedPreDce_slots_eq (p : PackedIrProg)
   have hbw := buildFusedCfg_blocks_wf p h.2
   have hdisj := buildFusedCfg_blocks_disjoint p h.2
   have hflow := buildExactFlow_sound p cfg
-  let acc1 := runHeaderRpoAccWith fusedForwardSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
+  let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
     ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
   have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by
     rw [acc1.inv.hdr.slotsSz_eq, acc1.inv.hdr.numSlots_eq]; exact h.1
@@ -6679,6 +6771,25 @@ theorem witness_fused_diamond_meet :
     witnessDiamondMeetOpt.getSlot 8 = .alu64Reg .mov 4 1 ∧
     witnessDiamondMeetOpt.getSlot 9 = .nop 1 := by
   decide +kernel
+
+/-- A live spill reaches a join through both predecessors. Overwriting
+    either the source register or part of the stored word on just one arm
+    must prevent the forwarding at the join. -/
+private def forwardJoinLoad (arm : IrOpView) : IrOpView :=
+  let p := mkFusedWitnessProg [
+    .stx .b8 10 1 (-8), .jcc64Imm .eq 3 2 0,
+    .alu64Imm .add 7 1, .ja 1, arm, .ldx .b8 4 10 (-8), .exit
+  ] [0, 2, 4, 5]
+  (fusedForwardPass.run p).getSlot 5
+
+set_option maxRecDepth 8192 in
+private theorem witness_forward_join :
+    forwardJoinLoad (.alu64Imm .add 7 2) = .alu64Reg .mov 4 1 ∧
+    forwardJoinLoad (.alu64Imm .add 1 2) = .ldx .b8 4 10 (-8) ∧
+    forwardJoinLoad (.stImm .b4 10 (-6) 0) = .ldx .b8 4 10 (-8) := by
+  decide +kernel
+
+#trjitt_verify_axioms witness_forward_join
 
 /-- **Witness 3 (`optimizePackedFusedFull` Composes Fused IR + Macro Fusion):**
     Spill-forwarded `mov64 r0, r1` followed by `add64 r0, 16` fuses into `.macroOp .leaImm64`! -/

@@ -111,14 +111,14 @@ theorem storeAt_of_items {img : ByteArray} {land : UInt32 → Nat} {off : Nat} {
 /-- The `translateLoad` label: the fast path, then the helper up to its refresh call, the call, and
     the rest of the helper. -/
 def loadItems (lower : Bool) (refTgt : UInt32) : List Item :=
-  let cOff := loadExtOff lower + 488
+  let cOff := loadExtOff lower + 480
   [.ins (asBytes (extFastBytes false)), .ins (asBytes ((loadHelperBytes lower).take cOff)),
     .rel [0xE8#8] refTgt, .ins (asBytes ((loadHelperBytes lower).drop (cOff + 5)))]
 
 theorem loadHelperBytes_split (lower : Bool) :
     loadHelperBytes lower =
-      (loadHelperBytes lower).take (loadExtOff lower + 488) ++
-        ([0xE8, 0, 0, 0, 0] ++ (loadHelperBytes lower).drop (loadExtOff lower + 493)) := by
+      (loadHelperBytes lower).take (loadExtOff lower + 480) ++
+        ([0xE8, 0, 0, 0, 0] ++ (loadHelperBytes lower).drop (loadExtOff lower + 485)) := by
   cases lower <;> decide +kernel
 
 theorem loadTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refTgt : UInt32)
@@ -141,24 +141,24 @@ theorem loadTarget_emits (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) (refT
     rfl
   · rw [loadHelper_fixups ver cfg _ refTgt hgap, h2, h1, CodeBuf.pushBytes_size, Array.toList_push]
     have l : ((loadHelperBytes ver.lowerRodataVaddr).take
-        (loadExtOff ver.lowerRodataVaddr + 488)).length =
-        loadExtOff ver.lowerRodataVaddr + 488 := by
+        (loadExtOff ver.lowerRodataVaddr + 480)).length =
+        loadExtOff ver.lowerRodataVaddr + 480 := by
       cases ver.lowerRodataVaddr <;> decide +kernel
     simp only [loadItems, relocs, asBytes_length, l, List.length_cons, List.length_nil,
       loadHelperCallSlot]
     rw [show b.bytes.size + (extFastBytes false).length +
-        (loadExtOff ver.lowerRodataVaddr + 488) + (0 + 1) =
+        (loadExtOff ver.lowerRodataVaddr + 480) + (0 + 1) =
       b.bytes.size + (extFastBytes false).length +
-        (loadExtOff ver.lowerRodataVaddr + 489) by omega]
+        (loadExtOff ver.lowerRodataVaddr + 481) by omega]
 
 /-- The items in an image place the fast path and the load helper, the refresh call resolved. -/
 theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat} {off : Nat}
     {refTgt : UInt32} (h : ItemsAt img land off (loadItems lower refTgt)) :
     LoadTargetAt lower img off
-      (rel32Disp (off + (extFastBytes false).length + (loadExtOff lower + 493)) (land refTgt)) := by
-  have l1 : ((loadHelperBytes lower).take (loadExtOff lower + 488)).length =
-      loadExtOff lower + 488 := by cases lower <;> decide +kernel
-  have l2 : ((loadHelperBytes lower).drop (loadExtOff lower + 493)).length = 57 := by
+      (rel32Disp (off + (extFastBytes false).length + (loadExtOff lower + 485)) (land refTgt)) := by
+  have l1 : ((loadHelperBytes lower).take (loadExtOff lower + 480)).length =
+      loadExtOff lower + 480 := by cases lower <;> decide +kernel
+  have l2 : ((loadHelperBytes lower).drop (loadExtOff lower + 485)).length = 57 := by
     cases lower <;> decide +kernel
   simp only [loadItems, ItemsAt, asBytes_map, asBytes_length, l1, List.length_cons,
     List.length_nil, and_true] at h
@@ -166,11 +166,11 @@ theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat}
   refine ⟨h1, ?_⟩
   generalize off + (extFastBytes false).length = o at h2 h3 h4 ⊢
   have e3 : (([0xE8#8] ++ le32i
-      (rel32Disp (o + (loadExtOff lower + 488) + (0 + 1) + 4) (land refTgt))) : List Byte).map
+      (rel32Disp (o + (loadExtOff lower + 480) + (0 + 1) + 4) (land refTgt))) : List Byte).map
       byteToU8 =
-      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + (loadExtOff lower + 493)) (land refTgt)) := by
+      [0xE8] ++ CodeBuf.i32LEBytes (rel32Disp (o + (loadExtOff lower + 485)) (land refTgt)) := by
     rw [List.map_append, le32i_map_byteToU8_eq]
-    rw [show o + (loadExtOff lower + 488) + (0 + 1) + 4 = o + (loadExtOff lower + 493) by omega]
+    rw [show o + (loadExtOff lower + 480) + (0 + 1) + 4 = o + (loadExtOff lower + 485) by omega]
     rfl
   rw [e3] at h3
   obtain ⟨c1, c2⟩ := X64StoreFault.sliceAt_append h3
@@ -180,19 +180,19 @@ theorem loadAt_of_items {lower : Bool} {img : ByteArray} {land : UInt32 → Nat}
   refine ⟨by rw [hl]; omega, fun k hk hs => ?_, c2⟩
   rw [hl] at hk
   unfold loadHelperCallSlot at hs
-  rcases Nat.lt_or_ge k (loadExtOff lower + 488) with h | h
+  rcases Nat.lt_or_ge k (loadExtOff lower + 480) with h | h
   · rw [h2.2 k (by rw [l1]; exact h), List.getElem_take]
   · rcases Nat.eq_or_lt_of_le h with rfl | h
     · have := c1.2 0 (by decide)
       rw [Nat.add_zero] at this
       rw [this]
       cases lower
-      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes false)[loadExtOff false + 488]'(by decide +kernel))
-      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes true)[loadExtOff true + 488]'(by decide +kernel))
-    · obtain ⟨j, rfl⟩ : ∃ j, k = loadExtOff lower + 493 + j := ⟨k - (loadExtOff lower + 493), by omega⟩
+      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes false)[loadExtOff false + 480]'(by decide +kernel))
+      · exact (by decide +kernel : (0xE8 : UInt8) = (loadHelperBytes true)[loadExtOff true + 480]'(by decide +kernel))
+    · obtain ⟨j, rfl⟩ : ∃ j, k = loadExtOff lower + 485 + j := ⟨k - (loadExtOff lower + 485), by omega⟩
       have := h4.2 j (by rw [l2]; omega)
-      rw [show o + (loadExtOff lower + 493 + j) =
-        o + (loadExtOff lower + 488) + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
+      rw [show o + (loadExtOff lower + 485 + j) =
+        o + (loadExtOff lower + 480) + (0 + 1) + 4 + j by omega, this, List.getElem_drop]
 
 /-! ## Both labels, for every entry state -/
 
@@ -265,7 +265,7 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
     {bRef : CodeBuf} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
     (hsz : img.size < 2 ^ 31)
     (hat : LoadTargetAt ver.lowerRodataVaddr img T
-      (rel32Disp (T + (extFastBytes false).length + (loadExtOff ver.lowerRodataVaddr + 493)) R))
+      (rel32Disp (T + (extFastBytes false).length + (loadExtOff ver.lowerRodataVaddr + 485)) R))
     (hR : R < img.size)
     (hem : EmittedAt bRef (emitRet (emitX64InitRegionTables ver cfg bRef rdi frameOffRoWinTbl
       frameOffWrWinTbl rsi)) img R) : LoadsAt a H cfg img T := by
@@ -282,7 +282,7 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
     · have hret := h1 top
       refine X64Arch.OReach.refl ⟨HL, _, hret, fun x => xmmLo_of_vec hvec x, rfl,
         hserv.frame hret.pkru hchk (fun _ => rfl) rfl, hm', fun htab =>
-          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, Or.inl ⟨.inr (.inl ⟨i, hlt, lo, bound, rfl⟩),
+          TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, ⟨.inr (.inl ⟨i, hlt, lo, bound, rfl⟩),
             fun w e => by subst width; exact loadTranslated_ext hm' hcfg hlt lo bound⟩⟩
       have h1' := (h1 env.stack.len).frames x
       have := hC.below
@@ -311,8 +311,8 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
       exact ⟨HL', res, returned_of_fall hf hE r1,
         fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rflat, rserv, rm,
         fun htab => rtab (htab1 htab), by
-          rw [hf.gpr] at rout
-          exact rout.imp_left fun ⟨hout, quiet⟩ => ⟨hout, fun w e => by
+          obtain ⟨hout, quiet⟩ := rout
+          exact ⟨hout, fun w e => by
             subst width
             exact loadTranslated_of_settled rm hcfg quiet hout⟩⟩
 

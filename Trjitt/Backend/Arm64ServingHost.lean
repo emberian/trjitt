@@ -175,9 +175,10 @@ theorem owned_table {c : Nat} (T : TableOk L m) (hw : (L.ext c).flags &&& 3 = 1 
     exact ⟨k, ⟨hc.lt, by rw [(o k).1]; exact hc.le, fun x h7 h8 => by rw [(o x).1]; exact hc.last x h7 h8⟩, h5, by rw [(o k).1, (o k).2.1]; exact h6⟩
 
 /-- **Serving is sound.** The same guest memory is mapped, and entry `c` now takes the store. -/
-theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
-    (he : FaultEntry ver env L m v width cu s) (ht : Takes L v width c) :
-    FaultResult ver env L m v width cu s (servedState env L.extPtr c (L.ext c).flags s) ∧
+theorem served_result_with {P : HostLayout → GuestMem → Prop} (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
+    (he : FaultEntry ver env L m v width cu s) (ht : Takes L v width c)
+    (check : TableOk (owned L c) m → P (owned L c) m) :
+    FaultResult ver env L m v width cu s (servedState env L.extPtr c (L.ext c).flags s) P ∧
       env.exitCode (servedState env L.extPtr c (L.ext c).flags s) = 0 := by
   have hm := he.mapped
   have hcc := hwf.ctx_canon
@@ -275,7 +276,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
         cases o <;> rfl
       intro o o' h1 h2 h3
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
-  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, hmap, fun _ => ⟨.inr ?_, ?_, ?_, ?_⟩, fun _ => rfl⟩,
+  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, { hmap with ext_ok := check hmap.ext_ok }, fun _ => ⟨.inr ?_, ?_, ?_, ?_⟩, fun _ => rfl⟩,
     (field 4 0x60 (by decide)).trans he.exit0⟩
   · obtain ⟨o1, o2, _, o4⟩ := owned_ext L c c
     exact ⟨c, ⟨hlt, by rw [o1]; exact ht.cand.le, fun x h1 h2 => by rw [(owned_ext L c x).1]; exact ht.cand.last x h1 h2⟩,
@@ -286,6 +287,14 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
     rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x100) (by simp)
   · show read_mem_bytes 4 _ t = _
     rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x104) (by simp)
+
+theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
+    (he : FaultEntry ver env L m v width cu s) (ht : Takes L v width c) :
+    FaultResult ver env L m v width cu s (servedState env L.extPtr c (L.ext c).flags s) ∧
+      env.exitCode (servedState env L.extPtr c (L.ext c).flags s) = 0 :=
+  served_result_with hwf he ht (fun t => t)
+
+#trjitt_verify_axioms served_result_with
 
 /-- The return conditions of the serving call. -/
 theorem served_aapcs (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
@@ -372,10 +381,11 @@ theorem opened_mem (hC : env.ctx.toNat + 0x118 ≤ 2 ^ 64) {rid : MemRegionId} (
   exact ⟨l4.keep e, fun x hx => (congrFun e x).trans (m4 x hx)⟩
 
 /-- **Opening is sound**, for a store that the region takes. -/
-theorem opened_result (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} {n : Nat}
+theorem opened_result_with {P : HostLayout → GuestMem → Prop} (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} {n : Nat}
     (he : FaultEntry ver env L m v width cu s) (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (hn : n = (getRegion m rid).data.size)
-    (h1 : (getRegion m rid).vaddr.toNat ≤ v.toNat) (h2 : v.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) :
-    FaultResult ver env L m v width cu s (openedState env rid n s) ∧ env.exitCode (openedState env rid n s) = 0 := by
+    (h1 : (getRegion m rid).vaddr.toNat ≤ v.toNat) (h2 : v.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size)
+    (check : TableOk (openAll L rid n) m → P (openAll L rid n) m) :
+    FaultResult ver env L m v width cu s (openedState env rid n s) P ∧ env.exitCode (openedState env rid n s) = 0 := by
   have hm := he.mapped
   have hcc := hwf.ctx_canon
   have ho := wlenOff_in hr
@@ -453,7 +463,7 @@ theorem opened_result (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
   have hx : env.exitCode t = 0 := (field 4 0x60 (by omega)).trans he.exit0
   have hv := hm.flat_vaddr rid hr
-  refine ⟨⟨(field 8 0x58 (by omega)).trans he.cu, fun x h1 h2 => mem x (by unfold OpenedArea; omega), openAll L rid n, rfl, hmap,
+  refine ⟨⟨(field 8 0x58 (by omega)).trans he.cu, fun x h1 h2 => mem x (by unfold OpenedArea; omega), openAll L rid n, rfl, { hmap with ext_ok := check hmap.ext_ok },
     fun _ => ⟨.inl ⟨rid, hr, by rw [← hv]; exact h1, ?_⟩, ?_, ?_, ?_⟩, fun h => absurd hx h⟩, hx⟩
   · show _ ≤ (if rid = rid then n else _)
     rw [ite_eq_left rfl, ← hv, hn]; exact h2
@@ -463,6 +473,14 @@ theorem opened_result (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 
     rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x100) (by simp)
   · show read_mem_bytes 4 _ t = _
     rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0x104) (by simp)
+
+theorem opened_result (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} {n : Nat}
+    (he : FaultEntry ver env L m v width cu s) (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (hn : n = (getRegion m rid).data.size)
+    (h1 : (getRegion m rid).vaddr.toNat ≤ v.toNat) (h2 : v.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) :
+    FaultResult ver env L m v width cu s (openedState env rid n s) ∧ env.exitCode (openedState env rid n s) = 0 :=
+  opened_result_with hwf he hr hw hn h1 h2 (fun t => t)
+
+#trjitt_verify_axioms opened_result_with
 
 /-- The return conditions of the opening call. -/
 theorem opened_aapcs (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} (n : Nat)
@@ -516,13 +534,16 @@ theorem Serves.aapcs {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) :
   | opens L m v width cu rid he hr _ _ _ e => rw [e]; exact opened_aapcs hwf _ he hr
 
 /-- **Serving is a right answer to every fault that the state may stand for.** -/
-theorem Serves.result {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) :
-    FaultResult ver env L m v width cu s t ∧ env.exitCode t = 0 := by
+theorem Serves.result_with {P : HostLayout → GuestMem → Prop}
+    (take : ∀ k, TableOk (owned L k) m → P (owned L k) m)
+    (flat : ∀ r n, TableOk (openAll L r n) m → P (openAll L r n) m)
+    {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) :
+    FaultResult ver env L m v width cu s t P ∧ env.exitCode t = 0 := by
   cases h with
   | take L1 m1 v1 w1 cu1 c he1 ht1 e =>
     obtain ⟨ht, e1, e2⟩ := takes_transfer he1 ht1 he
     rw [e, ← e1, ← e2]
-    exact served_result hwf he ht
+    exact served_result_with hwf he ht (take _)
   | opens L1 m1 v1 w1 cu1 rid he1 hr hw h1 h2 e =>
     obtain ⟨hl, -, -, hrw⟩ := flat_unique he1.mapped he.mapped
     have ev : v = v1 := UInt64.toBitVec_inj.mp (he.fvaddr.symm.trans he1.fvaddr)
@@ -536,7 +557,13 @@ theorem Serves.result {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) 
     have va : (getRegion m rid).vaddr = (getRegion m1 rid).vaddr := (he.mapped.flat_vaddr rid hr).trans (he1.mapped.flat_vaddr rid hr).symm
     subst ev ew
     rw [e]
-    exact opened_result hwf he hr ((hrw rid hr (by omega)).trans hw) (hl rid).symm (by rw [va]; exact h1) (by rw [va, hl rid]; exact h2)
+    exact opened_result_with hwf he hr ((hrw rid hr (by omega)).trans hw) (hl rid).symm (by rw [va]; exact h1) (by rw [va, hl rid]; exact h2) (flat _ _)
+
+theorem Serves.result {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) :
+    FaultResult ver env L m v width cu s t ∧ env.exitCode t = 0 :=
+  h.result_with (fun _ t => t) (fun _ _ t => t) hwf he
+
+#trjitt_verify_axioms Serves.result_with
 
 /-- **A store the guest accepts can be served.** -/
 theorem canTake_of_ok {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) (hok : GuestStoreOk m v width) : CanTake ver env s := by

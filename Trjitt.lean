@@ -781,6 +781,7 @@ import Trjitt.Backend.Arm64IsaAuditSound
 import Trjitt.Backend.SkewGrowthView
 import Trjitt.Backend.SkewReadTrace
 import Trjitt.Backend.SkewNative
+import Trjitt.Backend.SkewImageWitness
 import Trjitt.Backend.X64FundedMulti3
 import Trjitt.Backend.X64FundedShift128Static
 import Trjitt.Ir.CfgGvnConstProp

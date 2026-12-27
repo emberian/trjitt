@@ -43,8 +43,7 @@ theorem read_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
     Reach a H ms.1 (fun s' => ∃ HL' res,
       Back a.profile.feat ver cfg env HL' L top hi (off + Hd + 5) st img
         (guestAddr st src disp) res ms.1 s' policy ∧
-      (LoadTranslated ver a.profile.feat cfg env HL' st.vm.mem w (guestAddr st src disp) res s' policy ∨
-        (res = 0 ∧ (ms.1.cpu.gpr.get x64Cu).toInt < 0)) ∧
+      LoadTranslated ver a.profile.feat cfg env HL' st.vm.mem w (guestAddr st src disp) res s' policy ∧
       ∀ x, xmmLo s' x = xmmLo ms.1 x) := by
   refine X64Arch.OReach.trans (oreach_of_exec (site_call (st := st) hsrc hI hrel hhi hroom hle hat.1
     hat.2 P.len P.size P.tIn P.site)) fun s1 A => ?_
@@ -53,14 +52,12 @@ theorem read_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
       unfold TableBytes at hx
       exact A.frame.read x (by unfold StackBelow; omega)) hI.tables
   have h232 : 232 ≤ hi - 16 := by unfold helperRoom at hroom; omega
-  refine X64Arch.OReach.mono (hT.scalar HL st.vm.mem s1 (hi - 16) top w _ h232 A.entry
+  refine X64Arch.OReach.mono (hT.translated HL st.vm.mem s1 (hi - 16) top w _ h232 A.entry
     (callbackReady_of hI hhi hroom hle hal A) A.rip A.raxV A.loaded A.mapped
     (hI.serv.frame A.pkru A.frame.check (fun _ => rfl) rfl)) ?_
   rintro s' ⟨HL', res, R, xmm, hflat, hserv', hm', htab, out⟩
   refine ⟨HL', res, back_of_returned hI hroom hle P.len A R hflat hserv' hm' (htab tab1), ?_,
     fun x => (xmm x).trans (xmmLo_of_vec A.vec x)⟩
-  have e : s1.cpu.gpr.get r15 = ms.1.cpu.gpr.get x64Cu := A.keep x64Cu (by decide)
-  rw [e] at out
   exact out
 
 theorem sim_read {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
@@ -77,14 +74,13 @@ theorem sim_read {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
     OSlotStep a H (ReadEffect policy ver cfg a.profile.feat env L top [rax, rcx, hostReg d]) img ir st ms g n
         (st.vm.pc + 1) (off + Hd + 28 + (alu64ri32 .add rsp 8).length +
           (memLoadWidth w (hostReg d) rax 0).length) ∨
-    MemTrap a H cfg L top img ir st ms g vmF (guestAddr st src disp) n F ∨
-    MemLost a H cfg L top img st ms g (n + 1) F := by
+    MemTrap a H cfg L top img ir st ms g vmF (guestAddr st src disp) n F := by
   obtain ⟨hi, hhi, hroom, hle, hal⟩ := hI.rsp
   obtain ⟨k1, ⟨m1, g'⟩, run1, ⟨HL', res, B, tr, xmm⟩, hg⟩ :=
     read_back (H := H) hsrc hI hrel hhi hroom hle hal hat P hT g ms.2
   subst hg
-  rcases tr with LT | ⟨h0, low⟩
-  · cases hl : st.vm.mem.loadWithCfg cfg w (guestAddr st src disp) with
+  have LT := tr
+  cases hl : st.vm.mem.loadWithCfg cfg w (guestAddr st src disp) with
     | some v =>
       left
       obtain ⟨hne, hperm, hval⟩ := LT.hit v hl
@@ -100,7 +96,7 @@ theorem sim_read {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
         run1.trans (X64Arch.stepN_oracle_of_machine a H g' (run2.trans run3)), g7, g8, ⟨HL', e1⟩,
         (keep_mem hk2 (by simp)).trans (keep_mem e2 (by simp)), fun x => (xmmLo_of_vec (e3.trans hv2) x).trans (xmm x)⟩
     | none =>
-      right; left
+      right
       have h0 := LT.fault hl
       subst h0
       obtain ⟨k2, m2, run2, hI2, hrel2, hat2, hfv, -, -⟩ :=
@@ -110,15 +106,6 @@ theorem sim_read {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {disp : Int32}
         ⟨hat2, x64SimRel_of_regs hrel2.1 hregs, ?_⟩, ⟨HL', hI2⟩, hfv⟩
       rw [hrel2.2, hcuF]
       exact cu_debit_step st.vm.cu n
-
-  · right; right
-    subst h0
-    obtain ⟨k2, m2, run2, hI2, hrel2, hat2, -, -, -⟩ :=
-      X64Adequacy.X64Arch.of_execReach a (site_miss hI hrel hhi hroom hle P.len P.size P.fIn P.site B)
-        m1.2
-    refine ⟨m2, k1 + k2, run1.trans (X64Arch.stepN_oracle_of_machine a H g' run2), hrel2, ?_, hat2, ⟨HL', hI2⟩⟩
-    rw [hrel2.2, ← hrel.2]
-    exact low
 
 def ReadReload (policy : HostLayout → GuestMem → Prop) (ver : Version) (cfg : AgaveConfig)
     (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat) (w1 : Bool) (rs : List X64Reg) : Effect :=
@@ -162,9 +149,7 @@ theorem sim_read_raw {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16} 
         (x64RemapOff cb offs (reloadWindows (emitX64SlowLoad b w d.val.toUInt8 src off tl av)
           false true w0 w1).bytes.size) ∨
     MemTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g vmF
-      (st.vm.getReg src + sextInt64 off.toInt) n (x64RemapOff cb offs offs[av.toNat]!.toNat) ∨
-    MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 st ms g (n + 1)
-      (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
+      (st.vm.getReg src + sextInt64 off.toInt) n (x64RemapOff cb offs offs[av.toNat]!.toNat) := by
   rw [slowLoad_eq b w (fin10_lt10 d)] at ext ⊢
   have htail : loadTail w d.val.toUInt8 = memLoadWidth w (hostReg d) rax 0 := by
     unfold loadTail; rw [hostRegOf_fin10]
@@ -195,9 +180,7 @@ theorem sim_ldx_oracle {w : MemWidth} {d : Fin 10} {src : Sbpf.Reg} {off : Int16
     MemTrap a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (loadFaultVm ir.cfg { st.vm with cu := st.vm.cu - 1 } w
         (st.vm.getReg src + sextInt64 off.toInt))
-      (st.vm.getReg src + sextInt64 off.toInt) n (x64RemapOff cb offs offs[av.toNat]!.toNat) ∨
-    MemLost a H ir.cfg L top (finalizeX64CodeBuf cb offs tid).1 st ms g (n + 1)
-      (x64RemapOff cb offs offs[av.toNat]!.toNat) :=
+      (st.vm.getReg src + sextInt64 off.toInt) n (x64RemapOff cb offs offs[av.toNat]!.toNat) :=
   sim_read_raw hsrc hI hrel hw wf ext T hat hT (fun _ hv => guest_ldx hcu hpc hcold hop hv) rfl rfl
     (fun hv => guest_ldx_fault hcu hpc hcold hop hv)
 

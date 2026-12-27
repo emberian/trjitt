@@ -149,15 +149,16 @@ structure Private (ver : Version) (feat : Features) (env : HostEnv) (L : HostLay
   mapped : GuestMapped ver feat env L1 m (s.withMem mem)
   flat   : L1.flatPtr = L.flatPtr
   room   : L1.Servable feat env m (s.withMem mem)
+  preserve : ∀ {Q : HostLayout → Prop}, Q L → (∀ {K}, Q K → ∀ i a, Q (moveAcct K i a)) → Q L1
   done   : ∀ i, i < k → i < m.extRegions.size → P i → ¬ L1.Pending i
 
 theorem privatize (henv : EnvOk feat env s) (hm : GuestMapped ver feat env L m s) (hs : L.Servable feat env m s) (P : Nat → Prop) :
     ∀ k, ∃ L1 mem, Private ver feat env L m s P k L1 mem := by
   intro k
   induction k with
-  | zero => exact ⟨L, s.proc.mm.mem, .refl henv, hm, rfl, hs, fun _ h => absurd h (Nat.not_lt_zero _)⟩
+  | zero => exact ⟨L, s.proc.mm.mem, .refl henv, hm, rfl, hs, fun h _ => h, fun _ h => absurd h (Nat.not_lt_zero _)⟩
   | succ k ih =>
-    obtain ⟨L1, mem, q, h1, h2, h3, h4⟩ := ih
+    obtain ⟨L1, mem, q, h1, h2, h3, keep, h4⟩ := ih
     by_cases hc : k < m.extRegions.size ∧ L1.Pending k
     · obtain ⟨hi, hf⟩ := hc
       obtain ⟨spare, r1, r2⟩ := h3
@@ -169,10 +170,11 @@ theorem privatize (henv : EnvOk feat env s) (hm : GuestMapped ver feat env L m s
         exact p.writable_iff.mpr (.inr hf)
       have mv := spare_moved h1 henv1 (r1 k hi hf)
       refine ⟨moveAcct L1 k (spare k).base, _, q.trans (moved_quiet h1 (r1 k hi hf) mv), moved_mapped h1 henv1 hi hwr (r1 k hi hf) mv,
-        h2, moved_servable hi hf r1 r2 rfl mv.same.check, fun i h5 h6 h7 h8 => ?_⟩
+        h2, moved_servable hi hf r1 r2 rfl mv.same.check,
+        fun h f => f (keep h f) _ _, fun i h5 h6 h7 h8 => ?_⟩
       obtain ⟨h8, h9⟩ := moved_pending h8
       exact h4 i (by omega) h6 h7 h9
-    · refine ⟨L1, mem, q, h1, h2, h3, fun i h5 h6 h7 => ?_⟩
+    · refine ⟨L1, mem, q, h1, h2, h3, keep, fun i h5 h6 h7 => ?_⟩
       by_cases e : i = k
       · subst e; exact fun hf => hc ⟨h6, hf⟩
       · exact h4 i (by omega) h6 h7
@@ -438,9 +440,11 @@ theorem sysv_of_quiet {mem : ZellicX86.Memory} {t : State} (henv : EnvOk feat en
         exact ⟨by rw [e]; exact hr.ne, by rw [e]; exact hr.canon, by rw [e]; exact hr.out⟩) }
 
 /-- **A host answers with any guest the syscall may leave**, for every guest the entry state may stand for. -/
-theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver feat env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
+theorem answer_exists_with {Q : HostLayout → Prop} (start : Q L)
+    (step : ∀ {K}, Q K → ∀ i a, Q (moveAcct K i a))
+    {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver feat env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
     ∃ t L1, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = code ∧ CtxHolds env vm' t.proc.mm.mem ∧
-      env.faultKind t.proc.mm.mem = 0 ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L1 vm'.mem t ∧ L1.Servable feat env vm'.mem t := by
+      env.faultKind t.proc.mm.mem = 0 ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L1 vm'.mem t ∧ L1.Servable feat env vm'.mem t ∧ Q L1 := by
   obtain ⟨L1, mem1, p⟩ := privatize he.env_ok he.mapped he.room
     (fun i => (vm'.mem.extRegions[i]!).data ≠ (vm.mem.extRegions[i]!).data) vm.mem.extRegions.size
   have henv1 : EnvOk feat env (s.withMem mem1) := SameMap.envOk he.env_ok rfl p.quiet.same
@@ -451,12 +455,21 @@ theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver 
   have ht := ctx_top he.env_ok
   refine ⟨answerState env vm' code (s.withMem mem2), L1, sysv_of_quiet he.env_ok he.abi q (answerState_sysv henv2 habi2),
     answerState_exitCode henv2, answerState_holds henv2, (answerState_faultKind henv2).trans (Eq.trans (rd32_congr fun k hk => ?_) he.kind), p.flat,
-    answerState_mapped henv2 hm2, ?_⟩
+    answerState_mapped henv2 hm2, ?_, p.preserve start step⟩
   · rw [addr_add_add]
     have e : (env.ctx.add (0x104 + k)).toNat = env.ctx.toNat + (0x104 + k) := add_toNat (by omega)
     exact q.ctx _ (by omega) (by omega) (by omega)
   · refine p.room.frame rfl (fun f pk a x => ?_) (fun rid => (hw.flat rid).size) hw.count (fun i hi => (hw.ext i hi).size)
     exact (answerState_check henv2 f pk a x).trans (q2.same.check f pk a x)
+
+theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver feat env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
+    ∃ t L1, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = code ∧ CtxHolds env vm' t.proc.mm.mem ∧
+      env.faultKind t.proc.mm.mem = 0 ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L1 vm'.mem t ∧ L1.Servable feat env vm'.mem t := by
+  obtain ⟨t, l, a, b, c, d, e, f, g, -⟩ := answer_exists_with (Q := fun _ => True) trivial
+    (fun _ _ _ => trivial) he (vm' := vm') hw code
+  exact ⟨t, l, a, b, c, d, e, f, g⟩
+
+#trjitt_verify_axioms answer_exists_with
 
 /-! ## 5. The host -/
 

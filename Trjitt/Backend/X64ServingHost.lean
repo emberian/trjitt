@@ -926,12 +926,16 @@ theorem direct_of_not_pending {L : HostLayout} {m : GuestMem} (hm : GuestMapped 
 
 /-- A fault the guest semantics accepts, in a layout with spare memory, has a successful return
     that is a correct result for every guest memory mapped at the same state. -/
-theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Nat} {cu : BitVec 64}
+theorem serve_fault_with {P : HostLayout → GuestMem → Prop} {Q : HostLayout → Prop}
+    (check : ∀ {L m}, Q L → TableOk L m → P L m)
+    (move : ∀ {L}, Q L → ∀ i a, Q (moveAcct L i a))
+    (opens : ∀ {L}, Q L → ∀ r n, Q (openAll L r n))
+    {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Nat} {cu : BitVec 64}
     (he : FaultEntry ver feat env L m vaddr width cu s)
     (hs : L.Servable feat env m s) (hok : GuestStoreOk m vaddr width) :
     ∃ t, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = 0 ∧
-      ∀ L' m' vaddr' width' cu', FaultEntry ver feat env L' m' vaddr' width' cu' s →
-        FaultResult ver feat env L' m' vaddr' width' cu' s t := by
+      ∀ L' m' vaddr' width' cu', FaultEntry ver feat env L' m' vaddr' width' cu' s → Q L' →
+        FaultResult ver feat env L' m' vaddr' width' cu' s t P := by
   have henv := he.env_ok
   have hm := he.mapped
   have hargs : ∀ {L' m' vaddr' width' cu'}, FaultEntry ver feat env L' m' vaddr' width' cu' s →
@@ -946,13 +950,14 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
   · -- a store behind the open part of a flat region: open all of it
     have hq := open_quiet henv hr (getRegion m rid).data.size
     refine ⟨doneState env s _, done_sysv henv he.abi hq, (done_exitCode henv hq).trans he.exit0, ?_⟩
-    intro L' m' vaddr' width' cu' he'
+    intro L' m' vaddr' width' cu' he' hq'
     obtain ⟨rfl, rfl, rfl⟩ := hargs he'
     have ha := agree_of_mapped hm he'.mapped
     have hz : (getRegion m rid).data.size ≠ 0 := by have := he.width_pos; omega
     refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu, fun i hi => done_field64 henv hq (8 * i) (by omega),
       openAll L' rid (getRegion m rid).data.size, rfl,
-      done_mapped henv hq.same (open_mapped he'.mapped henv hr ((ha.rw rid hr hz).trans hw) (ha.flat rid).symm),
+      let u := done_mapped henv hq.same (open_mapped he'.mapped henv hr ((ha.rw rid hr hz).trans hw) (ha.flat rid).symm)
+      { u with ext_ok := check (opens hq' _ _) u.ext_ok },
       fun h => (openAll_servable h).frame rfl (done_same hq.same).check (fun _ => rfl) rfl,
       fun _ => ⟨.inl ⟨rid, hr, ?_, ?_⟩, done_fields henv hq.same⟩,
       fun h => absurd ((done_exitCode henv hq).trans he.exit0) h⟩
@@ -966,7 +971,7 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
     have hq := moved_quiet hm hsp hmv
     refine ⟨doneState env s _, done_sysv henv he.abi hq,
       (done_exitCode henv hq).trans he.exit0, ?_⟩
-    intro L' m' vaddr' width' cu' he'
+    intro L' m' vaddr' width' cu' he' hq'
     obtain ⟨rfl, rfl, rfl⟩ := hargs he'
     have ha := agree_of_mapped hm he'.mapped
     have hi' : i < m'.extRegions.size := by rw [ha.size]; exact hi
@@ -996,8 +1001,9 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
       moveAcct L' i (spare i).base, rfl, ?_, fun _ => ?_,
       fun _ => ⟨.inr ⟨c, ⟨hc'.lt, by rw [(sh c).1]; exact hc'.le, fun x h1 h2 => by rw [(sh x).1]; exact hc'.last x h1 h2⟩, ?_, ?_⟩, done_fields henv hq.same⟩,
       fun _ => rfl⟩
-    · exact done_mapped henv hq.same
+    · have u := done_mapped henv hq.same
         (moved_mapped he'.mapped henv hi' (e3.trans hwr) (hsp' i hi' hpen') hmv')
+      exact { u with ext_ok := check (move hq' _ _) u.ext_ok }
     · refine moved_servable hi' hpen' hsp' ?_ rfl (done_same hq.same).check
       intro j k hj hk hjk hf hg
       exact hs2 j k (by rw [← ha.size]; exact hj) (by rw [← ha.size]; exact hk) hjk (ha.pending hf) (ha.pending hg)
@@ -1008,17 +1014,29 @@ theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Na
       ⟨.refl henv.noalias, fun _ _ _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl⟩
     refine ⟨doneState env s s.proc.mm.mem, done_sysv henv he.abi hq,
       (done_exitCode henv hq).trans he.exit0, ?_⟩
-    intro L' m' vaddr' width' cu' he'
+    intro L' m' vaddr' width' cu' he' hq'
     obtain ⟨rfl, rfl, rfl⟩ := hargs he'
     have ha := agree_of_mapped hm he'.mapped
     refine ⟨(done_field64 henv hq 0x58 (by decide)).trans he'.cu,
       fun i hi => done_field64 henv hq (8 * i) (by omega), L', rfl,
-      done_mapped henv hq.same he'.mapped,
+      let u := done_mapped henv hq.same he'.mapped
+      { u with ext_ok := check hq' u.ext_ok },
       fun h => h.frame rfl (done_same hq.same).check (fun _ => rfl) rfl,
       fun _ => ⟨.inr ⟨c, hc.of_eq ha.count ha.ext, ?_⟩, done_fields henv hq.same⟩, fun _ => rfl⟩
     rw [ha.ext c hc.lt]
     exact ⟨direct_of_not_pending hm hwr hpen hc.lt hh, hb⟩
 
+theorem serve_fault {L : HostLayout} {m : GuestMem} {vaddr : UInt64} {width : Nat} {cu : BitVec 64}
+    (he : FaultEntry ver feat env L m vaddr width cu s)
+    (hs : L.Servable feat env m s) (hok : GuestStoreOk m vaddr width) :
+    ∃ t, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = 0 ∧
+      ∀ L' m' vaddr' width' cu', FaultEntry ver feat env L' m' vaddr' width' cu' s →
+        FaultResult ver feat env L' m' vaddr' width' cu' s t := by
+  obtain ⟨t, ret, ok, res⟩ := serve_fault_with (P := TableOk) (Q := fun _ => True)
+    (fun _ h => h) (fun _ _ _ => trivial) (fun _ _ _ => trivial) he hs hok
+  exact ⟨t, ret, ok, fun _ _ _ _ _ e => res _ _ _ _ _ e trivial⟩
+
+#trjitt_verify_axioms serve_fault_with
 #trjitt_verify_axioms serve_fault
 
 end Serve

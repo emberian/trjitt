@@ -2,7 +2,7 @@
 import Trjitt.Backend.X64OpSimWinMacroSlow
 import Trjitt.Backend.X64SkewLdx
 
-/-! A slow load pair with a funded native block. Both loads can call the
+/-! A slow load pair with no sign restriction on the native debit. Both loads can call the
 host and the second starts under the first load's returned layout. -/
 namespace Trjitt.Backend.X64OpSimWinMacro
 
@@ -49,13 +49,6 @@ variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
   {st : PackedIrState} {ms : X64Arch.MachineState} {ir : PackedIrProg} {g : HostSide}
   {b cb : CodeBuf} {offs : Array UInt32} {tid tl av1 av2 : UInt32}
 
-private theorem funded {cfg : AgaveConfig} {n : Int} {F : Nat} {img : ByteArray}
-    (bd : X64Boundary ms.1 st n) (nonneg : 0 ≤ (ms.1.cpu.gpr.get x64Cu).toInt) :
-    ¬ MemLost a H cfg L top img st ms g n F := by
-  rintro ⟨t, _, _, rel, low, _⟩
-  rw [rel.2, ← bd.2] at low
-  omega
-
 theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 : UInt32}
     {off1 off2 : Int16} {dt : UInt16} {wf : WinFact}
     (hop : ir.getSlot st.vm.pc = .macroOp .winLoadPair64 2 cuT cuA ws d1.val.toUInt8 d2.val.toUInt8
@@ -67,7 +60,6 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
     (hspan : a0.toNat + 16 ≤ wf.span.toNat)
     (hbase : wf.baseReg.toNat < 11) (hne : d1.val.toUInt8 ≠ wf.baseReg)
     (hI : MemInv ver ir.cfg a.profile.feat env HL L top st ms.1 policy)
-    (nonneg : 0 ≤ (ms.1.cpu.gpr.get x64Cu).toInt)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hfund : (2 : Int) ≤ st.vm.cu.toInt)
     (hrel : X64Boundary ms.1 st (n + 2)) (hw : CodeBufFixupsWf b) (wf' : X64RelaxFixupsWf cb)
@@ -115,8 +107,6 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
   have first := sim_ldx_oracle (H := H) (g := g) (n := n + 1) (w0 := false) (w1 := false)
     (ir := oneSlot ir.cfg st.vm.pc op1) hs1 hbase hcu (Nat.lt_succ_self _) hcold hI (by rwa [show n + 1 + 1 = n + 2 by omega]) hw wf'
     (x12.trans ext) T1 hat hT
-  have first := first.imp_right fun h => h.resolve_right (funded
-    (by rwa [show n + 1 + 1 = n + 2 by omega]) nonneg)
   cases h1 : st.vm.mem.loadWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off1.toInt) with
   | none =>
     right; left
@@ -158,12 +148,6 @@ theorem sim_slowLoadPair {ws ws' cuT cuA r3 t : UInt8} {d1 d2 : Fin 10} {a0 a1 :
       (st := wrote st d1.val.toUInt8 v1 (st.vm.pc + 1))
       (ir := oneSlot ir.cfg (st.vm.pc + 1) op2) hs2 hbase hcu1 (Nat.lt_succ_self _) rfl hI1 bd1 hw1
       wf' ext T2 at1 hT
-    have nonneg' : 0 ≤ (m1.1.cpu.gpr.get x64Cu).toInt := by
-      rw [hk1 x64Cu (by
-        simp only [List.mem_cons, List.not_mem_nil, or_false, not_or]
-        exact ⟨by decide, by decide, Ne.symm (hostReg_ne_x64Cu d1)⟩)]
-      exact nonneg
-    have second := second.imp_right fun h => h.resolve_right (funded bd1 nonneg')
     cases h2 : st.vm.mem.loadWithCfg ir.cfg .b8 (st.vm.getReg wf.baseReg + sextInt64 off2.toInt) with
     | none =>
       right; right

@@ -79,8 +79,8 @@ structure LoadsAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHa
         HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
         GuestMapped ver a.profile.feat env HL' m s' tables ∧
         (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
-        ((LoadOut HL' m addr width res ∧
-          ∀ w : MemWidth, width = w.bytes.toNat → LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables) ∨ (res = 0 ∧ (s.cpu.gpr.get r15).toInt < 0)))
+        (LoadOut HL' m addr width res ∧
+          ∀ w : MemWidth, width = w.bytes.toNat → LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables))
 
 section LoadResults
 variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
@@ -104,10 +104,31 @@ theorem LoadsAt.run (h : LoadsAt a H cfg img T) :
   intro HL m s hi top width addr room E C rip ax code hm sv
   refine X64Arch.OReach.mono (h.resolve HL m s hi top width addr room E C rip ax code hm sv) ?_
   rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
-  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out.imp_left And.left⟩
+  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, .inl out.1⟩
 
-/-- A scalar load either translates under the returned layout or the
-block debit is negative and the helper returns zero without calling. -/
+/-- The block debit includes a possibly unexecuted suffix. No sign
+assumption on the saved meter is needed to translate a scalar load. -/
+theorem LoadsAt.translated (h : LoadsAt a H cfg img T) :
+    ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top : Nat) (w : MemWidth) (addr : UInt64),
+      232 ≤ hi →
+      Entry a.profile.feat env s hi w.bytes.toNat → CallbackReady a.profile.feat env hi top s →
+      s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get rax = addr.toBitVec →
+      CodeBuf.LoadedX64 a.profile.feat s env.code.base img →
+      GuestMapped ver a.profile.feat env HL m s tables → HL.Servable a.profile.feat env m s →
+      Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
+        (∀ x : Fin 16, xmmLo s' x = xmmLo s x) ∧
+        HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
+        GuestMapped ver a.profile.feat env HL' m s' tables ∧
+        (TablesHold ver cfg env top s.proc.mm.mem → TablesHold ver cfg env top s'.proc.mm.mem) ∧
+        LoadTranslated ver a.profile.feat cfg env HL' m w addr res s' tables) := by
+  intro HL m s hi top w addr room E C rip ax code hm sv
+  refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv) ?_
+  rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
+  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out.2 w rfl⟩
+
+#trjitt_verify_axioms LoadsAt.translated
+
+/-- Compatibility with callers that allow a low-meter exit. -/
 theorem LoadsAt.scalar (h : LoadsAt a H cfg img T) :
     ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi top : Nat) (w : MemWidth) (addr : UInt64),
       232 ≤ hi →
@@ -125,7 +146,7 @@ theorem LoadsAt.scalar (h : LoadsAt a H cfg img T) :
   intro HL m s hi top w addr room E C rip ax code hm sv
   refine X64Arch.OReach.mono (h.resolve HL m s hi top _ addr room E C rip ax code hm sv) ?_
   rintro u ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out⟩
-  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, out.imp_left fun h => h.2 w rfl⟩
+  exact ⟨L, res, ret, xmm, flat, srv, mapped, tbl, .inl (out.2 w rfl)⟩
 
 #trjitt_verify_axioms LoadsAt.scalar
 end LoadResults

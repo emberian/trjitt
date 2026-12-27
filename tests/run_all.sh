@@ -99,6 +99,10 @@ bundle() { env -u LEAN_PATH scripts/package_runtime.sh "$OUT/bundle" "$LIB/lible
 kernel_headers() { python3 scripts/kernel_c.py --check; }
 block_leaders() { tests/run_lean.sh tests/BlockLeaders.lean "$OUT/leaders.bin" corpus/mainnet/{lean_proof_market,spl_token,raydium_cpmm}.so && run_c block_profile_icache "" "$OUT/leaders.bin"; }
 early_rule() { $LEAN --run tests/EarlyKernel.lean "$OUT/early.txt" && run_c early_kernel "" "$OUT/early.txt"; }
+skew_images() { # both targets' images of the lazy-read witness and of the meter cases, in Unicorn
+  mkdir -p "$OUT/skew" && tests/run_lean.sh tests/SkewImage.lean "$OUT/skew" && tests/run_lean.sh tests/SkewMeter.lean "$OUT/skew" &&
+    python3 tests/skew_image.py "$OUT/skew"
+}
 diff_fuzz() {
   run_c diff_fuzz_gate "-ftrivial-auto-var-init=zero -Werror=uninitialized -Wall -Wextra -Werror" --self-test-mutations &&
     "$OUT/bin/diff_fuzz_gate"
@@ -187,6 +191,8 @@ for t in keep_run_replay kind_run_replay kind_live_replay kind_behind_replay; do
   only '[ -d "${TEST_ELF:-}" ] && [ -d "${TEST_RUNS:-}" ]' "needs TEST_ELF and TEST_RUNS" c $t "" "${TEST_ELF:-}" "${TEST_RUNS:-/none}"/*
 done
 only '[ -n "${TEST_ENVELOPES:-}" ]' "needs TEST_ENVELOPES" c kind_facts_replay "" ${TEST_ENVELOPES:-}
+only "python3 -c 'import unicorn' 2> /dev/null && [ -f \"\$LIB/lean/Trjitt/Backend/SkewImageWitness.olean\" ]" \
+  "needs the Python module unicorn and Trjitt.Backend.SkewImageWitness" add skew_image "" skew_images
 # Lean tests, in Lean's interpreter.
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
 for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend CfgGvnConstProp KnownBitsElide LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64Xmm; do only "$oleans" "$nooleans" l $t; done
@@ -207,7 +213,7 @@ only "$rv64 && $oleans" "no qemu-riscv64-static, clang-19 or ld.lld, or $noolean
 
 # Every file of tests/ is above, belongs to a test above, or says here what it is.
 BELONGS=" run_all Arm64ExtIsaAudit arm64_ext_isa_audit run-arm64-funded run_ffi_extern_tcb_audit ffi_extern_tcb_audit run_lean lean_ffi clmm_world elf_image kind_host sim_test_util fixtures conformance \
- Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
+ SkewImage SkewMeter Arm64ImageMem Arm64Pubkey Avx512ByteParity Avx512EncoderVectors BlockLeaders EarlyKernel fission_cert_mutations account_roles_conformance \
  LoopReentry loop_reentry_fixture loop_reentry_inputs \
  mainnet_run_bench simd_batch kind_handover_bench LoopLicmCensus "   # the last line: benchmarks, not tests
 missing=0

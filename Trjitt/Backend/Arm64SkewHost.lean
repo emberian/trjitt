@@ -71,11 +71,11 @@ theorem served_mem (hC : env.ctx.toNat + 0x118 ≤ 2 ^ 64) {tab : BitVec 64} {c 
   have e : (servedState env tab c len s).mem = _ := ArmState.mem_w_eq_mem _ _ _
   exact ⟨l4.keep e, fun x hx => (congrFun e x).trans (m4 x hx)⟩
 
-theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
-    (he : LoadFaultEntry ver env L m v width cu s (SkewTableOk C)) (ht : Opens C L v width c) :
-    LoadFaultResult ver env L m v width cu s (servedState env L.extPtr c ((L.ext c).reveal C).len s) (SkewTableOk C) ∧
-      env.exitCode (servedState env L.extPtr c ((L.ext c).reveal C).len s) = 0 := by
-  have hm := he.mapped
+theorem patched {c : Nat} {t : ArmState} (hwf : EnvWf env)
+    (hm : GuestMapped ver env L m s (SkewTableOk C)) (hlt : c < L.count)
+    (cell : read_mem_bytes 8 (BitVec.ofNat 64 (L.extPtr.toNat + 32*c + 8)) t = ((L.ext c).reveal C).len)
+    (mem : ∀ x : BitVec 64, ¬ ServedArea env.ctx.toNat L.extPtr.toNat c x.toNat → t.mem x = s.mem x) :
+    GuestMapped ver env (L.openRow C c) m t (SkewTableOk C) := by
   have hcc := hwf.ctx_canon
   have htc := hm.owned_canon _ .table
   have hts := (hm.owned_sep _ .table).1
@@ -83,12 +83,6 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
   unfold HostSpan.disjoint HostEnv.ctxSpan at hts
   unfold HostEnv.ctxSpan at hcc
   dsimp only at hcc htc hts
-  have hlt := ht.cand.lt
-  obtain ⟨cells, mem⟩ := served_mem (s := s) (env := env) (tab := L.extPtr) (c := c) (len := ((L.ext c).reveal C).len)
-    (by omega) (by omega) (by omega)
-  generalize servedState env L.extPtr c ((L.ext c).reveal C).len s = t at cells mem ⊢
-  have ctxAt : ∀ d, env.ctx + BitVec.ofNat 64 d = BitVec.ofNat 64 (env.ctx.toNat + d) := fun d => by
-    rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
   have ctxMem : ∀ d, d < 0xF8 ∨ (0x108 ≤ d ∧ d < 0x118) → t.mem (env.ctx + BitVec.ofNat 64 d) = s.mem (env.ctx + BitVec.ofNat 64 d) :=
     fun d hd => mem _ (by unfold ServedArea; rw [hwf.ctx_add (by omega)]; omega)
   have field : ∀ (n off : Nat), off + n ≤ 0xF8 ∨ (0x108 ≤ off ∧ off + n ≤ 0x118) →
@@ -162,13 +156,43 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
             rw [show 8#64 = BitVec.ofNat 64 8 from rfl, BitVec.ofNat_add, BitVec.ofNat_add, BitVec.ofNat_toNat,
               BitVec.setWidth_eq]
           rw [ea]
-          exact cells.get (lo := L.extPtr.toNat + 32 * i + 8) (List.mem_cons_self ..)
+          exact cell
       · next ne => exact (tabRead i 8 8 hi (by omega) (.inl ne)).trans a2
     · have hs : ∀ o, span (L.openRow C c) m o = span L m o := by
         intro o
         cases o <;> rfl
       intro o o' h1 h2 h3
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
+  exact hmap
+
+#trjitt_verify_axioms patched
+
+theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
+    (he : LoadFaultEntry ver env L m v width cu s (SkewTableOk C)) (ht : Opens C L v width c) :
+    LoadFaultResult ver env L m v width cu s (servedState env L.extPtr c ((L.ext c).reveal C).len s) (SkewTableOk C) ∧
+      env.exitCode (servedState env L.extPtr c ((L.ext c).reveal C).len s) = 0 := by
+  have hm := he.mapped
+  have hcc := hwf.ctx_canon
+  have htc := hm.owned_canon _ .table
+  have hts := (hm.owned_sep _ .table).1
+  unfold HostSpan.canonicalLa48 la48UserLimit at hcc htc
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hts
+  unfold HostEnv.ctxSpan at hcc
+  dsimp only at hcc htc hts
+  have hlt := ht.cand.lt
+  obtain ⟨cells, mem⟩ := served_mem (s := s) (env := env) (tab := L.extPtr) (c := c) (len := ((L.ext c).reveal C).len)
+    (by omega) (by omega) (by omega)
+  generalize servedState env L.extPtr c ((L.ext c).reveal C).len s = t at cells mem ⊢
+  have ctxAt : ∀ d, env.ctx + BitVec.ofNat 64 d = BitVec.ofNat 64 (env.ctx.toNat + d) := fun d => by
+    rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have ctxMem : ∀ d, d < 0xF8 ∨ (0x108 ≤ d ∧ d < 0x118) → t.mem (env.ctx + BitVec.ofNat 64 d) = s.mem (env.ctx + BitVec.ofNat 64 d) :=
+    fun d hd => mem _ (by unfold ServedArea; rw [hwf.ctx_add (by omega)]; omega)
+  have field : ∀ (n off : Nat), off + n ≤ 0xF8 ∨ (0x108 ≤ off ∧ off + n ≤ 0x118) →
+      read_mem_bytes n (env.ctx + BitVec.ofNat 64 off) t = read_mem_bytes n (env.ctx + BitVec.ofNat 64 off) s :=
+    fun n off h => read_congr (by omega) (fun k hk => by
+      rw [BitVec.add_assoc, ← BitVec.ofNat_add]; exact ctxMem _ (by omega))
+  have hmap := patched (t := t) hwf hm hlt
+    (cells.get (lo := L.extPtr.toNat + 32*c + 8) (List.mem_cons_self ..)) mem
   have exit := (field 4 0x60 (by decide)).trans he.exit0
   refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega),
     L.openRow C c, rfl, hmap, fun _ => ⟨ht.hit m, ?_, ?_, ?_⟩, fun ne => (ne exit).elim⟩, exit⟩

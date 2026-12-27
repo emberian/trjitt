@@ -55,8 +55,10 @@ extern "C" {
  * it; when the last entry at or below `vaddr` does not cover `[vaddr, vaddr + len)` and carries
  * `TRJITT_EXT_REGION_LAZY_READ` (`0x8`), native code invokes `ctx->syscall_trampoline(ctx)` with
  * `fault_kind = TRJITT_FAULT_LOAD_AV` (`1`), `fault_vaddr = vaddr`, `fault_len = len`,
- * `exit_code = 0`, refreshes the window tables once the host populates `host_ptr`/`len` and clears
- * `TRJITT_EXT_REGION_LAZY_READ`, and retries. With `exit_code` 0 the host promises that the retried load hits. One that
+ * `exit_code = 0`, refreshes the window tables once the host raises `len`, and retries. The host opens the
+ * row in place: `vm_addr`, `host_ptr` and the access flags of every row stay, and no `len` shrinks, because native code
+ * keeps host pointers into the rows over a load. Only a store callback or a system call may move a row. The host may clear
+ * `TRJITT_EXT_REGION_LAZY_READ` on a row that is open to its end. With `exit_code` 0 the host promises that the retried load hits. One that
  * takes the flag off without opening the bytes makes a good load fail; one that leaves the flag on is asked again without end. A store calls back or not by the last entry
  * that starts at or below its address, or goes through any other that holds it and can be stored
  * to directly: see `Trjitt/OverlapRegionLookup.lean`. */

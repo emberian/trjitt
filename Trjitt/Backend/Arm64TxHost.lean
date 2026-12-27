@@ -330,8 +330,8 @@ end After
 theorem r_with_mem (f : StateField) (mem : Memory) (s : ArmState) : r f { s with mem := mem } = r f s := by cases f <;> with_unfolding_all rfl
 
 /-- **A host answers with any guest the syscall may leave.** -/
-theorem answer_exists (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
-    ∃ t L1, AapcsReturn env s t ∧ env.exitCode t = code ∧ CtxHolds env vm' t ∧ L1.flatPtr = L.flatPtr ∧ L1.opened = L.opened ∧ GuestMapped ver env L1 vm'.mem t := by
+theorem answer_exists_same (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
+    ∃ t, AapcsReturn env s t ∧ env.exitCode t = code ∧ CtxHolds env vm' t ∧ GuestMapped ver env L vm'.mem t := by
   let q : ArmState := { s with mem := afterMem L vm.mem vm'.mem s.mem }
   have hr : ∀ f, r f q = r f s := fun f => r_with_mem f _ s
   have hq := after_mapped he.mapped hw hwf (t := q) rfl
@@ -339,14 +339,21 @@ theorem answer_exists (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he :
   have a := answer_aapcs (vm := vm') (code := code) hwf habi
   have off : ∀ {x : BitVec 64}, (∀ sp, L.Owns vm.mem sp → x.toNat < sp.base.toNat ∨ sp.base.toNat + sp.len ≤ x.toNat) → q.mem x = s.mem x :=
     fun h => after_other h
-  refine ⟨_, L, ⟨a.pc.trans (hr _), a.sp.trans (hr _), fun i h1 h2 => (a.saved i h1 h2).trans (hr _), a.err, a.program, fun x h1 h2 => ?_, fun h => a.ready ?_⟩,
-    answer_exit hwf, answer_holds hwf, rfl, rfl, answer_mapped hwf hq⟩
+  refine ⟨_, ⟨a.pc.trans (hr _), a.sp.trans (hr _), fun i h1 h2 => (a.saved i h1 h2).trans (hr _), a.err, a.program, fun x h1 h2 => ?_, fun h => a.ready ?_⟩,
+    answer_exit hwf, answer_holds hwf, answer_mapped hwf hq⟩
   · refine (a.frames x (by rw [hr]; exact h1) h2).trans (off fun sp hsp => ?_)
     have := (he.mapped.owned_sep sp hsp).2
     have := he.abi.sp_in
     unfold HostSpan.disjoint at *
     omega
   · exact h.congr hwf fun x hx => off fun sp hsp => he.mapped.ready_apart hx hsp
+
+theorem answer_exists (hwf : EnvWf env) {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
+    ∃ t L1, AapcsReturn env s t ∧ env.exitCode t = code ∧ CtxHolds env vm' t ∧ L1.flatPtr = L.flatPtr ∧ L1.opened = L.opened ∧ GuestMapped ver env L1 vm'.mem t := by
+  obtain ⟨t, a, b, c, d⟩ := answer_exists_same hwf he (vm' := vm') hw code
+  exact ⟨t, L, a, b, c, rfl, rfl, d⟩
+
+#trjitt_verify_axioms answer_exists_same
 
 /-- **A host for every handler that writes guest memory.** -/
 def memoryHost (ver : Version) (env : HostEnv) (hwf : EnvWf env) (hsys : MemorySyscalls sys)

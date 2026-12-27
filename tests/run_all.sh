@@ -153,6 +153,7 @@ c compile_callees ""
 c compile_deep ""
 c div64_stub "-ftrivial-auto-var-init=zero"
 c wide_div_stub "-ftrivial-auto-var-init=zero"
+only "$x86 && [ $OS = Linux ]" "requires x86-64 Linux stack tracking" c div_live "-ftrivial-auto-var-init=zero"
 add diff_fuzz_gate "" diff_fuzz
 only "$corpus" "$nocorpus" c exit_while_compiling ""
 c ext_load_fast ""

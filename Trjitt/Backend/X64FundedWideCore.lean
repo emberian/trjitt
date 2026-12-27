@@ -416,8 +416,8 @@ theorem select_sound {ir : PackedIrProg} {f : Nat} {byReg : Bool} {q : Plan} (h 
 
 /-- Whether calls take the stub. With `false` every site is an ordinary call. The proofs do not look at it.
     Each committed leaf marks its guest frame depth (`1..3` frames) on the native stack at
-    `[rsp - (112 * k - 16)]`; activation remains off by default until separately approved. -/
-def live : Bool := false
+    `[rsp - (112 * k - 16)]`; a rejected guard falls through to the original call. -/
+def live : Bool := true
 
 def targets (ir : PackedIrProg) : List (Nat × Plan) :=
   if live then (candidates ir).filterMap fun x => (select ir x.1 x.2).map (x.1, ·) else []

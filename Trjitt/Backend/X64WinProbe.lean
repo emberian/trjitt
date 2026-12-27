@@ -3,9 +3,9 @@ import Trjitt.Backend.X64WinProbeMiss
 /-!
 # The shared window probe on x86-64
 
-`probe_run`: called with a window's guest address in the window register, `emitProbe`'s stub returns
-the window's host pointer (`WinPtr`) or 0 there, with `ZF` telling which. It looks in the region
-table of the entry frame first and asks the window resolver when the table does not hold the window.
+`probe_run` returns zero or a valid host pointer (`WinPtr`) in the window register,
+with `ProbeRet` relating the result to the zero flag. The code includes secondary
+probes before the resolver path. This outcome gives no trace of a resolver visit.
 -/
 
 set_option linter.unusedSimpArgs false

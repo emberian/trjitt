@@ -4,12 +4,9 @@ import Trjitt.Backend.X64IndexedWinGuard
 /-!
 # The ext-region fast path in front of the translation helpers
 
-`emitX64ExtFast writable b 24` stands in front of the load and the store translation helper. It
-first tries the ext-region entry that the guess table behind the native context names for the
-page of the access, then searches the sorted table and writes what it finds to the guess table. A
-guess is any 32-bit value: it is compared with the entry count, and the entry with the access. An
-access that lies inside one entry returns its host address. Everything else falls through into
-the helper with every register as at entry.
+The prefix tries guesses and searches the sorted table. It can return a translated
+address or fall through to the helper. Its frame allows writes to the guess table.
+The return and search results leave the new packed guesses unspecified.
 
 * Section 1: the bytes and their placement (`extFast_eq`, `ExtFastAt`, `extFastCode_of_at`).
 * Section 2: one-step lemmas the store-helper kit lacks, and jumps of either width.
@@ -1447,7 +1444,8 @@ theorem guess_ret0 (F : FastFrame prof.feat X ctx lo n tab ext q)
   kit_norm at h5
   exact ⟨i, _, _, _, hi, hb, hfl, by kit_norm_goal; exact h5, hf⟩
 
-/-- The swap-and-return for a secondary (`row1`) guess that serves the access. -/
+/-- A serving secondary guess reaches `FastRet`. The frame permits updating
+    the guess table without specifying the order of the two rows on return. -/
 theorem guess_ret1 (F : FastFrame prof.feat X ctx lo n tab ext q)
     (C : GuessCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     {i : Nat} (hi : i < n) (hb : InEntry g (ext i)) (hfl : w = true → (ext i).flags &&& 3 = 1)
@@ -1925,8 +1923,8 @@ theorem fast_check (F : TabFrame prof.feat X n tab ext) {k kt o : Nat} {vs : Lis
     intro s10 h10
     exact ⟨_, _, _, Or.inr ⟨⟨by omega, by omega, by omega⟩, h10⟩⟩
 
-/-- The table search and the bounds test of its candidate: control is at the restore sequence or,
-    with the candidate's index shifted into the guess table (when `< 65536`), at the hit. -/
+/-- The bounds test reaches the restore sequence or a hit with an in-range index,
+    a covering entry and its table address. The hit does not specify the packed guess word. -/
 theorem fast_search (F : FastFrame prof.feat X ctx lo n tab ext q)
     (C : ExtFastCode (fun k bs => CodeK prof.feat X (Addr.add e k) bs) w q)
     (hmono : ∀ i j, i ≤ j → j < n → (ext i).vmAddr.toNat ≤ (ext j).vmAddr.toNat)

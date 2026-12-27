@@ -7,8 +7,8 @@ import Trjitt.Backend.X64CallEmit
 
 `emitGuessTry` stands at the miss label of the shared check of a window (`emitProbe`) and of a lone
 access (`emitSingleton`). It tries both packed 16-bit `(row0, row1)` `ext_regions` entries that the
-guess table names for the page of the address (promoting `row1` via a 16-bit rotate on a `row1`
-hit). `try_run`: the stub returns the host pointer of the window (`WinPtr`), or control is behind
+guess table names for the page of the address. The proof permits writes to the guess table
+and leaves its final contents unspecified. `try_run`: the stub returns the host pointer of the window (`WinPtr`), or control is behind
 the block with the address in `w` and the stack as they were. Nothing is assumed of the guess table.
 -/
 
@@ -397,7 +397,8 @@ local macro "try_ret1_steps " w:term:max o:term:max : tactic => `(tactic| (
     rw [← hmem13] at h13 hf
     exact ⟨_, _, _, by unfold tryRegs pr; kit_norm_goal; exact h13, hf, winPtr_ext hi hle hb hfl⟩))
 
-/-- The secondary (`row1`) swap-and-return for an entry that serves the access. -/
+/-- A serving secondary guess reaches `TryHit` with a window pointer and
+    a frame outside `FastW`. This gives no equality for the updated packed entry. -/
 theorem try_ret1 {policy : HostLayout → GuestMem → Prop} (hwo : Pair w o) (henv : EnvOk prof.feat env s) (hq : q + 40 ≤ env.stack.len)
     (hctx : rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 24)) = env.ctx)
     (hret : Addr.canonical prof.feat.la57 (rd64 s.proc.mm.mem (Addr.add env.stack.base (q + 8))) = true)

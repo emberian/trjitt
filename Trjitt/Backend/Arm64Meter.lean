@@ -130,7 +130,7 @@ theorem tested_low {ir : PackedIrProg} {p : MachPlan} (hp : Positive p) {i : Nat
     (hi : i < p.blocks.size) {cu : Int} (h : cu < -(2 * (reach : Int))) :
     cu + (plan ir p)[i]!.phi < cut (plan ir p)[i]! := by
   rw [cut_lt]
-  obtain ⟨a, b⟩ := (block_ok ir hp hi).tested_fails_of_cu_low (by omega) h
+  obtain ⟨a, b⟩ := (block_ok ir hp hi).tested_fails_of_cu_low h
   exact ⟨by omega, b⟩
 
 theorem cut_fits {ir : PackedIrProg} {p : MachPlan} (hp : Positive p) {i : Nat}

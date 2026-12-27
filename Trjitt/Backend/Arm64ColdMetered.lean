@@ -45,9 +45,11 @@ set_option autoImplicit false
 section
 variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHandler} {base sp ra fb : BitVec 64} {H : HostCallContract ir.version env sys}
 
-/-- **What the stepper has no word for**: a macro in registers, or an `lddw` in front of something else than its second half. -/
-theorem unpooled_op (wf : TargetIrWf ir) {pc : Nat} (hpc : pc < ir.numSlots) (hk : (ir.getSlot pc).isKey = false) (hl : leavesBlock (ir.getSlot pc) = false) (h : isPooled ir pc = false) :
-    (∃ k sp ct ca r0 r1 r2 r3 a0 a1, ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 ∧ inRegs k = true) ∨ ∃ d v, ir.getSlot pc = .lddw d v := by
+/-- Outside key and control-flow slots the stepper skips a register macro,
+    or an LDDW whose next slot holds a fused operation. -/
+theorem unpooled_op {pc : Nat} (hk : (ir.getSlot pc).isKey = false) (hl : leavesBlock (ir.getSlot pc) = false) (h : isPooled ir pc = false) :
+    (∃ k sp ct ca r0 r1 r2 r3 a0 a1, ir.getSlot pc = .macroOp k sp ct ca r0 r1 r2 r3 a0 a1 ∧ inRegs k = true) ∨
+      ∃ d v, ir.getSlot pc = .lddw d v ∧ ColdOp.unitSlot (ir.getSlot (pc + 1)) = false := by
   simp only [isPooled, hl, hk, Bool.not_false, Bool.true_and] at h
   unfold X64ColdMacro.replaysAt at h
   generalize ir.getSlot pc = op at *
@@ -58,9 +60,23 @@ theorem unpooled_op (wf : TargetIrWf ir) {pc : Nat} (hpc : pc < ir.numSlots) (hk
       | rfl
       | (cases hk; done)
       | cases h
-  | lddw d v => exact .inr ⟨d, v, rfl⟩
+  | lddw d v => exact .inr ⟨d, v, rfl, h⟩
   | fusedCmpBranch => cases hl
   | _ => cases h
+
+/-- A second slot containing a macro prevents replay of this LDDW. -/
+theorem unpooled_lddw_macro :
+    let p := { (default : PackedIrProg) with numSlots := 3, slots := ⟨Array.replicate 48 0⟩ }
+    let prog := (p.setSlot 0 (.lddw 0 7)).setSlot 1 (.macroOp .winLoadPair64 2 2 2 0 1 2 3 0 0)
+    isPooled prog 0 = false ∧ ColdOp.unitSlot (prog.getSlot 1) = false := by
+  intro p prog
+  have op : prog.getSlot 0 = .lddw 0 7 := by decide +kernel
+  have miss : isPooled prog 0 = false := by decide +kernel
+  refine ⟨miss, ?_⟩
+  rcases unpooled_op (ir := prog) (pc := 0) (by rw [op]; rfl) (by rw [op]; rfl) miss with
+    ⟨_, _, _, _, _, _, _, _, _, _, eq, _⟩ | ⟨_, _, _, next⟩
+  · rw [op] at eq; contradiction
+  · exact next
 
 /-- A slot simulated at any word, as a step of the invariant. -/
 theorem Live.span {E : ArmState → Prop} {st : PackedIrState} {s : ArmState} {i j c n next : Nat} {N : Nat} (L : Live ir plan env base sp ra fb st N i s)
@@ -109,7 +125,7 @@ theorem metered_step (X : Setting ir plan H base fb) {st : PackedIrState} {i : N
     · refine (Live.span (E := fun _ => True) L1 (sim w1 z1 ext hf L1)).mono fun v ⟨st', a, b', c, d, e⟩ => .inl ⟨_, st', a, by rw [b', hsp], d, ?_⟩
       rw [emitOpToBuf_size, z1, ← Nat.mul_add, Nat.mul_div_cancel_left _ (by decide)]; exact e
     · exact .refl (.inr h)
-  rcases unpooled_op hW hpc hk hl hu with ⟨k, sp', ct, ca, r0, r1, r2, r3, a0, a1, hop, hr⟩ | ⟨d, v, hop⟩
+  rcases unpooled_op hk hl hu with ⟨k, sp', ct, ca, r0, r1, r2, r3, a0, a1, hop, hr⟩ | ⟨d, v, hop, -⟩
   · rw [hop] at hok
     have h1 : macroOperandOk k ct ca r0 r1 r2 r3 a0 = true := by simp only [IrOpView.operandOk, Bool.and_eq_true] at hok; exact hok.1.1
     have h2 := X64MacroTotal.constOk_of hr hok

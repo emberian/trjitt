@@ -1709,9 +1709,8 @@ theorem mapped_of_stackFrame {P : HostLayout → GuestMem → Prop} {W : Addr �
   hm.frame henv hpk hf.check fun a ha =>
     hf.read a fun hw => (mappedBytes_not_scratch hm henv ha).2.2 (hW a hw)
 
-/-- After a served fault the store no longer needs the host. -/
-theorem not_needsHost_of_storeHit {addr : UInt64} (hm : GuestMapped ver prof.feat env L m s)
-    (hw : 1 ≤ width) (h : L.StoreHit addr width) : ¬ NeedsHost L addr width := by
+/-- A store hit rules out a callback by uniqueness of the matching region. -/
+theorem not_needsHost_of_storeHit {addr : UInt64} (h : L.StoreHit addr width) : ¬ NeedsHost L addr width := by
   rintro ⟨_, hno, c', hc', hwhy⟩
   obtain ⟨c, hc, hfl, hbd⟩ := h.resolve_left hno
   have e : c = c' := hc.unique hc'
@@ -1720,6 +1719,21 @@ theorem not_needsHost_of_storeHit {addr : UInt64} (hm : GuestMapped ver prof.fea
   · rw [hfl] at h2
     exact absurd h2 (by decide)
   · exact h1 hbd
+
+/-- A writable account can serve its last word with all flat windows shut. -/
+theorem last_word_without_callback :
+    let L : HostLayout := ⟨fun _ => 0, fun _ => 0, fun _ => 0x8000, 0x9000, 1,
+      fun _ => ⟨0x400000100, 16, 0x8000, 1⟩, fun _ => .ext 0⟩
+    ¬ L.Open 0x400000108 8 ∧ L.StoreHit 0x400000108 8 ∧ ¬ NeedsHost L 0x400000108 8 := by
+  intro L
+  have hit : L.StoreHit 0x400000108 8 :=
+    .inr ⟨0, ⟨by decide, by decide, fun j hj hj' => by
+      have : j < 1 := hj'
+      omega⟩, by decide, by decide⟩
+  refine ⟨?_, hit, not_needsHost_of_storeHit hit⟩
+  rintro ⟨rid, -, -, h⟩
+  have : _ + 8 ≤ 0 := h
+  omega
 
 end Whole
 
@@ -1816,7 +1830,7 @@ theorem store_translate_host (a : X64Arch) {ver : Version} {env : HostEnv} {sys 
       refine X64Arch.OReach.mono (lift (store_translate_loaded a.profile ver cfg env L' m s4 buf
         off _ disp w addr v hcfg hload4 hlen hat hE4 (hr.rip.trans hrip)
         (by rw [hr.gpr]; exact hrax) hm4
-        (not_needsHost_of_storeHit hm4 (X64StoreFaultGuest.memWidth_bytes_pos w) hhit))) ?_
+        (not_needsHost_of_storeHit hhit))) ?_
       rintro s5 ⟨res, hx, htr⟩
       have hT5 : TablesHold ver cfg env top s5.proc.mm.mem :=
         hT4.of_bytes hr.env_ok hroom hm4 htr.mapped rfl rfl fun b hb =>

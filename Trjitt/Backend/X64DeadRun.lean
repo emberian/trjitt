@@ -118,7 +118,7 @@ theorem dead_back {σ : Type} {Back : σ → Prop} {S : Nat → Int → List At 
   have hr : reach = 2 ^ 20 := rfl
   -- below the line, a test sends it back
   have stop : ∀ {i v rs s}, S i v rs s → -2 ^ 62 + 2 ^ 28 < v → v < -(2 * (reach : Int)) → ms[i]!.test = true → Back s := fun h h1 h2 ht => by
-    have := (M.block _ (lt h).1).tested_fails_of_cu_low (by omega) h2
+    have := (M.block _ (lt h).1).tested_fails_of_cu_low h2
     exact looks h h1 ht this.1 this.2
   have low : ∀ (n : Nat) {i v rs s}, S i v rs s → stackRank ms[i]! rs = n → v < -(2 * (reach : Int)) → -2 ^ 62 + 2 ^ 29 + 1024 * (n : Int) < v → Back s := by
     intro n

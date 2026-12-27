@@ -742,7 +742,7 @@ theorem alu32Imm_host {ver : Version} {aop : AluOp} {imm : Int32} {a v : UInt64}
     split at ext <;> rename_i c2 <;> simp only [c2, ↓reduceIte, Bool.false_eq_true]
     · simp only [Bool.and_eq_true, decide_eq_true_eq] at c2
       exact (alu32_finish hd _ (fun e => alu_word hd
-        (.of_step fun _ => stepSpec_subImm32 _ _ _ _ _ h1 h1) h e (by
+        (.of_step fun _ => stepSpec_subImm32 _ _ _ _ _ h1) h e (by
           rw [hda32, imm32Neg imm c2.1 c2.2, uint32_toUInt64_toBitVec, UInt32.toBitVec_add,
             zeroExtend_eq_setWidth]
           congr 1; trjitt_bv_arith)) ext).cast (Nat.add_assoc _ _ _)
@@ -759,7 +759,7 @@ theorem alu32Imm_host {ver : Version} {aop : AluOp} {imm : Int32} {a v : UInt64}
       split at ext <;> rename_i c1 <;> simp only [c1, ↓reduceIte, Bool.false_eq_true]
       · simp only [Bool.and_eq_true, decide_eq_true_eq] at c1
         exact (alu32_finish hd _ (fun e => alu_word hd
-          (.of_step fun _ => stepSpec_subImm32 _ _ _ _ _ h1 h1) h e (by
+          (.of_step fun _ => stepSpec_subImm32 _ _ _ _ _ h1) h e (by
             rw [hda32, imm32Pos imm c1.1 c1.2, uint32_toUInt64_toBitVec, UInt32.toBitVec_sub])) ext).cast (Nat.add_assoc _ _ _)
       split at ext <;> rename_i c2 <;> simp only [c2, ↓reduceIte, Bool.false_eq_true]
       · simp only [Bool.and_eq_true, decide_eq_true_eq] at c2

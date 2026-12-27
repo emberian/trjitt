@@ -270,7 +270,7 @@ theorem Between.moved {k' : Nat} {m : Int} {s' : State} {g : Gprs} {F : List Fac
     (hg : ∀ r : X64Reg, r ≠ rax → r ≠ rcx → r ≠ rdx → r ≠ r15 → g.get r = s.cpu.gpr.get r)
     (hcu : g.get x64Cu = st.vm.cu.toBitVec - BitVec.ofInt 64 m) :
     Between prof a img ver cfg vmE bias ret thunk k' st m s' :=
-  have ⟨_, hp, hpD, _⟩ := h.sp hwf hroom
+  have ⟨_, hp, hpD, _⟩ := h.sp hroom
   h.below hwf hroom hpl himg hp hpD (Nat.zero_le _) hc hg hcu
 
 /-- **What a return may count on that takes `n` registers from the frame**: the frame holds as many, and the others are as the caller
@@ -308,7 +308,7 @@ theorem ret_returns {off : UInt32 → Nat} {n kX : Nat} {step : Int32} {s0 : Sta
       Between prof a img ver cfg vmE bias ret thunk kR
         { vm := returnedVm st st.vm.frames.back! } 0 s ∧
       Wrote (Zone a 0 0 false) s0 s) := by
-  obtain ⟨q, hsp, hq1, hq2, hH⟩ := h.sp hwf hroom
+  obtain ⟨q, hsp, hq1, hq2, hH⟩ := h.sp hroom
   have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
     (st.vm.getReg 10) s0 := h.rel.2
   have hD := hwf.stack_lt
@@ -504,7 +504,7 @@ theorem exit_returns {off : UInt32 → Nat} {n kX : Nat} {refund : Int} {step : 
       Between prof a img ver cfg vmE bias ret thunk kR
         { vm := returnedVm st st.vm.frames.back! } 0 s ∧
       Wrote (Zone a 0 0 false) s0 s) := by
-  obtain ⟨q, hsp, hq1, hq2, hH⟩ := h.sp hwf hroom
+  obtain ⟨q, hsp, hq1, hq2, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hD := hwf.stack_lt

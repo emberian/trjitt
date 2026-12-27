@@ -158,7 +158,7 @@ theorem call_out {ir : PackedIrProg} {n tgt K : Nat} {epi c0 c1 c2 : UInt32} {mc
         load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 24) = BitVec.ofNat 64 tgt)) := by
   subst hcv hcc
   have hB := h.between hwf
-  obtain ⟨p, hsp, hp1, hp2, hH⟩ := hB.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, hH⟩ := hB.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hm : 112 * (st.vm.frames.size + 1) ≤ 112 * mc.cfg.maxCallDepth := Nat.mul_le_mul_left _ (by omega)
@@ -213,7 +213,7 @@ theorem dispatch_run {n : Nat} {epi c0 c1 c2 : UInt32} {mc : X64ColdMidConfig} {
       (st.vm.pc = prog.numSlots ∧ ¬ st.vm.cu ≤ 0 ∧ Live arch.profile a img ver cfg vmE bias ret thunk (off mc.overrunStubTgt) st 0 s) ∨
       (st.vm.pc = prog.numSlots ∧ st.vm.cu ≤ 0 ∧ Told a 0 .outOfCompute st.vm s)) := by
   have hB := h.between hwf
-  obtain ⟨p, hsp, hp1, hp2, -⟩ := hB.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, -⟩ := hB.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ hB.depth
@@ -288,7 +288,7 @@ theorem back_in {k : Nat} {s0 : State} {pc : Nat} (hwf : AbiWf a) (hroom : Stack
       Live arch.profile a img ver cfg vmE bias ret thunk (k + (mov64rm rdx rsp frameOffWin0Spill).length) st 0 s ∧
       s.cpu.gpr.rdx = BitVec.ofNat 64 pc) := by
   have hB := h.between hwf
-  obtain ⟨p, hsp, hp1, hp2, -⟩ := hB.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, -⟩ := hB.sp hroom
   have z : RunIn arch.profile a img 0 s0 := ⟨hwf, hB.env himg, by omega⟩
   rw [hsp, addr_add_add] at h16
   have hF : Held a s0.proc.mm.mem [.w64 (.stk (p + 16)) (BitVec.ofNat 64 pc)] := by

@@ -120,8 +120,7 @@ theorem inverted_slots_run {ver : Version} {env : HostEnv} {a : X64Arch} {sys : 
       ((drvInp p).block i).startPc.toNat ((drvInp p).block i).startPc.toNat
       (((drvInp p).block i).endPc.toNat - ((drvInp p).block i).startPc.toNat + 1) := src
   have hstride : Strides ir ((drvInp p).block i).startPc.toNat q := by
-    rcases selected_stride hq hs.le (Nat.lt_succ_self _) (fun r hr hl => (cov r hr hl).meta.1)
-        hlast.symm with he | hr
+    rcases selected_stride (Nat.lt_succ_self _) hlast.symm with ⟨_, he⟩ | ⟨hr, _⟩
     · rw [he]; exact .refl _
     · exact hr
   have op := cov q hstride hq

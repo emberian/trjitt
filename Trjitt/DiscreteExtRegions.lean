@@ -383,7 +383,7 @@ theorem guestMem_store_extRegion_readonly_of_disjoint {m : GuestMem}
 theorem guestMem_load_writeExtRegionBytes_other_ext {m : GuestMem}
     (hd : ExtRegionsDisjointFromCanonical m) {i j off1 off2 : Nat}
     {w1 w2 : MemWidth} {vaddr2 val1 : UInt64}
-    (_hi : i < m.extRegions.size) (hj : j < m.extRegions.size) (hne : i ≠ j)
+    (hj : j < m.extRegions.size) (hne : i ≠ j)
     (hhit2 : (m.extRegions[j]).offsetOf vaddr2 w2.bytes = some off2) :
     (writeExtRegionBytes m i off1 w1 val1).load w2 vaddr2 = m.load w2 vaddr2 := by
   have hlay := extMemLayoutEq_writeExtRegionBytes m i off1 w1 val1
@@ -803,7 +803,7 @@ theorem direct_mapping_multi_region_witness :
         some 0 := by
       simp [MemRegion.offsetOf, dmGuestMem, dmAcct1Region, MemWidth.bytes]
     have hiso := guestMem_load_writeExtRegionBytes_other_ext hdisj (i := 1) (j := 2)
-      (off1 := 8) (w1 := .b8) (val1 := 0xDEADBEEFCAFEBABE) hidx1 hidx2 (by decide) hhit1
+      (off1 := 8) (w1 := .b8) (val1 := 0xDEADBEEFCAFEBABE) hidx2 (by decide) hhit1
     exact ⟨m', hst', hld, hiso, hlay⟩
   · have hidx2 : 2 < dmGuestMem.extRegions.size := by simp [dmGuestMem]
     have hhit1 : (dmGuestMem.extRegions[2]'hidx2).offsetOf 0x400000176 MemWidth.b8.bytes =

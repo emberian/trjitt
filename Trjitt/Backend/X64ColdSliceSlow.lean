@@ -282,7 +282,7 @@ theorem slice_slow (X : Setting arch a ir plan fast H) {l1 l2 : List ColdDeoptTa
   · rw [show d.paid - ((d.cuConsumedBefore.toNat + blockCuSum ir d.startPc.toNat d.endPc.toNat : Nat) : Int) + β =
       owed d + β - blockCuSum ir d.startPc.toNat d.endPc.toNat by unfold owed; omega] at C1
     obtain ⟨k', mu, r1, r2, r3⟩ := repair_run (H := H) (vmE := vmE) (ret := RetAt ir plan a.codeBase) (thunk := ThunkAt ir plan a.codeBase) h
-      (((wx.trans wy).targets).trans P.targets) (P.cur (wx.trans wy) (wr.trans wj)) (P.cur ((wx.trans wy).trans wr) wj) hx' rej X.cfg_eq
+      (((wx.trans wy).targets).trans P.targets) (P.cur (wx.trans wy) (wr.trans wj)) (P.cur ((wx.trans wy).trans wr) wj) hx' rej
       X.cov.wf.noGaps (fun hne => hF hne t1 u2) hfit ⟨C1.rel, C1.at_, C1.inv.mem⟩ g mt.2
     exact ⟨_, mu, u3.trans r1, .inl ⟨n, t1, u0, u1, u2, u4, r2⟩, r3⟩
   · obtain ⟨code, vm, vm', h1, h2, h3, h4, h5⟩ := h

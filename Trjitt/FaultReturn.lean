@@ -788,7 +788,6 @@ theorem syscall_abort_word {H : HostCallContract ver arch.profile (oracleEnv a) 
     (hrefund : refund.natAbs < 2 ^ 31) (hbias : bias < 2 ^ 31) (hpc : st.vm.pc = pc32.toNat)
     (hkeeps : SyscallKeeps sys)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
-    (hHL : LayoutOf a HL)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (hsv : HL.Servable arch.profile.feat (oracleEnv a) st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
@@ -826,7 +825,7 @@ theorem syscall_abort_word {H : HostCallContract ver arch.profile (oracleEnv a) 
     have := hwf.stackAligned
     omega
   have henv := h.env himg
-  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hsp hp1 hal hrefund hgm hsv htr hT h1 gC1 gC2
+  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hp1 hal hrefund hgm hsv htr hT h1 gC1 gC2
   refine ⟨hat, H.returns (Or.inr ⟨HL, syscallVm st, hash, hent, rfl⟩), ?_⟩
   intro t g' hcall
   have hsysv := H.sysv hcall
@@ -937,7 +936,7 @@ theorem syscall_abort_word {H : HostCallContract ver arch.profile (oracleEnv a) 
   replace h4 := (ite_eq_right (show ¬ (oracleEnv a).exitCode t.proc.mm.mem = 0#32 from hec)).mp h4
   have hf := far h4
   have hent4 := epilogueEntry_of_farSide (ec := .syscallAbort) (w := (oracleEnv a).exitCode t.proc.mm.mem) hwf
-    hroom himg h hsp hp1 hf (keep0 hf) (hkeeps.halt (vm := syscallVm st) hwfR hs) (fun i => by
+    h hsp hp1 hf (keep0 hf) (hkeeps.halt (vm := syscallVm st) hwfR hs) (fun i => by
       rw [h4.gpr]
       exact resumeGprs_regs (v := fun i => (vm'.getReg i.toUInt8).toBitVec) (fun _ _ => rfl) i)
     (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl) hec hcode

@@ -68,7 +68,7 @@ theorem loneArg_pc {pc : UInt32} {refund : Int} (hp : pc < 0x400000) :
 theorem loneTrap_haltRel {off : UInt32 → Nat} {kF : Nat} {vm' : VmState} {pc span tested ooc epi : UInt32} {refund β : Int} {wr : Bool}
     {bE : CodeBuf} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hp : pc < 0x400000) (hpc : st.vm.pc = pc.toNat)
-    (hcu : 1 ≤ st.vm.cu.toInt) (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62)
+    (hv : -2 ^ 62 < st.vm.cu.toInt - 1 - β ∧ st.vm.cu.toInt - 1 - β < 2 ^ 62)
     (hvm : vm'.regs = st.vm.regs ∧ vm'.pc = st.vm.pc ∧ vm'.cu = st.vm.cu - 1)
     (h : LoneTrap arch H cfg (a.site vmE bias ret thunk) (entryTop a) img ir st ms g vm' (β + 1) (loneArg pc refund) kF)
     (hcode : ItemsAt img off kF (faultItems wr span tested)) (hT : TestedEpiAt img off tested ooc epi bE) :
@@ -298,7 +298,6 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
   obtain ⟨bs, miss, fault, hbs, hB⟩ := compiled_lone h hk
   have I := X64CompiledHelpers.compiled_imageOk (env := oracleEnv a) h hS hcfg hg himg (Nat.le_refl _)
   have gO := hO.grew (saveBuf (loneSite b gd pc refund tid) x)
-  have hcu1 : 1 ≤ st.vm.cu.toInt := Int64.lt_iff_toInt_lt.mp (Int64.not_le.mp hcu)
   have gS : Grew (loneSite b gd pc refund tid) (saveBuf (loneSite b gd pc refund tid) x) := by
     unfold saveBuf; split <;> infer_instance
   have P : LoneAt arch H ir b bs (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
@@ -318,7 +317,7 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
     rw [show refund + β + 1 - refund = β + 1 by omega] at hT
     obtain ⟨-, hF⟩ := loneCode_final (offs := (compileX64CodeBuf ir plan).2) (ptid := (mkFixedTargets ir.numSlots).pcTable)
       hB.wf I.wf I.buf hB.ext hB.misLt hB.misAt hB.fauLt hB.fauAt hB.hlpLt hB.hlpLe hB.epiLt hB.epiLe
-    obtain ⟨mt, k, h1, h2⟩ := loneTrap_haltRel hwf hroom himg hp hpc hcu1 hrng hvm hT hF (testedEpi_compiled h)
+    obtain ⟨mt, k, h1, h2⟩ := loneTrap_haltRel hwf hroom himg hp hpc hrng hvm hT hF (testedEpi_compiled h)
     exact ⟨_, mt, k, h1, h2⟩
   have done : ∀ {rs : List X64Reg} {vk : Prop} {W : HostLayout → BitVec 64 → Prop} {off' : Nat},
       (gd.writable = false → vk) → (∀ HL' p, W HL' p → WinPtr HL' st.vm.mem

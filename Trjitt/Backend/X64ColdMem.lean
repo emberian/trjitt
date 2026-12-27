@@ -65,7 +65,7 @@ theorem Cold.back {policy : HostLayout → GuestMem → Prop} (P : ColdPlace a p
     (hc : CS a 0 (p + 40) true s k1 g F s1) (hF : Stable (coldF HL G R) F) (hR : RegFacts R F) {md' rf' cu' rd' : BitVec 64}
     {pc' : Nat} (L : LoopRegs a (p - 16) g pc' md' rf' cu' rd')
     (hret : rd64 s1.proc.mm.mem (Addr.add a.stackBase (p - 16)) = Addr.add a.codeBase kr) {res : BitVec 64}
-    (hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s1 res s2) (hfl : HL'.flatPtr = HL.flatPtr)
+    (hr : Returned prof.feat (oracleEnv a) (p - 16) (topOff a) s1 res s2)
     (hm : ColdMem ver cfg prof a HL' m s2 policy) :
     Cold ver cfg prof a img p G E HL' m R pc' md' rf' cu' rd' kr s2 policy ∧
       s2.cpu.gpr.get rax = res ∧ Keep [rax, rsp] g s2.cpu.gpr := by
@@ -352,7 +352,7 @@ theorem load_step {policy : HostLayout → GuestMem → Prop} {arch : X64Arch} {
   have hm9 : ColdMem ver cfg arch.profile a HL' m s9 policy :=
     ⟨hm', hserv', htab' A.mem.tables, hr.tramp A.mem.tramp⟩
   obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL') P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
-    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hflat hm9
+    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hm9
   obtain ⟨r1, r2⟩ := itemsAt_append.mp hrest
   rw [el4] at r2
   simp only [← Nat.add_assoc] at r2

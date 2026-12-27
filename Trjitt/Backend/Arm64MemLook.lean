@@ -189,7 +189,7 @@ theorem look_run {F n j : Nat} (wr : Bool) (o : At base (lk wr) z t) (R : Ready 
   refine Go.mono (At.back o5 (by cases wr <;> decide +kernel) (j := j) ((sm3 _ (by decide)).trans hj)) fun u ou => ⟨_, ou, sm3.up (rd := 13#5) (by decide) _, by rw [show (exec [addR 13#5 15#5 13#5] z3).M = z.M from qM]; exact Calm.refl _ _ _, .inr ?_⟩
   show WinPtr L m va.toNat n wr (up z3.G 13#5 (z3.G 15#5 + z3.G 13#5) 13#5)
   rw [up_self, q13, hv, show va.toBitVec = BitVec.ofNat 64 va.toNat by apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hva]; rfl]
-  exact entry_win (arenaFor_ptr default L) hva (by omega) h0 (fun h => q15.trans (T1 h)) (lim := z3.G 14#5) (Nat.le_trans (Nat.le_of_eq (congrArg BitVec.toNat q14)) T2) (by omega)
+  exact entry_win (arenaFor_ptr default L) (by omega) h0 (fun h => q15.trans (T1 h)) (lim := z3.G 14#5) (Nat.le_trans (Nat.le_of_eq (congrArg BitVec.toNat q14)) T2) (by omega)
 
 theorem winPtr_of_armLoadOut {va : UInt64} {n : Nat} {x : BitVec 64}
     (h : ArmLoadOut L m va n x) (hne : x ≠ 0#64) :

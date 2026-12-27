@@ -217,7 +217,7 @@ theorem call_out (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT :
 /-! ## Back in the stepper -/
 
 /-- **At the dispatch behind a call or a syscall**: slot `x13` starts a block or ends the program. -/
-theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {s : ArmState} (hat : AtWord base (image ir plan) (Tf ir plan (lid (coreN ir plan) 19)) s)
+theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) {s : ArmState} (hat : AtWord base (image ir plan) (Tf ir plan (lid (coreN ir plan) 19)) s)
     (hb : Boundary s st 0) {arena : NativeArena} {o : Nat → Bool} (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s)
     (F : FramesOk ir plan o st.vm.frames) (C : Caller env.ctx sp ra fb s.mem) (hz : 11 ≤ st.vm.regs.size) (hcold : st.vm.pc < ir.numSlots → st.coldMidBlock = false)
     (h13 : r (.GPR 13#5) s = BitVec.ofNat 64 st.vm.pc) (place : st.vm.pc ≤ ir.numSlots ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true)) (g : HostSide) :
@@ -324,7 +324,7 @@ theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
       exact ⟨k, t, stepN_oracle H g run, .inr (.inr ⟨.outOfCompute, st.vm, .now (.now (stepPackedIr_cu_le_zero ir sys st hv)), k2, (t2, g), steps_pos X C run2 (by show (r (.GPR 31#5) t).toNat ≤ _; rw [h1.top]; exact hsr.2) ho, run2, hO.failed (by decide) ho⟩)⟩
 
 /-- **A callee's return into the stepper.** -/
-theorem resumed_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (TT : TableText ir plan) {s : ArmState} (h : Resumed ir plan env base sp ra fb st s) (g : HostSide) :
+theorem resumed_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {s : ArmState} (h : Resumed ir plan env base sp ra fb st s) (g : HostSide) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (t, g) := by
   have hcr := h.callx
   obtain ⟨kc, C⟩ := (Setting.mid X hcr).call
@@ -363,7 +363,7 @@ theorem resumed_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env 
   have I := kept u hm e31 e30 (fun rn hrn => old rn (by
     have key : ∀ rn ∈ ([0#5, 29#5, xCallDepth, xFrameTop] : List (BitVec 5)), rn ∉ ([13#5, 30#5, 31#5] : List (BitVec 5)) := by decide
     exact key rn hrn))
-  obtain ⟨k2, t, run2, S⟩ := disp_stands (H := H) X hO hcr TT (by rw [show Tf ir plan (lid (coreN ir plan) 19) = _ from e19]; exact hu.at')
+  obtain ⟨k2, t, run2, S⟩ := disp_stands (H := H) X hO hcr (by rw [show Tf ir plan (lid (coreN ir plan) 19) = _ from e19]; exact hu.at')
     ⟨hu.err, (old _ (by decide)).trans h.rel.2.1, fun k => (old _ (key k)).trans (h.rel.2.2 k)⟩ I F (by rw [hm]; exact h.caller) h.size (fun _ => h.warm) e13 h.place g
   exact ⟨_, t, (stepN_oracle H g run).trans run2, S⟩
 

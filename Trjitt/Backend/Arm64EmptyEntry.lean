@@ -38,7 +38,7 @@ theorem empty_step (he : (ir.getSlot ir.entryPc == .empty) = true) (wf : TargetI
     rfl
 
 /-- **The C call of such an image comes back with the guest's halt.** -/
-theorem empty_run (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan) (hw : EnvWf env)
+theorem empty_run (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan)
     (he : (ir.getSlot ir.entryPc == .empty) = true) {vm : VmState} (S : EntryState ir vm) {m : ArmState × HostSide} (hsp : r (.GPR 31#5) m.1 = sp)
     (hat : AtWord base (image ir plan) 0 m.1) (C : AbiCall ir.version env fb ra vm m.1) :
     ∃ code vm', stepPackedIr ir sys { vm := vm } = .halt code vm' ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m (t, m.2) ∧ Observed env.ctx sp ra code vm' t ∧ code ≠ .ok := by
@@ -73,12 +73,12 @@ theorem empty_run (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).
     exact ⟨_, _, rfl, _, u, Nat.le_trans (hk hh.2.2.1) (Nat.le_add_left _ _), go, .of_haltRel hh, by decide⟩
 
 /-- **The simulation of a program entered at an empty slot**, from the C call to the return. -/
-def emptySim (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan) (hw : EnvWf env)
+def emptySim (F : Fits ir plan) (R : relocOk (fin ir plan).1 (fin ir plan).2 = true) (wf : TargetIrWf ir) (planWf : MachPlanWf ir plan)
     (he : (ir.getSlot ir.entryPc == .empty) = true) : PackedSegmentSimSpec (oracleMachine H) packedSemantics ir sys :=
   let entered := fun (st : PackedIrState) (m : ArmState × HostSide) => ∃ vm, st = { vm := vm } ∧ EntryState ir vm ∧ r (.GPR 31#5) m.1 = sp ∧ AtWord base (image ir plan) 0 m.1 ∧
     AbiCall ir.version env fb ra vm m.1
   have halts : ∀ {st m}, entered st m → ∃ code vm', stepPackedIr ir sys st = .halt code vm' ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m (t, m.2) ∧ Observed env.ctx sp ra code vm' t ∧ code ≠ .ok :=
-    fun ⟨_, e, S, h1, h2, h3⟩ => e ▸ empty_run F R wf planWf hw he S h1 h2 h3
+    fun ⟨_, e, S, h1, h2, h3⟩ => e ▸ empty_run F R wf planWf he S h1 h2 h3
   { endsUnit := fun _ => true
     entryRel := entered
     haltRel := fun code vm m => Observed env.ctx sp ra code vm m.1 ∧ code ≠ .ok

@@ -67,7 +67,7 @@ theorem Between.exitSite {refund : Int} (hwf : AbiWf a) (hroom : StackRoom a cfg
     (h : Between prof a img ver cfg vmE bias ret thunk k st (refund + 1) s) :
     ∃ p, 264 ≤ p ∧ p + 264 ≤ a.stackDepth ∧
       ExitSite prof a img { st.vm with cu := st.vm.cu - 1 } refund p s := by
-  obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hroom
   have hd := h.depth
   unfold StackRoom at hroom
   have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ hd
@@ -657,7 +657,7 @@ theorem callImm_depth_tested_haltRel {off : UInt32 → Nat} {n kS : Nat} {refund
       then HaltRel a .callDepthExceeded { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) }
       else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
   obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
-  obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hwf hroom
+  obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hd := h.depth

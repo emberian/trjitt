@@ -329,7 +329,7 @@ theorem told_observed {code : ExitCode} {vm vm' : VmState} {x : Int} {t : State}
 theorem hand_back (X : Setting arch a ir plan fast H) (W : Ways arch a ir plan fast E H) {i cu : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
     {s : EmitState} {st : PackedIrState} {m : X64Arch.MachineState × HostSide} (h : HandAt ir plan i cu s st) (hv : -2 ^ 28 ≤ st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β ≤ 0)
     (G : Guest ir plan fast sys vm0 vmE st m.2) (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st (β + 1) m.1.1) : Back H m := by
-  rcases hand_spent X W.edge hi h (by omega) G hL with hb | ⟨k, j, u, st', m', r, hs, u1, u2, G', S, -⟩
+  rcases hand_spent (E := E a) X hi h (by omega) G hL with hb | ⟨k, j, u, st', m', r, hs, u1, u2, G', S, -⟩
   · exact hb
   · exact (spent_back X W.edge W.ride (v := st.vm.cu.toInt - β - u) ⟨st', G', S, rfl⟩ (by omega) (by omega)).before r hs
 

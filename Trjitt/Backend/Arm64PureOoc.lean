@@ -93,7 +93,7 @@ theorem pure_exit (X : Setting ir plan H base fb) {st : PackedIrState} {n q idx 
     {bs bh : CodeBuf} {ix : UInt32} (hix : ix.toNat = idx) (w1 : CodeBufFixupsWf bs) (p1 : bs.bytes.size = 4 * q) (x1 : CodeBufExtends (emitArm64CompactIdxJump bs ix (fid plan 19)) (fin ir plan).1)
     (w2 : CodeBufFixupsWf bh) (p2 : bh.bytes.size = 4 * fidWord ir plan 19) (x2 : CodeBufExtends (emitArm64OocPureHelper bh (fid plan 20) (fid plan 1)) (fin ir plan).1)
     (hpc32 : st.vm.pc + st.vm.cu.toInt.toNat < 2 ^ 32) (hn : n < 2 ^ 32) {A : BitVec 64} (hA : A = wordAddr base (fidWord ir plan 20) + BitVec.ofNat 64 (8 * idx))
-    (hidx : 8 * idx < 2 ^ 64) (r1 : Memory.read_bytes 4 A env.image = BitVec.ofNat 32 st.vm.pc) (r2 : Memory.read_bytes 4 (A + 4#64) env.image = BitVec.ofNat 32 n)
+    (r1 : Memory.read_bytes 4 A env.image = BitVec.ofNat 32 st.vm.pc) (r2 : Memory.read_bytes 4 (A + 4#64) env.image = BitVec.ofNat 32 n)
     (b1 : env.code.base.toNat ≤ A.toNat) (b2 : A.toNat + 8 ≤ env.code.base.toNat + env.code.len) :
     ∃ k u, StepN arm64HostMachine k s u ∧ haltRel env.ctx sp ra .outOfCompute (oocVm st.vm) u := by
   have R := X.cov.reloc
@@ -398,7 +398,7 @@ theorem failed_pure (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
   have u32 : ∀ v : UInt32, v.toBitVec = BitVec.ofNat 32 v.toNat := fun v => by
     apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat]; exact (Nat.mod_eq_of_lt v.toNat_lt).symm
   have hcode := X.img.code
-  obtain ⟨k2, u, r3, hh⟩ := pure_exit X L (idx := cs.pureN.toNat) rfl G.wf hq x1 w1 z1 y1 (by omega) (by omega) hA (by have := cs.pureN.toNat_lt; omega)
+  obtain ⟨k2, u, r3, hh⟩ := pure_exit X L (idx := cs.pureN.toNat) rfl G.wf hq x1 w1 z1 y1 (by omega) (by omega) hA
     (by rw [r1, u32, hpc])
     (by rw [show base + BitVec.ofNat 64 (bt.bytes.size + cs.pure.size) + 4#64 = base + BitVec.ofNat 64 (bt.bytes.size + (pushTableU32LE cs.pure plan.blocks[i]!.startPc).size) from by
           rw [hz1, BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, ← BitVec.ofNat_add, Nat.add_assoc], r2, u32])

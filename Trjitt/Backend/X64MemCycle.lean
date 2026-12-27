@@ -59,11 +59,11 @@ theorem mapped_wrote {t : State} {lo hi : Nat} {m : GuestMem} (hwf : AbiWf a) (h
   omega
 
 theorem probeEntry_of_arrival {d : Int} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen) (hkR : kR < img.size)
-    (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st d s0) (hHL : LayoutOf a HL)
+    (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st d s0)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) {k : Nat} (A : Arrived a hash st q k kR s0 sT) :
     ProbeEntry ver cfg arch.profile.feat (oracleEnv a) HL st.vm.mem sT (q + 16) (a.stackDepth - 264) := by
-  obtain ⟨P, hsp', hp1, hp2, -⟩ := h.sp hwf hroom
+  obtain ⟨P, hsp', hp1, hp2, -⟩ := h.sp hroom
   have hst := hwf.stack_lt
   have hroom' := hroom
   unfold StackRoom at hroom'

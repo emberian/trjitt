@@ -618,12 +618,12 @@ theorem stepSpec_addImm32 (zones : ZoneMap) (addr : BitVec 64)
   Arm64StepSpec.of_single fun s herr ⟨hpc, hf⟩ => by
     have heq := stepi_ext_eq_stepi_of_decode herr hpc hf (decode_encodeAddImm32 rd rn imm12 0#1)
       ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
-    rw [heq, stepi_encodeAddImm32 s addr rd rn imm12 h_rd herr hpc hf]
+    rw [heq, Arm64ExtStepper.stepi_encodeAddImm32 s addr rd rn imm12 h_rd herr hpc hf]
     refine ⟨arm64Frame_w_gpr_w_pc zones rd h_rd _ _ herr, ?_, r_of_w_same⟩
     rw [r_of_w_different (fun h => StateField.noConfusion h), r_of_w_same]
 
 theorem stepSpec_subImm32 (zones : ZoneMap) (addr : BitVec 64)
-    (rd rn : BitVec 5) (imm12 : BitVec 12) (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5) :
+    (rd rn : BitVec 5) (imm12 : BitVec 12) (h_rd : rd ≠ 31#5) :
     Arm64StepSpec stepi_arm64_ext zones 1 (regBit rd.toNat) 0
       (fun s => r .PC s = addr ∧ fetch_inst addr s = some (encodeSubImm32 rd rn imm12 0#1))
       (fun s s' => r .PC s' = addr + 4#64 ∧
@@ -631,7 +631,7 @@ theorem stepSpec_subImm32 (zones : ZoneMap) (addr : BitVec 64)
   Arm64StepSpec.of_single fun s herr ⟨hpc, hf⟩ => by
     have heq := stepi_ext_eq_stepi_of_decode herr hpc hf (decode_encodeSubImm32 rd rn imm12 0#1)
       ⟨trivial, trivial⟩ (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
-    rw [heq, stepi_encodeSubImm32 s addr rd rn imm12 h_rd h_rn herr hpc hf]
+    rw [heq, stepi_encodeSubImm32 s addr rd rn imm12 h_rd herr hpc hf]
     refine ⟨arm64Frame_w_gpr_w_pc zones rd h_rd _ _ herr, ?_, r_of_w_same⟩
     rw [r_of_w_different (fun h => StateField.noConfusion h), r_of_w_same]
 

@@ -334,7 +334,7 @@ theorem Between.env (h : Between prof a img ver cfg vmE bias ret thunk k st n s)
     shstk := hi.proc.shstk }
 
 /-- `rsp` as an offset into the host stack, and the header it points at. -/
-theorem Between.sp (hwf : AbiWf a) (hroom : StackRoom a cfg)
+theorem Between.sp (hroom : StackRoom a cfg)
     (h : Between prof a img ver cfg vmE bias ret thunk k st n s) :
     ∃ p, s.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧
       a.stackDepth ≤ p + 264 + 112 * st.vm.frames.size ∧
@@ -618,7 +618,7 @@ theorem callImm_called {ir : PackedIrProg} {off : UInt32 → Nat} {n kS tgt : Na
       Between prof a img ver cfg vmE bias ret thunk (off stub + itemsLen (proItems n
         (Int32.ofInt ((cfg.maxCallDepth - 1 : Nat) : Int)) (x64CallFrameStep ver cfg) fault)) { vm := calledVm ir st tgt } 0 s ∧
       ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s) := by
-  obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hm : 112 * (st.vm.frames.size + 1) ≤ 112 * cfg.maxCallDepth :=

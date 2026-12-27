@@ -123,7 +123,7 @@ theorem tidy_pkTasks (s : EmitState) (pc : Nat) (paid : Int) (cu : Nat) : ∀ k,
 
 /-- **The comparison again, with a check at each load.** The host stands at the label the slice's guards branch to. The guest takes the branch
     or not, and the host is at the label of the place it goes to or at the rejoin label; or a load faults and the host is back in the C caller. -/
-theorem pubkey_slow (X : Setting arch a ir plan fast H) {E : Nat → VmState → Int → PackedIrState → State → Prop} {i : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState}
+theorem pubkey_slow (X : Setting arch a ir plan fast H) {E : Nat → VmState → Int → PackedIrState → State → Prop} {i : Nat} {vm0 vmE : VmState}
     {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask} (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2)
     (hend : d.endPc.toNat = d.startPc.toNat + 16) {g0 g1 : WindowGuardPlan} {r2 r3 : UInt8} {a0 a1 : UInt32}
     (hop : ir.getSlot d.startPc.toNat = .macroOp .pubkeyEqBranch 16 0 0 g0.winSlot g1.winSlot r2 r3 a0 a1)
@@ -289,7 +289,7 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {E : Nat → VmState →
         have L1 : LiveIn arch a ir plan vmE (offAt ir plan y) st' (owed d + β - 16) mt.1 := ⟨q7, q8, HL, q9.1⟩
         obtain ⟨k', mu, r1, r2, r3⟩ := repair_run (H := H) (vmE := vmE) (ret := RetAt ir plan a.codeBase) (thunk := ThunkAt ir plan a.codeBase)
           (F := ir.cfg.stackFrameSize) h (((wx.trans wy).targets).trans P.targets) (P.cur (wx.trans wy) wyE) (P.cur ((wx.trans wy).trans wr) wj) hx' rej
-          X.cfg_eq X.cov.wf.noGaps (fun hne => by
+          X.cov.wf.noGaps (fun hne => by
             obtain ⟨f, hf⟩ := List.exists_mem_of_ne_nil _ hne
             exact G'.framePos X L1 (hfit f hf).1) (fun f hf => (hfit f hf).2) L1 m.2 mt.2
         exact .inl ⟨st', mu, _, T, run.trans r1, r3, G', q2, q5, by
@@ -405,7 +405,7 @@ theorem ride_pubkey (X : Setting arch a ir plan fast H) {E : Nat → VmState →
     have estop : (replayOf ir plan i s sl (some g1)).endPc.toNat = sl.startPc.toNat + 16 := by
       rw [← hstop]; exact toUInt32_toNat_of_lt (by show sl.endPc.toNat < _; have := X.cov.wf.numSlots_lt; omega)
     obtain ⟨hI, hR, hA0⟩ := hin
-    rcases pubkey_slow X hi (vm0 := vm0) (d := replayOf ir plan i s sl (some g1)) (m := (mt, m.2)) hl estop hop hA hB eA eB sA sB (h.base g0 m0) (h.base g1 m1)
+    rcases pubkey_slow X (i := i) (vm0 := vm0) (d := replayOf ir plan i s sl (some g1)) (m := (mt, m.2)) hl estop hop hA hB eA eB sA sB (h.base g0 m0) (h.base g1 m1)
       h.bare rfl (by show sl.cuConsumedBefore.toNat ≤ _; omega) hp29 (by show (meterAt ir plan i).paid - (sl.cuConsumedBefore.toNat : Int) - 16 = _; omega)
       h.repair hpc C.cold hd' hq hle G (β := β) (by omega) ⟨by omega, u2⟩ ⟨hR, hA0, HL, hI⟩ with ⟨st', mu, k', T, run', hg, G', hp, hc, h0, hL⟩ | hm
     · exact falls T (run.trans run') hg G' hp hc h0 (by

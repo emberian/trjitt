@@ -265,34 +265,41 @@ theorem inverted_source {i q : Nat} (h : invertedPc ir plan i = some q) :
       · contradiction
   · contradiction
 
-/-- Every PC visited by the selector up to the chosen terminal is a
-    stride boundary, including in the presence of two-slot instructions. -/
-theorem selected_stride {endPc q : Nat} (hlt : q < endPc) :
-    ∀ {s last fuel : Nat}, s ≤ endPc → endPc - s < fuel →
-      (∀ p, Strides ir s p → p < endPc → (ir.getSlot p).slotStride = (ir.getSlot p).slotSpan) →
-      blockEndsUnconditional.go ir endPc s last fuel = q → q = last ∨ Strides ir s q := by
+/-- Only an empty range can fall back to the supplied PC. Otherwise the selector
+    finds a stride boundary whose instruction reaches or crosses the end. -/
+theorem selected_stride {endPc q : Nat} :
+    ∀ {s last fuel : Nat}, endPc - s < fuel →
+      blockEndsUnconditional.go ir endPc s last fuel = q →
+      (endPc ≤ s ∧ q = last) ∨
+        (Strides ir s q ∧ q < endPc ∧ endPc ≤ q + (ir.getSlot q).slotStride) := by
   intro s last fuel
   induction fuel generalizing s last with
   | zero => intros; omega
   | succ f ih =>
-    intro hs hf hall hg
+    intro hf hg
     rw [blockEndsUnconditional.go] at hg
     split at hg
-    · exact .inl hg.symm
-    · rename_i h
-      have hcur := hall s (.refl _) (by omega)
+    · exact .inl ⟨by assumption, hg.symm⟩
+    · have advance : opSlotAdvance (ir.getSlot s) = (ir.getSlot s).slotStride := by
+        cases ir.getSlot s <;> rfl
       dsimp only at hg
-      rw [opSlotAdvance_eq_slotSpan, ← hcur] at hg
+      rw [advance] at hg
       have hp := (ir.getSlot s).slotStride_pos
-      by_cases hge : endPc ≤ s + (ir.getSlot s).slotStride
-      · cases f with
-        | zero => omega
-        | succ f =>
-          rw [blockEndsUnconditional.go, ite_eq_left hge] at hg
-          rw [← hg]; exact .inr (.refl _)
-      · rcases ih (s := s + (ir.getSlot s).slotStride) (last := s) (by omega) (by omega) (fun p hp => hall p (.step hp)) hg with he | hr
-        · rw [he]; exact .inr (.refl _)
-        · exact .inr (.step hr)
+      rcases ih (s := s + (ir.getSlot s).slotStride) (last := s) (by omega) hg with
+        ⟨he, rfl⟩ | ⟨hr, hq, he⟩
+      · exact .inr ⟨.refl _, by omega, he⟩
+      · exact .inr ⟨.step hr, hq, he⟩
+
+/-- The scan skips the continuation word of LDDW and selects the following jump. -/
+theorem selected_stride_after_lddw :
+    let p := { (default : PackedIrProg) with numSlots := 3, slots := ⟨Array.replicate 48 0⟩ }
+    let prog := (p.setSlot 0 (.lddw 0 7)).setSlot 2 (.ja 0)
+    blockEndsUnconditional.go prog 3 0 0 4 = 2 ∧ Strides prog 0 2 ∧ 2 ≠ (0 : Nat) := by
+  intro p prog
+  have result : blockEndsUnconditional.go prog 3 0 0 4 = 2 := by decide +kernel
+  have terminal := selected_stride (ir := prog) (endPc := 3) (s := 0) (last := 0)
+    (fuel := 4) (by decide) result
+  exact ⟨result, (terminal.resolve_left (fun h => by omega)).1, by decide⟩
 
 /-- The hot loop ends the inverted instruction exactly at the next block's
     public label. `compiled_block` includes preservation by all later phases. -/

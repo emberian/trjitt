@@ -113,7 +113,7 @@ theorem enter_run (X : Setting ir plan H base fb) (hS : HasStepper ir plan) {st 
     {bs : CodeBuf} {ix : UInt32} (hix : ix.toNat = idx) (w1 : CodeBufFixupsWf bs) (p1 : bs.bytes.size = 4 * q) (x1 : CodeBufExtends (emitArm64CompactIdxJump bs ix (fid plan 21)) (fin ir plan).1)
     (hpc32 : st.vm.pc < 2 ^ 32) (hn : n < 2 ^ 32) (hoff : off < 2 ^ 32) {A : BitVec 64} (hA : A = wordAddr base (fidWord ir plan 22) + BitVec.ofNat 64 (12 * idx)) (hidx : 12 * idx < 2 ^ 32)
     (r1 : Memory.read_bytes 4 A env.image = BitVec.ofNat 32 off) (r2 : Memory.read_bytes 4 (A + 4#64) env.image = BitVec.ofNat 32 st.vm.pc) (r3 : Memory.read_bytes 4 (A + 8#64) env.image = BitVec.ofNat 32 n)
-    (b1 : env.code.base.toNat ≤ A.toNat) (b2 : A.toNat + 12 ≤ env.code.base.toNat + env.code.len) (hdict : (thePool ir plan).words.size < 2 ^ 32) :
+    (b1 : env.code.base.toNat ≤ A.toNat) (b2 : A.toNat + 12 ≤ env.code.base.toNat + env.code.len) :
     ∃ HL lr dep, Go s (Cold ir.version env (r (.GPR 31#5) s) fb lr dep s.mem base (image ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc 0#64 (BitVec.ofNat 64 n) st.vm.cu.toBitVec
       (base + BitVec.ofNat 64 (4 * fidWord ir plan 26 + ((thePool ir plan).words.size + off))) (wordOf (fin ir plan).2 (lid (coreN ir plan) 0))) := by
   have R := X.cov.reloc
@@ -177,7 +177,7 @@ theorem enter_run (X : Setting ir plan H base fb) (hS : HasStepper ir plan) {st 
   obtain ⟨CL, -, -⟩ := Fits.stepper F R hS base
   obtain ⟨cs, e0, -, -, -⟩ := core_parts CL
   have hm3 : HostMem ir.version env HL st.vm.mem fb.toNat u3 := hm.congr X.wf m3
-  have run := start_run cs e0 g0 (by show (thePool ir plan).words.size < _; omega) (hu3.weak (z' := ⟨hu2.sy.G, noF, u3.mem⟩) (fun _ => rfl) hu3.mem.symm (fun _ _ h => (by cases h)))
+  have run := start_run cs e0 g0 (hu3.weak (z' := ⟨hu2.sy.G, noF, u3.mem⟩) (fun _ => rfl) hu3.mem.symm (fun _ _ h => (by cases h)))
     ((old _ (by decide)).trans L.ctx) (old _ (by decide)) rfl (R := regOf st.vm) (fun i hi => by
       have key : ∀ i : Fin 11, sbpfGpr i.val ∉ ([12#5, 13#5, 14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) := by decide
       rw [old _ (key ⟨i, hi⟩), L.rel.2.2 ⟨i, hi⟩]; exact congrArg UInt64.toBitVec (regOf_num st.vm hi)) hm3 e13 e14 (md := 0#64) (by show BitVec.partInstall _ _ _ _ = _; decide) e17 e12
@@ -266,7 +266,7 @@ theorem cold_block_ooc (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.
           rw [hz1, BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, ← BitVec.ofNat_add, Nat.add_assoc], r2, u32, hpc])
     (by rw [show base + BitVec.ofNat 64 (bt.bytes.size + cs.step.size) + 8#64 = base + BitVec.ofNat 64 (bt.bytes.size + (pushTableU32LE (pushTableU32LE cs.step cs.pool.refs.size.toUInt32) plan.blocks[i]!.startPc).size) from by
           rw [hz2, hz1, BitVec.add_assoc, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, ← BitVec.ofNat_add, Nat.add_assoc, Nat.add_assoc], r3, u32])
-    (by rw [hA', hcode]; dsimp only; omega) (by rw [hA', hcode]; dsimp only; omega) (by omega)
+    (by rw [hA', hcode]; dsimp only; omega) (by rw [hA', hcode]; dsimp only; omega)
   -- the run
   have g0 := Live.ground X L
   obtain ⟨CL, -, -⟩ := Fits.stepper F R hS base

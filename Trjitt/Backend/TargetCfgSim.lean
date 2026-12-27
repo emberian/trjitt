@@ -703,11 +703,21 @@ theorem cu_fault_refund_exact {hostCu guestCu : Int64} {rem trapCu : Nat}
   rw [hinv, int64_sub_ofInt_eq_add_neg, int64_sub_ofInt_eq_add_neg, int64_add_ofInt_add]
   congr 1; congr 1; omega
 
-/-- **Block-Exit Zero Remaining Refund (`cu_block_exit_zero_rem`):**
-    At the final op of a block (`rem = opCu`), `hostCu` already equals `guestCu - opCu` with 0 refund! -/
-theorem cu_block_exit_zero_rem {hostCu guestCu : Int64} {opCu : Nat}
-    (hinv : hostCu = guestCu - Int64.ofInt (opCu : Int)) :
-    hostCu = guestCu - Int64.ofInt (opCu : Int) := hinv
+/-- If the prefix and last operation account for the full debit, no refund
+    remains and the unchanged host meter equals the guest's exit meter. -/
+theorem cu_block_exit_zero_rem {hostCu guestCu : Int64} {rem spent opCu : Nat}
+    (hinv : hostCu = guestCu - Int64.ofInt (rem : Int)) (hcost : spent + opCu = rem) :
+    rem - spent - opCu = 0 ∧
+      hostCu = (guestCu - Int64.ofInt (spent : Int)) - Int64.ofInt (opCu : Int) := by
+  have exit := cu_preDeduct_invariant (opCu := spent) hinv (by omega)
+  rw [show rem - spent = opCu by omega] at exit
+  exact ⟨by omega, exit⟩
+
+/-- A four-unit prefix and one-unit exit exactly exhaust a five-unit budget. -/
+theorem cu_exit_exact_budget :
+    5 - 4 - 1 = (0 : Nat) ∧ (0 : Int64) = (5 - 4) - 1 :=
+  cu_block_exit_zero_rem (guestCu := 5) (hostCu := 0) (rem := 5)
+    (spent := 4) (opCu := 1) (by decide) rfl
 
 /-- **Cold-OOC Header Refund Restoration (`cu_ooc_header_refund_restore`):**
     Adding `blockMaxCu` back after `SUB rCu, blockMaxCu` restores `cu` bit-for-bit! -/

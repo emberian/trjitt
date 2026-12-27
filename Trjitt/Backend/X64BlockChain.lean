@@ -862,7 +862,7 @@ theorem last_plain_chain {start cu q : Nat} (hn : ((drvInp plan).block i).endPc.
     · exact (hmeta _ _ h).1
     · rw [h.meta.1, h.meta.2.1]
   have hq : Strides ir start q := by
-    rcases selected_stride hlt hs.le (Nat.lt_succ_self _) stride last.symm with he | hr
+    rcases selected_stride (Nat.lt_succ_self _) last.symm with ⟨_, he⟩ | ⟨hr, _⟩
     · rw [he]; exact .refl _
     · exact hr
   have hslot : Q q (ir.getSlot q) := by

@@ -172,7 +172,7 @@ def giveBackL (cost : Nat) : List L := .mv 13#5 (UInt64.ofNat cost) :: ws [addR 
 theorem refund_code (b : CodeBuf) (cost : Nat) : emitRefundToBuf b cost = codeOf (giveBackL cost) b := rfl
 
 /-- **A debit given back.** -/
-theorem refund_step {st : PackedIrState} {N i n : Nat} {T : UInt32 → Nat} {s : ArmState} (L : Live ir plan env base sp ra fb st N i s) (hN : N < 2 ^ 32) (C : LAt base (image ir plan) T n i (giveBackL N)) :
+theorem refund_step {st : PackedIrState} {N i n : Nat} {T : UInt32 → Nat} {s : ArmState} (L : Live ir plan env base sp ra fb st N i s) (C : LAt base (image ir plan) T n i (giveBackL N)) :
     Go s (Live ir plan env base sp ra fb st 0 (i + len (giveBackL N))) := by
   obtain ⟨c1, c2⟩ := C
   refine Go.trans ((On.start L.rel.1 L.at').mov (by decide) c1) fun u hu => ?_

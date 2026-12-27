@@ -6484,10 +6484,10 @@ private theorem stackAliasSlotRel_frameOps {ver : Version} {cfg : AgaveConfig} {
 /-- The quick pipeline emits unchecked frame accesses only for fixed-frame programs and only
     inside the current frame. -/
 theorem optimizePackedQuick_frameOps (p : PackedIrProg)
-    (_q : Nat) (_hq : _q < p.numSlots)
-    (hf : FrameOpOk p.version p.cfg (p.getSlot _q)) :
-    FrameOpOk p.version p.cfg ((optimizePackedQuick.run p).getSlot _q) := by
-  change FrameOpOk p.version p.cfg ((runOptimizePackedQuickLinear p).getSlot _q)
+    (q : Nat)
+    (hf : FrameOpOk p.version p.cfg (p.getSlot q)) :
+    FrameOpOk p.version p.cfg ((optimizePackedQuick.run p).getSlot q) := by
+  change FrameOpOk p.version p.cfg ((runOptimizePackedQuickLinear p).getSlot q)
   unfold runOptimizePackedQuickLinear
   split
   · rename_i h
@@ -6495,10 +6495,10 @@ theorem optimizePackedQuick_frameOps (p : PackedIrProg)
     have hhdr1 := StackAliasFold.runStackAliasFold_hdr p
     have hsz1 : p1.slots.size = 16 * p1.numSlots := by
       rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
-    have h1 : FrameOpOk p.version p.cfg (p1.getSlot _q) :=
-      stackAliasSlotRel_frameOps (StackAliasFold.runStackAliasFold_slotRel p _q) hf
+    have h1 : FrameOpOk p.version p.cfg (p1.getSlot q) :=
+      stackAliasSlotRel_frameOps (StackAliasFold.runStackAliasFold_slotRel p q) hf
     let acc := runQuickFrameWinAcc p1 (buildFusedMacroProt p1) hsz1
-    rcases acc.frameOk _q with h2 | h2
+    rcases acc.frameOk q with h2 | h2
     · rw [h2]; exact h1
     · rw [hhdr1.version_eq, hhdr1.cfg_eq] at h2; exact h2
   · exact hf

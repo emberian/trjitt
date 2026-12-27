@@ -1282,7 +1282,7 @@ private theorem findSideWords_exec {ver : Version} {cfg : AgaveConfig} {env : Ho
     show WinPtr L m_g v.toNat n wr (up z2.G out (z2.G out + z2.G va) out)
     rw [up_self, s2 va hva_not, hva,
         show v.toBitVec = BitVec.ofNat 64 v.toNat by apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv_lt]; rfl]
-    exact entry_win (arenaFor_ptr default L) hv_lt (by omega) hpos
+    exact entry_win (arenaFor_ptr default L) (by omega) hpos
       (fun h => gOut.trans (hband ▸ T1 (hband ▸ h)))
       (lim := z2.G 14#5) (Nat.le_trans (Nat.le_of_eq (congrArg BitVec.toNat g14)) (hband ▸ T2)) (by omega)
   · -- `.any`: `flatAnyBlock ++ (tryWay0Block ++ tryWay1Words)`
@@ -1477,7 +1477,7 @@ private theorem findSideWords_exec {ver : Version} {cfg : AgaveConfig} {env : Ho
     show WinPtr L m_g v.toNat n wr (up zF2.G out (zF2.G out + zF2.G va) out)
     rw [up_self, sF2 va hva_not, hva,
         show v.toBitVec = BitVec.ofNat 64 v.toNat by apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hv_lt]; rfl]
-    exact entry_win (arenaFor_ptr default L) hv_lt (by omega) hpos
+    exact entry_win (arenaFor_ptr default L) (by omega) hpos
       (fun h => gOut.trans (T1 h))
       (lim := zF2.G 14#5) (Nat.le_trans (Nat.le_of_eq (congrArg BitVec.toNat g14)) T2) (by omega)
 
@@ -2852,7 +2852,7 @@ private theorem memCall_cmp_exec {ver : Version} {irCfg : AgaveConfig} {env : Ho
     show WinPtr L st.vm.mem vaRes.toNat 4 true (A_stk + vaRes.toBitVec)
     rw [hbv]
     exact entry_win (ver := ver) (cfg := c.vm) (a := arenaFor default L) (m := st.vm.mem)
-      (arenaFor_ptr default L) hltRes (by omega) (by decide)
+      (arenaFor_ptr default L) (by omega) (by decide)
       (by rw [hband]; exact hadj) (lim := Memory.read_bytes 8 ((here u).G 29#5 + BitVec.ofNat 64 120) u.mem)
       (by rw [hband]; exact hlim_stk) hfitRes'
   have hsv0 : st.vm.mem.stack.vaddr.toNat = 2 * 2 ^ 32 := by

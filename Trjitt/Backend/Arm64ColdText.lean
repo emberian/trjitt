@@ -243,10 +243,6 @@ theorem landed_text (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (T
   have g0 := Rt.ground X
   obtain ⟨c1, c2⟩ := lat_append.mp (Setting.midEntry X hcr)
   obtain ⟨start, e0, -, -⟩ := Setting.parts X hcr
-  have hsz := X.cov.fits.code
-  obtain ⟨-, sw, -, -⟩ := Fits.stepper X.cov.fits X.cov.reloc (stepper_of hcr.1) base
-  have hw : (thePool ir plan).words.size < 2 ^ 32 := by
-    have := sw.1; rw [show (image ir plan).size = (fin ir plan).1.bytes.size from applyArm64Fixups_size _ _] at this; omega
   have go : Go s (fun t => InText ir plan env base sp ra fb st t) := by
     refine Go.trans ((On.start h.rel.1 ⟨h.code, hpc⟩).run _ c1 ⟨trivial, trivial, trivial, trivial, trivial⟩) fun u hu => Go.trans (hu.b c2.1) fun u1 hu1 => ?_
     have m1 : u1.mem = s.mem := hu1.mem
@@ -270,7 +266,7 @@ theorem landed_text (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (T
         omega
       exact w16.trans (e _)
     refine (start_run (HL := HL) (R := regOf st.vm) (off := 8 * (entOf ir plan st.vm.pc &&& 0x7FFFFFFF#32).toNat) (md := 2#64) (rf := 0#64) (cu := st.vm.cu.toBitVec) start e0 g0
-      (by show (thePool ir plan).words.size < _; omega) hu1 ((old _ (by decide)).trans (I.inv.ctx.1.trans I.site.ctx)) (old _ (by decide)) (old _ (by decide))
+      hu1 ((old _ (by decide)).trans (I.inv.ctx.1.trans I.site.ctx)) (old _ (by decide)) (old _ (by decide))
       (fun i hi => (old _ (key ⟨i, hi⟩)).trans ((h.rel.2.2 ⟨i, hi⟩).trans (congrArg UInt64.toBitVec (regOf_num st.vm hi)))) hm1 (f13.trans hoff) (f14.trans w17) f15 f17
       ((old _ (by decide)).trans (h.rel.2.1.trans (BitVec.sub_zero _))) ((old _ (by decide)).trans I.inv.fp) (old _ (by decide))).mono fun t ht => ?_
     rw [ite_eq_left rfl, m1] at ht

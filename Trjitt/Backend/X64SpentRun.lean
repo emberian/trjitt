@@ -182,7 +182,7 @@ theorem Tells.low {code : ExitCode} {vm : VmState} {v : Int} {t : State} (h : Te
   unfold Tells at h; rw [ite_eq_right (by omega)] at h; exact h
 
 /-- The guest without units in front of what its block ends with. No system call is made. -/
-theorem hand_spent (X : Setting arch a ir plan fast H) (EL : EdgeLaws arch a ir plan fast E H) {i cu : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
+theorem hand_spent (X : Setting arch a ir plan fast H) {i cu : Nat} (hi : i < plan.blocks.size) {vm0 vmE : VmState} {β : Int}
     {s : EmitState} {st : PackedIrState} {m : X64Arch.MachineState × HostSide} (h : HandAt ir plan i cu s st) (hv : -2 ^ 62 + 2 ^ 8 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β ≤ 0)
     (G : Guest ir plan fast sys vm0 vmE st m.2) (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st (β + 1) m.1.1) :
     Back H m ∨ ∃ (k j u : Nat) (st' : PackedIrState) (m' : X64Arch.MachineState × HostSide), StepN (arch.oracleMachine H) k m m' ∧ m'.2 = m.2 ∧ 1 ≤ u ∧ u ≤ 64 ∧
@@ -326,7 +326,7 @@ theorem spent_back (X : Setting arch a ir plan fast H) (EL : EdgeLaws arch a ir 
     · have p1 := p.exact.1
       have hf := h'.funds
       have hs : m'.2 = m.2 := by rw [G'.side, p.side, ← G.side]
-      rcases hand_spent X EL hi h' (by omega) G' hL with hb | ⟨k', j, u, st2, m2, r2, hs2, u1, u2, G2, S2, way⟩
+      rcases hand_spent (E := E) X hi h' (by omega) G' hL with hb | ⟨k', j, u, st2, m2, r2, hs2, u1, u2, G2, S2, way⟩
       · exact .inl (hb.before r hs)
       · refine .inr ⟨j, n + u, sites ir plan st2.vm.frames, m2, ⟨st2, G2, ?_, rfl⟩, fun hb => (hb.before r2 hs2).before r hs, by omega, by omega, ?_⟩
         · rw [show st2.vm.cu.toInt - (v - ((n + u : Nat) : Int)) = st2.vm.cu.toInt - (st'.vm.cu.toInt - ((((drvInp plan).block i).blockMaxCu.toNat : Nat) - v) - u) by omega]

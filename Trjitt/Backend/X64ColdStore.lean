@@ -202,7 +202,7 @@ theorem store_step {arch : X64Arch} {sys : SyscallHandler} (H : HostCallContract
     · have hl := SR.layout; subst hl
       exact ⟨SR.mapped, SR.serv A.mem.serv, htab, hr.tramp A.mem.tramp⟩
   obtain ⟨h9, hrax, hk⟩ := h.back P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)
-    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hflat hm9
+    (fun i hi => List.mem_cons_of_mem _ (coldF_regs HL G R i hi)) L8 A.retA hr hm9
   have h139 : s9.cpu.gpr.r13 = (rhsOf R f).toBitVec := (hk Trjitt.Emit.X64Encoder.r13 (by decide)).trans h138
   obtain ⟨r1, r2⟩ := itemsAt_append.mp hrest
   rw [ea, el4] at r2

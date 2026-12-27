@@ -61,7 +61,7 @@ theorem canon_nat {tag : Nat} (h : tag < 5) : (canonicalTagVaddr tag).toNat = ta
 
 /-- **A slice inside a table entry is a slice of that region.** `adj` and `lim` are the entry of the band of `va`, which may stop short of the
     region. -/
-theorem entry_win {wr : Bool} {cfg : AgaveConfig} {a : NativeArena} (hp : ∀ rid, L.flatPtr rid = a.regionPtr rid) {va n : Nat} (hv : va < 2 ^ 64) (ht : va / 2 ^ 32 < 5) (hn : 0 < n)
+theorem entry_win {wr : Bool} {cfg : AgaveConfig} {a : NativeArena} (hp : ∀ rid, L.flatPtr rid = a.regionPtr rid) {va n : Nat} (ht : va / 2 ^ 32 < 5) (hn : 0 < n)
     {adj lim : BitVec 64} (h1 : (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).effLen ≠ 0 → adj = (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).adjBase)
     (h2 : lim.toNat ≤ (mkRegionTableEntry ver cfg a m wr (va / 2 ^ 32)).effLen.toBitVec.toNat) (hl : va % 2 ^ 32 + n ≤ lim.toNat) :
     WinPtr L m va n wr (adj + BitVec.ofNat 64 va) := by
@@ -100,6 +100,17 @@ theorem entry_win {wr : Bool} {cfg : AgaveConfig} {a : NativeArena} (hp : ∀ ri
         rfl
     · have : (0 : UInt64).toBitVec.toNat = 0 := rfl
       dsimp only at hl; omega
+
+/-- A four-byte write can end exactly at the limit of the heap entry. -/
+theorem heap_entry_last_word :
+    let L : HostLayout := ⟨fun _ => 0x8000, fun _ => 8, fun _ => 0, 0, 0,
+      fun _ => ⟨0, 0, 0, 0⟩, fun _ => .table⟩
+    let mem := { (default : GuestMem) with heap := ⟨0x300000000, ⟨#[0,1,2,3,4,5,6,7]⟩, true⟩ }
+    WinPtr L mem 0x300000004 4 true 0x8004#64 := by
+  intro L mem
+  exact entry_win (ver := .v3) (cfg := {}) (m := mem) (va := 0x300000004) (n := 4)
+    (wr := true) (adj := 0x8000#64 - 0x300000000#64) (lim := 8#64)
+    (arenaFor_ptr default L) (by decide) (by decide) (fun _ => rfl) (by decide) (by decide)
 
 #trjitt_verify_axioms entry_win
 #trjitt_verify_axioms high32

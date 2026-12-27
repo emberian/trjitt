@@ -97,7 +97,7 @@ theorem memInv_of_between (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.
     (hsv : HL.Servable prof.feat (oracleEnv a) st.vm.mem s) (htr : TrampOk prof.feat (oracleEnv a) s.proc.mm.mem) :
     MemInv ver cfg prof.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a) st s := by
   have hi : X64HostInv prof.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames (st.vm.getReg 10) s := h.rel.2
-  obtain ⟨p, hp, h1, h2, _⟩ := h.sp hwf hroom
+  obtain ⟨p, hp, h1, h2, _⟩ := h.sp hroom
   have hd := h.depth
   have hD := hwf.stackRoom
   have hal := hwf.stackAligned

@@ -369,7 +369,7 @@ theorem callx_called {ir : PackedIrProg} {kS tgt K : Nat} {refund : Int} {s0 : S
       IndirectLanding prof a img ver cfg vmE bias ret thunk (off table) tgt (off coldMid) e
         { vm := calledVm ir st tgt } s ∧
       ∃ p, s0.cpu.gpr.get rsp = a.stackBase.add p ∧ p + 264 ≤ a.stackDepth ∧ Wrote (Zone a 0 p false) s0 s) := by
-  obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hm : 112 * (st.vm.frames.size + 1) ≤ 112 * cfg.maxCallDepth :=
@@ -419,7 +419,7 @@ theorem callx_fault {kS : Nat} {refund β : Int} {s0 : State} {reg : Sbpf.Reg} {
         { st.vm with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) }
       else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 }) := by
   obtain ⟨p, hp1, hp2, x⟩ := h.exitSite hwf hroom himg
-  obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hwf hroom
+  obtain ⟨p2, hsp2, -, -, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hd := h.depth

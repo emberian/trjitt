@@ -369,7 +369,7 @@ theorem refused_depth_halt {n kS kR q : Nat} {s0 sT sP : State}
   have zP : RunIn arch.profile a img (q + 112) sP := ⟨hwf, heP, by omega⟩
   have hH0 : Held a s0.proc.mm.mem (callerHeader (q + 112) a.ctx (BitVec.ofNat 64 st.vm.frames.size)
       (st.vm.getReg 10).toBitVec a.frameBase) := by
-    obtain ⟨p', hsp', -, -, hH'⟩ := hB.sp hwf hroom
+    obtain ⟨p', hsp', -, -, hH'⟩ := hB.sp hroom
     have : p' = q + 112 := by
       have e := congrArg BitVec.toNat (hsp'.symm.trans hsp)
       by_cases hb : p' < 2 ^ 47
@@ -891,14 +891,12 @@ private theorem callAt_spec {start pc : Nat} {k : Key} {st : PackedIrState}
             have h2750 : (2750 : UInt64).toNat = 2750 := rfl
             have hn_lt : n.toNat < 2750 := by
               cases kd <;> simp only [ownLen, Bool.and_eq_true, decide_eq_true_eq, UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt] at hown' <;> omega
-            have hn_pos : 1 ≤ n.toNat := by
-              cases kd <;> simp only [ownLen, Bool.and_eq_true, decide_eq_true_eq, UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt] at hown' <;> omega
             have hn32 : n.toUInt32.toNat = n.toNat := by
               rw [UInt64.toNat_toUInt32]; exact Nat.mod_eq_of_lt (by omega)
             have hn64 : n.toUInt32.toUInt64 = n := by
               apply UInt64.toNat_inj.mp; rw [UInt32.toNat_toUInt64, hn32]
-            have hsd1 := sideValid_of_valsHold (r := 1) (n := n.toNat) hvals (by decide) hF hn_pos
-            have hsd2 := sideValid_of_valsHold (r := 2) (n := n.toNat) hvals (by decide) hF hn_pos
+            have hsd1 := sideValid_of_valsHold (r := 1) (n := n.toNat) hvals (by decide) hF
+            have hsd2 := sideValid_of_valsHold (r := 2) (n := n.toNat) hvals (by decide) hF
             cases kd with
             | set =>
               cases hv2 : (valuesAt ir start pc)[2]! with
@@ -1041,7 +1039,7 @@ theorem memCall_live {kS start : Nat} {s0 : State} {vm0 : VmState}
           · cases hshape
   obtain ⟨hb0, ha0, HL, hI0⟩ := hL
   obtain ⟨hHL, hB⟩ := between_of_memInv hwf hI0 hb0 ha0
-  obtain ⟨p, hsp, hp1, hp2, hH0⟩ := hB.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, hH0⟩ := hB.sp hroom
   have hst := hwf.stack_lt; have hct := hwf.ctx_lt; have hcs := hwf.ctx_stack_nat; have hD := hwf.stackRoom
   have hroom' := hroom; unfold StackRoom at hroom'
   have hm_dep : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ hB.depth

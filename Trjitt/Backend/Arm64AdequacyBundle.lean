@@ -243,7 +243,7 @@ def emptyAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (pl
     show applyArm64Fixups (compileArm64Full ir plan).1 (compileArm64Full ir plan).2 = _
     unfold compileArm64Full
     rw [body_phases]; rfl
-  { sim := fun s _ host _ => emptySim (H := host.call) (base := s.base) (sp := s.fb + 192#64) (ra := s.ra) (fb := s.fb) F R wf planWf host.wf he
+  { sim := fun s _ host _ => emptySim (H := host.call) (base := s.base) (sp := s.fb + 192#64) (ra := s.ra) (fb := s.fb) F R wf planWf he
     units := fun _ _ _ _ _ => rfl
     accepts := fun _ _ _ _ _ _ hs e => ⟨_, rfl, hs, e.call.sp, hi ▸ e.at', e.call⟩
     loads := fun _ _ _ _ _ _ ⟨_, _, _, _, hat, _⟩ => by unfold codeLoaded; rw [hi]; exact hat.1

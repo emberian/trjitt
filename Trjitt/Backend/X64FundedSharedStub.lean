@@ -214,7 +214,7 @@ theorem call_run {kS n first : Nat} {s0 : State}
     simp only [eligible,Bool.and_eq_true,Bool.not_eq_true',beq_iff_eq] at hel
     exact ⟨hel.1.1.1.2,hel.1.1.2,hel.1.2⟩
   have hB := hL.between hwf
-  obtain ⟨p, hsp, hp1, hp2, hH0⟩ := hB.sp hwf hroom
+  obtain ⟨p, hsp, hp1, hp2, hH0⟩ := hB.sp hroom
   have hst := hwf.stack_lt; have hct := hwf.ctx_lt; have hcs := hwf.ctx_stack_nat; have hD := hwf.stackRoom
   have hroom' := hroom; unfold StackRoom at hroom'
   have hm_dep : 112 * st.vm.frames.size ≤ 112 * ir.cfg.maxCallDepth := Nat.mul_le_mul_left _ hB.depth

@@ -212,7 +212,6 @@ theorem call_run {t : UInt32} (h : DriverFits ir plan) (hs : StartsWf ir (drvInp
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s).cb (compileX64CodeBuf ir plan).1)
-    (htk : TasksLe (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s) (sMid ir (drvInp plan)).1)
     (hret : RetAt ir plan a.codeBase (st.vm.pc + 1)
       (a.codeBase.add (offAt ir plan (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s))))
     (hL : LiveIn arch a ir plan vmE (offAt ir plan s) st (β + 1) ms.1) :
@@ -361,7 +360,6 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hT : s.targets = drvTargets ir (drvInp plan)) (hw : CodeBufFixupsWf s.cb)
     (ext : X64Ext (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s memStart).cb (compileX64CodeBuf ir plan).1)
-    (htk : TasksLe (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s memStart) (sMid ir (drvInp plan)).1)
     (htkHot : ∀ start, memStart = some start →
       TasksLe (slotOut ir (hotPlan (drvInp plan)) paid b0 b1 st.vm.pc cu s memStart) (sHot ir (drvInp plan)))
     (hret : RetAt ir plan a.codeBase (st.vm.pc + 1)
@@ -390,7 +388,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
   obtain ⟨hpr, idx, hidx, hsp, hpid⟩ := directProFor_valid h hs hpc hop htn hne hblk
   cases memStart with
   | none =>
-    rcases call_run h hs hpro0 hblk hcfg hir hwf hroom himg hlast hv hcu2 hop hok hcu hpc hcold hT hw ext htk hret hL with
+    rcases call_run h hs hpro0 hblk hcfg hir hwf hroom himg hlast hv hcu2 hop hok hcu hpc hcold hT hw ext hret hL with
       ⟨g1, g2⟩ | ⟨g1, g2⟩
     · exact g2.mono fun _ h => .inl ⟨g1, by split at h <;> rename_i h0 <;> simp only [h0, ↓reduceIte] <;> exact h⟩
     · exact g2.mono fun _ h => .inr (.inl ⟨g1, h⟩)
@@ -521,7 +519,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
         simp only [hok, hrf, hpr, Bool.or_false, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
           Option.bind_none]
         unfold last pid; rw [hT]; rfl
-      rw [eEq] at ext htk hret hin ⊢
+      rw [eEq] at ext hret hin ⊢
       obtain ⟨hw',hc,he,hlen⟩ := prefix_layout h bs st.vm.pc.toUInt32 pid hw ext
       change offAt ir plan last = offAt ir plan mid + 10 at hlen
       rw [hlen] at hin ⊢
@@ -530,9 +528,9 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
       refine run.trans ?_
       intro v hv'
       rcases hv' with hmid | done
-      · rw [← eCall] at ext htk hret
+      · rw [← eCall] at ext hret
         rcases call_run (ms := (v,ms.2)) h hs hpro0 hblk hcfg hir hwf hroom himg hlast hv hcu2
-            hop hok hcu hpc hcold hT' hw' ext htk hret hmid with ⟨g1, g2⟩ | ⟨g1, g2⟩
+            hop hok hcu hpc hcold hT' hw' ext hret hmid with ⟨g1, g2⟩ | ⟨g1, g2⟩
         · exact g2.mono fun _ h => .inl ⟨g1, by split at h <;> rename_i h0 <;> simp only [h0, ↓reduceIte] <;> exact h⟩
         · exact g2.mono fun _ h => .inr (.inl ⟨g1, h⟩)
       · exact .refl (.inr (.inr done))

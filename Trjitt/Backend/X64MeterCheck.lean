@@ -416,18 +416,35 @@ theorem BlockMeterOk.exit_exact {ir : PackedIrProg} {hs : Array X64Stream.Header
   rw [he] at hk
   exact hk.1
 
-/-- A tested block with `cu < -2 * reach` and `cu ≤ 0` necessarily fails its test (either directly
-    when `m.paid ≤ m.sure` or at the out-of-line `look` comparison since `cu ≤ 0 < 1 ≤ m.sure`). -/
+/-- Below `-2 * reach`, both the header debit and the out-of-line comparison fail. -/
 theorem BlockMeterOk.tested_fails_of_cu_low {ir : PackedIrProg} {hs : Array X64Stream.Header}
     {callee : Nat → Bool} {ms : Array At} {i : Nat}
     (h : BlockMeterOk ir hs callee ms i) {cu : Int}
-    (hcu0 : cu ≤ 0) (hlow : cu < -(2 * (reach : Int))) :
+    (hlow : cu < -(2 * (reach : Int))) :
     cu - ms[i]!.paid < 0 ∧ cu < ms[i]!.sure := by
   have hp := h.phi_bound
   have hc := h.charge_ge
   have hsure : 1 ≤ ms[i]!.sure := by rw [h.sure_eq]; exact scanOf_sure_pos ir hs[i]!
   unfold At.paid
   omega
+
+/-- The first integer below the cutoff trips both comparisons of a one-unit header. -/
+theorem plain_one_below_cutoff (ir : PackedIrProg) :
+    let hs : Array X64Stream.Header := #[⟨0, 0, 1, 1⟩]
+    let m := (plain ir hs)[0]!
+    let cu := -(2 * (reach : Int)) - 1
+    m.test = true ∧ cu - m.paid < 0 ∧ cu < m.sure := by
+  intro hs m cu
+  have ok := plain_ok ir hs (fun _ => false) (by
+    intro i hi
+    have : i < 1 := hi
+    have : i = 0 := by omega
+    subst i
+    decide)
+  have test : m.test = true := by
+    unfold m plain
+    rw [getElem!_pos _ 0 (by simp [hs]), Array.getElem_map]
+  exact ⟨test, (ok.block 0 (by decide)).tested_fails_of_cu_low (cu := cu) (by omega)⟩
 
 /-- Remaining untested budget in one frame: `0` at a tested block (which halts once `cu < -2 * reach`),
     and `bound - m.run` at any untested block. -/

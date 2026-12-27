@@ -120,10 +120,10 @@ abbrev stubRet (q : Nat) (idx : UInt32) : Nat := q + 1 + measureMovImm64Words id
 theorem stub_enter (X : Setting ir plan H base fb) (hS : HasStepper ir plan) (owed : Bool) {st : PackedIrState} {N M q off : Nat} {s : ArmState} (L : Live ir plan env base sp ra fb st N q s)
     {b : CodeBuf} {idx : UInt32} (hw : CodeBufFixupsWf b) (hz : b.bytes.size = 4 * q) (ext : CodeBufExtends (emitArm64CompactDeoptStub b idx (fid plan (entryId owed))) (fin ir plan).1)
     {be : CodeBuf} (we : CodeBufFixupsWf be) (ze : be.bytes.size = 4 * fidWord ir plan (entryId owed)) (xe : CodeBufExtends (codeOf (runEntryL owed (fid plan (tableId owed)) (fid plan 25)) be) (fin ir plan).1)
-    {A : BitVec 64} (hA : A = wordAddr base (fidWord ir plan (tableId owed)) + BitVec.ofNat 64 (12 * idx.toNat)) (hidx : 12 * idx.toNat < 2 ^ 32)
+    {A : BitVec 64} (hA : A = wordAddr base (fidWord ir plan (tableId owed)) + BitVec.ofNat 64 (12 * idx.toNat))
     (hpc : st.vm.pc < 2 ^ 32) (hM : M < 2 ^ 32) (hoff : off < 2 ^ 32)
     (t1 : Memory.read_bytes 4 A env.image = BitVec.ofNat 32 off) (t2 : Memory.read_bytes 4 (A + 4#64) env.image = BitVec.ofNat 32 st.vm.pc) (t3 : Memory.read_bytes 4 (A + 8#64) env.image = BitVec.ofNat 32 M)
-    (b1 : env.code.base.toNat ≤ A.toNat) (b2 : A.toNat + 12 ≤ env.code.base.toNat + env.code.len) (hdict : (thePool ir plan).words.size < 2 ^ 32) :
+    (b1 : env.code.base.toNat ≤ A.toNat) (b2 : A.toNat + 12 ≤ env.code.base.toNat + env.code.len) :
     ∃ HL E, Entered ir plan env base sp ra fb st s HL E ∧
       Go s (Cold ir.version env (r (.GPR 31#5) s - 16#64) fb (wordAddr base (stubRet q idx)) (r (.GPR xCallDepth) s) E base (image ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc (modeOf owed) (BitVec.ofNat 64 M)
         (if owed then st.vm.cu.toBitVec - BitVec.ofNat 64 N else st.vm.cu.toBitVec - BitVec.ofNat 64 N + BitVec.ofNat 64 M)
@@ -229,7 +229,7 @@ theorem stub_enter (X : Setting ir plan H base fb) (hS : HasStepper ir plan) (ow
   have hm6 : HostMem ir.version env HL st.vm.mem fb.toNat u6 := hm.congr X.wf m6
   have e12' : G 12#5 = if owed then st.vm.cu.toBitVec - BitVec.ofNat 64 N else st.vm.cu.toBitVec - BitVec.ofNat 64 N + BitVec.ofNat 64 M := by
     rw [e12, show r (.GPR 12#5) s = _ from L.rel.2.1]
-  have run := start_run cst e0 g1 (by show (thePool ir plan).words.size < _; omega) (h6.weak (z' := ⟨G, noF, u6.mem⟩) (fun _ => rfl) m6.symm (fun _ _ h => (by cases h)))
+  have run := start_run cst e0 g1 (h6.weak (z' := ⟨G, noF, u6.mem⟩) (fun _ => rfl) m6.symm (fun _ _ h => (by cases h)))
     ((old _ (by decide)).trans L.ctx) e31 e30 (R := regOf st.vm) (fun i hi => by
       have key : ∀ i : Fin 11, sbpfGpr i.val ∉ ([12#5, 13#5, 14#5, 15#5, 16#5, 17#5, 30#5, 31#5] : List (BitVec 5)) := by decide
       exact ((old _ (key ⟨i, hi⟩)).trans (L.rel.2.2 ⟨i, hi⟩)).trans (congrArg UInt64.toBitVec (regOf_num st.vm hi))) hm6 e13 e14 e15 e17 e12'

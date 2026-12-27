@@ -500,7 +500,7 @@ theorem rstep_ret (prof : Profile) (s : State) (sp : HostSpan) (spOff : Nat)
   exact ReqAll.pure ⟨_, rfl, ⟨rfl, rfl, rfl, rfl, htf, rfl, rfl⟩⟩
 
 /-- `CALL r64`: pushes the address of the next instruction and enters the address in `tgt`. -/
-theorem rstep_callReg (prof : Profile) (s : State) (tgt : X64Reg) (htgt : tgt ≠ rsp)
+theorem rstep_callReg (prof : Profile) (s : State) (tgt : X64Reg)
     (sp : HostSpan) (spOff : Nat)
     (htf : s.cpu.rflags.tf = false) (hac : s.cpu.rflags.ac = false)
     (hshstk : s.thread.shstk = none)

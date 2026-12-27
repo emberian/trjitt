@@ -1106,13 +1106,13 @@ private theorem isArm64BaseLinear_add64Lsr1 (rd rn rm : BitVec 5) (h1 : rd ≠ 3
       exact stepi_encodeAddReg64Lsr s addr rd rn rm 1#6 h1 h2 h3 herr hpc hf)
 
 private theorem isArm64BaseLinear_andLowBits64 (rd rn : BitVec 5) (k : Nat) (hk1 : 1 ≤ k) (hk64 : k < 64)
-    (h1 : rd ≠ 31#5) (h2 : rn ≠ 31#5) :
+    (h2 : rn ≠ 31#5) :
     IsArm64BaseLinear (encodeAndLowBits64 rd rn k) :=
   isArm64BaseLinear_of_step (decode_encodeAndImm64 rd rn 0#6 (BitVec.ofNat 6 (k - 1)))
     (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h) (fun _ h => by cases h)
     fun s addr herr hpc hf => step_props_gpr_pc herr (by
       rw [stepi_arm64_eq_lnsym s addr _ _ herr hpc hf (decode_encodeAndImm64 rd rn 0#6 (BitVec.ofNat 6 (k - 1))) trivial]
-      exact stepi_encodeAndLowBits64 s addr rd rn k hk1 (by omega) h1 h2 herr hpc hf)
+      exact stepi_encodeAndLowBits64 s addr rd rn k hk1 (by omega) h2 herr hpc hf)
 
 private theorem isArm64BaseLinear_movReg32 (rd rn : BitVec 5) (h1 : rd ≠ 31#5) (h2 : rn ≠ 31#5) :
     IsArm64BaseLinear (encodeMovReg32 rd rn) :=
@@ -1239,7 +1239,7 @@ theorem emitMacroToBuf_constUdiv64_spec (base : BitVec 64) (finalBuf : ByteArray
       | pow2 k =>
         obtain ⟨hk1, hk64, _⟩ := hval
         intro w hw; simp only [emitConstUmod64, List.mem_singleton] at hw; subst hw
-        exact isArm64BaseLinear_andLowBits64 _ _ k hk1 hk64 hrd31 hrd31
+        exact isArm64BaseLinear_andLowBits64 _ _ k hk1 hk64 hrd31
       | mulShift m sh =>
         intro w hw; simp only [emitConstUmod64, List.mem_append, List.mem_singleton] at hw
         rcases hw with (((h1 | rfl) | h3) | h4) | rfl
@@ -1350,7 +1350,7 @@ theorem emitMacroToBuf_constUdiv32_spec (base : BitVec 64) (finalBuf : ByteArray
       | pow2 k =>
         obtain ⟨hk1, hk32, _⟩ := hval
         intro w hw; simp only [emitConstUmod32, List.mem_singleton] at hw; subst hw
-        exact isArm64BaseLinear_andLowBits64 _ _ k hk1 (by omega) hrd31 hrd31
+        exact isArm64BaseLinear_andLowBits64 _ _ k hk1 (by omega) hrd31
       | umulh m =>
         intro w hw; simp only [emitConstUmod32, List.mem_append, List.mem_singleton] at hw
         rcases hw with (((rfl | h2) | rfl) | h4) | rfl

@@ -125,7 +125,7 @@ theorem oreach_step {s : State} {P : State → Prop}
 
 /-- **The call of the stepper and back**, for a guest with `β` units more than the meter: a run that ends below 0 may be cut short. -/
 theorem call_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg)
-    (hgap : ir.cfg.enableStackFrameGaps = false) (hir : PackedIrWf ir) (hop : OperandWf ir) (hwf : AbiWf a)
+    (hgap : ir.cfg.enableStackFrameGaps = false) (hop : OperandWf ir) (hwf : AbiWf a)
     (himg : (compileX64 ir plan).code.size ≤ a.codeLen) (hok : runTakes ir d.startPc.toNat d.endPc.toNat 0 = true)
     (hk : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → KnownAt ir q)
     {st : PackedIrState} {s : State} {β : Int} (hsm : (owed d).natAbs < 2 ^ 31)
@@ -143,7 +143,7 @@ theorem call_run (h : DriverFits ir plan) (X : Laid ir plan l1 d) (hS : ServesFa
   obtain ⟨toks, hrun, hiss⟩ := run_of_success (p := ir) (last := d.endPc.toNat) (d.endPc.toNat - d.startPc.toNat + 1)
     (entrySt ir plan l1 d).coldRawPool d.startPc.toNat 0 (takes_any (entrySt ir plan l1 d).coldRawPool (runTakes_yes hok).2)
   have hiss : Issued (entrySt ir plan l1 d).coldRawPool toks (callSt ir plan l1 d).coldRawPool := by rw [c2]; exact hiss
-  have htoks := run_toks hir hop hrun hk
+  have htoks := run_toks hop hrun hk
   have hsmall := pool_small h
   have hdict : Dict (entrySt ir plan l1 d).coldRawPool := X.front.dict (by
     have h1 := X.back.words.1
@@ -193,7 +193,7 @@ theorem repair_run (h : DriverFits ir plan) {x : EmitState} (hT : x.targets = dr
     (cr : Cur ir plan (repairReplay x (hintOf ir plan d)).cb)
     (cj : X64Ext (emitJmpRelaxFixup (repairReplay x (hintOf ir plan d)).cb d.rejoinTgt) (compileX64CodeBuf ir plan).1)
     (hj : d.rejoinTgt.toNat < (compileX64CodeBuf ir plan).2.size ∧ land ir plan d.rejoinTgt < (compileX64 ir plan).code.size)
-    (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
+    (hgap : ir.cfg.enableStackFrameGaps = false)
     {F : Nat} {n : Int} {st : PackedIrState} {s : State} (hF : (hintOf ir plan d).repair ≠ [] → FramePos F st)
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true)
     (hL : LiveC arch a ir plan vmE ret thunk (offOf ir plan x) st n s) :
@@ -229,9 +229,9 @@ structure Replays (ir : PackedIrProg) (plan : MachPlan) (F : Nat) (d : ColdDeopt
     outstanding and the slice funded, by `β` units that only `st` has if need be. The host follows the guest over the slice's words:
     to the rejoin label, or to a halt that it reports to the C caller. A store's copy-on-write callback may run on the way. -/
 theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
-    (hir : PackedIrWf ir) (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
+    (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) {F : Nat} (R : Replays ir plan F d) {st : PackedIrState} {s : State}
-    (hpc : st.vm.pc = d.startPc.toNat) (hcold : st.coldMidBlock = false)
+    (hpc : st.vm.pc = d.startPc.toNat)
     {β : Int} (hfund : ∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → (toks.length : Int) ≤ st.vm.cu.toInt)
     (hrng : (∀ toks, RunOver ir d.endPc.toNat d.startPc.toNat toks → -2 ^ 62 < st.vm.cu.toInt - toks.length - β) ∧ st.vm.cu.toInt - β < 2 ^ 62)
     (hF : (hintOf ir plan d).repair ≠ [] → ∀ toks st1, RunOver ir d.endPc.toNat d.startPc.toNat toks →
@@ -243,7 +243,7 @@ theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan
         | .halt code vm => Told a β code vm s'
         | _ => False) ∨ Cut a ir sys β toks st s') := by
   have X := task_laid h hsw hl R.look R.linear R.takes
-  obtain ⟨toks, hrun, htoks, hreach⟩ := call_run h X hS hcfg hgap hir hop hwf himg R.takes R.known R.small hpc hfund hrng hL
+  obtain ⟨toks, hrun, htoks, hreach⟩ := call_run h X hS hcfg hgap hop hwf himg R.takes R.known R.small hpc hfund hrng hL
   refine ⟨toks, hrun, htoks, X64Arch.OReach.trans hreach fun s1 h1 => ?_⟩
   rcases h1 with h1 | h1
   rotate_left
@@ -256,7 +256,7 @@ theorem slice_replay (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan
   | cont st1 =>
     intro h1
     dsimp only at h1 ⊢
-    exact (repair_run h X.targets X.call X.repair X.jump X.rejoin hcfg hgap (F := F) (fun hf => hF hf toks st1 hrun hr) R.slots h1).mono
+    exact (repair_run h X.targets X.call X.repair X.jump X.rejoin hgap (F := F) (fun hf => hF hf toks st1 hrun hr) R.slots h1).mono
       fun _ h2 => .inl h2
 
 end Runs

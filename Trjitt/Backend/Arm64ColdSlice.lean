@@ -73,7 +73,7 @@ theorem funded_step (X : Setting ir plan H base fb) {st : PackedIrState} {i n : 
     rw [hsz, ← h1]
     exact (Live.span (E := fun _ => True) L h).mono fun u ⟨next, a, b, c', d, e⟩ => ⟨c, next, a, hc, c', b, d, e⟩
   have fund' : (((ir.getSlot st.vm.pc).maxCu : Nat) : Int) ≤ st.vm.cu.toInt := by omega
-  rcases unpooled_op hW hpc hk hl hu with ⟨k, sp', ct, ca, r0, r1, r2, r3, a0, a1, hop, hr⟩ | ⟨d, v, hop⟩
+  rcases unpooled_op hk hl hu with ⟨k, sp', ct, ca, r0, r1, r2, r3, a0, a1, hop, hr⟩ | ⟨d, v, hop, -⟩
   · have hF := Arm64CoverCheck.slotB_macro_total (F := ir.cfg.stackFrameSize) hr (hop ▸ hok)
     have hs : macroSlot (ir.getSlot st.vm.pc) = true ∨ condSlot (ir.getSlot st.vm.pc) = true ∨ wideSlot (ir.getSlot st.vm.pc) = true := by
       rw [hop]
@@ -129,7 +129,7 @@ theorem replay_chain (X : Setting ir plan H base fb) {isl resume : UInt32} {a0 e
         have g1 : Grew (emitRefundToBuf t.buf owed) (emitKeyToBuf (emitRefundToBuf t.buf owed) ir (coldEnv ir plan isl) pc) := inferInstance
         have x0 := (g1.ext (hsm ext)).trans ext
         have C := placed_plain (base := base) R F.ids (is := giveBackL owed) rfl Ok.wf Ok.word (by rw [← refund_code]; exact x0)
-        refine OGo.trans (refund_step L small C).lift fun u L1 => ?_
+        refine OGo.trans (refund_step L C).lift fun u L1 => ?_
         subst hpc
         have hns : ∀ h, ir.getSlot st.vm.pc ≠ .callSyscall h := fun h e => by rw [e] at hky; cases hky.1
         have hcu : ¬ st.vm.cu ≤ 0 := by rw [Int64.le_iff_toInt_le, Int64.toInt_zero]; omega

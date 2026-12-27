@@ -375,7 +375,7 @@ theorem Guest.recu {vm0 vmE : VmState} {st : PackedIrState} {g : HostSide} (G : 
 theorem live_not_halted (hwf : AbiWf a) (hroom : StackRoom a ir.cfg) {vmE vm : VmState} {off : Nat} {n : Int} {st : PackedIrState}
     {code : ExitCode} {s : State} (h : LiveIn arch a ir plan vmE off st n s) : ¬ HaltRel a code vm s := by
   intro hh
-  obtain ⟨p, h1, h2, -⟩ := (h.between hwf).sp hwf hroom
+  obtain ⟨p, h1, h2, -⟩ := (h.between hwf).sp hroom
   have h3 := hh.rsp
   rw [h1] at h3
   have hs := hwf.stack_lt

@@ -869,14 +869,14 @@ private theorem stepi_arm64_encodeLsrImm32 (s : ArmState) (addr : BitVec 64)
 
 private theorem stepi_arm64_encodeAndLowBits64 (s : ArmState) (addr : BitVec 64)
     (rd rn : BitVec 5) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k ≤ 63)
-    (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5)
+    (h_rn : rn ≠ 31#5)
     (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
     (h_fetch : fetch_inst addr s = some (encodeAndLowBits64 rd rn k)) :
     stepi_arm64 s =
       w (.GPR rd) (r (.GPR rn) s &&& BitVec.ofNat 64 (2 ^ k - 1)) (w .PC (addr + 4#64) s) := by
   rw [stepi_arm64_eq_lnsym s addr _ _ h_err h_pc h_fetch
       (decode_encodeAndImm64 rd rn 0#6 (BitVec.ofNat 6 (k - 1))) trivial]
-  exact stepi_encodeAndLowBits64 s addr rd rn k hk1 hk2 h_rd h_rn h_err h_pc h_fetch
+  exact stepi_encodeAndLowBits64 s addr rd rn k hk1 hk2 h_rn h_err h_pc h_fetch
 
 private theorem stepi_arm64_encodeSubReg64 (s : ArmState) (addr : BitVec 64)
     (rd rn rm : BitVec 5)
@@ -1407,7 +1407,7 @@ theorem emitConstUmod64_arm64_sound
     dsimp only [emitConstUmod64] at h_prog ⊢
     simp only [List.length_singleton]
     have hst := step1_arm64_gpr_pc h_err
-      (stepi_arm64_encodeAndLowBits64 s base rd rd k hk1 (by omega) h_rd31 h_rd31 h_err h_pc h_prog.fetch_zero)
+      (stepi_arm64_encodeAndLowBits64 s base rd rd k hk1 (by omega) h_rd31 h_err h_pc h_prog.fetch_zero)
     refine ⟨hst.1, hst.2.1, ?_, fun r' hr _ _ _ => hst.2.2.2.1 r' hr, hst.2.2.2.2.1, hst.2.2.2.2.2⟩
     rw [hst.2.2.1, h_a]
     apply BitVec.eq_of_toNat_eq
@@ -1703,7 +1703,7 @@ theorem emitConstUmod32_arm64_sound
     dsimp only [emitConstUmod32] at h_prog ⊢
     simp only [List.length_singleton]
     have hst := step1_arm64_gpr_pc h_err
-      (stepi_arm64_encodeAndLowBits64 s base rd rd k hk1 (by omega) h_rd31 h_rd31 h_err h_pc h_prog.fetch_zero)
+      (stepi_arm64_encodeAndLowBits64 s base rd rd k hk1 (by omega) h_rd31 h_err h_pc h_prog.fetch_zero)
     refine ⟨hst.1, hst.2.1, ?_, fun r' hr _ _ _ => hst.2.2.2.1 r' hr, hst.2.2.2.2.1, hst.2.2.2.2.2⟩
     rw [hst.2.2.1, h_a]
     apply BitVec.eq_of_toNat_eq

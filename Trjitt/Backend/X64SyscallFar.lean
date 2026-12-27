@@ -266,8 +266,7 @@ theorem between_of_farSide {q kS kR : Nat} {refund : Int} {s0 t s : State} {HL' 
 
 /-- **A halting syscall stands at the epilogue** with the handler's final guest state. -/
 theorem epilogueEntry_of_farSide {q kS : Nat} {refund : Int} {s0 t s : State} {HL' : HostLayout}
-    {vm' : VmState} {ec : ExitCode} {w : BitVec 32} (hwf : AbiWf a) (hroom : StackRoom a cfg)
-    (himg : img.size ≤ a.codeLen)
+    {vm' : VmState} {ec : ExitCode} {w : BitVec 32} (hwf : AbiWf a)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth)
     (hfar : FarSide arch a img ver HL' vm' q t s)

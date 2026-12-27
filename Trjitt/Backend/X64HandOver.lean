@@ -316,7 +316,7 @@ theorem table_arrive (X : Setting arch a ir plan fast H) (hcr : CallxLive ir pla
   obtain ⟨id, h1, h2, h3, h4, h5⟩ := (X.cov.mid hcr).targets.leader _ hlt hl
   have hid : id < plan.blocks.size := by rwa [ofPlan_headers_size] at h1
   have hphi := (X.small hid).phi
-  obtain ⟨k, mt, r, hL'⟩ := door_enter X.cov.fits hcr.1 (X.cov.mid hcr).targets X.starts h1 hlt hl h2 h3 h4 h5 (by omega) hL
+  obtain ⟨k, mt, r, hL'⟩ := door_enter X.cov.fits hcr.1 (X.cov.mid hcr).targets X.starts h1 hlt h2 h3 h4 h5 (by omega) hL
   obtain ⟨eS, -, -⟩ := X.start_eq hid
   obtain ⟨k', mt', r', hD, hK⟩ := X.to_door hid (by rw [eS]; exact h4.symm) (by rw [eS, h4]; exact hL')
   exact ⟨id, _, mt', r.trans r', h4, hid, h4.symm, hcold, .inl ⟨by rw [show -(meterAt ir plan id).phi + β = β - (meterAt ir plan id).phi by omega]; exact hD, hK⟩⟩
@@ -579,7 +579,7 @@ theorem hand_call (X : Setting arch a ir plan fast H) {i cu : Nat} (hi : i < pla
     ⟨G.entry.regsWf, by show vm0.getReg 10 = _; rw [G.entry.frames]; simp, fun i hi => by rw [G.entry.frames] at hi; simp at hi, by rw [G.entry.frames]; exact Nat.zero_le _⟩ rfl)
     hstk (fun hbum => G.framePos X hL (X.cov.memFast hbum))
     (fun start hm => by dsimp only [ms] at hm; injection hm with hm; subst hm; exact h.vals)
-    h.paid hv hcu2 hfund hop' hv' hcu hlt h.cold hT hwb hext (h.rest.tasks.trans (hot_tasks_mid ir plan hi'))
+    h.paid hv hcu2 hfund hop' hv' hcu hlt h.cold hT hwb hext
     (fun _ _ => h.rest.tasks.trans (hot_tasks_hot ir plan hi')) ⟨_, R, rfl⟩ (R.inside hF X.starts) hL
   obtain ⟨k, mt, r1, r2⟩ := of_execReach arch hrun m.1.2
   have run := X64Arch.stepN_oracle_of_machine arch H m.2 r1

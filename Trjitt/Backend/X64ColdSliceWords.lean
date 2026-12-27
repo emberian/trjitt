@@ -122,7 +122,7 @@ theorem unit_cost {p : PackedIrProg} {pc stride : Nat} {tok : Token} (hu : unitS
     rcases this with rfl | rfl <;> rfl
   · rw [e]; rfl
 
-theorem run_toks {p : PackedIrProg} (_ : PackedIrWf p) (hop : OperandWf p) {last pc : Nat} {toks : List Token} (hr : RunOver p last pc toks)
+theorem run_toks {p : PackedIrProg} (hop : OperandWf p) {last pc : Nat} {toks : List Token} (hr : RunOver p last pc toks)
     (hk : ∀ q, pc ≤ q → q < last → KnownAt p q) : ∀ t ∈ toks, ColdTok p.version t := by
   induction hr with
   | stop => intro t ht; cases ht

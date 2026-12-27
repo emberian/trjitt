@@ -156,36 +156,18 @@ theorem stepi_encodeMovn64 (s : ArmState) (addr : BitVec 64)
 /-- Exact `LNSym.stepi` execution of 32-bit `ADD Wd, Wn, #imm12` (`sh = 0`). -/
 theorem stepi_encodeAddImm32 (s : ArmState) (addr : BitVec 64)
     (rd rn : BitVec 5) (imm12 : BitVec 12)
-    (h_rd : rd ≠ 31#5) (_h_rn : rn ≠ 31#5)
+    (h_rd : rd ≠ 31#5)
     (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
     (h_fetch : fetch_inst addr s = some (encodeAddImm32 rd rn imm12 0#1)) :
     stepi s =
       w (.GPR rd) (BitVec.zeroExtend 64 (BitVec.setWidth 32 (r (.GPR rn) s) + BitVec.zeroExtend 32 imm12))
-        (w .PC (addr + 4#64) s) := by
-  rw [stepi_eq_of_fetch_inst_of_decode_raw_inst s addr _ _ h_err h_pc h_fetch (decode_encodeAddImm32 rd rn imm12 0#1)]
-  dsimp only [exec_inst, DPI.exec_add_sub_imm]
-  rw [ite_eq_right (fun hc => absurd hc.1 h_rd)]
-  have hread : read_gpr (if (0#1 : BitVec 1) = 1#1 then 64 else 32) rn s = BitVec.setWidth 32 (r (.GPR rn) s) := by
-    show read_gpr 32 rn s = BitVec.setWidth 32 (r (.GPR rn) s); simp [read_gpr]
-  have hwr : ∀ (v : BitVec (if (0#1 : BitVec 1) = 1#1 then 64 else 32)) (st : ArmState),
-      write_gpr_zr (if (0#1 : BitVec 1) = 1#1 then 64 else 32) rd v st = w (.GPR rd) (BitVec.zeroExtend 64 v) st := by
-    intro v st; show write_gpr_zr 32 rd v st = w (.GPR rd) (BitVec.zeroExtend 64 v) st
-    simp [write_gpr_zr, write_gpr, h_rd]
-  have himm : BitVec.zeroExtend (if (0#1 : BitVec 1) = 1#1 then 64 else 32) (0#52 ++ imm12) =
-      BitVec.zeroExtend 32 imm12 := by
-    show BitVec.zeroExtend 32 (0#52 ++ imm12) = BitVec.zeroExtend 32 imm12
-    apply BitVec.eq_of_toNat_eq
-    simp only [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_append,
-               BitVec.toNat_ofNat, Nat.zero_mod, Nat.zero_shiftLeft, Nat.zero_or]
-  have hadd : ∀ (x y : BitVec (if (0#1 : BitVec 1) = 1#1 then 64 else 32)),
-      (AddWithCarry x y 0#1).fst = x + y := by
-    intro x y; show (AddWithCarry x y 0#1).fst = x + y; exact fst_AddWithCarry_eq_add x y
-  simp only [bv_0_ne_1, ↓reduceIte, hread, hwr, himm, hadd, write_pc, read_pc, h_pc]
+        (w .PC (addr + 4#64) s) :=
+  Arm64IsaLemmas.stepi_encodeAddImm32 s addr rd rn imm12 h_rd h_err h_pc h_fetch
 
 /-- Exact `LNSym.stepi` execution of 32-bit `SUB Wd, Wn, #imm12` (`sh = 0`). -/
 theorem stepi_encodeSubImm32 (s : ArmState) (addr : BitVec 64)
     (rd rn : BitVec 5) (imm12 : BitVec 12)
-    (h_rd : rd ≠ 31#5) (_h_rn : rn ≠ 31#5)
+    (h_rd : rd ≠ 31#5)
     (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
     (h_fetch : fetch_inst addr s = some (encodeSubImm32 rd rn imm12 0#1)) :
     stepi s =
@@ -219,6 +201,23 @@ theorem stepi_encodeSubImm32 (s : ArmState) (addr : BitVec 64)
   have hsub' : ∀ (x y : BitVec (if (0#1 : BitVec 1) = 1#1 then 64 else 32)),
       (AddWithCarry x (~~~y) 1#1).fst = x - y := hsub
   simp only [bv_0_ne_1, ↓reduceIte, hread, hwr, himm, hsub', write_pc, read_pc, h_pc]
+
+/-- Immediate arithmetic reads WSP, including its low 32 bits when SP is above 4 GiB. -/
+theorem wsp_immediate :
+    let s := w (.GPR 31#5) 0x100000010#64 ArmState.default
+    let add := set_program s [(0#64, encodeAddImm32 0#5 31#5 1#12 0#1)]
+    let sub := set_program s [(0#64, encodeSubImm32 0#5 31#5 1#12 0#1)]
+    r (.GPR 0#5) (stepi add) = 17#64 ∧ r (.GPR 0#5) (stepi sub) = 15#64 := by
+  intro s add sub
+  constructor
+  · rw [Arm64ExtStepper.stepi_encodeAddImm32 add 0#64 0#5 31#5 1#12 (by decide)
+      (by unfold add s r w; rfl) (by unfold add s r w; rfl) (by unfold add s fetch_inst w; rfl),
+      r_of_w_same, show r (.GPR 31#5) add = 0x100000010#64 by unfold add s r w; rfl]
+    decide
+  · rw [stepi_encodeSubImm32 sub 0#64 0#5 31#5 1#12 (by decide)
+      (by unfold sub s r w; rfl) (by unfold sub s r w; rfl) (by unfold sub s fetch_inst w; rfl),
+      r_of_w_same, show r (.GPR 31#5) sub = 0x100000010#64 by unfold sub s r w; rfl]
+    decide
 
 /-- Exact `LNSym.stepi` execution of `ADDS Xd, Xn, Xm` (`shift = 0, imm6 = 0`). -/
 theorem stepi_encodeAddsReg64 (s : ArmState) (addr : BitVec 64)

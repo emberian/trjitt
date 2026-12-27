@@ -104,7 +104,7 @@ theorem ride_guarded (X : Setting arch a ir plan fast H) {i : Nat}
           small := by
             show ((meterAt ir plan i).paid - (sl.cuConsumedBefore.toNat : Int)).natAbs < 2 ^ 31; omega
           slots := hsl }
-      exact slice_steps (H := H) hF X.serves X.cfg_eq X.cov.wf.noGaps X.cov.wf.toPackedIrWf X.cov.wf.operands X.starts X.abi X.img hl R
+      exact slice_steps (H := H) hF X.serves X.cfg_eq X.cov.wf.noGaps X.cov.wf.operands X.starts X.abi X.img hl R
         (fun q h1 h2 => by rw [estop] at h2 ⊢; exact whole q h1 h2) (t := st) C.pc C.cold G.valid G.cacheless (β := β) hf2 ⟨by rw [hsum]; omega, u2⟩
         (fun hne t1 p => hfr t1 (by rw [estop] at p; exact p) hne) hL
     · exact slice_slow X hl (by rw [estop]; exact hno) rfl hcle' hp29 (β := β) hsl (gs := guardPair g0 g1) h.base (by rw [estop]; omega)

@@ -39,7 +39,7 @@ def SideValid (m : GuestMem) (va : UInt64) (n : Nat) : Side → Prop
 
 /-- `sideOf` on a value validated by `ValsAgree` yields a `SideValid` side. -/
 theorem sideValid_of_valsHold {st : PackedIrState} {vs : Array Val} {r : Nat} {n : Nat}
-    (hv : ValsAgree vs st.vm) (hr : r < 10) (hF : FramePos 4096 st) (hn : 1 ≤ n) :
+    (hv : ValsAgree vs st.vm) (hr : r < 10) (hF : FramePos 4096 st) :
     SideValid st.vm.mem (st.vm.getReg r.toUInt8) n (sideOf 4096 n vs[r]!) := by
   have hval := hv.2 ⟨r, by omega⟩
   cases h : vs[r]! with

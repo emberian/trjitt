@@ -399,7 +399,7 @@ theorem resolver_miss_call (prof : Profile) (s : State) (code sp : HostSpan) (bu
   have hrax12 : s12.cpu.gpr.get rax = callback.toBitVec := by rw [hg12, gprs_get_set_self]
   have hctx12 : StackCtx prof.feat s12 code sp buf (spOff - 8 * 8) :=
     hctx8.regStep h9_12 (by rw [← h9_12.gpr]; exact hrsp12) (by omega)
-  refine (rstep_callReg prof s12 rax (by decide) sp (spOff - 8 * 8) h9_12.tf hctx12.ac
+  refine (rstep_callReg prof s12 rax sp (spOff - 8 * 8) h9_12.tf hctx12.ac
     hctx12.shstk hctx12.permW (by omega) (by omega) hrsp12 (by rw [hrax12]; exact hcb)
     (by rw [hrip12]; exact h9_12.bytesAt hB4)).mono
     fun s13 ⟨hproc13, hthr13, hpkru13, hrip13, htf13, hac13, hgpr13⟩ => ?_

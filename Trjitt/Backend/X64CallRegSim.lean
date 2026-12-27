@@ -640,7 +640,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     door when `phi ≠ 0` (0 steps when `phi = 0`). -/
 theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
     (hs : StartsWf ir (drvInp plan)) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
-    (htlt : tgt < ir.numSlots) (htlead : ir.isLeader tgt = true)
+    (htlt : tgt < ir.numSlots)
     (htgt : (drvInp plan).targets[tgt]! = id + 1) (hb : id + 1 < X64Stream.midBase)
     (hpc : ((drvInp plan).block id).startPc.toNat = tgt) (hhd : (drvInp plan).headers[id]!.startPc.toNat = tgt)
     (hphi : -(2 ^ 31 : Int) ≤ (meterAt ir plan id).phi ∧ (meterAt ir plan id).phi < 2 ^ 31)

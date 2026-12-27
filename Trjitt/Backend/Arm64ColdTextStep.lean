@@ -326,7 +326,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       cases ho : o' (st.vm.frames.size - 1) with
       | true =>
         rw [ho] at B
-        exact conclude (resumed_stands (H := H) X hO TT (resumed_of I F hic hcr h0 ho (show _ ∧ _ from B).2 cal size' rel (loadedArm64_of_program_eq onv.at'.1 Uv.program) Uv hz) _)
+        exact conclude (resumed_stands (H := H) X hO (resumed_of I F hic hcr h0 ho (show _ ∧ _ from B).2 cal size' rel (loadedArm64_of_program_eq onv.at'.1 Uv.program) Uv hz) _)
       | false =>
         rw [ho] at B
         obtain ⟨i, S⟩ : ∃ i, RetSite ir plan _ i := B
@@ -462,7 +462,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
       have place : st'.vm.pc ≤ ir.numSlots ∧ (st'.vm.pc < ir.numSlots → ir.isLeader st'.vm.pc = true) := by
         show vm'.pc ≤ _ ∧ (vm'.pc < _ → ir.isLeader vm'.pc = true)
         rw [hpc']; exact haf
-      obtain ⟨k6, t6, r6, S⟩ := disp_stands (H := H) X hO hcr TT (st := st') on5.at' (rel5 on5 s5 hholds) I' (by show FramesOk ir plan o0 vm'.frames; rw [show vm'.frames = st.vm.frames from hfr]; exact F0) (by rw [m5]; exact cal5)
+      obtain ⟨k6, t6, r6, S⟩ := disp_stands (H := H) X hO hcr (st := st') on5.at' (rel5 on5 s5 hholds) I' (by show FramesOk ir plan o0 vm'.frames; rw [show vm'.frames = st.vm.frames from hfr]; exact F0) (by rw [m5]; exact cal5)
         (X.sysWf.pcWf _ (syscallVm st) _ hz hans).1 (fun hp => by show (!ir.isLeader vm'.pc) = false; rw [show ir.isLeader vm'.pc = true from place.2 hp]; rfl) (by show r (.GPR 13#5) t5 = BitVec.ofNat 64 vm'.pc; rw [on5.gpr, hpc']; exact h13) place (.of vm')
       exact .inl ⟨st', _, t6, hstep.trans es, (((stepN_oracle H _ run).trans r4).trans (stepN_oracle H _ r5)).trans r6, (X.sysWf.stack hans).2, S⟩
     | halt code vm' =>
@@ -515,7 +515,7 @@ theorem cold_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys bas
   broke := hB
   head := hH
   land hcr L g := landed_text X hcr (hT hcr).table L g
-  back R g := resumed_stands X hO (hT R.callx).table R g
+  back R g := resumed_stands X hO R g
   text G h := text_moves X hO (hT h.callx) G.reach h
 
 #trjitt_verify_axioms text_moves

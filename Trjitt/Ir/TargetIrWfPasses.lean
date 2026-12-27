@@ -331,7 +331,7 @@ theorem optimizePackedQuick_targetIrWf (p : PackedIrProg) (h : TargetIrWf p) (hn
     TargetIrWf (optimizePackedQuick.run p) :=
   h.of_pass (.of_hdr (optimizePackedQuick_hdr p)) (optimizePackedQuick.wf p h.toPackedIrWf)
     (optimizePackedQuick_operandWf p h.operands) (optimizePackedQuick_shape p hn)
-    (fun q hq => optimizePackedQuick_frameOps p q hq (h.frames q hq))
+    (fun q hq => optimizePackedQuick_frameOps p q (h.frames q hq))
     (optimizePackedQuick_calls p)
     (by rw [optimizePackedQuick.entryPc_eq]; exact (optimizePackedQuick_flow p _ h.entryLt).empty)
     (optimizePackedQuick_heads p h.toPackedIrWf)

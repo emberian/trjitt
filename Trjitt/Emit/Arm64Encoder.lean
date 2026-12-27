@@ -1717,10 +1717,10 @@ private theorem rotateRight_zero_64 (x : BitVec 64) : BitVec.rotateRight x 0 = x
   apply BitVec.eq_of_getLsbD_eq; intro i hi
   rw [getLsbD_rotateRight_64 x 0 i hi, Nat.add_zero, Nat.mod_eq_of_lt hi]
 
-/-- Unmodified `LNSym.stepi` execution of `AND Xd, Xn, #(2^k - 1)` (`1 ≤ k ≤ 63`, `rd, rn ≠ 31#5`). -/
+/-- Unmodified `LNSym.stepi` execution of `AND Xd, Xn, #(2^k - 1)` (`1 ≤ k ≤ 63`, `rn ≠ 31#5`; `rd = 31#5` writes SP). -/
 theorem stepi_encodeAndLowBits64 (s : ArmState) (addr : BitVec 64)
     (rd rn : BitVec 5) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k ≤ 63)
-    (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5)
+    (h_rn : rn ≠ 31#5)
     (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
     (h_fetch : fetch_inst addr s = some (encodeAndLowBits64 rd rn k)) :
     stepi s =
@@ -1744,6 +1744,17 @@ theorem stepi_encodeAndLowBits64 (s : ArmState) (addr : BitVec 64)
   have hk_nat : (BitVec.ofNat 6 (k - 1)).toNat + 1 = k := by
     simp only [BitVec.toNat_ofNat]; omega
   rw [hk_nat, rotateRight_zero_64, allOnes_setWidth64_getLsbD k i hi, pow2_sub_one_getLsbD k i (by omega) hi]
+
+/-- A logical immediate may write SP. Masking 511 down to one byte leaves 255. -/
+theorem and_low_bits_sp :
+    let s := set_program (w (.GPR 1#5) 511#64 ArmState.default)
+      [(0#64, encodeAndLowBits64 31#5 1#5 8)]
+    r (.GPR 31#5) (stepi s) = 255#64 := by
+  intro s
+  rw [stepi_encodeAndLowBits64 s 0#64 31#5 1#5 8 (by decide) (by decide) (by decide)
+    (by unfold s r w; rfl) (by unfold s r w; rfl) (by unfold s fetch_inst w; rfl),
+    r_of_w_same, show r (.GPR 1#5) s = 511#64 by unfold s r w; rfl]
+  decide
 
 private theorem exec_ubfm_64_some (immr imms : BitVec 6) (rn rd : BitVec 5) (s : ArmState)
     (wmask tmask : BitVec 64)
@@ -2032,12 +2043,12 @@ theorem stepi_encodeLsrImm64_eq_udiv_pow2 (s : ArmState) (addr : BitVec 64)
 /-- Direct `LNSym.stepi` certification: 1-instruction `AND Xd, Xn, #(2^k - 1)` computes exact `Xn % 2^k`. -/
 theorem stepi_encodeAndLowBits64_eq_umod_pow2 (s : ArmState) (addr : BitVec 64)
     (rd rn : BitVec 5) (k : Nat) (hk1 : 1 ≤ k) (hk2 : k ≤ 63)
-    (h_rd : rd ≠ 31#5) (h_rn : rn ≠ 31#5)
+    (h_rn : rn ≠ 31#5)
     (h_err : r .ERR s = .None) (h_pc : r .PC s = addr)
     (h_fetch : fetch_inst addr s = some (encodeAndLowBits64 rd rn k)) :
     stepi s =
       w (.GPR rd) (r (.GPR rn) s % (1#64 <<< k)) (w .PC (addr + 4#64) s) := by
-  rw [stepi_encodeAndLowBits64 s addr rd rn k hk1 hk2 h_rd h_rn h_err h_pc h_fetch,
+  rw [stepi_encodeAndLowBits64 s addr rd rn k hk1 hk2 h_rn h_err h_pc h_fetch,
       umod_pow2_eq_and _ k (by omega)]
   have hmask : (1#64 <<< k) - 1#64 = BitVec.ofNat 64 (2 ^ k - 1) := by
     apply BitVec.eq_of_toNat_eq

@@ -33,7 +33,7 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {H : HostCallCon
   {base : BitVec 64} {img : ByteArray} {T : UInt32 → Nat} {n : Nat} {P : Par} {G G' : Regs} {pc : Nat} {md rf cu rd : BitVec 64} {k : Nat}
 
 /-- **Into the stepper.** `x13` is the offset in the pool, `x14` the slot, `x15` the mode, `x17` the refund. -/
-theorem start_run {k0 off : Nat} (C : LAt base img T n k0 (startL (lid n) P)) (hk : T (lid n 0) = k0 + len (startL (lid n) P)) (g0 : Ground env sp fb) (hdict : P.dict < 2 ^ 64)
+theorem start_run {k0 off : Nat} (C : LAt base img T n k0 (startL (lid n) P)) (hk : T (lid n 0) = k0 + len (startL (lid n) P)) (g0 : Ground env sp fb)
     (h : On base img k0 ⟨G, noF, s.mem⟩ s) (hx : G 0#5 = env.ctx) (hs : G 31#5 = sp) (hl : G 30#5 = lr) (hR : RegsG R G) (hm : HostMem ver env HL m fb.toNat s)
     (h13 : G 13#5 = BitVec.ofNat 64 off) (h14 : G 14#5 = BitVec.ofNat 64 pc) (h15 : G 15#5 = md) (h17 : G 17#5 = rf) (h12 : G 12#5 = cu) (h29 : G 29#5 = fb) (h19 : G 19#5 = dep) :
     Go s (fun t => if md = 2#64 then ∃ rd, AtWordLabel ver env sp fb lr dep s.mem base img HL m R pc md rf cu rd (4 * T P.pool + off) (T (lid n 25)) t

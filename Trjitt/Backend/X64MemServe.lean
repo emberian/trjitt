@@ -574,7 +574,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
         show s0.cpu.gpr.r15 + (Int32.ofInt refund).toBitVec.signExtend 64 = _
         exact h.paid hrefund
       rsp := g4 rsp (by decide) }
-    have E := probeEntry_of_arrival hwf hroom himg hkR h hHL hgm hsp A
+    have E := probeEntry_of_arrival hwf hroom himg hkR h hgm hsp A
     have hE4 := h4.env z
     have LP := FR.lazyPlaced (s0 := s4) himg hwf.codeReach hE4.loaded
     have hi0 : X64HostInv arch.profile.feat (a.site vmE bias ret thunk) st.vm.mem st.vm.frames
@@ -583,7 +583,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     unfold StackRoom at hroom'
     have hm_dep : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth
     have h240 : 240 ≤ q + 16 := by
-      obtain ⟨P, hsp', hp1', hp2', -⟩ := h.sp hwf hroom
+      obtain ⟨P, hsp', hp1', hp2', -⟩ := h.sp hroom
       have := congrArg BitVec.toNat (hsp'.symm.trans hsp)
       rw [addr_add_toNat _ _ (by omega), addr_add_toNat _ _ (by omega)] at this
       omega
@@ -724,7 +724,7 @@ theorem site_words {HL : HostLayout} {kS : Nat} {n : Int} {s0 : State} (hwf : Ab
       Held a s0.proc.mm.mem (callerHeader (q + 24) a.ctx (BitVec.ofNat 64 st.vm.frames.size) (st.vm.getReg 10).toBitVec a.frameBase ++
         [.w64 (.ctx 0xB0) (load64 s0.proc.mm.mem (a.ctx.add 0xB0)), .w64 (.ctx 0x108) (load64 s0.proc.mm.mem (a.ctx.add 0x108)),
          .w64 (.ctx 0xC0) (load64 s0.proc.mm.mem (a.ctx.add 0xC0))]) := by
-  obtain ⟨P, hsp, hp1, hp2, hH⟩ := h.sp hwf hroom
+  obtain ⟨P, hsp, hp1, hp2, hH⟩ := h.sp hroom
   have hroom' := hroom
   unfold StackRoom at hroom'
   have hm : 112 * st.vm.frames.size ≤ 112 * cfg.maxCallDepth := Nat.mul_le_mul_left _ h.depth

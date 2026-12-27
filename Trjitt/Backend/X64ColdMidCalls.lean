@@ -361,7 +361,7 @@ theorem live_jmp (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ 
     (hc : CodeBuf.SliceAt img k ((jmpRel32 (rel32Disp (k + 5) tgt)).map byteToU8)) :
     ExecReach arch.profile s (fun t => Live arch.profile a img ver cfg vmE bias ret thunk tgt st m t ∧ t.cpu.gpr = s.cpu.gpr) := by
   have hB := h.between hwf
-  obtain ⟨p, hsp, hp1, -, -⟩ := hB.sp hwf hroom
+  obtain ⟨p, hsp, hp1, -, -⟩ := hB.sp hroom
   have z : RunIn arch.profile a img 0 s := ⟨hwf, hB.env himg, by omega⟩
   have h0 := CS.start (lo := 0) (c := false) (F := []) z hB.rip (fun _ hf => nomatch hf)
   exact ExecReach.of_steps ((h0.jmp z _ ht hc).mono fun t ht =>

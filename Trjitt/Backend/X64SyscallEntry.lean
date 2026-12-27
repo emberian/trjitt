@@ -100,7 +100,7 @@ theorem sysEntry_of_in {q kR kH : Nat} {refund : Int} {s0 s : State} {hash : UIn
     {pcv : BitVec 64} {HL : HostLayout} {k : Nat} {g' : Gprs}
     (hwf : AbiWf a) (himg : img.size ≤ a.codeLen)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk k st (refund + 1) s0)
-    (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth)
+    (hP : q + 24 + 264 ≤ a.stackDepth)
     (hal : (a.stackBase.toNat + (q + 24)) % 16 = 0)
     (hrefund : refund.natAbs < 2 ^ 31)
     (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)

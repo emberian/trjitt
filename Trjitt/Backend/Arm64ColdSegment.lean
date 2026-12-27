@@ -98,7 +98,7 @@ theorem chain_run (X : Setting ir plan H base fb) {owed : Bool} {st : PackedIrSt
   have hok := takes_run hro0 t.pool 0 (e - a + 1) (by omega)
   obtain ⟨toks, hro, iss⟩ := run_of_success (e - a + 1) t.pool a 0 hok
   have hsum := run_sum _ (Nat.le_refl _) hro whole
-  have hcold : ∀ k ∈ toks, ColdTok ir.version k := run_toks hW.toPackedIrWf hW.operands hro fun q h1 h2 => (whole q h1 h2).known
+  have hcold : ∀ k ∈ toks, ColdTok ir.version k := run_toks hW.operands hro fun q h1 h2 => (whole q h1 h2).known
   -- what is written
   have y1 : CodeBufExtends (emitArm64CompactDeoptStub t.buf t.count (fid plan (entryId owed))) (fin ir plan).1 := In.code
   have ps : CodeBuf.IsPrefix (pushTableU32LE (pushTableU32LE (pushTableU32LE t.table t.pool.refs.size.toUInt32) a.toUInt32) (UInt32.ofNat M)) (runTable ir plan owed) := by
@@ -181,7 +181,7 @@ theorem chain_run (X : Setting ir plan H base fb) {owed : Bool} {st : PackedIrSt
   have b1 : env.code.base.toNat ≤ (base + BitVec.ofNat 64 (bt.bytes.size + t.table.size)).toNat := by rw [hA', hcode]; dsimp only; omega
   have b2 : (base + BitVec.ofNat 64 (bt.bytes.size + t.table.size)).toNat + 12 ≤ env.code.base.toNat + env.code.len := by rw [hA', hcode]; dsimp only; omega
   generalize base + BitVec.ofNat 64 (bt.bytes.size + t.table.size) = A at *
-  obtain ⟨HL, E, K, enter⟩ := stub_enter X hS owed L Ok.wf Ok.word y1 we ze xe hA (by omega) (by omega) hM hoff t1 t2 t3 b1 b2 (by omega)
+  obtain ⟨HL, E, K, enter⟩ := stub_enter X hS owed L Ok.wf Ok.word y1 we ze xe hA (by omega) hM hoff t1 t2 t3 b1 b2
   have g1 := K.ground
   have hret : stubRet (chainWord t) t.count + 1 = chainWord (chainRun ir (fid plan (entryId owed)) t a e M) := by
     have hw := Ok.word
@@ -193,7 +193,7 @@ theorem chain_run (X : Setting ir plan H base fb) {owed : Bool} {st : PackedIrSt
     simp only [len_append, ws_len, len, Arm64Cold.L.len, List.length_cons, List.length_nil]
     omega
   have hsz' := L.size
-  have ov := over_of_run sys hW.toPackedIrWf hW.operands hW.noGaps _ (Nat.le_refl _) hro whole (s := st) (t := st) ⟨rfl, L.cold, L.cold⟩ hpc (by omega) Gu.valid Gu.cacheless
+  have ov := over_of_run sys hW.operands hW.noGaps _ (Nat.le_refl _) hro whole (s := st) (t := st) ⟨rfl, L.cold, L.cold⟩ hpc (by omega) Gu.valid Gu.cacheless
   -- the guest's own steps, and the way back
   have back : ∀ {s1 : PackedIrState} {HL' : HostLayout} {rf mc rd : BitVec 64} {u : ArmState}, runToks ir sys toks st = .cont s1 → HL'.flatPtr = HL.flatPtr →
       mc = s1.vm.cu.toBitVec - BitVec.ofNat 64 (if owed then N - blockCuSum ir a e else 0) →

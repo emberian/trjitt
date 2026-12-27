@@ -133,7 +133,7 @@ theorem words_halt {p : PackedIrProg} (sys : SyscallHandler) : ∀ {toks : List 
           cases h; omega
 
 /-- **The words of a slice are the slice.** -/
-theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf ir) (hop : OperandWf ir)
+theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hop : OperandWf ir)
     (hgap : ir.cfg.enableStackFrameGaps = false) {last : Nat} : ∀ (n : Nat) {pc : Nat} {toks : List Token}, toks.length ≤ n → RunOver ir last pc toks →
     (∀ q, pc ≤ q → q < last → Whole ir last q) → ∀ {s t : PackedIrState}, SameVm s t → t.vm.pc = pc → 11 ≤ t.vm.regs.size →
     PackedIrStateValid t → Cacheless ir t → Over ir sys last toks.length t (runToks ir sys toks s) := by
@@ -215,6 +215,52 @@ theorem over_of_run {ir : PackedIrProg} (sys : SyscallHandler) (hw : PackedIrWf 
         | contSpan => exact fun h => h.elim
         | haltSpan => exact fun h => h.elim
 
+/-- One unit buys the entire one-word slice. Its replay advances the guest PC
+    and consumes that unit without needing a whole-program layout proof. -/
+theorem replay_one_word :
+    let p := { (default : PackedIrProg) with
+      cfg := { enableStackFrameGaps := false }
+      numSlots := 1
+      slots := ⟨Array.replicate 16 0⟩ }
+    let ir := p.setSlot 0 (.nop 1)
+    let vm : VmState := { regs := Array.replicate 11 0, pc := 0, cu := 1, frames := #[], mem := default }
+    let st : PackedIrState := { vm := vm }
+    ColdTok ir.version nopTok ∧ ∃ t, PPath ir defaultSyscallHandler 1 st t ∧
+      Within ir defaultSyscallHandler 1 st t ∧ t.vm.pc = 1 ∧ t.vm.cu = 0 := by
+  intro p ir vm st
+  have op : ir.getSlot 0 = .nop 1 := by decide +kernel
+  have hop : OperandWf ir := by
+    intro pc h
+    have : pc < 1 := h
+    have : pc = 0 := by omega
+    subst pc
+    rw [op]
+    decide +kernel
+  have word : decodeColdIrSlot ir 0 false = .ok (1, some nopTok) := by
+    unfold decodeColdIrSlot
+    rw [ite_eq_right (by decide +kernel), op]
+    first | rfl | (dsimp only; rfl) | decide +kernel
+  have run : RunOver ir 1 0 [nopTok] := .next (stride := 1) (by decide) (by decide) word .stop
+  have whole : ∀ q, 0 ≤ q → q < 1 → Whole ir 1 q := by
+    intro q _ hq
+    have : q = 0 := by omega
+    subst q
+    exact .inl (by rw [op]; decide +kernel)
+  have over := over_of_run defaultSyscallHandler hop rfl 1 (Nat.le_refl _) run whole
+    (s := st) (t := st) ⟨rfl, rfl, rfl⟩ rfl (by decide) (packedIrStateValid_init _)
+    (fun _ => ⟨rfl, rfl⟩)
+  have done : (match runToks ir defaultSyscallHandler [nopTok] st with
+      | .cont s => decide (s.vm.pc = 1) && decide (s.vm.cu = 0)
+      | _ => false) = true := by decide +kernel
+  generalize runToks ir defaultSyscallHandler [nopTok] st = out at over done
+  cases out with
+  | cont s =>
+    rw [Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at done
+    obtain ⟨t, path, within, eq, -⟩ := over
+    exact ⟨run_toks hop run (fun q a b => (whole q a b).known) _ List.mem_cons_self,
+      t, path, within, by rw [← eq]; exact done.1, by rw [← eq]; exact done.2⟩
+  | _ => cases done
+
 section Runs
 variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {sys : SyscallHandler}
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys} {l1 l2 : List ColdDeoptTask} {d : ColdDeoptTask} {vmE : VmState}
@@ -246,7 +292,7 @@ def SliceEnd (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan)
 
 /-- **The cold replay of a slice, in the program's own steps.** -/
 theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.cfg = ir.cfg) (hgap : ir.cfg.enableStackFrameGaps = false)
-    (hir : PackedIrWf ir) (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
+    (hop : OperandWf ir) (hsw : StartsWf ir (drvInp plan)) (hwf : AbiWf a) (himg : (compileX64 ir plan).code.size ≤ a.codeLen)
     (hl : (sHot ir (drvInp plan)).coldDeopts.toList = l1 ++ d :: l2) {F : Nat} (R : Replays ir plan F d)
     (hu : ∀ q, d.startPc.toNat ≤ q → q < d.endPc.toNat → Whole ir d.endPc.toNat q) {t : PackedIrState} {s : State}
     (hpc : t.vm.pc = d.startPc.toNat) (hcold : t.coldMidBlock = false) (hv : PackedIrStateValid t) (hca : Cacheless ir t)
@@ -255,8 +301,8 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) t (owed d + β) s) :
     X64Arch.OReach arch H s (SliceEnd arch a ir plan sys vmE ret thunk d β t) := by
   have hov := fun toks (hr : RunOver ir d.endPc.toNat d.startPc.toNat toks) =>
-    over_of_run sys hir hop hgap _ (Nat.le_refl _) hr hu (s := t) ⟨rfl, hcold, hcold⟩ hpc hL.1.1.2.1 hv hca
-  obtain ⟨toks, hrun, htoks, hr⟩ := slice_replay h hS hcfg hgap hir hop hsw hwf himg hl R hpc hcold
+    over_of_run sys hop hgap _ (Nat.le_refl _) hr hu (s := t) ⟨rfl, hcold, hcold⟩ hpc hL.1.1.2.1 hv hca
+  obtain ⟨toks, hrun, htoks, hr⟩ := slice_replay h hS hcfg hgap hop hsw hwf himg hl R hpc
       (fun toks h1 => by rw [run_sum _ (Nat.le_refl _) h1 hu]; exact hfund) ⟨fun toks h1 => by rw [run_sum _ (Nat.le_refl _) h1 hu]; exact hrng.1, hrng.2⟩ (fun hf toks st1 h1 h2 => by
     have o := hov toks h1
     rw [h2] at o

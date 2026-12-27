@@ -116,7 +116,7 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     have := hwf.stackAligned
     omega
   have henv := h.env himg
-  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hsp hp1 hal hrefund hgm hsv htr hT h1 gC1 gC2
+  obtain ⟨hent, hat⟩ := sysEntry_of_in hwf himg h hp1 hal hrefund hgm hsv htr hT h1 gC1 gC2
   obtain ⟨t, g', hcall⟩ := H.returns (s := s1) (g := .of (syscallVm st))
     (Or.inr ⟨HL, syscallVm st, hash, hent, rfl⟩)
   refine X64Arch.OReachSide.trans (X64Arch.OReachSide.call hat hcall) ?_
@@ -275,7 +275,7 @@ theorem syscall_host {H : HostCallContract ver arch.profile (oracleEnv a) sys}
     replace h4 := (ite_eq_right (show ¬ (oracleEnv a).exitCode t.proc.mm.mem = 0#32 from hec)).mp h4
     have hf := far h4
     have hent4 := epilogueEntry_of_farSide (ec := ec) (w := (oracleEnv a).exitCode t.proc.mm.mem) hwf
-      hroom himg h hsp hp1 hf (keep0 hf) (hkeeps.halt (vm := syscallVm st) hwfR hs) (fun i => by
+      h hsp hp1 hf (keep0 hf) (hkeeps.halt (vm := syscallVm st) hwfR hs) (fun i => by
         rw [h4.gpr]
         exact resumeGprs_regs (v := fun i => (vm'.getReg i.toUInt8).toBitVec) (fun _ _ => rfl) i)
       (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl) (by rw [h4.gpr]; rfl) hec hcode

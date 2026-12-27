@@ -1226,8 +1226,24 @@ def callIntoConstant : ByteArray :=
      0x95, 0, 0, 0, 0, 0, 0, 0]⟩
 
 set_option maxRecDepth 100000 in
+/-- Only the fast scan declines here. The fallback diagnostic is proved separately below. -/
 theorem callIntoConstant_refused : (scan? .v3 callIntoConstant 0).isNone = true := by decide +kernel
 
+set_option maxRecDepth 100000 in
+/-- The lazy verifier itself rejects this four-slot v3 program. The immediate call
+    at slot 2 targets slot 1, the high word of the constant at slot 0. -/
+theorem callIntoConstant_error :
+    verify .v3 (.forVersion .v3) callIntoConstant 0 = .error (.jumpIntoLddwMiddle 2 1) := by
+  have diagnostic (r : Except VerifyError PackedIrProg) :
+      (match r with | .error e => some e | .ok _ => none) = some (.jumpIntoLddwMiddle 2 1) →
+      r = .error (.jumpIntoLddwMiddle 2 1) := by
+    cases r with
+    | error e => exact fun h => congrArg Except.error (Option.some.inj h)
+    | ok _ => intro h; cases h
+  exact diagnostic _ (by decide +kernel)
+
+#trjitt_verify_axioms callIntoConstant_refused
+#trjitt_verify_axioms callIntoConstant_error
 #trjitt_verify_axioms scan_succ
 #trjitt_verify_axioms readRawWord_scan
 #trjitt_verify_axioms stepW_sound

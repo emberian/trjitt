@@ -8,9 +8,9 @@ import Trjitt.Decompile.KindUndo
 # What synthesized code is worth to the runtime
 
 `kept_kind_sound`: run the code that `keepKind` gives in place of the program, with the runtime's built-in system calls, and with calls into other programs as the host
-makes them. If it ends with `r0 = 1`, the program would have ended well with the same result, units, return data and accounts. If it ends in any other way, `undoProg` puts
-every account back. Where the program calls others the code keeps no journal (`Lay.free`): then the host puts the accounts back from a copy that it made before. This holds
-for all code of the type `KeptKind`: there is nothing to check when it is made or used.
+makes them. If it halts with `.ok` and `r0 = 1`, the program ends well with the same result, units, return data and accounts.
+For a non-free layout the host can start `undoProg` from any `UndoStarts` state for the exit memory and recover the accounts.
+For a free layout the host must arrange its own restoration, for example from a saved copy. The theorem does not verify that step.
 -/
 
 namespace Trjitt.Decompile.Kind

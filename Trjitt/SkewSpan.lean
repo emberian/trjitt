@@ -25,7 +25,7 @@ runs between two states are types, laws are equations.
   `F` alone covers only a prefix or hot subset of the program.
 * `parallelComp`, `parallelSkew`, `selectiveObserve`, `FramedTurn`: parallel and framed skew stacking where components advance
   out-of-phase (opposite layers allowed to lead on different components) and selective per-component `Observe` barriers flush
-  chosen footprints without stopping sibling in-flight components.
+  chosen footprints while unselected components take the identity transition.
 * `KindHandoverStitch`: concrete proved `stitchSkew` instance joining `KindHandover` (`HGraph` partial trace graphs with `.handover`
   cut-points) to `SlotSpecialize.resumeBase` (`PackedIrProg` resumption), instantiated on `DefiWitness.defiSwapProg`.
 * `Residual`, `simulate_after_silent_slack`: a promise to go somewhere can be kept against a later request only if the two have
@@ -1068,9 +1068,9 @@ inductive ComponentFlushed {A₀ C₀ : Comp} (I : Skew A₀ C₀) (S : Test C�
   | idle :
       ComponentFlushed I S r f false z (C₀.stay z)
 
-/-- **Selective per-component `Observe` barrier flush (`selectiveObserve`).**
-Flushes ONLY the selected components (`sel i = true`) to observation points, while every unselected sibling component
-(`sel i = false`) performs the identity transition `(C i).stay (z i)` without pausing or synchronizing. -/
+/-- Selected components reach observation points. Each unselected
+component takes `(C i).stay (z i)`. This identity transition carries no
+scheduling, elapsed-time or concurrent-progress guarantee. -/
 theorem selectiveObserve {I : ∀ i, Skew (A i) (C i)} {S : ∀ i, Test (C i)}
     (sel : ι → Bool)
     (hObs : ∀ i, sel i = true → (I i).Observes (S i))

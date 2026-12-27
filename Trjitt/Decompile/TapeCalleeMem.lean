@@ -94,7 +94,8 @@ structure Mems (X : Site) (iv : Array UInt64) (S0 : Mem) (own : List (Nat × Mem
 section
 variable {X : Site} {iv : Array UInt64} {S0 S : Mem} {own : List (Nat × MemWidth × AV)} {outs : List Nat} {r : RSt}
 
-/-- What `Site.ok` says, taken apart. -/
+/-- Layout and version consequences of `Site.ok`. The additional
+`X.c.derive = none` check belongs to `Site.ok` itself. -/
 structure Placed (X : Site) : Prop where
   ver   : X.P.p.version ≠ .v2
   qver  : X.Q.version = .v0

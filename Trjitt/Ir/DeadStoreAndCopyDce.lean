@@ -756,8 +756,9 @@ theorem solve_of_seed {g : CsrPreds} {hCap : g.numNodes < 2 ^ 32} {req : LVarU16
 @[inline] def deadAt (p : PackedIrProg) (live : ByteArray) (q : Nat) : Bool :=
   (pureDefDst (p.getSlot q)).toNat < 10 && (getSlotLive live p.numSlots (q + 1) &&& regBit (pureDefDst (p.getSlot q))) == 0
 
-/-- **The two facts the pass rests on**: what is live behind a dead definition is live in front of it, and at every other slot the ordinary
-    equation holds. -/
+/-- The live mask includes the successor mask at a dead definition and
+    includes the ordinary transfer requirements at every other slot.
+    Both inclusions allow extra live bits. -/
 theorem strongLive_sound (p : PackedIrProg) (fl : ProgFlags) (g : CsrPreds) (hg : g = dependencies p) (hn : p.numSlots < 2 ^ 31) :
     let lv := strongLive p fl g hg hn
     (fl.hasIntCalls = false → lv.1 = exitUseMask) ∧ (fl.hasIntCalls = true → lv.1 = 0x003F) ∧

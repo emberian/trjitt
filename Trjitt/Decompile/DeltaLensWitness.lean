@@ -184,9 +184,10 @@ theorem witness_mint_supply_off36_and_disjoint_lens_commute :
       (two (cmp (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)) (cmp (by decide) (by decide +kernel) (by decide +kernel) (by decide))) (by decide +kernel)
       (fun s _ => rfl) (by decide +kernel)
 
-/-- A repeated supply word is legal and appears twice on the wire.
-    The word immediately after it fits, one byte earlier overlaps.
-    A plain write touching the last byte is a conflict too. -/
+/-- This hand-built footprint lists the supply word twice. Both entries
+    survive in the in-memory room list. The tape extractor builds its moves
+    from a set, and this example does not exercise serialization.
+    The adjacent word fits. A one-byte overlap fails, even for a plain store. -/
 theorem move_boundaries :
     let f : Footprint := ⟨[], [], [52, supplyAt, supplyAt], [], []⟩
     let check := validFootprintFast 1 (fun _ => 82)

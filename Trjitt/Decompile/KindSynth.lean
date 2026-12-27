@@ -33,8 +33,8 @@ structure Synth (P : VerifiedProgram) (L : Lims) (S : CallSpec) where
   why : Array String
   layOk : lay.wf L = true
   flat : code.cfg.enableStackFrameGaps = false
-  /-- **What it is worth.** On the memory that the program would start on: however a run of the code ends, its journal takes the accounts back (`undo_sound`). And if it
-  ends with `r0 = 1`, the program ends well from the same start, with the value, the units, the return data and the accounts that the code leaves. -/
+  /-- Every halt supplies `Undoable`. With a non-free layout this supports `undo_sound` from a suitable undo entry.
+  A free layout leaves restoration to the host. Only `.ok` with `r0 = 1` gives a matching successful guest run and `SameEnd`. -/
   sound : ∀ {sys : SyscallHandler}, Obeys sys S → ∀ {p q z : VmState} {n : Nat} {c : ExitCode}, BeginsAt P L p → 0 ≤ p.cu.toInt → CodeBegins code L lay p q → (n + 1) * nodeFuel < 2 ^ 62 →
     runFuel code (metered (veiled sys S.wide lay) lay.units) n q = .halt c z →
     Undoable L lay p.mem z.mem ∧ (c = .ok → z.getReg 0 = 1 → ∃ k y, (∀ e, runFuel P sys (k + e) p = .halt .ok y) ∧ SameEnd lay y z)

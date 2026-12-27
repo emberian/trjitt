@@ -1689,9 +1689,11 @@ theorem CRel.run (hC : CallOk C S iv sm f0) {sys : SyscallHandler} : ∀ (fuel k
       rw [show k' - k + n = (k' - (k + 1) + n) + 1 by omega, runFuel, e1]
       exact g1 n
 
-/-- **A re-run callee is the call.** From the machine as it enters the callee, to the machine back in
-the caller: `k` units later, with the re-run's result in `r0`, its outputs in the caller's cells, the
-caller's saved registers back, and every other byte below the callee's frames as it was. -/
+/-- The funded call returns after `k` units with the replay outputs in the
+caller’s cells and the saved registers restored. The result in `r0` agrees
+when `C.quiet = false`. For a quiet call the separate return-register list
+covers only the requested registers among `r1` through `r5`. Outside the
+callee’s stack area and output cells the bytes are unchanged. -/
 theorem callee_sound (hC : CallOk C S iv sm f0) {sys : SyscallHandler} {A : Abs} {r : RSt} {s : VmState} (h : CRel C S iv sm f0 A r s)
     {k : Nat} {t : RSt} (hr : rrun C.F.P C.spec iv replayLimit 0 r = some (k, t)) (hcu : (k : Int) ≤ s.cu.toInt) :
     ∃ s', (∀ n, runFuel C.F.P.p sys (k + n) s = runFuel C.F.P.p sys n s') ∧ s'.cu.toInt = s.cu.toInt - k ∧

@@ -1068,8 +1068,10 @@ theorem hybridSemisym_exec_sound {c : SyscallCfg} {allow : UInt32 → Bool} {M :
       · cases this
     · cases hF
 
-/-- **A miss pays for nothing twice**: the pruned program is entered behind the prefix, in the state the patches give, with the units the prefix
-leaves. -/
+/-- Dispatch on a funded miss enters the pruned program at the resume
+state, with the recorded prefix cost subtracted once. This equation holds even
+for unchecked plans. See `handover_sound` and `hybridSemisym_exec_sound` for
+the checked relation to guest execution. It does not measure host work. -/
 theorem HybridPlan.exec_miss {H : HybridPlan} {Ps : Array Prog} {st : VmState} (h : H.hit Ps st = none) (hcu : (H.pre.cuCost : Int) ≤ st.cu.toInt)
     (P : PackedIrProg) (p : VerifiedProgram) (sys : SyscallHandler) (f : Nat) :
     H.exec P p Ps sys f st = packedSemantics.runFuel (pruneResumeBase P H.pre.resumePc) sys f

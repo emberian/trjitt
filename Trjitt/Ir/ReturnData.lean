@@ -205,8 +205,11 @@ def left (sys : SyscallHandler) (x : UInt32 × VmState) : ByteArray × ByteArray
 def stop (c : Int) (f : UInt32 × VmState → UInt64) (sys : SyscallHandler) : SyscallHandler := fun h vm =>
   if vm.cu.toInt ≤ c then .halt .ok { vm with regs := #[f (h, vm)] } else sys h vm
 
-/-- **A run and the calls it makes**, last call last: they come with ever fewer units, an end that is `Asked` leaves the return data of the last one, and a
-    handler that stops the run is asked the same up to there. -/
+/-- A witness for reasoning about the last syscall. Units decrease along
+    the list. On an `Asked` halt the last event determines the return side,
+    or the initial side remains if the list is empty. `quiet` and `stops`
+    describe probes with a modified handler. No field requires the list
+    to contain every earlier call. -/
 structure Ran (p : PackedIrProg) (sys : SyscallHandler) (n : Nat) (st : PackedIrState) (l : List (UInt32 × VmState)) : Prop where
   less  : ∀ x ∈ l, x.2.cu.toInt < st.vm.cu.toInt
   order : l.Pairwise fun x y => y.2.cu.toInt < x.2.cu.toInt

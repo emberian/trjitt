@@ -350,8 +350,10 @@ theorem compileLcnfToSbpf_sound
 
 #trjitt_verify_axioms Trjitt.Lcnf.compileLcnfToSbpf_sound
 
-/-- `compileLcnfToSbpf_sound_outcome` for a source run that aborts with `errCode` and memory
-    `mem'`: the compiled run exits `.ok` with `r0 = errCode` and memory `mem'`. -/
+/-- On a source abort the compiled run exits `.ok` with `r0 = errCode`.
+    Its memory agrees with `mem'` after `frameMask`. With zero frame words
+    this is full equality. With `k > 0` reserved words the comparison keeps
+    only the first `4096 - 8 * k` stack bytes and all non-stack regions. -/
 theorem compileLcnfToSbpf_abort_sound
     (f : LcnfFun) (sbpfProg : VerifiedProgram)
     (hcomp : compileLcnfToSbpf f = .ok sbpfProg)

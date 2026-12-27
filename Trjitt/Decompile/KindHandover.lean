@@ -1417,8 +1417,10 @@ theorem defiSwap_cold_handover {sys : SyscallHandler} {m m' : GuestMem} {r2 cu b
   simp only [htree, gop, hka, hload, Option.map_some, Option.bind_some, hka', hval_ev, hstore,
     hr2_ev, hk0, hgt, ↓reduceIte, hregs, hcu_ev, hcu]
 
-/-- On any hot-branch call (`r2 = 0`), `hrun` completes the entire swap inside the merged trace
-    graph (`.done`) with `r0 = 0`, exact remaining CU `cu - 6`, and updated pool balance `bal + 1`. -/
+/-- With the indicated load and store, the hot branch (`r2 = 0`) finishes
+    in the graph with `r0 = 0`. The six-unit debit and balance increment
+    are `UInt64` arithmetic. For `cu < 6` the debit wraps. Inferring a funded
+    guest run requires the separate unit and simulation conditions. -/
 theorem defiSwap_hot_done {sys : SyscallHandler} {m m' : GuestMem} {cu bal : UInt64}
     (hload : m.load .b8 0x400000000 = some bal)
     (hstore : m.store .b8 0x400000000 (bal + 1) = some m') :

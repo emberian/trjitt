@@ -153,7 +153,10 @@ def materializeTrail (st : VmState) (a : Trail) (cu : Int64) : VmState :=
         evalRegion I (a.T.ext[idx]!) (a.S.ext.getD idx #[]) (a.t.mem.extRegions[idx]!)
     } }
 
-/-- **Every covered `Trail` uniquely determines the post-prefix `VmState`.** -/
+/-- Given the starting call `st` and a covered trail, reconstruct the
+    post-prefix VM using the caller's source bytes and remaining CU.
+    `On.cu` fixes that balance to `st.cu.toInt - a.k`. The starting state
+    also supplies the unchanged return and fault fields and rodata. -/
 theorem materializeTrail_eq {st : VmState} {s : PackedIrState} {a : Trail}
     (hon : On (srcBytes st.mem) st s a) (hcov : covered a = true) :
     s.vm = materializeTrail st a s.vm.cu := by

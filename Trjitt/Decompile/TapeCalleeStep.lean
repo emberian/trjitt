@@ -18,7 +18,9 @@ def FramesAre (X : Site) (F0 : List CallFrame) : List AFrame → List CallFrame 
       f.r6.Is x.savedR6 y.savedR6 ∧ f.r7.Is x.savedR7 y.savedR7 ∧ f.r8.Is x.savedR8 y.savedR8 ∧ f.r9.Is x.savedR9 y.savedR9) ∧ FramesAre X F0 fs xs ys
   | _, _, _ => False
 
-/-- `k` instructions of the re-run are done; `s0` is the state the copy was entered in. -/
+/-- Simulation invariant at replay index `k` relative to the copy's entry
+state `s0`. The counter accounts for `a.due` and the return instruction.
+Reaching these states by execution is a separate obligation. -/
 structure Runs (X : Site) (iv : Array UInt64) (s0 : VmState) (a : ASt) (k : Nat) (r : RSt) (s : VmState) : Prop where
   sane   : Sane s
   asz    : a.regs.size = 10

@@ -76,7 +76,9 @@ theorem Goes.live {prog : VerifiedProgram} {sys : SyscallHandler} {s : VmState} 
   · exact .inl ⟨_, _, by unfold stepInsn; rw [ite_eq_left h], by decide⟩
   · exact g.mono fun _ h' => ⟨h, h'⟩
 
-/-- The machine moved on, and only register `q` and the stack may be other than they were. -/
+/-- The PC advances by `n` and CU cannot increase. Frames, non-stack
+memory and registers other than `q` agree. This relation leaves return
+data, return program ID and fault fields unconstrained. -/
 structure Moved (q : Reg) (n : Nat) (s t : VmState) : Prop where
   sane : Sane t
   pc : t.pc = s.pc + n

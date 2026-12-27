@@ -191,7 +191,10 @@ end
 
 /-! ## The calls -/
 
-/-- After a derivation: `r0` is 0, the address is at `o`, and for a search the bump at `b`; the rest is as it was. -/
+/-- After derivation the PC, frames, non-stack memory and registers other
+than `r0` agree. `r0` is zero. Stack bytes change only for the address
+and the optional bump. This record gives no CU charge or equality of
+return data, return program ID or fault fields. -/
 structure Derived (s t : VmState) (o b : Nat) (find : Bool) (h : ByteArray) (bump : UInt8) : Prop where
   sane : Sane t
   pc : t.pc = s.pc

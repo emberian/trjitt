@@ -333,10 +333,12 @@ theorem decodeDeltaLensBytes_extractDeltaLensWords_inv {n : Nat} {len : Nat → 
 
 /-! ## End-to-end soundness of decoded C-ABI lenses -/
 
-/-- **Decoded C-ABI lenses are sound for transaction execution.**
-    If `extractDeltaLensWords` serializes a path's lenses and `decodeDeltaLensBytes` recovers `Ls`,
-    and at the turn every account passes `(Ls.getD s default).ok`, then `t.run B` produces `hostTake`
-    using the decoded lenses, with the exact same compute units and error code. -/
+/-- Decoded lenses for a checked path on the early bank and a fitting
+    bank after payment. Each slot needs `Compared` for its dirty mask and
+    rest flag as well as the decoded `ok` check. On success the image and
+    rebased balances must both be nonzero in every slot. The transaction
+    then writes back `hostTake`. On error it keeps the bank after payment.
+    Both cases use the tape's unit count. -/
 theorem decodeAcctLens_ok_hostTake_sound {t : Tx} (h : t.Ok) {m : Member} (hm : t.path = some m)
     {A B B' : Bank} {F : Footprint} {fin : TSt} (hF : footprint m.cert.tape = some F)
     (hr : trun m.Ps m.cert.tape (m.view A) m.cert.tape.ops.toList { vals := m.cert.tape.consts } = some fin)

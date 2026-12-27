@@ -5,7 +5,7 @@ import Trjitt.Ir.ReturnData
 /-!
 # The built-in syscalls and the meter
 
-`solanaBuiltin_pays`: no built-in syscall gives units back, and one that stops the program because the units are gone leaves none.
+`solanaBuiltin_pays` bounds the remaining units on continuation and on an out-of-compute halt.
 -/
 
 namespace Trjitt.SvmSyscalls
@@ -210,8 +210,9 @@ theorem pays_mainnet (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (
         · exact f
   · exact pays_sysvars ..
 
-/-- **The built-in syscalls keep the meter in order**: none gives units back or goes on with fewer than none, and one that stops the program because the units are gone
-    leaves none. -/
+/-- A continuing built-in cannot increase CU and preserves nonnegativity
+    from a nonnegative start. An out-of-compute halt leaves nonpositive CU.
+    `Pays` imposes no CU condition on other halts, including `syscallAbort`. -/
 theorem solanaBuiltin_pays (c : SyscallCfg) (hash : UInt32) (st : VmState) : Pays st (solanaBuiltinSyscallHandler c hash st) := by
   unfold solanaBuiltinSyscallHandler
   dsimp only

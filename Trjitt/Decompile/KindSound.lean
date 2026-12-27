@@ -4,8 +4,10 @@ import Trjitt.Decompile.KindDirect
 /-!
 # What an accepted graph is worth
 
-`certifyKind_sound`: on any memory of the right shape, where an accepted graph gives an answer, the program run from its entry gives
-that answer: the same value, the same units, and the same bytes in every region but the stack and the heap. A miss promises nothing.
+`certifyKind_sound` applies at a valid entry with no handover cut, an obeying syscall handler and nonnegative starting CU.
+The product of graph fuel and certificate fuel must be below `2 ^ 62`, and the answer's unit word must be below `2 ^ 63`.
+A graph answer in this range gives a successful program halt with the same value, units, return data, return program ID
+and bytes outside stack and heap. A miss promises nothing.
 -/
 
 namespace Trjitt.Decompile.Kind

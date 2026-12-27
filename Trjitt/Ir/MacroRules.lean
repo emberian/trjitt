@@ -525,6 +525,44 @@ end Helpers
 
 /-! ## 2. Straight-Line Pure Chain Rules (9 `MacroKind`s) -/
 
+/-- The second instruction rules out most spans before decoding their
+    other instructions or walking the edges into the interior. -/
+private inductive Following
+  | imm64 | reg64 | imm32 | branchImm64 | branchReg64 | branchImm32 | other
+  deriving BEq
+
+private def classifyFollowing : IrOpView → Following
+  | .alu64Imm .. => .imm64
+  | .alu64Reg .. => .reg64
+  | .alu32Imm .. => .imm32
+  | .jcc64Imm .. => .branchImm64
+  | .jcc64Reg .. => .branchReg64
+  | .jcc32Imm .. => .branchImm32
+  | _ => .other
+
+private def following (p : PackedIrProg) (pc : Nat) : Following :=
+  classifyFollowing (p.getSlot (pc + 1))
+
+@[inline] private def followingPacked (p : PackedIrProg) (pc : Nat) : Following :=
+  match IrOpView.byte0 (p.getSlotRaw (pc + 1)).1 with
+  | 1 => .imm64
+  | 2 => .reg64
+  | 3 => .imm32
+  | 11 => .branchImm64
+  | 12 => .branchReg64
+  | 13 => .branchImm32
+  | _ => .other
+
+@[csimp] private theorem following_eq : following = followingPacked := by
+  funext p pc
+  unfold following followingPacked PackedIrProg.getSlot
+  dsimp only
+  unfold IrOpView.decodeSlot
+  generalize IrOpView.byte0 _ = tag
+  split <;> first | rfl | (split <;> first | rfl | contradiction)
+
+#trjitt_verify_axioms following_eq
+
 section StraightLineRules
 
 /-- Rule 2: `rot64Imm` (5-slot out-of-place & 4-slot in-place 64-bit immediate rotate). -/
@@ -532,6 +570,7 @@ def matchRot64Imm (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) :=
   let m5 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 5 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 4 = true)
     let ⟨op0, tmp, src, ⟨h0⟩⟩ ← viewAlu64Reg (p1.getSlot pc)
     let ⟨hMov0⟩ ← guardP (op0 = .mov)
@@ -590,6 +629,7 @@ def matchRot64Imm (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         exact rot64_eval (rf src) s1 s2 (by omega) (by omega) (by omega) (by omega) (by omega) shOp1 shOp2 combOp hSh hCb)
   orElseCert m5 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 3 = true)
     let ⟨op0, tmp, dst, ⟨h0⟩⟩ ← viewAlu64Reg (p1.getSlot pc)
     let ⟨hMov0⟩ ← guardP (op0 = .mov)
@@ -648,6 +688,7 @@ def matchRot32Imm (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) :=
   let m5 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 5 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm32) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 4 = true)
     match h1 : p1.getSlot (pc + 1), h3 : p1.getSlot (pc + 3), h4 : p1.getSlot (pc + 4) with
     | .alu32Imm shOp1 tmp imm1, .alu32Imm shOp2 dst imm2, .alu32Reg combOp dst3 tmp3 =>
@@ -709,6 +750,7 @@ def matchRot32Imm (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _, _ => none
   orElseCert m5 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm32) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 3 = true)
     match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
     | .alu32Imm shOp1 tmp imm1, .alu32Imm shOp2 dst imm2, .alu32Reg combOp dst3 tmp3 =>
@@ -769,6 +811,7 @@ def matchZextShift64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) :=
   let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 2 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov dst src, .alu64Imm .lsh d1 imm1, .alu64Imm .rsh d2 imm2 =>
@@ -797,6 +840,7 @@ def matchZextShift64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _, _ => none
   orElseCert m3 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 1 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1) with
     | .alu64Imm .lsh dst imm1, .alu64Imm .rsh d2 imm2 =>
@@ -827,6 +871,7 @@ def matchSextShift64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) :=
   let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 2 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov dst src, .alu64Imm .lsh d1 imm1, .alu64Imm .arsh d2 imm2 =>
@@ -855,6 +900,7 @@ def matchSextShift64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _, _ => none
   orElseCert m3 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 1 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1) with
     | .alu64Imm .lsh dst imm1, .alu64Imm .arsh d2 imm2 =>
@@ -885,6 +931,7 @@ def matchUbfx64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) :=
   let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 2 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov dst src, .alu64Imm .rsh d1 lsbImm, .alu64Imm .and d2 maskImm =>
@@ -912,6 +959,7 @@ def matchUbfx64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _, _ => none
   orElseCert m3 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 1 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1) with
     | .alu64Imm .rsh dst lsbImm, .alu64Imm .and d2 maskImm =>
@@ -941,6 +989,7 @@ def matchShiftAdd64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) :=
   let m3A : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 2 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov tmp idx, .alu64Imm .lsh tmp2 shImm, .alu64Reg .add dst tmp3 =>
@@ -971,6 +1020,7 @@ def matchShiftAdd64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
   orElseCert m3A fun _ =>
   let m3B : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 2 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov dst idx, .alu64Imm .lsh dst2 shImm, .alu64Reg .add dst3 base =>
@@ -998,6 +1048,7 @@ def matchShiftAdd64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _, _ => none
   orElseCert m3B fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 1 = true)
     match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1) with
     | .alu64Imm .lsh idx shImm, .alu64Reg .add dst idx2 =>
@@ -1028,6 +1079,7 @@ def matchShiftAdd64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
 def matchLeaImm64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+  let ⟨_⟩ ← guardP ((following p1 pc == .imm64) = true)
   let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 1 = true)
   match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1) with
   | .alu64Reg .mov dst src, .alu64Imm .add dst2 imm =>
@@ -1462,6 +1514,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
     match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
     | .alu64Reg .mov dst b, .ja 1, .alu64Reg .mov dst2 a =>
@@ -1505,6 +1558,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
   orElseCert m4 fun _ =>
   let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .branchReg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
     match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov dst a, .alu64Reg .mov dst2 b =>
@@ -1544,6 +1598,7 @@ def matchUMin64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _ => none
   orElseCert m3 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 2 0 = true)
     match h1 : p1.getSlot (pc + 1) with
     | .alu64Reg .mov dst b =>
@@ -1585,6 +1640,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
     match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
     | .alu64Reg .mov dst b, .ja 1, .alu64Reg .mov dst2 a =>
@@ -1628,6 +1684,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
   orElseCert m4 fun _ =>
   let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .branchReg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
     match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2) with
     | .alu64Reg .mov dst a, .alu64Reg .mov dst2 b =>
@@ -1667,6 +1724,7 @@ def matchUMax64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _ => none
   orElseCert m3 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 2 0 = true)
     match h1 : p1.getSlot (pc + 1) with
     | .alu64Reg .mov dst b =>
@@ -1708,6 +1766,7 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .imm64 || following p1 pc == .imm32) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
     let ⟨cond, isImm, lhs, rhsReg, cmpImm, ⟨h0⟩⟩ ← viewJcc64At (p1.getSlot pc) 2
     match h2 : p1.getSlot (pc + 2) with
@@ -1754,6 +1813,7 @@ def matchBoolCset64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _ => none
   orElseCert m4 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .branchImm64 || following p1 pc == .branchReg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
     let ⟨cond, isImm, lhs, rhsReg, cmpImm, ⟨h1⟩⟩ ← viewJcc64At (p1.getSlot (pc + 1)) 1
     let dst ← match p1.getSlot pc with
@@ -1807,6 +1867,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let m4 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 4 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 4 0 = true)
     let ⟨cond, isImm, lhs, cmpRhs, cmpImm, ⟨h0⟩⟩ ← viewJcc64At (p1.getSlot pc) 2
     match h1 : p1.getSlot (pc + 1), h2 : p1.getSlot (pc + 2), h3 : p1.getSlot (pc + 3) with
@@ -1844,6 +1905,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
   orElseCert m4 fun _ =>
   let m3 : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
     let ⟨hEnd⟩ ← guardP (pc + 3 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .branchImm64 || following p1 pc == .branchReg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 3 0 = true)
     let ⟨cond, isImm, lhs, cmpRhs, cmpImm, ⟨h1⟩⟩ ← viewJcc64At (p1.getSlot (pc + 1)) 1
     match h0 : p1.getSlot pc, h2 : p1.getSlot (pc + 2) with
@@ -1896,6 +1958,7 @@ def matchCsel64 (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     | _, _ => none
   orElseCert m3 fun _ => do
     let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+    let ⟨_⟩ ← guardP ((following p1 pc == .reg64) = true)
     let ⟨_⟩ ← guardP (diamondInteriorSafe p1 flow pc 2 0 = true)
     let ⟨cond, isImm, lhs, cmpRhs, cmpImm, ⟨h0⟩⟩ ← viewJcc64At (p1.getSlot pc) 1
     match h1 : p1.getSlot (pc + 1) with
@@ -2063,6 +2126,7 @@ def matchPubkeyEqBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
 def matchFusedCmpBranch (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
     (live : ByteArray) (pc : Nat) : Option (CertifiedSpanRule p1 fl exitMask live pc) := do
   let ⟨hEnd⟩ ← guardP (pc + 2 ≤ p1.numSlots)
+  let ⟨_⟩ ← guardP ((following p1 pc == .branchImm64 || following p1 pc == .branchImm32) = true)
   let ⟨_⟩ ← guardP (noInteriorLeaders p1 pc 1 = true)
   match h0 : p1.getSlot pc, h1 : p1.getSlot (pc + 1) with
   | .alu64Imm aop dst aluImm, .jcc64Imm cond dst2 brOff cmpImm =>

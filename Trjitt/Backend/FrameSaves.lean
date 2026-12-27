@@ -137,6 +137,37 @@ def rawKind (ver : Version) (opc : UInt8) : UInt8 :=
   | 0x85 => if ver.staticSyscalls then 0 else 7
   | _ => 0
 
+/-- Both passes classify the same raw opcodes. Construct each version's
+    table once from the specification, including all the rare cases. -/
+private def kinds (v : Version) : Array UInt8 :=
+  Array.ofFn fun i : Fin 256 => rawKind v i.val.toUInt8
+
+-- Separate constants keep the compiler from combining the four arms
+-- into a call to `kinds v` at every slot.
+private def kindsV0 := kinds .v0
+private def kindsV1 := kinds .v1
+private def kindsV2 := kinds .v2
+private def kindsV3 := kinds .v3
+
+@[inline] private def opcodeKinds (v : Version) : Array UInt8 :=
+  match v with
+  | .v0 => kindsV0
+  | .v1 => kindsV1
+  | .v2 => kindsV2
+  | .v3 => kindsV3
+
+@[inline] private def lookupKind (v : Version) (op : UInt8) : UInt8 :=
+  (opcodeKinds v)[op.toNat]!
+
+@[csimp] private theorem rawKind_eq_lookup : rawKind = lookupKind := by
+  funext v op
+  have same : opcodeKinds v = kinds v := by cases v <;> rfl
+  unfold lookupKind
+  rw [same, kinds, getElem!_pos _ _ (by rw [Array.size_ofFn]; exact op.toNat_lt), Array.getElem_ofFn]
+  simp
+
+#trjitt_verify_axioms rawKind_eq_lookup
+
 @[inline] def rawOpc (w : UInt64) : UInt8 := w.toUInt32.toUInt8
 @[inline] def rawDst (w : UInt64) : UInt8 := (w.toUInt32 >>> 8).toUInt8 &&& 15
 @[inline] def rawSrc (w : UInt64) : UInt8 := ((w.toUInt32 >>> 8).toUInt8 >>> 4) &&& 15
@@ -193,6 +224,61 @@ def checkW (p : PackedIrProg) (codes : ByteArray) (text : Bool) : Nat → UInt8 
           (!text || p.isLeader pc || IrOpView.byte0 lo == 0 || textW p codes pc lo hi c on) then checkW p codes text pc c else false
     else checkW p codes text pc c
 
+/-- Count down in a machine register. The conversion at the use site also
+    bounds all slot offsets, including the offset of the next text word. -/
+private def checkDown (p : PackedIrProg) (codes : ByteArray) (text : Bool)
+    (n : UInt32) (d : UInt8) : Bool :=
+  if n = 0 then true else
+    let i := n - 1
+    let pc := i.toNat
+    let c := codeAt codes pc
+    if 16 * pc + 16 ≤ p.slots.size then
+      let lo := FastByteSlab.baReadU64LE p.slots (16 * pc)
+      let hi := FastByteSlab.baReadU64LE p.slots (16 * pc + 8)
+      let on := d == c || decide (p.numSlots ≤ pc + 1)
+      if decide (touchW lo hi ≤ count c) && nextW pc lo hi on (same p codes c) &&
+          (!text || p.isLeader pc || IrOpView.byte0 lo == 0 || textW p codes pc lo hi c on) then checkDown p codes text i c else false
+    else checkDown p codes text i c
+termination_by n.toNat
+decreasing_by
+  all_goals
+    have hpos : n.toNat ≠ 0 := fun hz => (by assumption : n ≠ 0) (UInt32.toNat_inj.mp hz)
+    have hone : (1 : UInt32) ≤ n := by change 1 ≤ n.toNat; omega
+    rw [UInt32.toNat_sub_of_le _ _ hone]
+    change n.toNat - 1 < n.toNat
+    omega
+
+private theorem checkDown_eq (p : PackedIrProg) (codes : ByteArray) (text : Bool)
+    (n : Nat) (hn : n < 2^32) (d : UInt8) :
+    checkDown p codes text n.toUInt32 d = checkW p codes text n d := by
+  induction n generalizing d with
+  | zero => rw [checkDown, checkW]; rfl
+  | succ n ih =>
+    have val : n.toUInt32.toNat = n := Nat.mod_eq_of_lt (by omega : n < 2^32)
+    have succ : (n + 1).toUInt32.toNat = n + 1 := Nat.mod_eq_of_lt hn
+    have nz : (n + 1).toUInt32 ≠ 0 := by
+      intro h
+      rw [h] at succ
+      exact Nat.succ_ne_zero n succ.symm
+    have sub : (n + 1).toUInt32 - 1 = n.toUInt32 := by
+      apply UInt32.toNat_inj.mp
+      rw [UInt32.toNat_sub_of_le _ _ (by change 1 ≤ (n+1).toUInt32.toNat; omega), succ, val]
+      rfl
+    rw [checkDown, checkW]
+    simp only [nz, ↓reduceIte, sub, val, ih (by omega)]
+
+private def checkFast (p : PackedIrProg) (codes : ByteArray) (text : Bool) (n : Nat) (d : UInt8) : Bool :=
+  if n < 2^32 then checkDown p codes text n.toUInt32 d else checkW p codes text n d
+
+@[csimp] private theorem checkW_eq_fast : checkW = checkFast := by
+  funext p codes text n d
+  unfold checkFast
+  split
+  · exact (checkDown_eq p codes text n (by assumption) d).symm
+  · rfl
+
+#trjitt_verify_axioms checkW_eq_fast
+
 /-! ## 4. A proposal -/
 
 /-- The piece of slot `i`: a table of 32-bit words, or each slot costs a push and each lookup a reference count. -/
@@ -217,30 +303,49 @@ structure Pieces where
   branches : Array Nat
   texts    : Array Nat
 
+/-- Advance a single piece. Keep the four arrays as separate arguments
+    across the tail call, including on the path that closes a piece. -/
+@[macro_inline] private def cutStep (p : PackedIrProg) (callx : Bool) (pc : Nat)
+    (piece : ByteArray) (writes brs texts : Array Nat) (w : Nat)
+    (nextPiece : ByteArray → Array Nat → Array Nat → Array Nat → Nat → Bool → Pieces) : Pieces :=
+  let piece := FastByteSlab.baWriteU32LE piece (4 * pc) writes.size.toUInt32
+  if 16 * pc + 16 ≤ p.slots.size then
+    let lo := FastByteSlab.baReadU64LE p.slots (16 * pc)
+    let t := touchW lo (FastByteSlab.baReadU64LE p.slots (16 * pc + 8))
+    let w := if w < t then t else w
+    let tag := IrOpView.byte0 lo
+    let brs := if 10 ≤ tag && (tag < 15 || 28 ≤ tag) then brs.push pc else brs
+    if callx && tag != 0 && !p.isLeader pc && pc * 8 + 8 ≤ p.rawText.size then
+      let raw := FastByteSlab.baReadU64LE p.rawText (pc * 8)
+      let kind := rawKind p.version (rawOpc raw)
+      let texts := if apart kind raw lo then texts.push pc else texts
+      let t := if kind == 1 || kind == 6 then rank (rawDst raw) else if kind == 7 && rawSrc raw != 1 then 4 else 0
+      let w := if w < t then t else w
+      if tag == 10 || tag == 18 then nextPiece piece (writes.push w) brs texts 0 false
+      else nextPiece piece writes brs texts w true
+    else
+      if tag == 10 || tag == 18 then nextPiece piece (writes.push w) brs texts 0 false
+      else nextPiece piece writes brs texts w true
+  else nextPiece piece writes brs texts w true
+
 /-- Cut the slots from `pc` on behind every operation that control does not run past. `w` is what the last piece writes so far, when it has
     slots (`last`). The text counts when there is a `callx`. -/
 def cut (p : PackedIrProg) (callx : Bool) : Nat → Nat → ByteArray → Array Nat → Array Nat → Array Nat → Nat → Bool → Pieces
   | 0, _, piece, writes, brs, texts, w, last => ⟨piece, if last then writes.push w else writes, brs, texts⟩
   | n + 1, pc, piece, writes, brs, texts, w, _ =>
-    let piece := FastByteSlab.baWriteU32LE piece (4 * pc) writes.size.toUInt32
-    if 16 * pc + 16 ≤ p.slots.size then
-      let lo := FastByteSlab.baReadU64LE p.slots (16 * pc)
-      let t := touchW lo (FastByteSlab.baReadU64LE p.slots (16 * pc + 8))
-      let w := if w < t then t else w
-      let tag := IrOpView.byte0 lo
-      let brs := if 10 ≤ tag && (tag < 15 || 28 ≤ tag) then brs.push pc else brs
-      if callx && tag != 0 && !p.isLeader pc && pc * 8 + 8 ≤ p.rawText.size then
-        let raw := FastByteSlab.baReadU64LE p.rawText (pc * 8)
-        let kind := rawKind p.version (rawOpc raw)
-        let texts := if apart kind raw lo then texts.push pc else texts
-        let t := if kind == 1 || kind == 6 then rank (rawDst raw) else if kind == 7 && rawSrc raw != 1 then 4 else 0
-        let w := if w < t then t else w
-        if tag == 10 || tag == 18 then cut p callx n (pc + 1) piece (writes.push w) brs texts 0 false
-        else cut p callx n (pc + 1) piece writes brs texts w true
-      else
-        if tag == 10 || tag == 18 then cut p callx n (pc + 1) piece (writes.push w) brs texts 0 false
-        else cut p callx n (pc + 1) piece writes brs texts w true
-    else cut p callx n (pc + 1) piece writes brs texts w true
+    cutStep p callx pc piece writes brs texts w (cut p callx n (pc + 1))
+
+private def cutTo (p : PackedIrProg) (callx : Bool) (stop pc : UInt32)
+    (piece : ByteArray) (writes brs texts : Array Nat) (w : Nat) (last : Bool) : Pieces :=
+  if pc < stop then
+    cutStep p callx pc.toNat piece writes brs texts w (cutTo p callx stop (pc + 1))
+  else ⟨piece, if last then writes.push w else writes, brs, texts⟩
+termination_by stop.toNat - pc.toNat
+decreasing_by
+  have lt := UInt32.lt_iff_toNat_lt.mp (by assumption : pc < stop)
+  have lim := stop.toNat_lt
+  rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 by rfl, Nat.mod_eq_of_lt (by omega)]
+  omega
 
 /-- Connect piece `k` with that of slot `i`. -/
 @[inline] def meet (n : Nat) (piece : ByteArray) (k : Nat) (up : Array Nat) (i : Nat) : Array Nat :=
@@ -305,18 +410,37 @@ def paint (piece : ByteArray) (up writes : Array Nat) : Nat → Nat → Nat → 
     let c := if j == k then c else writes[up[j]!]!.toUInt8
     paint piece up writes n (pc + 1) j c (if c == 0 then out else out.set! pc c)
 
+private def paintTo (piece : ByteArray) (up writes : Array Nat) (stop pc : UInt32)
+    (k : Nat) (c : UInt8) (out : ByteArray) : ByteArray :=
+  if pc < stop then
+    let j := pieceAt piece pc.toNat
+    let c := if j == k then c else writes[up[j]!]!.toUInt8
+    paintTo piece up writes stop (pc + 1) j c (if c == 0 then out else out.set! pc.toNat c)
+  else out
+termination_by stop.toNat - pc.toNat
+decreasing_by
+  have lt := UInt32.lt_iff_toNat_lt.mp (by assumption : pc < stop)
+  have lim := stop.toNat_lt
+  rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 by rfl, Nat.mod_eq_of_lt (by omega)]
+  omega
+
 /-- Codes for the slots of `p`. `callx` says whether it has a `callx`. Nothing is proved about it, so nothing should ever unfold it. -/
 @[irreducible] def find (p : PackedIrProg) (callx : Bool) : ByteArray :=
   let n := p.numSlots
   if n == 0 || p.entryPc >= n then .empty else
-  let ⟨piece, writes, brs, texts⟩ := cut p callx n 0 (ElfReloc.zeroByteArray (4 * n)) #[] #[] #[] 0 false
+  let buf := ElfReloc.zeroByteArray (4 * n)
+  let ⟨piece, writes, brs, texts⟩ :=
+    if n < 2^32 then cutTo p callx n.toUInt32 0 buf #[] #[] #[] 0 false
+    else cut p callx n 0 buf #[] #[] #[] 0 false
   let size := writes.size
   let up := join p piece brs brs.size 0 (Array.range size)
   let (writes, up) := textJoin p piece texts texts.size 0 writes up
   let up := Partition.flatten size 0 up
   let writes := gather up size 0 writes
   let writes := writes.modify up[pieceAt piece p.entryPc]! (· + 8)
-  paint piece up writes n 0 size 0 (ElfReloc.zeroByteArray n)
+  let out := ElfReloc.zeroByteArray n
+  if n < 2^32 then paintTo piece up writes n.toUInt32 0 size 0 out
+  else paint piece up writes n 0 size 0 out
 
 /-- Slot by slot, whether there is a `callx`. -/
 def hasCallx (p : PackedIrProg) : Nat → Bool

@@ -203,6 +203,11 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
             if fname.endswith("_FusedPipeline_walkForwardLoop___redArg"):
                 if body.count("lean_box_uint64(") > 2:
                     errors.append(f"C-IR {rel}:{fname}: boxed forward-pass state")
+            # Merging the four constant cases into kinds(version) rebuilds a
+            # 256-entry opcode table at each slot of both frame scans.
+            if fname.endswith(("_FrameSaves_cutTo", "_FrameSaves_checkDown")):
+                if "_FrameSaves_kinds(" in body or "lean_alloc_closure(" in body or "_Array_ofFn" in body:
+                    errors.append(f"C-IR {rel}:{fname}: per-slot opcode table construction")
             # The cursor and output buffer form one result pair at loop exit.
             if fname.endswith("_FastFinalize_streamLoop"):
                 if body.count("lean_alloc_ctor(") > 1 or "lean_byte_array_push(" in body:
@@ -244,7 +249,10 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
 
 
 def main() -> int:
-    ir_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else (REPO / ".lake" / "build" / "ir")
+    require_ir = sys.argv[1:] == ["--check-c-ir"]
+    ir_dir = REPO / ".lake" / "build" / "ir"
+    if len(sys.argv) > 1 and not require_ir:
+        ir_dir = pathlib.Path(sys.argv[1])
     errors: list[str] = []
 
     for p in sorted((REPO / "Trjitt").rglob("*.lean")):
@@ -260,6 +268,8 @@ def main() -> int:
     c_checked = 0
     if (ir_dir / "Trjitt").exists():
         c_checked = audit_c_ir(ir_dir, errors)
+    if require_ir and not c_checked:
+        errors.append(f"No generated C modules under {ir_dir / 'Trjitt'}. Build the library first.")
 
     if errors:
         print(f"check_lean_perf FAILED ({len(errors)} performance/FBIP violations):", file=sys.stderr)

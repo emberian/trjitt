@@ -34,6 +34,18 @@ standard ones. Table~\ref{index} lists the files.
 
 \subsection{Compiled images}
 
+\begin{athm}[\decl{registries\_answer\_x64}]\label{thm:answerx}
+What the function behind the C call answers, for any bytes and any arguments that meet the four preconditions. The first case is a refusal.
+In the second, \code{art} is the image; \code{DetX64Contract} says that the host answers a repeated call in the same way, and
+\code{MapFixed} and \code{NoExecOutside} that the pages stay as they are and that only the image is executable.
+\LeanRegistriesAnswerX
+\end{athm}
+
+\begin{athm}[\decl{registries\_answer\_arm64}]\label{thm:answerarm}
+The same on LNSym's model of ARMv8-A.
+\LeanRegistriesAnswerArm
+\end{athm}
+
 \begin{athm}[\decl{registries\_export}]\label{thm:export}
 The arguments are the text of a program, its entry point and version, the tables of system calls and functions, the number of threads
 and a layout hint. If the status is~0, there is a \decl{Text}, a byte string with the proof that the verifier accepts it under the
@@ -370,7 +382,7 @@ that the Lean functions are proved equal to.
 \end{athm}
 
 \begin{athm}[\decl{write64\_eq}]\label{thm:slab}
-One of the thirteen: the model of the C function that stores eight bytes, in either byte order, against the Lean function.
+One of the fourteen: the model of the C function that stores eight bytes, in either byte order, against the Lean function.
 \LeanSlabWrite
 \end{athm}
 
@@ -735,7 +747,7 @@ zero.
 base charge and each slice lies in one region (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole} on x86-64, \decl{mem\_run} on
 ARMv8-A). It leaves every other call to the host. The host allows this run by run.
 
-\para{Proof engineering.} The development has 1,156 Lean files, and 671 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 1,233 Lean files, and 729 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
@@ -1282,7 +1294,7 @@ Lean's kernel, three standard axioms & trusted; small and widely used & all theo
 Zellic's x86-64 model, LNSym for ARMv8-A & trusted; written by others, unchanged here & machine-code theorems may not describe hardware \\
 Our additions to LNSym (Section~\ref{sec:simulation}) & trusted; replayed against QEMU's emulation of the processor on chosen and random operands & an error in the emitter may be hidden by the same error in the model \\
 Lean's compiler to C, the C compiler & trusted & the library may differ from the proved functions \\
-13 C functions on byte arrays that replace Lean ones & a model of them is proved equal to the Lean code (Result~\ref{res:more}); the C is compared with the Lean code on small arrays, offsets beyond every bound, shared and exclusive arrays & the library may differ from the proved functions \\
+14 C functions on byte arrays that replace Lean ones & a model of them is proved equal to the Lean code (Result~\ref{res:more}); the C is compared with the Lean code on small arrays, offsets beyond every bound, shared and exclusive arrays & the library may differ from the proved functions \\
 20 C functions that run native code and reach the operating system, listed by name & tested & wrong result or memory corruption \\
 C headers printed by Lean, 29 functions & the printed text parses back to the proved terms (Result~\ref{res:more}); the files are compared with the printed text & wrong bank hash \\
 Reference semantics of sBPF & compared with Agave and Firedancer by replay and fuzzing & proved code is faithfully different from the chain \\

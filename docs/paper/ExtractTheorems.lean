@@ -33,6 +33,8 @@ def targets : Array (String × Name × Name × List Name) :=
     ("MeetsObserves", `Trjitt.SkewSpan, `Trjitt.SkewSpan.Meets.observes, skew),
     ("SilentSlack", `Trjitt.SkewSpan, `Trjitt.SkewSpan.simulate_after_silent_slack, skew),
     -- compiled images
+    ("RegistriesAnswerX", `Trjitt.ExportAnswers, `Trjitt.ExportsProved.registries_answer_x64, exp ++ [`Trjitt.Backend.X64AdequacyBundle, `Trjitt.Backend.X64DetStep, `Trjitt.Backend.X64OpSimCall]),
+    ("RegistriesAnswerArm", `Trjitt.ExportAnswers, `Trjitt.ExportsProved.registries_answer_arm64, exp ++ [`Trjitt.Backend.Arm64AdequacyBundle, `Trjitt.Backend.Arm64SkewWholeTouched, `Trjitt.Backend.Arm64HostOracle]),
     ("RegistriesExport", `Trjitt.ExportsProved, `Trjitt.ExportsProved.registries_export, exp),
     ("ElfExport", `Trjitt.ElfExportsProved, `Trjitt.ExportsProved.elf_export, exp ++ [`Trjitt.ElfReloc]),
     ("ImageXEnds", `Trjitt.ExportsProved, `Trjitt.ExportsProved.image_x64_ends, exp),

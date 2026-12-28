@@ -36,7 +36,7 @@ T.~Ball and J.~R. Larus.
   16(4):1319--1360, 1994.
 
 \bibitem{lnsym}
-S.~Goel and S.~Bhat.
+S.~Goel, S.~Bhat, et~al.
 \newblock {LNSym}: Native code symbolic simulator in {Lean}.
 \newblock \url{https://github.com/leanprover/LNSym}, 2024.
 

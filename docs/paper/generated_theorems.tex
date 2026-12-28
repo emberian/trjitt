@@ -1,57 +1,58 @@
 % Written by ExtractTheorems.lean from the compiled library. Do not edit.
-% source Trjitt/SkewSpan.lean a38321826ffd6c594904984c74a33ffb40149f8a
-% source Trjitt/ExportsProved.lean 3554e6d5313477fa0ae100969b1c975abab834fc
-% source Trjitt/ElfExportsProved.lean 82adf727edf557f80a1e2a8f5b2b10caad77d3d0
-% source Trjitt/FaultObsProved.lean 8e125c7f1e6ee3e77d7e491113f4789ed78f7ea4
-% source Trjitt/Backend/X64MeterCheck.lean 3466d95461f66e6ad534c4b72449675dd6935aa0
-% source Trjitt/Backend/X64DeadRun.lean 0934b3c76f9af67fc2896fe142f3dd0e2024825e
-% source Trjitt/Backend/X64SpentRun.lean 1fcc91eb548ec68696920f82c33398c457e2fe87
-% source Trjitt/Ir/SkewMeter.lean 3943642221e2ae639fc888724cf94cd10f5c3a54
-% source Trjitt/Backend/X64PlannedCover.lean c2cd14f77636fca0f4c57299f1374b73b6c8e685
-% source Trjitt/Backend/BlockOrder.lean 491d7d1dd8e3d35551ed5ba0d5c27b1bd10d3c4c
+% source Trjitt/SkewSpan.lean 2c99d8f1cec40cfc2525fac0b79f06ed0b8b42ae
+% source Trjitt/ExportAnswers.lean 04d057225d188051c56e716eb10e352a603b3938
+% source Trjitt/ExportsProved.lean 0d7707bbe0c95ca00b2adf58af89f6b712d87cd4
+% source Trjitt/ElfExportsProved.lean ae053a916e43010c7f578315026de7570094005a
+% source Trjitt/FaultObsProved.lean 9ae7f017b90648f5dd4769e98fb439c95c8d4b92
+% source Trjitt/Backend/X64MeterCheck.lean 21e1289472f9cd5d6ebcdb5e1d291cefed6c6c81
+% source Trjitt/Backend/X64DeadRun.lean d3933d7537c8810e76fe3d57b2362beb1218ddd9
+% source Trjitt/Backend/X64SpentRun.lean f65e3c3df9a94ae0ffb37c3a1d4f4f0cc605befe
+% source Trjitt/Ir/SkewMeter.lean 77dad65793abb024e9d68cb93d3c0a09ca731663
+% source Trjitt/Backend/X64PlannedCover.lean 9dce6d08111c590b3bc298dac3ed3a6974e1ed2f
+% source Trjitt/Backend/BlockOrder.lean e4bf7380d6635b3e6e977b556bf774e416659394
 % source Trjitt/Ir/FrameBounds.lean 00f462aa965f57b98fb968a9748dc99587621da1
-% source Trjitt/Ir/FusedPipeline.lean 1d0f4d0d55e47f6ce0b8081092059bb81a6ec2ad
-% source Trjitt/Ir/SkewElide.lean 1fd00c1772020cb35e561107950fad96bf628db5
+% source Trjitt/Ir/FusedPipeline.lean edf0a69102ea3d91fc767c352fb5ec8a7fec529c
+% source Trjitt/Ir/SkewElide.lean 56c1a62689722b28e26876c3881c84638cc81875
 % source Trjitt/ExportsTransaction.lean 607b3d0d4fb7ac522809f63d776ed5a2074f0957
-% source Trjitt/HostRuns.lean c228b11573a51f9823a6ca39136fdc85c65a42e8
-% source Trjitt/OverlapRegionLookup.lean ea44b5538422e6bf088763550decc47aa8505b2e
-% source Trjitt/Backend/SkewTable.lean 28105f597cd1ef7b1323743cc592a52968cf6374
-% source Trjitt/Backend/SkewNative.lean 0dc54f6af58d61d4b78df1cda0160c151c57b682
+% source Trjitt/HostRuns.lean 41ce1c5a8037b55196d6ccf1f7de9ff0268ff5f5
+% source Trjitt/OverlapRegionLookup.lean 06962507e5dd8d19a72cb0accf7baf9f1eac8353
+% source Trjitt/Backend/SkewTable.lean 542b152bb9cdf43d8dae17b7bc4d72b3a8106674
+% source Trjitt/Backend/SkewNative.lean 3fd8d9b14aba768799c19917bf0b10fb6fcfba1f
 % source Trjitt/Backend/SkewGrowthView.lean 0c65acb1a9808e30b07760bef7c167e93a3a3b09
-% source Trjitt/CpiNative.lean c7bfa2f632d7c1292e59b422514f444b9fbeb300
+% source Trjitt/CpiNative.lean 738f06fb785013cd255d22fe5185fe38e2e35017
 % source Trjitt/SharedSpaceCpi.lean 1d3e77b5588fcc1111310ae79d1ceab9b6ddadb7
-% source Trjitt/Backend/X64FundedMulti3.lean 339548eb19d1fd97eb0a462e2175f884859ae660
+% source Trjitt/Backend/X64FundedMulti3.lean 5faf772e080bda953fc3eb2c972c0613e5bf8644
 % source Trjitt/Backend/X64FundedUdiv128.lean dc20d254684ad118e6bdaf97ee316a7f35ec2ef6
 % source Trjitt/TieredSound.lean 5af3bc99efa172e92bc6c0bd7ac1252fc6789b2f
-% source Trjitt/Frontend/StructuredImp.lean fea683611154bde0c0cbd73a4b4e2993fc130cb7
+% source Trjitt/Frontend/StructuredImp.lean 865a79ee3532c9ec0b08a82aca1f5ee5bb961d8f
 % source Trjitt/Backend/Rv64Target.lean 6e62b0e52293bd9a9104662953837c40ece54347
-% source Trjitt/Backend/Arm64IsaAuditSound.lean 699aae7218bdd62ba640d191fe505497a5c9eb34
+% source Trjitt/Backend/Arm64IsaAuditSound.lean 17acf5bc7100db23081fa73054324d68e64a34b0
 % source Trjitt/Decompile/FissionTapeSound.lean cab643985596d07ddce0a13c3296cd46c1212865
 % source Trjitt/Decompile/GuardMemo.lean 1b59b18353e0247f52988c725bf730e8edaaffb5
 % source Trjitt/Decompile/ShiftCert.lean 05cedd10bf63ecfdf1845a95dce1899d49bf0cdf
 % source Trjitt/Decompile/TapeKept.lean 22831df7112f2fea3265454b711eccfc62a09e69
-% source Trjitt/Decompile/KindSynth.lean 30278586d3e2b10fe1ffe268388f0e4147df1ae0
-% source Trjitt/Decompile/KindWritten.lean 1fe77248a19a7b97acdc6ae5c207a40f3bf5742c
-% source Trjitt/Decompile/KindKept.lean 0fd14eb409e419f77d01c4db3db6173625b4d3c9
+% source Trjitt/Decompile/KindSynth.lean 9fa4e2ce558e8ef4154797903108e5a72bea3f57
+% source Trjitt/Decompile/KindWritten.lean 82f790e4192322270fc920c53165d49101334eee
+% source Trjitt/Decompile/KindKept.lean 51ee77a73e41fc862d890e05db0500acd48462df
 % source Trjitt/Decompile/KindUndo.lean 182e4b5b930cf0e27ae8339325007fc019d981e2
 % source Trjitt/Decompile/KindObeys.lean fb13453da5eb2025aff2f1321fb241fb11fe523d
-% source Trjitt/AssuranceCapstone.lean d0dd39ada65a3b85e06817a1ccf642576027e85f
-% source Trjitt/Ir/SlotSpecialize.lean 5f8b59dd0ed7a6dd7d115d68540b662c71a91ac3
-% source Trjitt/Ir/SlotSpecFast.lean 02f58bd03ee7529bfa50803254b9453905495072
-% source Trjitt/Decompile/SlotSpecFissionBridge.lean 174888eac7cd28789b72df062046d9de526bdb0c
-% source Trjitt/ResumeImage.lean f8a00a7f9ea9e89500cc1ec035d25b0d65d1190a
+% source Trjitt/AssuranceCapstone.lean 271baf8cb95f747ce43ef9d38355add01b0a95fa
+% source Trjitt/Ir/SlotSpecialize.lean a914b5083069abccf027234f0c2cc03b508c9c34
+% source Trjitt/Ir/SlotSpecFast.lean aa03454278c9f349b10963f4efec40792f963837
+% source Trjitt/Decompile/SlotSpecFissionBridge.lean d7c3e2d57f2791b48199f69f0b2f52b8bee820ed
+% source Trjitt/ResumeImage.lean e6b9bea995f8ee915861972a414504e979386e97
 % source Trjitt/Ir/SlotSpecLogObs.lean 1eaee8abb2d45f0bf9653c51e81fdda744ef2595
-% source Trjitt/Decompile/KindHandover.lean 9bb298c124cb461d29c6f7814b3f7f90c205ab61
-% source Trjitt/Decompile/EarlyKernelSound.lean 066b8e4b0dc3c6c81f2cd30a2ab7adf608ca3986
+% source Trjitt/Decompile/KindHandover.lean 700254ef5d027f8c3faddd17342deeceb08b0009
+% source Trjitt/Decompile/EarlyKernelSound.lean c7418f9a0da7aa52fda2e3967f9a952aaf4bd675
 % source Trjitt/Decompile/PoolFission.lean 9352a525f5ddd9f1efd3f137a82f822c317f7f98
 % source Trjitt/PoolFissionClmm.lean 0d03ce409b390122b9c439b7b39cb615aa69d4e7
-% source Trjitt/Decompile/ClmmBytecodeCert.lean 811de2aeccd524b0c80d63b00ff22aefbeebbe4a
-% source Trjitt/Decompile/Udiv128Host.lean e54a77d70e870d92601db46420c4af25a8e8d957
+% source Trjitt/Decompile/ClmmBytecodeCert.lean bf1076ca5079e24eee6e0603d798c9daca44922d
+% source Trjitt/Decompile/Udiv128Host.lean 5791b80b5031a8cb6ee4747934a0b07192df270d
 % source Trjitt/Decompile/VerifiedTokenFastPath.lean b92c1fda16261056c49cedd11f65111cedfb74ba
 % source Trjitt/Decompile/TokenMintBurnBytecode.lean fa350b7e17b385116c7d377ff251dc60973759fc
 % source Trjitt/Decompile/Token2022Bank.lean 8688ed8000b74a77710b94be3fe8882a938469ec
 % source Trjitt/Decompile/CKernelVerifiedEmit.lean dc76b0d4f62ec60dd272298f43c69c50ab4140c9
-% source Trjitt/FfiSlabModelSound.lean de4e21f2746edfa834dfdf3f7fb25a85ba30a6b2
+% source Trjitt/FfiSlabModelSound.lean f46c7bfcbd019423f587329b9f7455ccb997992f
 % source Trjitt/Backend/Simd8MemCtrlProofs.lean d80f52b7703a8bd9ee40786387b6f0b88feb705c
 % source Trjitt/Avx512WholeRunSound.lean ce99481d69aed09b1a38d55e35c76aa793d39f0c
 % declaration compose_observes Trjitt/SkewSpan.lean
@@ -133,6 +134,256 @@ theorem\ Trjitt.SkewSpan.simulate\_after\_silent\_slack\ \{A\ C\ :\ Comp\}\\
 \ \ \ \ \ \ \ensuremath{\exists}\ y\ g\ k,\ K\ k\ \ensuremath{\land}\ I.up.run\ g\ =\ A.seq\ f\ k)\ :\\
 \ \ Simulates\ I\ (fun\ \{x\ y\}\ \ensuremath{\mapsto}\ S)\ eA\ fun\ \{x\ y\}\ \ensuremath{\mapsto}\ eC
 \end{leanbox}}
+% declaration registries_answer_x64 Trjitt/ExportAnswers.lean
+\newcommand{\LeanRegistriesAnswerX}{\begin{leanbox}
+theorem\ Trjitt.ExportsProved.registries\_answer\_x64\\
+\ \ (workers\ :\ UInt32)\ (o\ :\ OptPreset)\ (code\ :\ ByteArray)\\
+\ \ (startPc\ :\ UInt64)\ (sbpfVer\ :\ UInt32)\ (textVaddr\ :\ UInt64)\\
+\ \ (maxCallDepth\ stackFrameSize\ :\ UInt32)\\
+\ \ (syscallKeys\ funcKeysAndPcs\ order\ :\ ByteArray)\\
+\ \ (hdepth\ :\ 0\ \ensuremath{<}\ maxCallDepth.toNat)\\
+\ \ (hdepth\textquotesingle{}\ :\ maxCallDepth.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
+\ \ (hframe\ :\ stackFrameSize.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
+\ \ (hslots\ :\ code.size\ /\ 8\ \ensuremath{<}\ 2\ \textasciicircum{}\ 23)\ :\\
+\ \ have\ r\ :=\\
+\ \ \ \ compileCodeWithRegistriesCAbiPresetWorkers\ workers\ o\\
+\ \ \ \ \ \ code\ startPc\ sbpfVer\ 2\ textVaddr\ maxCallDepth\\
+\ \ \ \ \ \ stackFrameSize\ 0\ syscallKeys\ funcKeysAndPcs\ order;\\
+\ \ r.fst\ \ensuremath{\neq}\ 0\ \ensuremath{\land}\ r.snd\ =\ ByteArray.empty\ \ensuremath{\lor}\\
+\ \ \ \ r.fst\ =\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\exists}\ T,\\
+\ \ \ \ \ \ \ \ Version.ofFlags\ sbpfVer\ =\ some\ T.ver\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ T.cfg\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ mkAgaveConfig\ textVaddr\ maxCallDepth\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ stackFrameSize\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ T.entry\ =\ startPc.toNat\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ T.text\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ LegacyRegistry.resolveLegacyCalls\ T.ver\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ code\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ art,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r.snd\ =\ art.code\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ art.code.size\ \ensuremath{\neq}\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{policy\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostLayout\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ GuestMem\ \ensuremath{\to}\ Prop\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{s\ :\ Site\}\ \{sys\ :\ SyscallHandler\},\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ TargetSyscallWf\ sys\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SyscallsMetered\ sys\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (host\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Host\ s\ art\ T.ver\ T.cfg\ sys\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ policy),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ DetX64Contract\ host.call\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{map0\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ZellicX86.PageNum\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Option\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ZellicX86.Mapping\},\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ NoExecOutside\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.arch.profile.feat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (oracleEnv\ s.abi)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ map0\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}(BitVec.toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi.codeBase\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi.retAddr\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi.retAddr\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ BitVec.toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi.codeBase\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi.codeLen)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ \{fuel\ :\ Nat\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{vm\ vmF\ :\ VmState\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{ec\ :\ ExitCode\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{m\ :\ HostedState\},\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.Starts\ vm\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Entered\ host\ vm\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ MapFixed\ map0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m.fst.fst\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ T.prog\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\ fuel\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vm\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\ vmF\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (ec\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF.cu\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ k\ t,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 1\ \ensuremath{\le}\ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepN\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.machine\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64Adequacy.atCleanReturn\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (k\textquotesingle{}\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Nat)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (t\textquotesingle{}\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ HostedState),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepN\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.machine\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\textquotesingle{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64Adequacy.atCleanReturn\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst.fst\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\textquotesingle{}\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Reads\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readExitCode\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRemCu\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readHaltPc\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst.fst)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (ec\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.ok\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF.mem\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ policy\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.snd\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF)
+\end{leanbox}}
+% declaration registries_answer_arm64 Trjitt/ExportAnswers.lean
+\newcommand{\LeanRegistriesAnswerArm}{\begin{leanbox}
+theorem\ Trjitt.ExportsProved.registries\_answer\_arm64\\
+\ \ (workers\ :\ UInt32)\ (o\ :\ OptPreset)\ (code\ :\ ByteArray)\\
+\ \ (startPc\ :\ UInt64)\ (sbpfVer\ :\ UInt32)\ (textVaddr\ :\ UInt64)\\
+\ \ (maxCallDepth\ stackFrameSize\ :\ UInt32)\\
+\ \ (syscallKeys\ funcKeysAndPcs\ order\ :\ ByteArray)\\
+\ \ (hdepth\ :\ 0\ \ensuremath{<}\ maxCallDepth.toNat)\\
+\ \ (hdepth\textquotesingle{}\ :\ maxCallDepth.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
+\ \ (hframe\ :\ stackFrameSize.toNat\ \ensuremath{<}\ 2\ \textasciicircum{}\ 31)\\
+\ \ (hslots\ :\ code.size\ /\ 8\ \ensuremath{<}\ 2\ \textasciicircum{}\ 23)\ :\\
+\ \ have\ r\ :=\\
+\ \ \ \ compileCodeWithRegistriesCAbiPresetWorkers\ workers\ o\\
+\ \ \ \ \ \ code\ startPc\ sbpfVer\ 1\ textVaddr\ maxCallDepth\\
+\ \ \ \ \ \ stackFrameSize\ 0\ syscallKeys\ funcKeysAndPcs\ order;\\
+\ \ r.fst\ \ensuremath{\neq}\ 0\ \ensuremath{\land}\ r.snd\ =\ ByteArray.empty\ \ensuremath{\lor}\\
+\ \ \ \ r.fst\ =\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ensuremath{\exists}\ T,\\
+\ \ \ \ \ \ \ \ Version.ofFlags\ sbpfVer\ =\ some\ T.ver\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ T.cfg\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ mkAgaveConfig\ textVaddr\ maxCallDepth\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ stackFrameSize\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ T.entry\ =\ startPc.toNat\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ T.text\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ LegacyRegistry.resolveLegacyCalls\ T.ver\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ syscallKeys\ funcKeysAndPcs\ code\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ art,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ r.snd\ =\ art.code\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ art.code.size\ \ensuremath{\neq}\ 0\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{policy\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostLayout\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ GuestMem\ \ensuremath{\to}\ Prop\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{s\ :\ Arm64Site\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{sys\ :\ SyscallHandler\},\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ TargetSyscallWf\ sys\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SyscallsMetered\ sys\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (host\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Arm64Host\ s\ art\ T.ver\ T.cfg\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\ policy),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ DetContract\ host.call\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.env.stack.base.toNat\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.env.stack.len\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.fb.toNat\ +\ 192\ +\ 16\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}(host.env.code.base.toNat\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.ra.toNat\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.ra.toNat\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.env.code.base.toNat\ +\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.env.code.len)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ \{fuel\ :\ Nat\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{vm\ vmF\ :\ VmState\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{ec\ :\ ExitCode\}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{m\ :\ ArmHostedState\},\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.Starts\ vm\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Entered\ host\ vm\ m\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ProgOutsideNone\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.env\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m.fst.program\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ runFuel\ T.prog\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\ fuel\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vm\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\ vmF\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (ec\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF.cu\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ k\ t,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 1\ \ensuremath{\le}\ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepN\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.machine\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ atCleanReturn\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (k\textquotesingle{}\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Nat)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (t\textquotesingle{}\ :\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ArmHostedState),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepN\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.machine\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\textquotesingle{}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ atCleanReturn\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\textquotesingle{}\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ k\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Reads\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readExitCode\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readRemCu\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readHaltPc\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (readRetR0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{})\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (ec\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.ok\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Arm64ProgramSim.HostReads\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.env\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF.mem\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ policy\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\textquotesingle{}.snd\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF)
+\end{leanbox}}
 % declaration registries_export Trjitt/ExportsProved.lean
 \newcommand{\LeanRegistriesExport}{\begin{leanbox}
 theorem\ Trjitt.ExportsProved.registries\_export\ \{workers\ :\ UInt32\}\\
@@ -190,7 +441,7 @@ theorem\ Trjitt.ExportsProved.image\_x64\_ends\ (T\ :\ Text)\\
 \ \ (host\ :\\
 \ \ \ \ X64AdequacyBundle.Host\ s\\
 \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
-\ \ \ \ \ \ T.cfg\ sys)\\
+\ \ \ \ \ \ T.cfg\ sys\ X64HostOracle.TableOk)\\
 \ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
 \ \ \{m\ :\ X64AdequacyBundle.HostedState\}\ (hvm\ :\ T.Starts\ vm)\\
 \ \ (hm\ :\ X64AdequacyBundle.Entered\ host\ vm\ m)\\
@@ -210,16 +461,22 @@ theorem\ Trjitt.ExportsProved.image\_x64\_ends\ (T\ :\ Text)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.ok\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SyscallsMetered\ sys\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\ s.abi\ vmF.mem\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.fst.fst\ X64HostOracle.TableOk\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\ vmF)\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.outOfCompute\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SyscallsMetered\ sys\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\ X64HostOracle.HostSide.of\ vmF\ \ensuremath{\lor}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ hash\ v\ w,\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\ hash\ v\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\ w))\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ v,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ packedSemantics.runFuel\ (T.ir\ o)\ sys\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ fuel\ vm\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\ v\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64Safe.CallTrace\ host.machine\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (T.ir\ o)\ sys\ vm\ m\ m\textquotesingle{}\ v))\ \ensuremath{\lor}\\
 \ \ \ \ code\ =\ ExitCode.outOfCompute\ \ensuremath{\land}\ \ensuremath{\neg}vmF.cu\ \ensuremath{\le}\ 0
 \end{leanbox}}
 % declaration image_arm64_ends Trjitt/ExportsProved.lean
@@ -235,7 +492,7 @@ theorem\ Trjitt.ExportsProved.image\_arm64\_ends\ (T\ :\ Text)\\
 \ \ (host\ :\\
 \ \ \ \ Arm64AdequacyBundle.Arm64Host\ s\\
 \ \ \ \ \ \ (compileFor\ 1\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
-\ \ \ \ \ \ T.cfg\ sys)\\
+\ \ \ \ \ \ T.cfg\ sys\ X64HostOracle.TableOk)\\
 \ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
 \ \ \{m\ :\ Arm64AdequacyBundle.ArmHostedState\}\\
 \ \ (hvm\ :\ T.Starts\ vm)\\
@@ -255,7 +512,7 @@ theorem\ Trjitt.ExportsProved.image\_arm64\_ends\ (T\ :\ Text)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.ok\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SyscallsMetered\ sys\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Arm64ProgramSim.HostReads\ host.env\ vmF.mem\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.fst\ X64HostOracle.TableOk\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\ vmF))\ \ensuremath{\lor}\\
 \ \ \ \ code\ =\ ExitCode.outOfCompute\ \ensuremath{\land}\ \ensuremath{\neg}vmF.cu\ \ensuremath{\le}\ 0
@@ -302,14 +559,15 @@ theorem\ Trjitt.ExportsProved.registries\_x64\_ends\ \{workers\ :\ UInt32\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (host\ :\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64AdequacyBundle.Host\ s\ art\ T.ver\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.cfg\ sys)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.cfg\ sys\ X64HostOracle.TableOk)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{ec\ :\ ExitCode\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \{m\ :\ X64AdequacyBundle.HostedState\},\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.Starts\ vm\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64EntryLive.AbiCall\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.arch.profile\ s.abi\ art.code\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.ver\ T.cfg\ vm\ m.fst.fst\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T.ver\ T.cfg\ vm\ m.fst.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.TableOk\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m.snd\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vm\ \ensuremath{\to}\\
@@ -346,7 +604,7 @@ theorem\ Trjitt.ExportsProved.registries\_x64\_ends\ \{workers\ :\ UInt32\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\ vmF\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Fault.Asked\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Fault.Report\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Fault.Located\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ T\ o\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ fuel\\
@@ -354,10 +612,8 @@ theorem\ Trjitt.ExportsProved.registries\_x64\_ends\ \{workers\ :\ UInt32\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readHaltPc\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.fst.fst)\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\ vmF\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Fault.readX64\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.fst.fst))\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF)\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (ec\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.ok\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SyscallsMetered\\
@@ -365,7 +621,8 @@ theorem\ Trjitt.ExportsProved.registries\_x64\_ends\ \{workers\ :\ UInt32\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ s.abi\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF.mem\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.fst.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.TableOk\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t.snd\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF)\ \ensuremath{\land}\\
@@ -377,15 +634,29 @@ theorem\ Trjitt.ExportsProved.registries\_x64\_ends\ \{workers\ :\ UInt32\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\lor}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ hash\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ w,\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ hash\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ w))\ \ensuremath{\lor}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v,\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ packedSemantics.runFuel\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (T.ir\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ fuel\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vm\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ StepOutcome.halt\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.HostSide.of\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64Safe.CallTrace\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ host.machine\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (T.ir\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ o)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sys\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ vm\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ t\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ v))\ \ensuremath{\lor}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ec\ =\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ExitCode.outOfCompute\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}vmF.cu\ \ensuremath{\le}\ 0
@@ -404,7 +675,7 @@ theorem\ Trjitt.ExportsProved.image\_x64\_faults\ (T\ :\ Text)\\
 \ \ (host\ :\\
 \ \ \ \ X64AdequacyBundle.Host\ s\\
 \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
-\ \ \ \ \ \ T.cfg\ sys)\\
+\ \ \ \ \ \ T.cfg\ sys\ X64HostOracle.TableOk)\\
 \ \ \{fuel\ :\ Nat\}\ \{vm\ vmF\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
 \ \ \{m\ :\ X64AdequacyBundle.HostedState\}\ (hvm\ :\ T.Starts\ vm)\\
 \ \ (hm\ :\ X64AdequacyBundle.Entered\ host\ vm\ m)\\
@@ -421,9 +692,9 @@ theorem\ Trjitt.ExportsProved.image\_x64\_faults\ (T\ :\ Text)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readHaltPc\ s.abi\ m\textquotesingle{}.fst.fst)\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\ s.abi\ m\textquotesingle{}.fst.fst)\ code\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ Fault.Report\ T\ o\ sys\ fuel\ vm\\
+\ \ \ \ \ \ \ \ \ \ \ \ Fault.Located\ T\ o\ sys\ fuel\ vm\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readHaltPc\ s.abi\ m\textquotesingle{}.fst.fst)\ code\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ (Fault.readX64\ s.abi\ m\textquotesingle{}.fst.fst)
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF
 \end{leanbox}}
 % declaration checked_ok Trjitt/Backend/X64MeterCheck.lean
 \newcommand{\LeanMeterChecked}{\begin{leanbox}
@@ -466,12 +737,14 @@ theorem\ Trjitt.Backend.X64MeterCheck.dead\_back\ \{ir\ :\ PackedIrProg\}\\
 \end{leanbox}}
 % declaration spent_back Trjitt/Backend/X64SpentRun.lean
 \newcommand{\LeanSpentBack}{\begin{leanbox}
-theorem\ Trjitt.Backend.X64ProgramSim.spent\_back\ \{arch\ :\ X64Arch\}\\
-\ \ \{a\ :\ X64Adequacy.X64Abi\}\ \{ir\ :\ PackedIrProg\}\\
-\ \ \{plan\ :\ MachPlan\}\ \{fast\ :\ Bool\}\ \{sys\ :\ SyscallHandler\}\\
+theorem\ Trjitt.Backend.X64ProgramSim.spent\_back\\
+\ \ \{policy\ :\ X64HostOracle.HostLayout\ \ensuremath{\to}\ GuestMem\ \ensuremath{\to}\ Prop\}\\
+\ \ \{arch\ :\ X64Arch\}\ \{a\ :\ X64Adequacy.X64Abi\}\\
+\ \ \{ir\ :\ PackedIrProg\}\ \{plan\ :\ MachPlan\}\ \{fast\ :\ Bool\}\\
+\ \ \{sys\ :\ SyscallHandler\}\\
 \ \ \{H\ :\\
 \ \ \ \ X64HostOracle.HostCallContract\ ir.version\ arch.profile\\
-\ \ \ \ \ \ (X64OpSimCall.oracleEnv\ a)\ sys\}\\
+\ \ \ \ \ \ (X64OpSimCall.oracleEnv\ a)\ sys\ policy\}\\
 \ \ \{E\ :\\
 \ \ \ \ Nat\ \ensuremath{\to}\\
 \ \ \ \ \ \ VmState\ \ensuremath{\to}\\
@@ -485,7 +758,9 @@ theorem\ Trjitt.Backend.X64ProgramSim.spent\_back\ \{arch\ :\ X64Arch\}\\
 \ \ \{vm0\ vmE\ :\ VmState\}\ \{i\ :\ Nat\}\ \{v\ :\ Int\}\\
 \ \ \{rs\ :\ List\ Meter.At\}\\
 \ \ \{m\ :\ X64Arch.MachineState\ \ensuremath{\times}\ X64HostOracle.HostSide\}\\
-\ \ (h\ :\ SpentAt\ arch\ a\ ir\ plan\ fast\ E\ sys\ vm0\ vmE\ i\ v\ rs\ m)\\
+\ \ (h\ :\\
+\ \ \ \ SpentAt\ arch\ a\ ir\ plan\ fast\ E\ sys\ vm0\ vmE\ i\ v\ rs\ m\\
+\ \ \ \ \ \ policy)\\
 \ \ (hv\ :\ v\ \ensuremath{<}\ 0)\ (hlo\ :\ {-}2\ \textasciicircum{}\ 30\ \ensuremath{\le}\ v)\ :\ Back\ H\ m
 \end{leanbox}}
 % declaration chord_syscall_yieldObsEq_sound Trjitt/Ir/SkewMeter.lean
@@ -774,7 +1049,8 @@ theorem\ Trjitt.CpiNative.cpi\_image\_x64\ \{\ensuremath{\gamma}\ :\ Type\}\ \{a
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\ a\ m\textquotesingle{}.fst.fst)\ code\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.ok\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\ a\ vmF.mem\ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\ a\ vmF.mem\ m\textquotesingle{}.fst.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.TableOk\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\ X64HostOracle.HostSide.of\ vmF)
 \end{leanbox}}
 % declaration cpi_image_arm64 Trjitt/CpiNative.lean
@@ -808,7 +1084,8 @@ theorem\ Trjitt.CpiNative.cpi\_image\_arm64\ \{\ensuremath{\gamma}\ :\ Type\}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Arm64AdequacyBundle.readRetR0\ p\ m\textquotesingle{})\ code\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ vmF\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ (code\ =\ ExitCode.ok\ \ensuremath{\to}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ Arm64ProgramSim.HostReads\ env\ vmF.mem\ m\textquotesingle{}.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Arm64ProgramSim.HostReads\ env\ vmF.mem\ m\textquotesingle{}.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.TableOk\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\ X64HostOracle.HostSide.of\ vmF)
 \end{leanbox}}
 % declaration callback_outside Trjitt/SharedSpaceCpi.lean
@@ -822,7 +1099,7 @@ theorem\ Trjitt.SharedSpaceCpi.X86.callback\_outside\ \{\ensuremath{\gamma}\ :\ 
 \ \ (he\ :\\
 \ \ \ \ X64HostOracle.SyscallEntry\ (X\ c).text.ver\\
 \ \ \ \ \ \ arch.profile.feat\ (X64OpSimCall.oracleEnv\ a)\ L\ vm\ hash\\
-\ \ \ \ \ \ s)\\
+\ \ \ \ \ \ s\ X64HostOracle.TableOk)\\
 \ \ (cb\ :\\
 \ \ \ \ X64HostOracle.AtCallback\ (X64OpSimCall.oracleEnv\ a)\ s)\\
 \ \ (call\ :\ K.calls\ hash\ =\ true)\ \{x\ :\ ZellicX86.Addr\}\\
@@ -935,13 +1212,16 @@ theorem\ Trjitt.StructuredImp.structuredImp\_x64\_machine\_sound\\
 \ \ (host\ :\\
 \ \ \ \ X64AdequacyBundle.Host\ site\\
 \ \ \ \ \ \ (VerifiedFrontend.image\ 2\ o\ workers\ order\ ir)\\
-\ \ \ \ \ \ (o.pass.run\ ir).version\ (o.pass.run\ ir).cfg\ sys)\\
+\ \ \ \ \ \ (o.pass.run\ ir).version\ (o.pass.run\ ir).cfg\ sys\\
+\ \ \ \ \ \ X64HostOracle.TableOk)\\
 \ \ \{m\ :\ X64AdequacyBundle.HostedState\}\\
 \ \ (hx\ :\ 11\ \ensuremath{\le}\ s.regs.size)\\
 \ \ (hm\ :\ X64AdequacyBundle.Entered\ host\ (s.vm\ 0)\ m)\\
 \ \ \{fuel\ :\ Nat\}\\
 \ \ (run\ :\ eval\ p\ (handler\ sys)\ fuel\ s\ =\ Flow.stop\ c\ t)\ :\\
-\ \ \ensuremath{\exists}\ loc,\ VerifiedFrontend.X64Ends\ host\ m\ c\ (t.vm\ loc)
+\ \ \ensuremath{\exists}\ loc,\\
+\ \ \ \ VerifiedFrontend.X64Ends\ (o.pass.run\ ir)\ (s.vm\ 0)\ host\ m\\
+\ \ \ \ \ \ c\ (t.vm\ loc)
 \end{leanbox}}
 % declaration image_rv64_ends Trjitt/Backend/Rv64Target.lean
 \newcommand{\LeanImageRv}{\begin{leanbox}
@@ -1223,7 +1503,8 @@ theorem\ Trjitt.AssuranceCapstone.kind\_image\_x64\ \{P\ :\ Loaded\}\\
 \ \ (host\ :\\
 \ \ \ \ X64AdequacyBundle.Host\ s\\
 \ \ \ \ \ \ (compileFor\ 2\ order\ (T.ir\ o)\ (planFor\ (T.ir\ o)))\ T.ver\\
-\ \ \ \ \ \ T.cfg\ (kindSys\ c\ inner\ W\ k.synth.lay))\\
+\ \ \ \ \ \ T.cfg\ (kindSys\ c\ inner\ W\ k.synth.lay)\\
+\ \ \ \ \ \ X64HostOracle.TableOk)\\
 \ \ \{m\ :\ X64AdequacyBundle.HostedState\}\\
 \ \ (hp\ :\ Starts\ P.prog\ L\ p)\ (hcu\ :\ 0\ \ensuremath{\le}\ p.cu.toInt)\\
 \ \ (hq\ :\ CodeStarts\ k.synth.code\ k.synth.lay\ p\ q)\\
@@ -1235,8 +1516,8 @@ theorem\ Trjitt.AssuranceCapstone.kind\_image\_x64\ \{P\ :\ Loaded\}\\
 \ \ \ \ \ \ \ \ X64Adequacy.atCleanReturn\ s.abi\ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readExitCode\ s.abi\ m\textquotesingle{}.fst.fst\ =\ 0\ \ensuremath{\to}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\exists}\ z,\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\ s.abi\ z.mem\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.fst.fst\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ X64ProgramMem.HostReads\ s.abi\ z.mem\ m\textquotesingle{}.fst.fst\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ X64HostOracle.TableOk\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\textquotesingle{}.snd\ =\ X64HostOracle.HostSide.of\ z\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ TakesBack\ k.synth.lay\ p\ z\ \ensuremath{\land}\\
 \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (X64Adequacy.readRetR0\ s.abi\\
@@ -1680,6 +1961,8 @@ theorem\ Trjitt.Avx512WholeRunSound.byte\_run\_sound\\
 \decl{stitchSkew\_effect\_conservation\_sound} & \srcfile{Trjitt/SkewSpan.lean} \\
 \decl{observes} & \srcfile{Trjitt/SkewSpan.lean} \\
 \decl{simulate\_after\_silent\_slack} & \srcfile{Trjitt/SkewSpan.lean} \\
+\decl{registries\_answer\_x64} & \srcfile{Trjitt/ExportAnswers.lean} \\
+\decl{registries\_answer\_arm64} & \srcfile{Trjitt/ExportAnswers.lean} \\
 \decl{registries\_export} & \srcfile{Trjitt/ExportsProved.lean} \\
 \decl{elf\_export} & \srcfile{Trjitt/ElfExportsProved.lean} \\
 \decl{image\_x64\_ends} & \srcfile{Trjitt/ExportsProved.lean} \\

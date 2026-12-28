@@ -10,3 +10,7 @@ Lean function. The one repeated conclusion is cu_block_exit_zero_rem; the 39 unu
 
 35 @[extern], 0 user @[implemented_by] (252 Lean-generated ctorIdx mappings listed separately in --json), 128 proved @[csimp] rewrites.
 Checked 184853 declarations across 1081 Trjitt modules: 122353 theorems (8470 results including 5836 AxiomGate theorems), 53002 safe definitions, 0 P0, 40 warnings.
+
+Trjitt/EnvAudit.lean of 133667f, run on the compiled library of 133667f (lake build Trjitt, without the tools and tests) on 28 December 2026.
+
+Checked 218871 declarations across 1226 Trjitt modules: 144703 theorems (10390 results including 7307 AxiomGate theorems), 62926 safe definitions, 0 P0, 0 warnings.

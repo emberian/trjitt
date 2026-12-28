@@ -79,7 +79,7 @@
 \vspace{0.3ex}
 {\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
 \vspace{0.2ex}
-{\small 26 December 2026\par}
+{\small 28 December 2026\par}
 \vspace{0.2ex}
 {\small \url{https://github.com/emberian/trjitt} \quad$\cdot$\quad \url{https://github.com/emberian/emberdancer}\par}
 \end{center}
@@ -90,8 +90,8 @@ system call and each exit, with the same remaining cost; on the Solana blockchai
 We present Trjitt, an optimizing just-in-time compiler for Solana's sBPF bytecode written in Lean~4, and Emberdancer, a
 fork of the Firedancer validator that runs it. Correctness is organized by Rideau's skew implementations: the machine may
 be ahead of the interpreter by a bounded amount that no observer sees, and is exact where it is observed. We prove in Lean,
-on published models of x86-64 and ARMv8-A, that every image returned by the compiler's two optimizing modes ends as the
-interpreter does for every program that the bytecode verifier accepts, if the host keeps a stated contract; on x86-64 the image charges
+on published models of x86-64 and ARMv8-A, what a call of the compiler in its two optimizing modes answers for any bytes: it
+refuses, or it returns an image whose every return is what the interpreter computes. On x86-64 the image charges
 its cost meter only off a spanning tree of the control-flow graph. The same definition carries code
 synthesized from recorded transactions and transactions executed before their turn, and we state how far each
 machine-checked proof reaches. The proofs exposed ten defects in shipped code generation. Emberdancer replays 200
@@ -144,7 +144,7 @@ order.}\label{fig:example}
 
 Two properties are required of the whole system.
 \begin{itemize}
-\item \emph{Exactness.} For every program the bytecode verifier accepts and every input, native execution shows at every
+\item \emph{Exactness.} For every program that is not refused and every input, native execution shows at every
   point of observation what the reference interpreter shows there: at a system call the whole state of the guest, at an exit
   the exit code and the remaining units, and after success the result and the bytes of every account.
 \item \emph{Throughput under dependence.} A validator that has fallen behind has to replay blocks at a multiple of the
@@ -446,8 +446,8 @@ with a host that serves loads only (\decl{compiled\_reader}), and of a single lo
 address (\decl{ldx\_slot\_linked\_oracle}). A machine
 state with a row of length zero that one callback opens is constructed (\decl{opens\_zero}). The host may move the account
 when it opens the row, and then a window that was right before the callback is wrong after it (\decl{stale\_window}); the
-simulation of whole programs on such tables, which has to drop or re-establish windows there, is not done, and the results
-on images ask for tables that show every account at its length.
+simulation of whole programs on such tables drops or re-establishes the windows there. Whole images on them end as the
+interpreter does, and every account that a successful run read has been opened (Result~\ref{res:tx}).
 
 \para{Accounts that grow.} A store just past the end of an account faults in the interpreter, while Solana's runtime lets
 a program extend an account by up to 10,240 bytes. With the reserve taken as part of guest memory, filled with zeros, the
@@ -475,12 +475,14 @@ the call site with its tests is a case of the simulation (\decl{site\_run}), so 
 the transactions of 64 slots it removes 1.04\% of the instructions that \code{Full} retires and 1.11\% of
 \code{Quick}'s, at 161 bytes for each call site.
 
-For division the same is proved up to the emitter. A function that the division certifier of Section~\ref{division}
+Division has a stub of its own. A function that the division certifier of Section~\ref{division}
 accepts returns, when the dividend's upper word is below the divisor's lower and the divisor's upper word is zero, exactly
 the state that the theorem names, after a number of units that an expression in the operands gives
 (\decl{funded}, \decl{debit\_eq}); and the processor's division computes the quotient in one step of the model
 (\decl{hardware}). The cost is not a function of the quotient alone, because the library function estimates and corrects.
-No emitter writes the sequence yet.
+On x86-64 the emitter writes one shared stub for each such function. If the operands or the units do not
+suit, it goes on to the ordinary function with two registers changed, which the function does not read; otherwise it returns
+to the caller in the state behind the whole call (\decl{stub\_run}).
 
 \subsection{Planning and emission}
 
@@ -853,27 +855,28 @@ point of the bridge. For machines that meet, that runs start at a place to look.
 \end{res}
 
 \begin{res}[compiled images]\label{res:image}
-Let the exported compile function return status~0 for a program in \code{Quick} or \code{Full} mode, with any number of threads
-and any layout hint. Then the bytecode verifier accepts the program under the given configuration, and the bytes returned are
-those of the compiler of Section~\ref{sec:compiler}, of which there is at least one (\decl{registries\_export}); the same
-holds from an ELF file for \code{Full} (\decl{elf\_export}). When a caller runs this image and the reference interpreter
-halts from the same start, then after some number of machine steps the image has returned to its caller, on x86-64 with the protected registers
-restored and on ARMv8-A with the stack pointer restored and no error, and the caller reads the guest's exit code and remaining units, its halt position unless the units ran out, and
-on success its result (\decl{image\_x64}, \decl{image\_arm64}). This holds for all four bytecode versions and every entry
-point. For x86-64 the premise on the size of the image follows from status~0, and the range of the units is a test of the
-word that the caller passed (\decl{registries\_x64\_ends}). A run that ends in a fault returns, the position it reports
-lies in the text, and the interpreter's own account of the fault is the one that the instruction at that position
-determines (\decl{image\_x64\_faults}, \decl{image\_arm64\_faults}).
-\rpart{Assumes.} A text of fewer than $2^{23}$ instructions, a call depth of at least one and no gaps between stack frames; an
-image smaller than 2~GiB/3 on x86-64, where the export refuses a larger one; units between 0 and $2^{62}$ at entry on
-x86-64; a host that meets the contract of Section~\ref{sec:host}; Zellic's model of x86-64, and LNSym's of ARMv8-A with our
-additions.
-\rpart{Does not cover.} The position and the memory of a run that ends for want of units, on purpose
+Call the exported compile function on any bytes, for \code{Quick} or \code{Full}, with any number of threads and any layout
+hint. Either its status is not~0 and it returns no bytes, or its status is~0, it returns at least one byte, and the
+following holds of the image (\decl{registries\_answer\_x64}, \decl{registries\_answer\_arm64}). When a caller runs it and the
+reference interpreter halts from the same start for a reason of its own, the image returns to its caller, on x86-64 with the
+protected registers restored and on ARMv8-A with the stack pointer restored and no error. There is one such return, and at it
+the caller reads the guest's exit code and remaining units, its halt position unless the units ran out, and on success its
+result, its memory and its return data. This holds for all four bytecode versions and every entry point. From an ELF file the
+same is proved for one return (\decl{elf\_x64}, \decl{elf\_arm64}). A run that ends in a fault returns, the position it
+reports lies in the text, and the fault is one that the instruction at that position causes
+(\decl{image\_x64\_faults}, \decl{image\_arm64\_faults}).
+\rpart{Preconditions of the interface.} A text of fewer than $2^{23}$ instructions, a call depth of at least one, depth and
+frame size below $2^{31}$, no gaps between stack frames, units between 0 and $2^{62}$ at entry on x86-64, and a host that
+meets the contract of Section~\ref{sec:host}, answers a repeated call in the same way, and lets nothing be executed but the
+image. For a host that may choose, the statement is that a right return exists
+(\decl{image\_x64\_policy\_ends}, \decl{image\_arm64\_policy\_ends}). The machines are Zellic's model of x86-64, and LNSym's
+of ARMv8-A with our additions.
+\rpart{Does not cover.} That a program which Solana accepts is not refused: on ARMv8-A an image with a branch that
+does not reach is, which happens to some very large programs made for the purpose, and on x86-64 an image of 2~GiB/3. The position and the memory of a run that ends for want of units, on purpose
 (Section~\ref{sec:observed}). The address, length and kind of a fault as the image writes them: they are proved equal to the
-interpreter's from the fault stub on, and not from the entry of the program. The word that a system call's abort leaves as exit code, of which
-the statement says that it is not zero. Runs in which a store makes an account longer
-(Result~\ref{res:tx}). Runs that the interpreter's own step bound ends while units are left, which cannot occur with more
-steps than units. Instruction timing and speculation. The modes \code{Lazy} and \code{Compact} as whole programs: a run of
+interpreter's from the fault stub on, and not from the entry of the program. Runs in which a store makes an account longer
+(Result~\ref{res:tx}). Images with a second entrance for programs that are specialized while the host runs
+(\code{compileResumable}), which the validator uses only on request. Instruction timing and speculation. The modes \code{Lazy} and \code{Compact} as whole programs: a run of
 either returns what the interpreter computes \emph{if} a simulation of each block is supplied
 (\decl{lazy\_whole\_run\_x64}), and that simulation exists for one program of three instructions on a part of the runtime.
 \end{res}
@@ -918,7 +921,10 @@ the tables that a function in Lean describes (\decl{host\_table}). Three further
 results above do not admit. A table with rows that open on demand is right if it passes a check
 (\decl{skewTableB\_sound}), and under it the load helper of a compiled x86-64 image is proved for a host that serves
 loads only (\decl{compiled\_reader}), and a single load on ARMv8-A given the helper at its address
-(\decl{ldx\_slot\_linked\_oracle}). The interpreter's run on an account with a reserve of zeros behind it equals a run in which the
+(\decl{ldx\_slot\_linked\_oracle}). A whole image on such a table still ends as in
+Result~\ref{res:image} (\decl{image\_x64\_skew\_lazy\_ends}, \decl{image\_arm64\_skew\_lazy\_ends}), and for a host constructed
+in Lean every account that a successful run read has been opened (\decl{image\_x64\_skew\_lazy\_touched},
+\decl{image\_arm64\_skew\_lazy\_touched}). The interpreter's run on an account with a reserve of zeros behind it equals a run in which the
 host extends the account at the first store into the reserve (\decl{run\_agrees}). And a host's region table is decided in
 one pass over its rows (\decl{tableB\_eq\_linear}).
 \rpart{Assumes.} What Result~\ref{res:image} assumes of text, image and configuration. A placement of image, context, native stack,
@@ -929,8 +935,8 @@ that one goes on. For rows that open: a length that the host knows for each row,
 accounts that grow: no load from the reserve before the first store into it, and no system call before it whose answer
 depends on the length.
 \rpart{Does not cover.} That the C and Rust code builds the table that \decl{host\_table} describes; for
-\code{emberdancer} a proved check reads recorded tables (\decl{tableB\_sound}). Whole programs on tables with rows that
-open, and the image after an account has grown: both statements stop short of Result~\ref{res:image}. Calls into other
+\code{emberdancer} a proved check reads recorded tables (\decl{tableB\_sound}). The image after an account has grown:
+that statement stops short of Result~\ref{res:image}. Calls into other
 programs (Result~\ref{res:calls}).
 \end{res}
 
@@ -963,8 +969,9 @@ and operands that the processor's divider takes, the interpreter reaches a named
 expression in the operands (\decl{funded}, \decl{debit\_eq}), and one \code{DIV} of the model computes that quotient and
 remainder (\decl{hardware}).
 \rpart{Assumes.} Bytecode versions 0 and 3 with frames of fixed size. Units that cover the function's worst case and the call, and a frame whose stores succeed.
-\rpart{Does not cover.} Division in an image: no emitter writes the sequence, and the statement about the interpreter is
-for the program before the optimizer.
+The two stubs for division, the plain one and the one for a dividend with an upper word, return from the machine's side in the
+state behind the call (\decl{stub\_run}, one theorem of this name for each).
+\rpart{Does not cover.} Functions that no certificate accepts; they are called as they are.
 \end{res}
 
 \begin{res}[replacing code]\label{res:tiered}
@@ -1126,9 +1133,9 @@ bytecode on a fixed layout and not of the bank.
 \begin{res}[generated C, byte primitives, tables, vector code]\label{res:more}
 (i)~The text that the library prints for 29 functions parses, by a parser run in the kernel, to the terms it was printed
 from, and their evaluation under a C semantics reaches no undefined behaviour and returns what the Lean functions return
-(\decl{evalC99\_refines}). (ii)~A model of the 13 C functions on byte arrays, on Lean's representation of arrays with
+(\decl{evalC99\_refines}). (ii)~A model of the 14 C functions on byte arrays, on Lean's representation of arrays with
 reference counts and both byte orders, returns for all inputs what the Lean functions return that they replace
-(\decl{write64\_eq} and twelve of its kind). (iii)~The table that shows a partly private account in overlapping pieces
+(\decl{write64\_eq} and thirteen of its kind). (iii)~The table that shows a partly private account in overlapping pieces
 translates every access that the reference allows, and a store that does not call the host touches marked chunks only
 (\decl{glue\_coherent}, \decl{overlap\_lookup\_store\_marks\_all\_chunks}). (iv)~Each lane of the operations selected for
 AVX-512 follows its own run of the reference interpreter (\decl{native\_run\_sound}), also when the operations are decoded
@@ -1155,10 +1162,11 @@ x86-64 and ARMv8-A images & Lean~4 & yes & \ref{res:image}, \ref{res:cover} \\
 Meter charged off a spanning tree, x86-64 & Per product & yes & \ref{res:meter} \\
 The same, ARMv8-A & Lean~4 & no & \ref{res:meter} \\
 Final bytes of accounts & Lean~4 & yes & \ref{res:tx} \\
-Rows that open, accounts that grow & Lean~4 & no & \ref{res:tx} \\
+Rows that open on demand & Lean~4 & yes & \ref{res:tx} \\
+Accounts that grow at a store & Lean~4 & no & \ref{res:tx} \\
 Programs calling programs & Lean~4, model & yes & \ref{res:calls} \\
 128-bit multiplication in one step & Per product & yes & \ref{res:onestep} \\
-128-bit division in one step & Per product & no & \ref{res:onestep} \\
+128-bit division in one step & Per product & yes & \ref{res:onestep} \\
 Protocol of code replacement & Lean~4, model & yes & \ref{res:tiered} \\
 Structured language & Lean~4 & no & \ref{res:general} \\
 RV64IM & Lean~4, model & no & \ref{res:general} \\
@@ -1177,7 +1185,7 @@ C runtime, batch engine, caches & Tested & --- & Table~\ref{trust} \\
 
 \para{Binding between models and code.}\label{binding} The following connects the theorems to what runs.
 \begin{itemize}
-\item \emph{The compiler} is the Lean function that the theorems name, compiled to C by Lean, except for 13 small functions on byte
+\item \emph{The compiler} is the Lean function that the theorems name, compiled to C by Lean, except for 14 small functions on byte
   arrays: they read, write and append integers and fill ranges, and hand-written C takes the place of the Lean code that the
   proofs see. Result~\ref{res:more} relates a model of that C to the Lean code, and a test compares the C itself. The C entry
   point passes its arguments to the exported function of Result~\ref{res:image}.
@@ -1192,7 +1200,7 @@ C runtime, batch engine, caches & Tested & --- & Table~\ref{trust} \\
 \item \emph{The batch engine} is compared with in-order execution on batches of up to 65,536 swaps, half of them attacks in some,
   in outcome, units, fee and every account byte. Ten builds with one part broken each were all noticed.
 \item \emph{The audit.} A tool walks every declaration of the compiled library. It fails on an axiom other than the three, on a
-  foreign function that is not one of 34 listed by name and symbol (the 13 above under 14 names, and 20 that reach the
+  foreign function that is not one of 35 listed by name and symbol (the 14 above under 15 names, and 20 that reach the
   operating system and have no Lean body), on any other replacement of a Lean function by compiled code, and on a rewrite
   rule for the compiler whose proof uses a foreign axiom. In the results, which are the theorems that an axiom gate of the library names, those named in this paper and those
   marked as results by their names, it also fails on premises that contradict each other on their face: a proposition beside
@@ -1348,6 +1356,7 @@ takes \VmCompileRatio{} times as long as Agave's compiler, which is why code is 
 Rattle~\cite{rattle}. We repeated its author's race over 128 mainnet blocks on one isolated Zen~5 core (Appendix~\ref{app:race}). As a compiler
 inside an unchanged Agave, Fang's beats \code{trjitt} by \RaceFangInAgave. Between the whole engines, \code{emberdancer} took \RaceEdWarm~ms and Fang
 \RaceFangWarm{} when ours had replayed the window once before; on a first replay Fang is \RaceFangFirst{} times as fast.
+% PLACE: a repeat over one hour of mainnet, 2,048 warm blocks and one contested block (28 December 2026) is practice and not published. Its figures go here if the author agrees.
 
 \para{The cost of compiling.} A compiler that is a Lean program runs as fast as its use of memory allows: an array is
 updated in place when nothing else refers to it, and copied whole otherwise. Table~\ref{compilecost} counts the instructions
@@ -1357,6 +1366,12 @@ the stages that decode and lower to 241.6. For ARMv8-A the count was ten times t
 outlived a write made the runtime copy the buffer again and again: 24,529~GB of copies over the 388 programs, for images of
 under 1~GB together. With the references gone the count is 7.2 times lower in \code{Quick} and 5.0 times in \code{Full}, and every ARMv8-A image is the same bytes. A check over
 the C that Lean generates reports a reference of that shape in the emitter.
+
+The table is from 26 December. Two days later, walking packed instructions without decoding them, one append for each
+machine instruction and plans over flat tables had lowered the count further. Over 204 programs the largest of these steps
+took x86-64 \code{Quick} from 5,880 to 4,178 instructions for each instruction of the program, and \code{Full} from
+11,378 to 9,344. For one program of 84,997 instructions, compiled for the second time in one process, \code{Quick} went from 7,321 to 3,309
+in all.
 
 \begin{table}[t]
 \caption{Instructions retired to compile 388 mainnet programs with one thread, in units of $10^{9}$. The two targets were
@@ -1482,9 +1497,8 @@ repository, so others need a capture of their own to repeat it. No comparison co
 boundaries, voting or block production, and neither system has voted on mainnet.
 
 \para{Where the definition is not yet carried through.} Four uses of slack are proved in part and do not reach the results
-on images. ARMv8-A images do not use the meter of Section~\ref{sec:meter}. Tables with rows that open on demand, and
-accounts that grow at a store, are proved for single accesses and on the reference machine, while a validator that runs
-transactions early shows such tables to whole programs. A graph that hands over in the middle is proved as a model on the
+on images. ARMv8-A images do not use the meter of Section~\ref{sec:meter}, although it is proved for them. Accounts that grow at a
+store are proved for the table and on the reference machine. A graph that hands over in the middle is proved as a model on the
 reference machine, and the image that is entered behind a prefix is proved for prefixes. And the results on early runs are about the
 reference semantics and a model of a transaction. Early runs and synthesized traces are options of the validator and are
 off unless asked for, as native code is: as it comes, it interprets.
@@ -1495,10 +1509,10 @@ Result~\ref{res:tx} speaks of; what is assumed beyond it is where memory lies (\
 replay of 16 blocks it accepted all 87,814 tables, and it noticed all of 283,572 errors planted in them. In the 16 blocks
 accounts were made longer 34 times, always by a system call that fills memory.
 
-\para{Versions.} The text describes \code{trjitt} at \code{0527bf1} and \code{emberdancer} at \code{67b82c1}. Measurements are
+\para{Versions.} The text describes \code{trjitt} at \code{133667f} and \code{emberdancer} at \code{67b82c1}. Measurements are
 from the versions named in the reports they are quoted from.
 
-\para{Trusted base.} A user relies on Lean's kernel and its compiler to C, 13 C functions in the place of Lean ones and 20
+\para{Trusted base.} A user relies on Lean's kernel and its compiler to C, 14 C functions in the place of Lean ones and 20
 that reach the operating system, the C compiler, two machine models and our additions to one of them, Firedancer, and the
 tested C runtime (Table~\ref{trust}). A wrong bank hash stops a validator from following the chain; if many ran the same faulty component they
 would fork together. The store of compiled code is executable, so whoever can write it controls the validator.

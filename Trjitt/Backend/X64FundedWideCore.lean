@@ -381,6 +381,25 @@ def core : List Byte :=
   opsBytes 0 0 (frontOps b) ++ (alu64ri32 .cmp rdx 0 ++ (guardJcc .e (middle b ++ judge b w bias d).length ++
     ((middle b ++ judge b w bias d) ++ restore b)))
 
+/-- `core` with every part named and built once. Each guard needs the length of what it skips. Spelled
+    out, the compiler shares only the repetitions inside one definition and builds `onBorrow` twice. -/
+private def coreShared : List Byte :=
+  let pick (equal : Bool) : List Byte :=
+    let first := part b w bias d equal false
+    opsBytes 0 0 (carryOps b) ++ (alu64rr .cmp rax (dHigh b) ++ (guardJcc .b first.length ++
+      (first ++ part b w bias d equal true)))
+  let unequal := pick false
+  let onBorrow := alu64rr .cmp (nHigh b) rdx ++ (guardJcc .be unequal.length ++ unequal)
+  let equal := pick true
+  let onEqual := alu64rr .cmp (nHigh b) rdx ++ (guardJcc .ne (equal ++ onBorrow).length ++ equal)
+  let judge := alu64rr .cmp (nReg b) rax ++ (guardJcc .b onEqual.length ++ (onEqual ++ onBorrow))
+  let rest := middle b ++ judge
+  opsBytes 0 0 (frontOps b) ++ (alu64ri32 .cmp rdx 0 ++ (guardJcc .e rest.length ++ (rest ++ restore b)))
+
+@[csimp] theorem core_eq_shared : @core = @coreShared := rfl
+
+#trjitt_verify_axioms core_eq_shared
+
 def bytes : List Byte :=
   let args := guarded (alu64ri32 .cmp (dHigh b) 0) .ne (core b w bias d)
   let ptr := if b then args else mov64rm rax rsp 40 ++ (alu64ri32 .add rax d ++ guarded (alu64rr .cmp rax rdi) .ne args)

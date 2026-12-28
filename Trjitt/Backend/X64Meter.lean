@@ -1,5 +1,6 @@
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.Partition
+import Trjitt.Backend.FlatSlab
 import Trjitt.ArenaSlabs
 import Trjitt.Backend.Reach
 import Trjitt.Backend.X64EmitOps
@@ -229,11 +230,13 @@ def blockAt (idx : Array Nat) (n pc : Nat) : Nat := idx[pc]?.getD n
 
 /-! ### The blocks in words
 
-Seven words of eight for each block: what it costs, where control goes on inside the function, first and second, the callee, the units up to its first fault, how it
-ends (0 `jump`, 1 `cond`, 2 `call`, 3 `host`, 4 `callx`, 5 `exit`), and whether a function starts there. Blocks are numbers below `n`,
-and `n` is none. -/
+`Recs` has four double words for each block, from the walk that finds the blocks: where it starts and ends, what it costs, and what `scan` finds. `Table.ends`
+makes three of them, and the rest of this file reads only those: where control goes on inside the function, first and second; the callee, and how the block ends
+(0 `jump`, 1 `cond`, 2 `call`, 3 `host`, 4 `callx`, 5 `exit`), with 8 if a function starts there, 16 if the program does, and 32 if the table of starts has the
+block's number there; the units up to its first fault, and what it costs. Blocks are numbers below `n`, and `n` is none. -/
 
 open SlotWord (get put jump among)
+open FlatSlab (push rq)
 
 namespace Table
 
@@ -244,15 +247,6 @@ namespace Table
 
 def starts (ir : PackedIrProg) (hs : Array X64Stream.Header) : ByteArray :=
   Nat.fold hs.size (fun i _ idx => put idx hs[i]!.startPc (i + 1).toUInt32) (ElfReloc.zeroByteArray (4 * (ir.numSlots + 1)))
-
-@[inline] def fact (F : ByteArray) (i : UInt32) (w : UInt32) : UInt32 := get F (8 * i + w)
-@[inline] def cost (F : ByteArray) (i : UInt32) : UInt32 := fact F i 0
-@[inline] def fst (F : ByteArray) (i : UInt32) : UInt32 := fact F i 1
-@[inline] def snd (F : ByteArray) (i : UInt32) : UInt32 := fact F i 2
-@[inline] def into (F : ByteArray) (i : UInt32) : UInt32 := fact F i 3
-@[inline] def sure (F : ByteArray) (i : UInt32) : UInt32 := fact F i 4
-@[inline] def kind (F : ByteArray) (i : UInt32) : UInt32 := fact F i 5
-@[inline] def entry (F : ByteArray) (i : UInt32) : Bool := fact F i 6 != 0
 
 /-- The tags of an operation that costs one unit and takes one slot: all but 0, 6, 19, 28 and the macros. -/
 @[inline] def single (lo : UInt64) : Bool := among 0x0ff7ffbe (IrOpView.byte0 lo)
@@ -279,37 +273,75 @@ def scanU (ir : PackedIrProg) (endPc : UInt32) : Nat → UInt32 → UInt32 → U
       if next < endPc then scanU ir endPc fuel next cu sure
       else IrOpView.packHi pc (if sure == 0 then cu else sure)
 
-@[inline] def set5 (F : ByteArray) (i a b c sure kind : UInt32) : ByteArray :=
-  put (put (put (put (put F (8 * i + 1) a) (8 * i + 2) b) (8 * i + 3) c) (8 * i + 4) sure) (8 * i + 5) kind
+/-- `scanU` over the block of header `h`. -/
+@[inline] def scanned (ir : PackedIrProg) (h : X64Stream.Header) : UInt64 := scanU ir h.endPc (h.endPc.toNat - h.startPc.toNat + 1) h.startPc 0 0
 
-/-- Write down how block `i` ends, whose last operation is at `pc`. -/
-@[inline] def setEnd (ir : PackedIrProg) (idx F : ByteArray) (n i pc endPc sure : UInt32) : ByteArray :=
-  if pc == 0xffffffff then set5 F i (look idx n endPc) n n sure 0 else
+/-- Entry `q` of a table of double words. -/
+@[inline] def at8 (b : ByteArray) (q : UInt32) : UInt64 := FastByteSlab.baReadU64LE b (SlotWord.off 3 q)
+
+/-- The first three double words of the four of each block. -/
+structure Recs (ir : PackedIrProg) (hs : Array X64Stream.Header) (recs : ByteArray) : Prop where
+  place : ∀ i : UInt32, i.toNat < hs.size → at8 recs (4 * i) = IrOpView.packHi hs[i.toNat]!.startPc hs[i.toNat]!.endPc
+  cost  : ∀ i : UInt32, i.toNat < hs.size → IrOpView.word0 (at8 recs (4 * i + 1)) = hs[i.toNat]!.blockMaxCu
+  last  : ∀ i : UInt32, i.toNat < hs.size → at8 recs (4 * i + 2) = (let r := scanned ir hs[i.toNat]!; IrOpView.packHi (IrOpView.word1 r) (IrOpView.word0 r))
+
+/-- The records of the blocks from `i` on, where no other walk has left them. -/
+def recsFrom (ir : PackedIrProg) (hs : Array X64Stream.Header) : Nat → Nat → ByteArray → ByteArray
+  | 0, _, b => b
+  | k + 1, i, b =>
+    let h := hs[i]!
+    let r := scanned ir h
+    recsFrom ir hs k (i + 1)
+      (push (push (push (push b (IrOpView.packHi h.startPc h.endPc)) h.blockMaxCu.toUInt64) (IrOpView.packHi (IrOpView.word1 r) (IrOpView.word0 r))) 0)
+
+def recsOf (ir : PackedIrProg) (hs : Array X64Stream.Header) : ByteArray := recsFrom ir hs hs.size 0 (ByteArray.emptyWithCapacity (32 * hs.size))
+
+@[inline] def push2 (T : ByteArray) (a b j k : UInt32) : ByteArray := push (push T (IrOpView.packHi a b)) (IrOpView.packHi j k)
+
+/-- Write down how a block ends, whose last operation is at `pc`. `entry` is what to say of its start. -/
+@[inline] def endAt (ir : PackedIrProg) (idx T : ByteArray) (n pc endPc entry : UInt32) : ByteArray :=
+  if pc == 0xffffffff then push2 T (look idx n endPc) n n entry else
   let lo := SlotWord.lo ir pc
   let tag := IrOpView.byte0 lo
-  if tag == 11 || tag == 12 || tag == 13 || tag == 14 then set5 F i (look idx n (jump pc (IrOpView.half2 lo))) (look idx n endPc) n sure 1
-  else if tag == 10 then set5 F i (look idx n (jump pc (IrOpView.half2 lo))) n n sure 0
-  else if tag == 28 then set5 F i (look idx n (jump (pc + 1) (IrOpView.half2 lo))) (look idx n endPc) n sure 1
-  else if tag == 16 then set5 F i (look idx n endPc) n n sure 3
+  if tag - 11 < 4 then push2 T (look idx n (jump pc (IrOpView.half2 lo))) (look idx n endPc) n (1 ||| entry)
+  else if tag == 10 then push2 T (look idx n (jump pc (IrOpView.half2 lo))) n n entry
+  else if tag == 28 then push2 T (look idx n (jump (pc + 1) (IrOpView.half2 lo))) (look idx n endPc) n (1 ||| entry)
+  else if tag == 16 then push2 T (look idx n endPc) n n (3 ||| entry)
+  else if among 0x0ff803fe tag then push2 T (look idx n endPc) n n entry
+  else if tag == 15 then push2 T (look idx n endPc) n (look idx n (IrOpView.word0 (hiAt ir pc.toNat))) (2 ||| entry)
+  else if tag == 18 then push2 T n n n (5 ||| entry)
   else match endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat with
-    | .jump t => set5 F i (look idx n t.toUInt32) n n sure 0
-    | .cond t e => set5 F i (look idx n t.toUInt32) (look idx n e.toUInt32) n sure 1
-    | .call t r => set5 F i (look idx n r.toUInt32) n (look idx n t.toUInt32) sure 2
-    | .host r => set5 F i (look idx n r.toUInt32) n n sure 3
-    | .callx r => set5 F i (look idx n r.toUInt32) n n sure 4
-    | .exit => set5 F i n n n sure 5
+    | .jump t => push2 T (look idx n t.toUInt32) n n entry
+    | .cond t e => push2 T (look idx n t.toUInt32) (look idx n e.toUInt32) n (1 ||| entry)
+    | .call t r => push2 T (look idx n r.toUInt32) n (look idx n t.toUInt32) (2 ||| entry)
+    | .host r => push2 T (look idx n r.toUInt32) n n (3 ||| entry)
+    | .callx r => push2 T (look idx n r.toUInt32) n n (4 ||| entry)
+    | .exit => push2 T n n n (5 ||| entry)
 
-/-- The table of the blocks from `i` on. Nothing when a block is out of the range of the words. -/
-@[specialize callee] def facts (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (idx : ByteArray) (n : UInt32) : Nat → UInt32 → ByteArray → ByteArray
-  | 0, _, F => F
-  | k + 1, i, F =>
-    let h := hs[i.toNat]!
-    if h.startPc < 0x800000 && h.endPc < 0x800000 then
-      let F := put F (8 * i) h.blockMaxCu
-      let F := if callee h.startPc.toNat then put F (8 * i + 6) 1 else F
-      let r := scanU ir h.endPc (h.endPc.toNat - h.startPc.toNat + 1) h.startPc 0 0
-      facts ir hs callee idx n k (i + 1) (setEnd ir idx F n i (IrOpView.word0 r) h.endPc (IrOpView.word1 r))
+/-- Whether a function starts at a block, whether the program does, and whether the table of starts has it there. -/
+@[inline] def startOf (entry first home : Bool) : UInt32 := (if entry then 8 else 0) ||| (if first then 16 else 0) ||| (if home then 32 else 0)
+
+/-- The three double words of the blocks from `i` on. Nothing when a block is out of the range of the words. -/
+@[specialize callee] def ends (ir : PackedIrProg) (recs : ByteArray) (callee : Nat → Bool) (idx : ByteArray) (n entryPc : UInt32) : Nat → UInt32 → ByteArray → ByteArray
+  | 0, _, T => T
+  | k + 1, i, T =>
+    let r := at8 recs (4 * i)
+    let s := IrOpView.word0 r
+    let e := IrOpView.word1 r
+    if s < 0x800000 && e < 0x800000 then
+      let l := at8 recs (4 * i + 2)
+      ends ir recs callee idx n entryPc k (i + 1)
+        (push (endAt ir idx T n (IrOpView.word1 l) e (startOf (callee s.toNat) (s == entryPc) (look idx n s == i))) (IrOpView.packHi (IrOpView.word0 l) (IrOpView.word0 (at8 recs (4 * i + 1)))))
     else .empty
+
+/-- Where control goes on. -/
+@[inline] def ways (T : ByteArray) (i : UInt32) : UInt64 := at8 T (3 * i)
+/-- The callee, and how the block ends and starts. -/
+@[inline] def how (T : ByteArray) (i : UInt32) : UInt64 := at8 T (3 * i + 1)
+/-- The units up to the first fault, and all. -/
+@[inline] def units (T : ByteArray) (i : UInt32) : UInt64 := at8 T (3 * i + 2)
+@[inline] def cost (T : ByteArray) (i : UInt32) : UInt32 := IrOpView.word1 (units T i)
+@[inline] def sure (T : ByteArray) (i : UInt32) : UInt32 := IrOpView.word0 (units T i)
 
 end Table
 
@@ -329,139 +361,144 @@ def inOrder (idx : ByteArray) : Nat → UInt32 → UInt32 → ByteArray → Byte
     if v == 0 then inOrder idx m (pc + 1) k order pos
     else inOrder idx m (pc + 1) (k + 1) (put order k (v - 1)) (put pos (v - 1) k)
 
-/-- Whether the headers from `i` on are in the order of their slots. They are when nothing asked for another order. -/
-def ascending (hs : Array X64Stream.Header) : Nat → Nat → UInt32 → Bool
+/-- Whether the blocks from `i` on are in the order of their slots. They are when nothing asked for another order. -/
+def ascending (recs : ByteArray) : Nat → UInt32 → UInt32 → Bool
   | 0, _, _ => true
   | k + 1, i, last =>
-    let pc := hs[i]!.startPc
-    if last < pc then ascending hs k (i + 1) pc else false
+    let pc := IrOpView.word0 (at8 recs (4 * i))
+    if last ≤ pc then ascending recs k (i + 1) (pc + 1) else false
 
 @[inline] def add (t : ByteArray) (i d : UInt32) : ByteArray := put t i (get t i + d)
 
-/-- Loops, by position: which blocks a way leads back to, and at each position the change of how many loops are around it. Functions, by
-    local edges. -/
-def flow (n : UInt32) (fuel : Nat) (pos F : ByteArray) : Nat → UInt32 → ByteArray → ByteArray → ByteArray → (ByteArray × ByteArray) × ByteArray
-  | 0, _, test, depth, up => ((test, depth), up)
-  | k + 1, i, test, depth, up =>
-    let a := fst F i
-    let b := snd F i
-    let here := get pos i
-    let backA := a < n && get pos a ≤ here
-    let backB := b < n && get pos b ≤ here
+/-- Over the ways of the blocks from `i` on. By position: which blocks a way leads back to, and the change of how many loops are around. Functions (`up`), by
+    local ways. And the places that have one constant (`one`, 0 for zero and `i + 1` for the label of block `i`): where a block ends the constant is that of the
+    label it runs into, both ways of a branch agree, and it is 0 at the entries, behind calls, and at exits. -/
+@[specialize pos] def flow (n : UInt32) (fuel : Nat) (pos : UInt32 → UInt32) (T : ByteArray) : Nat → UInt32 → ByteArray → ByteArray → ByteArray → ByteArray →
+    (ByteArray × ByteArray) × (ByteArray × ByteArray)
+  | 0, _, test, depth, up, one => ((test, depth), (up, one))
+  | k + 1, i, test, depth, up, one =>
+    let w := ways T i
+    let a := IrOpView.word0 w
+    let b := IrOpView.word1 w
+    let h := IrOpView.word1 (how T i)
+    let e := h &&& 7
+    let one := if h &&& 24 != 0 then linkU fuel one 0 (i + 1) else one
+    let here := pos i
+    let backA := a < n && pos a ≤ here
     let test := if backA then test.set! a.toNat 1 else test
-    let test := if backB then test.set! b.toNat 1 else test
-    let depth := if backA then add (add depth (get pos a) 1) (here + 1) 0xffffffff else depth
-    let depth := if backB then add (add depth (get pos b) 1) (here + 1) 0xffffffff else depth
+    let depth := if backA then add (add depth (pos a) 1) (here + 1) 0xffffffff else depth
     let up := if a < n then linkU fuel up i a else up
-    let up := if b < n then linkU fuel up i b else up
-    flow n fuel pos F k (i + 1) test depth up
+    let one := if e - 1 < 4 then linkU fuel one (if a < n then a + 1 else 0) (if e == 1 && b < n then b + 1 else 0) else one
+    if b < n then
+      let backB := pos b ≤ here
+      let test := if backB then test.set! b.toNat 1 else test
+      let depth := if backB then add (add depth (pos b) 1) (here + 1) 0xffffffff else depth
+      flow n fuel pos T k (i + 1) test depth (linkU fuel up i b) one
+    else flow n fuel pos T k (i + 1) test depth up one
 
-/-- At the root of each function whether it calls, and what all its blocks cost. `fn` has the root for each block. -/
-def functions (F fn : ByteArray) : Nat → UInt32 → ByteArray → ByteArray → ByteArray × ByteArray
-  | 0, _, calls, size => (calls, size)
-  | k + 1, i, calls, size =>
+/-- At the root of each function whether it calls, and what all its blocks cost. Which blocks look whatever is around them comes with it, but for one case:
+    heads of loops (from `flow`) and blocks that end in a `callx`. `fn` has the root for each block. -/
+def functions (T fn : ByteArray) : Nat → UInt32 → ByteArray → ByteArray → ByteArray → (ByteArray × ByteArray) × ByteArray
+  | 0, _, test, calls, size => ((test, calls), size)
+  | k + 1, i, test, calls, size =>
     let r := get fn i
-    let e := kind F i
-    functions F fn k (i + 1) (if e == 2 || e == 4 then calls.set! r.toNat 1 else calls) (add size r (cost F i))
-
-/-- Which blocks look whatever is around them: heads of loops (`test` comes with those), blocks that end in a `callx`, and entries of functions
-    that call or cost more than `bound`. -/
-def looksFirst (F fn calls size : ByteArray) : Nat → UInt32 → ByteArray → ByteArray
-  | 0, _, test => test
-  | k + 1, i, test =>
-    looksFirst F fn calls size k (i + 1)
-      (if kind F i == 4 || (entry F i && (calls.get! (get fn i).toNat != 0 || get size (get fn i) > 1024)) then test.set! i.toNat 1 else test)
+    let e := IrOpView.word1 (how T i) &&& 7
+    let size := add size r (cost T i)
+    if e == 2 then functions T fn k (i + 1) test (calls.set! r.toNat 1) size
+    else if e == 4 then functions T fn k (i + 1) (test.set! i.toNat 1) (calls.set! r.toNat 1) size
+    else functions T fn k (i + 1) test calls size
 
 @[inline] def get64 (b : ByteArray) (i : UInt32) : UInt64 := FastByteSlab.baReadU64LE b (SlotWord.off 3 i)
 @[inline] def put64 (b : ByteArray) (i : UInt32) (v : UInt64) : ByteArray := FastByteSlab.baWriteU64LE b (SlotWord.off 3 i) v
 
-/-- The blocks from position `k` on, in slot order: which ones look (`test`), the units since the last look (`run`), and roughly how often
-    each runs, 0 for those that look (`weight`). `est` is what the ways that lead on say about it, `dep` how many loops are around. -/
-def walk (n : UInt32) (F fn order pos size depth : ByteArray) : Nat → UInt32 → UInt32 → ByteArray → ByteArray → ByteArray → ByteArray → (ByteArray × ByteArray) × ByteArray
-  | 0, _, _, test, run, _, weight => ((test, run), weight)
-  | m + 1, k, dep, test, run, est, weight =>
-    let i := get order k
-    let c := cost F i
-    let e := kind F i
-    let j := into F i
-    let own := if j < n && test.get! j.toNat == 0 then get size (get fn j) else 0
+/-- A block looks. -/
+abbrev looks : UInt32 := 0x80000000
+
+/-- The blocks from position `k` on, in slot order: which ones look, the units since the last look (`run`, with `looks` for the ones that do), and how
+    often each runs (`level`), 0 for those that look. Four levels are twice as often, and a loop is worth twelve. In front of its turn a block has there what the
+    ways that lead on say about it. `dep` is how many loops are around. The entry of a function
+    that calls or costs more than `bound` looks. -/
+@[specialize pos order] def walk (n : UInt32) (pos order : UInt32 → UInt32) (T fn calls size depth : ByteArray) : Nat → UInt32 → UInt32 → ByteArray → ByteArray → ByteArray →
+    ByteArray × ByteArray
+  | 0, _, _, _, run, level => (run, level)
+  | m + 1, k, dep, test, run, level =>
+    let i := order k
+    let c := cost T i
+    let w := ways T i
+    let a := IrOpView.word0 w
+    let b := IrOpView.word1 w
+    let h := how T i
+    let j := IrOpView.word0 h
+    let entry := IrOpView.word1 h &&& 8 != 0
+    let e := IrOpView.word1 h &&& 7
+    let own := if j < n then (if test.get! j.toNat == 0 && !heavy j then get size (get fn j) else 0) else 0
     let r := get run i
-    let looks := test.get! i.toNat != 0 || r + c + own > 1024
-    let before := if looks then 0 else r
-    let test := if looks then test.set! i.toNat 1 else test
-    let after := if e == 3 then 0 else before + c + own
+    let look := test.get! i.toNat != 0 || (entry && heavy i) || r + c + own > 1024
+    let after := if e == 3 then 0 else (if look then 0 else r) + c + own
+    let test := if look then test.set! i.toNat 1 else test
+    let run := if look then put run i (r ||| looks) else run
     let dep := dep + get depth k
-    let w := get64 est i
-    let f := if w < 65536 && (w == 0 || entry F i) then 65536 else w
-    let weight := if looks then weight else put64 weight i (f <<< (3 * (if dep < 4 then dep else 4)).toUInt64)
-    let part : UInt64 := if e == 1 then (if f < 4 then 1 else f >>> 1) else f
-    let a := fst F i
-    let b := snd F i
-    let onA := a < n && get pos a > k
-    let onB := b < n && get pos b > k
+    let x := level.get! i.toNat
+    let f := if x < 40 && (x == 0 || entry) then 40 else x
+    let level := level.set! i.toNat (if look then 0 else most127 (f + 12 * (if dep < 4 then dep.toUInt8 else 4)))
+    let onA := a < n && pos a > k
+    let part := if e == 1 then (if f < 5 then 1 else f - 4) else f
     let run := if onA && get run a < after then put run a after else run
-    let run := if onB && get run b < after then put run b after else run
-    let est := if onA then put64 est a (get64 est a + part) else est
-    let est := if onB then put64 est b (get64 est b + part) else est
-    walk n F fn order pos size depth m (k + 1) dep test run est weight
+    let level := if onA then come level a part else level
+    if b < n && pos b > k then
+      walk n pos order T fn calls size depth m (k + 1) dep test (if get run b < after then put run b after else run) (come level b part)
+    else walk n pos order T fn calls size depth m (k + 1) dep test run level
+where
+  /-- The function of block `j` calls, or costs more than `bound`. -/
+  @[inline] heavy (j : UInt32) : Bool := let f := get fn j; calls.get! f.toNat != 0 || get size f > 1024
+  @[inline] most127 (x : UInt8) : UInt8 := if x < 128 then x else 127
+  /-- Another way comes to block `j`, as often as `f` says. -/
+  @[inline] come (level : ByteArray) (j : UInt32) (f : UInt8) : ByteArray :=
+    let x := level.get! j.toNat
+    if x < f then level.set! j.toNat f else if x == f then level.set! j.toNat (most127 (f + 4)) else level
 
-/-- The blocks from `i` on that have a weight, one after the other, how many there are, and the largest weight. -/
-def weighed (weight : ByteArray) : Nat → UInt32 → UInt32 → UInt64 → ByteArray → (UInt32 × UInt64) × ByteArray
-  | 0, _, m, top, xs => ((m, top), xs)
-  | k + 1, i, m, top, xs =>
-    let w := get64 weight i
-    if w == 0 then weighed weight k (i + 1) m top xs
-    else weighed weight k (i + 1) (m + 1) (if top < w then w else top) (put xs m i)
-
-/-- The blocks from `i` on without a weight go to `out` from place `m` on. -/
-def light (weight : ByteArray) : Nat → UInt32 → UInt32 → ByteArray → ByteArray
-  | 0, _, _, out => out
-  | k + 1, i, m, out => if get64 weight i == 0 then light weight k (i + 1) (m + 1) (put out m i) else light weight k (i + 1) m out
-
-@[inline] def digit (weight : ByteArray) (x : UInt32) (mask shift : UInt64) : UInt32 := ((get64 weight x >>> shift) &&& mask).toUInt32
-
-/-- The numbers of `xs` from `i` on go to `out`, each to the place that `at_` has for its digit, and in the order they come. -/
-def scatter (weight xs : ByteArray) (mask shift : UInt64) : Nat → UInt32 → ByteArray → ByteArray → ByteArray
-  | 0, _, _, out => out
-  | n + 1, i, at_, out =>
-    let x := get xs i
-    let b := digit weight x mask shift
-    let k := get at_ b
-    scatter weight xs mask shift n (i + 1) (put at_ b (k + 1)) (put out k x)
-
-/-- How many of `xs` have each digit. -/
-def digits (weight xs : ByteArray) (mask shift : UInt64) : Nat → UInt32 → ByteArray → ByteArray
+/-- How many of the blocks from `i` on have each level. -/
+def counts (level : ByteArray) : Nat → UInt32 → ByteArray → ByteArray
   | 0, _, count => count
-  | n + 1, i, count => digits weight xs mask shift n (i + 1) (add count (digit weight (get xs i) mask shift) 1)
+  | k + 1, i, count => counts level k (i + 1) (add count (level.get! i.toNat).toUInt32 1)
 
-/-- Where the numbers of each digit from `b` down begin when those of the larger digits come first. -/
+/-- Where the blocks of each level from `b` down begin when those of the higher levels come first. -/
 def places : Nat → UInt32 → ByteArray → ByteArray
   | 0, _, count => count
   | b + 1, sum, count => places b (sum + get count b.toUInt32) (put count b.toUInt32 sum)
 
-/-- Sorted by the `bits`-bit digits of the weight from the last on, the largest first; those of one weight stay in order. `top` is what is left of the
-    largest weight. -/
-def radix (weight : ByteArray) (bits : Nat) (m : Nat) : Nat → UInt64 → UInt64 → ByteArray → ByteArray
-  | 0, _, _, xs => xs
-  | fuel + 1, top, shift, xs =>
-    if top == 0 then xs else
-    let base := 1 <<< bits
-    let mask := base.toUInt64 - 1
-    let count := digits weight xs mask shift m 0 (ElfReloc.zeroByteArray (4 * base))
-    -- one digit for all changes nothing
-    let xs := if get count (digit weight (get xs 0) mask shift) == m.toUInt32 then xs
-      else scatter weight xs mask shift m 0 (places base 0 count) (ElfReloc.zeroByteArray xs.size)
-    radix weight bits m fuel (top >>> bits.toUInt64) (shift + bits.toUInt64) xs
+/-- The blocks from `i` on go to `out`, each to the next place of its level. -/
+def scatter (level : ByteArray) : Nat → UInt32 → ByteArray → ByteArray → ByteArray
+  | 0, _, _, out => out
+  | k + 1, i, at_, out =>
+    let b := (level.get! i.toNat).toUInt32
+    let p := get at_ b
+    scatter level k (i + 1) (put at_ b (p + 1)) (put out p i)
 
-/-- The blocks, the heaviest first and those of one weight by number. Many weights are 0, and those blocks are in order already. The table of
-    digits is as large as the program allows; the kernel computes the plans of small ones. -/
-def heaviest (weight : ByteArray) (n : Nat) : ByteArray :=
-  let ((m, top), xs) := weighed weight n 0 0 0 (ElfReloc.zeroByteArray (4 * n))
-  light weight n 0 m (radix weight (if n < 512 then 4 else 11) m.toNat 64 top 0 xs)
+/-- Of the blocks from `i` on that come behind block `i0` of level `l0`, the first one: the highest level, then the lowest number. `b` is the first so far. -/
+def next (level : ByteArray) (l0 : UInt8) (i0 : UInt32) : Nat → UInt32 → UInt32 → UInt32
+  | 0, _, b => b
+  | k + 1, i, b =>
+    let x := level.get! i.toNat
+    next level l0 i0 k (i + 1) (if (x < l0 || (x == l0 && i0 < i)) && (b == 0xffffffff || level.get! b.toNat < x) then i else b)
 
-/- The proposal has two nodes for each block, its label `i` and its end `n + i`, and one for zero, `2 n`. A node is one word. The low half is the
-   parent plus one, or zero at a root. The high half of an edge is its signed displacement. A root instead holds its rank and the distances to the
-   lowest and highest members of its class. Both distances are at most `room`. -/
+/-- The blocks behind block `i0` of level `l0` go to `out` from place `j` on, one after the other. -/
+def picked (level : ByteArray) (n : Nat) : Nat → UInt8 → UInt32 → UInt32 → ByteArray → ByteArray
+  | 0, _, _, _, out => out
+  | k + 1, l0, i0, j, out =>
+    let b := next level l0 i0 n 0 0xffffffff
+    picked level n k (level.get! b.toNat) b (j + 1) (put out j b)
+
+/-- The blocks, those that run most often first, and those of one level by number. A few blocks are picked one by one: the kernel computes the plans of
+    small programs, and the table of levels is large for it. -/
+def heaviest (level : ByteArray) (n : Nat) : ByteArray :=
+  if n < 16 then picked level n n 128 0 0 (ElfReloc.zeroByteArray (4 * n))
+  else scatter level n 0 (places 128 0 (counts level n 0 (ElfReloc.zeroByteArray 512))) (ElfReloc.zeroByteArray (4 * n))
+
+
+/- A forest over the places that have one constant each, 0 for zero. A node is one word. The low half is the parent plus one, or zero at a root. The high half
+   of an edge is its signed displacement. A root instead holds its rank and the distances to the lowest and highest members of its class. Both distances are
+   at most `room`. -/
 namespace Forest
 
 open Trjitt.FastByteSlab
@@ -489,77 +526,54 @@ private def climb (nodes : ByteArray) : Nat → UInt32 → Int32 → UInt64
   let v := get64 nodes x
   if v.toUInt32 == 0 then x.toUInt64 else climb nodes 63 (v.toUInt32 - 1) (delta v)
 
-/-- Put the first endpoint `cost` units above the second. The zero-cost
-    joins are the edge constraints. Later joins implement block release. -/
-private def join (nodes : ByteArray) (x y : UInt32) (cost : Int32) : ByteArray :=
-  let u := find nodes x
-  let v := find nodes y
-  let a := u.toUInt32
-  let b := v.toUInt32
-  if a == b then nodes else
-  let o := delta v + cost - delta u
-  let ra := get64 nodes a
-  let rb := get64 nodes b
-  let l := min (lower rb) (lower ra + o)
-  let h := max (upper rb) (upper ra + o)
-  if h - l > 400 then nodes else
-  let r := (ra >>> 32).toUInt8
-  let s := (rb >>> 32).toUInt8
-  if r ≤ s then
-    let new := root (if r == s then s+1 else s) l h
-    let nodes := if new == rb then nodes else put64 nodes b new
-    put64 nodes a (pair (b+1) o)
-  else
-    let new := root r (l-o) (h-o)
-    let nodes := if new == ra then nodes else put64 nodes a new
-    put64 nodes b (pair (a+1) (-o))
-
-/-- What the ways of the blocks from `i` on ask for: both ends of a way agree, and the constant is 0 at the entries, behind calls, and at exits. -/
-private def connect (first n : UInt32) (F : ByteArray) : Nat → UInt32 → ByteArray → ByteArray
+/-- Lets the blocks of `sorted` from the `j`-th on run free, each unless the constants at its two ends are already known to differ otherwise or the constants
+    around it would lie further apart than `room`. -/
+private def release (T one : ByteArray) (n : UInt32) (sorted : ByteArray) : Nat → UInt32 → ByteArray → ByteArray
   | 0, _, nodes => nodes
-  | k+1, i, nodes =>
-    let z := 2*n
-    let a := fst F i
-    let b := snd F i
-    let a := if a < n then a else z
-    let b := if b < n then b else z
-    let e := kind F i
-    let nodes := if i == first || entry F i then join nodes i z 0 else nodes
-    let nodes := join nodes (n+i) (if e < 2 then a else z) 0
-    let nodes := if e == 0 || e == 5 then nodes else if e == 1 then join nodes (n+i) b 0 else join nodes a z 0
-    connect first n F k (i+1) nodes
-
-/-- Lets the blocks of `sorted` from the `j`-th on run free, each unless its two ends are already known to differ otherwise or the constants around it
-    would lie further apart than `room`. -/
-private def release (F : ByteArray) (n : UInt32) (sorted : ByteArray) : Nat → UInt32 → ByteArray → ByteArray
-  | 0, _, nodes => nodes
-  | k+1, j, nodes =>
+  | k + 1, j, nodes =>
     let i := get sorted j
-    let c := cost F i
-    -- A difference larger than the entire class width cannot fit.
-    release F n sorted k (j+1) (if c > 400 then nodes else join nodes (n+i) i (Int32.ofUInt32 c))
+    let c := cost T i
+    -- a difference larger than the entire class width cannot fit
+    if c > 400 then release T one n sorted k (j + 1) nodes else
+    let a := IrOpView.word0 (ways T i)
+    let x := if IrOpView.word1 (how T i) &&& 7 < 2 && a < n then get one (a + 1) else 0
+    let y := get one (i + 1)
+    if x == y then release T one n sorted k (j + 1) nodes else
+    let u := find nodes x
+    let v := find nodes y
+    let a := u.toUInt32
+    let b := v.toUInt32
+    if a == b then release T one n sorted k (j + 1) nodes else
+    let o := delta v + Int32.ofUInt32 c - delta u
+    let ra := get64 nodes a
+    let rb := get64 nodes b
+    let l := min (lower rb) (lower ra + o)
+    let h := max (upper rb) (upper ra + o)
+    if h - l > 400 then release T one n sorted k (j + 1) nodes else
+    let r := (ra >>> 32).toUInt8
+    let s := (rb >>> 32).toUInt8
+    if r ≤ s then
+      let new := root (if r == s then s + 1 else s) l h
+      let nodes := if new == rb then nodes else put64 nodes b new
+      release T one n sorted k (j + 1) (put64 nodes a (pair (b + 1) o))
+    else
+      let new := root r (l - o) (h - o)
+      let nodes := if new == ra then nodes else put64 nodes a new
+      release T one n sorted k (j + 1) (put64 nodes b (pair (a + 1) (-o)))
 
-@[inline] private def phiAt (nodes : ByteArray) (zero : UInt64) (i : UInt32) : Int32 :=
-  let u := find nodes i
-  if u.toUInt32 == zero.toUInt32 then delta u - delta zero else delta u
+/-- The constant at the label of each block from `i` on: 0 at the entries. In a class without an entry any one may be 0; there it is
+    that of the root. -/
+private def constants (nodes : ByteArray) (zero : UInt64) : Nat → UInt32 → ByteArray → ByteArray → ByteArray
+  | 0, _, _, phi => phi
+  | k + 1, i, one, phi =>
+    let u := find nodes (get one (i + 1))
+    let d := if u.toUInt32 == zero.toUInt32 then delta u - delta zero else delta u
+    constants nodes zero k (i + 1) one (put phi i d.toUInt32)
 
-/-- The plan of the blocks from `i` on. -/
-private def finish (F fn : ByteArray) (n : UInt32) (nodes : ByteArray) (zero : UInt64) (test calls run size : ByteArray) : Nat → UInt32 → Array At → Array At
-  | 0, _, out => out
-  | k+1, i, out =>
-    let a := phiAt nodes zero i
-    -- A successful release makes this difference zero, including for
-    -- endpoints already in the same class. No separate flag is needed.
-    let charge := (a - phiAt nodes zero (n+i)).toInt + (cost F i).toNat
-    let f := get fn i
-    finish F fn n nodes zero test calls run size k (i+1)
-      (out.push { phi := a.toInt, charge, test := test.get! i.toNat != 0, sure := (sure F i).toNat, run := (get run i).toNat, out := (get size f).toNat,
-                  leaf := calls.get! f.toNat == 0 })
-
-def propose (first n : UInt32) (F fn sorted test calls run size : ByteArray) : Array At :=
+def propose (T one sorted : ByteArray) (n : UInt32) : ByteArray :=
   let m := n.toNat
-  let nodes := release F n sorted m 0 (connect first n F m 0 (ElfReloc.zeroByteArray (8 * (2*m+1))))
-  finish F fn n nodes (find nodes (2*n)) test calls run size m 0 (Array.mkEmpty m)
+  let nodes := release T one n sorted m 0 (ElfReloc.zeroByteArray (8 * (m + 1)))
+  constants nodes (find nodes 0) m 0 one (ElfReloc.zeroByteArray (4 * m))
 
 end Forest
 
@@ -568,35 +582,116 @@ end Forest
 @[noinline] def scratch (a b c : Nat) : (ByteArray × ByteArray) × ByteArray :=
   ((ElfReloc.zeroByteArray a, ElfReloc.zeroByteArray b), ElfReloc.zeroByteArray c)
 
+/-- What the proposal leaves of each block: the constant at its label, the units since the last look (`run`, with `looks` where the block looks), and its
+    function. And at the root of each function whether it calls, and what its blocks cost. -/
+structure Tables where
+  phi   : ByteArray
+  run   : ByteArray
+  fn    : ByteArray
+  size  : ByteArray
+  calls : ByteArray
+
+/-- With the blocks at the places `pos`, which hold the blocks `order`. -/
+@[specialize pos order] def tables (T : ByteArray) (n : UInt32) (pos order : UInt32 → UInt32) : Tables :=
+  let m := n.toNat
+  let ((test, calls), up) := scratch m m (4 * m)
+  let ((run, depth), one) := scratch (4 * m) (4 * m + 4) (4 * m + 4)
+  let ((test, depth), (up, one)) := flow n (2 * m) pos T m 0 test depth (singles m 0 up) (singles (m + 1) 0 one)
+  let fn := flattenU m 0 up
+  let one := flattenU (m + 1) 0 one
+  let ((test, calls), size) := functions T fn m 0 test calls (ElfReloc.zeroByteArray (4 * m))
+  let (run, level) := walk n pos order T fn calls size depth m 0 0 test run (ElfReloc.zeroByteArray m)
+  ⟨Forest.propose T one (heaviest level m) n, run, fn, size, calls⟩
+
+/-- The tables, whatever order the blocks are in. Not a part of `proposed`: inside of a function that waits for its own `callee` nothing is specialized. -/
+def tablesOf (ir : PackedIrProg) (recs idx T : ByteArray) (n : UInt32) : Tables :=
+  let m := n.toNat
+  if ascending recs m 0 0 then tables T n (fun i => i) (fun k => k)
+  else
+    let ((order, pos), _) := scratch (4 * m) (4 * m + 4) 0
+    let (order, pos) := inOrder idx ir.numSlots 0 0 order pos
+    tables T n (get pos) (get order)
+
 end Plan
 
-open Plan Table in
-/-- The proposal for the blocks of table `F`. -/
-def propose (ir : PackedIrProg) (hs : Array X64Stream.Header) (idx F : ByteArray) : Array At :=
-  let n := hs.size
-  let w := n.toUInt32
-  let ((order, pos), depth) := scratch (4 * n) (4 * n + 4) (4 * n + 4)
-  let (order, pos) := if n != 0 && ascending hs (n - 1) 1 hs[0]!.startPc then (Partition.singles n 0 order, Partition.singles n 0 pos)
-    else inOrder idx ir.numSlots 0 0 order pos
-  let ((test, calls), up) := scratch n n (4 * n)
-  let ((test, depth), up) := flow w (2 * n) pos F n 0 test depth (Partition.singles n 0 up)
-  let ((run, size), est) := scratch (4 * n) (4 * n) (8 * n)
-  let fn := Partition.flattenU n 0 up
-  let (calls, size) := functions F fn n 0 calls size
-  let test := looksFirst F fn calls size n 0 test
-  let ((test, run), weight) := walk w F fn order pos size depth n 0 0 test run est (ElfReloc.zeroByteArray (8 * n))
-  Forest.propose (look idx w ir.entryPc.toUInt32) w F fn (heaviest weight n) test calls run size
+/-! ### The proposal, checked block by block -/
 
-/-- The table of all blocks, or nothing. -/
-@[inline] def tableOf (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (idx : ByteArray) : ByteArray :=
-  if ir.numSlots < 0x800000 && hs.size < 0x800000 && ir.slots.size % 16 == 0 then Table.facts ir hs callee idx hs.size.toUInt32 hs.size 0 (ElfReloc.zeroByteArray (32 * hs.size)) else .empty
+open Table Plan
+
+/-- A constant near 0. -/
+@[inline] def near (x : UInt32) : Bool := x + 0x40000 ≤ 0x80000
+
+/-- Whether the way to block `j` is right: there the constant is `behind`, it is the same function, and the block looks or `after` units may have run. -/
+@[inline] def wayOk (P : Tables) (n behind f after j : UInt32) : Bool :=
+  if j < n then
+    if get P.phi j == behind then
+      if get P.fn j == f then after ≤ get P.run j else false
+    else false
+  else behind == 0
+
+/-- The constant where block `i` ends. -/
+@[inline] def behindOf (T : ByteArray) (P : Tables) (n i : UInt32) : UInt32 :=
+  let a := IrOpView.word0 (ways T i)
+  if IrOpView.word1 (how T i) &&& 7 < 2 && a < n then get P.phi a else 0
+
+/-- What block `i` does in the plan. -/
+@[inline] def planned (T : ByteArray) (P : Tables) (n i : UInt32) : At :=
+  let phi := (Int32.ofUInt32 (get P.phi i)).toInt
+  let f := (get P.fn i)
+  { phi, charge := (Int32.ofUInt32 (get P.phi i - behindOf T P n i + cost T i)).toInt, test := looks ≤ get P.run i, sure := (sure T i).toNat,
+    run := (get P.run i &&& 0x7fffffff).toNat, out := (get P.size f).toNat, leaf := P.calls.get! f.toNat == 0 }
+
+/-- What the function that starts at block `j` adds to the units since the last look. -/
+@[inline] def ownOf (P : Tables) (n j : UInt32) : UInt32 := if j < n then (if looks ≤ get P.run j then 0 else get P.size (get P.fn j)) else 0
+
+/-- Whether that is right, for a block that costs `c` and ends with the constant `behind` in the way `e`. `before` units may have run since the last look when it
+    is over, its function costs `all`, and `cap` is more than any function may cost. -/
+@[inline] def rightW (P : Tables) (n cap c behind a b j e phi r f all before : UInt32) (calls home entry first : Bool) : Bool :=
+  if !home || c == 0 || c > 1024 || before > 1024 then false else
+  if !near phi || !near behind || all > cap then false else
+  if (entry || first) && phi != 0 then false else
+  if entry && r < looks && (calls || all > 1024) then false else
+  if e == 0 then wayOk P n behind f before a
+  else if e == 1 then
+    if wayOk P n behind f before a then wayOk P n behind f before b else false
+  else if e == 5 then calls || before ≤ all
+  else if e == 3 then wayOk P n 0 f 0 a
+  else if !calls then false
+  else if e == 4 then if looks ≤ r then wayOk P n 0 f before a else false
+  else if e == 2 then
+    if ownOf P n j ≤ cap then wayOk P n 0 f (before + ownOf P n j) a else false
+  else false
+
+/-- Whether what block `i` does is right. -/
+@[inline] def rightAt (T : ByteArray) (P : Tables) (n cap i : UInt32) : Bool :=
+  let h := how T i
+  let w := ways T i
+  let r := get P.run i
+  let f := get P.fn i
+  let c := cost T i
+  rightW P n cap c (behindOf T P n i) (IrOpView.word0 w) (IrOpView.word1 w) (IrOpView.word0 h) (IrOpView.word1 h &&& 7) (get P.phi i) r f
+    (get P.size f) ((if looks ≤ r then 0 else r) + c) (P.calls.get! f.toNat != 0) (IrOpView.word1 h &&& 32 != 0) (IrOpView.word1 h &&& 8 != 0) (IrOpView.word1 h &&& 16 != 0)
+
+/-- The plan of the blocks from `i` on behind `out`, or nothing as soon as a block is not right. -/
+def finish (T : ByteArray) (P : Tables) (n cap : UInt32) : Nat → UInt32 → Array At → Array At
+  | 0, _, out => out
+  | k + 1, i, out =>
+    if rightAt T P n cap i then finish T P n cap k (i + 1) (out.push (planned T P n i)) else #[]
+
+/-- A right plan for the blocks of `recs`, or none. -/
+@[specialize callee] def proposed (ir : PackedIrProg) (hs : Array X64Stream.Header) (recs : ByteArray) (callee : Nat → Bool) : Array At :=
+  if hs.size == 0 || ir.numSlots ≥ 0x800000 || hs.size ≥ 0x800000 || ir.slots.size % 16 != 0 then #[] else
+  let m := hs.size
+  let n := m.toUInt32
+  let idx := Table.starts ir hs
+  let T := Table.ends ir recs callee idx n ir.entryPc.toUInt32 m 0 (ByteArray.emptyWithCapacity (24 * m))
+  if T.size == 0 then #[] else
+  let P := Plan.tablesOf ir recs idx T n
+  finish T P n (255 * ir.numSlots).toUInt32 m 0 (Array.mkEmpty m)
 
 /-- A proposal for the meter checker. -/
-@[irreducible] def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool)
-    (_ends : Array (End × Nat)) : Array At :=
-  let idx := Table.starts ir hs
-  let F := tableOf ir hs callee idx
-  if F.size == 0 then #[] else propose ir hs idx F
+@[irreducible] def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (_ends : Array (End × Nat)) : Array At :=
+  proposed ir hs (Table.recsOf ir hs) callee
 
 /-- No constant is further from 0 than this. -/
 def reach : Nat := 2 ^ 20
@@ -651,54 +746,63 @@ def checked (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → 
   let ms := make ir hs callee ends
   if check ir hs callee ends ms then ms else plain ir hs
 
-/-! ### The check over the words -/
+/-! ### The records -/
 
-/-- The way to block `j`. -/
-@[inline] def stepTo (ms : Array At) (n : Nat) (m : At) (behind : Int) (j : UInt32) (after : Nat) : Bool :=
-  let j := j.toNat
-  if j < n then
-    let k := ms[j]!
-    k.phi == behind && k.out == m.out && k.leaf == m.leaf && k.room after
-  else behind == 0
+theorem at8_eq (b : ByteArray) (q : UInt32) : at8 b q = rq b q.toNat := by
+  unfold at8 rq; rw [SlotWord.off_eq (by decide)]; rfl
 
-open Table in
-/-- `blockOk`, by the table of the blocks. -/
-def blockOkU (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (ms : Array At) (idx F : ByteArray) (i : Nat) : Bool :=
-  let n := hs.size
-  let w := i.toUInt32
-  let h := hs[i]!
-  let m := ms[i]!
-  let cost := h.blockMaxCu.toNat
-  let behind : Int := m.phi - m.charge + cost
-  let before := if m.test then 0 else m.run
-  let starts := callee h.startPc.toNat
-  (look idx n.toUInt32 h.startPc).toNat == i && m.sure == (sure F w).toNat && decide (0 < cost) && decide (before + cost ≤ bound) &&
-  decide (m.phi.natAbs ≤ reach) && decide (m.charge.natAbs ≤ reach) &&
-  decide (m.out ≤ 255 * ir.numSlots) &&
-  (!(starts || h.startPc.toNat == ir.entryPc) || m.phi == 0) &&
-  (!starts || m.test || (m.leaf && decide (m.out ≤ bound))) &&
-  let e := kind F w
-  if e == 0 then stepTo ms n m behind (fst F w) (before + cost)
-  else if e == 1 then stepTo ms n m behind (fst F w) (before + cost) && stepTo ms n m behind (snd F w) (before + cost)
-  else if e == 2 then
-    let j := (into F w).toNat
-    let own := if j < n && !ms[j]!.test then ms[j]!.out else 0
-    !m.leaf && behind == 0 && stepTo ms n m behind (fst F w) (before + cost + own)
-  else if e == 3 then behind == 0 && stepTo ms n m behind (fst F w) 0
-  else if e == 4 then !m.leaf && m.test && behind == 0 && stepTo ms n m behind (fst F w) (before + cost)
-  else behind == 0 && (!m.leaf || decide (before + cost ≤ m.out))
+theorem quad {i w : UInt32} (hi : i.toNat < 2 ^ 23) (hw : w.toNat < 4) : (4 * i + w).toNat = 4 * i.toNat + w.toNat := by
+  rw [UInt32.toNat_add, UInt32.toNat_mul, show (4 : UInt32).toNat = 4 from rfl]; omega
 
-/-- One table of the blocks for the proposal and for the check. -/
-@[specialize callee] def checkedOwned (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) : Array At :=
-  let idx := Table.starts ir hs
-  let F := tableOf ir hs callee idx
-  if F.size == 0 then (if hs.size == 0 then #[] else plain ir hs) else
-  let ms := propose ir hs idx F
-  if ms.size == hs.size && Nat.all hs.size (fun i _ => blockOkU ir hs callee ms idx F i) then ms else plain ir hs
+theorem quad0 {i : UInt32} (hi : i.toNat < 2 ^ 23) : (4 * i).toNat = 4 * i.toNat := by
+  rw [UInt32.toNat_mul, show (4 : UInt32).toNat = 4 from rfl]; omega
+
+theorem three {i w : UInt32} (hi : i.toNat < 2 ^ 23) (hw : w.toNat < 3) : (3 * i + w).toNat = 3 * i.toNat + w.toNat := by
+  rw [UInt32.toNat_add, UInt32.toNat_mul, show (3 : UInt32).toNat = 3 from rfl]; omega
+
+theorem three0 {i : UInt32} (hi : i.toNat < 2 ^ 23) : (3 * i).toNat = 3 * i.toNat := by
+  rw [UInt32.toNat_mul, show (3 : UInt32).toNat = 3 from rfl]; omega
+
+/-- The words of one block in the records. -/
+def RecAt (ir : PackedIrProg) (hs : Array X64Stream.Header) (b : ByteArray) (i : Nat) : Prop :=
+  rq b (4 * i) = IrOpView.packHi hs[i]!.startPc hs[i]!.endPc ∧ rq b (4 * i + 1) = hs[i]!.blockMaxCu.toUInt64 ∧
+  rq b (4 * i + 2) = IrOpView.packHi (IrOpView.word1 (scanned ir hs[i]!)) (IrOpView.word0 (scanned ir hs[i]!))
+
+theorem recsFrom_spec (ir : PackedIrProg) (hs : Array X64Stream.Header) : ∀ (k i : Nat) (b : ByteArray), b.size = 8 * (4 * i) → (∀ j, j < i → RecAt ir hs b j) →
+    ∀ j, j < i + k → RecAt ir hs (recsFrom ir hs k i b) j
+  | 0, _, _, _, h => h
+  | k + 1, i, b, hb, h => by
+    intro j hj
+    unfold recsFrom
+    dsimp only
+    refine recsFrom_spec ir hs k (i + 1) _ (by simp only [FlatSlab.push_size]; omega) (fun j hj => ?_) j (by omega)
+    by_cases e : j = i
+    · subst e
+      unfold RecAt
+      refine ⟨?_, ?_, ?_⟩
+      · rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega),
+          FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push_self hb]
+      · rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega),
+          FlatSlab.rq_push_self (by simp only [FlatSlab.push_size]; omega)]
+      · rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push_self (by simp only [FlatSlab.push_size]; omega)]
+    · have hj : j < i := by omega
+      have keep : ∀ q, q < 4 * i → rq (push (push (push (push b (IrOpView.packHi hs[i]!.startPc hs[i]!.endPc)) hs[i]!.blockMaxCu.toUInt64)
+          (IrOpView.packHi (IrOpView.word1 (scanned ir hs[i]!)) (IrOpView.word0 (scanned ir hs[i]!)))) 0) q = rq b q := fun q hq => by
+        rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega),
+          FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by omega)]
+      obtain ⟨h1, h2, h3⟩ := h j hj
+      exact ⟨by rw [keep _ (by omega)]; exact h1, by rw [keep _ (by omega)]; exact h2, by rw [keep _ (by omega)]; exact h3⟩
+
+theorem recsOf_ok (ir : PackedIrProg) {hs : Array X64Stream.Header} (hn : hs.size < 2 ^ 23) : Recs ir hs (recsOf ir hs) := by
+  have h := recsFrom_spec ir hs hs.size 0 (ByteArray.emptyWithCapacity (32 * hs.size)) rfl fun j hj => absurd hj (Nat.not_lt_zero _)
+  refine ⟨fun i hi => ?_, fun i hi => ?_, fun i hi => ?_⟩ <;> obtain ⟨h1, h2, h3⟩ := h i.toNat (by omega) <;> unfold recsOf <;> rw [at8_eq]
+  · rw [quad0 (by omega)]; exact h1
+  · rw [quad (by omega) (by decide)]
+    refine (congrArg IrOpView.word0 h2).trans ?_
+    exact UInt32.toNat_inj.mp (by simp [IrOpView.word0])
+  · rw [quad (by omega) (by decide)]; exact h3
 
 /-! ### The words are the numbers -/
-
-open Table
 
 theorem off2 (i : UInt32) : SlotWord.off 2 i = 4 * i.toNat := by rw [SlotWord.off_eq (by decide)]; rfl
 
@@ -884,63 +988,6 @@ theorem scanU_spec {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {endPc : UI
       rw [ite_eq_left he, e1, e2, e3, show Nat.toUInt32 1 = 1 from rfl]
     · rw [ite_eq_right he]
 
-/-- How the table says that a block ends: `B` numbers the blocks by their slots. -/
-def EndAs (F : ByteArray) (i : UInt32) (B : Nat → Nat) : End → Prop
-  | .jump t => kind F i = 0 ∧ (fst F i).toNat = B t
-  | .cond t e => kind F i = 1 ∧ (fst F i).toNat = B t ∧ (snd F i).toNat = B e
-  | .call t r => kind F i = 2 ∧ (fst F i).toNat = B r ∧ (into F i).toNat = B t
-  | .host r => kind F i = 3 ∧ (fst F i).toNat = B r
-  | .callx r => kind F i = 4 ∧ (fst F i).toNat = B r
-  | .exit => kind F i = 5
-
-/-- The table says of block `i` what the scan does. -/
-def Says (F : ByteArray) (i : UInt32) (B : Nat → Nat) (es : End × Nat) : Prop := (sure F i).toNat = es.2 ∧ EndAs F i B es.1
-
-theorem word_at {i w : UInt32} (hi : i.toNat < 2 ^ 23) (hw : w.toNat < 8) : (8 * i + w).toNat = 8 * i.toNat + w.toNat := by
-  rw [UInt32.toNat_add, UInt32.toNat_mul, show (8 : UInt32).toNat = 8 from rfl]; omega
-
-theorem word_ne {i j w v : UInt32} (hi : i.toNat < 2 ^ 23) (hj : j.toNat < 2 ^ 23) (hw : w.toNat < 8) (hv : v.toNat < 8) (h : i ≠ j ∨ w ≠ v) : 8 * i + w ≠ 8 * j + v := fun e => by
-  have e := congrArg UInt32.toNat e
-  rw [word_at hi hw, word_at hj hv] at e
-  rcases h with h | h
-  · exact h (UInt32.toNat_inj.mp (by omega))
-  · exact h (UInt32.toNat_inj.mp (by omega))
-
-theorem set5_size (F : ByteArray) (i a b c s k : UInt32) : (set5 F i a b c s k).size = F.size := by unfold set5; simp only [put_size]
-
-theorem set5_self {F : ByteArray} {i : UInt32} (hi : i.toNat < 2 ^ 23) (hs : 32 * i.toNat + 32 ≤ F.size) (a b c s k : UInt32) :
-    fst (set5 F i a b c s k) i = a ∧ snd (set5 F i a b c s k) i = b ∧ into (set5 F i a b c s k) i = c ∧ sure (set5 F i a b c s k) i = s ∧ kind (set5 F i a b c s k) i = k := by
-  have n : ∀ w v : UInt32, w.toNat < 8 → v.toNat < 8 → w ≠ v → 8 * i + w ≠ 8 * i + v := fun w v h1 h2 h3 => word_ne hi hi h1 h2 (.inr h3)
-  have z : ∀ (G : ByteArray) (w : UInt32), G.size = F.size → w.toNat < 8 → 4 * (8 * i + w).toNat + 4 ≤ G.size := fun G w h1 h2 => by rw [word_at hi h2, h1]; omega
-  unfold fst snd into sure kind fact set5
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · rw [get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_ne (n _ _ (by decide) (by decide) (by decide)),
-      get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_self (z _ _ rfl (by decide))]
-  · rw [get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_ne (n _ _ (by decide) (by decide) (by decide)),
-      get_put_self (z _ _ (by simp only [put_size]) (by decide))]
-  · rw [get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_self (z _ _ (by simp only [put_size]) (by decide))]
-  · rw [get_put_ne (n _ _ (by decide) (by decide) (by decide)), get_put_self (z _ _ (by simp only [put_size]) (by decide))]
-  · rw [get_put_self (z _ _ (by simp only [put_size]) (by decide))]
-
-/-- Two tables with the same words for block `j`. -/
-def Alike (F G : ByteArray) (j : UInt32) : Prop := ∀ w : UInt32, w.toNat < 8 → fact G j w = fact F j w
-
-theorem Alike.put {F G : ByteArray} {i j : UInt32} (h : Alike F G j) (hi : i.toNat < 2 ^ 23) (hj : j.toNat < 2 ^ 23) (hne : i ≠ j) {w : UInt32} (hw : w.toNat < 8) (v : UInt32) :
-    Alike F (put G (8 * i + w) v) j := fun w' h' => by
-  unfold fact; rw [get_put_ne (word_ne hi hj hw h' (.inl hne))]; exact h w' h'
-
-theorem Alike.says {F G : ByteArray} {j : UInt32} (h : Alike F G j) {B : Nat → Nat} {es : End × Nat} (H : Says F j B es) : Says G j B es := by
-  have h1 : fst G j = fst F j := h 1 (by decide)
-  have h2 : snd G j = snd F j := h 2 (by decide)
-  have h3 : into G j = into F j := h 3 (by decide)
-  have h4 : sure G j = sure F j := h 4 (by decide)
-  have h5 : kind G j = kind F j := h 5 (by decide)
-  unfold Says EndAs at *
-  rw [h1, h2, h3, h4, h5]; exact H
-
-theorem alike_set5 {F : ByteArray} {i j : UInt32} (hi : i.toNat < 2 ^ 23) (hj : j.toNat < 2 ^ 23) (hne : i ≠ j) (a b c s k : UInt32) : Alike F (set5 F i a b c s k) j :=
-  ((((Alike.put (F := F) (G := F) (fun _ _ => rfl) hi hj hne (by decide) a).put hi hj hne (by decide) b).put hi hj hne (by decide) c).put hi hj hne (by decide) s).put hi hj hne (by decide) k
-
 theorem jump_lt (pc : Nat) (h : pc < 2 ^ 24) (o : Int16) : jumpTargetPc pc o < 2 ^ 32 := by
   have := Int16.toInt_lt o
   unfold jumpTargetPc
@@ -966,24 +1013,68 @@ theorem endOf_lt (op : IrOpView) {pc endPc : Nat} (h : pc < 2 ^ 23) (he : endPc 
       | (show endPc < 2 ^ 32; omega)
   | _ => show endPc < 2 ^ 32; omega
 
-theorem setEnd_spec {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {idx F : ByteArray} {n i endPc : UInt32} {r : UInt64} {B : Nat → Nat} (hB : ∀ pc : UInt32, (look idx n pc).toNat = B pc.toNat)
-    (hi : i.toNat < 2 ^ 23) (hs : 32 * i.toNat + 32 ≤ F.size) (he : endPc.toNat < 2 ^ 23) (hp : IrOpView.word0 r = 0xffffffff ∨ (IrOpView.word0 r).toNat < 2 ^ 23) :
-    (setEnd ir idx F n i (IrOpView.word0 r) endPc (IrOpView.word1 r)).size = F.size ∧ Says (setEnd ir idx F n i (IrOpView.word0 r) endPc (IrOpView.word1 r)) i B (ended ir endPc r) ∧
-      ∀ j : UInt32, j.toNat < 2 ^ 23 → i ≠ j → Alike F (setEnd ir idx F n i (IrOpView.word0 r) endPc (IrOpView.word1 r)) j := by
+/-- How the table says that a block ends: `B` numbers the blocks by their slots, and `s` is what it says of the start. -/
+def EndAs (T : ByteArray) (i : UInt32) (B : Nat → Nat) (s : UInt32) (e : End) : Prop :=
+  ∃ a b j k : UInt32, ways T i = IrOpView.packHi a b ∧ how T i = IrOpView.packHi j (k ||| s) ∧
+    match e with
+    | .jump t => k = 0 ∧ a.toNat = B t
+    | .cond t e => k = 1 ∧ a.toNat = B t ∧ b.toNat = B e
+    | .call t r => k = 2 ∧ a.toNat = B r ∧ j.toNat = B t
+    | .host r => k = 3 ∧ a.toNat = B r
+    | .callx r => k = 4 ∧ a.toNat = B r
+    | .exit => k = 5
+
+theorem push2_size (T : ByteArray) (a b j k : UInt32) : (push2 T a b j k).size = T.size + 16 := by unfold push2; simp only [FlatSlab.push_size]
+
+theorem push2_at {T : ByteArray} {i : UInt32} (hi : i.toNat < 2 ^ 23) (hs : T.size = 24 * i.toNat) (a b j k : UInt32) (v : UInt64) :
+    ways (push (push2 T a b j k) v) i = IrOpView.packHi a b ∧ how (push (push2 T a b j k) v) i = IrOpView.packHi j k ∧ units (push (push2 T a b j k) v) i = v := by
+  have h1 : (1 : UInt32).toNat = 1 := rfl
+  have h2 : (2 : UInt32).toNat = 2 := rfl
+  unfold ways how units push2
+  rw [at8_eq, at8_eq, at8_eq, three0 hi, three hi (by decide), three hi (by decide)]
+  refine ⟨?_, ?_, ?_⟩
+  · rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push_self (by omega)]
+  · rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push_self (by simp only [FlatSlab.push_size]; omega)]
+  · rw [FlatSlab.rq_push_self (by simp only [FlatSlab.push_size]; omega)]
+
+theorem push2_before {T : ByteArray} {i q : UInt32} (hi : i.toNat < 2 ^ 23) (hs : T.size = 24 * i.toNat) (hq : q < i) (a b j k : UInt32) (v : UInt64) :
+    ways (push (push2 T a b j k) v) q = ways T q ∧ how (push (push2 T a b j k) v) q = how T q ∧ units (push (push2 T a b j k) v) q = units T q := by
+  have hq := UInt32.lt_iff_toNat_lt.mp hq
+  have h1 : (1 : UInt32).toNat = 1 := rfl
+  have h2 : (2 : UInt32).toNat = 2 := rfl
+  unfold ways how units push2
+  rw [at8_eq, at8_eq, at8_eq, at8_eq, at8_eq, at8_eq, three0 (by omega), three (by omega) (by decide), three (by omega) (by decide)]
+  refine ⟨?_, ?_, ?_⟩ <;>
+    rw [FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by simp only [FlatSlab.push_size]; omega), FlatSlab.rq_push (by omega)]
+
+theorem branch4 : ∀ t : UInt8, t - 11 < 4 → t = 11 ∨ t = 12 ∨ t = 13 ∨ t = 14 := SlotWord.tag_all (by decide +kernel)
+
+theorem endAt_spec {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {idx T : ByteArray} {n i endPc : UInt32} {r : UInt64} {B : Nat → Nat}
+    (hB : ∀ pc : UInt32, (look idx n pc).toNat = B pc.toNat) (hi : i.toNat < 2 ^ 23) (hs : T.size = 24 * i.toNat) (he : endPc.toNat < 2 ^ 23)
+    (hp : IrOpView.word0 r = 0xffffffff ∨ (IrOpView.word0 r).toNat < 2 ^ 23) (s : UInt32) (v : UInt64) :
+    ∃ a b j k, endAt ir idx T n (IrOpView.word0 r) endPc s = push2 T a b j k ∧
+      EndAs (push (push2 T a b j k) v) i B s (ended ir endPc r).1 := by
   unfold ended
-  generalize IrOpView.word1 r = s
+  dsimp only
   generalize IrOpView.word0 r = pc at hp
   have hB' : ∀ t : Nat, t < 2 ^ 32 → (look idx n t.toUInt32).toNat = B t := fun t ht => by rw [hB]; congr 1; exact Nat.mod_eq_of_lt ht
   -- one way to write it down
-  have key : ∀ (a b c k : UInt32) (e : End), (fst (set5 F i a b c s k) i = a → snd (set5 F i a b c s k) i = b → into (set5 F i a b c s k) i = c → kind (set5 F i a b c s k) i = k →
-      EndAs (set5 F i a b c s k) i B e) → (set5 F i a b c s k).size = F.size ∧ Says (set5 F i a b c s k) i B (e, s.toNat) ∧
-        ∀ j : UInt32, j.toNat < 2 ^ 23 → i ≠ j → Alike F (set5 F i a b c s k) j := fun a b c k e h => by
-    obtain ⟨h1, h2, h3, h4, h5⟩ := set5_self hi hs a b c s k
-    exact ⟨set5_size .., ⟨congrArg UInt32.toNat h4, h h1 h2 h3 h5⟩, fun j hj hne => alike_set5 hi hj hne a b c s k⟩
-  unfold setEnd
+  have key : ∀ (a b j k : UInt32) (e : End), (match e with
+      | .jump t => k = 0 ∧ a.toNat = B t
+      | .cond t e => k = 1 ∧ a.toNat = B t ∧ b.toNat = B e
+      | .call t r => k = 2 ∧ a.toNat = B r ∧ j.toNat = B t
+      | .host r => k = 3 ∧ a.toNat = B r
+      | .callx r => k = 4 ∧ a.toNat = B r
+      | .exit => k = 5) → ∀ k', k' = (k ||| s) →
+      ∃ a' b' j' k'', push2 T a b j k' = push2 T a' b' j' k'' ∧ EndAs (push (push2 T a' b' j' k'') v) i B s e := fun a b j k e h k' hk => by
+    subst hk
+    obtain ⟨h1, h2, _⟩ := push2_at hi hs a b j (k ||| s) v
+    exact ⟨a, b, j, _, rfl, a, b, j, k, h1, h2, h⟩
+  have k0 : s = (0 ||| s) := UInt32.zero_or.symm
+  unfold endAt
   by_cases hff : pc = 0xffffffff
   · rw [ite_eq_left (beq_iff_eq.mpr hff), ite_eq_left hff]
-    exact key _ _ _ _ _ fun h1 _ _ h4 => ⟨h4, by rw [h1]; exact hB _⟩
+    exact key _ _ _ 0 (.jump _) ⟨rfl, hB _⟩ _ k0
   rw [ite_eq_right (by rw [beq_iff_eq]; exact hff), ite_eq_right hff]
   have hp := hp.resolve_left hff
   dsimp only
@@ -998,37 +1089,57 @@ theorem setEnd_spec {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {idx F : B
   · rename_i ht
     have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .cond (jumpTargetPc pc.toNat (Int16.ofUInt16 (IrOpView.half2 lo))) endPc.toNat := by
       rw [hw]; unfold IrOpView.decodeSlot
-      simp only [Bool.or_eq_true, beq_iff_eq] at ht
-      rcases ht with ((t | t) | t) | t <;> rw [t] <;> rfl
+      rcases branch4 _ ht with t | t | t | t <;> rw [t] <;> rfl
     rw [e]
-    exact key _ _ _ _ _ fun h1 h2 _ h4 => ⟨h4, by rw [h1, hB, jt], by rw [h2, hB]⟩
+    exact key _ _ _ 1 (.cond _ _) ⟨rfl, by rw [hB, jt], hB _⟩ _ rfl
   split
   · rename_i ht
     have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .jump (jumpTargetPc pc.toNat (Int16.ofUInt16 (IrOpView.half2 lo))) := by
       rw [hw]; unfold IrOpView.decodeSlot; rw [beq_iff_eq.mp ht]; rfl
     rw [e]
-    exact key _ _ _ _ _ fun h1 _ _ h4 => ⟨h4, by rw [h1, hB, jt]⟩
+    exact key _ _ _ 0 (.jump _) ⟨rfl, by rw [hB, jt]⟩ _ k0
   split
   · rename_i ht
     have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .cond (jumpTargetPc (pc.toNat + 1) (Int16.ofUInt16 (IrOpView.half2 lo))) endPc.toNat := by
       rw [hw]; unfold IrOpView.decodeSlot; rw [beq_iff_eq.mp ht]; rfl
     rw [e]
-    exact key _ _ _ _ _ fun h1 h2 _ h4 => ⟨h4, by rw [h1, hB, jt'], by rw [h2, hB]⟩
+    exact key _ _ _ 1 (.cond _ _) ⟨rfl, by rw [hB, jt'], hB _⟩ _ rfl
   split
   · rename_i ht
     have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .host endPc.toNat := by
       rw [hw]; unfold IrOpView.decodeSlot; rw [beq_iff_eq.mp ht]; rfl
     rw [e]
-    exact key _ _ _ _ _ fun h1 _ _ h4 => ⟨h4, by rw [h1, hB]⟩
+    exact key _ _ _ 3 (.host _) ⟨rfl, hB _⟩ _ rfl
+  split
+  · rename_i ht
+    have key2 : ∀ t : UInt8, among 0x0ff803fe t = true → t = 1 ∨ t = 2 ∨ t = 3 ∨ t = 4 ∨ t = 5 ∨ t = 6 ∨ t = 7 ∨ t = 8 ∨ t = 9 ∨ t = 19 ∨ t = 20 ∨ t = 21 ∨ t = 22 ∨ t = 23 ∨ t = 24 ∨
+      t = 25 ∨ t = 26 ∨ t = 27 := SlotWord.tag_all (by decide +kernel)
+    have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .jump endPc.toNat := by
+      rw [hw]; unfold IrOpView.decodeSlot
+      rcases key2 _ ht with t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t | t <;> rw [t] <;> rfl
+    rw [e]
+    exact key _ _ _ 0 (.jump _) ⟨rfl, hB _⟩ _ k0
+  split
+  · rename_i ht
+    have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .call (IrOpView.word0 (hiAt ir pc.toNat)).toNat endPc.toNat := by
+      rw [hw]; unfold IrOpView.decodeSlot; rw [beq_iff_eq.mp ht]; rfl
+    rw [e]
+    exact key _ _ _ 2 (.call _ _) ⟨rfl, hB _, hB _⟩ _ rfl
+  split
+  · rename_i ht
+    have e : endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = .exit := by
+      rw [hw]; unfold IrOpView.decodeSlot; rw [beq_iff_eq.mp ht]; rfl
+    rw [e]
+    exact key _ _ _ 5 .exit rfl _ rfl
   · have hl := endOf_lt (ir.getSlot pc.toNat) hp he
     generalize endOf (ir.getSlot pc.toNat) pc.toNat endPc.toNat = e at hl
     cases e with
-    | jump t => exact key _ _ _ _ _ fun h1 _ _ h4 => ⟨h4, by rw [h1, hB' _ hl]⟩
-    | cond t e => exact key _ _ _ _ _ fun h1 h2 _ h4 => ⟨h4, by rw [h1, hB' _ hl.1], by rw [h2, hB' _ hl.2]⟩
-    | call t r => exact key _ _ _ _ _ fun h1 _ h3 h4 => ⟨h4, by rw [h1, hB' _ hl.2], by rw [h3, hB' _ hl.1]⟩
-    | host r => exact key _ _ _ _ _ fun h1 _ _ h4 => ⟨h4, by rw [h1, hB' _ hl]⟩
-    | callx r => exact key _ _ _ _ _ fun h1 _ _ h4 => ⟨h4, by rw [h1, hB' _ hl]⟩
-    | exit => exact key _ _ _ _ _ fun _ _ _ h4 => h4
+    | jump t => exact key _ _ _ 0 (.jump _) ⟨rfl, hB' _ hl⟩ _ k0
+    | cond t e => exact key _ _ _ 1 (.cond _ _) ⟨rfl, hB' _ hl.1, hB' _ hl.2⟩ _ rfl
+    | call t r => exact key _ _ _ 2 (.call _ _) ⟨rfl, hB' _ hl.2, hB' _ hl.1⟩ _ rfl
+    | host r => exact key _ _ _ 3 (.host _) ⟨rfl, hB' _ hl⟩ _ rfl
+    | callx r => exact key _ _ _ 4 (.callx _) ⟨rfl, hB' _ hl⟩ _ rfl
+    | exit => exact key _ _ _ 5 .exit rfl _ rfl
 
 /-- The last operation of a scan lies in the block, or there was none. -/
 theorem scanU_last (ir : PackedIrProg) {endPc : UInt32} (he : endPc.toNat < 2 ^ 23) : ∀ (fuel : Nat) (pc cu sure : UInt32), pc.toNat < 2 ^ 23 →
@@ -1043,109 +1154,448 @@ theorem scanU_last (ir : PackedIrProg) {endPc : UInt32} (he : endPc.toNat < 2 ^ 
     · rename_i h; exact scanU_last ir he fuel _ _ _ (Nat.lt_trans (UInt32.lt_iff_toNat_lt.mp h) he)
     · right; rw [IrOpView.word0_packHi]; exact hp
 
-/-- **The table of the blocks.** -/
-theorem facts_spec {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {hs : Array X64Stream.Header} (hn : hs.size < 2 ^ 23) (callee : Nat → Bool) {idx : ByteArray} {n : UInt32}
-    {B : Nat → Nat} (hB : ∀ pc : UInt32, (look idx n pc).toNat = B pc.toNat) :
-    ∀ (k : Nat) (i : UInt32) (F : ByteArray), i.toNat + k = hs.size → F.size = 32 * hs.size → (∀ j : UInt32, j < i → Says F j B (scanOf ir hs[j.toNat]!)) →
-      (Table.facts ir hs callee idx n k i F).size = 0 ∨ ∀ j : UInt32, j.toNat < hs.size → Says (Table.facts ir hs callee idx n k i F) j B (scanOf ir hs[j.toNat]!)
-  | 0, i, F, hk, _, hI => .inr fun j hj => hI j (UInt32.lt_iff_toNat_lt.mpr (by omega))
-  | k + 1, i, F, hk, hF, hI => by
-    unfold Table.facts
+theorem scanned_eq {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {h : X64Stream.Header} (h1 : h.startPc.toNat < 2 ^ 23) (h2 : h.endPc.toNat < 2 ^ 23) :
+    scanOf ir h = ended ir h.endPc (scanned ir h) :=
+  scanU_spec hz h2 (h.endPc.toNat - h.startPc.toNat + 1) h.startPc 0 0 none h1 (by change 0 + _ < _; omega) (fun _ => rfl) (fun h => absurd rfl h) fun _ => trivial
+
+/-- What the table says of block `q`. -/
+def Told (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (idx : ByteArray) (n entryPc : UInt32) (B : Nat → Nat) (T : ByteArray) (q : UInt32) : Prop :=
+  EndAs T q B (startOf (callee hs[q.toNat]!.startPc.toNat) (hs[q.toNat]!.startPc == entryPc) (look idx n hs[q.toNat]!.startPc == q)) (scanOf ir hs[q.toNat]!).1 ∧
+    (sure T q).toNat = (scanOf ir hs[q.toNat]!).2 ∧ cost T q = hs[q.toNat]!.blockMaxCu
+
+/-- **The table of the ends.** -/
+theorem ends_spec {ir : PackedIrProg} (hz : ir.slots.size % 16 = 0) {hs : Array X64Stream.Header} (hn : hs.size < 2 ^ 23) {recs : ByteArray} (R : Recs ir hs recs)
+    (callee : Nat → Bool) {idx : ByteArray} {n entryPc : UInt32} {B : Nat → Nat} (hB : ∀ pc : UInt32, (look idx n pc).toNat = B pc.toNat) :
+    ∀ (k : Nat) (i : UInt32) (T : ByteArray), i.toNat + k = hs.size → T.size = 24 * i.toNat → (∀ q : UInt32, q < i → Told ir hs callee idx n entryPc B T q) →
+      (Table.ends ir recs callee idx n entryPc k i T).size = 0 ∨ ∀ q : UInt32, q.toNat < hs.size → Told ir hs callee idx n entryPc B (Table.ends ir recs callee idx n entryPc k i T) q
+  | 0, i, T, hk, _, hI => .inr fun q hq => hI q (UInt32.lt_iff_toNat_lt.mpr (by omega))
+  | k + 1, i, T, hk, hT, hI => by
+    have hi : i.toNat < 2 ^ 23 := by omega
+    unfold Table.ends
     dsimp only
+    rw [R.place i (by omega), IrOpView.word0_packHi, IrOpView.word1_packHi, R.last i (by omega), R.cost i (by omega)]
+    dsimp only
+    rw [IrOpView.word1_packHi, IrOpView.word0_packHi]
     split
     · rename_i hb
       rw [Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at hb
       have h1 : hs[i.toNat]!.startPc.toNat < 2 ^ 23 := UInt32.lt_iff_toNat_lt.mp hb.1
       have h2 : hs[i.toNat]!.endPc.toNat < 2 ^ 23 := UInt32.lt_iff_toNat_lt.mp hb.2
-      have hi : i.toNat < 2 ^ 23 := by omega
-      have e0 : 8 * i = 8 * i + 0 := by simp
-      generalize hG : (if callee hs[i.toNat]!.startPc.toNat = true then put (put F (8 * i) hs[i.toNat]!.blockMaxCu) (8 * i + 6) 1 else put F (8 * i) hs[i.toNat]!.blockMaxCu) = G
-      have Gs : G.size = F.size := by rw [← hG]; split <;> simp only [put_size]
-      have Ga : ∀ j : UInt32, j.toNat < 2 ^ 23 → i ≠ j → Alike F G j := fun j hj hne => by
-        have a := Alike.put (F := F) (G := F) (fun _ _ => rfl) hi hj hne (w := 0) (by decide) hs[i.toNat]!.blockMaxCu
-        rw [← e0] at a
-        rw [← hG]
-        split
-        · exact a.put hi hj hne (by decide) 1
-        · exact a
-      obtain ⟨s1, s2, s3⟩ := setEnd_spec (ir := ir) hz (F := G) (r := scanU ir hs[i.toNat]!.endPc (hs[i.toNat]!.endPc.toNat - hs[i.toNat]!.startPc.toNat + 1) hs[i.toNat]!.startPc 0 0)
-        hB hi (by rw [Gs, hF]; omega) h2 (scanU_last ir h2 _ _ _ _ h1)
+      have hsc := scanned_eq hz h1 h2
+      generalize hv : IrOpView.packHi (IrOpView.word1 (scanned ir hs[i.toNat]!)) hs[i.toNat]!.blockMaxCu = v
+      obtain ⟨a, b, j, x, e1, e2⟩ := endAt_spec (ir := ir) hz (r := scanned ir hs[i.toNat]!) hB hi hT h2 (scanU_last ir h2 _ _ _ _ h1)
+        (startOf (callee hs[i.toNat]!.startPc.toNat) (hs[i.toNat]!.startPc == entryPc) (look idx n hs[i.toNat]!.startPc == i)) v
+      rw [e1]
       have hi1 : (i + 1).toNat = i.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change i.toNat + 1 < _; omega)
-      refine facts_spec hz hn callee hB k (i + 1) _ (by rw [hi1]; omega) (by rw [s1, Gs, hF]) fun j hj => ?_
-      have hj := UInt32.lt_iff_toNat_lt.mp hj
-      rw [hi1] at hj
-      by_cases e : i = j
+      refine ends_spec hz hn R callee hB k (i + 1) _ (by omega) (by rw [FlatSlab.push_size, push2_size]; omega) fun q hq => ?_
+      by_cases e : q = i
       · subst e
-        have := scanU_spec hz h2 (hs[i.toNat]!.endPc.toNat - hs[i.toNat]!.startPc.toNat + 1) hs[i.toNat]!.startPc 0 0 none h1 (by change 0 + _ < _; omega) (fun _ => rfl)
-          (fun h => absurd rfl h) fun _ => trivial
-        rw [← this] at s2; exact s2
-      · have hlt : j.toNat < i.toNat := by have : i.toNat ≠ j.toNat := fun h => e (UInt32.toNat_inj.mp h); omega
-        exact (s3 j (by omega) e).says ((Ga j (by omega) e).says (hI j (UInt32.lt_iff_toNat_lt.mpr hlt)))
+        obtain ⟨_, _, p3⟩ := push2_at hi hT a b j x v
+        refine ⟨by rw [hsc]; exact e2, ?_, ?_⟩
+        · unfold sure
+          rw [p3, ← hv, hsc, IrOpView.word0_packHi]; rfl
+        · unfold cost
+          rw [p3, ← hv, IrOpView.word1_packHi]
+      · have hq : q < i := UInt32.lt_iff_toNat_lt.mpr (by
+          have := UInt32.lt_iff_toNat_lt.mp hq
+          have : q.toNat ≠ i.toNat := fun h => e (UInt32.toNat_inj.mp h)
+          omega)
+        obtain ⟨p1, p2, p3⟩ := push2_before hi hT hq a b j x v
+        have := hI q hq
+        unfold Told EndAs sure cost at this ⊢
+        rw [p1, p2, p3]; exact this
     · exact .inl rfl
 
-theorem blockOkU_eq {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool} {ms : Array At} {idx F : ByteArray} {a : Array Nat} {i : Nat}
-    (hB : ∀ pc : UInt32, (look idx hs.size.toUInt32 pc).toNat = blockAt a hs.size pc.toNat) {es : End × Nat} (H : Says F i.toUInt32 (blockAt a hs.size) es) :
-    blockOkU ir hs callee ms idx F i = blockOk ir hs callee ms a es i := by
-  obtain ⟨e, s⟩ := es
-  obtain ⟨h1, h2⟩ := H
-  have h1 : (sure F i.toUInt32).toNat = s := h1
-  have st : ∀ {j : UInt32} {t : Nat} (m : At) (behind : Int) (after : Nat), j.toNat = blockAt a hs.size t → stepTo ms hs.size m behind j after = stepOk ms a hs.size m behind t after :=
-    fun m behind after h => by unfold stepTo stepOk; rw [h]
-  unfold blockOkU blockOk
-  dsimp only
-  rw [hB, h1]
-  congr 1
-  cases e with
-  | jump t => obtain ⟨k, h3⟩ := h2; rw [k, st _ _ _ h3]; rfl
-  | cond t e => obtain ⟨k, h3, h4⟩ := h2; rw [k, st _ _ _ h3, st _ _ _ h4]; rfl
-  | call t r => obtain ⟨k, h3, h4⟩ := h2; rw [k, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), st _ _ _ h3, h4]
-  | host r => obtain ⟨k, h3⟩ := h2; rw [k, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), st _ _ _ h3]
-  | callx r => obtain ⟨k, h3⟩ := h2; rw [k, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), st _ _ _ h3]
-  | exit => have k : kind F i.toUInt32 = 5 := h2; rw [k, ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide)]
-
-theorem all_congr : ∀ (n : Nat) {f g : (i : Nat) → i < n → Bool}, (∀ i h, f i h = g i h) → Nat.all n f = Nat.all n g
+/-- The table is the same whoever has written the records. -/
+theorem ends_congr {ir : PackedIrProg} {hs : Array X64Stream.Header} (hn : hs.size < 2 ^ 23) {r1 r2 : ByteArray} (R1 : Recs ir hs r1) (R2 : Recs ir hs r2)
+    (callee : Nat → Bool) (idx : ByteArray) (n entryPc : UInt32) : ∀ (k : Nat) (i : UInt32) (T : ByteArray), i.toNat + k = hs.size →
+      Table.ends ir r1 callee idx n entryPc k i T = Table.ends ir r2 callee idx n entryPc k i T
   | 0, _, _, _ => rfl
-  | n + 1, f, g, h => by unfold Nat.all; rw [h, all_congr n fun i hi => h i (by omega)]
+  | k + 1, i, T, hk => by
+    have hi1 : (i + 1).toNat = i.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change i.toNat + 1 < _; omega)
+    unfold Table.ends
+    dsimp only
+    rw [R1.place i (by omega), R2.place i (by omega), R1.last i (by omega), R2.last i (by omega), R1.cost i (by omega), R2.cost i (by omega)]
+    split
+    · exact ends_congr hn R1 R2 callee idx n entryPc k (i + 1) _ (by omega)
+    · rfl
+
+theorem ascending_congr {ir : PackedIrProg} {hs : Array X64Stream.Header} (hn : hs.size < 2 ^ 23) {r1 r2 : ByteArray} (R1 : Recs ir hs r1) (R2 : Recs ir hs r2) :
+    ∀ (k : Nat) (i last : UInt32), i.toNat + k = hs.size → Plan.ascending r1 k i last = Plan.ascending r2 k i last
+  | 0, _, _, _ => rfl
+  | k + 1, i, last, hk => by
+    have hi1 : (i + 1).toNat = i.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change i.toNat + 1 < _; omega)
+    unfold Plan.ascending
+    dsimp only
+    rw [R1.place i (by omega), R2.place i (by omega)]
+    split
+    · exact ascending_congr hn R1 R2 k (i + 1) _ (by omega)
+    · rfl
+
+/-! ### A plan that passes is right -/
+
+theorem finish_spec {T : ByteArray} {P : Tables} {n cap : UInt32} {N : Nat} (hN : N < 2 ^ 31) : ∀ (k : Nat) (i : UInt32) (out : Array At), i.toNat + k = N → 0 < N →
+    out.size = i.toNat → (∀ q : UInt32, q < i → rightAt T P n cap q = true ∧ out[q.toNat]! = planned T P n q) →
+    (finish T P n cap k i out).size = N →
+    ∀ q : UInt32, q.toNat < N → rightAt T P n cap q = true ∧ (finish T P n cap k i out)[q.toNat]! = planned T P n q
+  | 0, i, out, hk, _, _, h, _ => fun q hq => h q (UInt32.lt_iff_toNat_lt.mpr (by omega))
+  | k + 1, i, out, hk, h0, hs, h, hz => by
+    unfold finish at hz ⊢
+    by_cases hr : rightAt T P n cap i = true
+    · rw [ite_eq_left hr] at hz ⊢
+      have hi1 : (i + 1).toNat = i.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change i.toNat + 1 < _; omega)
+      refine finish_spec hN k (i + 1) _ (by omega) h0 (by rw [Array.size_push]; omega) (fun q hq => ?_) hz
+      have hq := UInt32.lt_iff_toNat_lt.mp hq
+      by_cases e : q = i
+      · subst e
+        refine ⟨hr, ?_⟩
+        rw [getElem!_pos _ _ (by rw [Array.size_push]; omega), Array.getElem_push, dite_eq_right (by omega)]
+      · have hne : q.toNat ≠ i.toNat := fun h => e (UInt32.toNat_inj.mp h)
+        obtain ⟨a, b⟩ := h q (UInt32.lt_iff_toNat_lt.mpr (by omega))
+        refine ⟨a, ?_⟩
+        rw [getElem!_pos _ _ (by rw [Array.size_push]; omega), Array.getElem_push_lt (by omega), ← getElem!_pos out _ (by omega)]
+        exact b
+    · rw [ite_eq_right hr, show (#[] : Array At).size = 0 from rfl] at hz; omega
+
+theorem int_u32 (x : UInt32) : (Int32.ofUInt32 x).toInt = if x.toNat < 2147483648 then (x.toNat : Int) else (x.toNat : Int) - 4294967296 := by
+  change x.toBitVec.toInt = _
+  rw [BitVec.toInt_eq_toNat_cond]
+  change (if 2 * x.toNat < 2 ^ 32 then (x.toNat : Int) else (x.toNat : Int) - ((2 ^ 32 : Nat) : Int)) = _
+  split <;> split <;> omega
+
+theorem near_abs {x : UInt32} (h : near x = true) : (Int32.ofUInt32 x).toInt.natAbs ≤ 0x40000 := by
+  have h := UInt32.le_iff_toNat_le.mp (of_decide_eq_true h)
+  rw [UInt32.toNat_add, show (0x40000 : UInt32).toNat = 0x40000 from rfl, show (0x80000 : UInt32).toNat = 0x80000 from rfl] at h
+  rw [int_u32]
+  have := x.toNat_lt
+  split <;> omega
+
+theorem charge_eq {x b c : UInt32} (hx : near x = true) (hb : near b = true) (hc : c.toNat ≤ 1024) :
+    (Int32.ofUInt32 (x - b + c)).toInt = (Int32.ofUInt32 x).toInt - (Int32.ofUInt32 b).toInt + c.toNat := by
+  have hx := UInt32.le_iff_toNat_le.mp (of_decide_eq_true hx)
+  have hb := UInt32.le_iff_toNat_le.mp (of_decide_eq_true hb)
+  rw [UInt32.toNat_add, show (0x40000 : UInt32).toNat = 0x40000 from rfl, show (0x80000 : UInt32).toNat = 0x80000 from rfl] at hx hb
+  have h1 := x.toNat_lt
+  have h2 := b.toNat_lt
+  rw [int_u32, int_u32, int_u32, UInt32.toNat_add, UInt32.toNat_sub]
+  split <;> split <;> split <;> omega
+
+theorem low31 (r : UInt32) : (r &&& 0x7fffffff).toNat = r.toNat % 2 ^ 31 := by
+  rw [UInt32.toNat_and, show (0x7fffffff : UInt32).toNat = 2 ^ 31 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+theorem way_ok {ms : Array At} {a : Array Nat} {N : Nat} {n : UInt32} (hn : n.toNat = N) {T : ByteArray} {P : Tables}
+    (hms : ∀ q : UInt32, q.toNat < N → ms[q.toNat]! = planned T P n q) {i behind after j : UInt32} {t A : Nat} (hA : A = after.toNat)
+    (hj : j.toNat = blockAt a N t) (h : wayOk P n behind (get P.fn i) after j = true) :
+    stepOk ms a N (planned T P n i) (Int32.ofUInt32 behind).toInt t A = true := by
+  subst hA
+  unfold wayOk at h
+  unfold stepOk
+  rw [← hj]
+  dsimp only
+  by_cases hlt : j < n
+  · have hlt' : j.toNat < N := by rw [← hn]; exact UInt32.lt_iff_toNat_lt.mp hlt
+    rw [ite_eq_left hlt] at h
+    rw [ite_eq_left hlt', hms j hlt']
+    split at h
+    · rename_i h1
+      split at h
+      · rename_i h2
+        rw [beq_iff_eq] at h1 h2
+        have h := UInt32.le_iff_toNat_le.mp (of_decide_eq_true h)
+        unfold planned At.room
+        dsimp only
+        rw [h1, h2]
+        simp only [beq_self_eq_true, Bool.true_and, Bool.or_eq_true, decide_eq_true_eq]
+        by_cases hl : looks ≤ get P.run j
+        · exact .inl hl
+        · right
+          have : ¬ (2147483648 ≤ (get P.run j).toNat) := fun e => hl (UInt32.le_iff_toNat_le.mpr e)
+          rw [low31]; omega
+      · cases h
+    · cases h
+  · rw [ite_eq_right hlt] at h
+    rw [ite_eq_right (by rw [← hn]; exact fun e => hlt (UInt32.lt_iff_toNat_lt.mpr e)), beq_iff_eq.mp h]
+    rfl
+
+theorem pass {c x : Bool} (h : (if c = true then false else x) = true) : ¬ c = true ∧ x = true := by
+  cases c
+  · exact ⟨Bool.false_ne_true, h⟩
+  · cases h
+
+theorem nor {a b : Bool} (h : ¬ (a || b) = true) : a = false ∧ b = false := by
+  cases a <;> cases b <;> first | exact ⟨rfl, rfl⟩ | exact absurd rfl h
+
+theorem nor' {a b : Bool} (h : (a || b) = false) : a = false ∧ b = false := nor (by rw [h]; exact Bool.false_ne_true)
+
+theorem all_true : ∀ (n : Nat) {f : (i : Nat) → i < n → Bool}, (∀ i h, f i h = true) → Nat.all n f = true
+  | 0, _, _ => rfl
+  | n + 1, f, h => by unfold Nat.all; rw [h, all_true n fun i hi => h i (by omega)]; rfl
+
+theorem kinds8 (x y z : Bool) : ∀ k : UInt32, k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 → ((k ||| startOf x y z) &&& 7 = k) ∧
+    (((k ||| startOf x y z) &&& 32 != 0) = z) ∧ (((k ||| startOf x y z) &&& 8 != 0) = x) ∧ (((k ||| startOf x y z) &&& 16 != 0) = y) := by
+  rintro k (rfl | rfl | rfl | rfl | rfl | rfl) <;> cases x <;> cases y <;> cases z <;> decide
+
+theorem right_ok {ir : PackedIrProg} {hs : Array X64Stream.Header} {callee : Nat → Bool} {ms : Array At} {idx T : ByteArray} {a : Array Nat} {P : Tables} {n : UInt32}
+    (hn : n.toNat = hs.size) (hN : ir.numSlots < 2 ^ 23) (hB : ∀ pc : UInt32, (look idx n pc).toNat = blockAt a hs.size pc.toNat)
+    (hms : ∀ q : UInt32, q.toNat < hs.size → ms[q.toNat]! = planned T P n q) {i : UInt32} (hi : i.toNat < hs.size)
+    (hT : Told ir hs callee idx n ir.entryPc.toUInt32 (blockAt a hs.size) T i)
+    (h : rightAt T P n (255 * ir.numSlots).toUInt32 i = true) : blockOk ir hs callee ms a (scanOf ir hs[i.toNat]!) i.toNat = true := by
+  obtain ⟨hE, hS, hc⟩ := hT
+  generalize scanOf ir hs[i.toNat]! = es at hE hS
+  obtain ⟨e, s⟩ := es
+  have hcap : (255 * ir.numSlots).toUInt32.toNat = 255 * ir.numSlots := Nat.mod_eq_of_lt (by omega)
+  obtain ⟨wa, wb, wj, k, w1, w2, hE⟩ := hE
+  have hk : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 := by
+    dsimp only at hE
+    cases e <;> dsimp only at hE <;> first | exact .inl hE.1 | exact .inr (.inl hE.1) | exact .inr (.inr (.inl hE.1)) | exact .inr (.inr (.inr (.inl hE.1))) |
+      exact .inr (.inr (.inr (.inr (.inl hE.1)))) | exact .inr (.inr (.inr (.inr (.inr hE))))
+  obtain ⟨k1, k2, k3, k4⟩ := kinds8 (callee hs[i.toNat]!.startPc.toNat) (hs[i.toNat]!.startPc == ir.entryPc.toUInt32) (look idx n hs[i.toNat]!.startPc == i) k hk
+  have hbeh : behindOf T P n i = if k < 2 && wa < n then get P.phi wa else 0 := by
+    unfold behindOf; rw [w1, w2, IrOpView.word1_packHi, IrOpView.word0_packHi, k1]
+  unfold rightAt at h
+  dsimp only at h
+  rw [w1, w2, IrOpView.word0_packHi, IrOpView.word1_packHi, IrOpView.word0_packHi, IrOpView.word1_packHi, k1, k2, k3, k4] at h
+  generalize hbe : behindOf T P n i = behind at h hbeh
+  generalize hbf : (if looks ≤ get P.run i then 0 else get P.run i) = b0 at h
+  have b0lt : b0.toNat < 2 ^ 31 := by
+    rw [← hbf]; split
+    · decide
+    · rename_i hl; exact Nat.not_le.mp fun e => hl (UInt32.le_iff_toNat_le.mpr e)
+  unfold rightW at h
+  obtain ⟨g1, h⟩ := pass h
+  obtain ⟨g2, h⟩ := pass h
+  obtain ⟨g3, h⟩ := pass h
+  obtain ⟨g4, h⟩ := pass h
+  obtain ⟨g1, g14⟩ := nor g1
+  obtain ⟨g1, g13⟩ := nor' g1
+  obtain ⟨g11, g12⟩ := nor' g1
+  obtain ⟨g2, g23⟩ := nor g2
+  obtain ⟨g21, g22⟩ := nor' g2
+  have g11 : look idx n hs[i.toNat]!.startPc = i := by simpa using g11
+  have g12 : cost T i ≠ 0 := beq_eq_false_iff_ne.mp g12
+  have g13 : cost T i ≤ 1024 := UInt32.not_lt.mp (of_decide_eq_false g13)
+  have g14 : b0 + cost T i ≤ 1024 := UInt32.not_lt.mp (of_decide_eq_false g14)
+  have g21 : near (get P.phi i) = true := by simpa using g21
+  have g22 : near behind = true := by simpa using g22
+  have g23 : get P.size (get P.fn i) ≤ (255 * ir.numSlots).toUInt32 := UInt32.not_lt.mp (of_decide_eq_false g23)
+  have g13 : (cost T i).toNat ≤ 1024 := UInt32.le_iff_toNat_le.mp g13
+  have g14 := UInt32.le_iff_toNat_le.mp g14
+  have g23 := UInt32.le_iff_toNat_le.mp g23
+  rw [hcap] at g23
+  have c0 : 0 < (cost T i).toNat := Nat.pos_of_ne_zero fun e => g12 (UInt32.toNat_inj.mp e)
+  have bc : (b0 + cost T i).toNat = b0.toNat + (cost T i).toNat := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
+  rw [bc] at g14
+  have n1 := near_abs g21
+  have n2 := near_abs g22
+  unfold blockOk
+  dsimp only
+  rw [hms i hi, ← hc]
+  have hbhd : (planned T P n i).phi - (planned T P n i).charge + ((cost T i).toNat : Int) = (Int32.ofUInt32 behind).toInt := by
+    unfold planned; dsimp only; rw [hbe, charge_eq g21 g22 g13]; omega
+  have hbef : (if (planned T P n i).test = true then 0 else (planned T P n i).run) = b0.toNat := by
+    unfold planned; dsimp only; rw [← hbf]
+    by_cases hl : looks ≤ get P.run i
+    · rw [ite_eq_left (decide_eq_true hl), ite_eq_left hl]; rfl
+    · have : (get P.run i).toNat < 2 ^ 31 := Nat.not_le.mp fun e => hl (UInt32.le_iff_toNat_le.mpr e)
+      rw [ite_eq_right (by rw [decide_eq_true_eq]; exact hl), ite_eq_right hl, low31, Nat.mod_eq_of_lt this]
+  rw [hbhd, hbef]
+  have way := fun {behind after j : UInt32} {t A : Nat} (hA : A = after.toNat) hj h => way_ok (ms := ms) (a := a) hn hms (i := i) (behind := behind) (after := after) (j := j) (t := t) hA hj h
+  have zero : (0 : Int) = (Int32.ofUInt32 0).toInt := by decide
+  -- the head of the block
+  have H : (blockAt a hs.size hs[i.toNat]!.startPc.toNat == i.toNat && (planned T P n i).sure == s && decide (0 < (cost T i).toNat) &&
+      decide (b0.toNat + (cost T i).toNat ≤ bound) && decide ((planned T P n i).phi.natAbs ≤ reach) && decide ((planned T P n i).charge.natAbs ≤ reach) &&
+      decide ((planned T P n i).out ≤ 255 * ir.numSlots) &&
+      (!(callee hs[i.toNat]!.startPc.toNat || hs[i.toNat]!.startPc.toNat == ir.entryPc) || (planned T P n i).phi == 0) &&
+      (!callee hs[i.toNat]!.startPc.toNat || (planned T P n i).test || ((planned T P n i).leaf && decide ((planned T P n i).out ≤ bound)))) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+    refine ⟨⟨⟨⟨⟨⟨⟨⟨?_, hS⟩, c0⟩, g14⟩, ?_⟩, ?_⟩, g23⟩, ?_⟩, ?_⟩
+    · rw [← hB, g11]
+    · exact Nat.le_trans n1 (by decide)
+    · unfold planned; dsimp only; rw [hbe, charge_eq g21 g22 g13]
+      have : reach = 1048576 := rfl
+      omega
+    · by_cases he : (callee hs[i.toNat]!.startPc.toNat || hs[i.toNat]!.startPc.toNat == ir.entryPc) = true
+      · have : get P.phi i = 0 := by
+          refine Decidable.not_not.mp fun hne => g3 ?_
+          rw [Bool.and_eq_true]
+          refine ⟨?_, bne_iff_ne.mpr hne⟩
+          rw [Bool.or_eq_true] at he ⊢
+          refine he.imp id fun he => ?_
+          rw [beq_iff_eq] at he ⊢
+          rw [← he]; exact (UInt32.ofNat_toNat ..).symm
+        unfold planned; dsimp only; rw [this, ← zero]; simp
+      · rw [Bool.not_eq_true] at he; rw [he]; rfl
+    · cases hcal : callee hs[i.toNat]!.startPc.toNat
+      · rfl
+      · rw [hcal] at g4
+        by_cases hl : looks ≤ get P.run i
+        · unfold planned; dsimp only; rw [decide_eq_true hl]; rfl
+        · have g4 : ¬ ((P.calls.get! (get P.fn i).toNat != 0) || decide (get P.size (get P.fn i) > 1024)) = true := fun e => g4 (by
+            rw [e, decide_eq_true (UInt32.not_le.mp hl)]; rfl)
+          rw [Bool.or_eq_true, not_or, bne_iff_ne, Decidable.not_not, decide_eq_true_eq, UInt32.not_lt] at g4
+          unfold planned; dsimp only
+          rw [g4.1, decide_eq_true (show (get P.size (get P.fn i)).toNat ≤ bound from UInt32.le_iff_toNat_le.mp g4.2)]
+          simp
+  rw [H, Bool.true_and]
+  have leaf : (planned T P n i).leaf = (P.calls.get! (get P.fn i).toNat == 0) := rfl
+  have test : (planned T P n i).test = decide (looks ≤ get P.run i) := rfl
+  -- the ways out
+  cases e with
+  | jump t =>
+    obtain ⟨rfl, h3⟩ := hE
+    rw [ite_eq_left (by decide)] at h
+    exact way bc.symm h3 h
+  | cond t e =>
+    obtain ⟨rfl, h3, h4⟩ := hE
+    rw [ite_eq_right (by decide), ite_eq_left (by decide)] at h
+    split at h
+    · rename_i h5
+      dsimp only
+      rw [way bc.symm h3 h5, way bc.symm h4 h]; rfl
+    · cases h
+  | exit =>
+    subst hE
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide)] at h
+    have hb : behind = 0 := hbeh
+    dsimp only
+    rw [hb, ← zero, leaf]
+    rw [Bool.or_eq_true] at h
+    rcases h with h | h
+    · rw [bne_iff_ne] at h; rw [beq_eq_false_iff_ne.mpr h]; rfl
+    · have h := UInt32.le_iff_toNat_le.mp (of_decide_eq_true h)
+      rw [bc] at h
+      rw [decide_eq_true (show b0.toNat + (cost T i).toNat ≤ (planned T P n i).out from h)]
+      cases P.calls.get! (get P.fn i).toNat == 0 <;> rfl
+  | host r =>
+    obtain ⟨rfl, h3⟩ := hE
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide)] at h
+    have hb : behind = 0 := hbeh
+    dsimp only
+    rw [hb, way (A := 0) rfl h3 h, ← zero]; rfl
+  | callx r =>
+    obtain ⟨rfl, h3⟩ := hE
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide)] at h
+    have hb : behind = 0 := hbeh
+    split at h
+    · cases h
+    rename_i hcal
+    rw [ite_eq_left (by decide)] at h
+    split at h
+    · rename_i hl
+      have hcal : P.calls.get! (get P.fn i).toNat ≠ 0 := by simpa using hcal
+      dsimp only
+      rw [hb, way bc.symm h3 h, ← zero, leaf, test, decide_eq_true hl, beq_eq_false_iff_ne.mpr hcal]; rfl
+    · cases h
+  | call t r =>
+    obtain ⟨rfl, h3, h4⟩ := hE
+    rw [ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_right (by decide)] at h
+    have hb : behind = 0 := hbeh
+    split at h
+    · cases h
+    rename_i hcal
+    rw [ite_eq_right (by decide), ite_eq_left (by decide)] at h
+    have hcal : P.calls.get! (get P.fn i).toNat ≠ 0 := by simpa using hcal
+    split at h
+    · rename_i ho
+      have ho := UInt32.le_iff_toNat_le.mp ho
+      rw [hcap] at ho
+      have hown : (if (decide (blockAt a hs.size t < hs.size) && !ms[blockAt a hs.size t]!.test) = true then ms[blockAt a hs.size t]!.out else 0) =
+          (ownOf P n wj).toNat := by
+        rw [← h4]; unfold ownOf
+        by_cases hlt : wj < n
+        · have hlt' : wj.toNat < hs.size := by rw [← hn]; exact UInt32.lt_iff_toNat_lt.mp hlt
+          rw [ite_eq_left hlt, decide_eq_true hlt', hms wj hlt', Bool.true_and]
+          unfold planned; dsimp only
+          by_cases hl : looks ≤ get P.run wj
+          · rw [ite_eq_left hl, decide_eq_true hl]; rfl
+          · rw [ite_eq_right hl, decide_eq_false hl]; rfl
+        · rw [ite_eq_right hlt, decide_eq_false (by rw [← hn]; exact fun e => hlt (UInt32.lt_iff_toNat_lt.mpr e))]; rfl
+      dsimp only
+      rw [hown]
+      generalize ownOf P n wj = own at ho h ⊢
+      have hA : b0.toNat + (cost T i).toNat + own.toNat = (b0 + cost T i + own).toNat := by
+        rw [UInt32.toNat_add, bc]; exact (Nat.mod_eq_of_lt (by omega)).symm
+      rw [hb, way hA h3 h, ← zero, leaf, beq_eq_false_iff_ne.mpr hcal]; rfl
+    · cases h
+
+/-- **A plan that `proposed` returns is right.** -/
+theorem proposed_ok {ir : PackedIrProg} {hs : Array X64Stream.Header} {recs : ByteArray} (callee : Nat → Bool) (R : hs.size < 2 ^ 23 → Recs ir hs recs)
+    (h : (proposed ir hs recs callee).size = hs.size) : check ir hs callee (hs.map (scanOf ir)) (proposed ir hs recs callee) = true := by
+  unfold check
+  dsimp only
+  rw [Bool.and_eq_true]
+  refine ⟨beq_iff_eq.mpr h, ?_⟩
+  by_cases h0 : hs.size = 0
+  · rw [h0]; rfl
+  unfold proposed at h ⊢
+  dsimp only at h ⊢
+  have empty : (#[] : Array At).size ≠ hs.size := fun e => h0 e.symm
+  split at h
+  · exact absurd h empty
+  rename_i hb
+  rw [ite_eq_right hb]
+  simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or, Nat.not_le, Decidable.not_not] at hb
+  obtain ⟨⟨⟨_, b1⟩, b2⟩, b3⟩ := hb
+  have hn : hs.size.toUInt32.toNat = hs.size := Nat.mod_eq_of_lt (by omega)
+  have R := R b2
+  have hB := look_starts ir hs (by omega)
+  have E := ends_spec b3 b2 R callee (entryPc := ir.entryPc.toUInt32) hB hs.size 0 (ByteArray.emptyWithCapacity (24 * hs.size)) (Nat.zero_add _) rfl
+    fun q hq => absurd (UInt32.lt_iff_toNat_lt.mp hq) (Nat.not_lt_zero _)
+  generalize Table.ends ir recs callee (Table.starts ir hs) hs.size.toUInt32 _ hs.size 0 _ = T at E h ⊢
+  split at h
+  · exact absurd h empty
+  rename_i ht
+  rw [ite_eq_right ht]
+  have E := E.resolve_left fun e => ht (beq_iff_eq.mpr e)
+  generalize Plan.tablesOf ir recs _ T _ = P at h ⊢
+  have F := finish_spec (by omega) hs.size 0 (Array.mkEmpty hs.size) (Nat.zero_add _) (Nat.pos_of_ne_zero h0) rfl
+    (fun q hq => absurd (UInt32.lt_iff_toNat_lt.mp hq) (Nat.not_lt_zero _)) h
+  refine all_true _ fun i hi => ?_
+  have ei : i.toUInt32.toNat = i := Nat.mod_eq_of_lt (by omega)
+  have := right_ok hn b1 hB (fun q hq => (F q hq).2) (by omega) (E i.toUInt32 (by omega)) (F i.toUInt32 (by omega)).1
+  rw [ei] at this
+  rw [getElem!_pos (hs.map (scanOf ir)) i (by rw [Array.size_map]; exact hi), Array.getElem_map, ← getElem!_pos hs i hi]
+  exact this
+
+theorem proposed_congr {ir : PackedIrProg} {hs : Array X64Stream.Header} {r1 r2 : ByteArray} (callee : Nat → Bool) (R1 : hs.size < 2 ^ 23 → Recs ir hs r1)
+    (R2 : hs.size < 2 ^ 23 → Recs ir hs r2) : proposed ir hs r1 callee = proposed ir hs r2 callee := by
+  unfold proposed
+  split
+  · rfl
+  · rename_i hb
+    simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or, Nat.not_le, Decidable.not_not] at hb
+    have b2 := hb.1.2
+    dsimp only
+    have hn : hs.size.toUInt32.toNat = hs.size := Nat.mod_eq_of_lt (by omega)
+    have t : ∀ (idx T : ByteArray), Plan.tablesOf ir r1 idx T hs.size.toUInt32 = Plan.tablesOf ir r2 idx T hs.size.toUInt32 := fun idx T => by
+      unfold Plan.tablesOf
+      dsimp only
+      rw [ascending_congr b2 (R1 b2) (R2 b2) _ 0 0 (by rw [hn]; exact Nat.zero_add _)]
+    rw [ends_congr b2 (R1 b2) (R2 b2) callee _ _ _ hs.size 0 _ (Nat.zero_add _), t]
+
+/-- The plan for the blocks whose records a walk has left. -/
+@[specialize callee] def checkedFrom (ir : PackedIrProg) (hs : Array X64Stream.Header) (recs : ByteArray) (callee : Nat → Bool) : Array At :=
+  let ms := proposed ir hs recs callee
+  if ms.size == hs.size then ms else plain ir hs
+
+/-- **It is the plan of `checked`.** -/
+theorem checked_eq {ir : PackedIrProg} {hs : Array X64Stream.Header} {recs : ByteArray} (callee : Nat → Bool) (R : hs.size < 2 ^ 23 → Recs ir hs recs) :
+    checked ir hs callee = checkedFrom ir hs recs callee := by
+  unfold checked checkedFrom make
+  dsimp only
+  rw [proposed_congr callee R (recsOf_ok ir)]
+  by_cases h : (proposed ir hs (recsOf ir hs) callee).size = hs.size
+  · rw [ite_eq_left (proposed_ok callee (recsOf_ok ir) h), ite_eq_left (beq_iff_eq.mpr h)]
+  · have hc : check ir hs callee (hs.map (scanOf ir)) (proposed ir hs (recsOf ir hs) callee) = false := by
+      unfold check; dsimp only; rw [beq_eq_false_iff_ne.mpr h]; rfl
+    rw [hc, ite_eq_right Bool.false_ne_true, ite_eq_right (by rw [beq_iff_eq]; exact h)]
+
+@[specialize callee] def checkedOwned (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) : Array At := checkedFrom ir hs (recsOf ir hs) callee
 
 @[csimp] theorem checked_eq_owned : @checked = @checkedOwned := by
-  funext ir hs callee
-  unfold checked checkedOwned make
-  dsimp only
-  generalize hF : tableOf ir hs callee (Table.starts ir hs) = F
-  by_cases h0 : (F.size == 0) = true
-  · rw [ite_eq_left h0, ite_eq_left h0]
-    unfold check
-    by_cases hz : hs.size = 0
-    · have hc : ((#[] : Array At).size == hs.size && Nat.all hs.size (fun i _ => blockOk ir hs callee #[] (index ir hs) (hs.map (scanOf ir))[i]! i)) = true := by
-        rw [hz]; rfl
-      dsimp only
-      rw [ite_eq_left hc, ite_eq_left (beq_iff_eq.mpr hz)]
-    · have hc : ((#[] : Array At).size == hs.size) = false := beq_eq_false_iff_ne.mpr fun e => hz e.symm
-      dsimp only
-      rw [hc, Bool.false_and, ite_eq_right Bool.false_ne_true, ite_eq_right (by rw [beq_iff_eq]; exact hz)]
-  · rw [ite_eq_right h0, ite_eq_right h0]
-    generalize propose ir hs (Table.starts ir hs) F = ms
-    have key : check ir hs callee (hs.map (scanOf ir)) ms = (ms.size == hs.size && Nat.all hs.size fun i _ => blockOkU ir hs callee ms (Table.starts ir hs) F i) := by
-      unfold check
-      dsimp only
-      congr 1
-      unfold tableOf at hF
-      split at hF
-      · rename_i hb
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hb
-        have hB := look_starts ir hs (by omega)
-        have hf := facts_spec hb.2 hb.1.2 callee hB hs.size 0 (ElfReloc.zeroByteArray (32 * hs.size)) (Nat.zero_add _) (ElfReloc.zeroByteArray_size _)
-          fun j hj => absurd (UInt32.lt_iff_toNat_lt.mp hj) (Nat.not_lt_zero _)
-        rw [hF] at hf
-        have hf := hf.resolve_left fun h => h0 (beq_iff_eq.mpr h)
-        refine all_congr _ fun i hi => ?_
-        have ei : i.toUInt32.toNat = i := Nat.mod_eq_of_lt (by omega)
-        have := hf i.toUInt32 (by rw [ei]; exact hi)
-        rw [ei] at this
-        rw [blockOkU_eq hB this, getElem!_pos (hs.map (scanOf ir)) i (by rw [Array.size_map]; exact hi), Array.getElem_map, getElem!_pos hs i hi]
-      · rw [← hF] at h0; exact absurd rfl h0
-    rw [key]
+  funext ir hs callee; exact checked_eq callee (recsOf_ok ir)
 
+#trjitt_verify_axioms checked_eq
 #trjitt_verify_axioms checked_eq_owned
 
 end Trjitt.Backend.X64Emit.Meter

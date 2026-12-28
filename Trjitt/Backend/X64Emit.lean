@@ -2902,6 +2902,77 @@ private def fillFast (offs : Array UInt32) (n : Nat) (overrun : UInt32) : Array 
 
 #trjitt_verify_axioms fillUnbound_eq_fast
 
+/-- Both recognizers visit the same raw call words. Keep their filters independent:
+    the multiply hint uses the decoded call, the divide hint uses the packed target.
+    Neither view has to agree with the other, even on malformed inputs. -/
+private def fundedScan (ir : PackedIrProg) (n : UInt32) :
+    Nat → UInt32 → List Nat → List (Nat × Bool) → List Nat × List (Nat × Bool)
+  | 0, _, ms, ds => (ms, ds)
+  | k + 1, pc, ms, ds =>
+    let q := SlotWord.nextCall ir.rawText n n.toNat pc
+    if q < n then
+      let ms :=
+        let to := (SlotWord.raw ir q >>> 32).toUInt32 + q + 1
+        let first := (SlotWord.raw ir to).toUInt8
+        if !ir.version.staticSyscalls && first != (if ir.version.moveMemClasses then 0x9f else 0x7b) then ms
+        else match X64FundedMulti3.raw ir.version ir.rawText q.toNat with
+          | some (.callImm f) =>
+            if !ms.contains f && (X64FundedMulti3.guess ir.version ir.rawText f).isSome then f :: ms else ms
+          | _ => ms
+      let ds :=
+        if IrOpView.byte0 (SlotWord.lo ir q) != 15 then ds else
+        let f := (IrOpView.word0 (FastByteSlab.baReadU64LE ir.slots (16 * q.toNat + 8))).toNat
+        match X64FundedDiv64.hint ir.rawText f with
+        | some r => if ds.any (·.1 == f) then ds else (f, r) :: ds
+        | none => ds
+      fundedScan ir n k (q + 1) ms ds
+    else (ms, ds)
+
+private theorem fundedScan_eq (ir : PackedIrProg) (n : UInt32) (k : Nat) (pc : UInt32)
+    (ms : List Nat) (ds : List (Nat × Bool)) :
+    fundedScan ir n k pc ms ds =
+      (X64FundedMulti3.callees ir.version ir.rawText n k pc ms, X64FundedDiv64.scan ir n k pc ds) := by
+  induction k generalizing pc ms ds with
+  | zero => rfl
+  | succ k ih =>
+    rw [fundedScan, X64FundedMulti3.callees, X64FundedDiv64.scan]
+    dsimp only [SlotWord.raw]
+    generalize SlotWord.nextCall ir.rawText n n.toNat pc = q
+    split
+    · rw [ih, Prod.mk.injEq]
+      constructor
+      · rw [apply_ite (X64FundedMulti3.callees ir.version ir.rawText n k (q + 1))]
+        cases X64FundedMulti3.raw ir.version ir.rawText q.toNat with
+        | none => rfl
+        | some op => cases op <;> rfl
+      · rw [apply_ite (X64FundedDiv64.scan ir n k (q + 1))]
+        cases X64FundedDiv64.hint ir.rawText
+          (IrOpView.word0 (FastByteSlab.baReadU64LE ir.slots (16 * q.toNat + 8))).toNat <;> rfl
+    · rfl
+
+private def fundedTargets (ir : PackedIrProg) :=
+  (X64FundedMulti3.Native.targets ir, X64FundedWide.targets ir)
+
+@[noinline] private def fundedTargetsFast (ir : PackedIrProg) :=
+  if X64FundedWide.live then
+    let k := ir.rawText.size / 8
+    let (ms, ds) := fundedScan ir k.toUInt32 k 0 [] []
+    let shapes := ms.filterMap fun f => (X64FundedMulti3.atEntry ir f).map (f, ·)
+    (shapes.filter fun (f,q) => X64FundedMulti3.packedCert ir f q,
+     ds.filterMap fun x => (X64FundedWide.select ir x.1 x.2).map (x.1, ·))
+  else (X64FundedMulti3.Native.targets ir, [])
+
+@[csimp] private theorem fundedTargets_eq_fast : fundedTargets = fundedTargetsFast := by
+  funext ir
+  unfold fundedTargets fundedTargetsFast X64FundedWide.targets
+  split
+  · dsimp only
+    rw [fundedScan_eq] <;> rfl
+  · rfl
+
+#trjitt_verify_axioms fundedScan_eq
+#trjitt_verify_axioms fundedTargets_eq_fast
+
 /-- The layout with the meter's plan that `meterOf` makes, once it is known which slots have a prologue of their own.
     The resume directory consumes the same checked meter and frame bias as the body. Return them with the layout so it need not plan twice. -/
 def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (meterOf : FixedTargets → Array Meter.At) (invertNext : Bool := true) :
@@ -2911,9 +2982,10 @@ def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (m
   let numSlots := ir.numSlots
   let proBase := numSlots + 21
   let (directProMap, numPros) := X64DirectPro.buildDirectProMap ir headers proBase
+  let funded := fundedTargets ir
   let targets := { mkFixedTargets numSlots with
     frameBias := x64FrameBias ir plan.cfg, directProMap := directProMap, frameCodes := FrameSaves.frameSaves ir,
-    multi3 := X64FundedMulti3.Native.targets ir, div64 := X64FundedWide.targets ir }
+    multi3 := funded.1, div64 := funded.2 }
   let doorBase := proBase + numPros
   let initTargetsCount := doorBase + n
   let meter := meterOf targets

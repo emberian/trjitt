@@ -90,6 +90,42 @@ abbrev fixupKindPcTableEntry : UInt8 := 4
 @[inline] def emitPcTableFixup (b : CodeBuf) (targetId : UInt32) : CodeBuf :=
   b.emitRel32Fixup targetId fixupKindPcTableEntry
 
+/-- Word selected before choosing the short encoding or the long-entry tail. -/
+@[inline] private abbrev pcCellWord (n : Nat) (doors : Array UInt32) (emptyOff : UInt32)
+    (mids : Array UInt32) (pc entry : Nat) : UInt32 :=
+  if entry == 0 then 0x40000000 ||| emptyOff
+  else if entry < X64Stream.midBase then
+    let id := entry - 1
+    if id < n then doors[id]! else pc.toUInt32
+  else
+    let p := entry - X64Stream.midBase
+    0x40000000 ||| (if p < mids.size then mids[p]! else emptyOff)
+
+/-- The stream records an interior slot as midBase + pc. Reuse the cursor
+    directly for that lookup. A supplied table can also name a different slot. -/
+@[inline] private def pcCellWordFast (n : Nat) (doors : Array UInt32) (emptyOff : UInt32)
+    (mids : Array UInt32) (pc entry : Nat) : UInt32 :=
+  if entry == X64Stream.midBase + pc then
+    0x40000000 ||| (if h : pc < mids.size then mids[pc] else emptyOff)
+  else pcCellWord n doors emptyOff mids pc entry
+
+@[local csimp] private theorem pcCellWord_eq_fast : pcCellWord = pcCellWordFast := by
+  funext n doors emptyOff mids pc entry
+  unfold pcCellWordFast
+  split
+  · rename_i h
+    rw [beq_iff_eq] at h
+    subst entry
+    have nz : (X64Stream.midBase + pc == 0) = false :=
+      beq_eq_false_iff_ne.mpr (by unfold X64Stream.midBase; omega)
+    have ge : ¬ X64Stream.midBase + pc < X64Stream.midBase := by omega
+    by_cases hpc : pc < mids.size
+    · simp [pcCellWord, nz, ge, hpc, getElem!_pos mids pc hpc]
+    · simp [pcCellWord, nz, ge, hpc]
+  · rfl
+
+#trjitt_verify_axioms pcCellWord_eq_fast
+
 /-- The cells of one indirect-call group, followed separately by the long entries. -/
 abbrev pcCells (val : Nat → UInt32) (group : Nat) (start : CodeBuf) : CodeBuf × Array UInt32 := Id.run do
   let mut cb := start
@@ -3291,14 +3327,7 @@ def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (m
             Trjitt.FastByteSlab.baWriteU32LE bytes (base + 4 * group) offset
           let (out, tail) := pcCells (fun pc =>
             let entry := if pc < callx.size then callx[pc]! else 0
-            let value := if entry == 0 then 0x40000000 ||| emptyWordOff
-              else if entry < X64Stream.midBase then
-                let id := entry-1
-                if id < n then doors[id]! else pc.toUInt32
-              else
-                let p := entry - X64Stream.midBase
-                0x40000000 ||| (if p < midSlotWordOffs.size then midSlotWordOffs[p]! else emptyWordOff)
-            value) group cb
+            pcCellWord n doors emptyWordOff midSlotWordOffs pc entry) group cb
           cb := out
           for value in tail do
             cb := if value >= 0x40000000 then cb.emitU32LE value else emitPcTableFixup cb value

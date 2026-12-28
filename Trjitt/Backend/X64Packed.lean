@@ -211,15 +211,67 @@ theorem pushPacked_memIf (p : Bool) (x y : UInt8) (field : Nat) (base : X64Reg) 
 
 /-! ## 3. Memory instructions -/
 
+/-- Narrow each register once. ModRM and the instruction length use the
+    same mode and SIB tests. Keep both the optional 32-bit prefix and the
+    unconditional 64-bit prefix outside the displacement cases. -/
+@[inline] private def memBytes (bytes : ByteArray) (wide : Bool) (opc reg base : UInt8)
+    (disp : UInt32) : ByteArray :=
+  let rm := base % 8
+  let sib := rm == 4
+  let bare := disp == 0 && rm != 5
+  let short := decide (disp + 128 < 256)
+  let mode : UInt8 := if bare then 0 else if short then 1 else 2
+  let len : UInt8 := (if sib then 2 else 1) + (if bare then 0 else if short then 1 else 4)
+  let modrm := mode * 64 + reg % 8 * 8 + rm
+  let d := disp.toUInt64
+  let word := packByte opc (packByte modrm (if sib then packByte 0x24 d else d))
+  let r := decide (reg ≥ 8)
+  let b := decide (base ≥ 8)
+  let rex := rexU8Fast wide r false b
+  if wide then pushPacked bytes (packByte rex word) (len + 2)
+  else pushPacked bytes (packIf (r || false || b) rex word) (lenIf (r || false || b) (len + 1))
+
 @[noinline] def mem64Bytes (bytes : ByteArray) (opc : UInt8) (reg base : X64Reg) (disp : Int32) : ByteArray :=
-  pushPacked bytes (packByte (rexU8 true (reg.val ≥ 8) false (base.val ≥ 8)) (packByte opc (memWord reg.val base disp)))
-    (memLen base disp + 2)
+  memBytes bytes true opc reg.val.toUInt8 base.val.toUInt8 disp.toUInt32
 
 @[noinline] def mem32Bytes (bytes : ByteArray) (opc : UInt8) (reg base : X64Reg) (disp : Int32) : ByteArray :=
-  let hr := decide (reg.val ≥ 8)
-  let hb := decide (base.val ≥ 8)
-  pushPacked bytes (packIf (hr || false || hb) (rexU8 false hr false hb) (packByte opc (memWord reg.val base disp)))
-    (lenIf (hr || false || hb) (memLen base disp + 1))
+  memBytes bytes false opc reg.val.toUInt8 base.val.toUInt8 disp.toUInt32
+
+private theorem regHi : ∀ r : X64Reg, decide (r.val.toUInt8 ≥ 8) = decide (r.val ≥ 8) := by
+  decide +kernel
+private theorem regSib : ∀ r : X64Reg, (r.val.toUInt8 % 8 == 4) = (r.val % 8 == 4) := by
+  decide +kernel
+private theorem regDisp : ∀ r : X64Reg, (r.val.toUInt8 % 8 != 5) = (r.val % 8 != 5) := by
+  decide +kernel
+private theorem zeroDisp (v : Int32) : (v.toUInt32 == 0) = (v == 0) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [beq_iff_eq]
+  exact ⟨fun h => congrArg (fun x : UInt32 => (⟨x⟩ : Int32)) h, fun h => h ▸ rfl⟩
+
+private theorem modeByte (x y : Bool) :
+    (if x then 0 else if y then 1 else 2 : UInt8) =
+      (if x then 0 else if y then 1 else 2 : Nat).toUInt8 := by
+  cases x <;> cases y <;> rfl
+
+theorem mem64Bytes_eq (bytes : ByteArray) (opc : UInt8) (reg base : X64Reg) (disp : Int32) :
+    mem64Bytes bytes opc reg base disp =
+      pushPacked bytes (packByte (rexU8 true (reg.val ≥ 8) false (base.val ≥ 8))
+        (packByte opc (memWord reg.val base disp))) (memLen base disp + 2) := by
+  simp only [mem64Bytes, memBytes, memWord, memLen, dispNone, regSib, regDisp, regHi,
+    zeroDisp, modeByte, fitsInt8_eq_fast, fitsInt8Fast, modrmU8_eq, modrmU8Fast, rexU8_eq, ↓reduceIte]
+
+theorem mem32Bytes_eq (bytes : ByteArray) (opc : UInt8) (reg base : X64Reg) (disp : Int32) :
+    mem32Bytes bytes opc reg base disp =
+      let hr := decide (reg.val ≥ 8)
+      let hb := decide (base.val ≥ 8)
+      pushPacked bytes (packIf (hr || false || hb) (rexU8 false hr false hb)
+        (packByte opc (memWord reg.val base disp))) (lenIf (hr || false || hb) (memLen base disp + 1)) := by
+  simp only [mem32Bytes, memBytes, memWord, memLen, dispNone, regSib, regDisp, regHi,
+    zeroDisp, modeByte, fitsInt8_eq_fast, fitsInt8Fast, modrmU8_eq, modrmU8Fast, rexU8_eq, Bool.false_eq_true,
+    ↓reduceIte]
+
+#trjitt_verify_axioms mem64Bytes_eq
+#trjitt_verify_axioms mem32Bytes_eq
 
 @[inline] def mem64Fast (b : CodeBuf) (opc : UInt8) (reg base : X64Reg) (disp : Int32) : CodeBuf :=
   b.withBytes fun bytes => mem64Bytes bytes opc reg base disp
@@ -236,26 +288,26 @@ theorem pushPacked_memIf (p : Bool) (x y : UInt8) (field : Nat) (base : X64Reg) 
 
 @[csimp] theorem emitMov64rm_eq_fast : emitMov64rm = emitMov64rmFast := by
   funext b dst base disp; cases b
-  simp only [emitMov64rm, emitMov64rmFast, mem64Fast, mem64Bytes, emitWord, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitMov64rm, emitMov64rmFast, mem64Fast, mem64Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_mem2]
 @[csimp] theorem emitMov64mr_eq_fast : emitMov64mr = emitMov64mrFast := by
   funext b base disp src; cases b
-  simp only [emitMov64mr, emitMov64mrFast, mem64Fast, mem64Bytes, emitWord, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitMov64mr, emitMov64mrFast, mem64Fast, mem64Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_mem2]
 @[csimp] theorem emitXor64rm_eq_fast : emitXor64rm = emitXor64rmFast := by
   funext b dst base disp; cases b
-  simp only [emitXor64rm, emitXor64rmFast, mem64Fast, mem64Bytes, emitWord, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitXor64rm, emitXor64rmFast, mem64Fast, mem64Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_mem2]
 @[csimp] theorem emitLea64Disp_eq_fast : emitLea64Disp = emitLea64DispFast := by
   funext b dst base disp; cases b
-  simp only [emitLea64Disp, emitLea64DispFast, mem64Fast, mem64Bytes, emitWord, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitLea64Disp, emitLea64DispFast, mem64Fast, mem64Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_mem2]
 
 theorem pushRexOpt_if (buf : ByteArray) (r x b : Bool) :
     pushRexOpt buf r x b = if (r || x || b) then buf.push (rexU8 false r x b) else buf := rfl
 
 @[csimp] theorem emitMov32rm_eq_fast : emitMov32rm = emitMov32rmFast := by
   funext b dst base disp; cases b
-  simp only [emitMov32rm, emitMov32rmFast, mem32Fast, mem32Bytes, emitWord, CodeBuf.withBytes, pushPacked_memIf, pushRexOpt_if]
+  simp only [emitMov32rm, emitMov32rmFast, mem32Fast, mem32Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_memIf, pushRexOpt_if]
 @[csimp] theorem emitMov32mr_eq_fast : emitMov32mr = emitMov32mrFast := by
   funext b base disp src; cases b
-  simp only [emitMov32mr, emitMov32mrFast, mem32Fast, mem32Bytes, emitWord, CodeBuf.withBytes, pushPacked_memIf, pushRexOpt_if]
+  simp only [emitMov32mr, emitMov32mrFast, mem32Fast, mem32Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_memIf, pushRexOpt_if]
 
 /-- With a REX prefix, a SIB byte and a long displacement these have nine bytes. -/
 @[noinline] def movzxBytes (bytes : ByteArray) (opc : UInt8) (dst base : X64Reg) (disp : Int32) : ByteArray :=
@@ -293,7 +345,7 @@ theorem pushPacked_word (v : UInt32) (buf : ByteArray) : pushPacked buf v.toUInt
 
 @[csimp] theorem emitMov16mr_eq_fast : emitMov16mr = emitMov16mrFast := by
   funext b base disp src; cases b
-  simp only [emitMov16mr, emitMov16mrFast, mem32Fast, mem32Bytes, emitWord, CodeBuf.withBytes, pushPacked_byte1, pushPacked_memIf, pushRexOpt_if]
+  simp only [emitMov16mr, emitMov16mrFast, mem32Fast, mem32Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_byte1, pushPacked_memIf, pushRexOpt_if]
 
 @[inline] def emitMov8mrFast (b : CodeBuf) (base : X64Reg) (disp : Int32) (src : X64Reg) : CodeBuf :=
   let p := !legacyByteOperands base src
@@ -310,7 +362,7 @@ theorem pushPacked_word (v : UInt32) (buf : ByteArray) : pushPacked buf v.toUInt
 
 @[csimp] theorem emitMov64mi_eq_fast : emitMov64mi = emitMov64miFast := by
   funext b base disp imm; cases b
-  simp only [emitMov64mi, emitMov64miFast, mem64Fast, mem64Bytes, emitWord, CodeBuf.withBytes, pushPacked_mem2, pushPacked_word, pushLe32_eq_fast, pushLe32Fast, CodeBuf.pushPair]
+  simp only [emitMov64mi, emitMov64miFast, mem64Fast, mem64Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_mem2, pushPacked_word, pushLe32_eq_fast, pushLe32Fast, CodeBuf.pushPair]
   rfl
 
 @[inline] def emitMov32miFast (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : UInt32) : CodeBuf :=
@@ -318,7 +370,7 @@ theorem pushPacked_word (v : UInt32) (buf : ByteArray) : pushPacked buf v.toUInt
 
 @[csimp] theorem emitMov32mi_eq_fast : emitMov32mi = emitMov32miFast := by
   funext b base disp imm; cases b
-  simp only [emitMov32mi, emitMov32miFast, mem32Fast, mem32Bytes, emitWord, CodeBuf.withBytes, pushPacked_memIf, pushPacked_word, pushRexOpt_if, pushLe32_eq_fast, pushLe32Fast]
+  simp only [emitMov32mi, emitMov32miFast, mem32Fast, mem32Bytes_eq, emitWord, CodeBuf.withBytes, pushPacked_memIf, pushPacked_word, pushRexOpt_if, pushLe32_eq_fast, pushLe32Fast]
   rfl
 
 /-! ## 4. Register and immediate instructions -/

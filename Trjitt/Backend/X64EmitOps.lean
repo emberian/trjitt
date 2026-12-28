@@ -1494,7 +1494,7 @@ def add64rmSib (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32 := 0) :
 @[inline] def emitAdd64rmFast (b : CodeBuf) (dst base : X64Reg) (disp : Int32) := mem64Fast b 0x03 dst base disp
 @[csimp] theorem emitAdd64rm_eq_fast : emitAdd64rm = emitAdd64rmFast := by
   funext b dst base disp; cases b
-  simp only [emitAdd64rm, emitAdd64rmFast, mem64Fast, mem64Bytes, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitAdd64rm, emitAdd64rmFast, mem64Fast, mem64Bytes_eq, CodeBuf.withBytes, pushPacked_mem2]
 #trjitt_verify_axioms emitAdd64rm_eq_fast
 
 @[inline] def emitAdd64rmSib (b : CodeBuf) (dst base idx : X64Reg) (scaleLog2 : Fin 4)
@@ -1670,7 +1670,7 @@ def cmp64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
 @[inline] def emitCmp64rmFast (b : CodeBuf) (dst base : X64Reg) (disp : Int32) := mem64Fast b 0x3B dst base disp
 @[csimp] theorem emitCmp64rm_eq_fast : emitCmp64rm = emitCmp64rmFast := by
   funext b dst base disp; cases b
-  simp only [emitCmp64rm, emitCmp64rmFast, mem64Fast, mem64Bytes, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitCmp64rm, emitCmp64rmFast, mem64Fast, mem64Bytes_eq, CodeBuf.withBytes, pushPacked_mem2]
 #trjitt_verify_axioms emitCmp64rm_eq_fast
 
 /-- `SUB r64, [base + disp]` -/
@@ -1685,7 +1685,7 @@ def sub64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
 @[inline] def emitSub64rmFast (b : CodeBuf) (dst base : X64Reg) (disp : Int32) := mem64Fast b 0x2B dst base disp
 @[csimp] theorem emitSub64rm_eq_fast : emitSub64rm = emitSub64rmFast := by
   funext b dst base disp; cases b
-  simp only [emitSub64rm, emitSub64rmFast, mem64Fast, mem64Bytes, CodeBuf.withBytes, pushPacked_mem2]
+  simp only [emitSub64rm, emitSub64rmFast, mem64Fast, mem64Bytes_eq, CodeBuf.withBytes, pushPacked_mem2]
 #trjitt_verify_axioms emitSub64rm_eq_fast
 
 /-- The guess table: behind the context, one packed `2 × u16` `(row0, row1)` `ext_regions` index pair

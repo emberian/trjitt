@@ -367,6 +367,8 @@ inductive SharedStub where
   | div64 (callee : UInt32) (disp : Int32)
   deriving BEq, Hashable, Inhabited
 
+deriving instance ReflBEq, LawfulBEq for SharedStub
+
 /-- Target bindings, shared stubs and cold work survive runs of ordinary ALU ops intact. -/
 structure EmitTasks where
   targets       : FixedTargets
@@ -2334,15 +2336,36 @@ private def singletonKey (write : Bool) (span : UInt32) : SharedStub :=
   | 8 => pick singleton8
   | _ => .singleton write span
 
+/-- A hit can return the target directly. Zero is also a valid target,
+    so use the full lookup for both a zero binding and an absent key. -/
+@[inline] private def stubHit (st : EmitState) (key : SharedStub) : EmitState × UInt32 :=
+  let tid := st.sharedStubs.getD key 0
+  if tid == 0 then st.stubFor key else (st, tid)
+
+private theorem stubHit_eq (st : EmitState) (key : SharedStub) :
+    st.stubFor key = stubHit st key := by
+  unfold stubHit
+  rw [Std.HashMap.getD_eq_getD_getElem?]
+  cases h : st.sharedStubs[key]? with
+  | none => rfl
+  | some tid =>
+    dsimp only [Option.getD]
+    split
+    · rfl
+    · simp only [EmitState.stubFor, h]
+
+#trjitt_verify_axioms stubHit_eq
+
 @[inline] private def sliceStubFor (st : EmitState) (key : SharedStub) : EmitState × UInt32 :=
   let key := match key with
     | .singleton write span => singletonKey write span
     | _ => key
-  inline (st.stubFor key)
+  stubHit st key
 
 @[local csimp] private theorem sliceStubFor_eq : EmitState.stubFor = sliceStubFor := by
   funext st key
   unfold sliceStubFor
+  rw [← stubHit_eq]
   cases key <;> try rfl
   rename_i write span
   change st.stubFor (.singleton write span) = st.stubFor (singletonKey write span)

@@ -22,7 +22,7 @@ def obs (out : StepOutcome) : Option ExitCode × Nat × Int64 × Array UInt64 :=
   | .cont vm => (none, vm.pc, vm.cu, vm.regs)
 
 def imageSize (p : PackedIrProg) : Nat :=
-  (x64Bytes 1 p (FastFrontend.buildBlockBoundsCfg p)).size
+  (x64Bytes p (FastFrontend.buildBlockBoundsCfg p)).size
 
 def test (label : String) (ops : Array IrOpView) (hits : List Nat) : IO Unit := do
   let p := pack ops

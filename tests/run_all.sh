@@ -191,6 +191,7 @@ add check_no_sins "" python3 scripts/check_no_sins.py
 # The simulation engine and the 8-lane code.
 only "$corpus" "$nocorpus" c sim_engine_conformance "$ENGINE"
 c sim_account_rules "$ENGINE"
+only "[ $OS = Linux ]" "needs Linux" c filtered_host "$ENGINE"
 c sim_deep_frames "$ENGINE"
 c sim_engine_limits "$ENGINE"
 c sim_program_store "$ENGINE"
@@ -237,6 +238,7 @@ done
 only "python3 -c 'import unicorn' 2> /dev/null && [ -f \"\$LIB/lean/Trjitt/Backend/SkewImageWitness.olean\" ]" \
   "needs the Python module unicorn and Trjitt.Backend.SkewImageWitness" add skew_image "" skew_images
 # Lean tests, in Lean's interpreter.
+only "$x86 && [ $OS = Linux ] && command -v objdump > /dev/null" "needs x86-64 Linux and objdump" add runtime_init "" lake env python3 tests/runtime_init.py "$LIB/libleansvm_jit.$so"
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
 for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend CfgGvnConstProp KnownBitsElide LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$oleans" "$nooleans" l KindTrainingSentinel

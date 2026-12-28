@@ -21,6 +21,7 @@
 #pragma GCC diagnostic pop
 
 #include <stdio.h>
+#include <sys/mman.h>
 #include <time.h>
 #if defined(__linux__)
 #include <sys/random.h>
@@ -180,7 +181,13 @@ static void fx_solve_plain(FxPdaJob *j, FxPdaHash *h);
  * another question in it, derives the address himself. */
 #define FX_MEMO 32768U          /* a swap derives some 14; with 400 users 4,096 entries doubled the time of a run */
 typedef struct FxMemo { uint64_t seq, what, in[FX_CALL_MAX_IN], out[4], bump, units; } FxMemo;
-static FxMemo fx_memo[FX_MEMO] __attribute__((aligned(64)));
+static FxMemo *fx_memo;         /* FX_MEMO entries, or NULL: nothing is kept then */
+
+/* When the library is loaded: a host may let no such call through later. No page is resident before an answer is kept. */
+__attribute__((constructor)) static void fx_memo_load(void) {
+    void *m = mmap(NULL, FX_MEMO * sizeof(FxMemo), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m != MAP_FAILED) fx_memo = (FxMemo *)m;
+}
 
 int64_t fx_pda_site(uint32_t kind, uint32_t seed_len, const uint64_t *in, uint64_t *bump, uint64_t out[4]) {
     const uint32_t bytes = seed_len + 32U, n = (bytes + 7U) / 8U;
@@ -188,8 +195,8 @@ int64_t fx_pda_site(uint32_t kind, uint32_t seed_len, const uint64_t *in, uint64
     const uint64_t what = ((uint64_t)kind << 32) | (seed_len + 1U);
     uint64_t h = what * 0x9E3779B97F4A7C15ULL;
     for (uint32_t k = 0U; k < n; k++) { h = (h ^ in[k]) * 0xD6E8FEB86659FD93ULL; h ^= h >> 32; }
-    FxMemo *e = &fx_memo[h & (FX_MEMO - 1U)];
-    const uint64_t seq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    FxMemo *e = fx_memo ? &fx_memo[h & (FX_MEMO - 1U)] : NULL;
+    const uint64_t seq = e ? __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) : 0ULL;
     if (seq && !(seq & 1ULL) && __atomic_load_n(&e->what, __ATOMIC_RELAXED) == what) {
         uint64_t differ = 0ULL, o[4];
         for (uint32_t k = 0U; k < n; k++) differ |= __atomic_load_n(&e->in[k], __ATOMIC_RELAXED) ^ in[k];
@@ -209,6 +216,7 @@ int64_t fx_pda_site(uint32_t kind, uint32_t seed_len, const uint64_t *in, uint64
     const uint64_t b = (kind == FX_PDA_FIND) ? j.bump : 0ULL, u = (kind == FX_PDA_FIND) ? FX_PDA_UNITS * (256ULL - j.bump) : FX_PDA_UNITS;
     *bump = b;
     memcpy(out, j.addr, 32U);
+    if (!e) return (int64_t)u;
     uint64_t was = __atomic_load_n(&e->seq, __ATOMIC_RELAXED);
     if (!(was & 1ULL) && __atomic_compare_exchange_n(&e->seq, &was, was + 1ULL, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         __atomic_thread_fence(__ATOMIC_RELEASE);

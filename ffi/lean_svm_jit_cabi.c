@@ -104,6 +104,12 @@ extern void lean_initialize_thread(void);
 extern void lean_finalize_thread(void);
 extern lean_object *initialize_trjitt_Trjitt_CAbiExports(uint8_t builtin);
 
+/* Runs the initializer of every module this library imports, the proofs' and Lean's own among them. On Linux the build
+ * puts a definition in front of this one that runs only what the exports read (`runtimeInit` in lakefile.lean). */
+__attribute__((weak)) lean_object *trjitt_initialize(uint8_t builtin) {
+    return initialize_trjitt_Trjitt_CAbiExports(builtin);
+}
+
 extern uint64_t trjitt_cabi_abi_version(uint32_t unused);
 extern lean_obj_res trjitt_cabi_parse_elf(lean_obj_arg elf);
 extern uint32_t trjitt_frame_use(uint32_t sbpf_ver, lean_obj_arg text, uint8_t any_call);
@@ -232,7 +238,7 @@ static void cabi_init_lean_runtime_once(void) {
     if (g_cabi_thread_tls_key_ok) {
         (void)pthread_setspecific(g_cabi_thread_tls_key, CABI_TLS_FOREIGN);
     }
-    lean_object *res = initialize_trjitt_Trjitt_CAbiExports(1 /* builtin */);
+    lean_object *res = trjitt_initialize(1 /* builtin */);
     if (lean_io_result_is_ok(res)) {
         lean_dec_ref(res);
         lean_io_mark_end_initialization();

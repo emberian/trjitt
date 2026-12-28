@@ -1,4 +1,5 @@
 import Lake
+import Lean.Compiler.NameMangling
 open System (FilePath)
 open Lake DSL
 
@@ -195,6 +196,65 @@ target pool_fission_slotspec_tree.o pkg : FilePath := poolFissionO pkg "pool_fis
 target pool_fission_clmm.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm"
 target pool_fission_clmm_batch.o pkg : FilePath := poolFissionO pkg "pool_fission_clmm_batch"
 
+/-- Writes and compiles `trjitt_initialize`, which runs the initializers `run` in this order, and gives the linker arguments
+    that leave those of `skip` empty. -/
+def writeInit (stem : FilePath) (run skip : Array String) : JobM (Array String) := do
+  let decl (f : String) := s!"lean_object *{f}(uint8_t builtin);\n"
+  let table := String.join (run.map (s!"{·}, ")).toList
+  let text := "#include <lean/lean.h>\n" ++ String.join (run.map decl).toList ++
+    "void lean_initialize_runtime_module(void);\nvoid __wrap_lean_initialize(void) { lean_initialize_runtime_module(); }\n" ++
+    "#define SKIP(f) lean_object *__wrap_##f(uint8_t builtin) { (void)builtin; return lean_io_result_mk_ok(lean_box(0)); }\n" ++
+    String.join (skip.map (s!"SKIP({·})\n")).toList ++
+    "lean_object *trjitt_initialize(uint8_t builtin) {\n    static lean_object *(*const run[])(uint8_t) = { " ++ table ++ "0 };\n" ++
+    "    for (int i = 0; run[i]; i++) {\n        lean_object *res = run[i](builtin);\n" ++
+    "        if (lean_io_result_is_error(res)) return res;\n        lean_dec_ref(res);\n    }\n    return lean_io_result_mk_ok(lean_box(0));\n}\n"
+  createParentDirs stem
+  IO.FS.writeFile (stem.addExtension "c") text
+  compileO (stem.addExtension "o") (stem.addExtension "c") #["-I", (← getLeanIncludeDir).toString, "-O2", "-fPIC"]
+  return (skip.push "lean_initialize").map (s!"-Wl,--wrap={·}")
+
+/-- The modules among `mods` with a constant that is left in the linked library, from the linker's map. Every constant has a
+    section of its own. Those with a `_once` beside them are made at first use, so no initializer has to run for them. -/
+def constantsLeft (map : FilePath) (mods : Array (String × FilePath)) : JobM (Array String) := do
+  let mut left : Std.HashSet (String × String) := {}
+  for line in (← IO.FS.lines map) do
+    if let [place, sym] := line.splitOn ":(.bss." then
+      if sym != "_G_initialized)" && place.endsWith ".c.o.export" then
+        left := left.insert ("/" ++ "/".intercalate (place.splitOn "/").tail, (sym.dropEnd 1).toString)
+  let mut objs : Std.HashSet String := {}
+  for (obj, sym) in left do
+    unless sym.endsWith "_once" || left.contains (obj, sym ++ "_once") do objs := objs.insert obj
+  let found := mods.filter fun (_, o) => objs.contains o.toString
+  if found.isEmpty || found.size != objs.size then
+    error s!"{map} names {objs.size} objects with constants, and {found.size} of them are modules of the library"
+  return found.map (·.1)
+
+/-- The initializer of the library. Lean gives each module one that runs those of all its imports, so loading the compiler would
+    initialize every proof it rests on and the elaborator (36 ms, 64 MB). Only the modules whose constants the exports reach have
+    to run, and the linker knows them: link with none, take the modules whose constants are left, and again, because an
+    initializer reads constants too, until none is missing. Import order is kept. The result is the object with
+    `trjitt_initialize`, and beside it (`.rsp`) the arguments that go with it. `tests/runtime_init.py` checks what the library
+    borrows from Lean's own. -/
+def runtimeInit (stem : FilePath) (mods : Array (String × FilePath)) (elaborator : Array String) (linkArgs : Array String) : JobM FilePath := do
+  let oFile := stem.addExtension "o"
+  buildFileUnlessUpToDate' oFile do
+    let lib := stem.addExtension "so"
+    let map := stem.addExtension "map"
+    let mut run : Array String := #[]
+    repeat
+      let skip := (mods.map (·.1)).filter (!run.contains ·) ++ elaborator
+      let wraps ← writeInit stem run skip
+      compileSharedLib lib (#[oFile.toString] ++ linkArgs ++ wraps ++ #[s!"-Wl,-Map={map}"]) (← getLeanCc)
+      let left ← constantsLeft map mods
+      let next := (mods.map (·.1)).filter fun f => run.contains f || left.contains f
+      if next.size == run.size then
+        IO.FS.writeFile (stem.addExtension "rsp") (String.join (wraps.map (· ++ "\n")).toList)
+        break
+      run := next
+    IO.FS.removeFile lib
+    IO.FS.removeFile map
+  return oFile
+
 /-- Drop-in `include/lean_svm_jit.h` C ABI shared library (`libleansvm_jit.{dylib,so}`)
     exporting all 10 verified `lean_svm_jit_*` and `litesvm_*` entrypoints. -/
 target libleansvm_jit pkg : Dynlib := do
@@ -252,5 +312,19 @@ target libleansvm_jit pkg : Dynlib := do
     transJob.bindM fun trans => do
       let localMods := trans.filter (fun m => m.pkg.keyName == pkg.keyName) |>.push mod
       let oJobs ← localMods.mapM (fun m => m.oExport.fetch)
-      buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName)
-        ((oJobs.push ffiO |>.push cabiO |>.push profileO) ++ simdOs ++ simEngineOs) #[] rpathArgs runtimeArgs (linkDeps := true)
+      let oJobs := (oJobs.push ffiO |>.push cabiO |>.push profileO) ++ simdOs ++ simEngineOs
+      let link (oJobs : Array (Job FilePath)) (args : Array String) :=
+        buildLeanSharedLib "leansvm_jit" (pkg.sharedLibDir / libName) oJobs #[] (rpathArgs ++ args) runtimeArgs (linkDeps := true)
+      -- `--wrap` and the map are lld's for ELF, and with LTO the map names no constants.
+      if System.Platform.isWindows || System.Platform.isOSX || !ltoArgs.isEmpty then link oJobs #[] else
+      let inputs ← localMods.mapM (fun m => m.input.fetch)
+      let stem := pkg.buildDir / "c" / "runtime_init"
+      let initO ← (Job.collectArray inputs).bindM fun inputs =>
+        (Job.collectArray oJobs).mapM fun objs => do
+          let lean ← getLeanInstall
+          let used := inputs.flatMap fun i => i.header.imports.filterMap fun imp =>
+            if (`Lean).isPrefixOf imp.module then some (Lean.mkModuleInitializationFunctionName imp.module) else none
+          let mods := localMods.mapIdx fun i m => (Lean.mkModuleInitializationFunctionName m.name m.pkg.id?, objs[i]!)
+          runtimeInit stem mods (used.toList.eraseDups.toArray)
+            (objs.map (·.toString) ++ rpathArgs ++ runtimeArgs ++ #["-L", lean.leanLibDir.toString] ++ lean.ccLinkFlags true)
+      link (oJobs.push initO) #[s!"@{stem.addExtension "rsp"}"]

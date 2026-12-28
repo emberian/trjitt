@@ -35,8 +35,11 @@ compiler in each task. The kernel theorem `compileBatch_ordered` identifies
 the entire result array with a serial map, for every batch and every number of
 threads.
 
-For a singleton, the threads build the plan (`buildMachPlanWithWorkers_eq`) and
-one thread emits the hot code. The rest of this section describes the split
+For a singleton, one thread does everything on x86-64. On ARM64 the threads build
+the plan (`buildMachPlanWithWorkers_eq`) and one thread emits the hot code. x86-64
+did the same until 27 December 2026. The emitter then paid an atomic operation for
+every count on a block another thread had made: over the 8 pinned ELFs four threads
+took as long as one and 19 to 34% more processor time. The rest of this section describes the split
 emission that `Quick` and `Full` used until 23 December 2026 and `Compact`
 still uses. It was about as fast as the serial order, and it is not proved
 equal to it.

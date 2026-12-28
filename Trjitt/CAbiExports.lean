@@ -21,7 +21,6 @@ import Trjitt.Backend.Arm64Emit
 import Trjitt.Backend.X64Emit
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.Arm64FastFinalize
-import Trjitt.Backend.Arm64FastFinalize
 import Trjitt.Backend.X64Lazy
 import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
@@ -1274,8 +1273,8 @@ structure PreppedSlotProg where
     In particular a nonzero target offset is *not* a test for a leader:
     layout fills dead labels with the overrun stub when there is no CALLX. -/
 open X64Emit X64EmitOps X64CodeBuf Trjitt.Emit.X64Encoder in
-private def resumableX64 (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) : ByteArray := Id.run do
-  let inp := stored workers input
+private def resumableX64 (ir : PackedIrProg) (input : X64Stream.Input) : ByteArray := Id.run do
+  let inp := stored input
   let hs := inp.headers
   let targets := mkFixedTargets ir.numSlots
   let (((cb, offs), _), meter, bias) := layoutWithMeter 1 ir inp
@@ -1342,7 +1341,7 @@ def compileResumable (workers : UInt32) (preset : OptPreset)
     | .ok ir =>
       let ir := preset.pass.run ir
       let bytes := if arch == 2 then
-          resumableX64 (if code.size < 2048 * 8 then 1 else workers.toNat) ir (resumeStream ir (orderOf order))
+          resumableX64 ir (resumeStream ir (orderOf order))
         else .empty
       if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes)
 

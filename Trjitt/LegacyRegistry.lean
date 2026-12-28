@@ -369,6 +369,19 @@ private theorem resolveBy_eq (disableLddw : Bool) (keys : ByteArray) (ks : Bool)
     simp only [resolveBy_eq disableLddw keys ks pairs ps slots (rem + 1), resolveBy_eq disableLddw keys ks pairs ps slots rem]
     rfl
 
+/-- The middle of a range of machine words, as the numbers it stands for. -/
+private theorem mid_words {lo hi : UInt32} (h : lo < hi) :
+    (lo + (hi - lo) / 2).toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 ∧
+    (lo + (hi - lo) / 2 + 1).toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 + 1 ∧
+    lo.toNat ≤ (lo + (hi - lo) / 2).toNat ∧ (lo + (hi - lo) / 2).toNat < hi.toNat := by
+  have hl := UInt32.lt_iff_toNat_lt.mp h
+  have hh := hi.toNat_lt
+  have d : (hi - lo).toNat = hi.toNat - lo.toNat := UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (by omega))
+  have m : (lo + (hi - lo) / 2).toNat = lo.toNat + (hi.toNat - lo.toNat) / 2 := by
+    rw [UInt32.toNat_add, UInt32.toNat_div, d]; exact Nat.mod_eq_of_lt (by show _ + _ / 2 < _; omega)
+  refine ⟨m, ?_, by omega, by omega⟩
+  rw [UInt32.toNat_add, m]; exact Nat.mod_eq_of_lt (by show _ + 1 < _; omega)
+
 /-- A table ready for lookups. It is a value and no function: a function made behind a `let` is expanded to make its map again at every call. -/
 private inductive Keys where
   | sorted (keys : ByteArray)
@@ -378,12 +391,80 @@ private inductive Funcs where
   | sorted (pairs : ByteArray)
   | map (m : Std.HashMap UInt32 UInt32)
 
+/-- `bsearchSyscallKeysGo` in machine words, for a table under 4 GiB. -/
+private def searchKeys (keys : ByteArray) (key lo hi : UInt32) : Bool :=
+  if h : lo < hi then
+    let mid := lo + (hi - lo) / 2
+    let k := baReadU32LE keys (4 * mid).toNat
+    if k == key then true
+    else if k < key then searchKeys keys key (mid + 1) hi
+    else searchKeys keys key lo mid
+  else false
+termination_by hi.toNat - lo.toNat
+decreasing_by all_goals (have := mid_words h; omega)
+
+/-- `bsearchFuncTargetGo` in machine words, for a table under 4 GiB. -/
+private def searchFuncs (pairs : ByteArray) (key lo hi : UInt32) : Option UInt32 :=
+  if h : lo < hi then
+    let mid := lo + (hi - lo) / 2
+    let k := baReadU32LE pairs (8 * mid).toNat
+    if k == key then some (baReadU32LE pairs (8 * mid + 4).toNat)
+    else if k < key then searchFuncs pairs key (mid + 1) hi
+    else searchFuncs pairs key lo mid
+  else none
+termination_by hi.toNat - lo.toNat
+decreasing_by all_goals (have := mid_words h; omega)
+
+private theorem searchKeys_eq (keys : ByteArray) (key : UInt32) (small : keys.size < 2 ^ 32) :
+    ∀ fuel (lo hi : UInt32), hi.toNat - lo.toNat ≤ fuel → hi.toNat ≤ keys.size / 4 →
+      searchKeys keys key lo hi = bsearchSyscallKeysGo keys key fuel lo.toNat hi.toNat := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro lo hi hf _
+    rw [searchKeys, dite_eq_right (by rw [UInt32.lt_iff_toNat_lt]; omega)]; rfl
+  | succ n ih =>
+    intro lo hi hf hs
+    rw [searchKeys, bsearchSyscallKeysGo]
+    by_cases h : lo < hi
+    · have ⟨m, m1, l, r⟩ := mid_words h
+      have a : (4 * (lo + (hi - lo) / 2)).toNat = 4 * (lo.toNat + (hi.toNat - lo.toNat) / 2) := by
+        rw [UInt32.toNat_mul, m]; exact Nat.mod_eq_of_lt (by show 4 * _ < _; omega)
+      have some_left : ¬ lo.toNat ≥ hi.toNat := by omega
+      rw [dite_eq_left h, ite_eq_right some_left]
+      dsimp only
+      rw [a, ih _ hi (by rw [m1]; omega) hs, ih lo _ (by omega) (by omega), m1, m]
+    · rw [dite_eq_right h, ite_eq_left (by have := mt UInt32.lt_iff_toNat_lt.mpr h; omega)]
+
+private theorem searchFuncs_eq (pairs : ByteArray) (key : UInt32) (small : pairs.size < 2 ^ 32) :
+    ∀ fuel (lo hi : UInt32), hi.toNat - lo.toNat ≤ fuel → hi.toNat ≤ pairs.size / 8 →
+      searchFuncs pairs key lo hi = bsearchFuncTargetGo pairs key fuel lo.toNat hi.toNat := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro lo hi hf _
+    rw [searchFuncs, dite_eq_right (by rw [UInt32.lt_iff_toNat_lt]; omega)]; rfl
+  | succ n ih =>
+    intro lo hi hf hs
+    rw [searchFuncs, bsearchFuncTargetGo]
+    by_cases h : lo < hi
+    · have ⟨m, m1, l, r⟩ := mid_words h
+      have a : (8 * (lo + (hi - lo) / 2)).toNat = 8 * (lo.toNat + (hi.toNat - lo.toNat) / 2) := by
+        rw [UInt32.toNat_mul, m]; exact Nat.mod_eq_of_lt (by show 8 * _ < _; omega)
+      have c : (8 * (lo + (hi - lo) / 2) + 4).toNat = 8 * (lo.toNat + (hi.toNat - lo.toNat) / 2) + 4 := by
+        rw [UInt32.toNat_add, a]; exact Nat.mod_eq_of_lt (by show _ + 4 < _; omega)
+      have some_left : ¬ lo.toNat ≥ hi.toNat := by omega
+      rw [dite_eq_left h, ite_eq_right some_left]
+      dsimp only
+      rw [a, c, ih _ hi (by rw [m1]; omega) hs, ih lo _ (by omega) (by omega), m1, m]
+    · rw [dite_eq_right h, ite_eq_left (by have := mt UInt32.lt_iff_toNat_lt.mpr h; omega)]
+
 private def Keys.has : Keys → UInt32 → Bool
-  | .sorted keys, key => bsearchSyscallKeys keys key
+  | .sorted keys, key => if keys.size < 4294967296 then searchKeys keys key 0 (keys.size / 4).toUInt32 else bsearchSyscallKeys keys key
   | .map m, key => m.contains key
 
 private def Funcs.target : Funcs → UInt32 → Option UInt32
-  | .sorted pairs, key => bsearchFuncTarget pairs key
+  | .sorted pairs, key => if pairs.size < 4294967296 then searchFuncs pairs key 0 (pairs.size / 8).toUInt32 else bsearchFuncTarget pairs key
   | .map m, key => m[key]?
 
 private def Keys.of (keys : ByteArray) : Keys := if isSortedSyscallKeys keys then .sorted keys else .map (keyMap keys (keys.size / 4) {})
@@ -392,18 +473,122 @@ private def Funcs.of (pairs : ByteArray) : Funcs := if isSortedFuncPairs pairs t
 private theorem Keys.has_of (keys : ByteArray) (key : UInt32) : (Keys.of keys).has key = hasSyscallKey keys (isSortedSyscallKeys keys) key := by
   unfold Keys.of hasSyscallKey
   split
-  · rfl
+  · unfold Keys.has
+    dsimp only
+    split
+    · rename_i small
+      have n : (keys.size / 4).toUInt32.toNat = keys.size / 4 := Nat.mod_eq_of_lt (by show _ < 2 ^ 32; omega)
+      rw [searchKeys_eq keys key small (keys.size / 4) 0 _ (by rw [n]; exact Nat.sub_le _ _) (Nat.le_of_eq n), n]; rfl
+    · rfl
   · exact (keyMap_get keys key _ {}).trans (by simp)
 
 private theorem Funcs.target_of (pairs : ByteArray) (key : UInt32) :
     (Funcs.of pairs).target key = lookupFuncTarget pairs (isSortedFuncPairs pairs) key := by
   unfold Funcs.of lookupFuncTarget
   split
-  · rfl
+  · unfold Funcs.target
+    dsimp only
+    split
+    · rename_i small
+      have n : (pairs.size / 8).toUInt32.toNat = pairs.size / 8 := Nat.mod_eq_of_lt (by show _ < 2 ^ 32; omega)
+      rw [searchFuncs_eq pairs key small (pairs.size / 8) 0 _ (by rw [n]; exact Nat.sub_le _ _) (Nat.le_of_eq n), n]; rfl
+    · rfl
   · exact (funcMap_get pairs key _ {}).trans (by simp)
 
+private theorem succ_words {pc slots : UInt32} (h : pc < slots) : (pc + 1).toNat = pc.toNat + 1 := by
+  have := UInt32.lt_iff_toNat_lt.mp h
+  have := slots.toNat_lt
+  rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by show _ + 1 < _; omega)
+
+private theorem skip_words {pc slots : UInt32} (h : pc < slots) (one : ¬ (slots - pc == 1) = true) :
+    (pc + 2).toNat = pc.toNat + 2 ∧ pc.toNat + 2 ≤ slots.toNat := by
+  have lt := UInt32.lt_iff_toNat_lt.mp h
+  have := slots.toNat_lt
+  have d : (slots - pc).toNat = slots.toNat - pc.toNat := UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (by omega))
+  have far : slots.toNat - pc.toNat ≠ 1 := fun e => one (beq_iff_eq.mpr (UInt32.toNat_inj.mp (by rw [d, e]; rfl)))
+  refine ⟨?_, by omega⟩
+  rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by show _ + 2 < _; omega)
+
+/-- `resolveBy` over a text under 4 GiB: the position is a machine word, and only a call calls anything. -/
+private def resolveWords (disableLddw : Bool) (keys : Keys) (funcs : Funcs) (slots pc : UInt32) (buf : ByteArray) : ByteArray :=
+  if h : pc < slots then
+    let opc := buf.get! (pc * 8).toNat
+    if opc == 0x85 then resolveWords disableLddw keys funcs slots (pc + 1) (patchBy keys.has funcs.target pc.toNat buf)
+    else if opc == 0x18 && !disableLddw then
+      if slots - pc == 1 then buf else resolveWords disableLddw keys funcs slots (pc + 2) buf
+    else resolveWords disableLddw keys funcs slots (pc + 1) buf
+  else buf
+termination_by slots.toNat - pc.toNat
+decreasing_by
+  all_goals
+    have := UInt32.lt_iff_toNat_lt.mp h
+    have := slots.toNat_lt
+    first
+    | (rw [succ_words h]; omega)
+    | (rename_i one _; have := (skip_words h one).1; omega)
+    | (rename_i one _ _; have := (skip_words h one).1; omega)
+    | (have ⟨a, b⟩ := skip_words h ‹_›; rw [a]; omega)
+
+private theorem patchBy_size (isSyscall : UInt32 → Bool) (target : UInt32 → Option UInt32) (pc : Nat) (buf : ByteArray) :
+    (patchBy isSyscall target pc buf).size = buf.size := by
+  unfold patchBy
+  dsimp only
+  repeat' split
+  all_goals simp [baWriteU32LE_size, ByteArray.size_set!]
+
+private theorem resolveWords_eq (disableLddw : Bool) (keys : Keys) (funcs : Funcs) (slots : UInt32) (size : Nat)
+    (small : size < 2 ^ 32) (hs : slots.toNat = size / 8) :
+    ∀ rem (pc : UInt32) (buf : ByteArray), buf.size = size → rem = slots.toNat - pc.toNat →
+      resolveWords disableLddw keys funcs slots pc buf = resolveBy disableLddw keys.has funcs.target slots.toNat rem pc.toNat buf := by
+  intro rem
+  induction rem using Nat.strongRecOn with
+  | ind rem ih =>
+    intro pc buf hb hr
+    rw [resolveWords]
+    by_cases h : pc < slots
+    · have lt := UInt32.lt_iff_toNat_lt.mp h
+      obtain ⟨r, rfl⟩ : ∃ r, rem = r + 1 := ⟨rem - 1, by omega⟩
+      have off : (pc * 8).toNat = pc.toNat * 8 := by
+        rw [UInt32.toNat_mul]; exact Nat.mod_eq_of_lt (by show _ * 8 < _; omega)
+      have next := succ_words h
+      unfold resolveBy
+      have inside : ¬ pc.toNat ≥ slots.toNat := by omega
+      have whole : pc.toNat * 8 + 8 ≤ buf.size := by omega
+      rw [dite_eq_left h, ite_eq_right inside, off]
+      dsimp only
+      rw [ite_eq_left whole]
+      by_cases call : (buf.get! (pc.toNat * 8) == 0x85) = true
+      · have : (buf.get! (pc.toNat * 8) == 0x18) = false := by rw [eq_of_beq call]; rfl
+        rw [ite_eq_left call, ite_eq_left call, this, Bool.false_and, ite_eq_right Bool.false_ne_true,
+          ih r (by omega) (pc + 1) _ (by rw [patchBy_size, hb]) (by omega), next]
+      · rw [ite_eq_right call, ite_eq_right call]
+        by_cases wide : (buf.get! (pc.toNat * 8) == 0x18 && !disableLddw) = true
+        · rw [ite_eq_left wide, ite_eq_left wide]
+          by_cases one : (slots - pc == 1) = true
+          · have e := congrArg UInt32.toNat (eq_of_beq one)
+            rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (by omega))] at e
+            obtain rfl : r = 0 := by have : (1 : UInt32).toNat = 1 := rfl; omega
+            rw [ite_eq_left one]
+          · have ⟨skip, bound⟩ := skip_words h one
+            obtain ⟨q, rfl⟩ : ∃ q, r = q + 1 := ⟨r - 1, by omega⟩
+            rw [ite_eq_right one, ih q (by omega) (pc + 2) buf hb (by omega), skip]
+        · rw [ite_eq_right wide, ite_eq_right wide, ih r (by omega) (pc + 1) buf hb (by omega), next]
+    · have := mt UInt32.lt_iff_toNat_lt.mpr h
+      obtain rfl : rem = 0 := by omega
+      rw [dite_eq_right h, resolveBy]
+
 @[noinline] private def resolveWith (disableLddw : Bool) (keys : Keys) (funcs : Funcs) (slots : Nat) (text : ByteArray) : ByteArray :=
-  resolveBy disableLddw keys.has funcs.target slots slots 0 text
+  if text.size < 4294967296 ∧ slots = text.size / 8 then resolveWords disableLddw keys funcs slots.toUInt32 0 text
+  else resolveBy disableLddw keys.has funcs.target slots slots 0 text
+
+private theorem resolveWith_eq (disableLddw : Bool) (keys : Keys) (funcs : Funcs) (slots : Nat) (text : ByteArray) :
+    resolveWith disableLddw keys funcs slots text = resolveBy disableLddw keys.has funcs.target slots slots 0 text := by
+  unfold resolveWith
+  split
+  · rename_i h
+    have n : slots.toUInt32.toNat = slots := Nat.mod_eq_of_lt (by show _ < 2 ^ 32; omega)
+    rw [resolveWords_eq disableLddw keys funcs slots.toUInt32 text.size h.1 (by rw [n]; exact h.2) slots 0 text rfl (by rw [n]; rfl), n]; rfl
+  · rfl
 
 /-- `resolveLegacyCalls`, which scans no table twice. -/
 def resolveLegacyCallsFast (ver : Version) (syscallKeys : ByteArray) (funcKeysAndPcs : ByteArray) (text : ByteArray) : ByteArray :=
@@ -412,11 +597,11 @@ def resolveLegacyCallsFast (ver : Version) (syscallKeys : ByteArray) (funcKeysAn
 
 @[csimp] theorem resolveLegacyCalls_eq_fast : @resolveLegacyCalls = @resolveLegacyCallsFast := by
   funext ver keys pairs text
-  unfold resolveLegacyCalls resolveLegacyCallsFast resolveWith
+  unfold resolveLegacyCalls resolveLegacyCallsFast
   split
   · rfl
   · dsimp only
-    rw [resolveBy_eq, show (Keys.of keys).has = hasSyscallKey keys (isSortedSyscallKeys keys) from funext (Keys.has_of keys),
+    rw [resolveWith_eq, resolveBy_eq, show (Keys.of keys).has = hasSyscallKey keys (isSortedSyscallKeys keys) from funext (Keys.has_of keys),
       show (Funcs.of pairs).target = lookupFuncTarget pairs (isSortedFuncPairs pairs) from funext (Funcs.target_of pairs)]
 
 #trjitt_verify_axioms resolveLegacyCalls_eq_fast

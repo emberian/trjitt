@@ -178,7 +178,7 @@ def compileBytes (arch : UInt32) (o : Pipeline) (workers : Nat) (order : Array U
     (src : P) : Except Err ByteArray := do
   let q := o.pass.run (← F.lower src)
   let cfg := { FastFrontend.buildBlockBoundsCfg q with rpoOrder := order }
-  if arch == 2 then return x64Bytes workers q cfg
+  if arch == 2 then return x64Bytes q cfg
   if arch == 1 then
     return Arm64TargetCompile.targetBytes q (buildMachPlanWithWorkers workers q cfg)
   return ByteArray.empty

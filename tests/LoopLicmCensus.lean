@@ -64,7 +64,7 @@ def checkSites (name mode : String) (p : PackedIrProg) (g : Graph) : IO (Array N
     let hits := approved p g
     let out := loopLicmPass.run p
     if !hits.isEmpty then
-      let size := fun ir => (x64Bytes 1 ir (FastFrontend.buildBlockBoundsCfg ir)).size
+      let size := fun ir => (x64Bytes ir (FastFrontend.buildBlockBoundsCfg ir)).size
       IO.println s!"I\t{name}\t{mode}\t{size p}\t{size out}"
     let mut edits := 0
     for pc in [:p.numSlots] do

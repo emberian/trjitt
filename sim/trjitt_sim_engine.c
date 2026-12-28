@@ -140,9 +140,22 @@ static inline uint64_t sim_hash_pubkey(const uint8_t pk[32]) {
 
 /* Zeros behind the end of every mapped account: its growth window, and all of an account a
  * transaction created. One span covers the largest account, so such an account is one region.
- * Only ever mapped copy-on-write; never written, so its pages stay the kernel's zero page. */
-static uint8_t g_sim_zero_page[TRJITT_SIM_MAX_ACCOUNT_BYTES + TRJITT_SIM_MAX_DATA_GROWTH + 64U]
-    __attribute__((aligned(64)));
+ * Only ever mapped copy-on-write. It is mapped read-only, so a store that misses the copy
+ * faults instead of changing every account's zeros, and when the library is loaded: a host may let
+ * no such call through later (a worker is made to record a path, in a process with a filter). */
+#define SIM_ZERO_BYTES ((size_t)TRJITT_SIM_MAX_ACCOUNT_BYTES + TRJITT_SIM_MAX_DATA_GROWTH + 64U)
+static uint8_t *g_sim_zero_page;
+
+static int sim_zero_page_ready(void) {
+    if (__atomic_load_n(&g_sim_zero_page, __ATOMIC_ACQUIRE)) return 1;
+    void *m = mmap(NULL, SIM_ZERO_BYTES, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 0;
+    uint8_t *first = NULL;
+    if (!__atomic_compare_exchange_n(&g_sim_zero_page, &first, (uint8_t *)m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        munmap(m, SIM_ZERO_BYTES);
+    return 1;
+}
+__attribute__((constructor)) static void sim_zero_page_load(void) { (void)sim_zero_page_ready(); }
 
 /* Accounts up to this many data bytes are staged: copied into the frame's contiguous input
  * image, which the JIT addresses with its inline window guard. Larger ones stay mapped onto the
@@ -1984,6 +1997,7 @@ static void sim_worker_hard_clear_epochs(TrjittSimWorker *w) {
 }
 
 TRJITT_SIM_API TrjittSimWorker *trjitt_sim_worker_new(const TrjittSimSnapshot *snap) {
+    if (!sim_zero_page_ready()) return NULL;
     TrjittSimWorker *w = (TrjittSimWorker *)sim_alloc_la48(sizeof(TrjittSimWorker), 1);
     if (!w) return NULL;
     w->snap      = snap;
@@ -2722,7 +2736,7 @@ static int sim_rebuild_frame_ext_regions(TrjittSimWorker *w, SimCallFrame *f) {
             }
             while (pos < stop) {
                 uint64_t chunk = stop - pos;
-                if (chunk > sizeof(g_sim_zero_page)) chunk = sizeof(g_sim_zero_page);
+                if (chunk > SIM_ZERO_BYTES) chunk = SIM_ZERO_BYTES;
                 EMIT_REG(s->payload_va + pos, chunk, g_sim_zero_page,
                          TRJITT_EXT_REGION_COW, ridx);
                 pos += chunk;

@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.Backend.X64CodeBuf
+import Trjitt.Backend.X64Packed
 import Trjitt.FastByteSlab
 import Trjitt.SvmSyscalls
 
 /-!
-Thirteen Lean functions on byte arrays are replaced by C when the compiler is built (`@[extern]`, `ffi/trjitt_ffi.c`). The
+Fourteen Lean functions on byte arrays are replaced by C when the compiler is built (`@[extern]`, `ffi/trjitt_ffi.c`). The
 kernel sees the Lean bodies, and the theorems are about those. Here each body stands again under a name that is not replaced,
 Lean checks that it is the body (`rfl`), and both run on all small arrays and offsets, on offsets of 2^63 and more, on arrays that
 somebody else still holds, and on arrays that have to grow.
@@ -36,6 +36,10 @@ def fixup (b : ByteArray) (pos tgt : UInt32) (kind : UInt8) : ByteArray := (word
 def quad (b : ByteArray) (v : UInt64) : ByteArray :=
   (((((((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8).push (v >>> 32).toUInt8).push (v >>> 40).toUInt8).push
     (v >>> 48).toUInt8).push (v >>> 56).toUInt8
+def packedGo : Nat → UInt64 → ByteArray → ByteArray
+  | 0, _, b => b
+  | k + 1, w, b => packedGo k (w >>> 8) (b.push w.toUInt8)
+def packed (b : ByteArray) (w : UInt64) (n : UInt8) : ByteArray := packedGo n.toNat w b
 def fill (b : ByteArray) (off len : Nat) (v : UInt8) : ByteArray := SvmSyscalls.fillBytesSpec b off len v
 def zeros (n : Nat) : ByteArray := pushZeroBytes n (ByteArray.emptyWithCapacity n)
 
@@ -50,6 +54,13 @@ theorem triple_eq : CodeBuf.pushTriple = triple := rfl
 theorem word_eq : CodeBuf.pushWord = word := rfl
 theorem fixup_eq : CodeBuf.appendFixup = fixup := rfl
 theorem quad_eq : pushLe64Fast = quad := rfl
+theorem packed_eq : pushPacked = packed := by
+  have go : packedLoop = packedGo := by
+    funext k
+    induction k with
+    | zero => rfl
+    | succ k ih => funext w b; exact congrFun (congrFun ih _) _
+  funext b w n; exact congrFun (congrFun (congrFun go _) _) _
 theorem fill_eq : SvmSyscalls.fillBytes = fill := rfl
 theorem zeros_eq : zeroByteArray = zeros := rfl
 
@@ -115,6 +126,8 @@ def main : IO UInt32 := do
       change s!"push word {v} behind {n}" 0 n (CodeBuf.pushWord · v.toUInt32) (Body.word · v.toUInt32)
       change s!"push fixup {v} behind {n}" 0 n (CodeBuf.appendFixup · v.toUInt32 (v >>> 32).toUInt32 x) (Body.fixup · v.toUInt32 (v >>> 32).toUInt32 x)
       change s!"push quad {v} behind {n}" 0 n (pushLe64Fast · v) (Body.quad · v)
+      for k in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 255] do
+        change s!"push {k} of {v} behind {n}" 0 n (pushPacked · v k.toUInt8) (Body.packed · v k.toUInt8)
   for n in [0, 1, 2, 7, 8, 9, 63, 64, 65, 4095, 4096, 4097, 100000] do same s!"zeros {n}" (zeroByteArray n) (Body.zeros n)
   -- Appending long enough to grow the array many times
   let mut c := ByteArray.empty

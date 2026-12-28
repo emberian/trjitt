@@ -16,6 +16,7 @@ extern lean_obj_res trjitt_ba_push_pair(lean_obj_arg ba, uint8_t a, uint8_t b);
 extern lean_obj_res trjitt_ba_push_triple(lean_obj_arg ba, uint8_t a, uint8_t b, uint8_t c);
 extern lean_obj_res trjitt_ba_push_u32_le(lean_obj_arg ba, uint32_t v);
 extern lean_obj_res trjitt_ba_push_u64_le(lean_obj_arg ba, uint64_t v);
+extern lean_obj_res trjitt_ba_push_packed(lean_obj_arg ba, uint64_t w, uint8_t n);
 extern lean_obj_res trjitt_ba_push_fixup(lean_obj_arg ba, uint32_t pos, uint32_t target, uint8_t kind);
 
 #define TRJITT_INLINE_SLAB(BITS, TYPE)                                                                                        \
@@ -120,6 +121,18 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_fixup(
     return trjitt_ba_push_fixup(ba, pos, target, kind);
 }
 
+/* One store of eight bytes whatever n is: the bytes past the new size stay inside the capacity and are written again.
+ * One copy per file and not one per instruction emitted: there are thousands of calls, and a call is smaller. */
+static __attribute__((unused, noinline)) lean_obj_res trjitt_inl_push_packed(lean_obj_arg ba, uint64_t w, uint8_t n) {
+    size_t size = lean_sarray_size(ba);
+    if (LEAN_LIKELY(n <= 8U && lean_is_exclusive(ba) && lean_sarray_capacity(ba) - size >= 8U)) {
+        __builtin_memcpy(lean_sarray_cptr(ba) + size, &w, 8U);
+        lean_sarray_set_size(ba, size + n);
+        return ba;
+    }
+    return trjitt_ba_push_packed(ba, w, n);
+}
+
 #define trjitt_ba_read_u16_le  trjitt_inl_read_u16
 #define trjitt_ba_read_u32_le  trjitt_inl_read_u32
 #define trjitt_ba_read_u64_le  trjitt_inl_read_u64
@@ -130,6 +143,7 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_fixup(
 #define trjitt_ba_push_triple  trjitt_inl_push_triple
 #define trjitt_ba_push_u32_le  trjitt_inl_push_u32_le
 #define trjitt_ba_push_u64_le  trjitt_inl_push_u64_le
+#define trjitt_ba_push_packed  trjitt_inl_push_packed
 #define trjitt_ba_push_fixup   trjitt_inl_push_fixup
 #define lean_byte_array_push   trjitt_inl_byte_array_push
 #define lean_array_push        trjitt_inl_array_push

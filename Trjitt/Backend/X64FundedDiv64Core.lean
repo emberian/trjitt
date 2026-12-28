@@ -2,6 +2,7 @@
 import Trjitt.Backend.X64FundedDiv64Walk
 import Trjitt.Backend.SlotWord
 import Trjitt.Backend.X64FundedMulti3Core
+import Trjitt.Backend.StubCode
 
 /-!
 # Host code for a certified division
@@ -511,22 +512,126 @@ def splitPart (q : Plan) (bias disp : Int32) : List Byte :=
     (alu64rr .cmp rax (dReg q.byReg) ++ (guardJcc .b (divPart q bias disp ++ small).length ++ (divPart q bias disp ++ small))))
   alu64rr .cmp (nReg q.byReg) (dReg q.byReg) ++ (guardJcc .b (big.length - small.length) ++ big)
 
-private def splitShared (q : Plan) (bias disp : Int32) : List Byte :=
-  let small := smallPart q bias disp
-  let both := divPart q bias disp ++ small
-  let big := mov64rr rax (nReg q.byReg) ++ (shift64imm .shr rax 1 ++
-    (alu64rr .cmp rax (dReg q.byReg) ++ (guardJcc .b both.length ++ both)))
-  alu64rr .cmp (nReg q.byReg) (dReg q.byReg) ++ (guardJcc .b (big.length - small.length) ++ big)
-
-@[csimp] theorem splitPart_eq_shared : @splitPart = @splitShared := rfl
-
-#trjitt_verify_axioms splitPart_eq_shared
-
 def stubBytes (q : Plan) (bias disp : Int32) : List Byte :=
   let zero (r : X64Reg) (cc : X64Cond) := guarded (alu64ri32 .cmp r 0) cc
   let args := zero (nHigh q.byReg) .ne (zero (dHigh q.byReg) .ne (zero (nReg q.byReg) .e (zero (dReg q.byReg) .e (splitPart q bias disp))))
   let ptr := if q.byReg then args else mov64rm rax rsp 40 ++ (alu64ri32 .add rax disp ++ guarded (alu64rr .cmp rax rdi) .ne args)
   guarded (alu64ri32 .cmp r15 (Int32.ofInt q.bound)) .l (mov64rm rax rsp 48 ++ guarded (alu64ri32 .cmp rax 61) .ae ptr)
+
+/-! ### The same bytes, written once into the buffer -/
+
+open Trjitt.Backend (StubCode)
+open Trjitt.Backend.X64FundedMulti3.Native (guardCode)
+
+theorem guardCode_is {test rest : List Byte} {cc : X64Cond} {c : StubCode} (h : c.Is rest) : (guardCode test cc c).Is (guarded test cc rest) := by
+  unfold guardCode guarded; rw [h.size]; exact (StubCode.Is.list _).app ((StubCode.Is.list _).app h)
+
+def Op.size (bias disp : Int32) : Op → Nat
+  | .imm d v => if v < 0x100000000 then (if d.val ≥ 8 then 6 else 5) else 10
+  | .alu .mul _ _ => 4
+  | .add _ v => if fitsInt8 v then 4 else 7
+  | .shr _ _ => 4
+  | .clz _ _ => 8
+  | .put c _ => if fitsInt8 (cellDisp bias disp c) then 4 else 7
+  | _ => 3
+
+theorem Op.size_eq (bias disp : Int32) (o : Op) : o.size bias disp = (o.bytes bias disp).length := by
+  cases o with
+  | imm d v =>
+    simp only [Op.size, Op.bytes, immBytes]
+    split
+    · unfold mov32ri rexOpt
+      simp only [Bool.false_or, decide_eq_true_eq]
+      split <;> rfl
+    · rfl
+  | alu op d s => cases op <;> rfl
+  | add d v => exact (StubCode.aluRI_size ..).symm
+  | put c s => exact (StubCode.store_size ..).symm
+  | _ => rfl
+
+@[inline] def Op.write (bias disp : Int32) (b : ByteArray) : Op → ByteArray
+  | .mov d s => StubCode.movRR b d s
+  | .imm d v => if v < 0x100000000 then StubCode.movI32 b d v.toUInt32 else StubCode.movI64 b d v
+  | .alu .mul d s => StubCode.mulRR b d s
+  | .alu op d s => StubCode.aluRR b ((hostOp op).getD .add) d s
+  | .add d v => StubCode.aluRI b .add d v
+  | .shr d n => StubCode.shiftI b .shr d n
+  | .put c s => StubCode.store b rbp (cellDisp bias disp c) s
+  | o => pushByteList b (o.bytes bias disp)
+
+theorem Op.write_eq (bias disp : Int32) (b : ByteArray) (o : Op) : o.write bias disp b = pushByteList b (o.bytes bias disp) := by
+  cases o with
+  | imm d v => simp only [Op.write, Op.bytes, immBytes]; split <;> simp only [StubCode.movI32_eq, StubCode.movI64_eq]
+  | alu op d s => cases op <;> rfl
+  | add d v => exact StubCode.aluRI_eq ..
+  | put c s => exact StubCode.store_eq ..
+  | _ => rfl
+
+def opsSize (bias disp : Int32) : List Op → Nat → Nat
+  | [], n => n
+  | o :: os, n => opsSize bias disp os (n + o.size bias disp)
+
+def opsWrite (bias disp : Int32) : List Op → ByteArray → ByteArray
+  | [], b => b
+  | o :: os, b => opsWrite bias disp os (o.write bias disp b)
+
+def opsCode (bias disp : Int32) (l : List Op) : StubCode := ⟨opsSize bias disp l 0, opsWrite bias disp l⟩
+
+theorem opsCode_is (bias disp : Int32) (l : List Op) : (opsCode bias disp l).Is (opsBytes bias disp l) := by
+  have h : ∀ (l : List Op) (n : Nat), opsSize bias disp l n = n + (opsBytes bias disp l).length := by
+    intro l
+    induction l with
+    | nil => intro n; rfl
+    | cons o l ih => intro n; rw [opsSize, ih, Op.size_eq, Nat.add_assoc, ← List.length_append]; rfl
+  refine ⟨(h l 0).trans (Nat.zero_add _), ?_⟩
+  change ∀ b, opsWrite bias disp l b = _
+  induction l with
+  | nil => intro b; rfl
+  | cons o l ih => intro b; rw [opsWrite, ih, Op.write_eq, ← pushByteList_append]; rfl
+
+/-- One of the two cases, with its return. -/
+def partCode (byReg div : Bool) (c : Case) (bias disp : Int32) : StubCode :=
+  .list (fpBytes ++ ((if div then divBytes byReg else []) ++ alu64ri32 .sub r15 (Int32.ofInt c.cost))) +> opsCode bias disp c.ops +>
+    .list (watermark (watermarkDepth c.ops) ++ Trjitt.Emit.X64Encoder.ret)
+
+theorem partCode_is (byReg div : Bool) (c : Case) (bias disp : Int32) :
+    (partCode byReg div c bias disp).Is (partBytes byReg div c bias disp ++ Trjitt.Emit.X64Encoder.ret) := by
+  refine .of_eq ((StubCode.Is.list _).app ((opsCode_is bias disp c.ops).app (StubCode.Is.list _))) ?_
+  simp only [partBytes, Case.bytes, List.append_assoc]
+
+def splitCode (q : Plan) (bias disp : Int32) : StubCode :=
+  let small := partCode q.byReg false q.small bias disp
+  let big := .list (mov64rr rax (nReg q.byReg) ++ shift64imm .shr rax 1) +>
+    guardCode (alu64rr .cmp rax (dReg q.byReg)) .b (partCode q.byReg true q.div bias disp +> small)
+  .list (alu64rr .cmp (nReg q.byReg) (dReg q.byReg)) +> .list (guardJcc .b (big.size - small.size)) +> big
+
+theorem splitCode_is (q : Plan) (bias disp : Int32) : (splitCode q bias disp).Is (splitPart q bias disp) := by
+  have hs := partCode_is q.byReg false q.small bias disp
+  have hb := (StubCode.Is.list (mov64rr rax (nReg q.byReg) ++ shift64imm .shr rax 1)).app
+    (guardCode_is (test := alu64rr .cmp rax (dReg q.byReg)) (cc := .b) ((partCode_is q.byReg true q.div bias disp).app hs))
+  unfold splitCode
+  dsimp only
+  rw [hb.size, hs.size]
+  refine .of_eq ((StubCode.Is.list _).app ((StubCode.Is.list _).app hb)) ?_
+  simp only [splitPart, divPart, smallPart, guarded, List.append_assoc]
+
+def stubCode (q : Plan) (bias disp : Int32) : StubCode :=
+  let zero (r : X64Reg) (cc : X64Cond) := guardCode (alu64ri32 .cmp r 0) cc
+  let args := zero (nHigh q.byReg) .ne (zero (dHigh q.byReg) .ne (zero (nReg q.byReg) .e (zero (dReg q.byReg) .e (splitCode q bias disp))))
+  let ptr := if q.byReg then args else .list (mov64rm rax rsp 40) +> .list (alu64ri32 .add rax disp) +> guardCode (alu64rr .cmp rax rdi) .ne args
+  guardCode (alu64ri32 .cmp r15 (Int32.ofInt q.bound)) .l (.list (mov64rm rax rsp 48) +> guardCode (alu64ri32 .cmp rax 61) .ae ptr)
+
+theorem stubCode_is (q : Plan) (bias disp : Int32) : (stubCode q bias disp).Is (stubBytes q bias disp) := by
+  unfold stubCode stubBytes
+  refine guardCode_is ((StubCode.Is.list _).app (guardCode_is ?_))
+  have h := guardCode_is (test := alu64ri32 .cmp (nHigh q.byReg) 0) (cc := .ne) (guardCode_is (test := alu64ri32 .cmp (dHigh q.byReg) 0) (cc := .ne)
+    (guardCode_is (test := alu64ri32 .cmp (nReg q.byReg) 0) (cc := .e) (guardCode_is (test := alu64ri32 .cmp (dReg q.byReg) 0) (cc := .e)
+      (splitCode_is q bias disp))))
+  split
+  · exact h
+  · exact (StubCode.Is.list _).app ((StubCode.Is.list _).app (guardCode_is h))
+
+#trjitt_verify_axioms stubCode_is
 
 def Plan.opCount (q : Plan) : Nat := q.div.ops.length + q.small.ops.length
 

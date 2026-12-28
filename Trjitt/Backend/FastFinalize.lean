@@ -635,17 +635,459 @@ private def relaxX64 (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId
     let finalBytes := appendByteSlice result.1 cb.bytes result.2 cb.bytes.size
     (finalBytes, newTargets, checkpoints)
 
+/-! ### The same pass on flat tables
+
+A checkpoint is eight bytes of one slab instead of a pair object, and a shrink flag one byte. The
+target table is remapped in one walk that starts each lookup at the first checkpoint of the target's
+own 64-byte line, so no lookup needs the binary search. `relaxSlab_eq` ties the slabs to the arrays. -/
+
+@[inline] private def ckEnd (ck : ByteArray) (j : Nat) : UInt32 := FastByteSlab.baReadU32LE ck (8 * j)
+@[inline] private def ckSaved (ck : ByteArray) (j : Nat) : UInt32 := FastByteSlab.baReadU32LE ck (8 * j + 4)
+@[inline] private def ckPush (ck : ByteArray) (e s : UInt32) : ByteArray := CodeBuf.pushWord (CodeBuf.pushWord ck e) s
+
+private def absCk (ck : ByteArray) : Checkpoints := Array.ofFn (n := ck.size / 8) fun j => (ckEnd ck j.val, ckSaved ck j.val)
+
+private theorem absCk_size (ck : ByteArray) : (absCk ck).size = ck.size / 8 := by simp [absCk]
+
+private theorem absCk_get (ck : ByteArray) (h8 : ck.size % 8 = 0) (j : Nat) :
+    (absCk ck)[j]! = (ckEnd ck j, ckSaved ck j) := by
+  by_cases h : j < ck.size / 8
+  · rw [getElem!_pos _ _ (by simpa [absCk] using h)]
+    simp [absCk]
+  · rw [getElem!_neg _ _ (by simpa [absCk] using h)]
+    unfold ckEnd ckSaved FastByteSlab.baReadU32LE
+    rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+    rfl
+
+private theorem readWord_of_sliceAt {buf : ByteArray} {pos : Nat} {w : UInt32}
+    (hs : CodeBuf.SliceAt buf pos (CodeBuf.u32LEBytes w)) : FastByteSlab.baReadU32LE buf pos = w := by
+  have h : pos + 4 ≤ buf.size := hs.1
+  unfold FastByteSlab.baReadU32LE
+  rw [ite_eq_left h]
+  exact CodeBuf.readU32LE_of_sliceAt hs
+
+private theorem readWord_prefix {a b : ByteArray} (h : CodeBuf.IsPrefix a b) (pos : Nat) (hp : pos + 4 ≤ a.size) :
+    FastByteSlab.baReadU32LE b pos = FastByteSlab.baReadU32LE a pos := by
+  unfold FastByteSlab.baReadU32LE
+  rw [ite_eq_left hp, ite_eq_left (Nat.le_trans hp h.1), h.2 _ (by omega), h.2 _ (by omega), h.2 _ (by omega), h.2 _ (by omega)]
+
+private theorem pushWord_size (b : ByteArray) (v : UInt32) : (CodeBuf.pushWord b v).size = b.size + 4 := by
+  simp [CodeBuf.pushWord]
+
+private theorem absCk_push (ck : ByteArray) (h8 : ck.size % 8 = 0) (e s : UInt32) :
+    absCk (ckPush ck e s) = (absCk ck).push (e, s) := by
+  have p1 : CodeBuf.IsPrefix ck (CodeBuf.pushWord ck e) := CodeBuf.isPrefix_pushBytes _ (CodeBuf.u32LEBytes e)
+  have p2 : CodeBuf.IsPrefix (CodeBuf.pushWord ck e) (ckPush ck e s) := CodeBuf.isPrefix_pushBytes _ (CodeBuf.u32LEBytes s)
+  have sz : (ckPush ck e s).size = ck.size + 8 := by simp only [ckPush, pushWord_size]
+  apply Array.ext
+  · simp only [absCk, Array.size_ofFn, Array.size_push, sz]; omega
+  · intro i hi hj
+    simp only [absCk, Array.size_ofFn, sz] at hi
+    simp only [absCk, Array.getElem_ofFn]
+    by_cases h : i < ck.size / 8
+    · rw [Array.getElem_push_lt (by simpa [absCk] using h)]
+      simp only [Array.getElem_ofFn, ckEnd, ckSaved]
+      rw [readWord_prefix (p1.trans p2) _ (by omega), readWord_prefix (p1.trans p2) _ (by omega)]
+    · have he : i = ck.size / 8 := by omega
+      subst he
+      rw [Array.getElem_push, dite_eq_right (by simp)]
+      have h1 : CodeBuf.SliceAt (ckPush ck e s) ck.size (CodeBuf.u32LEBytes e) :=
+        CodeBuf.sliceAt_mono p2 (CodeBuf.sliceAt_pushBytes ck (CodeBuf.u32LEBytes e))
+      have h2 : CodeBuf.SliceAt (ckPush ck e s) (CodeBuf.pushWord ck e).size (CodeBuf.u32LEBytes s) :=
+        CodeBuf.sliceAt_pushBytes _ (CodeBuf.u32LEBytes s)
+      rw [pushWord_size] at h2
+      unfold ckEnd ckSaved
+      rw [show 8 * (ck.size / 8) = ck.size by omega, readWord_of_sliceAt h1, readWord_of_sliceAt h2]
+
+/-- `at_` is nine times the index of the entry. -/
+private def scanSlab (fx : ByteArray) (offs : Array UInt32) :
+    Nat → Nat → ByteArray → ByteArray → UInt32 → ByteArray × ByteArray
+  | 0, _, flags, ck, _ => (flags, ck)
+  | k + 1, at_, flags, ck, saved =>
+    let kind := fx.get! (at_ + 8)
+    if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
+      let pos := FastByteSlab.baReadU32LE fx at_
+      let id := FastByteSlab.baReadU32LE fx (at_ + 4)
+      let dst := if id.toNat < offs.size then offs[id.toNat]! else 0
+      if dst.toUInt64 + 124 ≥ pos.toUInt64 && dst.toUInt64 ≤ pos.toUInt64 + 131 then
+        let saved := saved + if kind == fixupKindJmpRelax then 3 else 4
+        scanSlab fx offs k (at_ + 9) (flags.push 1) (ckPush ck (pos + 4) saved) saved
+      else scanSlab fx offs k (at_ + 9) (flags.push 0) ck saved
+    else scanSlab fx offs k (at_ + 9) (flags.push 0) ck saved
+
+/-- The flags so far agree, and the array still has its initial value behind them. -/
+private def FlagsAt (n : Nat) (fs : Array Bool) (fb : ByteArray) : Prop :=
+  fs.size = n ∧ fb.size ≤ n ∧ ∀ j, fs[j]! = (decide (j < fb.size) && fb.get! j != 0)
+
+private theorem get!_push (b : ByteArray) (x : UInt8) (j : Nat) :
+    (b.push x).get! j = if j < b.size then b.get! j else if j = b.size then x else 0 := by
+  split
+  · rename_i h; exact CodeBuf.byteArray_get!_push_lt b x h
+  · split
+    · rename_i h; subst h; exact CodeBuf.byteArray_get!_push_self b x
+    · change (b.data.push x)[j]! = 0
+      rw [getElem!_neg _ _ (by rw [Array.size_push]; change ¬ j < b.size + 1; omega)]
+      rfl
+
+private theorem FlagsAt.zero {n : Nat} {fs : Array Bool} {fb : ByteArray} (h : FlagsAt n fs fb) (room : fb.size < n) :
+    FlagsAt n fs (fb.push 0) := by
+  refine ⟨h.1, by rw [ByteArray.size_push]; omega, fun j => ?_⟩
+  rw [h.2.2 j, get!_push, ByteArray.size_push]
+  by_cases h1 : j < fb.size
+  · simp [h1, show j < fb.size + 1 by omega]
+  · by_cases h2 : j = fb.size <;> simp [h1, h2]
+
+private theorem FlagsAt.one {n : Nat} {fs : Array Bool} {fb : ByteArray} (h : FlagsAt n fs fb) (room : fb.size < n) :
+    FlagsAt n (fs.set! fb.size true) (fb.push 1) := by
+  refine ⟨by simp [h.1], by rw [ByteArray.size_push]; omega, fun j => ?_⟩
+  rw [get!_push, ByteArray.size_push]
+  have old := h.2.2 j
+  by_cases h2 : j = fb.size
+  · subst h2
+    simp [Array.getElem!_eq_getD, Array.getD, h.1, room]
+  · have same : (fs.set! fb.size true)[j]! = fs[j]! := by
+      simp only [Array.getElem!_eq_getD, Array.getD, Array.set!, Array.setIfInBounds]
+      split <;> simp [Array.getElem_set, Ne.symm h2]
+    rw [same, old]
+    by_cases h1 : j < fb.size
+    · simp [h1, show j < fb.size + 1 by omega]
+    · simp [h1, h2, show ¬ j < fb.size + 1 by omega]
+
+private theorem scanSlab_spec (cb : CodeBuf) (offs : Array UInt32) (n : Nat) :
+    ∀ (k i : Nat) (fs : Array Bool) (fb ck : ByteArray) (saved : Nat),
+      i + k = n → fb.size = i → FlagsAt n fs fb → ck.size % 8 = 0 →
+      let r := scanSlab cb.fixupData.data offs k (i * 9) fb ck saved.toUInt32
+      let s := scanLoop cb offs k i fs (absCk ck) saved
+      FlagsAt n s.1 r.1 ∧ r.1.size = n ∧ s.2.1 = absCk r.2 ∧ r.2.size % 8 = 0
+  | 0, i, fs, fb, ck, saved, hn, hi, hf, h8 => ⟨hf, by simp only [scanSlab]; omega, rfl, h8⟩
+  | k + 1, i, fs, fb, ck, saved, hn, hi, hf, h8 => by
+    have room : fb.size < n := by omega
+    have adv : i * 9 + 9 = (i + 1) * 9 := by omega
+    have zero := scanSlab_spec cb offs n k (i + 1) fs (fb.push 0) ck saved (by omega) (by rw [ByteArray.size_push, hi])
+      (hf.zero room) h8
+    dsimp only
+    rw [scanSlab, scanLoop]
+    unfold scanPacked FixupSlab.read
+    dsimp only
+    rw [adv]
+    generalize FastByteSlab.baReadU32LE cb.fixupData.data (i * 9) = pos
+    generalize (if (FastByteSlab.baReadU32LE cb.fixupData.data (i * 9 + 4)).toNat < offs.size then
+      offs[(FastByteSlab.baReadU32LE cb.fixupData.data (i * 9 + 4)).toNat]! else 0) = dst
+    generalize cb.fixupData.data.get! (i * 9 + 8) = kind
+    by_cases hk : (kind == fixupKindJmpRelax || kind == fixupKindJccRelax) = true
+    · by_cases hd : (decide (dst.toUInt64 + 124 ≥ pos.toUInt64) && decide (dst.toUInt64 ≤ pos.toUInt64 + 131)) = true
+      · have h8' : (ckPush ck (pos + 4) (saved.toUInt32 + if kind == fixupKindJmpRelax then 3 else 4)).size % 8 = 0 := by
+          simp only [ckPush, pushWord_size]; omega
+        have sum : (saved + if kind == fixupKindJmpRelax then 3 else 4).toUInt32 =
+            saved.toUInt32 + if kind == fixupKindJmpRelax then 3 else 4 := by
+          split <;> exact UInt32.ofNat_add _ _
+        have one := scanSlab_spec cb offs n k (i + 1) (fs.set! i true) (fb.push 1) _
+          (saved + if kind == fixupKindJmpRelax then 3 else 4) (by omega)
+          (by rw [ByteArray.size_push, hi]) (hi ▸ hf.one room) h8'
+        rw [absCk_push ck h8] at one
+        simp only [hk, hd, ↓reduceIte, sum] at one ⊢
+        exact one
+      · simp only [hk, hd, ↓reduceIte, Bool.false_eq_true]
+        exact zero
+    · simp only [hk, ↓reduceIte, Bool.false_eq_true]
+      exact zero
+
+/-! #### Remapping -/
+
+/-- The binary search on the slab itself: falling back must not build the array. -/
+private def searchSlab (ck : ByteArray) (off : UInt32) : Nat → Nat → Nat → Nat
+  | 0, lo, _ => lo
+  | fuel + 1, lo, hi =>
+    if lo ≥ hi then lo
+    else
+      let mid := (lo + hi) / 2
+      if ckEnd ck mid ≤ off then searchSlab ck off fuel (mid + 1) hi else searchSlab ck off fuel lo mid
+
+private theorem searchSlab_eq (ck : ByteArray) (h8 : ck.size % 8 = 0) (off : UInt32) : ∀ (fuel lo hi : Nat), hi - lo ≤ fuel →
+    searchSlab ck off fuel lo hi = remapShrunkOffset.bsearch (absCk ck) off.toNat lo hi
+  | 0, lo, hi, h => by rw [searchSlab, remapShrunkOffset.bsearch_step, ite_eq_left (by omega)]
+  | fuel + 1, lo, hi, h => by
+    rw [searchSlab, remapShrunkOffset.bsearch_step]
+    split
+    · rfl
+    · dsimp only
+      rw [absCk_get ck h8]
+      simp only [UInt32.le_iff_toNat_le]
+      split
+      · exact searchSlab_eq ck h8 off fuel _ _ (by omega)
+      · exact searchSlab_eq ck h8 off fuel _ _ (by omega)
+
+private def locateSlab (ck : ByteArray) (n : Nat) (off : UInt32) : Nat → Nat → Nat
+  | 0, _ => searchSlab ck off n 0 n
+  | k + 1, i =>
+    if i < n then
+      if off < ckEnd ck i then
+        if i == 0 || ckEnd ck (i - 1) ≤ off then i
+        else searchSlab ck off n 0 n
+      else locateSlab ck n off k (i + 1)
+    else if i == n && (i == 0 || ckEnd ck (i - 1) ≤ off) then i
+    else searchSlab ck off n 0 n
+
+private theorem locateSlab_eq (ck : ByteArray) (h8 : ck.size % 8 = 0) (off : UInt32) :
+    ∀ k i, locateSlab ck (ck.size / 8) off k i = locate (absCk ck) off.toNat k i := by
+  have full := searchSlab_eq ck h8 off (ck.size / 8) 0 (ck.size / 8) (by omega)
+  intro k
+  induction k with
+  | zero => intro i; rw [locateSlab, locate, absCk_size, full]
+  | succ k ih =>
+    intro i
+    rw [locateSlab, locate, absCk_size, absCk_get ck h8, absCk_get ck h8, full]
+    simp only [UInt32.lt_iff_toNat_lt, UInt32.le_iff_toNat_le, ih]
+
+/-- For each 64-byte line the number of checkpoints that end before it. Only a hint. -/
+private def lineHints (ck : ByteArray) (n : Nat) : Nat → UInt32 → Nat → ByteArray → ByteArray
+  | 0, _, _, out => out
+  | fuel + 1, line, j, out =>
+    if j < n && ckEnd ck j < line then lineHints ck n fuel line (j + 1) out
+    else lineHints ck n fuel (line + 64) j (CodeBuf.pushWord out j.toUInt32)
+
+/-- Every label behind the last checkpoint, `last`, is behind all `m`. -/
+private def remapSlabLoop (ck hints : ByteArray) (m : Nat) (last : UInt32) : Nat → Nat → Array UInt32 → Array UInt32
+  | 0, _, out => out
+  | n + 1, i, out =>
+    let off := out[i]!
+    if off == 0 then remapSlabLoop ck hints m last n (i + 1) out
+    else
+      let at_ := locateSlab ck m off 16 (if off < last then (FastByteSlab.baReadU32LE hints ((off >>> 6).toNat * 4)).toNat else m)
+      if at_ == 0 then remapSlabLoop ck hints m last n (i + 1) out
+      else remapSlabLoop ck hints m last n (i + 1) (out.set! i (off - ckSaved ck (at_ - 1)))
+
+private def ascendingSlab (ck : ByteArray) : Nat → Nat → UInt32 → Bool
+  | 0, _, _ => true
+  | n + 1, i, prev =>
+    let cur := ckEnd ck i
+    if prev ≤ cur && ckSaved ck i ≤ cur then ascendingSlab ck n (i + 1) cur else false
+
+private theorem ascendingSlab_spec (ck : ByteArray) (h8 : ck.size % 8 = 0) : ∀ (n i : Nat) (prev : UInt32),
+    ascendingSlab ck n i prev = true →
+      ascendingFrom (absCk ck) n i prev = true ∧ ∀ j, i ≤ j → j < i + n → ckSaved ck j ≤ ckEnd ck j
+  | 0, i, prev, _ => ⟨rfl, fun j h1 h2 => by omega⟩
+  | n + 1, i, prev, h => by
+    rw [ascendingSlab] at h
+    dsimp only at h
+    split at h
+    · rename_i hc
+      rw [Bool.and_eq_true, decide_eq_true_eq, decide_eq_true_eq] at hc
+      obtain ⟨h1, h2⟩ := ascendingSlab_spec ck h8 n (i + 1) _ h
+      refine ⟨?_, fun j hj hk => ?_⟩
+      · rw [ascendingFrom, absCk_get ck h8]
+        dsimp only
+        rw [ite_eq_left hc.1]
+        exact h1
+      · by_cases he : j = i
+        · subst he; exact hc.2
+        · exact h2 j (by omega) (by omega)
+    · cases h
+
+private theorem set!_same (out : Array UInt32) (i : Nat) (hi : i < out.size) : out.set! i out[i]! = out := by
+  rw [getElem!_pos out i hi]
+  simp [Array.set!, Array.setIfInBounds, hi]
+
+private theorem remapSlabLoop_eq (ck hints : ByteArray) (last : UInt32) (h8 : ck.size % 8 = 0) (asc : Ascending (absCk ck))
+    (small : ∀ j, j < ck.size / 8 → ckSaved ck j ≤ ckEnd ck j) :
+    ∀ (n i hint : Nat) (out : Array UInt32), i + n = out.size →
+      remapSlabLoop ck hints (ck.size / 8) last n i out = remapLoop (absCk ck) n i hint out
+  | 0, i, hint, out, _ => rfl
+  | n + 1, i, hint, out, hn => by
+    rw [remapSlabLoop, remapLoop]
+    dsimp only
+    split
+    · exact remapSlabLoop_eq ck hints last h8 asc small n (i + 1) hint out (by omega)
+    · rw [locateSlab_eq ck h8, locate_eq asc, locate_eq asc]
+      have split_at := bsearch_splits asc out[i]!.toNat (absCk ck).size 0 (absCk ck).size (by omega) (by omega) (Nat.le_refl _)
+        (fun j hj => absurd hj (Nat.not_lt_zero _)) (fun j hj hs => absurd hs (by omega))
+      generalize remapShrunkOffset.bsearch (absCk ck) out[i]!.toNat 0 (absCk ck).size = a at *
+      split
+      · rename_i ha
+        rw [set!_same out i (by omega)]
+        exact remapSlabLoop_eq ck hints last h8 asc small n (i + 1) a out (by omega)
+      · rename_i ha
+        have ha : 0 < a := by
+          rcases Nat.eq_zero_or_pos a with h | h
+          · subst h; exact absurd rfl ha
+          · exact h
+        have hs := split_at.1
+        rw [absCk_size] at hs
+        have le := split_at.2.1 (a - 1) (by omega)
+        have sm := UInt32.le_iff_toNat_le.mp (small (a - 1) (by omega))
+        rw [absCk_get ck h8] at le ⊢
+        dsimp only at le ⊢
+        have val : out[i]! - ckSaved ck (a - 1) = (out[i]!.toNat - (ckSaved ck (a - 1)).toNat).toUInt32 := by
+          apply UInt32.toNat_inj.mp
+          have := out[i]!.toNat_lt
+          rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (Nat.le_trans sm le))]
+          simp only [Nat.toUInt32, UInt32.toNat_ofNat']
+          omega
+        rw [val]
+        exact remapSlabLoop_eq ck hints last h8 asc small n (i + 1) a _ (by simp; omega)
+
+private def remapSlab (ck : ByteArray) (offs : Array UInt32) : Array UInt32 :=
+  let m := ck.size / 8
+  if m == 0 then offs
+  else if ascendingSlab ck m 0 0 then
+    let last := ckEnd ck (m - 1)
+    let lines := last.toNat / 64 + 2
+    let hints := lineHints ck m (m + lines) 0 0 (ByteArray.emptyWithCapacity (4 * (m + lines)))
+    remapSlabLoop ck hints m last offs.size 0 offs
+  else remapTargets (absCk ck) offs
+
+private theorem remapSlab_eq (ck : ByteArray) (h8 : ck.size % 8 = 0) (offs : Array UInt32) :
+    remapSlab ck offs = remapTargets (absCk ck) offs := by
+  unfold remapSlab
+  dsimp only
+  have empty : (absCk ck).isEmpty = (ck.size / 8 == 0) := by
+    rw [Array.isEmpty, absCk_size]; rfl
+  split
+  · rename_i h
+    rw [remapTargets_eq_fast, remapTargetsFast, ite_eq_left (by rw [empty]; exact h)]
+  · rename_i h
+    split
+    · rename_i ha
+      obtain ⟨h1, h2⟩ := ascendingSlab_spec ck h8 _ _ _ ha
+      have asc := ascendingFrom_spec (absCk ck) (ck.size / 8) 0 0 (by rw [absCk_size]; omega)
+        (fun j hj => absurd hj (Nat.not_lt_zero _))
+        (fun a b _ hb => absurd hb (Nat.not_lt_zero _)) h1
+      rw [remapTargets_eq_fast, remapTargetsFast, ite_eq_right (by rw [empty]; exact h), absCk_size, ite_eq_left h1]
+      exact remapSlabLoop_eq ck _ _ h8 asc (fun j hj => h2 j (by omega) (by omega)) _ _ 0 _ (by omega)
+    · rfl
+
+/-! #### Streaming -/
+
+private def streamSlab (fx src flags : ByteArray) (targets : Array UInt32) (base : UInt32) :
+    Nat → Nat → Nat → ByteArray → Nat → ByteArray × Nat
+  | 0, _, _, out, cursor => (out, cursor)
+  | k + 1, i, at_, out, cursor =>
+    let pos := (FastByteSlab.baReadU32LE fx at_).toNat
+    let id := (FastByteSlab.baReadU32LE fx (at_ + 4)).toNat
+    let kind := fx.get! (at_ + 8)
+    let dst := if id < targets.size then targets[id]! else (0 : UInt32)
+    if flags.get! i != 0 then
+      if kind == fixupKindJmpRelax then
+        let out := appendByteSlice out src cursor (pos - 1)
+        streamSlab fx src flags targets base k (i + 1) (at_ + 9) (CodeBuf.pushPair out 0xEB (dst - (out.size.toUInt32 + 2)).toUInt8) (pos + 4)
+      else
+        let out := appendByteSlice out src cursor (pos - 2)
+        let ccByte := src.get! (pos - 1) - 0x10
+        streamSlab fx src flags targets base k (i + 1) (at_ + 9) (CodeBuf.pushPair out ccByte (dst - (out.size.toUInt32 + 2)).toUInt8) (pos + 4)
+    else
+      let out := appendByteSlice out src cursor pos
+      let word := if kind == fixupKindPcTableEntry then dst - base else dst - (out.size.toUInt32 + 4)
+      streamSlab fx src flags targets base k (i + 1) (at_ + 9) (CodeBuf.pushWord out word) (pos + 4)
+
+private theorem streamSlab_eq (cb : CodeBuf) (n : Nat) (fs : Array Bool) (fb : ByteArray) (hf : FlagsAt n fs fb) (hb : fb.size = n)
+    (targets : Array UInt32) (base : UInt32) :
+    ∀ (k i : Nat) (out : ByteArray) (cursor : Nat), i + k = n →
+      streamSlab cb.fixupData.data cb.bytes fb targets base k i (i * 9) out cursor = streamLoop cb fs targets base k i out cursor
+  | 0, _, _, _, _ => rfl
+  | k + 1, i, out, cursor, hn => by
+    have flag : fs[i]! = (fb.get! i != 0) := by
+      rw [hf.2.2 i]; simp [show i < fb.size by omega]
+    rw [streamSlab, streamLoop]
+    unfold streamPacked FixupSlab.read streamAt
+    rw [flag, show i * 9 + 9 = (i + 1) * 9 by omega]
+    dsimp only
+    split
+    · split
+      · exact streamSlab_eq cb n fs fb hf hb targets base k (i + 1) _ _ (by omega)
+      · exact streamSlab_eq cb n fs fb hf hb targets base k (i + 1) _ _ (by omega)
+    · exact streamSlab_eq cb n fs fb hf hb targets base k (i + 1) _ _ (by omega)
+
+private def relaxSlab (cb : CodeBuf) (targetOffs : Array UInt32) (pcTableTargetId : UInt32) :
+    ByteArray × Array UInt32 × ByteArray :=
+  let n := cb.fixupData.size
+  let (flags, ck) := scanSlab cb.fixupData.data targetOffs n 0 (ByteArray.emptyWithCapacity n) (ByteArray.emptyWithCapacity (4 * n)) 0
+  if ck.size / 8 == 0 then
+    (applyX64Rel32FixupsFast cb targetOffs pcTableTargetId, targetOffs, ck)
+  else
+    let targets := remapSlab ck targetOffs
+    let base := if pcTableTargetId.toNat < targets.size then targets[pcTableTargetId.toNat]! else 0
+    let (out, cursor) := streamSlab cb.fixupData.data cb.bytes flags targets base n 0 0
+      (ByteArray.emptyWithCapacity (cb.bytes.size - (ckSaved ck (ck.size / 8 - 1)).toNat)) 0
+    (appendByteSlice out cb.bytes cursor cb.bytes.size, targets, ck)
+
+private theorem relaxSlab_eq (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
+    let r := relaxSlab cb offs tid
+    relaxX64 cb offs tid = (r.1, r.2.1, absCk r.2.2) ∧ r.2.2.size % 8 = 0 := by
+  have start : FlagsAt cb.fixupData.size (Array.replicate cb.fixupData.size false) (ByteArray.emptyWithCapacity cb.fixupData.size) := by
+    refine ⟨by simp, Nat.zero_le _, fun j => ?_⟩
+    have : (ByteArray.emptyWithCapacity cb.fixupData.size).size = 0 := rfl
+    rw [this]
+    by_cases h : j < cb.fixupData.size <;> simp [Array.getElem!_eq_getD, Array.getD, h]
+  have none : absCk (ByteArray.emptyWithCapacity (4 * cb.fixupData.size)) = Array.emptyWithCapacity (cb.fixupData.size / 2 + 1) := by
+    have h : (absCk (ByteArray.emptyWithCapacity (4 * cb.fixupData.size))).size = 0 := by
+      rw [absCk_size, show (ByteArray.emptyWithCapacity (4 * cb.fixupData.size)).size = 0 from rfl]
+    rw [Array.eq_empty_of_size_eq_zero h]; rfl
+  have scan := scanSlab_spec cb offs cb.fixupData.size cb.fixupData.size 0 _ _ (ByteArray.emptyWithCapacity (4 * cb.fixupData.size)) 0
+    (by omega) rfl start rfl
+  rw [none, Nat.zero_mul] at scan
+  unfold relaxSlab relaxX64 shrinkInfo
+  rw [scanFixups_eq]
+  unfold scanFast
+  rw [show cb.fixupCount = cb.fixupData.size from congrFun CodeBuf.fixupCount_eq cb]
+  dsimp only at scan ⊢
+  rw [show (0 : Nat).toUInt32 = 0 from rfl] at scan
+  generalize scanSlab cb.fixupData.data offs cb.fixupData.size 0 (ByteArray.emptyWithCapacity cb.fixupData.size)
+    (ByteArray.emptyWithCapacity (4 * cb.fixupData.size)) 0 = r at *
+  generalize scanLoop cb offs cb.fixupData.size 0 (Array.replicate cb.fixupData.size false)
+    (Array.emptyWithCapacity (cb.fixupData.size / 2 + 1)) 0 = s at *
+  obtain ⟨flags, ck⟩ := r
+  obtain ⟨fs, cks, sv⟩ := s
+  dsimp only at scan ⊢
+  obtain ⟨hf, hb, hck, h8⟩ := scan
+  subst hck
+  have empty : (absCk ck).isEmpty = (ck.size / 8 == 0) := by
+    rw [Array.isEmpty, absCk_size]; rfl
+  rw [empty]
+  split
+  · exact ⟨rfl, h8⟩
+  · refine ⟨?_, h8⟩
+    dsimp only
+    rw [remapSlab_eq ck h8, streamFixups_eq]
+    unfold streamFast
+    rw [show cb.fixupCount = cb.fixupData.size from congrFun CodeBuf.fixupCount_eq cb]
+    generalize remapTargets (absCk ck) offs = targets
+    have base : (Int32.ofInt (if tid.toNat < targets.size then (targets[tid.toNat]!.toNat : Int) else 0)).toUInt32 =
+        if tid.toNat < targets.size then targets[tid.toNat]! else 0 := by
+      split
+      · rw [Int32.ofInt_eq_ofNat, Int32.toUInt32_ofNat', UInt32.ofNat_toNat]
+      · rfl
+    have st := streamSlab_eq cb _ fs flags hf hb targets (if tid.toNat < targets.size then targets[tid.toNat]! else 0)
+      cb.fixupData.size 0 (ByteArray.emptyWithCapacity (cb.bytes.size - (ckSaved ck (ck.size / 8 - 1)).toNat)) 0 (by omega)
+    rw [Nat.zero_mul] at st
+    rw [base, absCk_size, absCk_get ck h8, st]
+
+#trjitt_verify_axioms relaxSlab_eq
+
 /-- Standalone callers may supply an arbitrary PC map unrelated to the target table. -/
 def finalizeX64CodeBufFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
     ByteArray × Array UInt32 :=
-  let res := relaxX64 cb offs tid
-  let ck := res.2.2
-  (res.1, if ck.isEmpty then cb.pcOffs else remapTargets ck cb.pcOffs)
+  let (code, _, ck) := relaxSlab cb offs tid
+  (code, remapSlab ck cb.pcOffs)
+
+private theorem finalizeFast_eq (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
+    finalizeX64CodeBufFast cb offs tid = ((relaxX64 cb offs tid).1,
+      if (relaxX64 cb offs tid).2.2.isEmpty then cb.pcOffs else remapTargets (relaxX64 cb offs tid).2.2 cb.pcOffs) := by
+  obtain ⟨h1, h2⟩ := relaxSlab_eq cb offs tid
+  rw [h1]
+  unfold finalizeX64CodeBufFast
+  dsimp only
+  rw [remapSlab_eq _ h2]
+  congr 1
+  split
+  · rename_i h
+    rw [remapTargets_eq_fast, remapTargetsFast, ite_eq_left h]
+  · rfl
 
 @[csimp] theorem finalizeX64CodeBuf_eq_fast :
     @X64Emit.finalizeX64CodeBuf = @finalizeX64CodeBufFast := by
   funext cb offs tid
-  unfold X64Emit.finalizeX64CodeBuf finalizeX64CodeBufFast relaxX64 remapTargets
+  rw [finalizeFast_eq]
+  unfold X64Emit.finalizeX64CodeBuf relaxX64 remapTargets
   simp only [applyX64Rel32Fixups_eq_fast, remapTarget_eq]
   by_cases h : (shrinkInfo cb offs).2.isEmpty = true
   all_goals
@@ -655,7 +1097,7 @@ def finalizeX64CodeBufFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
 /-- For generated buffers the PC map is the slot prefix of the targets. -/
 def compileX64Fast (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
   let (cb, offs) := compileX64Body ir plan
-  let (code, targets, _) := relaxX64 cb offs (mkFixedTargets ir.numSlots).pcTable
+  let (code, targets, _) := relaxSlab cb offs (mkFixedTargets ir.numSlots).pcTable
   { code, entryOffset := 0, pcOffsets := pcPrefix ir.numSlots targets }
 
 /-- This is the original slot-by-slot map, including zero padding for short tables. -/
@@ -693,8 +1135,7 @@ private theorem relax_prefix (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
       ((relaxX64 cb offs tid).1, pcPrefix n (relaxX64 cb offs tid).2.1) := by
   have same : relaxX64 { cb with pcOffs := pcPrefix n offs } offs tid =
       relaxX64 cb offs tid := rfl
-  unfold finalizeX64CodeBufFast
-  rw [same]
+  rw [finalizeFast_eq, same]
   unfold relaxX64 remapTargets
   dsimp only
   generalize shrinkInfo cb offs = info
@@ -705,10 +1146,10 @@ private theorem relax_prefix (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
   funext ir plan
   unfold X64Emit.compileX64 compileX64CodeBuf compileX64Fast
   rw [finalizeX64CodeBuf_eq_fast]
-  simp only [relax_prefix]
+  simp only [relax_prefix, (relaxSlab_eq _ _ _).1]
 
 def finalizeX64BytesFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) : ByteArray :=
-  (relaxX64 cb offs tid).1
+  (relaxSlab cb offs tid).1
 
 theorem finalizeX64Bytes_eq_fast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
     (X64Emit.finalizeX64CodeBuf cb offs tid).1 = finalizeX64BytesFast cb offs tid := by

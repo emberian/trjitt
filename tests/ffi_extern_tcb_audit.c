@@ -153,20 +153,24 @@ static void check_push(void) {
     const uint32_t pos = UINT32_C(0xfedcba98), tgt = UINT32_C(0x76543210);
     const uint64_t word = ((uint64_t)tgt << 32) | pos;
     for (room = 0; room <= 10; ++room) {
-#define PUSH(width, name, body, ...) do { \
+#define PUSH(width, name, body, ...) APPEND(1, width, name, body, __VA_ARGS__)
+#define APPEND(changes, width, name, body, ...) do { \
     operation = #name; \
     Obj *dst = input(); \
     Obj *old = shared || room >= (width) ? dst : NULL; \
     Obj *ref = l_Body_##body(sample(size, 0), __VA_ARGS__); \
     Obj *out = trjitt_ba_push_##name(dst, __VA_ARGS__); \
-    compare(old, out, ref, 1); \
+    compare(old, out, ref, changes); \
 } while (0)
         PUSH(2, pair, pair, 0x80, 0x03);
         PUSH(3, triple, triple, 0x80, 0, 0xff);
         PUSH(4, u32_le, word, pos);
         PUSH(8, u64_le, quad, word);
         PUSH(9, fixup, fixup, pos, tgt, 0xe7);
+        static const uint8_t lens[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255};
+        for (size_t k = 0; k < COUNT(lens); ++k) APPEND(lens[k] != 0, lens[k], packed, packed, word, lens[k]);
 #undef PUSH
+#undef APPEND
     }
 }
 

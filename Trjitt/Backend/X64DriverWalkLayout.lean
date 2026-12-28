@@ -137,7 +137,7 @@ macro "walk_tail" : tactic => `(tactic| (
 theorem grew_layout (ir : PackedIrProg) (input : X64Stream.Input) :
     Grew (CodeBuf.emptyWithCapacity 0 0 0) (layout 1 ir input).1.1 := by
   rcases input with ⟨plan, headers, callx, getBlock⟩
-  unfold layout layoutWithMeter
+  unfold layout layoutWithMeter layoutGiven hotBlocks emitDoors X64FundedMulti3.Native.emitStub X64FundedWide.emitShared
   dsimp only
   by_cases hcr : plan.hasCallReg = true
   · simp only [hcr, Nat.le_refl, ↓reduceIte]

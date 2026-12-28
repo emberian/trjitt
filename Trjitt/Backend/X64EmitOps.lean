@@ -5,6 +5,7 @@ import Trjitt.Ir.PackedIr
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.X64IsaLemmas
 import Trjitt.Backend.X64CodeBuf
+import Trjitt.Backend.X64Packed
 import Trjitt.Emit.ConstDiv
 
 /-!
@@ -153,13 +154,35 @@ abbrev calleeHeaderBytes : Int32 := 48
     emitMov64ri b dst v
 
 /-- Materialize a sign-extended 32-bit immediate (`sext32To64 imm`) compactly into `dst`. -/
-@[inline] def emitSext32Compact (b : CodeBuf) (dst : X64Reg) (imm : Int32) : CodeBuf :=
+def emitSext32Compact (b : CodeBuf) (dst : X64Reg) (imm : Int32) : CodeBuf :=
   if imm == 0 then
     emitAlu32rr b .xor dst dst
   else if imm.toInt ≥ 0 then
     emitMov32ri b dst imm.toUInt32
   else
     emitMov64ri32 b dst imm
+
+@[inline] private def emitSext32CompactFast (b : CodeBuf) (dst : X64Reg) (imm : Int32) : CodeBuf :=
+  if imm == 0 then
+    emitAlu32rr b .xor dst dst
+  else if imm ≥ 0 then
+    emitMov32ri b dst imm.toUInt32
+  else
+    emitMov64ri32 b dst imm
+
+@[csimp] private theorem emitSext32Compact_eq_fast : emitSext32Compact = emitSext32CompactFast := by
+  funext b dst imm
+  unfold emitSext32Compact emitSext32CompactFast
+  by_cases h0 : (imm == 0) = true
+  · simp only [h0, ↓reduceIte]
+  · simp only [h0, Bool.false_eq_true, ↓reduceIte]
+    by_cases h : (0 : Int32) ≤ imm
+    · have hi : 0 ≤ imm.toInt := by simpa [Int32.le_iff_toInt_le] using h
+      simp only [ge_iff_le, h, hi, ↓reduceIte]
+    · have hi : ¬ (0 ≤ imm.toInt) := by simpa [Int32.le_iff_toInt_le] using h
+      simp only [ge_iff_le, h, hi, ↓reduceIte]
+
+#trjitt_verify_axioms emitSext32Compact_eq_fast
 
 /-- Emit a single-instruction 1/2/4/8-byte memory load `dst := mem[base + disp]`. -/
 @[inline] def emitMemLoadWidth (b : CodeBuf) (w : MemWidth) (dst base : X64Reg) (disp : Int32) : CodeBuf :=
@@ -177,34 +200,47 @@ abbrev calleeHeaderBytes : Int32 := 48
   | .b4 => emitMov32mr b base disp src
   | .b8 => emitMov64mr b base disp src
 
-/-- How often the frame accesses from slot `pc` on have each offset, how many there are, and how many reach without a bias. -/
-private def frameOffsets (slots : ByteArray) : Nat → Nat → Array Nat → Nat → Nat → Array Nat × Nat × Nat
-  | 0, _, hist, count, original => (hist, count, original)
-  | n + 1, pc, hist, count, original =>
-    let i := 16 * pc
-    let tag := slots.get! i
-    if tag >= 21 && tag <= 23 then
-      let off := (slots.get! (i+4)).toNat + (slots.get! (i+5)).toNat * 256
-      if off >= 61440 then
-        let d := off - 61440
-        frameOffsets slots n (pc + 1) (hist.modify d (· + 1)) (count + 1) (if d >= 3968 then original + 1 else original)
-      else frameOffsets slots n (pc + 1) hist count original
-    else frameOffsets slots n (pc + 1) hist count original
+/-- How often the frame accesses in the slots from `pc` to `stop` have each offset, a word for each of the 4096.
+    One read a slot: the tag is the lowest byte and the offset the fifth and sixth. -/
+private def frameOffsets (slots : ByteArray) (stop pc : UInt32) (hist : ByteArray) : ByteArray :=
+  if h : pc < stop then
+    let w := Trjitt.FastByteSlab.baReadU64LE slots (pc.toUInt64 <<< 4).toNat
+    if w.toUInt8 - 21 < 3 && w &&& 0xF00000000000 == 0xF00000000000 then
+      let at_ := ((w >>> 30) &&& 0x3FFC).toNat
+      frameOffsets slots stop (pc + 1) (Trjitt.FastByteSlab.baWriteU32LE hist at_ (Trjitt.FastByteSlab.baReadU32LE hist at_ + 1))
+    else frameOffsets slots stop (pc + 1) hist
+  else hist
+termination_by stop.toNat - pc.toNat
+decreasing_by all_goals
+  have h := UInt32.lt_iff_toNat_lt.mp h
+  have := stop.toNat_lt
+  have : (pc + 1).toNat = pc.toNat + 1 := by rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]; omega
+  omega
+
+/-- One of the next slots from byte `off` on is a frame access. -/
+private def anyFrameAccess (slots : ByteArray) : Nat → UInt64 → Bool
+  | 0, _ => false
+  | n + 1, off =>
+    if (Trjitt.FastByteSlab.baReadU64LE slots off.toNat).toUInt8 - 21 < 3 then true else anyFrameAccess slots n (off + 16)
 
 /-- Pick the densest 256-byte interval of a fixed frame. The packed
     fast-frame tags 21..23 all carry the original offset in bytes 4..5.
     This scan only chooses a layout, so even unreachable slots are safe
     to count. Keep rbp unbiased unless the savings cover setup. -/
 @[irreducible] private def bestFrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat := Id.run do
-  if !fixedFrame4K ir.version cfg || ir.slots.size != 16 * ir.numSlots then return 0
-  let (hist, count, original) := frameOffsets ir.slots ir.numSlots 0 (Array.replicate 4096 (0 : Nat)) 0 0
-  if count ≤ original + 2 then return 0
-  let mut best := original + 2
+  if !fixedFrame4K ir.version cfg || ir.slots.size != 16 * ir.numSlots || ir.numSlots ≥ 2 ^ 32 then return 0
+  -- Nothing to count. The kernel, too, comes through here with its small programs, and the table is large for it.
+  if !anyFrameAccess ir.slots ir.numSlots 0 then return 0
+  let hist := frameOffsets ir.slots ir.numSlots.toUInt32 0 (Trjitt.ElfReloc.zeroByteArray 16384)
+  let at_ (i : Nat) : Nat := (Trjitt.FastByteSlab.baReadU32LE hist (4 * i)).toNat
+  -- The accesses that reach without a bias, and one pair of instructions to set it up.
+  let mut best := 2
+  for i in [3968:4096] do best := best + at_ i
   let mut bias := 0
   let mut cur := 0
   for i in [:4096] do
-    cur := cur + hist[i]!
-    if i ≥ 256 then cur := cur - hist[i-256]!
+    cur := cur + at_ i
+    if i ≥ 256 then cur := cur - at_ (i-256)
     if i ≥ 255 && cur > best then
       best := cur
       bias := 4096 + 127 - i
@@ -216,25 +252,74 @@ private def frameOffsets (slots : ByteArray) : Nat → Nat → Array Nat → Nat
 theorem x64FrameBias_bound (ir : PackedIrProg) (cfg : AgaveConfig) :
     x64FrameBias ir cfg ≤ 3968 := Nat.min_le_right _ _
 
-@[inline] def x64FrameDisp (bias : Nat) (off : Int16) : Int16 :=
+private theorem int32_ofInt_int16 (x : Int16) : Int32.ofInt x.toInt = x.toInt32 := by
+  apply Int32.toInt_inj.mp
+  rw [Int16.toInt_toInt32]
+  have h1 : -2 ^ 15 ≤ x.toInt := x.le_toInt
+  have h2 : x.toInt < 2 ^ 15 := x.toInt_lt
+  exact Int32.toInt_ofInt_of_le (by omega) (by omega)
+
+private theorem int32_ofInt_uint16 (x : UInt16) : Int32.ofInt x.toNat = Int32.ofUInt32 x.toUInt32 := by
+  apply Int32.toBitVec_inj.mp
+  rw [Int32.toBitVec_ofInt]
+  change BitVec.ofInt 32 (x.toNat : Int) = x.toUInt32.toBitVec
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.ofInt_natCast, BitVec.toNat_ofNat]
+  change x.toNat % 2 ^ 32 = x.toUInt32.toNat
+  rw [UInt16.toNat_toUInt32]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans x.toNat_lt (by decide))
+
+def x64FrameDisp (bias : Nat) (off : Int16) : Int16 :=
   Int16.ofInt (off.toInt + bias)
+
+@[inline] private def x64FrameDispFast (bias : Nat) (off : Int16) : Int16 :=
+  off + Int16.ofUInt16 bias.toUInt16
+
+@[csimp] private theorem x64FrameDisp_eq_fast : x64FrameDisp = x64FrameDispFast := by
+  funext bias off
+  unfold x64FrameDisp x64FrameDispFast
+  apply Int16.toBitVec_inj.mp
+  rw [Int16.toBitVec_ofInt, Int16.toBitVec_add]
+  change BitVec.ofInt 16 (off.toBitVec.toInt + (bias : Int)) = off.toBitVec + bias.toUInt16.toBitVec
+  rw [BitVec.ofInt_add, BitVec.ofInt_toInt, BitVec.ofInt_natCast]
+  congr 1
 
 @[inline] def emitX64PinFrame (b : CodeBuf) (idx : X64Reg) (bias : Nat) : CodeBuf :=
   if bias == 0 then emitAlu64rr b .add rbp idx
   else emitLea64Sib b rbp rbp idx 0 (Int32.ofInt (-(bias : Int)))
 
 #trjitt_verify_axioms x64FrameBias_bound
+#trjitt_verify_axioms x64FrameDisp_eq_fast
 
 /-- Emit a 1-instruction `fastFrameLoad`: `dst := mem[rbp + off]` (`4–7 B`, `0` bounds check!). -/
-@[inline] def emitX64FastFrameLoad (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) : CodeBuf :=
+def emitX64FastFrameLoad (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) : CodeBuf :=
   if dst.toNat < 10 then
     emitMemLoadWidth b w (hostRegOf dst) x64FrameTop (Int32.ofInt off.toInt)
   else b
 
+@[inline] private def emitX64FastFrameLoadFast (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) : CodeBuf :=
+  if dst.toNat < 10 then
+    emitMemLoadWidth b w (hostRegOf dst) x64FrameTop off.toInt32
+  else b
+
+@[csimp] private theorem emitX64FastFrameLoad_eq_fast : emitX64FastFrameLoad = emitX64FastFrameLoadFast := by
+  funext b w dst off
+  unfold emitX64FastFrameLoad emitX64FastFrameLoadFast
+  rw [int32_ofInt_int16]
+
 /-- Emit a 1-instruction `fastFrameStoreReg`: `mem[rbp + off] := src` (`4–7 B`, `0` bounds check!). -/
-@[inline] def emitX64FastFrameStoreReg (b : CodeBuf) (w : MemWidth) (src : Reg) (off : Int16) : CodeBuf :=
+def emitX64FastFrameStoreReg (b : CodeBuf) (w : MemWidth) (src : Reg) (off : Int16) : CodeBuf :=
   let (b1, hSrc) := resolveGuestSrc b src rax
   emitMemStoreWidth b1 w x64FrameTop (Int32.ofInt off.toInt) hSrc
+
+@[inline] private def emitX64FastFrameStoreRegFast (b : CodeBuf) (w : MemWidth) (src : Reg) (off : Int16) : CodeBuf :=
+  let (b1, hSrc) := resolveGuestSrc b src rax
+  emitMemStoreWidth b1 w x64FrameTop off.toInt32 hSrc
+
+@[csimp] private theorem emitX64FastFrameStoreReg_eq_fast : emitX64FastFrameStoreReg = emitX64FastFrameStoreRegFast := by
+  funext b w src off
+  unfold emitX64FastFrameStoreReg emitX64FastFrameStoreRegFast
+  rw [int32_ofInt_int16]
 
 /-- A dword immediate already has the desired encoding. REX.W C7 sign extends
     a nonzero immediate for a qword store. For zero, XOR plus MOV saves two bytes. -/
@@ -247,23 +332,65 @@ theorem x64FrameBias_bound (ir : PackedIrProg) (cfg : AgaveConfig) :
   | _ => emitMemStoreWidth (emitSext32Compact b rax imm) w base disp rax
 
 /-- Emit a `fastFrameStoreImm`: `mem[rbp + off] := sext32(imm)` (`0` bounds check!). -/
-@[inline] def emitX64FastFrameStoreImm (b : CodeBuf) (w : MemWidth) (off : Int16) (imm : Int32) : CodeBuf :=
+def emitX64FastFrameStoreImm (b : CodeBuf) (w : MemWidth) (off : Int16) (imm : Int32) : CodeBuf :=
   emitFastStoreImmAt b w x64FrameTop (Int32.ofInt off.toInt) imm
 
+@[inline] private def emitX64FastFrameStoreImmFast (b : CodeBuf) (w : MemWidth) (off : Int16) (imm : Int32) : CodeBuf :=
+  emitFastStoreImmAt b w x64FrameTop off.toInt32 imm
+
+@[csimp] private theorem emitX64FastFrameStoreImm_eq_fast : emitX64FastFrameStoreImm = emitX64FastFrameStoreImmFast := by
+  funext b w off imm
+  unfold emitX64FastFrameStoreImm emitX64FastFrameStoreImmFast
+  rw [int32_ofInt_int16]
+
 /-- Emit a 1-instruction `fastWinLoad`: `dst := mem[winReg + delta]` (`0` `test rcx; je`!). -/
-@[inline] def emitX64FastWinLoad (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (dst : Reg) (delta : UInt16) : CodeBuf :=
+def emitX64FastWinLoad (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (dst : Reg) (delta : UInt16) : CodeBuf :=
   if dst.toNat < 10 then
     emitMemLoadWidth b w (hostRegOf dst) (winHostReg winSlot) (Int32.ofInt delta.toNat)
   else b
 
+@[inline] private def emitX64FastWinLoadFast (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (dst : Reg) (delta : UInt16) : CodeBuf :=
+  if dst.toNat < 10 then
+    emitMemLoadWidth b w (hostRegOf dst) (winHostReg winSlot) (Int32.ofUInt32 delta.toUInt32)
+  else b
+
+@[csimp] private theorem emitX64FastWinLoad_eq_fast : emitX64FastWinLoad = emitX64FastWinLoadFast := by
+  funext b winSlot w dst delta
+  unfold emitX64FastWinLoad emitX64FastWinLoadFast
+  rw [int32_ofInt_uint16]
+
 /-- Emit a 1-instruction `fastWinStoreReg`: `mem[winReg + delta] := src` (`0` `test rcx; je`!). -/
-@[inline] def emitX64FastWinStoreReg (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (src : Reg) (delta : UInt16) : CodeBuf :=
+def emitX64FastWinStoreReg (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (src : Reg) (delta : UInt16) : CodeBuf :=
   let (b1, hSrc) := resolveGuestSrc b src rax
   emitMemStoreWidth b1 w (winHostReg winSlot) (Int32.ofInt delta.toNat) hSrc
 
+@[inline] private def emitX64FastWinStoreRegFast (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (src : Reg) (delta : UInt16) : CodeBuf :=
+  let (b1, hSrc) := resolveGuestSrc b src rax
+  emitMemStoreWidth b1 w (winHostReg winSlot) (Int32.ofUInt32 delta.toUInt32) hSrc
+
+@[csimp] private theorem emitX64FastWinStoreReg_eq_fast : emitX64FastWinStoreReg = emitX64FastWinStoreRegFast := by
+  funext b winSlot w src delta
+  unfold emitX64FastWinStoreReg emitX64FastWinStoreRegFast
+  rw [int32_ofInt_uint16]
+
 /-- Emit a `fastWinStoreImm`: `mem[winReg + delta] := sext32(imm)` (`0` `test rcx; je`!). -/
-@[inline] def emitX64FastWinStoreImm (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (delta : UInt16) (imm : Int32) : CodeBuf :=
+def emitX64FastWinStoreImm (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (delta : UInt16) (imm : Int32) : CodeBuf :=
   emitFastStoreImmAt b w (winHostReg winSlot) (Int32.ofInt delta.toNat) imm
+
+@[inline] private def emitX64FastWinStoreImmFast (b : CodeBuf) (winSlot : UInt8) (w : MemWidth) (delta : UInt16) (imm : Int32) : CodeBuf :=
+  emitFastStoreImmAt b w (winHostReg winSlot) (Int32.ofUInt32 delta.toUInt32) imm
+
+@[csimp] private theorem emitX64FastWinStoreImm_eq_fast : emitX64FastWinStoreImm = emitX64FastWinStoreImmFast := by
+  funext b winSlot w delta imm
+  unfold emitX64FastWinStoreImm emitX64FastWinStoreImmFast
+  rw [int32_ofInt_uint16]
+
+#trjitt_verify_axioms emitX64FastFrameLoad_eq_fast
+#trjitt_verify_axioms emitX64FastFrameStoreReg_eq_fast
+#trjitt_verify_axioms emitX64FastFrameStoreImm_eq_fast
+#trjitt_verify_axioms emitX64FastWinLoad_eq_fast
+#trjitt_verify_axioms emitX64FastWinStoreReg_eq_fast
+#trjitt_verify_axioms emitX64FastWinStoreImm_eq_fast
 
 /-! ## 2. Granlund-Montgomery Constant Division & Modulo on Zen 5 (`0` 30-Cycle `DIV`!) -/
 
@@ -1364,6 +1491,12 @@ def add64rmSib (dst base idx : X64Reg) (scaleLog2 : Fin 4) (disp : Int32 := 0) :
     let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x03
     pushMemRM b0 dst.val base disp
 
+@[inline] def emitAdd64rmFast (b : CodeBuf) (dst base : X64Reg) (disp : Int32) := mem64Fast b 0x03 dst base disp
+@[csimp] theorem emitAdd64rm_eq_fast : emitAdd64rm = emitAdd64rmFast := by
+  funext b dst base disp; cases b
+  simp only [emitAdd64rm, emitAdd64rmFast, mem64Fast, mem64Bytes, CodeBuf.withBytes, pushPacked_mem2]
+#trjitt_verify_axioms emitAdd64rm_eq_fast
+
 @[inline] def emitAdd64rmSib (b : CodeBuf) (dst base idx : X64Reg) (scaleLog2 : Fin 4)
     (disp : Int32 := 0) : CodeBuf :=
   b.withBytes fun bytes =>
@@ -1534,6 +1667,12 @@ def cmp64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
     let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x3B
     pushMemRM b0 dst.val base disp
 
+@[inline] def emitCmp64rmFast (b : CodeBuf) (dst base : X64Reg) (disp : Int32) := mem64Fast b 0x3B dst base disp
+@[csimp] theorem emitCmp64rm_eq_fast : emitCmp64rm = emitCmp64rmFast := by
+  funext b dst base disp; cases b
+  simp only [emitCmp64rm, emitCmp64rmFast, mem64Fast, mem64Bytes, CodeBuf.withBytes, pushPacked_mem2]
+#trjitt_verify_axioms emitCmp64rm_eq_fast
+
 /-- `SUB r64, [base + disp]` -/
 def sub64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
   [rexByte true (dst.val ≥ 8) false (base.val ≥ 8), 0x2B#8] ++ encodeMemRM dst.val base disp
@@ -1542,6 +1681,12 @@ def sub64rm (dst base : X64Reg) (disp : Int32) : List ZellicX86.Byte :=
   b.withBytes fun bytes =>
     let b0 := (bytes.push (rexU8 true (dst.val ≥ 8) false (base.val ≥ 8))).push 0x2B
     pushMemRM b0 dst.val base disp
+
+@[inline] def emitSub64rmFast (b : CodeBuf) (dst base : X64Reg) (disp : Int32) := mem64Fast b 0x2B dst base disp
+@[csimp] theorem emitSub64rm_eq_fast : emitSub64rm = emitSub64rmFast := by
+  funext b dst base disp; cases b
+  simp only [emitSub64rm, emitSub64rmFast, mem64Fast, mem64Bytes, CodeBuf.withBytes, pushPacked_mem2]
+#trjitt_verify_axioms emitSub64rm_eq_fast
 
 /-- The guess table: behind the context, one packed `2 × u16` `(row0, row1)` `ext_regions` index pair
     (`u32`) for each of `512` pages of `2 ^ 13` guest bytes; pages that many apart share a word.

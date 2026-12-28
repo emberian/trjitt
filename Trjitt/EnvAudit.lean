@@ -81,6 +81,7 @@ private def externManifest : Array (Name × Name × ExternEntry) :=
     c `Trjitt.Tactics.FrameSpec `Trjitt.Tactics.FrameSpec.CodeBuf.appendFixup "trjitt_ba_push_fixup",
     c `Trjitt.Tactics.FrameSpec `Trjitt.Tactics.FrameSpec.CodeBuf.pushPair "trjitt_ba_push_pair",
     c `Trjitt.Tactics.FrameSpec `Trjitt.Tactics.FrameSpec.CodeBuf.pushTriple "trjitt_ba_push_triple",
+    c `Trjitt.Backend.X64Packed `Trjitt.Backend.X64CodeBuf.pushPacked "trjitt_ba_push_packed",
     c `Trjitt.Tactics.FrameSpec `Trjitt.Tactics.FrameSpec.CodeBuf.pushWord "trjitt_ba_push_u32_le"
   ]
 

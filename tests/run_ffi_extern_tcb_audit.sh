@@ -34,7 +34,7 @@ lake env lean -DwarningAsError=true "$dir/NativeZeroCheck.lean"
 # Have the C compiler check Lean's generated ABI for each named binding.
 # NativeExec and ExecSemHost need not be on a minimal JIT build's import path.
 sources=()
-for name in FastByteSlab Tactics/FrameSpec Backend/X64CodeBuf NativeExec SvmSyscalls ElfReloc ExecSemHost; do
+for name in FastByteSlab Tactics/FrameSpec Backend/X64CodeBuf Backend/X64Packed NativeExec SvmSyscalls ElfReloc ExecSemHost; do
     src="$ir/$name.c"
     if [[ ! -f "$src" ]]; then
         src="$dir/${name##*/}.c"

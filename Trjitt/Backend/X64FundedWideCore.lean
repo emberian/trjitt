@@ -381,37 +381,79 @@ def core : List Byte :=
   opsBytes 0 0 (frontOps b) ++ (alu64ri32 .cmp rdx 0 ++ (guardJcc .e (middle b ++ judge b w bias d).length ++
     ((middle b ++ judge b w bias d) ++ restore b)))
 
-/-- `core` with every part named and built once. Each guard needs the length of what it skips. Spelled
-    out, the compiler shares only the repetitions inside one definition and builds `onBorrow` twice. -/
-private def coreShared : List Byte :=
-  let pick (equal : Bool) : List Byte :=
-    let first := part b w bias d equal false
-    opsBytes 0 0 (carryOps b) ++ (alu64rr .cmp rax (dHigh b) ++ (guardJcc .b first.length ++
-      (first ++ part b w bias d equal true)))
-  let unequal := pick false
-  let onBorrow := alu64rr .cmp (nHigh b) rdx ++ (guardJcc .be unequal.length ++ unequal)
-  let equal := pick true
-  let onEqual := alu64rr .cmp (nHigh b) rdx ++ (guardJcc .ne (equal ++ onBorrow).length ++ equal)
-  let judge := alu64rr .cmp (nReg b) rax ++ (guardJcc .b onEqual.length ++ (onEqual ++ onBorrow))
-  let rest := middle b ++ judge
-  opsBytes 0 0 (frontOps b) ++ (alu64ri32 .cmp rdx 0 ++ (guardJcc .e rest.length ++ (rest ++ restore b)))
-
-@[csimp] theorem core_eq_shared : @core = @coreShared := rfl
-
-#trjitt_verify_axioms core_eq_shared
-
 def bytes : List Byte :=
   let args := guarded (alu64ri32 .cmp (dHigh b) 0) .ne (core b w bias d)
   let ptr := if b then args else mov64rm rax rsp 40 ++ (alu64ri32 .add rax d ++ guarded (alu64rr .cmp rax rdi) .ne args)
   guarded (alu64ri32 .cmp (nHigh b) 0) .le (guarded (alu64ri32 .cmp r15 (Int32.ofInt w.bound)) .l
     (mov64rm rax rsp 48 ++ guarded (alu64ri32 .cmp rax 61) .ae ptr))
 
+/-! ### The same bytes, written once into the buffer -/
+
+open Trjitt.Backend (StubCode)
+open Trjitt.Backend.X64FundedMulti3.Native (guardCode)
+
+def pickCode (equal : Bool) : StubCode :=
+  let first := partCode b false (w.of equal false) bias d
+  .list (opsBytes 0 0 (carryOps b) ++ alu64rr .cmp rax (dHigh b)) +> .list (guardJcc .b first.size) +> first +> partCode b false (w.of equal true) bias d
+
+theorem pickCode_is (equal : Bool) : (pickCode b w bias d equal).Is (pick b w bias d equal) := by
+  have h1 := partCode_is b false (w.of equal false) bias d
+  unfold pickCode
+  dsimp only
+  rw [h1.size]
+  refine .of_eq ((StubCode.Is.list _).app ((StubCode.Is.list _).app (h1.app (partCode_is b false (w.of equal true) bias d)))) ?_
+  simp only [pick, part, List.append_assoc]
+
+def judgeCode : StubCode :=
+  let borrow := guardCode (alu64rr .cmp (nHigh b) rdx) .be (pickCode b w bias d false)
+  let same := pickCode b w bias d true
+  let equal := .list (alu64rr .cmp (nHigh b) rdx) +> .list (guardJcc .ne (same.size + borrow.size)) +> same
+  .list (alu64rr .cmp (nReg b) rax) +> .list (guardJcc .b equal.size) +> equal +> borrow
+
+theorem judgeCode_is : (judgeCode b w bias d).Is (judge b w bias d) := by
+  have hb : (guardCode (alu64rr .cmp (nHigh b) rdx) .be (pickCode b w bias d false)).Is (onBorrow b w bias d) := guardCode_is (pickCode_is b w bias d false)
+  have hs := pickCode_is b w bias d true
+  have he := (StubCode.Is.list (alu64rr .cmp (nHigh b) rdx)).app ((StubCode.Is.list (guardJcc .ne (pick b w bias d true ++ onBorrow b w bias d).length)).app hs)
+  unfold judgeCode
+  dsimp only
+  rw [hs.size, hb.size, ← List.length_append, he.size]
+  exact (StubCode.Is.list _).app ((StubCode.Is.list _).app (he.app hb))
+
+def coreCode : StubCode :=
+  let rest := .list (middle b) +> judgeCode b w bias d
+  .list (opsBytes 0 0 (frontOps b) ++ alu64ri32 .cmp rdx 0) +> .list (guardJcc .e rest.size) +> rest +> .list (restore b)
+
+theorem coreCode_is : (coreCode b w bias d).Is (core b w bias d) := by
+  have hr := (StubCode.Is.list (middle b)).app (judgeCode_is b w bias d)
+  unfold coreCode
+  dsimp only
+  rw [hr.size]
+  refine .of_eq ((StubCode.Is.list _).app ((StubCode.Is.list _).app (hr.app (StubCode.Is.list _)))) ?_
+  simp only [core, List.append_assoc]
+
+def bytesCode : StubCode :=
+  let args := guardCode (alu64ri32 .cmp (dHigh b) 0) .ne (coreCode b w bias d)
+  let ptr := if b then args else .list (mov64rm rax rsp 40) +> .list (alu64ri32 .add rax d) +> guardCode (alu64rr .cmp rax rdi) .ne args
+  guardCode (alu64ri32 .cmp (nHigh b) 0) .le (guardCode (alu64ri32 .cmp r15 (Int32.ofInt w.bound)) .l
+    (.list (mov64rm rax rsp 48) +> guardCode (alu64ri32 .cmp rax 61) .ae ptr))
+
+theorem bytesCode_is : (bytesCode b w bias d).Is (bytes b w bias d) := by
+  unfold bytesCode bytes
+  refine guardCode_is (guardCode_is ((StubCode.Is.list _).app (guardCode_is ?_)))
+  have h := guardCode_is (test := alu64ri32 .cmp (dHigh b) 0) (cc := .ne) (coreCode_is b w bias d)
+  split
+  · exact h
+  · exact (StubCode.Is.list _).app ((StubCode.Is.list _).app (guardCode_is h))
+
+#trjitt_verify_axioms bytesCode_is
+
 end Trjitt.Backend.X64FundedDiv64.Wide
 
 /-! # Both cases in one stub -/
 
 namespace Trjitt.Backend.X64FundedWide
-open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Backend.X64FundedDiv64
+open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Backend.X64FundedDiv64 Trjitt.Backend.X64CodeBuf
+open Trjitt.Backend (StubCode)
 
 structure Plan where
   base : X64FundedDiv64.Plan
@@ -450,10 +492,51 @@ def stubBytes (q : Plan) (bias disp : Int32) : List Byte :=
     let front := Wide.bytes q.base.byReg w bias disp
     if front.length + old.length ≤ 1800 then front ++ old else old
 
+def stubCode (q : Plan) (bias disp : Int32) : StubCode :=
+  let old := X64FundedDiv64.stubCode q.base bias disp
+  match q.wide with
+  | none => old
+  | some w =>
+    let front := Wide.bytesCode q.base.byReg w bias disp
+    if front.size + old.size ≤ 1800 then front +> old else old
+
+theorem stubCode_is (q : Plan) (bias disp : Int32) : (stubCode q bias disp).Is (stubBytes q bias disp) := by
+  have ho := X64FundedDiv64.stubCode_is q.base bias disp
+  unfold stubCode stubBytes
+  dsimp only
+  split
+  · exact ho
+  · rename_i w _
+    have hf := Wide.bytesCode_is q.base.byReg w bias disp
+    rw [hf.size, ho.size]
+    split
+    · exact hf.app ho
+    · exact ho
+
 def shared (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32) : List Byte :=
   match ts.lookup f with
   | none => []
   | some q => if q.base.opCount ≤ 160 then stubBytes q (Int32.ofInt bias) d else []
+
+/-- The shared stub in the buffer. -/
+def emitShared (b : CodeBuf) (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32) : CodeBuf := emitX64List b (shared ts bias f d)
+
+def emitSharedFast (b : CodeBuf) (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32) : CodeBuf :=
+  match ts.lookup f with
+  | none => b
+  | some q => if q.base.opCount ≤ 160 then b.withBytes (stubCode q (Int32.ofInt bias) d).write else b
+
+@[csimp] theorem emitShared_eq_fast : @emitShared = @emitSharedFast := by
+  funext b ts bias f d
+  have nil : emitX64List b [] = b := rfl
+  unfold emitShared emitSharedFast shared
+  split
+  · exact nil
+  · split
+    · exact congrArg b.withBytes (funext fun bytes => ((stubCode_is _ _ _).write bytes).symm)
+    · exact nil
+
+#trjitt_verify_axioms emitShared_eq_fast
 
 theorem shared_size (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32) : (shared ts bias f d).length ≤ 1800 := by
   unfold shared

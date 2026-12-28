@@ -1273,11 +1273,11 @@ structure PreppedSlotProg where
     In particular a nonzero target offset is *not* a test for a leader:
     layout fills dead labels with the overrun stub when there is no CALLX. -/
 open X64Emit X64EmitOps X64CodeBuf Trjitt.Emit.X64Encoder in
-private def resumableX64 (ir : PackedIrProg) (input : X64Stream.Input) : ByteArray := Id.run do
-  let inp := stored input
+private def resumableX64 (ir : PackedIrProg) (made : X64Stream.Input × X64Laid.Laid) : ByteArray := Id.run do
+  let (inp, laid) := made
   let hs := inp.headers
   let targets := mkFixedTargets ir.numSlots
-  let (((cb, offs), _), meter, bias) := layoutWithMeter 1 ir inp
+  let (((cb, offs), _), meter, bias) := laid
   -- Append a second invocation of the regular entry sequence, including
   -- the very same refresh routine, r10 bias and depth-zero frame. The
   -- host passes the selected label in fault_vaddr only at this entry.
@@ -1314,15 +1314,17 @@ private def resumableX64 (ir : PackedIrProg) (input : X64Stream.Input) : ByteArr
 
 /-- The resume directory uses the same stream as ordinary x86-64 code.
     Preserve the requested order, but let the stream cut its own blocks. -/
-private def resumeStream (ir : PackedIrProg) (order : Array UInt32) : X64Stream.Input :=
-  X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }
+private def resumeStream (ir : PackedIrProg) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
+  let inp := X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }
+  (inp, X64Emit.layoutWithMeter 1 ir inp)
 
-private def resumeStreamFast (ir : PackedIrProg) (order : Array UInt32) : X64Stream.Input :=
-  X64Stream.build ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order }
+private def resumeStreamFast (ir : PackedIrProg) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
+  X64Laid.laid ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order }
 
 @[csimp] private theorem resumeStream_eq : resumeStream = resumeStreamFast := by
   funext ir order
-  exact (X64Stream.build_flags ir order).symm
+  unfold resumeStream resumeStreamFast
+  rw [X64Laid.laid_eq, X64Stream.build_flags]
 
 #trjitt_verify_axioms resumeStream_eq
 

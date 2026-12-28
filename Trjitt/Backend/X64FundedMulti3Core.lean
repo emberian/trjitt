@@ -2,6 +2,7 @@
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.X64MemCall
 import Trjitt.Backend.SlotWord
+import Trjitt.Backend.StubCode
 
 /-!
 # Direct-call recognition and guarded x86-64 code for compiler-builtins multiply
@@ -307,6 +308,7 @@ def packedCert (ir : PackedIrProg) (f : Nat) (q : Shape) : Bool :=
 namespace Native
 open ZellicX86 Trjitt.Emit.X64Encoder Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps
+open Trjitt.Backend (StubCode)
 
 def bodyBytes (q : Shape) (bias disp : Int32) : List Byte :=
   let align := if q.byReg then
@@ -338,6 +340,9 @@ def bodyBytes (q : Shape) (bias disp : Int32) : List Byte :=
 def guardJcc (cc : X64Cond) (n : Nat) : List Byte :=
   if n < 128 then jccRel8 cc (Int8.ofInt n) else jccRel32 cc (Int32.ofInt n)
 
+/-- `rest` behind a guard to its end. -/
+def guardCode (test : List Byte) (cc : X64Cond) (rest : StubCode) : StubCode := .list test +> .list (guardJcc cc rest.size) +> rest
+
 /-- A shared CALL puts its return word in front of the caller header. -/
 def guardsAt (pushed : Bool) (q : Shape) (disp : Int32) (hot : Nat) : List Byte :=
   let ptr := if q.byReg then [] else
@@ -360,6 +365,77 @@ def watermark (pushed : Bool) : List Byte :=
 def stubBytes (q : Shape) (bias disp : Int32) : List Byte :=
   let hot := watermark true ++ (bodyBytes q bias disp ++ ret)
   guardsAt true q disp hot.length ++ hot
+
+/-- `bodyBytes`, written straight into the buffer. -/
+def bodyWrite (q : Shape) (bias disp : Int32) (b : ByteArray) : ByteArray :=
+  let b := StubCode.store b rbp (bias + Int32.ofInt (4096 + q.first.toInt)) (if q.byReg then rsi else r8)
+  let b := StubCode.store b rbp (bias + Int32.ofInt (4096 + q.second.toInt)) rdi
+  let b := if q.byReg then StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.movRR b r10 r9) r9 r8) r8 rsi) rsi rdi else b
+  let b := StubCode.aluRI b .sub r15 (Int32.ofInt q.bound)
+  let b := pushByteList (pushByteList b (mov32rr rax rsi)) (mov32rr rbx r9)
+  let b := StubCode.shiftI (StubCode.movRR b rdx rsi) .shr rdx 32
+  let b := StubCode.shiftI (StubCode.movRR b rcx r9) .shr rcx 32
+  let b := StubCode.mulRR (StubCode.mulRR (StubCode.mulRR b rdx rbx) rcx rax) rbx rax
+  let b := pushByteList (StubCode.aluRR b .add rdx rcx) (adc64ri8 r15 0)
+  let b := pushByteList (StubCode.movRR b rax rsi) (mul64 r9)
+  let b := match q with
+    | .ptr .. => pushByteList (StubCode.aluRR b .cmp rax rbx) (adc64ri8 r15 0)
+    | _ => StubCode.aluRR (pushByteList (StubCode.aluRR (StubCode.movI32 b rcx 0) .cmp rax rbx) (adc64ri8 rcx 0)) .add r15 rcx
+  let b := StubCode.aluRR (StubCode.mulRR (StubCode.mulRR b r9 r8) r10 rsi) .add r10 r9
+  let b := match q with | .ptr _ .swap => StubCode.movRR b rbx rdx | _ => b
+  let b := StubCode.aluRR b .add rdx r10
+  match q with
+  | .regs _ false => StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.movRR b rbx rax) rdi rdx) rsi rcx) r8 r9) r9 r10) r10 rdx
+  | .regs _ true => StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.shiftI (StubCode.movRR (StubCode.movRR b rbx rax) rdi rsi) .shr rdi 32) rsi rdx) r8 r9) r9 r10) r10 rdx
+  | .ptr _ t =>
+    let b := StubCode.movRR (StubCode.movRR (StubCode.movRR (StubCode.movRR b (if t = .swap then r10 else rbx) rdx) rcx rdi) rdi r8) r8 rcx
+    StubCode.store (StubCode.store b rbp (bias + disp) rax) rbp (bias + disp + 8) rdx
+  | .spill =>
+    let b := StubCode.store (StubCode.movRR (StubCode.movRR (StubCode.aluRR b .add r15 rcx) rbx rdx) rsi rcx) rbp (bias + 4088) rcx
+    StubCode.store (StubCode.store b rbp (bias + disp) rax) rbp (bias + disp + 8) rdx
+
+theorem bodyWrite_eq (q : Shape) (bias disp : Int32) (b : ByteArray) : bodyWrite q bias disp b = pushByteList b (bodyBytes q bias disp) := by
+  unfold bodyWrite bodyBytes
+  simp only [StubCode.store_eq, StubCode.movRR_eq, StubCode.aluRI_eq, StubCode.shiftI_eq, StubCode.mulRR_eq, StubCode.aluRR_eq, StubCode.movI32_eq]
+  -- Only the sums are taken apart: the encoders are any functions. (Joining the lists instead overflows the kernel's stack.)
+  generalize mov64rr = f1, mov32rr = f2, mov64mr = f3, mov32ri = f4, imul64rr = f5, mul64 = f6, alu64rr = f7, alu64ri32 = f8,
+    adc64ri8 = f9, shift64imm = f10
+  rcases q with ⟨_, _ | _⟩ | ⟨_, _ | _ | _⟩ | _ <;> simp only [Shape.byReg, Bool.false_eq_true, reduceCtorEq, ite_true, ite_false] <;>
+    simp only [pushByteList_append, show ∀ b : ByteArray, pushByteList b [] = b from fun _ => rfl]
+
+/-- The stub at the end of `b`. The part behind the guards is written on the side for its size, and copied. -/
+def stubWrite (q : Shape) (bias disp : Int32) (b : ByteArray) : ByteArray :=
+  let hot := pushByteList (bodyWrite q bias disp (pushByteList (ByteArray.emptyWithCapacity 256) (watermark true))) ret
+  pushByteList b (guardsAt true q disp hot.size) ++ hot
+
+theorem stubWrite_eq (q : Shape) (bias disp : Int32) (b : ByteArray) : stubWrite q bias disp b = pushByteList b (stubBytes q bias disp) := by
+  have side (l : List Byte) (b : ByteArray) : pushByteList b l = b ++ pushByteList (ByteArray.emptyWithCapacity 256) l := by
+    apply ByteArray.ext
+    rw [ByteArray.data_append]
+    have h : ∀ (l : List Byte) (b : ByteArray), (pushByteList b l).data = b.data ++ (l.map byteToU8).toArray := by
+      intro l
+      induction l with
+      | nil => intro b; simp [pushByteList]
+      | cons x l ih => intro b; rw [pushByteList, ih, ByteArray.data_push]; simp
+    rw [h, h]
+    change _ = b.data ++ (#[] ++ _)
+    rw [Array.empty_append]
+  have size (l : List Byte) : (pushByteList (ByteArray.emptyWithCapacity 256) l).size = l.length := by
+    rw [pushByteList_eq_pushBytes, CodeBuf.pushBytes_size, List.length_map]; exact Nat.zero_add _
+  simp only [stubWrite, stubBytes, bodyWrite_eq, ← pushByteList_append, size]
+  rw [← side, ← pushByteList_append]
+  simp only [List.append_assoc]
+
+/-- The stub in the buffer. -/
+def emitStub (b : CodeBuf) (q : Shape) (bias disp : Int32) : CodeBuf := emitX64List b (stubBytes q bias disp)
+@[inline] def emitStubFast (b : CodeBuf) (q : Shape) (bias disp : Int32) : CodeBuf := b.withBytes (stubWrite q bias disp)
+
+@[csimp] theorem emitStub_eq_fast : @emitStub = @emitStubFast := by
+  funext b q bias disp
+  unfold emitStub emitStubFast emitX64List
+  exact congrArg b.withBytes (funext fun bytes => (stubWrite_eq q bias disp bytes).symm)
+
+#trjitt_verify_axioms emitStub_eq_fast
 
 /-- Hot bytes skip the ten-byte slow path (MOV ecx, pc and CALL rel32).
     No relaxable fixup lies inside this span. -/

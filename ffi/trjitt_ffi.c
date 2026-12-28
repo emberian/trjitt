@@ -2235,6 +2235,19 @@ LEAN_EXPORT lean_obj_res trjitt_ba_push_u64_le(lean_obj_arg ba, uint64_t v) {
     return trjitt_append_bytes(ba, (const uint8_t *)&v, sizeof v);
 }
 
+/* X64CodeBuf.pushPacked: the low n bytes of w, lowest first. Past the eighth byte the reference shifts in zeros. */
+LEAN_EXPORT lean_obj_res trjitt_ba_push_packed(lean_obj_arg ba, uint64_t w, uint8_t n) {
+    size_t size = lean_sarray_size(ba);
+    if (n <= 8U && lean_is_exclusive(ba) && lean_sarray_capacity(ba) - size >= 8U) {
+        if (trjitt_slab_big_endian()) w = __builtin_bswap64(w);
+        memcpy(lean_sarray_cptr(ba) + size, &w, 8);
+        lean_sarray_set_size(ba, size + n);
+        return ba;
+    }
+    for (unsigned i = 0; i < n; ++i, w >>= 8) ba = lean_byte_array_push(ba, (uint8_t)w);
+    return ba;
+}
+
 LEAN_EXPORT uint16_t trjitt_ba_read_u16_le(b_lean_obj_arg ba, b_lean_obj_arg off_obj) {
     if (LEAN_UNLIKELY(!lean_is_scalar(off_obj))) return 0U;
     size_t off = lean_unbox(off_obj);

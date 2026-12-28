@@ -188,6 +188,7 @@ add runtime_bundle_churn "" bundle
 only "$oleans" "$nooleans" add kernel_c "" kernel_headers
 only "$oleans" "$nooleans" add early_kernel "" early_rule
 add check_no_sins "" python3 scripts/check_no_sins.py
+only "[ $OS = Linux ] && [ $ARCH = x86 ]" "needs x86-64 Linux" add code_buffer_copies "" bash tests/run_code_buffer_copies.sh "$LIB/libleansvm_jit.so"
 # The simulation engine and the 8-lane code.
 only "$corpus" "$nocorpus" c sim_engine_conformance "$ENGINE"
 c sim_account_rules "$ENGINE"
@@ -272,6 +273,7 @@ BELONGS=(
   SkewImage.lean SkewMeter.lean LoopReentry.lean loop_reentry_fixture.c loop_reentry_inputs.py
   run_all.sh run_lean.sh lean_ffi.c clmm_world.h elf_image.h div_bodies.h kind_host.h sim_test_util.h multi3_regs.h
   Arm64ExtIsaAudit.lean arm64_ext_isa_audit.c arm64_ext_isa_audit.sh run_ffi_extern_tcb_audit.sh ffi_extern_tcb_audit.c
+  run_code_buffer_copies.sh code_buffer_copies.c
   Arm64ImageMem.lean Arm64Multi3.lean Arm64Pubkey.lean Avx512ByteParity.lean Avx512EncoderVectors.lean
   BlockLeaders.lean EarlyKernel.lean fission_cert_mutations.c account_roles_conformance.c
   mainnet_run_bench.c simd_batch.c kind_handover_bench.c LoopLicmCensus.lean

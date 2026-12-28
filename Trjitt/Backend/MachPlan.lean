@@ -2167,7 +2167,7 @@ def localSlice (s : MachSlice) : MachSlice :=
     | .guarded2 g h => .guarded2 { g with coldDeoptSliceId := 0 } { h with coldDeoptSliceId := 0 } }
 
 /-- Most slices are plain or the first guarded one of their block, whose number is 0 already. -/
-private def localSliceFast (s : MachSlice) : MachSlice :=
+def localSliceFast (s : MachSlice) : MachSlice :=
   match s.kind with
   | .plain => s
   | .guarded1 g => if g.coldDeoptSliceId == 0 then s else { s with kind := .guarded1 { g with coldDeoptSliceId := 0 } }
@@ -2175,7 +2175,7 @@ private def localSliceFast (s : MachSlice) : MachSlice :=
     if g.coldDeoptSliceId == 0 && h.coldDeoptSliceId == 0 then s
     else { s with kind := .guarded2 { g with coldDeoptSliceId := 0 } { h with coldDeoptSliceId := 0 } }
 
-@[csimp] private theorem localSlice_eq_fast : localSlice = localSliceFast := by
+@[csimp] theorem localSlice_eq_fast : localSlice = localSliceFast := by
   funext s
   obtain ⟨a, b, c, d, k⟩ := s
   cases k with
@@ -2205,13 +2205,13 @@ def compactSlices (s e : UInt32) (xs : Array MachSlice) : Array MachSlice :=
 def localBlock (b : MachBlock) : MachBlock :=
   { b with liveIn := 0x07ff, liveOut := 0x07ff, slices := compactSlices b.startPc b.endPc (b.slices.map localSlice) }
 
-private def recover (ir : PackedIrProg) (h : Header) : MachBlock :=
+def recover (ir : PackedIrProg) (h : Header) : MachBlock :=
   let sp := h.startPc.toNat
   let ep := h.endPc.toNat
   let sl := buildSlicesOuterLoop ir ep h.endPc (ep-sp) sp 0 #[] 0
   ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, compactSlices h.startPc h.endPc (sl.1.map localSlice)⟩
 
-private theorem recover_one (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
+theorem recover_one (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
     (bid s e : UInt32) (os : Array Header) (fs : Array FaultDesc) (d : UInt32) :
     localBlock (buildOneMachBlock ir cfg i bid s e os fs d).1 =
       recover ir (header (buildOneMachBlock ir cfg i bid s e os fs d).1) := by
@@ -2224,19 +2224,19 @@ private theorem recover_one (ir : PackedIrProg) (cfg : CfgSummary) (i : Nat)
   simp only [Array.map_empty, u32_add_zero_mp] at hs
   simp only [localBlock, buildOneMachBlock, header, recover, hs, Array.map_map, erase]
 
-private def plainPrefix (ir : PackedIrProg) (s e : UInt32) : UInt64 :=
+def plainPrefix (ir : PackedIrProg) (s e : UInt32) : UInt64 :=
   let lo := rawLoAt ir s.toNat
   let pc := s.toNat + rawStrideOf lo
   buildPlainSliceLoop ir e.toNat e (e.toNat - pc) pc (rawMaxCuOf lo).toUInt32
 
-private theorem done_slices (ir : PackedIrProg) (e : UInt32) (n : Nat)
+theorem done_slices (ir : PackedIrProg) (e : UInt32) (n : Nat)
     (cu : UInt32) (xs : Array MachSlice) :
     buildSlicesOuterLoop ir e.toNat e n e.toNat cu xs 0 = (xs, 0) := by
   cases n <;> simp [buildSlicesOuterLoop]
 
 /-- The scanner returns both the next PC and the debit of the first slice.
     The outer loop has spent one unit of fuel, regardless of the prefix length. -/
-private def recoverFrom (ir : PackedIrProg) (h : Header) (pk : UInt64) : MachBlock :=
+def recoverFrom (ir : PackedIrProg) (h : Header) (pk : UInt64) : MachBlock :=
   let stopPc := (pk >>> 32).toUInt32
   let cu := pk.toUInt32
   let first : MachSlice := ⟨h.startPc, stopPc, 0, cu, .plain⟩
@@ -2244,7 +2244,7 @@ private def recoverFrom (ir : PackedIrProg) (h : Header) (pk : UInt64) : MachBlo
     stopPc.toNat cu (#[].push first) 0
   ⟨h.blockId, h.startPc, h.endPc, h.blockMaxCu, 0x07ff, 0x07ff, compactSlices h.startPc h.endPc (sl.1.map localSlice)⟩
 
-private theorem recoverFrom_eq (ir : PackedIrProg) (h : Header)
+theorem recoverFrom_eq (ir : PackedIrProg) (h : Header)
     (lt : h.startPc.toNat < h.endPc.toNat) (tag : IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24) :
     recover ir h = recoverFrom ir h (plainPrefix ir h.startPc h.endPc) := by
   rcases h with ⟨bid, s, e, cost⟩
@@ -2270,7 +2270,7 @@ private theorem recoverFrom_eq (ir : PackedIrProg) (h : Header)
     UInt32.ofNat_toNat, u32_zero_add_mp, recoverFrom, plainPrefix]
 
 /-- A plain ALU slot followed by a window load stops strictly inside the block. -/
-private theorem recoverFrom_mixed :
+theorem recoverFrom_mixed :
     ∃ (ir : PackedIrProg) (h : Header),
       h.startPc.toNat < h.endPc.toNat ∧ IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24 ∧
       let stopPc := (plainPrefix ir h.startPc h.endPc >>> 32).toUInt32
@@ -2284,7 +2284,7 @@ private theorem recoverFrom_mixed :
 #trjitt_verify_axioms recoverFrom_mixed
 
 /-- Allocate a first slice only when the plain prefix leaves a suffix. -/
-private def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
+def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
   if h.startPc.toNat < h.endPc.toNat && IrOpView.byte0 (rawLoAt ir h.startPc.toNat) < 24 then
     let pk := plainPrefix ir h.startPc h.endPc
     if (pk >>> 32).toUInt32 == h.endPc then
@@ -2292,7 +2292,7 @@ private def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
     else recoverFrom ir h pk
   else recover ir h
 
-@[csimp] private theorem recover_eq : recover = recoverFast := by
+@[csimp] theorem recover_eq : recover = recoverFast := by
   funext ir h
   unfold recoverFast
   split
@@ -2310,7 +2310,7 @@ private def recoverFast (ir : PackedIrProg) (h : Header) : MachBlock :=
 
 #trjitt_verify_axioms recover_eq
 
-private def collect (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+def collect (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     Nat → Nat → Array Header → Array Header → Array Header × Array Header
   | 0, _, hs, os => (hs, os)
   | n+1, i, hs, os =>
@@ -2324,7 +2324,7 @@ private def collect (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet
       else collect ir cfg live n (i+1) hs os
     else (hs, os)
 
-private theorem collect_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+theorem collect_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     ∀ n i (bs : Array MachBlock) os fs d, bs.map localBlock = (bs.map header).map (recover ir) →
       let r := buildMachBlocksLoop ir cfg live n i bs os fs d
       collect ir cfg live n i (bs.map header) os = (r.1.map header, r.2.1) ∧
@@ -2347,12 +2347,12 @@ private theorem collect_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option
     Even a full-width PC or block ID needs no allocation. -/
 abbrev midBase : Nat := 0x100000001
 
-@[inline] private def code : CallxEntryKind → Nat
+@[inline] def code : CallxEntryKind → Nat
   | .invalidTarget => 0
   | .directLeader id => id.toNat + 1
   | .coldMidBlock pc _ => midBase + pc.toNat
 
-private def seed (ir : PackedIrProg) (hs : Array Header) :
+def seed (ir : PackedIrProg) (hs : Array Header) :
     Nat → Nat → Array Nat → Array Nat
   | 0, _, tbl => tbl
   | n+1, i, tbl =>
@@ -2363,7 +2363,7 @@ private def seed (ir : PackedIrProg) (hs : Array Header) :
       else tbl
     seed ir hs n (i+1) tbl
 
-private theorem seed_eq (ir : PackedIrProg) (bs : Array MachBlock) :
+theorem seed_eq (ir : PackedIrProg) (bs : Array MachBlock) :
     ∀ n i (t : Array CallxEntryKind), i + n ≤ bs.size → seed ir (bs.map header) n i (t.map code) =
       (seedCallxLeadersLoop ir ir.numSlots bs n i t).map code
   | 0, _, _, _ => rfl
@@ -2377,14 +2377,14 @@ private theorem seed_eq (ir : PackedIrProg) (bs : Array MachBlock) :
       apply_ite code]
     rfl
 
-private def fill (ir : PackedIrProg) : Nat → Array Nat → Array Nat
+def fill (ir : PackedIrProg) : Nat → Array Nat → Array Nat
   | 0, t => t
   | pc+1, t =>
     if ir.isLeader pc then fill ir pc t
     else if !emptySlot ir pc then fill ir pc (t.set! pc (midBase + pc.toUInt32.toNat))
     else fill ir pc t
 
-private theorem fill_eq (ir : PackedIrProg) : ∀ n next (t : Array CallxEntryKind),
+theorem fill_eq (ir : PackedIrProg) : ∀ n next (t : Array CallxEntryKind),
     fill ir n (t.map code) = (fillCallxInteriorLoop ir n next t).map code
   | 0, _, _ => rfl
   | pc+1, next, t => by
@@ -2396,7 +2396,7 @@ private theorem fill_eq (ir : PackedIrProg) : ∀ n next (t : Array CallxEntryKi
         simp only [Array.set!_eq_setIfInBounds, Array.map_setIfInBounds, code]
       · exact fill_eq ir pc _ _
 
-private def fillWords (ir : PackedIrProg) : Nat → Array Nat → Array Nat
+def fillWords (ir : PackedIrProg) : Nat → Array Nat → Array Nat
   | 0, t => t
   | pc+1, t =>
     let c := pc.toUInt64
@@ -2404,7 +2404,7 @@ private def fillWords (ir : PackedIrProg) : Nat → Array Nat → Array Nat
     else if (FastByteSlab.baReadU64LE ir.slots (16 * c).toNat).toUInt8 == 0 then fillWords ir pc t
     else fillWords ir pc (t.set! pc (0x100000001 + c).toNat)
 
-private theorem fillWords_eq (ir : PackedIrProg) : ∀ (n : Nat) (t : Array Nat), n ≤ 2 ^ 31 → 16 * n ≤ ir.slots.size → fillWords ir n t = fill ir n t
+theorem fillWords_eq (ir : PackedIrProg) : ∀ (n : Nat) (t : Array Nat), n ≤ 2 ^ 31 → 16 * n ≤ ir.slots.size → fillWords ir n t = fill ir n t
   | 0, _, _, _ => rfl
   | pc+1, t, h, hs => by
     have e1 : pc.toUInt64.toNat = pc := small_toNat (by omega)
@@ -2428,21 +2428,21 @@ private theorem fillWords_eq (ir : PackedIrProg) : ∀ (n : Nat) (t : Array Nat)
     · rfl
     · cases ((FastByteSlab.baReadU64LE ir.slots (16 * pc.toUInt64).toNat).toUInt8 == 0) <;> rfl
 
-private def fillSlow (ir : PackedIrProg) : Nat → Array Nat → Array Nat
+def fillSlow (ir : PackedIrProg) : Nat → Array Nat → Array Nat
   | 0, t => t
   | pc+1, t =>
     if ir.isLeader pc then fillSlow ir pc t
     else if !emptySlot ir pc then fillSlow ir pc (t.set! pc (midBase + pc.toUInt32.toNat))
     else fillSlow ir pc t
 
-private theorem fillSlow_eq (ir : PackedIrProg) : ∀ n t, fill ir n t = fillSlow ir n t
+theorem fillSlow_eq (ir : PackedIrProg) : ∀ n t, fill ir n t = fillSlow ir n t
   | 0, _ => rfl
   | pc+1, t => by rw [fill, fillSlow, fillSlow_eq ir pc, fillSlow_eq ir pc]
 
-private def fillFast (ir : PackedIrProg) (n : Nat) (t : Array Nat) : Array Nat :=
+def fillFast (ir : PackedIrProg) (n : Nat) (t : Array Nat) : Array Nat :=
   if n ≤ 0x80000000 && 16 * n ≤ ir.slots.size then fillWords ir n t else fillSlow ir n t
 
-@[csimp] private theorem fill_eq_fast : fill = fillFast := by
+@[csimp] theorem fill_eq_fast : fill = fillFast := by
   funext ir n t
   unfold fillFast
   split
@@ -2453,12 +2453,12 @@ private def fillFast (ir : PackedIrProg) (n : Nat) (t : Array Nat) : Array Nat :
 
 #trjitt_verify_axioms fill_eq_fast
 
-private def table (ir : PackedIrProg) (hs : Array Header) : Array Nat :=
+def table (ir : PackedIrProg) (hs : Array Header) : Array Nat :=
   let n := ir.numSlots
   if n == 0 then #[] else
     fill ir n (seed ir hs hs.size 0 (Array.replicate n 0))
 
-private theorem table_eq (ir : PackedIrProg) (bs : Array MachBlock) :
+theorem table_eq (ir : PackedIrProg) (bs : Array MachBlock) :
     table ir (bs.map header) = (buildCallxTable ir bs).map code := by
   unfold table buildCallxTable
   dsimp only

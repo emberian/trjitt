@@ -1,4 +1,5 @@
 import Trjitt.Backend.X64Cover
+import Trjitt.Backend.X64Laid
 import Trjitt.Backend.Arm64CoverFast
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.Arm64FastFinalize
@@ -58,35 +59,18 @@ def codeForFast (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (plan
 /-! ## x86-64 without a stored plan
 
 The emitter reads the planner's blocks three times (shared window checks, vector plan, code) and never the planner's fault table. So the blocks are made
-once, from their headers, in the form in which the emitter reads them. -/
-
-/-- The emitter's input with its blocks in an array. One thread makes them. The emitter runs on one thread, and a block that came from
-    another costs it an atomic operation at every count: with four threads a compile took as long and a fifth more processor time. -/
-def stored (inp : X64Stream.Input) : X64Stream.Input :=
-  let blocks := Array.ofFn (n := inp.headers.size) fun i => inp.block i.val
-  { inp with block := fun i => blocks[i]?.getD default }
-
-theorem stored_eq (ir : PackedIrProg) (cfg : CfgSummary) : stored (X64Stream.build ir cfg) = X64Stream.build ir cfg := by
-  unfold stored
-  dsimp only
-  congr 1
-  funext i
-  by_cases h : i < (X64Stream.build ir cfg).headers.size
-  · rw [Array.getElem?_ofFn, dite_eq_left h]; rfl
-  · rw [Array.getElem?_ofFn, dite_eq_right h, Option.getD_none]
-    show default = (Option.map _ (X64Stream.build ir cfg).headers[i]?).getD default
-    rw [Array.getElem?_eq_none (by omega)]
-    rfl
+once, with their headers, in the form in which the emitter reads them (`X64StreamWalk.buildRecs`), by one thread: a block that came from another costs the
+emitter an atomic operation at every count. -/
 
 /-- The image of the plan for `(ir, cfg)`. -/
 def x64Bytes (ir : PackedIrProg) (cfg : CfgSummary) : ByteArray :=
-  let (cb, offs) := (X64Emit.layout 1 ir (stored (X64Stream.build ir cfg)) (invertNext := true)).1
+  let (cb, offs) := (X64Laid.laid ir cfg).2.1.1
   FastFinalize.finalizeX64BytesFast cb offs (X64Emit.mkFixedTargets ir.numSlots).pcTable
 
 theorem x64Bytes_eq (ir : PackedIrProg) (cfg : CfgSummary) :
     x64Bytes ir cfg = FastFinalize.compileX64BytesFast ir (buildMachPlan ir cfg) := by
   unfold x64Bytes
-  rw [stored_eq, X64Stream.build_eq]
+  rw [X64Laid.laid_eq, X64Stream.build_eq]
   rfl
 
 /-- The x86-64 planner cuts the blocks itself and reads the flags and the order alone. -/
@@ -103,7 +87,7 @@ theorem x64Bytes_flags (ir : PackedIrProg) (order : Array UInt32) :
     x64Bytes ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order } =
       x64Bytes ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order } := by
   unfold x64Bytes
-  rw [X64Stream.build_flags]
+  rw [X64Laid.laid_eq, X64Laid.laid_eq, X64Stream.build_flags]
 
 /-- `imageOf`, with the plan made by `workers` threads. -/
 def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :

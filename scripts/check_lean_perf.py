@@ -22,6 +22,7 @@ Lean C IR (`.lake/build/ir/Trjitt/**/*.c`) so `RC=2` `lean_copy_sarray` leaks, a
 """
 import pathlib
 import re
+import subprocess
 import sys
 
 from check_no_sins import strip_lean_comments_and_strings
@@ -66,11 +67,27 @@ HOT_C_NO_CLOSURE_LOOPS = [
 # Loops over every slot or every block of the program, in front of the emitter. A loop with several tables packs them once, where it ends.
 FLAT_LOOPS = re.compile(
     r"_(?:X64Xmm_Flat_(?:skip|slots|event|findW|findC|dropW|dropC|dropOp|basesFrom|head1|head2|slices)"
-    r"|SlotWord_nextCall|Reach_(?:hush|markGo)|FrameSaves_(?:checkDown|paint|gather|join)|Partition_(?:linkU|flattenU|singles)"
-    r"|Meter_Table_scanU|Meter_Plan_(?:looksFirst|light|scatter|digits|places|radix|ascending)|Meter_Plan_Forest_(?:join|climb|connect|release))"
+    r"|SlotWord_nextCall|Reach_(?:hush|markGo)|FrameSaves_(?:tie|join|settle|fill|paint|ties|asks)|Partition_(?:linkU|flattenU|singles)"
+    r"|Meter_Table_scanU|Meter_Plan_(?:looksFirst|scatter|counts|places|next|picked|ascending)|Meter_Plan_Forest_(?:join|climb|connect|release))"
     r"(?:___redArg)?$")
+# These end with two tables: one pair, made where the loop is over.
+FLAT_PAIRS = re.compile(r"_FrameSaves_(?:join|settle|paint)(?:___redArg)?$")
 
 TABLE_CODE = re.compile(r"_(?:X64Xmm_Flat|SlotWord|Reach|FrameSaves|Partition|Meter)_")
+
+# The walks over the slot slab, by module: each keeps its cursors in registers. The number is how many constructors it may allocate, all of them
+# for the result at the end (`callFlagsU` has two ends: all slots seen, or all three flags set). A walk that is missing fails too, for then something else runs in its place.
+UNBOXED_WALKS = {
+    "Trjitt/Ir/FrameWindowScan.c": {
+        "_FusedPipeline_lowerLoop": 0, "_FusedPipeline_recordAccess": 0, "_FusedPipeline_assignWindows": 0,
+        "_FusedPipeline_rewriteCandidates": 0, "_FusedPipeline_nextGroup": 0, "_FusedPipeline_quickLoadContinuation": 0,
+    },
+    "Trjitt/Ir/StackAliasFold.c": {"_StackAliasFold_aliasLoop": 0, "_StackAliasFold_barrierLoop": 2},
+    "Trjitt/Ir/FastFrontend.c": {"_FastFrontend_callFlagsU": 4, "_FastFrontend_markLeadersU": 4},
+    "Trjitt/Ir/PassBase.c": {"_Ir_scanFlowU": 3},
+    "Trjitt/Ir/CfgSummary.c": {"_Ir_partitionU": 2},
+}
+WALK_BANS = ("lean_apply_", "lean_alloc_closure(", "lean_int_", "_IrOpView_decodeSlot(", "_getSlot(", "_stepFlowSlot(")
 
 HOT_C_SLAB_EMITTERS = [
     "Trjitt/Tactics/FrameSpec.c",
@@ -79,6 +96,24 @@ HOT_C_SLAB_EMITTERS = [
     "Trjitt/Backend/X64ColdStepper.c",
     "Trjitt/Backend/X64Emit.c",
 ]
+
+
+# Machine code of the per-slot loops, in bytes. Zen 5 has 32 KiB of L1I for the loop and what it calls.
+HOT_TEXT_LIMITS = {"_X64Emit_emitPackedLoop": 16384, "_X64Emit_emitPackedLoop___redArg": 16384}
+
+
+def audit_text_sizes(lib: pathlib.Path, errors: list[str]) -> None:
+    try:
+        table = subprocess.run(["nm", "-S", str(lib)], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return
+    for line in table.splitlines():
+        cols = line.split()
+        if len(cols) != 4 or cols[2] not in "tT":
+            continue
+        for suffix, limit in HOT_TEXT_LIMITS.items():
+            if cols[3].endswith(suffix) and int(cols[1], 16) > limit:
+                errors.append(f"{lib.name}:{cols[3]}: {int(cols[1], 16)} bytes of code, limit {limit}")
 
 
 def extract_c_functions(c_src: str):
@@ -96,6 +131,26 @@ def extract_c_functions(c_src: str):
 def worker_args(body: str, worker: str):
     for call in re.finditer(rf"_{worker}(?:___redArg)?\(([^();]*)\);", body):
         yield [arg.strip() for arg in call.group(1).split(",")]
+
+
+def audit_walks(rel: pathlib.Path, c_src: str, errors: list[str]) -> None:
+    walks = UNBOXED_WALKS.get(rel.as_posix())
+    if walks is None:
+        return
+    seen = set()
+    for name, body in extract_c_functions(c_src):
+        # The worker without erased arguments does the work, and the wrapper only calls it.
+        key = next((k for k in walks if name.removesuffix("___redArg").endswith(k)), None)
+        if key is None or f"{key}___redArg(" in body and not name.endswith("___redArg"):
+            continue
+        seen.add(key)
+        for call in WALK_BANS:
+            if call in body and not (key == "_Ir_scanFlowU" and "int" in call):  # the comparison of two keys computes its target as a sum
+                errors.append(f"C-IR {rel}:{name}: unexpected {call} in an unboxed walk")
+        if body.count("lean_alloc_ctor(") > walks[key]:
+            errors.append(f"C-IR {rel}:{name}: {body.count('lean_alloc_ctor(')} constructors, at most {walks[key]}")
+    for key in sorted(walks.keys() - seen):
+        errors.append(f"C-IR {rel}: no walk {key}")
 
 
 def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) -> None:
@@ -128,16 +183,11 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
                       "_FusedPipeline_walkForwardLoop___redArg")):
         if "_forkTable" not in body or "lean_is_exclusive_obj(" not in body:
             fail("forward table writes lost the ownership check")
-    if name.endswith("_FusedPipeline_fusedScanAndLowerFrameLoop___redArg") and "_ensureRunTable(" not in body:
-        fail("first register run can detach a persistent array")
     # The resume directory reads the meter and the blocks that the layout used.
     if rel.name == "CAbiExports.c" and ("_resumableX64" in name or name == "trjitt_cabi_compile_resumable"):
         for call in ("_Meter_checkedOwned(", "_Meter_checked(", "_buildDirectProMap(", "_buildBlockBoundsCfg("):
             if call in body:
                 fail(f"resume directory plans again through {call[:-1]}")
-    if name.endswith("_FusedPipeline_fusedScanAndLowerFrameLoop___redArg"):
-        if "lean_alloc_ctor(0, 2, 0)" in body:
-            fail("frame scan boxes the per-block window results")
     if name.endswith("_FusedPipeline_runOptimizePackedQuickLinear") and "_quickBlockBoundsLoop(" in body:
         fail("Quick materializes block bounds before lowering")
     # The full decoders still exist for exceptional operations. The ordinary
@@ -146,17 +196,31 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
     if name.endswith(("_X64Emit_emitOrdinaryBlock", "_X64Emit_emitX64Slice")):
         if "_emitX64SliceBody(" in body or "_emitPackedSlice(" not in body:
             fail("slice emission bypasses the packed slot loop")
-    if name.endswith("_X64Emit_emitPackedLoop"):
+    # Lean may drop unused arguments into a worker and leave a wrapper that only calls it.
+    loop = "_X64Emit_emitPackedLoop"
+    if name.endswith(loop + "___redArg") or (name.endswith(loop) and loop + "___redArg(" not in body):
         if re.search(r"lean_alloc_ctor\([1-9]\d*, 0, ", body):
             fail("slot loop constructs decoded operation views")
         if body.count("lean_alloc_ctor(0, 2, 0)") > 3:
             fail("slot loop boxes intermediate state")
-        if body.count("_uncommonOp(") != 1:
+        if body.count("_emitPackedOther(") != 1:
             fail("expected a single general decoder fallback")
+        # The pc and the unit count are machine words, and what a slot emits
+        # is out of line. Either one coming back makes the loop outgrow L1I.
+        for call in ("lean_int_", "_uncommonOp(",
+                     "lean_byte_array_push(", "trjitt_ba_push_"):
+            if call in body:
+                fail(f"slot loop uses {call[:-1]}: the emitters and the refund arithmetic belong out of line")
+    # An instruction is one append (Trjitt/Backend/X64Packed.lean).
+    if re.search(r"_X64Emit_emitPacked(?:Frame|Win|Cmp|Lddw|Jump|Cond)\w*$", name) and "lean_byte_array_push(" in body:
+        fail("a hot emitter appends byte by byte instead of through pushPacked")
     # The passes in front of the emitter: tables of words, and nothing on the heap for a slot or a block.
     if re.search(FLAT_LOOPS, name):
         for op in ("lean_alloc_ctor(", "lean_alloc_closure(", "lean_apply_", "lean_box_uint32(", "lean_box_uint64(", "lean_array_push(", "_List_"):
-            if op in body:
+            if op == "lean_alloc_ctor(" and re.search(FLAT_PAIRS, name):
+                if body.count(op) > 1 or op in body and "return " not in body[body.index(op):].split("goto _start;")[0]:
+                    fail("flat pre-pass loop allocates before it ends")
+            elif op in body:
                 fail(f"flat pre-pass loop has {op}")
     # A table that is still held when it is written is copied, once for every turn of the loop.
     if re.search(TABLE_CODE, name):
@@ -176,7 +240,7 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
     if name.endswith("_X64Emit_clobberLoop"):
         if body.count("lean_alloc_ctor(") > 2 or "_opClobbersWinRegs(" in body:
             fail("window spill scan boxes intermediate views or clobber flags")
-    if "_putCells___at_" in name and "_X64Emit_layoutWithMeter_" in name:
+    if "_putCells___at_" in name and re.search(r"_X64Emit_layout(?:WithMeter|Given)_", name):
         if ("lean_apply_" in body or "lean_alloc_closure(" in body or
                 body.count("lean_alloc_ctor(") > 1 or "trjitt_ba_push_pair(" not in body):
             fail("indirect-call cell loop boxes its accumulators or calls through a closure")
@@ -186,8 +250,11 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
                                                   "_Sbpf_decodeAtWithMode(" in body):
         fail("fallthrough filter allocates a decoded call")
     if re.search(r"_Meter_checkedOwned(?:___|$)", name) and "_lam_" not in name:
-        if body.count("_Table_starts(") != 1 or "_Meter_index(" in body or "_Meter_check(" in body:
+        if body.count("_Table_recsOf(") != 1 or body.count("_Meter_checkedFrom") != 1 or "_Meter_index(" in body or "_Meter_check(" in body:
             fail("meter planner and checker must share one table of the blocks")
+    if re.search(r"_Meter_checkedFrom(?:___|$)", name) and "_lam_" not in name:
+        if "_Table_recsOf(" in body or "_Meter_index(" in body or "_Meter_check(" in body or "_Meter_checked(" in body:
+            fail("the meter plan from records scans the blocks again")
     if name.endswith("_Meter_propose") and ("_Meter_index(" in body or "_Forest_propose(" not in body):
         fail("meter planning rebuilds the index or bypasses the compact forest")
     if name.endswith("_Meter_Plan_scratch") and body.count("trjitt_zero_byte_array(") != 3:
@@ -224,13 +291,22 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
             errors.append(f"C-IR {rel}: the cold dictionary uses a node-based hash map")
 
         if rel == pathlib.Path("Trjitt/Backend/X64Emit.c"):
-            if not re.search(r"_putCells___at_\w+_X64Emit_layoutWithMeter_\w+\(", c_src):
+            heads = re.findall(r"_X64Emit_emitPackedLoop(?:___redArg)?\(([^;{}]*)\)\s*\{", c_src)
+            if not heads:
+                errors.append(f"C-IR {rel}: the packed slot loop is gone, its checks watch nothing")
+            for head in heads:
+                for word in (r"uint32_t v_endPc_", r"uint32_t v_pc_", r"uint64_t v_cu_"):
+                    if word not in head:
+                        errors.append(f"C-IR {rel}: the cursor of the packed slot loop is boxed, expected {word[:-1]}")
+            if not re.search(r"_putCells___at_\w+_X64Emit_layout(?:WithMeter|Given)_\w+\(", c_src):
                 errors.append(f"C-IR {rel}: missing specialized indirect-call cell loop")
+
+        audit_walks(rel, c_src, errors)
 
         # 2. Hot inner loops must not allocate heap closures
         for fname, body in extract_c_functions(c_src):
             if rel.stem in {"FusedPipeline", "DeadStoreAndCopyDce", "DomWindowHoist",
-                             "X64Meter", "X64Emit", "X64Xmm", "X64XmmFast", "FrameSaves", "Reach", "Partition", "SlotWord",
+                             "X64Meter", "X64Emit", "X64Xmm", "X64XmmFast", "FrameSaves", "Reach", "Partition", "SlotWord", "FlatSlab",
                              "X64PlanDefs", "CAbiExports"}:
                 audit_optimizer(rel, fname, body, errors)
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
@@ -267,7 +343,7 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
             # still exist for other callers and legitimately apply functions.
             if re.search(
                 r"_(?:FastFrontend_(?:decodeInto|verifyRawMarkLeadersLoopExact|partitionBlocksAndFlagsLoop)"
-                r"|FusedPipeline_walkForwardLoop|FastFinalize_(?:scanLoop|streamLoop)"
+                r"|FusedPipeline_walkForwardLoop|FastFinalize_(?:scanSlab|streamSlab|remapSlabLoop|locateSlab)"
                 r"|ElfReloc_(?:runtimeCallEncoding_go|loadRelocatedElf_relocate(?:Sections|Segments)))"
                 r"(?:___redArg)?$", fname
             ):
@@ -283,22 +359,19 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                     errors.append(f"C-IR {rel}:{fname}: boxed forward-pass state")
             # Merging the four constant cases into kinds(version) rebuilds a
             # 256-entry opcode table at each slot of both frame scans.
-            if fname.endswith(("_FrameSaves_cutTo", "_FrameSaves_checkDown")):
+            if fname.endswith(("_FrameSaves_walk", "_FrameSaves_asks")):
                 if "_FrameSaves_kinds(" in body or "lean_alloc_closure(" in body or "_Array_ofFn" in body:
                     errors.append(f"C-IR {rel}:{fname}: per-slot opcode table construction")
             # The cursor and output buffer form one result pair at loop exit.
-            if fname.endswith("_FastFinalize_streamLoop"):
+            if fname.endswith(("_FastFinalize_scanSlab", "_FastFinalize_remapSlabLoop", "_FastFinalize_locateSlab")):
+                if body.count("lean_alloc_ctor(") > (1 if fname.endswith("_scanSlab") else 0) or "_absCk(" in body:
+                    errors.append(f"C-IR {rel}:{fname}: boxed checkpoint, or the reference array, in the relaxation pass")
+            if fname.endswith("_FastFinalize_streamSlab"):
                 if body.count("lean_alloc_ctor(") > 1 or "lean_byte_array_push(" in body:
                     errors.append(f"C-IR {rel}:{fname}: boxed fixup step or byte-wise displacement")
             if fname.endswith("_ElfReloc_runtimeCallEncoding_go") and "lean_alloc_ctor(" in body:
                 errors.append(f"C-IR {rel}:{fname}: boxed runtime call scan")
 
-            # The two edge cases used to materialize a predecessor triple
-            # before testing for duplicates. Only the three products packing
-            # the four final results may remain at the end of this scan.
-            if fname.endswith("_Ir_scanFlowLoop"):
-                if "_stepFlowSlot(" in body or body.count("lean_alloc_ctor(0, 2, 0)") > 3:
-                    errors.append(f"C-IR {rel}:{fname}: boxed ExactFlow step")
             if "_rawDependencies_spec" in fname and not fname.endswith("_boxed"):
                 if "lean_apply_" in body:
                     errors.append(f"C-IR {rel}:{fname}: indirect CSR successor")
@@ -346,6 +419,9 @@ def main() -> int:
     c_checked = 0
     if (ir_dir / "Trjitt").exists():
         c_checked = audit_c_ir(ir_dir, errors)
+        lib = ir_dir.parent / "lib" / "libleansvm_jit.so"
+        if lib.exists():
+            audit_text_sizes(lib, errors)
     if require_ir and not c_checked:
         errors.append(f"No generated C modules under {ir_dir / 'Trjitt'}. Build the library first.")
 

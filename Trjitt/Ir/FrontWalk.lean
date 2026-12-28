@@ -22,25 +22,26 @@ open Trjitt.Sbpf Trjitt.FastByteSlab SlabCursor
 def fields (a b c : Bool) : UInt64 :=
   (if a then (0 : UInt64) else 0xFF0000) ||| (if b then (0xFF000000 : UInt64) else 0) ||| (if c then (0xFFFF00000000 : UInt64) else 0)
 
-/-- From the lowest bit on: the slot's tag and second byte; which of the instruction's registers and offset go into the slot; bit 48, whether
-    the constant does; bit 49, whether a shift is one of 32 bits; from bit 56 on, what the destination must stay below, and 128 more for a shift by
-    a constant. 0: by the decoder. -/
+/-- The low six bytes hold the tag, second byte and field masks. Byte six is
+    the exclusive destination limit. Byte seven says how to use the immediate.
+    Zero discards it, one keeps it, and 32 or 64 keeps it and bounds a shift.
+    A missing entry has destination limit zero, so no register can pass. -/
 def entryOf (k : UInt32) : UInt64 :=
   let c := k.toUInt8
   if k == 0 then 0 else
   (k >>> 8).toUInt8.toUInt64 ||| ((k >>> 16).toUInt8.toUInt64 <<< 8) |||
-    fields (oneOf 0xC00 c) (oneOf 0x9C c) (oneOf 0x4F8 c) ||| (if oneOf 0xC9C c then (0 : UInt64) else 0x1000000000000) |||
-    (if c == 9 then (0x2000000000000 : UInt64) else 0) |||
-    (if c == 8 || c == 9 then (0x8A00000000000000 : UInt64) else if c == 4 || c == 5 then 0x0B00000000000000 else 0x0A00000000000000)
+    fields (oneOf 0xC00 c) (oneOf 0x9C c) (oneOf 0x4F8 c) |||
+    ((if c == 4 || c == 5 then (11 : UInt64) else 10) <<< 48) |||
+    ((if c == 8 then (64 : UInt64) else if c == 9 then 32 else if oneOf 0xC9C c then 0 else 1) <<< 56)
 
 /-- What the walk reads off a word of the table. -/
 def Reads (k : UInt32) (e : UInt64) : Prop :=
   (e = 0 ↔ k = 0) ∧ (k ≠ 0 →
     e &&& (0xFFFF : UInt64) = ((k >>> 8).toUInt8.toUInt64 ||| ((k >>> 16).toUInt8.toUInt64 <<< 8) : UInt64) ∧
     e &&& (0xFFFFFFFF0000 : UInt64) = fields (oneOf 0xC00 k.toUInt8) (oneOf 0x9C k.toUInt8) (oneOf 0x4F8 k.toUInt8) ∧
-    ((e >>> 48) &&& (1 : UInt64) == 0) = oneOf 0xC9C k.toUInt8 ∧
-    ((e >>> 49) &&& (1 : UInt64) == 0) = (k.toUInt8 != 9) ∧
-    e >>> 56 = (if k.toUInt8 == 8 || k.toUInt8 == 9 then 138 else if k.toUInt8 == 4 || k.toUInt8 == 5 then 11 else 10 : UInt64) ∧
+    ((e >>> 56).toUInt32 == 0) = oneOf 0xC9C k.toUInt8 ∧
+    (e >>> 56).toUInt32 = (if k.toUInt8 == 8 then 64 else if k.toUInt8 == 9 then 32 else if oneOf 0xC9C k.toUInt8 then 0 else 1 : UInt32) ∧
+    (e >>> 48).toUInt8 = (if k.toUInt8 == 4 || k.toUInt8 == 5 then 11 else 10 : UInt8) ∧
     ((k.toUInt8 == 6 || k.toUInt8 == 7 || k.toUInt8 == 10) = true → (10 : UInt8) ≤ (k >>> 8).toUInt8 ∧ (k >>> 8).toUInt8 ≤ (14 : UInt8)))
 
 instance (k : UInt32) (e : UInt64) : Decidable (Reads k e) := by unfold Reads; infer_instance
@@ -97,19 +98,13 @@ theorem table_read (ver : Version) (o : UInt8) : baReadU64LE (table ver) (o.toUI
 
 /-- Registers and constant are in order for the entry `e`. Where a branch goes is asked when it is marked. -/
 @[inline] def entryOk (e w : UInt64) : Bool :=
-  let lim := e >>> 56
-  let dst := (wDst w).toUInt64
-  if wSrc w ≤ 10 then
-    if dst < lim then
-      if lim < 128 then true
-      else if dst < 10 then wImm w < (if (e >>> 49) &&& (1 : UInt64) == 0 then (64 : UInt32) else 32) else false
-    else false
-  else false
+  let imm := (e >>> 56).toUInt32
+  wDst w < (e >>> 48).toUInt8 && wSrc w ≤ 10 && (imm ≤ 1 || wImm w < imm)
 
 @[inline] def entryLo (e w : UInt64) : UInt64 :=
   (e &&& (0xFFFF : UInt64)) ||| (((wDst w).toUInt64 <<< 16 ||| (wSrc w).toUInt64 <<< 24 ||| (wOff w).toUInt16.toUInt64 <<< 32) &&& (e &&& (0xFFFFFFFF0000 : UInt64)))
 
-@[inline] def entryHi (e w : UInt64) : UInt64 := if (e >>> 48) &&& (1 : UInt64) == 0 then 0 else (wImm w).toUInt64
+@[inline] def entryHi (e w : UInt64) : UInt64 := if (e >>> 56).toUInt32 == 0 then 0 else (wImm w).toUInt64
 
 private theorem or_and (a b c m : UInt64) : (a ||| b ||| c) &&& m = (a &&& m) ||| (b &&& m) ||| (c &&& m) := by
   apply UInt64.eq_of_toBitVec_eq
@@ -181,9 +176,8 @@ theorem entryHi_eq {k : UInt32} {e : UInt64} (h : Reads k e) (hk : k ≠ 0) (w :
 theorem entryOk_ne {e w : UInt64} (ok : entryOk e w = true) : e ≠ 0 := by
   intro h
   subst h
-  unfold entryOk at ok
-  have : ¬ (wDst w).toUInt64 < (0 : UInt64) >>> 56 := UInt64.not_lt.mpr (UInt64.le_iff_toNat_le.mpr (Nat.zero_le _))
-  simp only [this, ↓reduceIte, ite_self, Bool.false_eq_true] at ok
+  have hlim : (0 : UInt64) >>> 48 = 0 := by decide
+  simp [entryOk, hlim] at ok
 
 /-- What `entryOk` leaves open is where a branch goes. -/
 theorem entryOk_word {k : UInt32} {e : UInt64} (h : Reads k e) {w : UInt64} (ok : entryOk e w = true) (n pc : Nat)
@@ -192,47 +186,27 @@ theorem entryOk_word {k : UInt32} {e : UInt64} (h : Reads k e) {w : UInt64} (ok 
   have hk : k ≠ 0 := fun hk => entryOk_ne ok (h.1.mpr hk)
   obtain ⟨-, -, -, h4, h5, -⟩ := h.2 hk
   refine ⟨hk, ?_⟩
-  unfold entryOk at ok
-  dsimp only at ok
-  rw [h4] at ok
-  generalize e >>> 56 = L at ok h5
+  simp only [entryOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨hd, hs⟩, hi⟩ := ok
+  rw [h4] at hi
+  rw [h5] at hd
   unfold wordOk
   generalize k.toUInt8 = c at *
   generalize wDst w = d at *
   generalize wImm w = imm at *
-  have hs : wSrc w ≤ 10 := Decidable.byContradiction fun h => by rw [ite_eq_right h] at ok; cases ok
-  rw [ite_eq_left hs] at ok
-  have hd : d.toUInt64 < L := Decidable.byContradiction fun h => by rw [ite_eq_right h] at ok; cases ok
-  rw [ite_eq_left hd] at ok
-  have shifts : (c == 8 || c == 9) = true → d < 10 ∧ imm < (if (c != 9) = true then (64 : UInt32) else 32) := fun hc => by
-    rw [h5, hc, ite_eq_left rfl, ite_eq_right (by decide)] at ok
-    have h10 : d.toUInt64 < 10 := Decidable.byContradiction fun h => by rw [ite_eq_right h] at ok; cases ok
-    rw [ite_eq_left h10] at ok
-    exact ⟨u8_all (P := fun d => d.toUInt64 < 10 → d < 10) (by decide +kernel) d h10, of_decide_eq_true ok⟩
   have dst : (decide (d ≤ 9) || (d == 10 && (c == 4 || c == 5))) = true := by
-    rw [h5] at hd
-    cases h89 : (c == 8 || c == 9)
-    · rw [h89] at hd
-      cases hc : (c == 4 || c == 5)
-      · rw [hc] at hd
-        exact u8_all (P := fun d => d.toUInt64 < 10 → (decide (d ≤ 9) || (d == 10 && false)) = true) (by decide +kernel) d hd
-      · rw [hc] at hd
-        exact u8_all (P := fun d => d.toUInt64 < 11 → (decide (d ≤ 9) || (d == 10 && true)) = true) (by decide +kernel) d hd
-    · have := u8_all (P := fun d => d < 10 → decide (d ≤ 9) = true) (by decide +kernel) d (shifts h89).1
-      rw [this, Bool.true_or]
+    cases hc : (c == 4 || c == 5) <;> rw [hc] at hd
+    · exact u8_all (P := fun d => d < 10 → (decide (d ≤ 9) || (d == 10 && false)) = true) (by decide +kernel) d hd
+    · exact u8_all (P := fun d => d < 11 → (decide (d ≤ 9) || (d == 10 && true)) = true) (by decide +kernel) d hd
   have sh8 : (c != 8 || decide (imm < 64)) = true := by
     by_cases hc : c = 8
     · subst hc
-      have := (shifts (by decide)).2
-      rw [ite_eq_left (by decide)] at this
-      simp [this]
+      simpa using hi
     · simp [hc]
   have sh9 : (c != 9 || decide (imm < 32)) = true := by
     by_cases hc : c = 9
     · subst hc
-      have := (shifts (by decide)).2
-      rw [ite_eq_right (by decide)] at this
-      simp [this]
+      simpa using hi
     · simp [hc]
   have jump : ((c != 6 && c != 7 && c != 10) || (let t : Int := (pc : Int) + 1 + (wOff w).toInt; !(t < 0 || t ≥ n))) = true := by
     cases hc : (c == 6 || c == 7 || c == 10)

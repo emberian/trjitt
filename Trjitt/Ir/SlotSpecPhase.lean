@@ -64,6 +64,24 @@ def Prov.here (t : VmState) (T : Marks) : Prov :=
       let o := l.fr + 32 * k
       (word o m.m6, word (o + 8) m.m7, word (o + 16) m.m8, word (o + 24) m.m9) }
 
+/-- `Prov.here`, with one pass over the marks of a region. -/
+def Prov.hereFast (t : VmState) (T : Marks) : Prov :=
+  let l := layoutOf t
+  let word (o : Nat) (m : Bool) : Srcs := if m then (Array.range 8).map fun i => 257 + o + i else #[]
+  { regs := (Array.range 11).map fun r => word (l.regs + 8 * r) (T.regs.get! r != 0)
+    stack := initMarkedSrcFast T.stack 257 t.mem.stack.data.size
+    heap := initMarkedSrcFast T.heap (257 + l.heap) t.mem.heap.data.size
+    input := initMarkedSrcFast T.input (257 + l.input) t.mem.input.data.size
+    fr := (Array.range t.frames.size).map fun k =>
+      let m := T.fm[k]!
+      let o := l.fr + 32 * k
+      (word o m.m6, word (o + 8) m.m7, word (o + 16) m.m8, word (o + 24) m.m9) }
+
+@[csimp] theorem provHere_eq_fast : @Prov.here = @Prov.hereFast := by
+  funext t T
+  unfold Prov.here Prov.hereFast
+  simp only [initMarkedSrcFast_eq, Nat.add_zero]
+
 /-- Where the slots of the residual come from: the first `n` from themselves, the others from `tab`. -/
 structure Origin where
   n   : Nat
@@ -233,3 +251,5 @@ def certPhases (c : SyscallCfg) (allow : UInt32 → Bool) (M : SysModel) (B R : 
     | .error e => some e
 
 end Trjitt.Ir.SlotSpec
+
+#trjitt_verify_axioms Trjitt.Ir.SlotSpec.provHere_eq_fast

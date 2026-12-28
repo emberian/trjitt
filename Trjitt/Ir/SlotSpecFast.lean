@@ -887,6 +887,16 @@ private theorem unchanged_eq (a b : Array Nat) (m n d e : ByteArray) :
     unchanged a b m n d e = true ↔ (a = b ∧ m = n) ∧ d = e := by
   simp only [unchanged, withPtrEq, Bool.and_eq_true, decide_eq_true_eq]
 
+/-- Behind the words from `i` on that are known on both sides and the same: 32 bytes at a time, then 8. -/
+def skipSame (m0 m1 d0 d1 : @& ByteArray) (lim i : Nat) : Nat :=
+  let diff (i : Nat) : UInt64 := FastByteSlab.baReadU64LE m0 i ||| FastByteSlab.baReadU64LE m1 i ||| (FastByteSlab.baReadU64LE d0 i ^^^ FastByteSlab.baReadU64LE d1 i)
+  if i + 32 ≤ lim then
+    if (diff i ||| diff (i + 8) ||| diff (i + 16) ||| diff (i + 24)) == 0 then skipSame m0 m1 d0 d1 lim (i + 32)
+    else if diff i == 0 then skipSame m0 m1 d0 d1 lim (i + 8) else i
+  else if i + 8 ≤ lim then if diff i == 0 then skipSame m0 m1 d0 d1 lim (i + 8) else i
+  else i
+termination_by lim - i
+
 /-- Extract coalesced sparse `RegionPatch`es turning `(preMk, d0)` into `(postMk, postSrc, d1)`.
     Untrusted (independently verified by `checkSparseFastPlan`): uses an untouched-region fast path
     plus an 8-byte `baReadU64LE` word scan to skip zeroed stack prefixes and invariant buffers 8× faster. -/
@@ -903,11 +913,7 @@ def extractRegionPatches (ix : SrcIndex) (mTmpl : GuestMem) (selfLoc : Option Sr
   let mut out : Array RegionPatch := #[]
   let mut i : Nat := 0
   while i < n do
-    while i + 8 ≤ wordLim &&
-          FastByteSlab.baReadU64LE preMk i == 0 &&
-          FastByteSlab.baReadU64LE postMk i == 0 &&
-          FastByteSlab.baReadU64LE d0 i == FastByteSlab.baReadU64LE d1 i do
-      i := i + 8
+    i := skipSame preMk postMk d0 d1 wordLim i
     if i ≥ n then break
     let mk := postMk.get! i != 0
     let s  := postSrc.getD i 0

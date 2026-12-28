@@ -339,26 +339,113 @@ private theorem sameByteAt_eq (m1 : ByteArray) (a1 : Array Nat) (d1 : ByteArray)
   · rfl
   · rfl
 
-/-- Zero-closure tail-recursive `sameBytes` verifier with 8-byte `baReadU64LE` fast-stride over
-    unmarked matching words (skips `a1`/`a2` provenance arrays completely when both marks are `0`). -/
-private def sameBytesLoop (m1 : @& ByteArray) (a1 : @& Array Nat) (d1 : @& ByteArray)
-    (m2 : @& ByteArray) (a2 : @& Array Nat) (d2 : @& ByteArray) (n i : Nat) : Bool :=
-  if h : i < n then
-    if i + 8 ≤ n && i + 8 ≤ m1.size && i + 8 ≤ m2.size && i + 8 ≤ d1.size && i + 8 ≤ d2.size &&
-       FastByteSlab.baReadU64LE m1 i == 0 && FastByteSlab.baReadU64LE m2 i == 0 &&
-       FastByteSlab.baReadU64LE d1 i == FastByteSlab.baReadU64LE d2 i then
-      sameBytesLoop m1 a1 d1 m2 a2 d2 n (i + 8)
-    else if sameByteAt m1 a1 d1 m2 a2 d2 i then
-      sameBytesLoop m1 a1 d1 m2 a2 d2 n (i + 1)
-    else false
+/-- `f` holds for the next `k` places before `n`. -/
+@[specialize] private def runAll (f : Nat → Bool) (n : Nat) : Nat → Nat → Bool
+  | 0, _ => true
+  | k + 1, i => if i < n then if f i then runAll f n k (i + 1) else false else true
+
+/-- `f` holds for all places from `i` to `n`. Before `lim`, `quiet i` settles 32 of them at once: most of a stack is untouched. -/
+@[specialize] private def strideAll (quiet f : Nat → Bool) (lim n i : Nat) : Bool :=
+  if i < n then
+    if decide (i + 32 ≤ lim) && quiet i then strideAll quiet f lim n (i + 32)
+    else if runAll f n 8 i then strideAll quiet f lim n (i + 8) else false
   else true
 termination_by n - i
 
+private theorem runAll_iff (f : Nat → Bool) (n : Nat) : ∀ k i, runAll f n k i = true ↔ ∀ j, i ≤ j → j < i + k → j < n → f j = true
+  | 0, i => ⟨fun _ j h1 h2 _ => by omega, fun _ => rfl⟩
+  | k + 1, i => by
+    unfold runAll
+    split
+    · rename_i hi
+      split
+      · rename_i hf
+        rw [runAll_iff f n k (i + 1)]
+        constructor
+        · intro h j h1 h2 h3
+          by_cases e : j = i
+          · rw [e]; exact hf
+          · exact h j (by omega) (by omega) h3
+        · intro h j h1 h2 h3; exact h j (by omega) (by omega) h3
+      · rename_i hf
+        exact ⟨(fun h => by cases h), fun h => absurd (h i (Nat.le_refl _) (by omega) hi) hf⟩
+    · exact ⟨fun _ j h1 _ h3 => by omega, fun _ => rfl⟩
+
+private theorem strideAll_iff {quiet f : Nat → Bool} {lim : Nat} (n : Nat) (hq : ∀ i, i + 32 ≤ lim → quiet i = true → ∀ j, i ≤ j → j < i + 32 → f j = true) :
+    ∀ rem i, n - i ≤ rem → (strideAll quiet f lim n i = true ↔ ∀ j, i ≤ j → j < n → f j = true)
+  | 0, i, hr => by
+    unfold strideAll
+    rw [ite_of_not (by omega : ¬ i < n)]
+    exact ⟨fun _ j h1 h2 => by omega, fun _ => rfl⟩
+  | rem + 1, i, hr => by
+    unfold strideAll
+    split
+    · split
+      · rename_i h
+        rw [Bool.and_eq_true, decide_eq_true_eq] at h
+        obtain ⟨hl, h⟩ := h
+        rw [strideAll_iff n hq rem (i + 32) (by omega)]
+        constructor
+        · intro g j h1 h2
+          by_cases e : j < i + 32
+          · exact hq i hl h j h1 e
+          · exact g j (by omega) h2
+        · intro g j h1 h2; exact g j (by omega) h2
+      · split
+        · rename_i h
+          rw [runAll_iff] at h
+          rw [strideAll_iff n hq rem (i + 8) (by omega)]
+          constructor
+          · intro g j h1 h2
+            by_cases e : j < i + 8
+            · exact h j h1 e h2
+            · exact g j (by omega) h2
+          · intro g j h1 h2; exact g j (by omega) h2
+        · rename_i h
+          refine ⟨(fun g => by cases g), fun g => absurd ((runAll_iff f n 8 i).mpr fun j h1 _ h3 => g j h1 h3) h⟩
+    · exact ⟨fun _ j h1 h2 => by omega, fun _ => rfl⟩
+
+/-- The 32 bytes at `i` are zero. -/
+@[inline] private def zero32 (m : @& ByteArray) (i : Nat) : Bool :=
+  (FastByteSlab.baReadU64LE m i ||| FastByteSlab.baReadU64LE m (i + 8) ||| FastByteSlab.baReadU64LE m (i + 16) ||| FastByteSlab.baReadU64LE m (i + 24)) == 0
+
+private theorem word_get {m : ByteArray} {o j : Nat} (h : o + 8 ≤ m.size) (h1 : o ≤ j) (h2 : j < o + 8) : m.get! j = byteOf (FastByteSlab.baReadU64LE m o) (j - o) := by
+  rw [byteOf_baReadU64LE m o (j - o) h (by omega), show o + (j - o) = j by omega]
+
+private theorem zero32_get {m : ByteArray} {i : Nat} (hm : i + 32 ≤ m.size) (h : zero32 m i = true) {j : Nat} (h1 : i ≤ j) (h2 : j < i + 32) : m.get! j = 0 := by
+  simp only [zero32, beq_iff_eq, UInt64.or_eq_zero_iff] at h
+  obtain ⟨⟨⟨g0, g1⟩, g2⟩, g3⟩ := h
+  by_cases e0 : j < i + 8
+  · rw [word_get (o := i) (by omega) h1 e0, g0, byteOf_zero]
+  by_cases e1 : j < i + 16
+  · rw [word_get (o := i + 8) (by omega) (by omega) (by omega), g1, byteOf_zero]
+  by_cases e2 : j < i + 24
+  · rw [word_get (o := i + 16) (by omega) (by omega) (by omega), g2, byteOf_zero]
+  · rw [word_get (o := i + 24) (by omega) (by omega) (by omega), g3, byteOf_zero]
+
+/-- Where marks and bytes are the same: every marked byte has one source on both sides. -/
+@[inline] private def sameSrcAt (m : @& ByteArray) (a1 a2 : @& Array Nat) (i : Nat) : Bool :=
+  if m.get! i == 0 then true else let x := a1.getD i 0; if x == 0 then false else x == a2.getD i 0
+
+private def sameSrcs (m : @& ByteArray) (a1 a2 : @& Array Nat) (n : Nat) : Bool :=
+  strideAll (zero32 m ·) (sameSrcAt m a1 a2 ·) m.size n 0
+
+/-- One word of both sides: unmarked, and the same. -/
+@[inline] private def diffWord (m1 d1 m2 d2 : @& ByteArray) (i : Nat) : UInt64 :=
+  FastByteSlab.baReadU64LE m1 i ||| FastByteSlab.baReadU64LE m2 i ||| (FastByteSlab.baReadU64LE d1 i ^^^ FastByteSlab.baReadU64LE d2 i)
+
+private def sameStride (m1 : @& ByteArray) (a1 : @& Array Nat) (d1 : @& ByteArray)
+    (m2 : @& ByteArray) (a2 : @& Array Nat) (d2 : @& ByteArray) (n : Nat) : Bool :=
+  strideAll (fun i => (diffWord m1 d1 m2 d2 i ||| diffWord m1 d1 m2 d2 (i + 8) ||| diffWord m1 d1 m2 d2 (i + 16) ||| diffWord m1 d1 m2 d2 (i + 24)) == 0)
+    (sameByteAt m1 a1 d1 m2 a2 d2 ·) (min (min m1.size m2.size) (min d1.size d2.size)) n 0
+
+/-- Untouched regions share their marks and bytes with the template, so both comparisons are one of pointers there, and otherwise one `memcmp`. -/
 def sameBytesFast (m1 : ByteArray) (a1 : Array Nat) (r1 : MemRegion)
     (m2 : ByteArray) (a2 : Array Nat) (r2 : MemRegion) : Bool :=
   decide (r1.vaddr = r2.vaddr) && decide (r1.writable = r2.writable) &&
   decide (r1.data.size = r2.data.size) &&
-    sameBytesLoop m1 a1 r1.data m2 a2 r2.data r1.data.size 0
+    if m1 = m2 ∧ r1.data = r2.data then sameSrcs m1 a1 a2 r1.data.size
+    else sameStride m1 a1 r1.data m2 a2 r2.data r1.data.size
 
 private theorem allBelow_iff_forall (f : Nat → Bool) :
     ∀ n, allBelow f n = true ↔ ∀ i, i < n → f i = true
@@ -373,81 +460,61 @@ private theorem allBelow_iff_forall (f : Nat → Bool) :
       rw [if_pos hn]
       exact (allBelow_iff_forall f n).mpr fun i hi => h i (Nat.lt_succ_of_lt hi)
 
-private theorem sameBytesLoop_iff (m1 : ByteArray) (a1 : Array Nat) (d1 : ByteArray)
-    (m2 : ByteArray) (a2 : Array Nat) (d2 : ByteArray) (n : Nat) :
-    ∀ (rem i : Nat), n - i ≤ rem →
-      (sameBytesLoop m1 a1 d1 m2 a2 d2 n i = true ↔
-        ∀ j, i ≤ j → j < n → sameByteAt m1 a1 d1 m2 a2 d2 j = true)
-  | 0, i, hrem => by
-    have hge : ¬ i < n := by omega
-    rw [sameBytesLoop, dif_neg hge]
-    exact ⟨fun _ _ h1 h2 => by omega, fun _ => rfl⟩
-  | rem + 1, i, hrem => by
-    by_cases hlt : i < n
-    · rw [sameBytesLoop, dif_pos hlt]
-      split
-      · rename_i h8
-        simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h8
-        obtain ⟨⟨⟨⟨⟨⟨⟨hn8, hm1⟩, hm2⟩, hd1⟩, hd2⟩, hzm1⟩, hzm2⟩, heqd⟩ := h8
-        have ih := sameBytesLoop_iff m1 a1 d1 m2 a2 d2 n rem (i + 8) (by omega)
-        have hchunk : ∀ j, i ≤ j → j < i + 8 → sameByteAt m1 a1 d1 m2 a2 d2 j = true := by
-          intro j hj1 hj2
-          have hk : j - i < 8 := by omega
-          have hjEq : i + (j - i) = j := by omega
-          have hm1j : m1.get! j = 0 := by
-            rw [← hjEq, ← byteOf_baReadU64LE m1 i (j - i) hm1 hk, hzm1, byteOf_zero]
-          have hm2j : m2.get! j = 0 := by
-            rw [← hjEq, ← byteOf_baReadU64LE m2 i (j - i) hm2 hk, hzm2, byteOf_zero]
-          have hdj : d1.get! j = d2.get! j := by
-            rw [← hjEq, ← byteOf_baReadU64LE d1 i (j - i) hd1 hk,
-                ← byteOf_baReadU64LE d2 i (j - i) hd2 hk, heqd]
-          unfold sameByteAt
-          simp [hm1j, hm2j, hdj]
-        rw [ih]
-        constructor
-        · intro htail j hj1 hj2
-          by_cases h8j : j < i + 8
-          · exact hchunk j hj1 h8j
-          · exact htail j (by omega) hj2
-        · intro hall j hj1 hj2
-          exact hall j (by omega) hj2
-      · split
-        · rename_i h1
-          have ih := sameBytesLoop_iff m1 a1 d1 m2 a2 d2 n rem (i + 1) (by omega)
-          rw [ih]
-          constructor
-          · intro htail j hj1 hj2
-            by_cases heq : j = i
-            · subst heq; exact h1
-            · exact htail j (by omega) hj2
-          · intro hall j hj1 hj2
-            exact hall j (by omega) hj2
-        · rename_i h1
-          have hf : sameByteAt m1 a1 d1 m2 a2 d2 i = false := by
-            cases hc : sameByteAt m1 a1 d1 m2 a2 d2 i
-            · rfl
-            · exact absurd hc h1
-          constructor
-          · intro h; cases h
-          · intro hall
-            have := hall i (Nat.le_refl _) hlt
-            rw [hf] at this; cases this
-    · rw [sameBytesLoop, dif_neg hlt]
-      exact ⟨fun _ _ h1 h2 => by omega, fun _ => rfl⟩
+private theorem diffWord_zero {m1 d1 m2 d2 : ByteArray} {o j : Nat} (h : diffWord m1 d1 m2 d2 o = 0) (hm1 : o + 8 ≤ m1.size) (hd1 : o + 8 ≤ d1.size) (hm2 : o + 8 ≤ m2.size)
+    (hd2 : o + 8 ≤ d2.size) (a1 a2 : Array Nat) (h1 : o ≤ j) (h2 : j < o + 8) : sameByteAt m1 a1 d1 m2 a2 d2 j = true := by
+  simp only [diffWord, UInt64.or_eq_zero_iff, UInt64.xor_eq_zero_iff] at h
+  obtain ⟨⟨g1, g2⟩, g3⟩ := h
+  have e1 : m1.get! j = 0 := by rw [word_get hm1 h1 h2, g1, byteOf_zero]
+  have e2 : m2.get! j = 0 := by rw [word_get hm2 h1 h2, g2, byteOf_zero]
+  have e3 : d1.get! j = d2.get! j := by rw [word_get hd1 h1 h2, word_get hd2 h1 h2, g3]
+  unfold sameByteAt
+  simp [e1, e2, e3]
+
+private theorem sameStride_iff (m1 : ByteArray) (a1 : Array Nat) (d1 : ByteArray) (m2 : ByteArray) (a2 : Array Nat) (d2 : ByteArray) (n : Nat) :
+    sameStride m1 a1 d1 m2 a2 d2 n = true ↔ ∀ j, j < n → sameByteAt m1 a1 d1 m2 a2 d2 j = true := by
+  unfold sameStride
+  rw [strideAll_iff n _ n 0 (by omega)]
+  · exact ⟨fun h j hj => h j (Nat.zero_le _) hj, fun h j _ hj => h j hj⟩
+  · intro i hl h j h1 h2
+    simp only [beq_iff_eq, UInt64.or_eq_zero_iff] at h
+    obtain ⟨⟨⟨g0, g1⟩, g2⟩, g3⟩ := h
+    by_cases e0 : j < i + 8
+    · exact diffWord_zero g0 (by omega) (by omega) (by omega) (by omega) a1 a2 h1 e0
+    by_cases e1 : j < i + 16
+    · exact diffWord_zero g1 (by omega) (by omega) (by omega) (by omega) a1 a2 (by omega) (by omega)
+    by_cases e2 : j < i + 24
+    · exact diffWord_zero g2 (by omega) (by omega) (by omega) (by omega) a1 a2 (by omega) (by omega)
+    · exact diffWord_zero g3 (by omega) (by omega) (by omega) (by omega) a1 a2 (by omega) (by omega)
+
+private theorem sameSrcAt_eq (m : ByteArray) (a1 a2 : Array Nat) (d : ByteArray) (i : Nat) : sameSrcAt m a1 a2 i = sameByteAt m a1 d m a2 d i := by
+  unfold sameSrcAt sameByteAt
+  by_cases h : m.get! i = 0
+  · simp [h]
+  · have h' : (m.get! i == 0) = false := by simpa using h
+    have h'' : (m.get! i != 0) = true := by simpa using h
+    simp only [h', h'', Bool.false_eq_true, ite_false, ite_true, Bool.not_true, Bool.and_self]
+    show _ = (!(a1.getD i 0 == 0) && _)
+    cases a1.getD i 0 == 0 <;> rfl
+
+private theorem sameSrcs_iff (m : ByteArray) (a1 a2 : Array Nat) (d : ByteArray) (n : Nat) : sameSrcs m a1 a2 n = true ↔ ∀ j, j < n → sameByteAt m a1 d m a2 d j = true := by
+  unfold sameSrcs
+  rw [strideAll_iff n _ n 0 (by omega)]
+  · simp only [sameSrcAt_eq m a1 a2 d]
+    exact ⟨fun h j hj => h j (Nat.zero_le _) hj, fun h j _ hj => h j hj⟩
+  · intro i hl h j h1 h2
+    simp [sameSrcAt, zero32_get hl h h1 h2]
 
 @[csimp] theorem sameBytes_eq_fast : @sameBytes = @sameBytesFast := by
   funext m1 a1 r1 m2 a2 r2
   unfold sameBytes sameBytesFast
   congr 1
   apply Bool.eq_iff_iff.mpr
-  rw [allBelow_iff_forall, sameBytesLoop_iff m1 a1 r1.data m2 a2 r2.data r1.data.size r1.data.size 0 (by omega)]
-  constructor
-  · intro h j _ hj
-    rw [sameByteAt_eq]
-    exact h j hj
-  · intro h j hj
-    rw [← sameByteAt_eq]
-    exact h j (Nat.zero_le _) hj
+  rw [allBelow_iff_forall]
+  simp only [← sameByteAt_eq]
+  split
+  · rename_i h
+    rw [sameSrcs_iff m1 a1 a2 r1.data, ← h.1, ← h.2]
+  · rw [sameStride_iff]
 
 def sameFrame (a b : Trail) (k : Nat) : Bool :=
   let f := a.t.frames[k]!; let g := b.t.frames[k]!
@@ -562,8 +629,44 @@ private def initMarkedSrcLoop (mk : @& ByteArray) (base sz i : Nat) (acc : Array
   else acc
 termination_by sz - i
 
-private def initMarkedSrcFast (mk : @& ByteArray) (base sz : Nat) : Array Nat :=
-  initMarkedSrcLoop mk base sz 0 (Array.emptyWithCapacity sz)
+/-- `initMarkedSrcLoop`, 32 unmarked bytes at a time. -/
+private def markedSrcGo (mk : @& ByteArray) (base sz lim i : Nat) (acc : Array Nat) : Array Nat :=
+  if i < sz then
+    if decide (i + 32 ≤ lim) && zero32 mk i then markedSrcGo mk base sz lim (i + 32) (pushZeros 32 acc)
+    else markedSrcGo mk base sz lim (i + 1) (acc.push (if mk.get! i == 0 then 0 else base + i))
+  else acc
+termination_by sz - i
+
+private theorem initMarkedSrcLoop_zeros (mk : ByteArray) (base sz : Nat) : ∀ (k i : Nat) (acc : Array Nat), i + k ≤ sz → (∀ j, i ≤ j → j < i + k → mk.get! j = 0) →
+    initMarkedSrcLoop mk base sz i acc = initMarkedSrcLoop mk base sz (i + k) (pushZeros k acc)
+  | 0, _, _, _, _ => rfl
+  | k + 1, i, acc, h, hz => by
+    rw [initMarkedSrcLoop, dif_pos (by omega : i < sz)]
+    simp only [hz i (Nat.le_refl _) (by omega), beq_self_eq_true, ↓reduceIte]
+    rw [initMarkedSrcLoop_zeros mk base sz k (i + 1) (acc.push 0) (by omega) fun j h1 h2 => hz j (by omega) (by omega), show i + 1 + k = i + (k + 1) by omega]
+    rfl
+
+private theorem markedSrcGo_eq (mk : ByteArray) (base sz lim : Nat) (h1 : lim ≤ sz) (h2 : lim ≤ mk.size) : ∀ (rem i : Nat) (acc : Array Nat), sz - i ≤ rem →
+    markedSrcGo mk base sz lim i acc = initMarkedSrcLoop mk base sz i acc
+  | 0, i, acc, hr => by rw [markedSrcGo, ite_of_not (by omega : ¬ i < sz), initMarkedSrcLoop, dif_neg (by omega : ¬ i < sz)]
+  | rem + 1, i, acc, hr => by
+    rw [markedSrcGo]
+    split
+    · rename_i hi
+      split
+      · rename_i h
+        rw [Bool.and_eq_true, decide_eq_true_eq] at h
+        obtain ⟨hl, h⟩ := h
+        rw [markedSrcGo_eq mk base sz lim h1 h2 rem (i + 32) _ (by omega)]
+        exact (initMarkedSrcLoop_zeros mk base sz 32 i acc (by omega) fun j k1 k2 => zero32_get (by omega) h k1 k2).symm
+      · rw [markedSrcGo_eq mk base sz lim h1 h2 rem (i + 1) _ (by omega)]
+        conv => rhs; rw [initMarkedSrcLoop, dif_pos hi]
+    · rename_i hi
+      rw [initMarkedSrcLoop, dif_neg hi]
+
+/-- `base + i` for every marked byte `i`, and 0 for the others. -/
+def initMarkedSrcFast (mk : @& ByteArray) (base sz : Nat) : Array Nat :=
+  markedSrcGo mk base sz (Nat.min sz mk.size) 0 (Array.emptyWithCapacity sz)
 
 private def initExtSrcLoop (m : @& GuestMem) (extMks : @& Array ByteArray) (idx base : Nat)
     (acc : Array (Array Nat)) : Array (Array Nat) :=
@@ -624,11 +727,12 @@ private theorem initMarkedSrcLoop_eq (mk : ByteArray) (base sz : Nat) :
         rw [Array.getElem_map, Array.getElem_range]
         exact hinv k (by omega)
 
-private theorem initMarkedSrcFast_eq (mk : ByteArray) (base sz : Nat) :
+theorem initMarkedSrcFast_eq (mk : ByteArray) (base sz : Nat) :
     initMarkedSrcFast mk base sz =
       (Array.range sz).map (fun k => if mk.get! k = 0 then 0 else base + k) :=
-  initMarkedSrcLoop_eq mk base sz sz 0 (Array.emptyWithCapacity sz) (by omega) (Nat.zero_le _)
-    rfl (fun _ hk => absurd hk (Nat.not_lt_zero _))
+  (markedSrcGo_eq mk base sz _ (Nat.min_le_left _ _) (Nat.min_le_right _ _) sz 0 _ (by omega)).trans <|
+    initMarkedSrcLoop_eq mk base sz sz 0 (Array.emptyWithCapacity sz) (by omega) (Nat.zero_le _)
+      rfl (fun _ hk => absurd hk (Nat.not_lt_zero _))
 
 private theorem initExtSrcLoop_eq (m : GuestMem) (extMks : Array ByteArray) :
     ∀ (rem idx base : Nat) (acc : Array (Array Nat))

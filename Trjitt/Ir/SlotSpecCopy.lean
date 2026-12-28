@@ -316,12 +316,40 @@ theorem padZeros_getD (a : Array Nat) (sz j : Nat) : (padZeros a sz).getD j 0 = 
       symm; rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]; rfl
   · rfl
 
+/-- `n` zeros behind the array, in place. -/
+def pushZeros : Nat → Array Nat → Array Nat
+  | 0, a => a
+  | n + 1, a => pushZeros n (a.push 0)
+
+def pushZerosFast (n : Nat) (a : Array Nat) : Array Nat :=
+  if n < 8 then pushZeros n a else pushZerosFast (n - 8) ((((((((a.push 0).push 0).push 0).push 0).push 0).push 0).push 0).push 0)
+termination_by n
+
+@[csimp] theorem pushZeros_eq_fast : @pushZeros = @pushZerosFast := by
+  funext n a
+  induction n using Nat.strongRecOn generalizing a with
+  | _ n ih =>
+    unfold pushZerosFast
+    split
+    · rfl
+    · rename_i h
+      rw [← ih (n - 8) (by omega)]
+      conv => lhs; rw [show n = n - 8 + 8 by omega]
+      rfl
+
+theorem pushZeros_eq : ∀ (n : Nat) (a : Array Nat), pushZeros n a = a ++ Array.replicate n 0
+  | 0, a => by simp [pushZeros]
+  | n + 1, a => by
+    rw [pushZeros, pushZeros_eq n]
+    apply Array.ext'
+    simp [List.replicate_succ]
+
 /-- Single-allocation fast implementation of `padZeros`: avoids allocating `Array.range sz` + `.map`
     on 256 KiB stack / 64 KiB heap buffers. -/
 def padZerosFast (a : Array Nat) (sz : Nat) : Array Nat :=
   if a.size < sz then
     if a.size == 0 then Array.replicate sz 0
-    else a ++ Array.replicate (sz - a.size) 0
+    else pushZeros (sz - a.size) a
   else a
 
 @[csimp] theorem padZeros_eq_fast : @padZeros = @padZerosFast := by
@@ -338,7 +366,8 @@ def padZerosFast (a : Array Nat) (sz : Nat) : Array Nat :=
         rw [Array.getElem_map, Array.getElem_range, Array.getElem_replicate,
             Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]
         rfl
-    · apply Array.ext
+    · rw [pushZeros_eq]
+      apply Array.ext
       · simp only [Array.size_map, Array.size_range, Array.size_append, Array.size_replicate]
         omega
       · intro i h1 h2
@@ -782,3 +811,4 @@ theorem Copy.step {M : SysModel} {P : PackedIrProg} {sys : SyscallHandler} {op :
 #trjitt_verify_axioms Copy.step
 
 end Trjitt.Ir.SlotSpec
+#trjitt_verify_axioms Trjitt.Ir.SlotSpec.pushZeros_eq_fast

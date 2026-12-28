@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindGraph
+import Trjitt.Decompile.KindShare
 
 /-!
 # The check of a merged graph
@@ -76,6 +77,44 @@ def findBnd (i : Nat) (c : UInt64) : List Bnd → Option (Nat × Nat)
     | .v j c' => if i = j then shiftBnd b.lo.toNat b.hi.toNat (c - c') else findBnd i c l
     | .k _ => findBnd i c l
 
+/-- `shiftBnd` for bounds that are words: two additions and their carries. -/
+def shiftBndU (lo hi d : UInt64) : Option (Nat × Nat) :=
+  if lo ≤ hi then
+    if d ≤ hi + d then some ((lo + d).toNat, (hi + d).toNat)
+    else if lo + d < d then some ((lo + d).toNat, (hi + d).toNat) else none
+  else shiftBnd lo.toNat hi.toNat d
+
+theorem shiftBndU_eq (lo hi d : UInt64) : shiftBndU lo hi d = shiftBnd lo.toNat hi.toNat d := by
+  unfold shiftBndU
+  split
+  · rename_i h
+    rw [UInt64.le_iff_toNat_le] at h
+    have h1 := lo.toNat_lt; have h2 := hi.toNat_lt; have h3 := d.toNat_lt
+    simp only [UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, UInt64.toNat_add]
+    unfold shiftBnd
+    by_cases c1 : hi.toNat + d.toNat < 2 ^ 64
+    · rw [Nat.mod_eq_of_lt c1, Nat.mod_eq_of_lt (by omega : lo.toNat + d.toNat < 2 ^ 64), ite_eq_left (by omega), ite_eq_left c1]
+    · have e1 : (hi.toNat + d.toNat) % 2 ^ 64 = hi.toNat + d.toNat - 2 ^ 64 := by omega
+      rw [e1, ite_eq_right (by omega), ite_eq_right c1]
+      by_cases c2 : 2 ^ 64 ≤ lo.toNat + d.toNat
+      · have e2 : (lo.toNat + d.toNat) % 2 ^ 64 = lo.toNat + d.toNat - 2 ^ 64 := by omega
+        rw [e2, ite_eq_left (by omega), ite_eq_left c2]
+      · rw [Nat.mod_eq_of_lt (by omega : lo.toNat + d.toNat < 2 ^ 64), ite_eq_right (by omega), ite_eq_right c2]
+  · rfl
+
+def findBndFast (i : Nat) (c : UInt64) : List Bnd → Option (Nat × Nat)
+  | [] => none
+  | b :: l =>
+    match b.a with
+    | .v j c' => if i = j then shiftBndU b.lo b.hi (c - c') else findBndFast i c l
+    | .k _ => findBndFast i c l
+
+@[csimp] theorem findBnd_eq_fast : @findBnd = @findBndFast := by
+  funext i c l
+  induction l with
+  | nil => rfl
+  | cons b l ih => unfold findBnd findBndFast; rw [ih]; simp only [shiftBndU_eq]
+
 /-- The least and greatest value of `a`. -/
 def KSt.span (σ : KSt) : Vl → Option (Nat × Nat)
   | .k c => some (c.toNat, c.toNat)
@@ -97,15 +136,263 @@ def KSt.fresh (σ : KSt) (a : Vl) (la : Nat) : Bool :=
     | some (l, h) => σ.stale.all fun s => decide (h + la ≤ s.1 ∨ s.2 ≤ l)
     | none => false
 
+/-- No range has a byte in `[l, h)`. -/
+def freeOf (l h : Nat) : List (Nat × Nat) → Bool
+  | [] => true
+  | s :: z => if s.2 ≤ l then freeOf l h z else if h ≤ s.1 then freeOf l h z else false
+
+theorem freeOf_eq (l h : Nat) : ∀ z : List (Nat × Nat), freeOf l h z = z.all fun s => decide (h ≤ s.1 ∨ s.2 ≤ l)
+  | [] => rfl
+  | s :: z => by
+    unfold freeOf
+    rw [List.all_cons, freeOf_eq l h z]
+    by_cases h1 : s.2 ≤ l <;> by_cases h2 : h ≤ s.1 <;> simp [h1, h2]
+
+def KSt.freshFast (σ : KSt) (a : Vl) (la : Nat) : Bool :=
+  if σ.stale.isEmpty then true else match σ.span a with
+    | some (l, h) => freeOf l (h + la) σ.stale
+    | none => false
+
+@[csimp] theorem KSt.fresh_eq_fast : @KSt.fresh = @KSt.freshFast := by
+  funext σ a la
+  unfold KSt.fresh KSt.freshFast
+  cases σ.stale.isEmpty with
+  | true => rfl
+  | false =>
+    simp only [Bool.false_or, Bool.false_eq_true, ite_false]
+    split <;> rename_i h <;> simp only [h, freeOf_eq]
+
+/-! ### One access against all known words
+
+The place of the one is looked up once; that of a word is two additions (`farVar`), and nothing is allocated. -/
+
+/-- `la` bytes from somewhere in `[l, h]`, and `lb` bytes from somewhere in `[l', h']`, never touch. -/
+@[inline] def gapU (l h l' h' la lb : UInt64) : Bool :=
+  if la ≤ l' && h ≤ l' - la then true else lb ≤ l && h' ≤ l - lb
+
+theorem gapU_eq (l h l' h' la lb : UInt64) : gapU l h l' h' la lb = decide (h.toNat + la.toNat ≤ l'.toNat ∨ h'.toNat + lb.toNat ≤ l.toNat) := by
+  have key : ∀ x y z : UInt64, (decide (x ≤ y) && decide (z ≤ y - x)) = decide (z.toNat + x.toNat ≤ y.toNat) := by
+    intro x y z
+    rw [← Bool.decide_and, decide_eq_decide]
+    constructor
+    · rintro ⟨h1, h2⟩
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ h1] at h2
+      rw [UInt64.le_iff_toNat_le] at h1
+      omega
+    · intro h
+      have h1 : x ≤ y := by rw [UInt64.le_iff_toNat_le]; omega
+      refine ⟨h1, ?_⟩
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ h1]; omega
+  unfold gapU
+  rw [key, key]
+  by_cases h1 : h.toNat + la.toNat ≤ l'.toNat <;> simp [h1]
+
+/-- The bound that `findBnd` uses. -/
+def bndOf (i : Nat) : List Bnd → Option Bnd
+  | [] => none
+  | b :: l => match b.a with
+    | .v j _ => if i = j then some b else bndOf i l
+    | .k _ => bndOf i l
+
+theorem findBnd_of (i : Nat) (c : UInt64) : ∀ l : List Bnd, findBnd i c l = (bndOf i l).bind fun b => match b.a with
+    | .v _ c' => shiftBnd b.lo.toNat b.hi.toNat (c - c')
+    | .k _ => none
+  | [] => rfl
+  | b :: l => by
+    unfold findBnd bndOf
+    split
+    · rename_i h
+      split
+      · simp only [Option.bind_some, h]
+      · exact findBnd_of i c l
+    · exact findBnd_of i c l
+
+/-- `KSt.apart` for a variable with the bound `b` and `c`, against `lb` bytes in `[l', h']`. `same`: that has the variable too. -/
+def farBnd (b : Option Bnd) (c la : UInt64) (same : Bool) (l' h' lb : UInt64) : Bool :=
+  match b with
+  | none => false
+  | some b => match b.a with
+    | .k _ => false
+    | .v _ c' =>
+      if b.lo ≤ b.hi then
+        if c - c' ≤ b.hi + (c - c') || b.lo + (c - c') < c - c' then
+          if gapU (b.lo + (c - c')) (b.hi + (c - c')) l' h' la lb then true else
+          if same then gapU (b.lo + (c - c')) (b.lo + (c - c')) l' l' la lb else false
+        else false
+      else match shiftBnd b.lo.toNat b.hi.toNat (c - c') with
+        | some (l, h) => decide (h + la.toNat ≤ l'.toNat ∨ h'.toNat + lb.toNat ≤ l) || (same && decide (l + la.toNat ≤ l'.toNat ∨ l'.toNat + lb.toNat ≤ l))
+        | none => false
+
+theorem or_and_ite (p q r : Bool) : (if p = true then true else if q = true then r else false) = (p || (q && r)) := by cases p <;> cases q <;> rfl
+
+theorem farBnd_eq (i : Nat) (c la : UInt64) (same : Bool) (l' h' lb : UInt64) (t : List Bnd) : farBnd (bndOf i t) c la same l' h' lb = match findBnd i c t with
+    | some (l, h) => decide (h + la.toNat ≤ l'.toNat ∨ h'.toNat + lb.toNat ≤ l) || (same && decide (l + la.toNat ≤ l'.toNat ∨ l'.toNat + lb.toNat ≤ l))
+    | none => false := by
+  rw [findBnd_of]
+  unfold farBnd
+  cases bndOf i t with
+  | none => rfl
+  | some b =>
+    simp only [Option.bind_some]
+    cases b.a with
+    | k => rfl
+    | v j c' =>
+      simp only [← shiftBndU_eq]
+      unfold shiftBndU
+      split
+      · by_cases h1 : c - c' ≤ b.hi + (c - c')
+        · simp only [h1, decide_true, Bool.true_or, ite_true, or_and_ite, gapU_eq]
+        · simp only [h1, decide_false, Bool.false_or, ite_false, decide_eq_true_eq]
+          split
+          · simp only [or_and_ite, gapU_eq]
+          · rfl
+      · rfl
+
+/-- It is variable `i` and a constant. -/
+@[inline] def Vl.has (x : Vl) (i : Nat) : Bool := match x with
+  | .v j _ => i == j
+  | .k _ => false
+
+def farU (bnds : List Bnd) (a : Vl) (la : UInt64) (b : Vl) (l' h' lb : UInt64) : Bool :=
+  match a with
+  | .k c => gapU c c l' h' la lb
+  | .v i c => farBnd (bndOf i bnds) c la (b.has i) l' h' lb
+
+theorem farU_eq {σ : KSt} {b : Vl} {l' h' : UInt64} (hb : σ.span b = some (l'.toNat, h'.toNat)) (a : Vl) (la lb : UInt64) :
+    farU σ.bnds a la b l' h' lb = σ.apart a la.toNat b lb.toNat := by
+  unfold farU KSt.apart
+  rw [hb]
+  cases a with
+  | k c => simp [gapU_eq, KSt.span]
+  | v i c =>
+    simp only [farBnd_eq, KSt.span]
+    split
+    · rename_i h; rw [h]; cases b with
+      | k => simp [Vl.has]
+      | v j d => by_cases e : i = j <;> simp [Vl.has, e]
+    · rename_i h; rw [h]
+
+/-- `lastChanged` for the cells that `lb` bytes at `a` touch. `v`: a variable, and `b` its bound: known words lie behind few pointers, and one after the other. -/
+def lastTouched (bnds : List Bnd) (a : Vl) (l' h' lb : UInt64) : List Cell → (i n v : Nat) → Option Bnd → Nat
+  | [], _, n, _, _ => n
+  | c :: l, i, n, v, b => match c.a with
+    | .k d => lastTouched bnds a l' h' lb l (i + 1) (if gapU d d l' h' c.w.bytes lb then n else i + 1) v b
+    | .v w d =>
+      if w = v then lastTouched bnds a l' h' lb l (i + 1) (if farBnd b d c.w.bytes (a.has w) l' h' lb then n else i + 1) v b
+      else let b := bndOf w bnds; lastTouched bnds a l' h' lb l (i + 1) (if farBnd b d c.w.bytes (a.has w) l' h' lb then n else i + 1) w b
+
+theorem lastTouched_eq (bnds : List Bnd) (a : Vl) (l' h' lb : UInt64) : ∀ (l : List Cell) (i n v : Nat) (b : Option Bnd), b = bndOf v bnds →
+    lastTouched bnds a l' h' lb l i n v b = lastChanged (fun c => farU bnds c.a c.w.bytes a l' h' lb) l i n
+  | [], _, _, _, _, _ => rfl
+  | c :: l, i, n, v, b, hb => by
+    unfold lastTouched lastChanged
+    split
+    · rename_i d h
+      rw [lastTouched_eq bnds a l' h' lb l _ _ _ _ hb]
+      simp only [farU, h]
+    · rename_i w d h
+      split
+      · rename_i e
+        rw [lastTouched_eq bnds a l' h' lb l _ _ _ _ hb, hb, ← e]
+        simp only [farU, h]
+      · dsimp only
+        rw [lastTouched_eq bnds a l' h' lb l _ _ _ _ rfl]
+        simp only [farU, h]
+
+/-- The cells that `lb` bytes at `a` do not touch. -/
+def clearCells (bnds : List Bnd) (a : Vl) (l' h' lb : UInt64) (cells : List Cell) : List Cell :=
+  let far := fun c : Cell => farU bnds c.a c.w.bytes a l' h' lb
+  match lastTouched bnds a l' h' lb cells 0 0 0 (bndOf 0 bnds) with
+  | 0 => cells
+  | n => remake far (fun c => if far c then [c] else []) n cells []
+
+theorem clearCells_filter (bnds : List Bnd) (a : Vl) (l' h' lb : UInt64) (cells : List Cell) :
+    clearCells bnds a l' h' lb cells = filterShare (fun c => farU bnds c.a c.w.bytes a l' h' lb) cells := by
+  unfold clearCells filterShare flatMapShare
+  rw [lastTouched_eq bnds a l' h' lb cells 0 0 0 _ rfl]
+  cases lastChanged (fun c => farU bnds c.a c.w.bytes a l' h' lb) cells 0 0 <;> rfl
+
+theorem clearCells_eq {σ : KSt} {a : Vl} {l h : Nat} (hs : σ.span a = some (l, h)) (hl : l < 2 ^ 64) (hh : h < 2 ^ 64) (lb : UInt64) (cells : List Cell) :
+    clearCells σ.bnds a (.ofNat l) (.ofNat h) lb cells = cells.filter fun c => σ.apart c.a c.w.bytes.toNat a lb.toNat := by
+  rw [clearCells_filter, filterShare_eq]
+  congr 1
+  funext c
+  exact farU_eq (by rw [hs, UInt64.toNat_ofNat_of_lt' hl, UInt64.toNat_ofNat_of_lt' hh]) _ _ _
+
+theorem apart_none {σ : KSt} {a : Vl} (hs : σ.span a = none) (x : Vl) (la lb : Nat) : σ.apart x la a lb = false := by
+  unfold KSt.apart; rw [hs]; cases σ.span x <;> rfl
+
 def KSt.find (σ : KSt) (a : Vl) (w : MemWidth) : Option Vl :=
   (σ.cells.find? fun c => decide (c.a = a ∧ c.w = w)).map (·.x)
+
+def findK (d : UInt64) (w : MemWidth) : List Cell → Option Vl
+  | [] => none
+  | c :: l => match c.a with
+    | .k e => if e = d then if c.w = w then some c.x else findK d w l else findK d w l
+    | .v .. => findK d w l
+
+def findV (i : Nat) (d : UInt64) (w : MemWidth) : List Cell → Option Vl
+  | [] => none
+  | c :: l => match c.a with
+    | .v j e => if e = d then if j = i then if c.w = w then some c.x else findV i d w l else findV i d w l else findV i d w l
+    | .k _ => findV i d w l
+
+def KSt.findFast (σ : KSt) (a : Vl) (w : MemWidth) : Option Vl :=
+  match a with
+  | .k d => findK d w σ.cells
+  | .v i d => findV i d w σ.cells
+
+@[csimp] theorem KSt.find_eq_fast : @KSt.find = @KSt.findFast := by
+  funext σ a w
+  unfold KSt.find KSt.findFast
+  cases a with
+  | k d =>
+    dsimp only
+    induction σ.cells with
+    | nil => rfl
+    | cons c l ih =>
+      unfold findK
+      rw [← ih, List.find?_cons]
+      obtain ⟨a, w', x⟩ := c
+      cases a <;> by_cases h1 : w' = w <;> simp [h1]
+      rename_i e; by_cases h2 : e = d <;> simp [h2]
+  | v i d =>
+    dsimp only
+    induction σ.cells with
+    | nil => rfl
+    | cons c l ih =>
+      unfold findV
+      rw [← ih, List.find?_cons]
+      obtain ⟨a, w', x⟩ := c
+      cases a <;> by_cases h1 : w' = w <;> simp [h1]
+      rename_i j e; by_cases h2 : e = d <;> by_cases h3 : j = i <;> simp [h2, h3]
 
 /-- Forget what a store may change. -/
 def KSt.kill (σ : KSt) (a : Vl) (w : MemWidth) : KSt :=
   { σ with cells := σ.cells.filter fun c => σ.apart c.a c.w.bytes.toNat a w.bytes.toNat }
 
+def KSt.killFast (σ : KSt) (a : Vl) (w : MemWidth) : KSt :=
+  match σ.span a with
+  | none => { σ with cells := [] }
+  | some (l, h) => if l < 2 ^ 64 ∧ h < 2 ^ 64 then { σ with cells := clearCells σ.bnds a (.ofNat l) (.ofNat h) w.bytes σ.cells } else σ.kill a w
+
+@[csimp] theorem KSt.kill_eq_fast : @KSt.kill = @KSt.killFast := by
+  funext σ a w
+  unfold KSt.killFast
+  split
+  · rename_i hs; unfold KSt.kill; simp [apart_none hs]
+  · rename_i l h hs
+    split
+    · rename_i hb; rw [clearCells_eq hs hb.1 hb.2]; rfl
+    · rfl
+
 /-- The bounds of all variables but `i`. -/
 def dropBnd (i : Nat) (l : List Bnd) : List Bnd := l.filter fun b => match b.a with | .v j _ => j != i | .k _ => false
+
+def dropBndFast (i : Nat) (l : List Bnd) : List Bnd := filterShare (fun b => match b.a with | .v j _ => j != i | .k _ => false) l
+
+@[csimp] theorem dropBnd_eq_fast : @dropBnd = @dropBndFast := by
+  funext i l; exact (filterShare_eq _ l).symm
 
 /-- `lo ≤ a ≤ hi` is known, and what was. A variable has one bound: the new one takes the old one's place, and nothing changes where it says nothing new. -/
 def KSt.bound (σ : KSt) (a : Vl) (lo hi : UInt64) : KSt :=
@@ -353,6 +640,66 @@ def KSt.around (σ : KSt) (a : Vl) (w : MemWidth) : Option (Vl × Nat × Nat) :=
     | some d => if d.toNat + w.bytes.toNat ≤ c.w.bytes.toNat then some (c.x, c.w.bytes.toNat, d.toNat) else none
     | none => none
 
+/-- `d + w ≤ n`, for widths. -/
+theorem within_iff (d : UInt64) (w n : MemWidth) : (w.bytes ≤ n.bytes ∧ d ≤ n.bytes - w.bytes) ↔ d.toNat + w.bytes.toNat ≤ n.bytes.toNat := by
+  constructor
+  · rintro ⟨h1, h2⟩
+    rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ h1] at h2
+    rw [UInt64.le_iff_toNat_le] at h1
+    omega
+  · intro h
+    have h1 : w.bytes ≤ n.bytes := by rw [UInt64.le_iff_toNat_le]; omega
+    refine ⟨h1, ?_⟩
+    rw [UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ h1]; omega
+
+def aroundK (a : UInt64) (w : UInt64) : List Cell → Option (Vl × Nat × Nat)
+  | [] => none
+  | c :: l => match c.a with
+    | .k b => if w ≤ c.w.bytes then if a - b ≤ c.w.bytes - w then some (c.x, c.w.bytes.toNat, (a - b).toNat) else aroundK a w l else aroundK a w l
+    | .v .. => aroundK a w l
+
+def aroundV (i : Nat) (a : UInt64) (w : UInt64) : List Cell → Option (Vl × Nat × Nat)
+  | [] => none
+  | c :: l => match c.a with
+    | .v j b => if w ≤ c.w.bytes then if a - b ≤ c.w.bytes - w then if i = j then some (c.x, c.w.bytes.toNat, (a - b).toNat) else aroundV i a w l else aroundV i a w l else aroundV i a w l
+    | .k _ => aroundV i a w l
+
+def KSt.aroundFast (σ : KSt) (a : Vl) (w : MemWidth) : Option (Vl × Nat × Nat) :=
+  match a with
+  | .k a => aroundK a w.bytes σ.cells
+  | .v i a => aroundV i a w.bytes σ.cells
+
+@[csimp] theorem KSt.around_eq_fast : @KSt.around = @KSt.aroundFast := by
+  funext σ a w
+  unfold KSt.around KSt.aroundFast
+  cases a with
+  | k a =>
+    dsimp only
+    induction σ.cells with
+    | nil => rfl
+    | cons c l ih =>
+      unfold aroundK
+      rw [← ih, List.findSome?_cons]
+      obtain ⟨b, w', x⟩ := c
+      cases b with
+      | v => rfl
+      | k b =>
+        simp only [Vl.behind, ← within_iff]
+        by_cases h1 : w.bytes ≤ w'.bytes <;> by_cases h2 : a - b ≤ w'.bytes - w.bytes <;> simp [h1, h2]
+  | v i a =>
+    dsimp only
+    induction σ.cells with
+    | nil => rfl
+    | cons c l ih =>
+      unfold aroundV
+      rw [← ih, List.findSome?_cons]
+      obtain ⟨b, w', x⟩ := c
+      cases b with
+      | k => rfl
+      | v j b =>
+        simp only [Vl.behind, ← within_iff]
+        by_cases h3 : i = j <;> by_cases h1 : w.bytes ≤ w'.bytes <;> by_cases h2 : a - b ≤ w'.bytes - w.bytes <;> simp [h1, h2, h3]
+
 /-- The graph has the operation `o`, which the program has not: a new variable. -/
 def KSt.eat (σ : KSt) (o : GOp) (t : GTree) : Option (Vl × KSt × GTree) :=
   match t with
@@ -416,6 +763,25 @@ def dropStore (L : Lims) (τ : KSt) (w : MemWidth) (a : Vl) (t : GTree) : Option
 /-- What of the ranges is left without `[l, h)`. -/
 def cutRange (l h : Nat) (z : List (Nat × Nat)) : List (Nat × Nat) := z.flatMap fun s => [(s.1, min s.2 l), (max s.1 h, s.2)].filter fun s => decide (s.1 < s.2)
 
+def cutRangeFast (l h : Nat) (z : List (Nat × Nat)) : List (Nat × Nat) :=
+  flatMapShare (fun s => decide (s.1 < s.2) && (if s.2 ≤ l then decide (s.2 ≤ h) else decide (h ≤ s.1) && decide (l ≤ s.1)))
+    (fun s => if s.1 < min s.2 l then (s.1, min s.2 l) :: (if max s.1 h < s.2 then [(max s.1 h, s.2)] else []) else if max s.1 h < s.2 then [(max s.1 h, s.2)] else []) z
+
+@[csimp] theorem cutRange_eq_fast : @cutRange = @cutRangeFast := by
+  funext l h z
+  unfold cutRange cutRangeFast
+  rw [flatMapShare_eq]
+  · congr 1; funext s
+    by_cases h1 : s.1 < min s.2 l <;> by_cases h2 : max s.1 h < s.2 <;> simp only [List.filter_cons, List.filter_nil, h1, h2, decide_true, decide_false, ite_true, ite_false, Bool.false_eq_true]
+  · rintro ⟨a, b⟩ hs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hs ⊢
+    obtain ⟨h0, h1⟩ := hs
+    split at h1
+    · rw [decide_eq_true_eq] at h1
+      rw [ite_eq_left (by omega), ite_eq_right (by omega), Nat.min_eq_left (by omega)]
+    · simp only [Bool.and_eq_true, decide_eq_true_eq] at h1
+      rw [ite_eq_right (by omega), ite_eq_left (by omega), Nat.max_eq_left (by omega)]
+
 /-- What is still zero after a store. -/
 def KSt.cutZero (σ : KSt) (w : MemWidth) (a : Vl) : List (Nat × Nat) :=
   match σ.span a with
@@ -458,6 +824,26 @@ def KSt.learn (σ : KSt) (i : Nat) (z : UInt64) : KSt :=
   { σ with regs := σ.regs.map (·.map (.put i z)), frames := σ.frames.map (.put i z), units := σ.units.map (.put i z),
            cells := σ.cells.map fun c => ⟨c.a.put i z, c.w, c.x.put i z⟩, bnds := σ.bnds.map fun b => ⟨b.a.put i z, b.lo, b.hi⟩ }
 
+theorem Vl.put_other {x : Vl} {i : Nat} (h : x.has i = false) (z : UInt64) : x.put i z = x := by
+  cases x with
+  | k => rfl
+  | v j c => simp only [Vl.has, beq_eq_false_iff_ne, ne_eq] at h; unfold Vl.put; exact ite_eq_right fun e => h e.symm
+
+def KSt.learnFast (σ : KSt) (i : Nat) (z : UInt64) : KSt :=
+  { σ with regs := σ.regs.map (·.map (.put i z)), frames := σ.frames.map (.put i z), units := σ.units.map (.put i z),
+           cells := mapShare (fun c => if c.a.has i then false else !c.x.has i) (fun c => ⟨c.a.put i z, c.w, c.x.put i z⟩) σ.cells,
+           bnds := mapShare (fun b => !b.a.has i) (fun b => ⟨b.a.put i z, b.lo, b.hi⟩) σ.bnds }
+
+@[csimp] theorem KSt.learn_eq_fast : @KSt.learn = @KSt.learnFast := by
+  funext σ i z
+  unfold KSt.learn KSt.learnFast
+  rw [mapShare_eq, mapShare_eq]
+  · intro b h; simp only [Bool.not_eq_true'] at h; simp only [Vl.put_other h]
+  · intro c h
+    split at h
+    · cases h
+    · rename_i h1; simp only [Bool.not_eq_true'] at h; simp only [Vl.put_other (by simpa using h1), Vl.put_other h]
+
 /-- What a branch says on the side where `a` equals the constant `b`. -/
 def Vl.swap (i j : Nat) (z : UInt64) : Vl → Vl
   | .k c => .k c
@@ -468,6 +854,26 @@ def KFrame.swap (i j : Nat) (z : UInt64) (f : KFrame) : KFrame :=
 def KSt.swap (σ : KSt) (i j : Nat) (z : UInt64) : KSt :=
   { σ with regs := σ.regs.map (·.map (.swap i j z)), frames := σ.frames.map (.swap i j z), units := σ.units.map (.swap i j z),
            cells := σ.cells.map fun c => ⟨c.a.swap i j z, c.w, c.x.swap i j z⟩, bnds := σ.bnds.map fun b => ⟨b.a.swap i j z, b.lo, b.hi⟩ }
+
+theorem Vl.swap_other {x : Vl} {i : Nat} (h : x.has i = false) (j : Nat) (z : UInt64) : x.swap i j z = x := by
+  cases x with
+  | k => rfl
+  | v l c => simp only [Vl.has, beq_eq_false_iff_ne, ne_eq] at h; unfold Vl.swap; exact ite_eq_right fun e => h e.symm
+
+def KSt.swapFast (σ : KSt) (i j : Nat) (z : UInt64) : KSt :=
+  { σ with regs := σ.regs.map (·.map (.swap i j z)), frames := σ.frames.map (.swap i j z), units := σ.units.map (.swap i j z),
+           cells := mapShare (fun c => if c.a.has i then false else !c.x.has i) (fun c => ⟨c.a.swap i j z, c.w, c.x.swap i j z⟩) σ.cells,
+           bnds := mapShare (fun b => !b.a.has i) (fun b => ⟨b.a.swap i j z, b.lo, b.hi⟩) σ.bnds }
+
+@[csimp] theorem KSt.swap_eq_fast : @KSt.swap = @KSt.swapFast := by
+  funext σ i j z
+  unfold KSt.swap KSt.swapFast
+  rw [mapShare_eq, mapShare_eq]
+  · intro b h; simp only [Bool.not_eq_true'] at h; simp only [Vl.swap_other h]
+  · intro c h
+    split at h
+    · cases h
+    · rename_i h1; simp only [Bool.not_eq_true'] at h; simp only [Vl.swap_other (by simpa using h1), Vl.swap_other h]
 def KSt.equal (σ : KSt) (a b : Vl) : KSt :=
   match a, b with
   | .v i c, .k y => σ.learn i (y - c)
@@ -703,6 +1109,24 @@ def KSt.readable (σ : KSt) (ps : Option (List Part)) : Bool :=
 def KSt.spoil0 (σ τ : KSt) (s : Vl × Nat) : KSt :=
   { τ with cells := τ.cells.filter (fun c => σ.apart c.a c.w.bytes.toNat s.1 s.2), zero := match σ.span s.1 with | some (l, h) => cutRange l (h + s.2) τ.zero | none => [] }
 
+def KSt.spoil0Fast (σ τ : KSt) (s : Vl × Nat) : KSt :=
+  match σ.span s.1 with
+  | none => { τ with cells := [], zero := [] }
+  | some (l, h) =>
+    if l < 2 ^ 64 ∧ h < 2 ^ 64 ∧ s.2 < 2 ^ 64 then { τ with cells := clearCells σ.bnds s.1 (.ofNat l) (.ofNat h) (.ofNat s.2) τ.cells, zero := cutRange l (h + s.2) τ.zero } else σ.spoil0 τ s
+
+@[csimp] theorem KSt.spoil0_eq_fast : @KSt.spoil0 = @KSt.spoil0Fast := by
+  funext σ τ s
+  unfold KSt.spoil0Fast
+  split
+  · rename_i hs; unfold KSt.spoil0; simp [apart_none hs, hs]
+  · rename_i l h hs
+    split
+    · rename_i hb
+      rw [clearCells_eq hs hb.1 hb.2.1, UInt64.toNat_ofNat_of_lt' hb.2.2]
+      unfold KSt.spoil0; rw [hs]
+    · rfl
+
 /-- Forget one part that the call may write. -/
 def KSt.spoil1 (σ τ : KSt) (q : Part) : KSt :=
   match σ.part q with
@@ -839,3 +1263,14 @@ def certifyKind (P : VerifiedProgram) (L : Lims) (S : CallSpec) (C : KCert) : Bo
   (List.range C.states.size).all fun j => match C.states[j]? with | some σ => chk P L S C.states C.fuel σ (C.graph.nodes.getD j .miss) | none => true
 
 end Trjitt.Decompile.Kind
+
+#trjitt_verify_axioms Trjitt.Decompile.Kind.findBnd_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.find_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.kill_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.dropBnd_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.around_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.cutRange_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.spoil0_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.fresh_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.learn_eq_fast
+#trjitt_verify_axioms Trjitt.Decompile.Kind.KSt.swap_eq_fast

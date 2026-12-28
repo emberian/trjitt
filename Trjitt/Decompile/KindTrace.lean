@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Decompile.KindHost
+import Trjitt.StepOwned
 
 /-!
 # What some runs of a program did
@@ -67,17 +68,20 @@ structure Seen where
   deriving Inhabited
 
 /-- The callers that are waiting, innermost first, as one number; 0 stands for all chains. -/
-def chainKey (rets : List UInt64) : UInt64 := (rets.foldl (fun h r => (h ^^^ r) * 0x100000001b3) 0xcbf29ce484222325) ||| 1
+def chainStart : UInt64 := 0xcbf29ce484222325
+@[inline] def chainStep (h r : UInt64) : UInt64 := (h ^^^ r) * 0x100000001b3
+def chainKey (rets : List UInt64) : UInt64 := (rets.foldl chainStep chainStart) ||| 1
 
-def chainOf (st : VmState) : UInt64 := chainKey (st.frames.toList.reverse.map (·.returnPc.toUInt64))
+def chainOf (st : VmState) : UInt64 := (st.frames.foldr (fun f h => chainStep h f.returnPc.toUInt64) chainStart) ||| 1
 
-/-- Whether some run read from these bytes after it came to `pc`. What nobody read again is not worth knowing there. -/
-def Seen.needs (s : Seen) (pc : Nat) (a : UInt64) (n : Nat) : Bool :=
-  let i := a.toNat / 8
-  let last := (a.toNat + n - 1) / 8
-  ((s.firsts, s.looks) :: s.past).any fun (firsts, looks) => match firsts[pc]? with
-    | some f => (looks[i.toUInt64]?.any (f ≤ ·)) || (last != i && looks[last.toUInt64]?.any (f ≤ ·))
-    | none => false
+/-- The runs that came to `pc`: the step at which each did, and what it read last when. -/
+def Seen.after (s : Seen) (pc : Nat) : List (Nat × Std.HashMap UInt64 Nat) := ((s.firsts, s.looks) :: s.past).filterMap fun (firsts, looks) => (firsts[pc]?).map (·, looks)
+
+/-- Whether one of these runs read from the `n` bytes at `a` after that. What nobody read again is not worth knowing there. -/
+def needsIn (runs : List (Nat × Std.HashMap UInt64 Nat)) (a n : UInt64) : Bool :=
+  let i := a >>> 3
+  let last := (a + n - 1) >>> 3
+  runs.any fun (f, looks) => looks[i]?.any (f ≤ ·) || (last != i && looks[last]?.any (f ≤ ·))
 
 def Seen.new (P : VerifiedProgram) : Seen :=
   let z : ByteArray := ⟨Array.replicate (P.numSlots + 1) 0⟩

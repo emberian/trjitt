@@ -1151,11 +1151,8 @@ private structure LoadGroup where
   deriving Inhabited
 
 private def loadAt? (p : PackedIrProg) (pc : Nat) : Option (Reg × Int) :=
-  if pc < p.numSlots then
-    match p.getSlot pc with
-    | .fastWinLoad _ _ _ base off 0 => some (base, off.toInt)
-    | _ => none
-  else none
+  let lo := (p.getSlotRaw pc).1
+  if IrOpView.byte0 lo == 25 && IrOpView.half3 lo == 0 then some (IrOpView.byte3 lo, (Int16.ofUInt16 (IrOpView.half2 lo)).toInt) else none
 
 private def fitsGroup (a b : Reg × Int) : Bool :=
   a.1 == b.1 && a.2 ≤ b.2 && b.2 - a.2 ≤ 120
@@ -1170,39 +1167,40 @@ private def recordGroup (d : DomWinPlan) (g : LoadGroup) (pc : Nat) : DomWinPlan
   | some (_,off) => recordLoad d (pc+1) off 2
   | none => d
 
+/-- `chainPlan` from slot `pc` on. `next` is the slot behind the last group, `group` that group if a branch ended it, and `linked` says whether it is in the plan. -/
+private def chainLoop (p : PackedIrProg) : Nat → Nat → DomWinPlan → Nat → Option LoadGroup → Bool → DomWinPlan
+  | 0, _, d, _, _, _ => d
+  | rem + 1, pc, d, next, group, linked =>
+    if pc < next then chainLoop p rem (pc + 1) d next group linked else
+    match loadAt? p pc with
+    | none => chainLoop p rem (pc + 1) d next group linked
+    | some a =>
+      let b := match loadAt? p (pc + 1) with
+        | some x => if x.1 != a.1 then some x else none
+        | none => none
+      let endPc := pc + (if b.isSome then 2 else 1)
+      let tail := IrOpView.byte0 (p.getSlotRaw endPc).1
+      -- The four conditional branches have the tags 11 to 14, `exit` has 18.
+      let branch := 11 ≤ tail && tail ≤ 14
+      if endPc ≥ p.numSlots || !(branch || tail == 18) then chainLoop p rem (pc + 1) d next group linked else
+      let link := match group with
+        | none => none
+        | some g =>
+          let same := match g.second, b with
+            | some x, some y => fitsGroup x y
+            | none, none => true
+            | _, _ => false
+          if pc == next && fitsGroup g.first a && same then some g else none
+      match link with
+      | none => chainLoop p rem (pc + 1) d (endPc + 1) (if branch then some ⟨pc, a, b⟩ else none) false
+      | some g => chainLoop p rem (pc + 1) (recordGroup (if linked then d else recordGroup d g g.pc) g pc) (endPc + 1) (if branch then some g else none) true
+
 /-- The fallthrough emitter can reuse one or two live load windows. Align
     only consecutive load/compare groups with matching bases, increasing
     offsets and a combined span of at most 128 bytes. In particular, leave
     local interval coloring intact around stores and pointer updates. -/
 private def chainPlan (p : PackedIrProg) : DomWinPlan :=
-  let init : DomWinPlan := ⟨#[], #[], #[], #[], ByteArray.empty⟩
-  let (plan, _, _, _) := forRange p.numSlots (init, 0, (none : Option LoadGroup), false) fun pc (d, next, group, linked) =>
-    let skip := (d, next, group, linked)
-    if pc < next then skip else
-    match loadAt? p pc with
-    | none => skip
-    | some a =>
-      let b := (loadAt? p (pc+1)).filter (fun x => x.1 != a.1)
-      let endPc := pc + (if b.isSome then 2 else 1)
-      if endPc ≥ p.numSlots then skip else
-      let tail := p.getSlot endPc
-      let branch := match tail with
-        | .jcc64Reg .. | .jcc64Imm .. | .jcc32Reg .. | .jcc32Imm .. => true
-        | _ => false
-      if !branch && tail != .exit then skip else
-      let fresh := (d, endPc+1, if branch then some (LoadGroup.mk pc a b) else none, false)
-      match group with
-      | none => fresh
-      | some g =>
-        let same := match g.second, b with
-          | some x, some y => fitsGroup x y
-          | none, none => true
-          | _, _ => false
-        if pc == next && fitsGroup g.first a && same then
-          let d := if linked then d else recordGroup d g g.pc
-          (recordGroup d g pc, endPc+1, if branch then some g else none, true)
-        else fresh
-  plan
+  chainLoop p p.numSlots 0 ⟨#[], #[], #[], #[], ByteArray.empty⟩ 0 none false
 
 private def chainAcc (p : PackedIrProg) : WinReindexAcc p :=
   let init : WinReindexAcc p := ⟨p, WinReindexRel.refl p⟩

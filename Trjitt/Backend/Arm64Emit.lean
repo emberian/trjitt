@@ -709,11 +709,180 @@ theorem measureSlotRangeFrom_eq (ir : PackedIrProg) (env : EmitEnv) (pc endPc n 
 termination_by endPc - pc
 decreasing_by all_goals omega
 
-def measureSlotRangeLoop (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : Nat := measureSlotRangeFrom ir env pc endPc 0
+open IrOpView in
+/-- Slots `pc` and `pc + 1` lie in the range and the second has the tag `tag`: only then can the two share a word. -/
+@[inline] def pairTag (ir : PackedIrProg) (pc stop : Nat) (tag : UInt8) : Bool :=
+  if pc + 1 < stop then byte0 (ir.getSlotRaw (pc + 1)).1 == tag else false
+
+open IrOpView in
+theorem tag_of_pair {lo hi : UInt64} :
+    (∀ {w d o}, decodeSlot lo hi = .fastFrameLoad w d o → byte0 lo = 21) ∧ (∀ {w d o}, decodeSlot lo hi = .fastFrameStoreReg w d o → byte0 lo = 22) ∧
+    (∀ {s w d b o x}, decodeSlot lo hi = .fastWinLoad s w d b o x → byte0 lo = 25) ∧ (∀ {s w d b o x}, decodeSlot lo hi = .fastWinStoreReg s w d b o x → byte0 lo = 26) := by
+  unfold decodeSlot
+  refine ⟨?_, ?_, ?_, ?_⟩
+  all_goals
+    intros; rename_i h
+    split at h <;> first | assumption | exact IrOpView.noConfusion h
+
+open IrOpView in
+theorem selectPair64_none {ir : PackedIrProg} {fixed : Bool} {pc stop : Nat} {op : IrOpView}
+    (h : match op with
+      | .fastFrameLoad .. => pairTag ir pc stop 21 = false
+      | .fastFrameStoreReg .. => pairTag ir pc stop 22 = false
+      | .fastWinLoad .. => pairTag ir pc stop 25 = false
+      | .fastWinStoreReg .. => pairTag ir pc stop 26 = false
+      | _ => True) : selectPair64 ir fixed pc stop op = none := by
+  unfold selectPair64
+  split
+  · rfl
+  · rename_i hs
+    have hs : pc + 1 < stop := by omega
+    have hg : ir.getSlot (pc + 1) = decodeSlot (ir.getSlotRaw (pc + 1)).1 (ir.getSlotRaw (pc + 1)).2 := rfl
+    simp only [pairTag, hs, ite_true] at h
+    have T := @tag_of_pair (ir.getSlotRaw (pc + 1)).1 (ir.getSlotRaw (pc + 1)).2
+    rw [← hg] at T
+    split
+    · split
+      · rfl
+      · split
+        · rename_i e; rw [T.1 e] at h; exact Bool.noConfusion (show true = false from h)
+        · rfl
+    · split
+      · rfl
+      · split
+        · rename_i e; rw [T.2.1 e] at h; exact Bool.noConfusion (show true = false from h)
+        · rfl
+    · split
+      · rename_i e; rw [T.2.2.1 e] at h; exact Bool.noConfusion (show true = false from h)
+      · rfl
+    · split
+      · rename_i e; rw [T.2.2.2 e] at h; exact Bool.noConfusion (show true = false from h)
+      · rfl
+    · rfl
+
+open IrOpView in
+/-- The rare slots, decoded. Kept out of the loop. -/
+@[noinline] def measureRare (env : EmitEnv) (pc : Nat) (lo hi : UInt64) : Nat := measureOpWords env pc (decodeSlot lo hi)
+
+open IrOpView in
+/-- `measureOpWords` on the packed slot. The frequent operations are measured from their fields, without a decoded view. -/
+@[inline] def measureOpRaw (env : EmitEnv) (fixed : Bool) (pc : Nat) (lo hi : UInt64) : Nat :=
+  match byte0 lo with
+  | 1 =>
+    let aop := aluOpOfU8 (byte1 lo)
+    let imm := Int32.ofUInt32 (word0 hi)
+    if byte2 lo == 10 && aop == .add then measureFrameBumpWords imm else measureAlu64ImmWords env.ver aop imm
+  | 2 => measureAlu64RegWords (aluOpOfU8 (byte1 lo)) (byte2 lo) (byte3 lo)
+  | 3 => measureAlu32ImmWords env.ver (aluOpOfU8 (byte1 lo)) (Int32.ofUInt32 (word0 hi))
+  | 4 => measureAlu32RegWords env.ver (aluOpOfU8 (byte1 lo))
+  | 6 => measureMovImm64Words hi
+  | 7 => measureSlowLoadWords (byte3 lo) (Int16.ofUInt16 (half2 lo))
+  | 8 => measureSlowStoreRegWords (byte2 lo) (Int16.ofUInt16 (half2 lo))
+  | 10 => 1
+  | 19 => 0
+  | 24 => 0
+  | 21 =>
+    match frameAddr fixed (memWidthOfU8 (byte1 lo)) (Int16.ofUInt16 (half2 lo)) with
+    | .signed v => measureFastFrameLoadWords v
+    | .scaled d => measureFastWinAccessWords (memWidthOfU8 (byte1 lo)) d
+  | 22 =>
+    match frameAddr fixed (memWidthOfU8 (byte1 lo)) (Int16.ofUInt16 (half2 lo)) with
+    | .signed v => measureFastFrameStoreRegWords v
+    | .scaled d => measureFastWinAccessWords (memWidthOfU8 (byte1 lo)) d
+  | 25 => measureFastWinAccessWords (memWidthOfU8 (byte1 lo >>> 1)) (half3 lo).toNat
+  | 26 => measureFastWinAccessWords (memWidthOfU8 (byte1 lo >>> 1)) (half3 lo).toNat
+  | _ => measureRare env pc lo hi
+
+open IrOpView in
+theorem measureOpRaw_eq (env : EmitEnv) (pc : Nat) (lo hi : UInt64) :
+    measureOpRaw env (fixedFrame4K env.ver env.cfg) pc lo hi = measureOpWords env pc (decodeSlot lo hi) := by
+  unfold measureOpRaw measureRare decodeSlot
+  generalize byte0 lo = tag
+  split <;> rfl
+
+open IrOpView in
+@[inline] def strideRaw (lo : UInt64) : Nat :=
+  match byte0 lo with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => 1
+  | 6 | 28 => 2
+  | _ => if (byte2 lo).toNat == 0 then 1 else (byte2 lo).toNat
+
+open IrOpView in
+theorem strideRaw_eq (lo hi : UInt64) : strideRaw lo = opSlotStride (decodeSlot lo hi) := by
+  unfold strideRaw decodeSlot
+  generalize byte0 lo = tag
+  symm
+  split <;> first
+    | rfl
+    | (symm; split <;> first | rfl | (exfalso; simp_all; done))
+
+open IrOpView in
+/-- Whether the slot with the low word `lo` could start a pair. -/
+@[inline] def pairStart (ir : PackedIrProg) (pc stop : Nat) (lo : UInt64) : Bool :=
+  match byte0 lo with
+  | 21 | 22 | 25 | 26 => pairTag ir pc stop (byte0 lo)
+  | _ => false
+
+open IrOpView in
+theorem pairStart_none {ir : PackedIrProg} {fixed : Bool} {pc stop : Nat} {lo hi : UInt64} (h : pairStart ir pc stop lo = false) :
+    selectPair64 ir fixed pc stop (decodeSlot lo hi) = none := by
+  unfold pairStart at h
+  have T := @tag_of_pair lo hi
+  apply selectPair64_none
+  split <;> first
+    | trivial
+    | (rename_i e; rw [T.1 e] at h; exact h)
+    | (rename_i e; rw [T.2.1 e] at h; exact h)
+    | (rename_i e; rw [T.2.2.1 e] at h; exact h)
+    | (rename_i e; rw [T.2.2.2 e] at h; exact h)
+
+open IrOpView in
+/-- Whether the slot and the one behind it share a word. -/
+@[noinline] def sharesWord (ir : PackedIrProg) (fixed : Bool) (pc stop : Nat) (lo hi : UInt64) : Bool := (selectPair64 ir fixed pc stop (decodeSlot lo hi)).isSome
+
+open IrOpView in
+/-- `measureSlotRangeFrom`, on the packed slots. -/
+def measureSlotsRaw (ir : PackedIrProg) (env : EmitEnv) (fixed : Bool) (pc endPc n : Nat) : Nat :=
+  if h : pc < endPc then
+    let r := ir.getSlotRaw pc
+    if pairStart ir pc endPc r.1 && sharesWord ir fixed pc endPc r.1 r.2 then measureSlotsRaw ir env fixed (pc + 2) endPc (n + 1)
+    else
+      have : 0 < strideRaw r.1 := strideRaw_eq r.1 r.2 ▸ opSlotStride_pos _
+      measureSlotsRaw ir env fixed (pc + strideRaw r.1) endPc (n + measureOpRaw env fixed pc r.1 r.2)
+  else n
+termination_by endPc - pc
+decreasing_by all_goals simp only [r] at *; omega
+
+theorem measureSlotsRaw_eq (ir : PackedIrProg) (env : EmitEnv) (pc endPc n : Nat) :
+    measureSlotsRaw ir env (fixedFrame4K env.ver env.cfg) pc endPc n = measureSlotRangeFrom ir env pc endPc n := by
+  rw [measureSlotsRaw, measureSlotRangeFrom]
+  split
+  · dsimp only
+    have hg : ir.getSlot pc = IrOpView.decodeSlot (ir.getSlotRaw pc).1 (ir.getSlotRaw pc).2 := rfl
+    have hp := opSlotStride_pos (ir.getSlot pc)
+    rw [hg] at hp ⊢
+    rw [measureOpRaw_eq, strideRaw_eq _ (ir.getSlotRaw pc).2]
+    unfold sharesWord
+    cases hs : selectPair64 ir (fixedFrame4K env.ver env.cfg) pc endPc (IrOpView.decodeSlot (ir.getSlotRaw pc).1 (ir.getSlotRaw pc).2) with
+    | none =>
+      simp only [Option.isSome_none, Bool.and_false, Bool.false_eq_true, ite_false]
+      exact measureSlotsRaw_eq ir env _ endPc _
+    | some p =>
+      have : pairStart ir pc endPc (ir.getSlotRaw pc).1 = true := by
+        cases h : pairStart ir pc endPc (ir.getSlotRaw pc).1
+        · rw [pairStart_none h] at hs; cases hs
+        · rfl
+      simp only [this, Option.isSome_some, Bool.and_true, ite_true]
+      exact measureSlotsRaw_eq ir env _ endPc _
+  · rfl
+termination_by endPc - pc
+decreasing_by all_goals (have := opSlotStride_pos (IrOpView.decodeSlot (ir.getSlotRaw pc).1 (ir.getSlotRaw pc).2); omega)
+
+def measureSlotRangeLoop (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : Nat := measureSlotsRaw ir env (fixedFrame4K env.ver env.cfg) pc endPc 0
 
 @[csimp] theorem measureSlotRangeWords_eq_loop : @measureSlotRangeWords = @measureSlotRangeLoop := by
   funext ir env pc endPc
-  rw [measureSlotRangeLoop, measureSlotRangeFrom_eq, Nat.zero_add]
+  rw [measureSlotRangeLoop, measureSlotsRaw_eq, measureSlotRangeFrom_eq, Nat.zero_add]
 
 /-- Single-source emission loop over slot range `[pc, endPc)` directly into `CodeBuf`. -/
 def emitSlotRangeToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : CodeBuf :=
@@ -1689,6 +1858,287 @@ private def parallelIsland (bodies lasts fixed width : Nat) (isl : Arm64Island)
 @[noinline] private def sliceBodyStart (b : CodeBuf) : CodeBuf × UInt32 :=
   (b, b.bytes.size.toUInt32)
 
+/-! ## The slots of a slice
+
+`walkSlots` is the driver's innermost loop. The compiled code is `walkRaw`, which branches on the tag of the packed word and hands the fields to the emitters: no slot is decoded into an
+`IrOpView` and no environment is made for it, except for the rare ones, which go through `walkOp`. -/
+
+/-- Where the emitter stands inside a slice. -/
+structure SlotWalk where
+  buf      : CodeBuf
+  offs     : Array UInt32
+  faults   : Array QueuedFaultStub
+  memCalls : Array QueuedMemCall
+  /-- The word in front of the last operation emitted so far. -/
+  last     : UInt32
+  pc       : Nat
+  cu       : Nat
+
+/-- What a slice asks of its block: `env` holds everything but the slot's own trap targets, `paid` is what the block has debited, `stop` the end of the slice. -/
+structure SliceCtx where
+  env   : EmitEnv
+  start : Nat
+  paid  : Nat
+  stop  : Nat
+
+/-- What a trap of `op` has used of the block's debit: a fused branch traps in its first half. -/
+@[inline] def usedAtTrap (op : IrOpView) (cu : Nat) : Nat :=
+  match op with
+  | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => cu + 1
+  | _ => cu + machOpMaxCu op
+
+/-- The slot `op` at `t.pc`. Stubs are queued only for operations that can trap. Two adjacent 64-bit accesses share one word. -/
+def walkOp (ir : PackedIrProg) (c : SliceCtx) (op : IrOpView) (t : SlotWalk) : SlotWalk :=
+  match t with
+  | ⟨buf, offs, faults, memCalls, _, pc, cu⟩ =>
+    let tr := allocFaults (slotFaults c.env.isInvalidCallImm false op) pc
+      (if c.paid ≥ usedAtTrap op cu then c.paid - usedAtTrap op cu else 0) c.env.sharedTraps offs faults
+    let mc := allocMemCall (match op with | .callImm tgt => callKeyAt ir c.start pc tgt | _ => none) tr.2.1 memCalls
+    let at' := sliceBodyStart buf
+    match selectPair64 ir (fixedFrame4K c.env.ver c.env.cfg) pc c.stop op with
+    | some pair => ⟨at'.1.emitArm64Word pair.word, mc.2.1, tr.2.2, mc.2.2, at'.2, pc + 2, cu + machOpMaxCu op + 1⟩
+    | none => ⟨emitOpToBuf at'.1 { c.env with traps := tr.1, memCallStub := mc.1 } pc op, mc.2.1, tr.2.2, mc.2.2, at'.2, pc + opSlotStride op, cu + machOpMaxCu op⟩
+
+def walkSlots (ir : PackedIrProg) (c : SliceCtx) : Nat → SlotWalk → SlotWalk
+  | 0, t => t
+  | n + 1, t => walkSlots ir c n (if t.pc < c.stop then walkOp ir c (ir.getSlot t.pc) t else t)
+
+/-- The operations that divide, and so can trap. -/
+def divides : AluOp → Bool
+  | .div | .mod | .sdiv | .smod => true
+  | _ => false
+
+/-- The part of `emitOpToBuf` for a fused comparison and branch. -/
+def emitFused (b : CodeBuf) (env : EmitEnv) (pc : Nat) (is32 isImm : Bool) (aluOp : AluOp) (cond : JmpCond) (dst src : Reg) (brOff : Int16) (aluImm cmpImm : Int32) : CodeBuf :=
+  let tgt := env.pcToBlockId (jumpPcOf (pc + 1) brOff)
+  if isImm && aluOp == .and && aluImm == 1 && zeroTest cond cmpImm then emitBitBranch b (cond == .ne) (gprOf dst) tgt (env.bitNear tgt)
+  else if !fusedWritesDst aluOp then emitFusedAndTest b is32 isImm cond dst src aluImm cmpImm tgt (env.isNearBlock tgt)
+  else
+    let b1 :=
+      if is32 then
+        if isImm then emitAlu32ImmToBuf b env.ver aluOp dst aluImm env.epDiv env.epDiv else emitAlu32RegToBuf b env.ver aluOp dst src env.epDiv env.epDiv
+      else
+        if isImm then emitAlu64ImmToBuf b env.ver aluOp dst aluImm env.epDiv env.epDiv else emitAlu64RegToBuf b aluOp dst src env.epDiv env.epDiv
+    emitImmJcc b1 is32 cond dst cmpImm tgt (env.isNearBlock tgt)
+
+open IrOpView in
+/-- A slot that is neither a division, nor a memory call, nor half of a pair, from its packed word. Its fault, if it is an access through the lookup helpers, goes to `av`. `none`: not one of these. -/
+@[inline] def emitRaw (b : CodeBuf) (env : EmitEnv) (fixed : Bool) (pc : Nat) (lo hi : UInt64) (av : UInt32) : CodeBuf :=
+  match byte0 lo with
+  | 1 =>
+    if byte2 lo == 10 && aluOpOfU8 (byte1 lo) == .add then emitFrameBumpToBuf b (Int32.ofUInt32 (word0 hi))
+    else emitAlu64ImmToBuf b env.ver (aluOpOfU8 (byte1 lo)) (byte2 lo) (Int32.ofUInt32 (word0 hi)) env.epDiv env.epDiv
+  | 2 => emitAlu64RegToBuf b (aluOpOfU8 (byte1 lo)) (byte2 lo) (byte3 lo) env.epDiv env.epDiv
+  | 3 => emitAlu32ImmToBuf b env.ver (aluOpOfU8 (byte1 lo)) (byte2 lo) (Int32.ofUInt32 (word0 hi)) env.epDiv env.epDiv
+  | 4 => emitAlu32RegToBuf b env.ver (aluOpOfU8 (byte1 lo)) (byte2 lo) (byte3 lo) env.epDiv env.epDiv
+  | 6 => emitMovImm64ToBuf b (gprOf (byte2 lo)) hi
+  | 7 => emitSlowLoadToBuf b env (memWidthOfU8 (byte1 lo)) (byte2 lo) (byte3 lo) (Int16.ofUInt16 (half2 lo)) av
+  | 8 => emitSlowStoreRegToBuf b env (memWidthOfU8 (byte1 lo)) (byte2 lo) (byte3 lo) (Int16.ofUInt16 (half2 lo)) av
+  | 9 => emitSlowStoreImmToBuf b env (memWidthOfU8 (byte1 lo)) (byte2 lo) (Int16.ofUInt16 (half2 lo)) (Int32.ofUInt32 (word0 hi)) av
+  | 10 => emitBToTarget b (env.pcToBlockId (jumpPcOf pc (Int16.ofUInt16 (half2 lo))))
+  | 11 =>
+    let tgt := env.pcToBlockId (jumpPcOf pc (Int16.ofUInt16 (half2 lo)))
+    emitImmJcc b false (jmpCondOfU8 (byte1 lo)) (byte2 lo) (Int32.ofUInt32 (word0 hi)) tgt (env.isNearBlock tgt)
+  | 12 =>
+    let tgt := env.pcToBlockId (jumpPcOf pc (Int16.ofUInt16 (half2 lo)))
+    let r := emitCmp64FlagsToBuf b (jmpCondOfU8 (byte1 lo)) (gprOf (byte2 lo)) false (gprOf (byte3 lo)) 0
+    emitBcondToTarget r.1 r.2 tgt (env.isNearBlock tgt)
+  | 21 =>
+    match frameAddr fixed (memWidthOfU8 (byte1 lo)) (Int16.ofUInt16 (half2 lo)) with
+    | .signed v => emitFastFrameLoadToBuf b (memWidthOfU8 (byte1 lo)) (byte2 lo) v
+    | .scaled d => emitFastWinLoadToBuf b xFrameTop (memWidthOfU8 (byte1 lo)) (gprOf (byte2 lo)) d
+  | 22 =>
+    match frameAddr fixed (memWidthOfU8 (byte1 lo)) (Int16.ofUInt16 (half2 lo)) with
+    | .signed v => emitFastFrameStoreRegToBuf b (memWidthOfU8 (byte1 lo)) (byte2 lo) v
+    | .scaled d => emitFastWinStoreRegToBuf b xFrameTop (memWidthOfU8 (byte1 lo)) (gprOf (byte2 lo)) d
+  | 23 =>
+    match frameAddr fixed (memWidthOfU8 (byte1 lo)) (Int16.ofUInt16 (half2 lo)) with
+    | .signed v => emitFastFrameStoreImmToBuf b (memWidthOfU8 (byte1 lo)) v (Int32.ofUInt32 (word0 hi))
+    | .scaled d => emitFastWinStoreImmToBuf b xFrameTop (memWidthOfU8 (byte1 lo)) d (Int32.ofUInt32 (word0 hi))
+  | 25 => emitFastWinLoadToBuf b (winRegOf (byte1 lo &&& 1)) (memWidthOfU8 (byte1 lo >>> 1)) (gprOf (byte2 lo)) (half3 lo).toNat
+  | 26 => emitFastWinStoreRegToBuf b (winRegOf (byte1 lo &&& 1)) (memWidthOfU8 (byte1 lo >>> 1)) (gprOf (byte3 lo)) (half3 lo).toNat
+  | 27 => emitFastWinStoreImmToBuf b (winRegOf (byte1 lo &&& 1)) (memWidthOfU8 (byte1 lo >>> 1)) (half3 lo).toNat (Int32.ofUInt32 (word0 hi))
+  | 28 =>
+    emitFused b env pc ((byte2 lo &&& 1) == 1) (((byte2 lo >>> 1) &&& 1) == 1) (aluOpOfU8 (byte1 lo)) (jmpCondOfU8 (byte2 lo >>> 2)) (half3 lo).toUInt8 (half3 lo >>> 8).toUInt8
+      (Int16.ofUInt16 (half2 lo)) (Int32.ofUInt32 (word0 hi)) (Int32.ofUInt32 (word1 hi))
+  | _ => b
+
+/-- How a slot is walked: by `emitRaw`, by `emitRaw` with one access fault, or by `walkOp`. -/
+inductive RawClass where
+  | plain | load | store | rare
+  deriving DecidableEq
+
+open IrOpView in
+@[inline] def rawClass (ir : PackedIrProg) (pc stop : Nat) (lo : UInt64) : RawClass :=
+  match byte0 lo with
+  | 1 | 2 | 3 | 4 | 28 => if divides (aluOpOfU8 (byte1 lo)) then .rare else .plain
+  | 6 | 10 | 11 | 12 | 23 | 24 | 27 => .plain
+  | 21 | 22 | 25 | 26 => if pairTag ir pc stop (byte0 lo) then .rare else .plain
+  | 7 => .load
+  | 8 | 9 => .store
+  | _ => .rare
+
+open IrOpView in
+/-- `walkOp` for the rare slots, kept out of the loop. -/
+@[noinline] def walkRare (ir : PackedIrProg) (c : SliceCtx) (lo hi : UInt64) (t : SlotWalk) : SlotWalk := walkOp ir c (decodeSlot lo hi) t
+
+open IrOpView in
+/-- The stub of an access at `pc` that goes through the lookup helpers. -/
+def accessStub (c : SliceCtx) (id : UInt32) (pc cu : Nat) (kind : UInt32) (lo : UInt64) : QueuedFaultStub :=
+  { targetId := id, haltPc := pc, cuRefund := if c.paid ≥ cu + 1 then c.paid - (cu + 1) else 0, exitCode := .accessViolation, faultKind := kind, faultLen := (memWidthOfU8 (byte1 lo)).bytes.toUInt32 }
+
+open IrOpView in
+/-- `walkSlots` on the packed words. `here` is the size of `b`. -/
+def walkRaw (ir : PackedIrProg) (c : SliceCtx) (fixed : Bool) : Nat → Nat → Nat → CodeBuf → Array UInt32 → Array QueuedFaultStub → Array QueuedMemCall → UInt32 → UInt32 → SlotWalk
+  | 0, pc, cu, b, o, f, m, last, _ => ⟨b, o, f, m, last, pc, cu⟩
+  | n + 1, pc, cu, b, o, f, m, last, here =>
+    if pc < c.stop then
+      let r := ir.getSlotRaw pc
+      let k := if byte0 r.1 == 28 then 2 else 1
+      match rawClass ir pc c.stop r.1 with
+      | .plain =>
+        let b' := emitRaw b c.env fixed pc r.1 r.2 0
+        walkRaw ir c fixed n (pc + if byte0 r.1 == 6 then 2 else k) (cu + k) b' o f m here b'.bytes.size.toUInt32
+      | .load =>
+        let id := o.size.toUInt32
+        let b' := emitRaw b c.env fixed pc r.1 r.2 id
+        walkRaw ir c fixed n (pc + 1) (cu + 1) b' (o.push 0) (f.push (accessStub c id pc cu faultKindLoadAv r.1)) m here b'.bytes.size.toUInt32
+      | .store =>
+        let id := o.size.toUInt32
+        let b' := emitRaw b c.env fixed pc r.1 r.2 id
+        walkRaw ir c fixed n (pc + 1) (cu + 1) b' (o.push 0) (f.push (accessStub c id pc cu faultKindStoreAv r.1)) m here b'.bytes.size.toUInt32
+      | .rare =>
+        match walkRare ir c r.1 r.2 ⟨b, o, f, m, last, pc, cu⟩ with
+        | ⟨b', o', f', m', last', pc', cu'⟩ => walkRaw ir c fixed n pc' cu' b' o' f' m' last' b'.bytes.size.toUInt32
+    else ⟨b, o, f, m, last, pc, cu⟩
+
+theorem walkSlots_done {ir : PackedIrProg} {c : SliceCtx} : ∀ {n : Nat} {t : SlotWalk}, ¬ t.pc < c.stop → walkSlots ir c n t = t
+  | 0, _, _ => rfl
+  | n + 1, t, h => by rw [walkSlots, ite_eq_right h]; exact walkSlots_done h
+
+theorem slotFaults_alu (inv : UInt32 → Bool) {aop : AluOp} (h : divides aop = false) :
+    (∀ d i, slotFaults inv false (.alu64Imm aop d i) = []) ∧ (∀ d s, slotFaults inv false (.alu64Reg aop d s) = []) ∧
+    (∀ d i, slotFaults inv false (.alu32Imm aop d i) = []) ∧ (∀ d s, slotFaults inv false (.alu32Reg aop d s) = []) ∧
+    (∀ a b cc d s o i j, slotFaults inv false (.fusedCmpBranch a b aop cc d s o i j) = []) := by
+  cases aop <;> first | exact Bool.noConfusion h | exact ⟨fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ _ _ _ _ _ _ _ => rfl⟩
+
+/-- A slot without a stub of its own, outside a pair. -/
+theorem walkOp_plain {ir : PackedIrProg} {c : SliceCtx} {op : IrOpView} {b : CodeBuf} {o : Array UInt32} {f : Array QueuedFaultStub} {m : Array QueuedMemCall} {last : UInt32} {pc cu : Nat}
+    (hf : slotFaults c.env.isInvalidCallImm false op = []) (hm : (match op with | .callImm _ => False | _ => True)) (hs : selectPair64 ir (fixedFrame4K c.env.ver c.env.cfg) pc c.stop op = none) :
+    walkOp ir c op ⟨b, o, f, m, last, pc, cu⟩ =
+      ⟨emitOpToBuf b { c.env with traps := c.env.sharedTraps, memCallStub := none } pc op, o, f, m, b.bytes.size.toUInt32, pc + opSlotStride op, cu + machOpMaxCu op⟩ := by
+  unfold walkOp
+  dsimp only
+  rw [hf, hs]
+  cases op <;> first | exact hm.elim | rfl
+
+set_option maxHeartbeats 1000000 in
+open IrOpView in
+theorem walk_plain {ir : PackedIrProg} {c : SliceCtx} {lo hi : UInt64} {b : CodeBuf} {o : Array UInt32} {f : Array QueuedFaultStub} {m : Array QueuedMemCall} {last : UInt32} {pc cu : Nat}
+    (h : rawClass ir pc c.stop lo = .plain) :
+    walkOp ir c (decodeSlot lo hi) ⟨b, o, f, m, last, pc, cu⟩ =
+      ⟨emitRaw b c.env (fixedFrame4K c.env.ver c.env.cfg) pc lo hi 0, o, f, m, b.bytes.size.toUInt32, pc + (if byte0 lo == 6 then 2 else if byte0 lo == 28 then 2 else 1), cu + if byte0 lo == 28 then 2 else 1⟩ := by
+  unfold rawClass at h
+  unfold emitRaw decodeSlot
+  generalize byte0 lo = tag at h ⊢
+  revert h
+  split <;> intro h
+  all_goals first
+    | exact RawClass.noConfusion h
+    | exact (walkOp_plain (op := .lddw _ _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | exact (walkOp_plain (op := .ja _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | exact (walkOp_plain (op := .jcc64Imm _ _ _ _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | exact (walkOp_plain (op := .jcc64Reg _ _ _ _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | exact (walkOp_plain (op := .fastFrameStoreImm _ _ _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | exact (walkOp_plain (op := .checkedWindow _ _ _ _ _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | exact (walkOp_plain (op := .fastWinStoreImm _ _ _ _ _ _) rfl trivial (selectPair64_none trivial)).trans rfl
+    | (split at h
+       · exact RawClass.noConfusion h
+       · rename_i hd
+         have hd := Bool.eq_false_iff.mpr hd
+         first
+           | exact (walkOp_plain (op := .alu64Imm _ _ _) ((slotFaults_alu _ hd).1 _ _) trivial (selectPair64_none trivial)).trans rfl
+           | exact (walkOp_plain (op := .alu64Reg _ _ _) ((slotFaults_alu _ hd).2.1 _ _) trivial (selectPair64_none trivial)).trans rfl
+           | exact (walkOp_plain (op := .alu32Imm _ _ _) ((slotFaults_alu _ hd).2.2.1 _ _) trivial (selectPair64_none trivial)).trans rfl
+           | exact (walkOp_plain (op := .alu32Reg _ _ _) ((slotFaults_alu _ hd).2.2.2.1 _ _) trivial (selectPair64_none trivial)).trans rfl
+           | exact (walkOp_plain (op := .fusedCmpBranch _ _ _ _ _ _ _ _ _) ((slotFaults_alu _ hd).2.2.2.2 _ _ _ _ _ _ _ _) trivial (selectPair64_none trivial)).trans rfl
+           | exact (walkOp_plain (op := .fastFrameLoad _ _ _) rfl trivial (selectPair64_none hd)).trans rfl
+           | exact (walkOp_plain (op := .fastFrameStoreReg _ _ _) rfl trivial (selectPair64_none hd)).trans rfl
+           | exact (walkOp_plain (op := .fastWinLoad _ _ _ _ _ _) rfl trivial (selectPair64_none hd)).trans rfl
+           | exact (walkOp_plain (op := .fastWinStoreReg _ _ _ _ _ _) rfl trivial (selectPair64_none hd)).trans rfl)
+
+open IrOpView in
+theorem rawClass_access {ir : PackedIrProg} {pc stop : Nat} {lo : UInt64} :
+    (rawClass ir pc stop lo = .load → byte0 lo = 7) ∧ (rawClass ir pc stop lo = .store → byte0 lo = 8 ∨ byte0 lo = 9) := by
+  unfold rawClass
+  refine ⟨?_, ?_⟩
+  all_goals
+    intro h
+    split at h <;> first
+      | assumption
+      | exact .inl (by assumption)
+      | exact .inr (by assumption)
+      | exact RawClass.noConfusion h
+      | (split at h <;> exact RawClass.noConfusion h)
+
+open IrOpView in
+theorem walk_access {ir : PackedIrProg} {c : SliceCtx} {lo hi : UInt64} {b : CodeBuf} {o : Array UInt32} {f : Array QueuedFaultStub} {m : Array QueuedMemCall} {last : UInt32} {pc cu : Nat} :
+    (rawClass ir pc c.stop lo = .load → walkOp ir c (decodeSlot lo hi) ⟨b, o, f, m, last, pc, cu⟩ =
+      ⟨emitRaw b c.env (fixedFrame4K c.env.ver c.env.cfg) pc lo hi o.size.toUInt32, o.push 0, f.push (accessStub c o.size.toUInt32 pc cu faultKindLoadAv lo), m, b.bytes.size.toUInt32, pc + 1, cu + 1⟩) ∧
+    (rawClass ir pc c.stop lo = .store → walkOp ir c (decodeSlot lo hi) ⟨b, o, f, m, last, pc, cu⟩ =
+      ⟨emitRaw b c.env (fixedFrame4K c.env.ver c.env.cfg) pc lo hi o.size.toUInt32, o.push 0, f.push (accessStub c o.size.toUInt32 pc cu faultKindStoreAv lo), m, b.bytes.size.toUInt32, pc + 1, cu + 1⟩) := by
+  refine ⟨fun h => ?_, fun h => ?_⟩
+  · have e : byte0 lo = 7 := rawClass_access.1 h
+    unfold decodeSlot emitRaw
+    rw [e]
+    unfold walkOp
+    dsimp only
+    rw [selectPair64_none trivial]
+    rfl
+  · rcases rawClass_access.2 h with e | e
+    all_goals
+      unfold decodeSlot emitRaw
+      rw [e]
+      unfold walkOp
+      dsimp only
+      rw [selectPair64_none trivial]
+      rfl
+
+open IrOpView in
+theorem walkRaw_eq (ir : PackedIrProg) (c : SliceCtx) : ∀ (n pc cu : Nat) (b : CodeBuf) (o : Array UInt32) (f : Array QueuedFaultStub) (m : Array QueuedMemCall) (last : UInt32),
+    walkRaw ir c (fixedFrame4K c.env.ver c.env.cfg) n pc cu b o f m last b.bytes.size.toUInt32 = walkSlots ir c n ⟨b, o, f, m, last, pc, cu⟩ := by
+  intro n
+  induction n with
+  | zero => intros; rfl
+  | succ n ih =>
+    intro pc cu b o f m last
+    rw [walkRaw]
+    by_cases hp : pc < c.stop
+    · rw [walkSlots, ite_eq_left hp, ite_eq_left (show (SlotWalk.mk b o f m last pc cu).pc < c.stop from hp)]
+      show _ = walkSlots ir c n (walkOp ir c (decodeSlot (ir.getSlotRaw pc).1 (ir.getSlotRaw pc).2) ⟨b, o, f, m, last, pc, cu⟩)
+      dsimp only
+      split
+      · rename_i h
+        rw [ih, walk_plain h]
+      · rename_i h
+        rw [ih, walk_access.1 h]
+      · rename_i h
+        rw [ih, walk_access.2 h]
+      · exact ih _ _ _ _ _ _ _
+    · rw [ite_eq_right hp, walkSlots_done hp]
+
+def walkSlotsRaw (ir : PackedIrProg) (c : SliceCtx) (n : Nat) (t : SlotWalk) : SlotWalk :=
+  match t with
+  | ⟨b, o, f, m, last, pc, cu⟩ =>
+    let at' := sliceBodyStart b
+    walkRaw ir c (fixedFrame4K c.env.ver c.env.cfg) n pc cu at'.1 o f m last at'.2
+
+@[csimp] theorem walkSlots_eq_raw : @walkSlots = @walkSlotsRaw := by
+  funext ir c n t
+  exact (walkRaw_eq ir c n _ _ _ _ _ _ _).symm
+
+#trjitt_verify_axioms walkSlots_eq_raw
+
 /-- Emit code and fixups. The first targets already contain the block offsets. -/
 def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
   let nBlks := plan.blocks.size
@@ -1829,6 +2279,15 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         buf := emitBlockHeaderToBuf buf blk.blockMaxCu oocTgt
         -- The word in front of the last operation emitted so far
         let mut last : UInt32 := buf.bytes.size.toUInt32
+        let slotEnv : EmitEnv := {
+          baseEnv with
+          isNearBlock := isNearInIsland
+          -- Upper bounds use long branches. Stay within the hot
+          -- island so no unmeasured cold footer can intervene.
+          bitNear := fun tgt =>
+            isNearInIsland tgt &&
+              bounds[max bi tgt.toNat + 1]! - bounds[min bi tgt.toNat]! < 8192
+        }
         -- Emit slices inside block, queueing island-local fault & deopt stubs as needed
         for si in IdxRange.mk 0 blk.slices.size do
           let sl := blk.slices[si]!
@@ -1881,52 +2340,14 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
               { targetId := missTgt1, deoptTarget := deoptTgt1, resumeAfterGuard := afterTgt1, guard := g1 }
           let (start, body) := sliceBodyStart buf
           buf := start
-          -- Walk ops in slice, allocating compact per-trapping-op island-local stubs (total `for`, zero `partial`!)
-          let mut curPc := sl.startPc.toNat
-          let mut cuUsed := sl.cuConsumedBefore.toNat
           let endPc := sl.endPc.toNat
-          for _ in IdxRange.mk 0 (endPc - sl.startPc.toNat) do
-            if curPc < endPc then
-              last := buf.bytes.size.toUInt32
-              let op := ir.getSlot curPc
-              let stride := opSlotStride op
-              let cuBefore := cuUsed
-              let opCu := machOpMaxCu op
-              cuUsed := cuBefore + opCu
-              -- For `.fusedCmpBranch`, a div/sdiv trap fires on slot 0 (1 CU consumed), not slot 1.
-              let trapCuUsed :=
-                match op with
-                | .fusedCmpBranch _ _ _ _ _ _ _ _ _ => cuBefore + 1
-                | _ => cuUsed
-              let cuRefund := if blk.blockMaxCu.toNat ≥ trapCuUsed then blk.blockMaxCu.toNat - trapCuUsed else 0
-              -- Allocate stubs only for ops that can trap
-              let (traps, offs', faults') := allocFaults (slotFaults baseEnv.isInvalidCallImm false op)
-                curPc cuRefund baseEnv.sharedTraps targetOffs islandFaultStubs
-              let (mc?, offs'', mcs') := allocMemCall
-                (match op with | .callImm t => callKeyAt ir blk.startPc.toNat curPc t | _ => none)
-                offs' islandMemCalls
-              targetOffs := offs''
-              islandFaultStubs := faults'
-              islandMemCalls := mcs'
-              let opEnv : EmitEnv := {
-                baseEnv with
-                isNearBlock := isNearInIsland
-                -- Upper bounds use long branches. Stay within the hot
-                -- island so no unmeasured cold footer can intervene.
-                bitNear := fun tgt =>
-                  isNearInIsland tgt &&
-                    bounds[max bi tgt.toNat + 1]! - bounds[min bi tgt.toNat]! < 8192
-                traps := traps
-                memCallStub := mc?
-              }
-              match selectPair64 ir (fixedFrame4K plan.version plan.cfg) curPc endPc op with
-              | some pair =>
-                buf := buf.emitArm64Word pair.word
-                cuUsed := cuUsed + 1
-                curPc := curPc + 2
-              | none =>
-                buf := emitOpToBuf buf opEnv curPc op
-                curPc := curPc + stride
+          let ⟨out, offs', faults', mcs', last', _, _⟩ := walkSlots ir ⟨slotEnv, blk.startPc.toNat, blk.blockMaxCu.toNat, endPc⟩ (endPc - sl.startPc.toNat)
+            ⟨buf, targetOffs, islandFaultStubs, islandMemCalls, last, sl.startPc.toNat, sl.cuConsumedBefore.toNat⟩
+          buf := out
+          targetOffs := offs'
+          islandFaultStubs := faults'
+          islandMemCalls := mcs'
+          last := last'
           -- The checks of this slice serve the next block too: enter it behind its own. A cold replay goes on at the original branch.
           if si == 0 && edges[bi]!.reuseNext && isNearInIsland (bi + 1).toUInt32 then
             let pc := sl.endPc.toNat

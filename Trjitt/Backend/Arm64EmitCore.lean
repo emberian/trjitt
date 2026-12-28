@@ -5,6 +5,7 @@ import Trjitt.Ir.PackedIr
 import Trjitt.Backend.MachPlan
 import Trjitt.Backend.Arm64IsaLemmas
 import Trjitt.Emit.Arm64Encoder
+import Trjitt.Emit.Arm64FastEncoder
 import Trjitt.Emit.ConstDiv
 import Trjitt.Tactics.FrameSpec
 
@@ -107,14 +108,29 @@ abbrev fixupCbz32   : UInt8 := 6  -- `CBZ Wt, imm19` (preserves `Rt` in bits `[4
 @[inline] def encodeAdc64 (rd rn rm : BitVec 5) : BitVec 32 :=
   0x9a000000#32 ||| (rm.setWidth 32 <<< 16) ||| (rn.setWidth 32 <<< 5) ||| rd.setWidth 32
 
+def encodeAdc64W (rd : BitVec 5) (rn : BitVec 5) (rm : BitVec 5) : BitVec 32 := UInt32.toBitVec (0x9a000000 ||| fld rm 16 ||| fld rn 5 ||| low rd)
+@[csimp] theorem encodeAdc64_eq : @encodeAdc64 = @encodeAdc64W := by
+  funext rd rn rm; simp only [encodeAdc64, encodeAdc64W, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeAdc64_eq
+
 /-- `SBC Xd, Xn, Xm` (`DPR.Add_sub_carry`, `sf=1, op=1, S=0`). -/
 @[inline] def encodeSbc64 (rd rn rm : BitVec 5) : BitVec 32 :=
   0xda000000#32 ||| (rm.setWidth 32 <<< 16) ||| (rn.setWidth 32 <<< 5) ||| rd.setWidth 32
+
+def encodeSbc64W (rd : BitVec 5) (rn : BitVec 5) (rm : BitVec 5) : BitVec 32 := UInt32.toBitVec (0xda000000 ||| fld rm 16 ||| fld rn 5 ||| low rd)
+@[csimp] theorem encodeSbc64_eq : @encodeSbc64 = @encodeSbc64W := by
+  funext rd rn rm; simp only [encodeSbc64, encodeSbc64W, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeSbc64_eq
 
 /-- `CSINC Xd, Xn, Xm, cond` (`DPR.Conditional_select`, `sf=1, op=0, S=0, op2=0b01`). -/
 @[inline] def encodeCsinc64 (rd rn rm : BitVec 5) (cond : BitVec 4) : BitVec 32 :=
   0x9a800400#32 ||| (rm.setWidth 32 <<< 16) ||| (cond.setWidth 32 <<< 12) |||
     (rn.setWidth 32 <<< 5) ||| rd.setWidth 32
+
+def encodeCsinc64W (rd : BitVec 5) (rn : BitVec 5) (rm : BitVec 5) (cond : BitVec 4) : BitVec 32 := UInt32.toBitVec (0x9a800400 ||| fld rm 16 ||| fld cond 12 ||| fld rn 5 ||| low rd)
+@[csimp] theorem encodeCsinc64_eq : @encodeCsinc64 = @encodeCsinc64W := by
+  funext rd rn rm cond; simp only [encodeCsinc64, encodeCsinc64W, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeCsinc64_eq
 
 /-- `CSET Xd, cond` = `CSINC Xd, XZR, XZR, invert(cond)`. -/
 @[inline] def encodeCset64 (rd : BitVec 5) (cond : BitVec 4) : BitVec 32 :=
@@ -144,25 +160,55 @@ abbrev fixupCbz32   : UInt8 := 6  -- `CBZ Wt, imm19` (preserves `Rt` in bits `[4
 @[inline] def encodeLdur32 (rt rn : BitVec 5) (imm9 : BitVec 9 := 0#9) : BitVec 32 :=
   0xb8400000#32 ||| (imm9.setWidth 32 <<< 12) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32
 
+def encodeLdur32W (rt : BitVec 5) (rn : BitVec 5) (imm9 : BitVec 9) : BitVec 32 := UInt32.toBitVec (0xb8400000 ||| fld imm9 12 ||| fld rn 5 ||| low rt)
+@[csimp] theorem encodeLdur32_eq : @encodeLdur32 = @encodeLdur32W := by
+  funext rt rn imm9; simp only [encodeLdur32, encodeLdur32W, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeLdur32_eq
+
 /-- `STUR Wt, [Xn, #simm9]` (`LDST.Reg_unscaled_imm`, `size=10, VR=0, opc=00`). -/
 @[inline] def encodeStur32 (rt rn : BitVec 5) (imm9 : BitVec 9 := 0#9) : BitVec 32 :=
   0xb8000000#32 ||| (imm9.setWidth 32 <<< 12) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32
+
+def encodeStur32W (rt : BitVec 5) (rn : BitVec 5) (imm9 : BitVec 9) : BitVec 32 := UInt32.toBitVec (0xb8000000 ||| fld imm9 12 ||| fld rn 5 ||| low rt)
+@[csimp] theorem encodeStur32_eq : @encodeStur32 = @encodeStur32W := by
+  funext rt rn imm9; simp only [encodeStur32, encodeStur32W, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeStur32_eq
 
 /-- `LDURH Wt, [Xn, #simm9]` (`LDST.Reg_unscaled_imm`, `size=01, VR=0, opc=01`). -/
 @[inline] def encodeLdurh (rt rn : BitVec 5) (imm9 : BitVec 9 := 0#9) : BitVec 32 :=
   0x78400000#32 ||| (imm9.setWidth 32 <<< 12) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32
 
+def encodeLdurhW (rt : BitVec 5) (rn : BitVec 5) (imm9 : BitVec 9) : BitVec 32 := UInt32.toBitVec (0x78400000 ||| fld imm9 12 ||| fld rn 5 ||| low rt)
+@[csimp] theorem encodeLdurh_eq : @encodeLdurh = @encodeLdurhW := by
+  funext rt rn imm9; simp only [encodeLdurh, encodeLdurhW, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeLdurh_eq
+
 /-- `STURH Wt, [Xn, #simm9]` (`LDST.Reg_unscaled_imm`, `size=01, VR=0, opc=00`). -/
 @[inline] def encodeSturh (rt rn : BitVec 5) (imm9 : BitVec 9 := 0#9) : BitVec 32 :=
   0x78000000#32 ||| (imm9.setWidth 32 <<< 12) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32
+
+def encodeSturhW (rt : BitVec 5) (rn : BitVec 5) (imm9 : BitVec 9) : BitVec 32 := UInt32.toBitVec (0x78000000 ||| fld imm9 12 ||| fld rn 5 ||| low rt)
+@[csimp] theorem encodeSturh_eq : @encodeSturh = @encodeSturhW := by
+  funext rt rn imm9; simp only [encodeSturh, encodeSturhW, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeSturh_eq
 
 /-- `LDURB Wt, [Xn, #simm9]` (`LDST.Reg_unscaled_imm`, `size=00, VR=0, opc=01`). -/
 @[inline] def encodeLdurb (rt rn : BitVec 5) (imm9 : BitVec 9 := 0#9) : BitVec 32 :=
   0x38400000#32 ||| (imm9.setWidth 32 <<< 12) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32
 
+def encodeLdurbW (rt : BitVec 5) (rn : BitVec 5) (imm9 : BitVec 9) : BitVec 32 := UInt32.toBitVec (0x38400000 ||| fld imm9 12 ||| fld rn 5 ||| low rt)
+@[csimp] theorem encodeLdurb_eq : @encodeLdurb = @encodeLdurbW := by
+  funext rt rn imm9; simp only [encodeLdurb, encodeLdurbW, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeLdurb_eq
+
 /-- `STURB Wt, [Xn, #simm9]` (`LDST.Reg_unscaled_imm`, `size=00, VR=0, opc=00`). -/
 @[inline] def encodeSturb (rt rn : BitVec 5) (imm9 : BitVec 9 := 0#9) : BitVec 32 :=
   0x38000000#32 ||| (imm9.setWidth 32 <<< 12) ||| (rn.setWidth 32 <<< 5) ||| rt.setWidth 32
+
+def encodeSturbW (rt : BitVec 5) (rn : BitVec 5) (imm9 : BitVec 9) : BitVec 32 := UInt32.toBitVec (0x38000000 ||| fld imm9 12 ||| fld rn 5 ||| low rt)
+@[csimp] theorem encodeSturb_eq : @encodeSturb = @encodeSturbW := by
+  funext rt rn imm9; simp only [encodeSturb, encodeSturbW, UInt32.toBitVec_or, fld_word, low_word]; rfl
+#trjitt_verify_axioms encodeSturb_eq
 
 /-- `ADR Xd, #simm21` (`DPI.PC_rel_addressing`, `op=0`). -/
 @[inline] def encodeAdr (rd : BitVec 5) (imm21 : BitVec 21) : BitVec 32 :=
@@ -379,30 +425,46 @@ theorem movLane_16 (imm : UInt64) : movLane imm 16 = BitVec.ofNat 16 ((imm.toNat
 theorem movLane_32 (imm : UInt64) : movLane imm 32 = BitVec.ofNat 16 ((imm.toNat / 4294967296) % 65536) := movLane_eq imm 32 (by decide)
 theorem movLane_48 (imm : UInt64) : movLane imm 48 = BitVec.ofNat 16 ((imm.toNat / 281474976710656) % 65536) := movLane_eq imm 48 (by decide)
 
-@[inline] def measureMovImm64Lanes (imm : UInt64) : Nat :=
-  let h0 : BitVec 16 := movLane imm 0
-  let h1 : BitVec 16 := movLane imm 16
-  let h2 : BitVec 16 := movLane imm 32
-  let h3 : BitVec 16 := movLane imm 48
-  if h1 == 0xFFFF#16 && h2 == 0xFFFF#16 && h3 == 0xFFFF#16 then
-    1
-  else if h2 == 0xFFFF#16 && h3 == 0xFFFF#16 then
-    2
-  else if h0 == 0#16 && h1 == 0#16 && h3 == 0#16 && h2 != 0#16 then
-    1
-  else if h0 == 0#16 && h2 == 0#16 && h3 == 0#16 && h1 != 0#16 then
-    1
-  else if h0 == 0#16 && h1 == 0#16 && h2 == 0#16 && h3 != 0#16 then
-    1
-  else
-    1 + (if h1 == 0#16 then 0 else 1) +
-        (if h2 == 0#16 then 0 else 1) +
-        (if h3 == 0#16 then 0 else 1)
+@[inline] private def lane1 (h : UInt16) : Nat := if h == 0 then 0 else 1
+
+/-- The words of a constant whose lanes are not mostly ones. -/
+@[inline] private def laneSum (h0 h1 h2 h3 : UInt16) : Nat :=
+  let s := lane1 h1 + lane1 h2 + lane1 h3
+  if s == 1 then (if h0 == 0 then 1 else 2) else 1 + s
+
+def measureMovImm64Lanes (imm : UInt64) : Nat :=
+  let h0 := (imm >>> 0).toUInt16
+  let h1 := (imm >>> 16).toUInt16
+  let h2 := (imm >>> 32).toUInt16
+  let h3 := (imm >>> 48).toUInt16
+  if imm >>> 32 == 0xFFFFFFFF then (if h1 == 0xFFFF then 1 else 2) else laneSum h0 h1 h2 h3
+
+private theorem ones_iff (x : UInt64) : (x >>> 32 == 0xFFFFFFFF) = ((x >>> 32).toUInt16 == 0xFFFF && (x >>> 48).toUInt16 == 0xFFFF) := by
+  rw [Bool.eq_iff_iff, Bool.and_eq_true, beq_iff_eq, beq_iff_eq, beq_iff_eq, ← UInt64.toNat_inj, ← UInt16.toNat_inj, ← UInt16.toNat_inj]
+  have := x.toNat_lt
+  simp only [UInt64.toNat_toUInt16, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow, UInt64.reduceToNat, UInt16.reduceToNat, Nat.reduceMod, Nat.reducePow]
+  omega
+
+private theorem lane_beq (h k : UInt16) : (h.toBitVec == k.toBitVec) = (h == k) := by
+  rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq]; exact ⟨UInt16.eq_of_toBitVec_eq, congrArg _⟩
 
 @[csimp] theorem measureMovImm64Words_eq_lanes : @measureMovImm64Words = @measureMovImm64Lanes := by
   funext imm
   unfold measureMovImm64Words measureMovImm64Lanes
-  rw [movLane_0, movLane_16, movLane_32, movLane_48]
+  rw [← movLane_0, ← movLane_16, ← movLane_32, ← movLane_48]
+  unfold movLane laneSum lane1
+  dsimp only
+  rw [ones_iff]
+  generalize (imm >>> 0).toUInt16 = h0
+  generalize (imm >>> 16).toUInt16 = h1
+  generalize (imm >>> 32).toUInt16 = h2
+  generalize (imm >>> 48).toUInt16 = h3
+  rw [show (0xFFFF#16 : BitVec 16) = (0xFFFF : UInt16).toBitVec from rfl, show (0#16 : BitVec 16) = (0 : UInt16).toBitVec from rfl]
+  simp only [bne, lane_beq]
+  have hn : ∀ h : UInt16, (h == 0) = true → (h == 0xFFFF) = false := fun h e => by rw [beq_iff_eq.mp e]; rfl
+  have n1 := hn h1; have n2 := hn h2; have n3 := hn h3
+  cases a0 : h0 == 0 <;> cases a1 : h1 == 0 <;> cases a2 : h2 == 0 <;> cases a3 : h3 == 0 <;>
+    cases b1 : h1 == 0xFFFF <;> cases b2 : h2 == 0xFFFF <;> cases b3 : h3 == 0xFFFF <;> simp_all
 
 def emitMovImm64Lanes (b : CodeBuf) (rd : BitVec 5) (imm : UInt64) : CodeBuf :=
   let h0 : BitVec 16 := movLane imm 0

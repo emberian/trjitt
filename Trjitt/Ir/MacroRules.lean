@@ -2222,6 +2222,351 @@ def scanCandidate (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16)
         matchCsel64 p1 fl exitMask live flow pc
     | _ => none
 
+/-! ### Dispatch on two tags
+
+`scanCandidate` asks its matchers one after the other, and each looks at the second slot of its span first. The compiled code looks at that slot once and asks only the matchers that accept its tag. -/
+
+section TagDispatch
+
+private theorem guard_ok {P : Prop} [Decidable P] {α : Type} {k : PLift P → Option α} (h : ∀ a, k a = none) : (guardP P >>= k) = none := by
+  unfold guardP
+  split
+  · exact h _
+  · rfl
+
+private theorem guard_no {P : Prop} [Decidable P] {α : Type} {k : PLift P → Option α} (h : ¬ P) : (guardP P >>= k) = none := by
+  unfold guardP
+  rw [dite_eq_right h]; rfl
+
+private theorem or_none {α : Type} {a : Option α} {b : Unit → Option α} (h : a = none) : orElseCert a b = b () := by rw [h]; rfl
+
+variable {p : PackedIrProg} {fl : ProgFlags} {m : UInt16} {live : ByteArray} {flow : ExactFlow} {pc : Nat}
+
+private theorem rot64_none (h : ¬ (following p pc == .imm64) = true) : matchRot64Imm p fl m live pc = none := by unfold matchRot64Imm; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h)
+private theorem rot32_none (h : ¬ (following p pc == .imm32) = true) : matchRot32Imm p fl m live pc = none := by unfold matchRot32Imm; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h)
+private theorem zext_none (h : ¬ (following p pc == .imm64) = true) : matchZextShift64 p fl m live pc = none := by unfold matchZextShift64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h)
+private theorem sext_none (h : ¬ (following p pc == .imm64) = true) : matchSextShift64 p fl m live pc = none := by unfold matchSextShift64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h)
+private theorem ubfx_none (h : ¬ (following p pc == .imm64) = true) : matchUbfx64 p fl m live pc = none := by unfold matchUbfx64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h)
+private theorem lea_none (h : ¬ (following p pc == .imm64) = true) : matchLeaImm64 p fl m live pc = none := by unfold matchLeaImm64; exact guard_ok fun ⟨_⟩ => guard_no h
+private theorem shiftAdd_none (h : ¬ (following p pc == .imm64) = true) (h' : ¬ (following p pc == .reg64) = true) : matchShiftAdd64 p fl m live pc = none := by
+  unfold matchShiftAdd64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans ((or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h'))
+private theorem umin_none (h : ¬ (following p pc == .reg64) = true) (h' : ¬ (following p pc == .branchReg64) = true) : matchUMin64 p fl m live flow pc = none := by
+  unfold matchUMin64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans ((or_none (guard_ok fun ⟨_⟩ => guard_no h')).trans (guard_ok fun ⟨_⟩ => guard_no h))
+private theorem umax_none (h : ¬ (following p pc == .reg64) = true) (h' : ¬ (following p pc == .branchReg64) = true) : matchUMax64 p fl m live flow pc = none := by
+  unfold matchUMax64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans ((or_none (guard_ok fun ⟨_⟩ => guard_no h')).trans (guard_ok fun ⟨_⟩ => guard_no h))
+private theorem csel_none (h : ¬ (following p pc == .reg64) = true) (h' : ¬ (following p pc == .branchImm64 || following p pc == .branchReg64) = true) :
+    matchCsel64 p fl m live flow pc = none := by
+  unfold matchCsel64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans ((or_none (guard_ok fun ⟨_⟩ => guard_no h')).trans (guard_ok fun ⟨_⟩ => guard_no h))
+private theorem cset_none (h : ¬ (following p pc == .imm64 || following p pc == .imm32) = true) (h' : ¬ (following p pc == .branchImm64 || following p pc == .branchReg64) = true) :
+    matchBoolCset64 p fl m live flow pc = none := by unfold matchBoolCset64; exact (or_none (guard_ok fun ⟨_⟩ => guard_no h)).trans (guard_ok fun ⟨_⟩ => guard_no h')
+private theorem fused_none (h : ¬ (following p pc == .branchImm64 || following p pc == .branchImm32) = true) : matchFusedCmpBranch p fl m live pc = none := by unfold matchFusedCmpBranch; exact guard_ok fun ⟨_⟩ => guard_no h
+
+private theorem view_ok {α β : Type} {v : Option α} {k : α → Option β} (h : ∀ a, k a = none) : (v >>= k) = none := by
+  cases v with
+  | none => rfl
+  | some a => exact h a
+
+/-- The tag of the second slot, when its operation is known. -/
+private theorem following_of {op : IrOpView} (h : p.getSlot (pc + 1) = op) : following p pc = classifyFollowing op := by unfold following; rw [h]
+
+private theorem view_no {P : Prop} {α : Type} {v : Option (PLift P)} {k : PLift P → Option α} (h : ¬ P) : (v >>= k) = none := by
+  cases v with
+  | none => rfl
+  | some a => exact (h a.down).elim
+
+/-- No branch of a match on the slots of a span survives what is known of its first two. -/
+local macro "no_span" e:ident h:ident : tactic => `(tactic|
+  (split <;> first
+    | rfl
+    | (rename_i h0 _ _; rw [$e:ident] at h0; exact IrOpView.noConfusion h0)
+    | (rename_i h1 _ _; exact absurd (by rw [following_of h1]; rfl) $h:ident)
+    | (rename_i _ h1 _; exact absurd (by rw [following_of h1]; rfl) $h:ident)
+    | exact view_no (by rw [$e:ident]; rintro (h | h) <;> exact IrOpView.noConfusion h)))
+
+private theorem satSub_mov {d s : Reg} (e : p.getSlot pc = .alu64Reg .mov d s) (h : ¬ (following p pc == .reg64) = true) : matchSatSub64 p fl m live flow pc = none := by
+  unfold matchSatSub64
+  refine guard_ok fun ⟨_⟩ => guard_ok fun ⟨_⟩ => (or_none ?_).trans ((or_none ?_).trans ?_)
+  · no_span e h
+  · no_span e h
+  · no_span e h
+
+private theorem satSub_imm {op : IrOpView} (e : p.getSlot pc = op) (ho : match op with | .alu64Imm .. | .alu32Imm .. => True | _ => False) (h : ¬ (following p pc == .branchReg64) = true) :
+    matchSatSub64 p fl m live flow pc = none := by
+  unfold matchSatSub64
+  refine guard_ok fun ⟨_⟩ => guard_ok fun ⟨_⟩ => (or_none ?_).trans ((or_none ?_).trans ?_)
+  · split
+    · rename_i h0 _ _; rw [e] at h0; subst h0; exact ho.elim
+    · rfl
+  · split
+    · rename_i h1 _ _; exact absurd (by rw [following_of h1]; rfl) h
+    · rfl
+  · split
+    · rename_i h0 _ _; rw [e] at h0; subst h0; exact ho.elim
+    · rfl
+
+/-- `mov r, 0` in the second slot. -/
+private theorem no_zero {r : Reg} (h : ¬ (following p pc == .imm64) = true) (h' : ¬ (following p pc == .imm32) = true) :
+    ¬ (p.getSlot (pc + 1) = .alu64Imm .mov r 0 ∨ p.getSlot (pc + 1) = .alu32Imm .mov r 0) := by
+  rintro (e | e)
+  · exact h (by rw [following_of e]; rfl)
+  · exact h' (by rw [following_of e]; rfl)
+
+private theorem satSub_jcc {c : JmpCond} {a b : Reg} {o : Int16} (e : p.getSlot pc = .jcc64Reg c a b o) (h : ¬ (following p pc == .imm64) = true) (h' : ¬ (following p pc == .imm32) = true) :
+    matchSatSub64 p fl m live flow pc = none := by
+  unfold matchSatSub64
+  refine guard_ok fun ⟨_⟩ => guard_ok fun ⟨_⟩ => (or_none ?_).trans ((or_none ?_).trans ?_)
+  · split
+    · exact view_no (no_zero h h')
+    · rfl
+  · no_span e h
+  · no_span e h
+
+private theorem u128Add_none (h : ¬ (following p pc == .branchReg64) = true) (h' : ¬ (following p pc == .reg64) = true) : matchU128Add p fl m live flow pc = none := by
+  unfold matchU128Add
+  refine guard_ok fun ⟨_⟩ => view_ok fun ⟨op0, loDst, loSrc, ⟨h0⟩⟩ => guard_ok fun ⟨_⟩ => (or_none ?_).trans ?_
+  · exact guard_ok fun ⟨_⟩ => view_ok fun ⟨_, _, _, _, ⟨h1⟩⟩ => absurd (by rw [following_of h1]; rfl) h
+  · exact guard_ok fun ⟨_⟩ => view_ok fun ⟨_, _, _, ⟨h1⟩⟩ => absurd (by rw [following_of h1]; rfl) h'
+
+private theorem u128Sub_reg {a : AluOp} {d s : Reg} (e : p.getSlot pc = .alu64Reg a d s) (h : ¬ (following p pc == .branchReg64) = true) : matchU128Sub p fl m live flow pc = none := by
+  unfold matchU128Sub
+  refine guard_ok fun ⟨_⟩ => (or_none ?_).trans ?_
+  · refine guard_ok fun ⟨_⟩ => ?_
+    dsimp only
+    no_span e h
+  · refine guard_ok fun ⟨_⟩ => ?_
+    dsimp only
+    no_span e h
+
+private theorem u128Sub_jcc {c : JmpCond} {a b : Reg} {o : Int16} (e : p.getSlot pc = .jcc64Reg c a b o) (h : ¬ (following p pc == .imm64) = true) : matchU128Sub p fl m live flow pc = none := by
+  unfold matchU128Sub
+  refine guard_ok fun ⟨_⟩ => (or_none ?_).trans ?_
+  · refine guard_ok fun ⟨_⟩ => ?_
+    dsimp only
+    no_span e h
+  · refine guard_ok fun ⟨_⟩ => ?_
+    dsimp only
+    split
+    · refine view_no ?_
+      rintro (h1 | ⟨_, h1⟩) <;> exact h (by rw [following_of h1]; rfl)
+    · rfl
+
+private theorem tag_of_window {lo hi : UInt64} : (∀ {s w d b o x}, IrOpView.decodeSlot lo hi = .fastWinLoad s w d b o x → IrOpView.byte0 lo = 25) ∧
+    (∀ {s w d b o x}, IrOpView.decodeSlot lo hi = .fastWinStoreReg s w d b o x → IrOpView.byte0 lo = 26) := by
+  unfold IrOpView.decodeSlot
+  constructor
+  all_goals
+    intros; rename_i h
+    split at h <;> first | assumption | exact IrOpView.noConfusion h
+
+private theorem winLoad_none {curWin : WinExpect × WinExpect} {hw : curWin = winSpecAt p pc} (h : ¬ IrOpView.byte0 (p.getSlotRaw (pc + 1)).1 = 25) :
+    matchPubkeyEqBranch p fl m live pc curWin hw = none ∧ matchWinLoadPair64 p fl m live pc curWin hw = none := by
+  have h : ∀ {s w d b o x}, p.getSlot (pc + 1) ≠ .fastWinLoad s w d b o x := fun e => h (tag_of_window.1 e)
+  constructor
+  · unfold matchPubkeyEqBranch
+    exact guard_ok fun ⟨_⟩ => guard_ok fun ⟨_⟩ => view_ok fun ⟨_, _, _, _, _, ⟨_⟩⟩ => view_ok fun ⟨_, _, _, _, _, ⟨e⟩⟩ => absurd e h
+  · unfold matchWinLoadPair64
+    refine guard_ok fun ⟨_⟩ => guard_ok fun ⟨_⟩ => ?_
+    dsimp only
+    split
+    · rename_i e; exact absurd e h
+    · rfl
+
+private theorem winStore_none {curWin : WinExpect × WinExpect} {hw : curWin = winSpecAt p pc} (h : ¬ IrOpView.byte0 (p.getSlotRaw (pc + 1)).1 = 26) :
+    matchWinStorePair64 p fl m live pc curWin hw = none := by
+  have h : ∀ {s w d b o x}, p.getSlot (pc + 1) ≠ .fastWinStoreReg s w d b o x := fun e => h (tag_of_window.2 e)
+  unfold matchWinStorePair64
+  refine guard_ok fun ⟨_⟩ => guard_ok fun ⟨_⟩ => ?_
+  dsimp only
+  split
+  · rename_i e; exact absurd e h
+  · rfl
+
+/-- What a slot can open: the arms of `scanCandidate`. -/
+private inductive Opens where
+  | winLoad | winStore | movReg | movReg32 | movImm | addReg | subReg | shl | shr | div64 | div32 | flags | jccReg | jccImm | nothing
+
+private def opens : IrOpView → Opens
+  | .fastWinLoad .. => .winLoad
+  | .fastWinStoreReg .. => .winStore
+  | .alu64Reg a _ _ => match a with | .mov => .movReg | .add => .addReg | .sub => .subReg | _ => .flags
+  | .alu32Reg a _ _ => match a with | .mov => .movReg32 | _ => .flags
+  | .alu64Imm a _ _ => match a with | .mov => .movImm | .lsh => .shl | .rsh => .shr | .div | .mod => .div64 | _ => .flags
+  | .alu32Imm a _ _ => match a with | .mov => .movImm | .div | .mod => .div32 | _ => .flags
+  | .jcc64Reg .. => .jccReg
+  | .jcc64Imm .. => .jccImm
+  | _ => .nothing
+
+open IrOpView in
+@[inline] private def opensRaw (lo : UInt64) : Opens :=
+  match byte0 lo with
+  | 25 => .winLoad
+  | 26 => .winStore
+  | 2 => match aluOpOfU8 (byte1 lo) with | .mov => .movReg | .add => .addReg | .sub => .subReg | _ => .flags
+  | 4 => match aluOpOfU8 (byte1 lo) with | .mov => .movReg32 | _ => .flags
+  | 1 => match aluOpOfU8 (byte1 lo) with | .mov => .movImm | .lsh => .shl | .rsh => .shr | .div | .mod => .div64 | _ => .flags
+  | 3 => match aluOpOfU8 (byte1 lo) with | .mov => .movImm | .div | .mod => .div32 | _ => .flags
+  | 12 => .jccReg
+  | 11 => .jccImm
+  | _ => .nothing
+
+private theorem opensRaw_eq (lo hi : UInt64) : opensRaw lo = opens (IrOpView.decodeSlot lo hi) := by
+  unfold opensRaw IrOpView.decodeSlot
+  generalize IrOpView.byte0 lo = tag
+  split <;> first | rfl | (split <;> first | rfl | contradiction)
+
+/-- `scanCandidate`, asking only the matchers that accept the tag of the second slot. -/
+def scanTagged (p1 : PackedIrProg) (fl : ProgFlags) (exitMask : UInt16) (live : ByteArray) (flow : ExactFlow) : CertifiedScanner p1 fl exitMask live :=
+  fun pc curWin hWinEq =>
+    match opensRaw (p1.getSlotRaw pc).1 with
+    | .nothing => none
+    | .winLoad =>
+      if IrOpView.byte0 (p1.getSlotRaw (pc + 1)).1 = 25 then
+        orElseCert (matchPubkeyEqBranch p1 fl exitMask live pc curWin hWinEq) fun _ => matchWinLoadPair64 p1 fl exitMask live pc curWin hWinEq
+      else none
+    | .winStore => if IrOpView.byte0 (p1.getSlotRaw (pc + 1)).1 = 26 then matchWinStorePair64 p1 fl exitMask live pc curWin hWinEq else none
+    | .movReg =>
+      match following p1 pc with
+      | .imm64 =>
+        orElseCert (matchRot64Imm p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchZextShift64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchSextShift64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchUbfx64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchShiftAdd64 p1 fl exitMask live pc) fun _ =>
+          matchLeaImm64 p1 fl exitMask live pc
+      | .reg64 =>
+        orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchUMin64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchUMax64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchCsel64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchShiftAdd64 p1 fl exitMask live pc) fun _ => none
+      | .imm32 => orElseCert (matchRot32Imm p1 fl exitMask live pc) fun _ => none
+      | .branchReg64 =>
+        orElseCert (matchUMin64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchUMax64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchCsel64 p1 fl exitMask live flow pc) fun _ => none
+      | .branchImm64 => orElseCert (matchCsel64 p1 fl exitMask live flow pc) fun _ => none
+      | _ => none
+    | .movReg32 => match following p1 pc with | .imm32 => matchRot32Imm p1 fl exitMask live pc | _ => none
+    | .movImm =>
+      match following p1 pc with
+      | .branchReg64 => orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ => matchBoolCset64 p1 fl exitMask live flow pc
+      | .imm64 | .imm32 | .branchImm64 => matchBoolCset64 p1 fl exitMask live flow pc
+      | _ => none
+    | .addReg =>
+      match following p1 pc with
+      | .branchReg64 | .reg64 => orElseCert (matchU128Add p1 fl exitMask live flow pc) fun _ => none
+      | .branchImm64 | .branchImm32 => matchFusedCmpBranch p1 fl exitMask live pc
+      | _ => none
+    | .subReg =>
+      match following p1 pc with
+      | .branchReg64 => orElseCert (matchU128Sub p1 fl exitMask live flow pc) fun _ => none
+      | .branchImm64 | .branchImm32 => matchFusedCmpBranch p1 fl exitMask live pc
+      | _ => none
+    | .shl =>
+      match following p1 pc with
+      | .imm64 =>
+        orElseCert (matchZextShift64 p1 fl exitMask live pc) fun _ =>
+        orElseCert (matchSextShift64 p1 fl exitMask live pc) fun _ =>
+          matchShiftAdd64 p1 fl exitMask live pc
+      | .reg64 => matchShiftAdd64 p1 fl exitMask live pc
+      | _ => none
+    | .shr => match following p1 pc with | .imm64 => matchUbfx64 p1 fl exitMask live pc | _ => none
+    | .div64 => matchConstUdiv64 p1 fl exitMask live pc
+    | .div32 => matchConstUdiv32 p1 fl exitMask live pc
+    | .flags => match following p1 pc with | .branchImm64 | .branchImm32 => matchFusedCmpBranch p1 fl exitMask live pc | _ => none
+    | .jccReg =>
+      match following p1 pc with
+      | .imm64 =>
+        orElseCert (matchU128Sub p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ => none
+      | .imm32 =>
+        orElseCert (matchSatSub64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ => none
+      | .reg64 =>
+        orElseCert (matchUMin64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchUMax64 p1 fl exitMask live flow pc) fun _ =>
+          matchCsel64 p1 fl exitMask live flow pc
+      | .branchReg64 =>
+        orElseCert (matchUMin64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchUMax64 p1 fl exitMask live flow pc) fun _ =>
+        orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ =>
+          matchCsel64 p1 fl exitMask live flow pc
+      | .branchImm64 =>
+        orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ =>
+          matchCsel64 p1 fl exitMask live flow pc
+      | _ => none
+    | .jccImm =>
+      match following p1 pc with
+      | .imm64 | .imm32 => orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ => none
+      | .reg64 => matchCsel64 p1 fl exitMask live flow pc
+      | .branchReg64 | .branchImm64 =>
+        orElseCert (matchBoolCset64 p1 fl exitMask live flow pc) fun _ =>
+          matchCsel64 p1 fl exitMask live flow pc
+      | _ => none
+
+private theorem or_congr {α : Type} {a : Option α} {b b' : Unit → Option α} (h : b () = b' ()) : orElseCert a b = orElseCert a b' := by unfold orElseCert; split <;> first | rfl | exact h
+
+/-- Drop the matchers that `f`, the tag of the second slot, rules out. -/
+local macro "drop_none" e:ident f:ident : tactic => `(tactic|
+  repeat (first
+    | with_reducible rfl
+    | with_reducible exact rot32_none (by rw [$f:ident]; decide)
+    | with_reducible exact lea_none (by rw [$f:ident]; decide)
+    | with_reducible exact ubfx_none (by rw [$f:ident]; decide)
+    | with_reducible exact fused_none (by rw [$f:ident]; decide)
+    | with_reducible exact shiftAdd_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide)
+    | with_reducible exact csel_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide)
+    | with_reducible exact cset_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide)
+    | with_reducible refine (or_none (rot64_none (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (rot32_none (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (zext_none (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (sext_none (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (ubfx_none (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (shiftAdd_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (umin_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (umax_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (csel_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (cset_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (satSub_mov $e (by rw [$f:ident]; decide))).trans ?_
+    | refine (or_none (satSub_imm $e trivial (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (satSub_jcc $e (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (u128Add_none (by rw [$f:ident]; decide) (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (u128Sub_reg $e (by rw [$f:ident]; decide))).trans ?_
+    | with_reducible refine (or_none (u128Sub_jcc $e (by rw [$f:ident]; decide))).trans ?_
+    | refine or_congr ?_))
+
+set_option maxHeartbeats 2000000 in
+@[csimp] theorem scanCandidate_eq_tagged : @scanCandidate = @scanTagged := by
+  funext p fl m live flow pc win hw
+  unfold scanCandidate scanTagged
+  rw [opensRaw_eq _ (p.getSlotRaw pc).2, show IrOpView.decodeSlot (p.getSlotRaw pc).1 (p.getSlotRaw pc).2 = p.getSlot pc from rfl]
+  generalize e : p.getSlot pc = op
+  cases op with
+  | fastWinLoad =>
+    dsimp only [opens]
+    by_cases h : IrOpView.byte0 (p.getSlotRaw (pc + 1)).1 = 25
+    · rw [ite_eq_left h]
+    · rw [ite_eq_right h]
+      have h := @winLoad_none p fl m live pc win hw h
+      exact (or_none h.1).trans h.2
+  | fastWinStoreReg =>
+    dsimp only [opens]
+    by_cases h : IrOpView.byte0 (p.getSlotRaw (pc + 1)).1 = 26
+    · rw [ite_eq_left h]
+    · rw [ite_eq_right h]; exact winStore_none h
+  | alu64Reg a d s => cases a <;> dsimp only [opens] <;> cases f : following p pc <;> dsimp only <;> drop_none e f
+  | alu32Reg a d s => cases a <;> dsimp only [opens] <;> cases f : following p pc <;> dsimp only <;> drop_none e f
+  | alu64Imm a d s => cases a <;> dsimp only [opens] <;> cases f : following p pc <;> dsimp only <;> drop_none e f
+  | alu32Imm a d s => cases a <;> dsimp only [opens] <;> cases f : following p pc <;> dsimp only <;> drop_none e f
+  | jcc64Reg c a b o => dsimp only [opens]; cases f : following p pc <;> dsimp only <;> drop_none e f
+  | jcc64Imm c a o i => dsimp only [opens]; cases f : following p pc <;> dsimp only <;> drop_none e f
+  | _ => rfl
+
+#trjitt_verify_axioms scanCandidate_eq_tagged
+
+end TagDispatch
+
 /-- A straight-line rewrite needs every direct branch to miss the interior of its span. The
     leader set alone does not say so: a target can have moved to raw `callx` dispatch, or been
     dropped from the leaders by specialization. The edge counts of `flow` decide it for every

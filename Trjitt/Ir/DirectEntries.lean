@@ -949,6 +949,109 @@ def allShort (base : BitSet) : Nat → Nat → Nat → Bool
     else if len ≥ maxBlock - 1 then false
     else allShort base n (pc+1) (len+1)
 
+/-! A nonzero word in the leader bitmap contains at least one start in its
+64 slots. The distance from the last start is then at most 64. Keep an
+upper bound on that distance and check it before each word. If the bound
+is inconclusive, use the original bit-by-bit test. -/
+
+private def shortWords (bytes : ByteArray) : Nat → Nat → Nat → Bool
+  | 0, _, bound => decide (bound + 63 < maxBlock)
+  | n + 1, off, bound =>
+    if bound + 64 < maxBlock then
+      shortWords bytes n (off + 8) (if FastByteSlab.baReadU64LE bytes off == 0 then bound + 64 else 64)
+    else false
+
+private theorem leader_of_word (base : BitSet) (off : Nat) (h : FastByteSlab.baReadU64LE base.bytes off ≠ 0) :
+    ∃ j, 8 * off ≤ j ∧ j < 8 * off + 64 ∧ base.test j = true := by
+  apply Classical.byContradiction
+  intro noneSet
+  apply h
+  unfold FastByteSlab.baReadU64LE
+  split
+  · rename_i hsz
+    have zero : ∀ j, off ≤ j → j < off + 8 → base.bytes.get! j = 0 := by
+      intro j hj hk
+      apply SlabCursor.u8_all (P := fun x => (∀ k : Fin 8, ((x >>> k.val.toUInt8) &&& 1 == 1) ≠ true) → x = 0)
+        (by decide +kernel) (base.bytes.get! j)
+      intro k hbit
+      apply noneSet
+      refine ⟨8 * j + k.val, by omega, by omega, ?_⟩
+      unfold BitSet.test
+      dsimp only
+      rw [show (8 * j + k.val) / 8 = j by omega, show (8 * j + k.val) % 8 = k.val by omega,
+        ite_eq_left (by omega : j < base.bytes.size)]
+      exact hbit
+    unfold FastByteSlab.baReadU32LE
+    rw [ite_eq_left (by omega : off + 4 ≤ base.bytes.size), ite_eq_left (by omega : off + 4 + 4 ≤ base.bytes.size),
+        zero off (by omega) (by omega), zero (off + 1) (by omega) (by omega),
+        zero (off + 2) (by omega) (by omega), zero (off + 3) (by omega) (by omega),
+        zero (off + 4) (by omega) (by omega), zero (off + 4 + 1) (by omega) (by omega),
+        zero (off + 4 + 2) (by omega) (by omega), zero (off + 4 + 3) (by omega) (by omega)]
+    rfl
+  · rfl
+
+/-- Consume a prefix that fits even if it has no starts. The length
+    carried into the suffix is at most the prefix length if it has a start. -/
+private theorem allShort_prefix (base : BitSet) :
+    ∀ k pc len, len + k < maxBlock →
+      ∃ m, m ≤ len + k ∧
+        ((∃ j, pc ≤ j ∧ j < pc + k ∧ base.test j = true) → m ≤ k) ∧
+        ∀ n, allShort base (n + k) pc len = allShort base n (pc + k) m
+  | 0, _, len, _ => ⟨len, Nat.le_refl _, by rintro ⟨j, hj, hk, _⟩; omega, fun _ => rfl⟩
+  | k + 1, pc, len, h => by
+    let next := if base.test pc then 1 else len + 1
+    have hn : next ≤ len + 1 := by unfold next; split <;> omega
+    obtain ⟨m, hm, hs, tail⟩ := allShort_prefix base k (pc + 1) next (by omega)
+    refine ⟨m, by omega, ?_, fun n => ?_⟩
+    · rintro ⟨j, hj, hk, hb⟩
+      by_cases e : j = pc
+      · subst j
+        have : next = 1 := ite_eq_left hb
+        omega
+      · have := hs ⟨j, by omega, by omega, hb⟩
+        omega
+    · rw [Nat.add_succ, allShort, show pc + (k + 1) = pc + 1 + k by omega, ← tail n]
+      unfold next
+      split
+      · rfl
+      · rw [ite_eq_right (by omega : ¬ len ≥ maxBlock - 1)]
+
+private theorem shortWords_sound (base : BitSet) (r : Nat) (hr : r < 64) :
+    ∀ n off bound len, len ≤ bound → shortWords base.bytes n off bound = true →
+      allShort base (r + 64 * n) (8 * off) len = true
+  | 0, off, bound, len, hl, h => by
+    have hb := of_decide_eq_true (show decide (bound + 63 < maxBlock) = true from h)
+    obtain ⟨m, _, _, tail⟩ := allShort_prefix base r (8 * off) len (by omega)
+    rw [show r + 64 * 0 = 0 + r by omega, tail 0]
+    rfl
+  | n + 1, off, bound, len, hl, h => by
+    rw [shortWords] at h
+    split at h
+    · rename_i hb
+      obtain ⟨m, hm, hs, tail⟩ := allShort_prefix base 64 (8 * off) len (by omega)
+      rw [show r + 64 * (n + 1) = r + 64 * n + 64 by omega, tail, show 8 * off + 64 = 8 * (off + 8) by omega]
+      refine shortWords_sound base r hr n (off + 8) _ m ?_ h
+      split
+      · omega
+      · rename_i hn
+        exact hs (leader_of_word base off (fun e => hn (beq_iff_eq.mpr e)))
+    · cases h
+
+/-- Scan whole words only. The last zero to 63 slots fit under the final bound. -/
+def allShortFast (base : BitSet) (n : Nat) : Bool :=
+  if shortWords base.bytes (n / 64) 0 0 then true else allShort base n 0 0
+
+theorem allShortFast_eq (base : BitSet) (n : Nat) : allShortFast base n = allShort base n 0 0 := by
+  unfold allShortFast
+  split
+  · rename_i h
+    have hs := shortWords_sound base (n % 64) (by omega) (n / 64) 0 0 0 (Nat.le_refl _) h
+    rw [Nat.mod_add_div] at hs
+    exact hs.symm
+  · rfl
+
+#trjitt_verify_axioms allShortFast_eq
+
 theorem splitLong_short (p q : PackedIrProg) (base : BitSet) (hq : ∀ i, base.test i = true → q.isLeader i = true) :
     ∀ n pc len len' bs any, len' ≤ len → allShort base n pc len = true → splitLong p q n pc len' bs any = (bs, any)
   | 0, _, _, _, _, _, _, _ => rfl
@@ -1026,7 +1129,7 @@ private theorem splitPoints_eq (p q : PackedIrProg) (base : BitSet) :
 
 /-- Check for a long block first, then commit all validated starts together. -/
 def splitSetFast (p : PackedIrProg) (base : BitSet) : BitSet :=
-  if allShort base p.numSlots 0 0 then base else
+  if allShortFast base p.numSlots then base else
   let q := Backend.Reach.directView { p with leaders := base }
   if base.test p.entryPc then
     let cuts := splitPoints p q p.numSlots 0 0 #[]
@@ -1040,6 +1143,7 @@ def splitSetFast (p : PackedIrProg) (base : BitSet) : BitSet :=
 @[csimp] theorem splitSet_eq_fast : @splitSet = @splitSetFast := by
   funext p base
   unfold splitSetFast
+  rw [allShortFast_eq]
   split
   · rename_i h
     unfold splitSet

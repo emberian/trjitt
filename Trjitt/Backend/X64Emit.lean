@@ -2703,7 +2703,9 @@ private theorem nextPc?_eq (cond : Bool) (p : UInt32) :
 @[noinline] private def bindOffset (t : EmitTasks) (i : Nat) (off : UInt32) : EmitTasks :=
   if i < t.targetOffs.size then { t with targetOffs := t.targetOffs.set! i off } else t
 
-@[inline] private def bindStart (st : EmitState) (pc : UInt32) : EmitState :=
+/-- Keep the state intact across the target lookup. Inlining into the loop
+    drops the state before the lookup and rebuilds it on every iteration. -/
+@[noinline] private def bindStart (st : EmitState) (pc : UInt32) : EmitState :=
   let i := targetIndex st.targets pc.toNat
   let tasks := bindOffset st.toEmitTasks i st.cb.bytes.size.toUInt32
   ⟨tasks, st.cb.markPc pc.toNat⟩
@@ -2714,15 +2716,35 @@ private theorem bindStart_eq (st : EmitState) (pc : UInt32) :
   simp only [bindStart, bindOffset, EmitState.markTargetHere, EmitState.setTargetOff, EmitState.withCb]
   split <;> rfl
 
-/-- A physical fallthrough with no prologue and no incoming invalidation needs
-    only label binding and the ordinary body. Construct an optional successor
-    only on the general path. -/
+/-- Bind the public entry even when the previous block falls through. Only the
+    fallthrough jump skips invalidation. Read the prologue inputs before passing
+    ownership of the state to the label binder. -/
+private def bindEntry (ir : PackedIrProg) (plan : MachPlan) (st : EmitState)
+    (pc : UInt32) (xmm : X64Xmm.Plan) (pro : Option UInt32) : EmitState :=
+  let incoming := (X64Xmm.hint xmm pc.toNat).incoming
+  let (st, direct) := if incoming == 0 then (st, none) else
+    let (s, id) := st.allocTarget
+    (s.withCb (fun b => emitJmpRelaxFixup b id), some id)
+  let st := match pro with
+    | some pid =>
+      let depthFault := st.targets.directDepthFault
+      let held := FrameSaves.count (FrameSaves.codeAt st.targets.frameCodes pc.toNat)
+      (markSliceTarget st pid).withCb fun b =>
+        emitX64CalleePrologue held ir.version plan.cfg depthFault b
+    | none => st
+  let st := bindStart st pc
+  match direct with
+  | some id => markSliceTarget (clearWindows st incoming) id
+  | none => st
+
+/-- An immediate successor rules out both branch inversion and the final jump.
+    Only construct an optional successor on the general path. -/
 @[inline] private def emitAtNext (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
     (blk : MachBlock) (next : Nat) (m : Meter.At) (kind : SliceKind)
     (body : Option UInt32) (route : Option (UInt32 × Meter.At))
     (xmm : X64Xmm.Plan) (pro : Option UInt32) (inv : Bool) : EmitState :=
-  if next = blk.endPc.toNat ∧ pro = none ∧ (X64Xmm.hint xmm blk.startPc.toNat).incoming = 0 then
-    emitOrdinaryBlock ir plan (bindStart st blk.startPc) blk m kind body route xmm
+  if next = blk.endPc.toNat then
+    emitOrdinaryBlock ir plan (bindEntry ir plan st blk.startPc xmm pro) blk m kind body route xmm
   else emitX64Block ir plan st i blk (nextPc? next) m kind body route xmm pro inv
 
 private theorem emitAtNext_eq (ir : PackedIrProg) (plan : MachPlan) (st : EmitState) (i : Nat)
@@ -2734,10 +2756,10 @@ private theorem emitAtNext_eq (ir : PackedIrProg) (plan : MachPlan) (st : EmitSt
   unfold emitAtNext
   split
   · rename_i h
-    obtain ⟨hp, he, hzero⟩ := h
-    subst next pro
+    subst next
     have hb : blk.endPc.toNat < 2^32 := blk.endPc.toNat_lt
-    cases inv <;> simp [emitX64Block, invertAt, hzero, nextPc?, hb, bindStart_eq]
+    cases inv <;> simp [emitX64Block, invertAt, nextPc?, hb, bindEntry, bindStart_eq,
+      markSliceTarget]
   · rfl
 
 #trjitt_verify_axioms emitAtNext_eq

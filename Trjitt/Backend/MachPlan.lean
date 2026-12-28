@@ -652,6 +652,41 @@ theorem readProbeSpan_bounds (slots : ByteArray) (pc : Nat) (dst base : Reg)
 
 #trjitt_verify_axioms readProbeSpan_bounds
 
+/-- The lower bound uses a signed slot offset and an unsigned distance.
+    Widen each before subtraction, including distances with bit 15 set. -/
+private abbrev windowMin (off : Int16) (delta : UInt16) : Int32 :=
+  Int32.ofInt (off.toInt - delta.toNat)
+
+@[inline] private def windowMinFast (off : Int16) (delta : UInt16) : Int32 :=
+  off.toInt32 - Int32.ofUInt32 delta.toUInt32
+
+private theorem widen_delta (d : UInt16) : UInt32.ofNat d.toNat = d.toUInt32 := by
+  apply UInt32.toNat_inj.mp
+  rw [UInt16.toNat_toUInt32]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans d.toNat_lt (by decide))
+
+@[csimp] private theorem windowMin_eq : windowMin = windowMinFast := by
+  funext off delta
+  unfold windowMin windowMinFast
+  rw [Int32.ofInt_sub, ← Int16.toInt_toInt32, Int32.ofInt_toInt, Int32.ofInt_eq_ofNat]
+  rw [← widen_delta]
+  rfl
+
+private abbrev windowNeed (delta : UInt16) (w : MemWidth) : UInt32 :=
+  (delta.toNat + w.bytes.toNat).toUInt32
+
+@[inline] private def windowNeedFast (delta : UInt16) (w : MemWidth) : UInt32 :=
+  delta.toUInt32 + w.bytes.toUInt32
+
+@[csimp] private theorem windowNeed_eq : windowNeed = windowNeedFast := by
+  funext delta w
+  unfold windowNeed windowNeedFast Nat.toUInt32
+  rw [UInt32.ofNat_add, widen_delta]
+  cases w <;> rfl
+
+#trjitt_verify_axioms windowMin_eq
+#trjitt_verify_axioms windowNeed_eq
+
 /-- CPS zero-tuple `.fastWin*` / paired-window classifier (`0` 6-tuple `Prod` allocations,
     `0` `IrOpView` boxes; compiles to unboxed LCNF join points). -/
 @[inline] def fastWinInfoRawCPS {α : Type} (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
@@ -664,10 +699,8 @@ theorem readProbeSpan_bounds (slots : ByteArray) (pc : Nat) (dst base : Reg)
     let base := IrOpView.byte3 lo
     let origOff := Int16.ofUInt16 (IrOpView.half2 lo)
     let delta := IrOpView.half3 lo
-    let minOffI : Int := origOff.toInt - (delta.toNat : Int)
-    let spanN : Nat := delta.toNat + w.bytes.toNat
-    let start := Int32.ofInt minOffI
-    let need := spanN.toUInt32
+    let start := windowMin origOff delta
+    let need := windowNeed delta w
     onHit ws false base start (if extend then readProbeSpan ir.slots pc (IrOpView.byte2 lo) base start need else need)
   else if tag == 26 || tag == 27 then
     let f := IrOpView.byte1 lo
@@ -676,9 +709,7 @@ theorem readProbeSpan_bounds (slots : ByteArray) (pc : Nat) (dst base : Reg)
     let base := IrOpView.byte2 lo
     let origOff := Int16.ofUInt16 (IrOpView.half2 lo)
     let delta := IrOpView.half3 lo
-    let minOffI : Int := origOff.toInt - (delta.toNat : Int)
-    let spanN : Nat := delta.toNat + w.bytes.toNat
-    onHit ws true base (Int32.ofInt minOffI) spanN.toUInt32
+    onHit ws true base (windowMin origOff delta) (windowNeed delta w)
   else if tag ≥ 29 then
     match MacroKind.ofU8 (IrOpView.byte1 lo) with
     | .winLoadPair64 =>
@@ -905,6 +936,43 @@ private theorem plainWords_eq (ir : PackedIrProg) (e : UInt64) (endPc : UInt32) 
     cuConsumedBefore := slCuBefore, sliceCu := slCu, kind := kind
   }
 
+/-- A macro is the only case needing the full carry policy here. Specialize
+    that policy at the constructor selected by the tag, without boxing a slot. -/
+private abbrev stopsMacro (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+    (_ : lo = rawLoAt ir pc) : Bool :=
+  IrOpView.byte0 lo ≥ 29 && !carries (ir.getSlot pc)
+
+@[inline] private def stopsMacroFast (ir : PackedIrProg) (pc : Nat) (lo : UInt64)
+    (_ : lo = rawLoAt ir pc) : Bool :=
+  IrOpView.byte0 lo ≥ 29 &&
+    let hi := rawHiAt ir pc
+    let r01 := IrOpView.half2 lo
+    let r23 := IrOpView.half3 lo
+    !(inline (carries (.macroOp (MacroKind.ofU8 (IrOpView.byte1 lo)) (IrOpView.byte2 lo)
+      (IrOpView.byte3 lo &&& 0x0F) (IrOpView.byte3 lo >>> 4)
+      r01.toUInt8 (r01 >>> 8).toUInt8 r23.toUInt8 (r23 >>> 8).toUInt8
+      (IrOpView.word0 hi) (IrOpView.word1 hi))))
+
+@[csimp] private theorem stopsMacro_eq : stopsMacro = stopsMacroFast := by
+  funext ir pc lo h
+  subst lo
+  have pair : ir.getSlotRaw pc = (rawLoAt ir pc, rawHiAt ir pc) := by
+    rw [PackedIrProg.getSlotRaw_eq_fast]
+    unfold PackedIrProg.getSlotRawFast rawLoAt rawHiAt
+    dsimp only
+    split <;> rfl
+  unfold stopsMacro stopsMacroFast PackedIrProg.getSlot
+  rw [pair]
+  dsimp only
+  by_cases h : IrOpView.byte0 (rawLoAt ir pc) ≥ 29
+  · unfold IrOpView.decodeSlot
+    split <;> first
+      | rfl
+      | (rename_i e; rw [e] at h; exact absurd h (by decide))
+  · simp only [decide_eq_false h, Bool.false_and]
+
+#trjitt_verify_axioms stopsMacro_eq
+
 /-- Standalone structurally-recursive unboxed-scalar guarded-slice scanner (`0` `MProd`s,
     `0` `PSigma`s, `0` intermediate `WindowGuardPlan` boxes, `0` return tuples). -/
 def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
@@ -949,7 +1017,7 @@ def buildGuardedSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
           else
             finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
               g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
-        else if tag ≥ 29 && !carries (ir.getSlot jCur) then
+        else if stopsMacro ir jCur lo rfl then
           finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
             g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1
         else

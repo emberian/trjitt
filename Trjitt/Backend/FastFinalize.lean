@@ -1150,19 +1150,233 @@ private theorem relax_prefix (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
 
 /-! ### Bytes without a label table
 
-Only the table base and destinations used by fixups need translating. A line
-hint is never trusted. Beyond the last checkpoint the search has a known
-answer, so even its final two comparisons can be omitted. -/
+The directory covers 64-byte lines of the original code. Validation and
+directory construction share a forward walk. A constant line needs just
+one load to translate any number of destinations. -/
+
+@[inline] private def prior (ck : ByteArray) (i : Nat) : UInt32 :=
+  if i == 0 then 0 else ckSaved ck (i - 1)
+
+private theorem at_split (ck : ByteArray) (m i : Nat) (off : UInt32)
+    (hi : i < m) (lo : i = 0 ∨ ckEnd ck (i - 1) ≤ off) (up : off < ckEnd ck i) :
+    locateSlab ck m off 16 i = i := by
+  rw [locateSlab, ite_eq_left hi, ite_eq_left up, ite_eq_left (by simpa using lo)]
+
+@[inline] private def lineWord (d : ByteArray) (off : UInt32) : UInt32 :=
+  FastByteSlab.baReadU32LE d ((off >>> 6).toNat * 4)
+
+private theorem lineWord_push (d : ByteArray) (w off : UInt32) (line : Nat)
+    (len : d.size = line * 4) (h : off.toNat < (line + 1) * 64) :
+    lineWord (CodeBuf.pushWord d w) off =
+      if off.toNat < line * 64 then lineWord d off else w := by
+  have sh : (off >>> 6).toNat = off.toNat / 64 := by
+    rw [UInt32.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; rfl
+  unfold lineWord
+  rw [sh]
+  split
+  · exact readWord_prefix (CodeBuf.isPrefix_pushBytes d (CodeBuf.u32LEBytes w)) _ (by omega)
+  · rw [show off.toNat / 64 * 4 = d.size by omega]
+    exact readWord_of_sliceAt (CodeBuf.sliceAt_pushBytes d (CodeBuf.u32LEBytes w))
+
+/-- Low 24 bits hold savings at the line start, bits 24–29 a nonzero
+    transition position, bit 30 distinguishes a four-byte saving from three.
+    Bit 31 selects a checked hint instead, including on overflow. -/
+@[inline] private def credit (ck : ByteArray) (m : Nat) (off w : UInt32) : UInt32 :=
+  if w < 0x1000000 then w
+  else if w < 0x80000000 then
+    let s := w % 0x1000000
+    if w / 0x1000000 % 64 ≤ off % 64 then s + (if w < 0x40000000 then 3 else 4) else s
+  else prior ck (locateSlab ck m off 16 (w - 0x80000000).toNat)
+
+@[inline] private def indirect (i : Nat) : UInt32 :=
+  0x80000000 + i.toUInt32 % 0x80000000
+
+@[inline] private def entryWord (ck : ByteArray) (m i line : Nat) (e s : UInt32) : UInt32 :=
+  if s < 0x1000000 then
+    if (line + 1) * 64 ≤ e.toNat then s
+    else if i + 1 < m ∧ (line + 1) * 64 ≤ (ckEnd ck (i + 1)).toNat then
+      let t := ckSaved ck i
+      if t == s + 3 then s + e % 64 * 0x1000000
+      else if t == s + 4 then s + (e % 64 + 64) * 0x1000000
+      else indirect i
+    else indirect i
+  else indirect i
+
+private def Covers (ck : ByteArray) (m : Nat) (off w : UInt32) : Prop :=
+  ∃ hint, credit ck m off w = prior ck (locateSlab ck m off 16 hint)
+
+private theorem covers_indirect (ck : ByteArray) (m i : Nat) (off : UInt32) :
+    Covers ck m off (indirect i) := by
+  have ht : 0x80000000 ≤ indirect i := by
+    rw [indirect, UInt32.le_iff_toNat_le, UInt32.toNat_add, UInt32.toNat_mod]
+    change 2147483648 ≤ (2147483648 + i.toUInt32.toNat % 2147483648) % 4294967296
+    omega
+  unfold Covers credit
+  have bound : 2147483648 ≤ (indirect i).toNat := UInt32.le_iff_toNat_le.mp ht
+  have low : ¬indirect i < 0x1000000 := by
+    change ¬(indirect i).toNat < 16777216
+    omega
+  have high : ¬indirect i < 0x80000000 := by
+    change ¬(indirect i).toNat < 2147483648
+    omega
+  rw [ite_eq_right low, ite_eq_right high]
+  exact ⟨(indirect i - 0x80000000).toNat, rfl⟩
+
+private theorem credit_split (ck : ByteArray) (m line : Nat) (off e s : UInt32)
+    (hs : s < 0x1000000) (he : line * 64 < e.toNat) (hu : e.toNat < (line + 1) * 64)
+    (lo : line * 64 ≤ off.toNat) (hi : off.toNat < (line + 1) * 64) :
+    credit ck m off (s + e % 64 * 0x1000000) = (if off < e then s else s + 3) ∧
+    credit ck m off (s + (e % 64 + 64) * 0x1000000) = (if off < e then s else s + 4) := by
+  have hs' : s.toNat < 16777216 := UInt32.lt_iff_toNat_lt.mp hs
+  have ep : e.toNat % 64 = e.toNat - line * 64 := by omega
+  have op : off.toNat % 64 = off.toNat - line * 64 := by omega
+  have facts (w : UInt32) (a : Nat) (ha : a = 0 ∨ a = 64)
+      (hw : w.toNat = s.toNat + (e.toNat % 64 + a) * 16777216) :
+      credit ck m off w = (if off < e then s else s + (if a = 0 then 3 else 4)) := by
+    have quot : w.toNat / 16777216 = e.toNat % 64 + a := by omega
+    have mod : w % 0x1000000 = s := by
+      apply UInt32.toNat_inj.mp
+      rw [UInt32.toNat_mod]
+      change w.toNat % 16777216 = s.toNat
+      omega
+    have cut : w / 0x1000000 % 64 ≤ off % 64 ↔ ¬ off < e := by
+      rw [UInt32.le_iff_toNat_le, UInt32.toNat_mod, UInt32.toNat_div, UInt32.toNat_mod]
+      change w.toNat / 16777216 % 64 ≤ off.toNat % 64 ↔ ¬off.toNat < e.toNat
+      rw [quot]
+      omega
+    have d : w < 0x40000000 ↔ a = 0 := by
+      change w.toNat < 1073741824 ↔ a = 0
+      omega
+    have low : ¬w < 0x1000000 := by
+      change ¬w.toNat < 16777216
+      omega
+    have high : w < 0x80000000 := by
+      change w.toNat < 2147483648
+      omega
+    rw [credit, ite_eq_right low, ite_eq_left high, mod]
+    simp only [cut, d]
+    by_cases ho : off < e <;> simp [ho]
+  constructor
+  · apply facts _ 0 (Or.inl rfl)
+    rw [UInt32.toNat_add, UInt32.toNat_mul, UInt32.toNat_mod]
+    change (s.toNat + (e.toNat % 64 * 16777216) % 4294967296) % 4294967296 = _
+    omega
+  · apply facts _ 64 (Or.inr rfl)
+    rw [UInt32.toNat_add, UInt32.toNat_mul, UInt32.toNat_add, UInt32.toNat_mod]
+    change (s.toNat + ((e.toNat % 64 + 64) % 4294967296 * 16777216) % 4294967296) % 4294967296 = _
+    omega
+
+private theorem entry_covers (ck : ByteArray) (m i line : Nat) (off : UInt32)
+    (hi : i < m) (prev : i = 0 ∨ (ckEnd ck (i - 1)).toNat ≤ line * 64)
+    (he : line * 64 < (ckEnd ck i).toNat)
+    (lo : line * 64 ≤ off.toNat) (up : off.toNat < (line + 1) * 64) :
+    Covers ck m off (entryWord ck m i line (ckEnd ck i) (prior ck i)) := by
+  have before (h : off < ckEnd ck i) := at_split ck m i off hi
+    (by rw [UInt32.le_iff_toNat_le]; omega) h
+  unfold entryWord
+  split
+  · rename_i hs
+    split
+    · exact ⟨i, by rw [before (UInt32.lt_iff_toNat_lt.mpr (by omega)), credit, ite_eq_left hs]⟩
+    · rename_i hu
+      split
+      · rename_i good
+        obtain ⟨hj, hn⟩ := good
+        have ok (w : UInt32) (hw : credit ck m off w =
+            if off < ckEnd ck i then prior ck i else ckSaved ck i) : Covers ck m off w := by
+          by_cases h : off < ckEnd ck i
+          · exact ⟨i, by rw [hw, ite_eq_left h, before h]⟩
+          · have after := at_split ck m (i + 1) off hj
+              (Or.inr (by
+                rw [Nat.add_sub_cancel, UInt32.le_iff_toNat_le]
+                rw [UInt32.lt_iff_toNat_lt] at h
+                omega)) (UInt32.lt_iff_toNat_lt.mpr (by omega))
+            exact ⟨i + 1, by rw [hw, ite_eq_right h, after]; simp [prior]⟩
+        obtain ⟨h3, h4⟩ := credit_split ck m line off _ _ hs he (by omega) lo up
+        dsimp only
+        split
+        · rename_i h
+          apply ok
+          rw [h3, beq_iff_eq.mp h]
+        · split
+          · rename_i h
+            apply ok
+            rw [h4, beq_iff_eq.mp h]
+          · exact covers_indirect ..
+      · exact covers_indirect ..
+  · exact covers_indirect ..
+
+/-- Consume a checkpoint at or before the line start, or emit a line.
+    Each step uses one unit of fuel. Failure takes the original slab path. -/
+private def directory (ck : ByteArray) (m : Nat) :
+    Nat → Nat → Nat → UInt32 → UInt32 → ByteArray → Option ByteArray
+  | 0, _, _, _, _, _ => none
+  | fuel + 1, i, line, prev, saved, out =>
+    if i < m then
+      let e := ckEnd ck i
+      if e.toNat ≤ line * 64 then
+        let s := ckSaved ck i
+        if prev ≤ e ∧ s ≤ e then directory ck m fuel (i + 1) line e s out else none
+      else
+        let w := entryWord ck m i line e saved
+        directory ck m fuel i (line + 1) prev saved (CodeBuf.pushWord out w)
+    else some out
+
+private def Covered (ck : ByteArray) (m top : Nat) (d : ByteArray) : Prop :=
+  ∀ off : UInt32, off.toNat < top → Covers ck m off (lineWord d off)
+
+private theorem directory_spec (ck : ByteArray) (m : Nat) (hm : 0 < m) :
+    ∀ (fuel i line : Nat) (prev saved : UInt32) (out d : ByteArray),
+      i ≤ m → (i = 0 ∨ prev = ckEnd ck (i - 1) ∧ prev.toNat ≤ line * 64) →
+      saved = prior ck i → out.size = line * 4 → Covered ck m (line * 64) out →
+      directory ck m fuel i line prev saved out = some d →
+      ascendingSlab ck (m - i) i prev = true ∧ Covered ck m (ckEnd ck (m - 1)).toNat d
+  | 0, _, _, _, _, _, _, _, _, _, _, _, h => by rw [directory] at h; contradiction
+  | fuel + 1, i, line, prev, saved, out, d, hi, hp, hs, len, cov, h => by
+    rw [directory] at h
+    split at h
+    · rename_i hlt
+      dsimp only at h
+      split at h
+      · rename_i he
+        split at h
+        · rename_i good
+          obtain ⟨a, b⟩ := directory_spec ck m hm fuel (i + 1) line _ _ out d
+            (by omega) (Or.inr ⟨by simp, he⟩) (by simp [prior]) len cov h
+          refine ⟨?_, b⟩
+          rw [show m - i = m - (i + 1) + 1 by omega, ascendingSlab]
+          simpa only [good.1, good.2, decide_true, Bool.and_self, ↓reduceIte] using a
+        · contradiction
+      · rename_i he
+        apply directory_spec ck m hm fuel i (line + 1) prev saved _ d hi
+          (hp.imp_right (fun h => ⟨h.1, by have := h.2; omega⟩)) hs _ _ h
+        · rw [pushWord_size, len]; omega
+        · intro off hu
+          rw [lineWord_push _ _ _ line len hu]
+          split
+          · exact cov off (by assumption)
+          · rw [hs]
+            apply entry_covers ck m i line off hlt _ (by omega) (by omega) hu
+            rcases hp with hz | ⟨rfl, hle⟩
+            · exact Or.inl hz
+            · exact Or.inr hle
+    · have eq : i = m := by omega
+      subst i
+      rw [Option.some.inj h] at cov
+      simp only [Nat.sub_self, ascendingSlab, true_and]
+      have bound : (ckEnd ck (m - 1)).toNat ≤ line * 64 := by
+        obtain ⟨rfl, hle⟩ := hp.resolve_left (by omega)
+        exact hle
+      exact fun off ho => cov off (by omega)
 
 @[inline] private def translated (ck hints : ByteArray) (m : Nat) (last saved off : UInt32) : UInt32 :=
   if off == 0 then 0
   else if last ≤ off then off - saved
   else
-    let hint := (FastByteSlab.baReadU32LE hints ((off >>> 6).toNat * 4)).toNat
-    let a := locateSlab ck m off 16 hint
-    if a == 0 then off else off - ckSaved ck (a - 1)
+    off - credit ck m off (lineWord hints off)
 
 private theorem translated_eq (ck hints : ByteArray) (h8 : ck.size % 8 = 0)
+    (hd : Covered ck (ck.size / 8) (ckEnd ck (ck.size / 8 - 1)).toNat hints)
     (hm : 0 < ck.size / 8) (asc : Ascending (absCk ck))
     (small : ∀ j, j < ck.size / 8 → ckSaved ck j ≤ ckEnd ck j) (off : UInt32) :
     translated ck hints (ck.size / 8) (ckEnd ck (ck.size / 8 - 1))
@@ -1196,7 +1410,9 @@ private theorem translated_eq (ck hints : ByteArray) (h8 : ck.size % 8 = 0)
       subst a
       rw [ite_eq_right (show ¬(ck.size / 8 == 0) = true by rw [beq_iff_eq]; omega)]
       exact val hm
-    · rw [loc]
+    · rename_i interior
+      obtain ⟨hint, hw⟩ := hd off (by rw [UInt32.le_iff_toNat_le] at interior; omega)
+      rw [hw, loc, prior]
       split
       · simp
       · rename_i hn
@@ -1211,8 +1427,10 @@ private theorem translated_eq (ck hints : ByteArray) (h8 : ck.size % 8 = 0)
 
 private theorem destination_eq (offs : Array UInt32) (ck hints : ByteArray) (h8 : ck.size % 8 = 0)
     (hm : 0 < ck.size / 8) (ha : ascendingSlab ck (ck.size / 8) 0 0 = true) :
+    Covered ck (ck.size / 8) (ckEnd ck (ck.size / 8 - 1)).toNat hints →
     destination offs ck hints (ck.size / 8) (ckEnd ck (ck.size / 8 - 1))
       (ckSaved ck (ck.size / 8 - 1)) = lookup (remapSlab ck offs) := by
+  intro hd
   obtain ⟨h1, h2⟩ := ascendingSlab_spec ck h8 _ _ _ ha
   have asc := ascendingFrom_spec (absCk ck) (ck.size / 8) 0 0 (by rw [absCk_size]; omega)
     (fun j hj => by omega) (fun a b _ hb => by omega) h1
@@ -1223,7 +1441,7 @@ private theorem destination_eq (offs : Array UInt32) (ck hints : ByteArray) (h8 
   split
   · rename_i hi
     rw [getElem!_pos offs _ hi, getElem!_pos _ i (by simp [hi]), Array.getElem_map]
-    exact translated_eq ck hints h8 hm asc (fun j hj => h2 j (by omega) (by omega)) _
+    exact translated_eq ck hints h8 hd hm asc (fun j hj => h2 j (by omega) (by omega)) _
   · rfl
 
 /-! #### Copying a run and patching it in place
@@ -1378,14 +1596,16 @@ private def tryRuns (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
   let m := ck.size / 8
   let last := ckEnd ck (m - 1)
   let saved := ckSaved ck (m - 1)
-  if last.toNat ≤ cb.bytes.size ∧ ascendingSlab ck m 0 0 = true then
-    let lines := last.toNat / 64 + 2
-    let hints := lineHints ck m (m + lines) 0 0 (ByteArray.emptyWithCapacity (4 * (m + lines)))
-    let base := destination offs ck hints m last saved tid.toNat
-    let stop := runEnd ck m cb.bytes.size 0
-    let out := ByteArray.emptyWithCapacity (cb.bytes.size - saved.toNat)
-    streamRuns cb.fixupData.data cb.bytes flags ck hints offs m last saved base cb.fixupData.size
-      0 0 0 0 stop (appendByteSlice out cb.bytes 0 stop)
+  if last.toNat ≤ cb.bytes.size then
+    let lines := last.toNat / 64 + 1
+    match directory ck m (m + lines + 1) 0 0 0 0 (ByteArray.emptyWithCapacity (4 * lines)) with
+    | none => none
+    | some hints =>
+      let base := destination offs ck hints m last saved tid.toNat
+      let stop := runEnd ck m cb.bytes.size 0
+      let out := ByteArray.emptyWithCapacity (cb.bytes.size - saved.toNat)
+      streamRuns cb.fixupData.data cb.bytes flags ck hints offs m last saved base cb.fixupData.size
+        0 0 0 0 stop (appendByteSlice out cb.bytes 0 stop)
   else none
 
 private def finishSlab (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
@@ -1403,18 +1623,23 @@ private theorem tryRuns_eq (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
   unfold tryRuns at h
   dsimp only at h
   split at h
-  · rename_i good
-    obtain ⟨hl, ha⟩ := good
-    have hs : runEnd ck (ck.size / 8) cb.bytes.size 0 ≤ cb.bytes.size := by
-      rw [runEnd, ite_eq_left hm]
-      have ord := ascendingFrom_spec (absCk ck) (ck.size / 8) 0 0 (by rw [absCk_size]; omega)
-        (fun j hj => by omega) (fun a b _ hb => by omega) (ascendingSlab_spec ck h8 _ _ _ ha).1
-      have le := ord 0 (ck.size / 8 - 1) (Nat.zero_le _) (by rw [absCk_size]; omega)
-      rw [absCk_get ck h8, absCk_get ck h8] at le
-      exact Nat.le_trans (Nat.sub_le ..) (Nat.le_trans le hl)
-    rw [destination_eq offs ck _ h8 hm ha] at h
-    exact streamRuns_eq _ _ _ _ _ _ _ _ _ _ _ (destination_eq offs ck _ h8 hm ha)
-      _ _ _ _ _ _ _ _ (Nat.zero_le _) hs h
+  · rename_i hl
+    split at h
+    · contradiction
+    · rename_i hints hd
+      obtain ⟨ha, hc⟩ := directory_spec ck (ck.size / 8) hm _ 0 0 0 0 _ hints
+        (by omega) (Or.inl rfl) rfl rfl (fun off ho => by omega) hd
+      rw [Nat.sub_zero] at ha
+      have hs : runEnd ck (ck.size / 8) cb.bytes.size 0 ≤ cb.bytes.size := by
+        rw [runEnd, ite_eq_left hm]
+        have ord := ascendingFrom_spec (absCk ck) (ck.size / 8) 0 0 (by rw [absCk_size]; omega)
+          (fun j hj => by omega) (fun a b _ hb => by omega) (ascendingSlab_spec ck h8 _ _ _ ha).1
+        have le := ord 0 (ck.size / 8 - 1) (Nat.zero_le _) (by rw [absCk_size]; omega)
+        rw [absCk_get ck h8, absCk_get ck h8] at le
+        exact Nat.le_trans (Nat.sub_le ..) (Nat.le_trans le hl)
+      rw [destination_eq offs ck _ h8 hm ha hc] at h
+      exact streamRuns_eq _ _ _ _ _ _ _ _ _ _ _ (destination_eq offs ck _ h8 hm ha hc)
+        _ _ _ _ _ _ _ _ (Nat.zero_le _) hs h
   · contradiction
 
 def finalizeX64BytesFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) : ByteArray :=

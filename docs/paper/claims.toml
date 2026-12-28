@@ -5,7 +5,7 @@ paper = "main.tex"
 
 [repo.trjitt]
 path = "."
-rev = "133667f"
+rev = "0b9a8a7"
 [repo.batch]
 path = "."
 rev = "a4337be"
@@ -36,7 +36,6 @@ rev = "cb3fd1e"
 "26" = "day of the month"
 "28" = "day of the month"
 "30866" = "part of a commit hash"
-"133667" = "part of a commit hash"
 "67" = "part of a commit hash"
 "32" = "word size"
 "128" = "word size; also a chain's length, claimed below"
@@ -400,13 +399,13 @@ text = ["8.2", "5.9", "21.8", "15.5", "23.7"]
 [[count]]
 files = ["Trjitt/*.lean"]
 what = "files"
-expect = 1233
-text = ["has 1,233 Lean files"]
+expect = 1214
+text = ["has 1,214 Lean files"]
 [[count]]
 files = ["Trjitt/Backend/*.lean"]
 what = "files"
-expect = 729
-text = ["729 of them belong to the backends"]
+expect = 723
+text = ["723 of them belong to the backends"]
 [[derived]]
 expr = "96 + 8 + 10240 + 8 + 8"
 format = "d"
@@ -1784,10 +1783,6 @@ name = "adequate_built"
 file = "Trjitt/Backend/Arm64Meter.lean"
 
 [[decl]]
-name = "baseOffsetFoldPass"
-file = "Trjitt/Ir/BaseOffsetFold.lean"
-
-[[decl]]
 name = "burn_instr"
 file = "Trjitt/Decompile/TokenMintBurnBytecode.lean"
 
@@ -1803,10 +1798,6 @@ contains = ["Visits p A c images"]
 [[decl]]
 name = "callback_outside"
 file = "Trjitt/SharedSpaceCpi.lean"
-
-[[decl]]
-name = "cfgGvnConstPropPass"
-file = "Trjitt/Ir/CfgGvnConstProp.lean"
 
 [[decl]]
 name = "checked_ok"
@@ -1871,21 +1862,6 @@ file = "Trjitt/AssuranceCapstone.lean"
 [[decl]]
 name = "exported_kind_arm64"
 file = "Trjitt/UnifiedCapstone.lean"
-
-[[decl]]
-name = "bits_wf"
-file = "Trjitt/Ir/GeneralMiddleend.lean"
-contains = ["TargetIrWf (knownBitsElidePass.run p)"]
-
-[[decl]]
-name = "licm_wf"
-file = "Trjitt/Ir/GeneralMiddleend.lean"
-contains = ["TargetIrWf (loopLicmPass.run p)"]
-
-[[decl]]
-name = "offsets_wf"
-file = "Trjitt/Ir/BaseOffsetFoldWf.lean"
-contains = ["(f : Fresh p)", "TargetIrWf (baseOffsetFoldPass.run p)"]
 
 [[decl]]
 name = "funded"
@@ -1956,10 +1932,6 @@ file = "Trjitt/AssuranceCapstone.lean"
 contains = ["TakesBack k.synth.lay p z", "Stands P.prog"]
 
 [[decl]]
-name = "knownBitsElide"
-file = "Trjitt/Ir/KnownBitsElide.lean"
-
-[[decl]]
 name = "lazy_whole_run_x64"
 file = "Trjitt/Backend/X64LazyWholeRun.lean"
 contains = ["BlockSimulation p ir (lazyImage p ir) H R v s"]
@@ -1967,10 +1939,6 @@ contains = ["BlockSimulation p ir (lazyImage p ir) H R v s"]
 [[decl]]
 name = "loop_steps"
 file = "Trjitt/Backend/Rv64Target.lean"
-
-[[decl]]
-name = "loopLicmPass"
-file = "Trjitt/Ir/LoopLicm.lean"
 
 [[decl]]
 name = "lower_simulates"
@@ -2062,10 +2030,6 @@ name = "Skew"
 file = "Trjitt/SkewSpan.lean"
 
 [[decl]]
-name = "skewElide_target_sound"
-file = "Trjitt/Ir/SkewElide.lean"
-
-[[decl]]
 name = "skewTableB_sound"
 file = "Trjitt/Backend/SkewTable.lean"
 
@@ -2142,8 +2106,14 @@ file = "Trjitt/FfiSlabModelSound.lean"
 [[source]]
 repo = "here"
 file = "evidence/passes.txt"
-match = ["images 451,798,424 -> 454,183,414 B (+0.53%); compile +9.01%", "images -158,185 B; guards -1,724; compile -0.060%", "images 453,800,494 -> 453,473,396 B (-327,098); compile +1.534%", "images -654,383 B; compile +0.954%"]
-text = ["Value numbering, constants, before Full | yes | +0.53% | +9.01%", "Base and offset folded, wired into Quick | yes | -158,185 | -0.060%", "Branches decided by known bits, after Quick | yes | -327,098 | +1.534%", "The same, after Full | yes | -654,383 | +0.954%"]
+match = ["images 451,798,424 -> 454,183,414 B (+0.53%); compile +9.01%"]
+text = ["made the images 0.53% larger and cost 9.01%"]
+
+[[source]]
+repo = "here"
+file = "evidence/passes-2026-12-28.txt"
+match = ["196 programs compile", "base-offset fold before Quick: images +0.18 %, compile +10.6 %", "known bits after Full: images -0.14 %, compile +2.4 %"]
+text = ["On 196 mainnet programs, folding a base with its offset before Quick makes the images 0.18% larger and costs 10.6% more instructions to compile", "saves 0.14% of the bytes and costs 2.4%"]
 
 [[source]]
 repo = "here"
@@ -2690,12 +2660,12 @@ match = ["with half of them attacks 343.7 ms are now 174.8", "A class of fewer t
 
 [[macro]]
 name = "AuditSentence"
-value = '''On the library of the version described it covered 144,703 theorems, 10,390 of them results, in 1,226 modules, and found no foreign axiom, no premises that contradict each other, no conclusion that repeats a premise and no unused premise.'''
+value = '''On the library of the version described it covered 137,948 theorems, 10,028 of them results, in 1,215 modules, and found no foreign axiom, no premises that contradict each other, no conclusion that repeats a premise and no unused premise.'''
 status = "measured"
 remeasure = "trjitt: lake build Trjitt trjitt-check-env, then .lake/build/bin/trjitt-check-env; its last line"
 repo = "here"
 file = "evidence/audit.txt"
-match = ["Checked 218871 declarations across 1226 Trjitt modules: 144703 theorems (10390 results including 7307 AxiomGate theorems), 62926 safe definitions, 0 P0, 0 warnings."]
+match = ["Checked 208846 declarations across 1215 Trjitt modules: 137948 theorems (10028 results including 7010 AxiomGate theorems), 60011 safe definitions, 0 P0, 0 warnings."]
 
 [[decl]]
 name = "close_instr"

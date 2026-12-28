@@ -1,0 +1,11 @@
+Two optional passes wired in, x86-64 images of the 201 corpus programs, 196 programs compile. main 642c77a, one thread, 2026-12-28.
+Instructions are user instructions of the compile call, least of three, summed over the programs.
+
+                                   image bytes   compile, million instructions
+Quick, main                        194,653,403   43,326.8
+base-offset fold before Quick      195,009,309   47,924.0
+Full, main                         193,177,953   112,998.8
+known bits after Full              192,900,519   115,688.1
+
+base-offset fold before Quick: images +0.18 %, compile +10.6 %
+known bits after Full: images -0.14 %, compile +2.4 %

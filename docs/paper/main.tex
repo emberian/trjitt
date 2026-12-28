@@ -313,10 +313,9 @@ and not places to run through, and why code that is specialized to data it has n
 The laws are theorems about the definition. The results on images (Section~\ref{sec:proved}) are stated on the machine
 models without it: they say that from the entry of an image a run exists to a clean return at which the caller reads the
 interpreter's outcome, which is the existence of the run that \emph{observes} asks for, from one realization point. The Lean structure itself is
-instantiated, with the laws of handover and of layers, for two models over the intermediate form: one of a meter that is
-paid in advance (\decl{chord\_syscall\_yieldObsEq\_sound}) and one of check elision along dominators
-(\decl{skewElide\_target\_sound}). Neither model is what an emitter writes today; Sections~\ref{sec:meter}
-and~\ref{sec:windows} say what the emitters do.
+instantiated, with the laws of handover and of layers, for a model over the intermediate form of a meter that is paid in advance
+(\decl{chord\_syscall\_yieldObsEq\_sound}). The model is not what an emitter writes today; Section~\ref{sec:meter} says what the
+emitter does.
 
 \section{The compiler}\label{sec:compiler}
 
@@ -363,10 +362,8 @@ Two pipelines are built from passes. \code{Quick} bounds the length of blocks, f
 frame accesses and forms windows (Section~\ref{sec:windows}), in one linear pass. \code{Full} first visits the blocks
 once and tracks copies, constant offsets, spilled registers and pending stores together, removing reloads and useless
 stores; it then aligns windows between blocks, removes dead code and fuses nineteen idioms of compiled Rust, such as rotates, conditional moves, wide arithmetic,
-division by a constant~\cite{granlund} and the comparison of 32-byte keys (Appendix~\ref{app:compiler}). Four more passes
-are proved and stand outside both pipelines: value numbering with constant folding, folding of a base with its offset,
-branches decided by known bits, and the removal of definitions that a loop repeats. Appendix~\ref{app:compiler} gives what
-each changed on 388 mainnet programs.
+division by a constant~\cite{granlund} and the comparison of 32-byte keys (Appendix~\ref{app:compiler}). Five more passes
+were proved, counted and deleted, because none earned its place (Appendix~\ref{app:compiler}).
 
 \subsection{A meter charged off a spanning tree}\label{sec:meter}
 
@@ -904,9 +901,7 @@ hint, whatever it holds, permutes the blocks (\decl{arrange\_spec}). For ARMv8-A
 every verified text.
 \rpart{Assumes.} The clauses of \decl{TargetIrWf} (Table~\ref{irwf}), proved for the output of both pipelines on every verified
 program.
-\rpart{Does not cover.} Intermediate programs that no pipeline writes and that violate a clause. An export that applies one of the four
-passes outside the pipelines: each is proved to keep the clauses (\decl{bits\_wf}, \decl{licm\_wf}, and \decl{offsets\_wf}
-for a program in which nothing has been fused), and no exported function runs one.
+\rpart{Does not cover.} Intermediate programs that no pipeline writes and that violate a clause.
 \end{res}
 
 \begin{res}[transactions and final memory]\label{res:tx}
@@ -1509,7 +1504,7 @@ Result~\ref{res:tx} speaks of; what is assumed beyond it is where memory lies (\
 replay of 16 blocks it accepted all 87,814 tables, and it noticed all of 283,572 errors planted in them. In the 16 blocks
 accounts were made longer 34 times, always by a system call that fills memory.
 
-\para{Versions.} The text describes \code{trjitt} at \code{133667f} and \code{emberdancer} at \code{67b82c1}. Measurements are
+\para{Versions.} The text describes \code{trjitt} at \code{0b9a8a7} and \code{emberdancer} at \code{67b82c1}. Measurements are
 from the versions named in the reports they are quoted from.
 
 \para{Trusted base.} A user relies on Lean's kernel and its compiler to C, 14 C functions in the place of Lean ones and 20

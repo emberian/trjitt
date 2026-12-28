@@ -125,12 +125,6 @@ The stages of \code{Full}.
 \LeanFullPasses
 \end{athm}
 
-\begin{athm}[\decl{skewElide\_target\_sound}]\label{thm:elide}
-For the model of check elision composed with any target: \code{CS} is the composite of Result~\ref{res:skew}, and the conclusion names
-its observation point.
-\LeanSkewElideTarget
-\end{athm}
-
 \subsection{Memory, calls, functions in one step}
 
 \begin{athm}[\decl{tx\_runs}]\label{thm:txruns}
@@ -653,25 +647,11 @@ a constant the compiler computes a multiplier, checks it, and falls back to a di
 \decl{chooseUdiv64Magic\_isSome} proves that it never does for a divisor other than zero. The key comparison looks for sixteen
 instructions in one form, and we have not found that form in a mainnet program.
 
-\begin{table}[t]
-\caption{Passes that are proved and stand outside both pipelines, on 388 mainnet programs: change of the x86-64 images in bytes, and of the instructions retired to compile. ``Kept'': the pass is proved to keep the clauses of Table~\ref{irwf}, which a result on images needs; the fold of base and offset keeps them in a program in which nothing has been fused.}\label{optin}
-\centering\footnotesize\setlength{\tabcolsep}{3pt}
-\begin{tabularx}{\columnwidth}{@{}>{\RR}Xlrr@{}}
-\toprule
-Pass & Kept & Bytes & Compile \\
-\midrule
-Value numbering, constants, before \code{Full} & yes & +0.53\% & +9.01\% \\
-Base and offset folded, wired into \code{Quick} & yes & $-$158,185 & $-$0.060\% \\
-Branches decided by known bits, after \code{Quick} & yes & $-$327,098 & +1.534\% \\
-The same, after \code{Full} & yes & $-$654,383 & +0.954\% \\
-Definitions repeated in a loop, after \code{Full} & yes & $-$6 & \\
-\bottomrule
-\end{tabularx}
-\end{table}
-
-\para{Passes outside the pipelines.} Table~\ref{optin} gives what the four further passes change (\decl{cfgGvnConstPropPass},
-\decl{baseOffsetFoldPass}, \decl{knownBitsElide}, \decl{loopLicmPass}). Mainnet programs come out of LLVM, which has done
-these things already; value numbering makes the images of these programs larger. None has been timed.
+\para{Passes that went.} Mainnet programs come out of LLVM, which has done most of what a further pass could do. Five passes were proved
+and stood outside both pipelines. On 196 mainnet programs, folding a base with its offset before \code{Quick} makes the images 0.18\%
+larger and costs 10.6\% more instructions to compile; deciding branches by known bits after \code{Full} saves 0.14\% of the bytes and
+costs 2.4\%. On an older compiler value numbering before \code{Full} made the images 0.53\% larger and cost 9.01\%. Removing
+definitions that a loop repeats saved six bytes, and folding loads of constants needs the constants, which the call of our validator does not pass. All five are deleted.
 
 \begin{table}[t]
 \caption{Register use on x86-64.}\label{regs}
@@ -747,7 +727,7 @@ zero.
 base charge and each slice lies in one region (\decl{copy\_whole}, \decl{set\_whole}, \decl{cmp\_whole} on x86-64, \decl{mem\_run} on
 ARMv8-A). It leaves every other call to the host. The host allows this run by run.
 
-\para{Proof engineering.} The development has 1,233 Lean files, and 729 of them belong to the backends. A verified SAT procedure would
+\para{Proof engineering.} The development has 1,214 Lean files, and 723 of them belong to the backends. A verified SAT procedure would
 require trusting compiled code, so tactics turn fixed-width arithmetic into linear arithmetic over natural numbers, whose proofs the
 kernel checks. For small programs the kernel evaluates the compiler and nothing is left to assume: \decl{windowed\_run} is an optimized
 program of seven instructions with a shared check, \decl{pair\_run} stores two words into a copy-on-write account, and
@@ -1137,8 +1117,8 @@ Burn: pause switch, permanent delegate, CPI guard & 68, 80, 86 \\
 \para{Token-2022 in C.} The program finds an extension by walking a list from its start, at 54 units per entry passed, and charges a constant for
 each it was looking for and found (Table~\ref{tokencost}). The C code that uses this rule is tested, not proved, and is off unless asked for.
 
-\para{Dropped.} Some ideas did not survive measurement. Renumbering windows along dominators, with the model of
-Theorem~\ref{thm:elide} as its planner: put into \code{Full}, it raised the checks that images execute by 1.65\% on 30 programs and their size by 1.7\%, because the emitter shares a check only between accesses with one base register. Comparing before copying: reading both copies of a large account takes as long as writing
+\para{Dropped.} Some ideas did not survive measurement. Renumbering windows along dominators, with a proved model of check elision
+as its planner: put into \code{Full}, it raised the checks that images execute by 1.65\% on 30 programs and their size by 1.7\%, because the emitter shares a check only between accesses with one base register. Comparing before copying: reading both copies of a large account takes as long as writing
 one, 19.0~\textmu{}s either way. Tracking both ends of the heap cost 1.3\% more cycles in total. Placing a transaction on the tile that holds its
 accounts in cache changed nothing measurable. Letting transactions that only add to an account run side by side would shorten the longest chains
 of the 200 slots from 34,433 transactions to 34,426.

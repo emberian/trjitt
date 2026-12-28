@@ -2,7 +2,7 @@
 % source Trjitt/SkewSpan.lean 2c99d8f1cec40cfc2525fac0b79f06ed0b8b42ae
 % source Trjitt/ExportAnswers.lean 04d057225d188051c56e716eb10e352a603b3938
 % source Trjitt/ExportsProved.lean 0d7707bbe0c95ca00b2adf58af89f6b712d87cd4
-% source Trjitt/ElfExportsProved.lean ae053a916e43010c7f578315026de7570094005a
+% source Trjitt/ElfExportsProved.lean 7de896db6ba32cd9e1efc7879b39a784e22f1bf0
 % source Trjitt/FaultObsProved.lean 9ae7f017b90648f5dd4769e98fb439c95c8d4b92
 % source Trjitt/Backend/X64MeterCheck.lean 21e1289472f9cd5d6ebcdb5e1d291cefed6c6c81
 % source Trjitt/Backend/X64DeadRun.lean d3933d7537c8810e76fe3d57b2362beb1218ddd9
@@ -11,8 +11,7 @@
 % source Trjitt/Backend/X64PlannedCover.lean 9dce6d08111c590b3bc298dac3ed3a6974e1ed2f
 % source Trjitt/Backend/BlockOrder.lean e4bf7380d6635b3e6e977b556bf774e416659394
 % source Trjitt/Ir/FrameBounds.lean 00f462aa965f57b98fb968a9748dc99587621da1
-% source Trjitt/Ir/FusedPipeline.lean edf0a69102ea3d91fc767c352fb5ec8a7fec529c
-% source Trjitt/Ir/SkewElide.lean 56c1a62689722b28e26876c3881c84638cc81875
+% source Trjitt/Ir/FusedPipeline.lean b93a667c7794e8a07de252e83a1356f44d172b14
 % source Trjitt/ExportsTransaction.lean 607b3d0d4fb7ac522809f63d776ed5a2074f0957
 % source Trjitt/HostRuns.lean 41ce1c5a8037b55196d6ccf1f7de9ff0268ff5f5
 % source Trjitt/OverlapRegionLookup.lean 06962507e5dd8d19a72cb0accf7baf9f1eac8353
@@ -856,63 +855,6 @@ theorem\ Trjitt.Ir.FusedPipeline.optimizePackedFusedFull\_run\_eq\\
 \ \ \ \ \ \ \ \ (chainWindowPass.run\\
 \ \ \ \ \ \ \ \ \ \ (optimizePackedForwardWin.run\\
 \ \ \ \ \ \ \ \ \ \ \ \ (DirectEntries.specialize.run\ p))))
-\end{leanbox}}
-% declaration skewElide_target_sound Trjitt/Ir/SkewElide.lean
-\newcommand{\LeanSkewElideTarget}{\begin{leanbox}
-theorem\ Trjitt.Ir.SkewElide.skewElide\_target\_sound\\
-\ \ \{Arch\ MState\ :\ Type\}\\
-\ \ [vt\ :\ VerifiedTarget\ Arch\ MState\ packedSemantics]\\
-\ \ (arch\ :\ Arch)\ (ir\ :\ PackedIrProg)\ (hir\ :\ TargetIrWf\ ir)\\
-\ \ (sys\ :\ SyscallHandler)\ (hsys\ :\ TargetSyscallWf\ sys)\\
-\ \ (host\ :\\
-\ \ \ \ VerifiedTarget.Host\ packedSemantics\ arch\\
-\ \ \ \ \ \ (VerifiedTarget.compile\ packedSemantics\ arch\\
-\ \ \ \ \ \ \ \ (skewElidePass.run\ ir)\\
-\ \ \ \ \ \ \ \ (planFor\ (skewElidePass.run\ ir)))\\
-\ \ \ \ \ \ (skewElidePass.run\ ir).version\\
-\ \ \ \ \ \ (skewElidePass.run\ ir).cfg\ sys)\\
-\ \ (hfit\ :\\
-\ \ \ \ VerifiedTarget.codeFits\ packedSemantics\ arch\\
-\ \ \ \ \ \ (VerifiedTarget.compile\ packedSemantics\ arch\\
-\ \ \ \ \ \ \ \ (skewElidePass.run\ ir)\\
-\ \ \ \ \ \ \ \ (planFor\ (skewElidePass.run\ ir))))\\
-\ \ \{fuel\ :\ Nat\}\ \{vm\ vmFinal\ :\ VmState\}\ \{code\ :\ ExitCode\}\\
-\ \ \{ms\ :\ MState\}\ (he\ :\ EntryState\ ir\ vm)\\
-\ \ (habi\ :\ VerifiedTarget.adequacy.abiEntryRel\ host\ vm\ ms)\\
-\ \ (hrun\ :\\
-\ \ \ \ elideRunFuel\ ir\ (checkedElide\ ir)\ sys\ fuel\ vm\ =\\
-\ \ \ \ \ \ StepOutcome.halt\ code\ vmFinal)\ :\\
-\ \ let\ CS\ :=\\
-\ \ \ \ skewElideTargetCompose\ vt\ arch\ ir\ hir\ sys\ hsys\ host\\
-\ \ \ \ \ \ hfit;\\
-\ \ have\ he\textquotesingle{}\ :=\ \ensuremath{\cdots};\\
-\ \ have\ r\ :=\\
-\ \ \ \ \ensuremath{\langle}\ensuremath{\langle}(vm,\ ms),\ \ensuremath{\cdots}\ensuremath{\rangle},\\
-\ \ \ \ \ \ \ensuremath{\langle}vm,\\
-\ \ \ \ \ \ \ \ \ensuremath{\langle}(packedPhaseComp\ (skewElidePass.run\ ir)\ sys).stay\\
-\ \ \ \ \ \ \ \ \ \ \ \ ((skewElidePassSkew\ ir\ sys).down.at\_\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ ((skewElidePassSkew\ ir\ sys).realizeAt\ vm)),\\
-\ \ \ \ \ \ \ \ \ \ trivial\ensuremath{\rangle}\ensuremath{\rangle}\ensuremath{\rangle};\\
-\ \ (\ensuremath{\exists}\ o\ g\ ms\textquotesingle{},\\
-\ \ \ \ \ \ 1\ \ensuremath{\le}\ (CS.down.run\ g).val\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ CS.down.at\_\ (CS.observeAt\ o)\ =\ ms\textquotesingle{}\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ CS.up.at\_\ (CS.observeAt\ o)\ =\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ PackedPhaseState.halted\ code\ vmFinal\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ StepN\ (VerifiedTarget.hostMachine\ host)\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (CS.down.run\ g).val\ ms\ ms\textquotesingle{}\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ VerifiedTarget.adequacy.atCleanReturn\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ms\textquotesingle{}\ \ensuremath{\land}\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Reads\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (VerifiedTarget.adequacy.readExitCode\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ms\textquotesingle{})\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (VerifiedTarget.adequacy.readRemCu\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ms\textquotesingle{})\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (VerifiedTarget.adequacy.readHaltPc\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ms\textquotesingle{})\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (VerifiedTarget.adequacy.readRetR0\ arch\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ms\textquotesingle{})\\
-\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ code\ vmFinal)\ \ensuremath{\lor}\\
-\ \ \ \ code\ =\ ExitCode.outOfCompute\ \ensuremath{\land}\ \ensuremath{\neg}vmFinal.cu\ \ensuremath{\le}\ 0
 \end{leanbox}}
 % declaration tx_runs Trjitt/ExportsTransaction.lean
 \newcommand{\LeanTxRuns}{\begin{leanbox}
@@ -1977,7 +1919,6 @@ theorem\ Trjitt.Avx512WholeRunSound.byte\_run\_sound\\
 \decl{arrange\_spec} & \srcfile{Trjitt/Backend/BlockOrder.lean} \\
 \decl{frameAccess\_in\_stack} & \srcfile{Trjitt/Ir/FrameBounds.lean} \\
 \decl{optimizePackedFusedFull\_run\_eq} & \srcfile{Trjitt/Ir/FusedPipeline.lean} \\
-\decl{skewElide\_target\_sound} & \srcfile{Trjitt/Ir/SkewElide.lean} \\
 \decl{tx\_runs} & \srcfile{Trjitt/ExportsTransaction.lean} \\
 \decl{emberdancer\_runs} & \srcfile{Trjitt/HostRuns.lean} \\
 \decl{glue\_coherent} & \srcfile{Trjitt/OverlapRegionLookup.lean} \\

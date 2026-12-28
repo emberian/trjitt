@@ -14,3 +14,8 @@ Checked 184853 declarations across 1081 Trjitt modules: 122353 theorems (8470 re
 Trjitt/EnvAudit.lean of 133667f, run on the compiled library of 133667f (lake build Trjitt, without the tools and tests) on 28 December 2026.
 
 Checked 218871 declarations across 1226 Trjitt modules: 144703 theorems (10390 results including 7307 AxiomGate theorems), 62926 safe definitions, 0 P0, 0 warnings.
+
+Trjitt/EnvAudit.lean of 0b9a8a7, run on the library, the programs and the tools of 0b9a8a7 on 28 December 2026. It also asks for passes and emitters
+that no program reaches.
+
+Checked 208846 declarations across 1215 Trjitt modules: 137948 theorems (10028 results including 7010 AxiomGate theorems), 60011 safe definitions, 0 P0, 0 warnings.

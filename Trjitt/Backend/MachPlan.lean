@@ -2196,6 +2196,166 @@ def localSliceFast (s : MachSlice) : MachSlice :=
 
 #trjitt_verify_axioms localSlice_eq_fast
 
+/-- Continue at the first boundary after the plain prefix. The x64 emitter
+    assigns its own deopt labels, so build local guards at the point of
+    insertion. The guarded scan and its closing conditions are shared. -/
+def localSlices (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+    Nat → Nat → UInt32 → Array MachSlice → Array MachSlice
+  | 0, _, _, sls => sls
+  | rem + 1, cur, before, sls =>
+    if cur < ep then
+      let lo := rawLoAt ir cur
+      let start := cur.toUInt32
+      let next := cur + rawStrideOf lo
+      let cu := (rawMaxCuOf lo).toUInt32
+      match pubkeySliceRaw? ir cur 0 lo with
+      | some kind =>
+        let stop := if next < ep then next.toUInt32 else endPc
+        localSlices ir ep endPc rem next (before + cu) (sls.push ⟨start, stop, before, cu, kind⟩)
+      | none =>
+        let guarded := fun ws wr base off span explicit =>
+          let written := rawDefMaskOf lo
+          let c0 := rawClobbersWin0Of lo
+          let c1 := rawClobbersWin1Of lo
+          let out :=
+            if machMaskHasReg written base then
+              finishGuardedSlicePush ep endPc next start before cu 0 sls
+                ws wr base off span false 0 false 0 0 0 c0 c1
+            else
+              buildGuardedSliceLoop ir ep endPc start before 0 sls (ep - next) next
+                ws wr base off span explicit false 0 false 0 0 0 false written c0 c1 cu
+          let last := out[out.size - 1]!
+          localSlices ir ep endPc rem last.endPc.toNat (before + last.sliceCu) out
+        if IrOpView.byte0 lo == 24 then
+          let f := IrOpView.byte1 lo
+          let hi := rawHiAt ir cur
+          guarded (f &&& 1) (((f >>> 1) &&& 1) == 1) (IrOpView.byte2 lo)
+            (Int32.ofUInt32 (IrOpView.word0 hi)) (IrOpView.word1 hi) true
+        else
+          fastWinInfoRawCPS ir cur lo
+            (fun ws wr base off span => guarded ws wr base off span false)
+            (fun _ =>
+              let pk := buildPlainSliceLoop ir ep endPc (ep - next) next cu
+              let stop := (pk >>> 32).toUInt32
+              localSlices ir ep endPc rem stop.toNat (before + pk.toUInt32)
+                (sls.push ⟨start, stop, before, pk.toUInt32, .plain⟩))
+    else sls
+
+private theorem finish_local (myDeopt : UInt32) (ep : Nat) (endPc : UInt32)
+    (jCur : Nat) (slStartPc slCuBefore slCu : UInt32) (sls : Array MachSlice)
+    (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32)
+    (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32)
+    (clob0 clob1 : Bool) :
+    finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu 0
+      (sls.map localSlice)
+      g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1 =
+    (finishGuardedSlicePush ep endPc jCur slStartPc slCuBefore slCu myDeopt sls
+      g0Ws g0Wr g0Base g0Min g0Span hasG1 g1Ws g1Wr g1Base g1Min g1Span clob0 clob1).map
+      localSlice := by
+  unfold finishGuardedSlicePush
+  dsimp +zetaHave
+  cases hasG1
+  · rw [if_neg (by decide : ¬ (false = true)), if_neg (by decide : ¬ (false = true))]
+    exact array_map_push_eq_mp localSlice sls _ _ rfl
+  · rw [if_pos (rfl : true = true), if_pos (rfl : true = true)]
+    exact array_map_push_eq_mp localSlice sls _ _ rfl
+
+private theorem guarded_local (myDeopt : UInt32) (ir : PackedIrProg) (ep : Nat) (endPc : UInt32)
+    (slStartPc slCuBefore : UInt32) (sls : Array MachSlice) :
+    ∀ (innerFuel jCur : Nat)
+      (g0Ws : UInt8) (g0Wr : Bool) (g0Base : Reg) (g0Min : Int32) (g0Span : UInt32) (g0Explicit : Bool)
+      (hasG1 : Bool) (g1Ws : UInt8) (g1Wr : Bool) (g1Base : Reg) (g1Min : Int32) (g1Span : UInt32) (g1Explicit : Bool)
+      (writtenMask : UInt16) (clob0 clob1 : Bool) (slCu : UInt32),
+      buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore 0
+        (sls.map localSlice)
+        innerFuel jCur g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+        hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit writtenMask clob0 clob1 slCu =
+      (buildGuardedSliceLoop ir ep endPc slStartPc slCuBefore myDeopt sls
+        innerFuel jCur g0Ws g0Wr g0Base g0Min g0Span g0Explicit
+        hasG1 g1Ws g1Wr g1Base g1Min g1Span g1Explicit writtenMask clob0 clob1 slCu).map
+        localSlice
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ =>
+    finish_local ..
+  | innerFuel + 1, jCur, g0Ws, g0Wr, g0Base, g0Min, g0Span, g0Explicit,
+    hasG1, g1Ws, g1Wr, g1Base, g1Min, g1Span, g1Explicit, writtenMask, clob0, clob1, slCu => by
+    unfold buildGuardedSliceLoop
+    by_cases hj : jCur < ep
+    · rw [ite_eq_left hj, ite_eq_left hj]
+      dsimp only
+      by_cases hc : rawClosesBeforeSlice (rawLoAt ir jCur) = true
+      · rw [ite_eq_left hc, ite_eq_left hc]
+        exact finish_local ..
+      · rw [ite_eq_right hc, ite_eq_right hc]
+        split
+        · split
+          · exact guarded_local ..
+          · exact finish_local ..
+        · split
+          · exact finish_local ..
+          · apply fastWinInfoRawCPS_rel (fun x y : Array MachSlice => x = y.map localSlice)
+            · intro a b c dv ev
+              repeat (first | exact finish_local .. | apply guarded_local | split)
+            · split
+              · exact finish_local ..
+              · exact guarded_local ..
+    · rw [ite_eq_right hj, ite_eq_right hj]
+      exact finish_local ..
+
+private theorem pubkey_local (ir : PackedIrProg) (cur : Nat) (id : UInt32) (lo : UInt64) :
+    pubkeySliceRaw? ir cur 0 lo =
+      (pubkeySliceRaw? ir cur id lo).map (fun k => (localSlice ⟨0, 0, 0, 0, k⟩).kind) := by
+  unfold pubkeySliceRaw?
+  split
+  · simp only []
+    split <;> rfl
+  · rfl
+
+theorem local_last (a : Array MachSlice) :
+    (a.map localSlice)[(a.map localSlice).size - 1]! = localSlice a[a.size - 1]! := by
+  rw [Array.size_map]
+  by_cases h : a.size - 1 < a.size
+  · rw [getElem!_pos (a.map localSlice) (a.size - 1) (by simpa using h), Array.getElem_map, getElem!_pos a (a.size - 1) h]
+  · rw [getElem!_neg (a.map localSlice) (a.size - 1) (by simpa using h), getElem!_neg a (a.size - 1) h]
+    rfl
+
+/-- Local construction agrees with erasing the global numbers afterwards,
+    for every prefix, starting number and fuel, including exhausted walks. -/
+theorem localSlices_eq (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+    ∀ (rem cur : Nat) (before : UInt32) (sls : Array MachSlice) (d : UInt32),
+      localSlices ir ep endPc rem cur before (sls.map localSlice) =
+        (buildSlicesOuterLoop ir ep endPc rem cur before sls d).1.map localSlice
+  | 0, _, _, _, _ => rfl
+  | rem + 1, cur, before, sls, d => by
+    rw [localSlices, buildSlicesOuterLoop]
+    split
+    · dsimp only
+      rw [pubkey_local ir cur d]
+      cases hpk : pubkeySliceRaw? ir cur d (rawLoAt ir cur) with
+      | some k =>
+        dsimp only [Option.map]
+        rw [← localSlices_eq ir ep endPc rem, Array.map_push]
+        rfl
+      | none =>
+        dsimp only [Option.map]
+        split
+        · split
+          · rw [finish_local d, local_last]
+            exact localSlices_eq ir ep endPc rem _ _ _ _
+          · rw [guarded_local d, local_last]
+            exact localSlices_eq ir ep endPc rem _ _ _ _
+        · apply fastWinInfoRawCPS_rel (fun x (y : Array MachSlice × UInt32) => x = y.1.map localSlice)
+          · intro ws wr base off span
+            split
+            · rw [finish_local d, local_last]
+              exact localSlices_eq ir ep endPc rem _ _ _ _
+            · rw [guarded_local d, local_last]
+              exact localSlices_eq ir ep endPc rem _ _ _ _
+          · rw [← localSlices_eq ir ep endPc rem, Array.map_push]
+            rfl
+    · rfl
+
+#trjitt_verify_axioms localSlices_eq
+
 /-- A single plain slice carries exactly the enclosing block bounds.
     The emitter and register planner can iterate those bounds directly. -/
 def compactSlices (s e : UInt32) (xs : Array MachSlice) : Array MachSlice :=

@@ -34,6 +34,43 @@ def cut (ir : PackedIrProg) (bid s e : UInt32) : MachBlock :=
     else sliced bid s e (buildSlicesOuterLoop ir ep e (ep - sp - 1) stop.toNat pk.toUInt32 (#[].push ⟨s, stop, 0, pk.toUInt32, .plain⟩) 0).1
   else sliced bid s e (buildSlicesOuterLoop ir ep e (ep - sp) sp 0 #[] 0).1
 
+@[inline] private def localBlockOf (bid s e : UInt32) (xs : Array MachSlice) : MachBlock :=
+  let last := xs[xs.size - 1]!
+  ⟨bid, s, e, last.cuConsumedBefore + last.sliceCu, 0x07ff, 0x07ff, compactSlices s e xs⟩
+
+private theorem localBlockOf_map (bid s e : UInt32) (xs : Array MachSlice) :
+    localBlockOf bid s e (xs.map localSlice) = sliced bid s e xs := by
+  unfold localBlockOf sliced
+  rw [local_last]
+  rfl
+
+/-- An already plain prefix can seed the local array without a second traversal. -/
+private def cutLocal (ir : PackedIrProg) (bid s e : UInt32) : MachBlock :=
+  let sp := s.toNat
+  let ep := e.toNat
+  let lo := rawLoAt ir sp
+  if IrOpView.byte0 lo < 24 then
+    let pc := sp + rawStrideOf lo
+    let pk := buildPlainSliceLoop ir ep e (ep - pc) pc (rawMaxCuOf lo).toUInt32
+    let stop := (pk >>> 32).toUInt32
+    if stop == e then ⟨bid, s, e, pk.toUInt32, 0x07ff, 0x07ff, #[]⟩
+    else localBlockOf bid s e (localSlices ir ep e (ep - sp - 1) stop.toNat pk.toUInt32
+      (#[].push ⟨s, stop, 0, pk.toUInt32, .plain⟩))
+  else localBlockOf bid s e (localSlices ir ep e (ep - sp) sp 0 #[])
+
+@[csimp] private theorem cut_local : cut = cutLocal := by
+  funext ir bid s e
+  unfold cut cutLocal
+  dsimp only
+  split
+  · split
+    · rfl
+    · rw [← localBlockOf_map, ← localSlices_eq, Array.map_push, Array.map_empty]
+      rfl
+  · rw [← localBlockOf_map, ← localSlices_eq, Array.map_empty]
+
+#trjitt_verify_axioms cut_local
+
 /-- The first slice of a block with a plain head. -/
 theorem outer_plain (ir : PackedIrProg) (s e : UInt32) (lt : s.toNat < e.toNat) (tag : IrOpView.byte0 (rawLoAt ir s.toNat) < 24) :
     buildSlicesOuterLoop ir e.toNat e (e.toNat - s.toNat) s.toNat 0 #[] 0 =

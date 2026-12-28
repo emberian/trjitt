@@ -326,8 +326,9 @@ uint64_t trjitt_host_ctx_size(void);
  *   -1 bad arguments / unsupported host, -2..-6 verifier rejection (`lean_svm_jit_verify_sbpf`
  *   codes), -7 no native code, -8 empty native output, -10 runtime / mapping failure.
  * -7 says nothing against the program: it is valid and has to be interpreted. ARM64 answers so
- * when a branch of the image would not reach its target, which takes a block of a megabyte of
- * code or more. None of 388 mainnet programs has one. */
+ * when a branch of the image would not reach its target (128 MiB for a call), x86-64 for an image
+ * of 715 MB. None of 388 mainnet programs gets it. `Trjitt/ExportAccepts.lean` proves that the
+ * compiler refuses a verified text for no other reason. */
 int64_t trjitt_host_compile(const uint8_t *code, uint64_t code_len, uint64_t entry_pc,
                             uint32_t sbpf_ver, TrjittHostProgram **out);
 

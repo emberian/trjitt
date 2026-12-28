@@ -1343,14 +1343,9 @@ theorem At.call (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
   have hver := vers X
   have hbe := A.behind_eq X (by rw [hop]; exact ⟨rfl, rfl⟩) hc.2.2.1
   obtain ⟨cfgS, -, hp⟩ := X.cov.plan_eq
-  cases hmk : Arm64MemCall.callKeyAt ir plan.blocks[i]!.startPc.toNat u.pc tgt with
+  -- a call without a routine of its own is an ordinary call, whether its key was not recognized or its island has no room
+  cases hmc : (slotMc ir plan i u).1 with
   | none =>
-    have hmc : (slotMc ir plan i u).1 = none := by
-      unfold slotMc slotMemCall
-      rw [hop]
-      dsimp only
-      rw [hmk]
-      rfl
     have hbump : callStackBumpBytes ir.version ir.cfg < 2 ^ 64 := by
       have := hw.frameSize_lt
       unfold callStackBumpBytes
@@ -1405,36 +1400,28 @@ theorem At.call (X : Setting ir plan H base fb) (A : At ir plan env base sp ra f
         exact ite_eq_right (by rw [show (baseEnv ir plan).isInvalidCallImm tgt = _ from hv]; decide)
       obtain ⟨hs, k, t', hk, hb, ha, hf'⟩ := T
       exact A.halted X hs (stepN_oracle H g hk) (A.stub1 X hf hc.2.1) (A.live.quietStop hb ha hf') A.pc (by decide)
-  | some k =>
+  | some stubId =>
+    obtain ⟨k, hmk, hmemStub⟩ : ∃ k, Arm64MemCall.callKeyAt ir plan.blocks[i]!.startPc.toNat u.pc tgt = some k ∧
+        ⟨stubId, k⟩ ∈ (after ir plan isl i si u).memCalls.toList := by
+      rw [after_memCalls (isl := isl) A.inS A.one]
+      unfold slotMc slotMemCall at hmc ⊢
+      rw [hop] at hmc ⊢
+      dsimp only at hmc ⊢
+      rcases allocMemCall_spec (Arm64MemCall.callKeyAt ir plan.blocks[i]!.startPc.toNat u.pc tgt) (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).2.1 u.memCalls with
+        ⟨-, h2, h3⟩ | ⟨k, h1, h2, -, h4⟩
+      · obtain ⟨k, hk, x, hx, e1, e2⟩ := h3 stubId hmc
+        refine ⟨k, hk, ?_⟩
+        rw [h2]
+        cases x; subst e1; subst e2; exact hx
+      · refine ⟨k, h1, ?_⟩
+        rw [h2] at hmc
+        cases hmc
+        rw [h4, Array.toList_push]
+        exact List.mem_append_right _ (List.mem_singleton.mpr rfl)
     have hcal : k.callee = tgt := by
       cases k with
       | mem k => exact (Arm64MemCallSim.callKeyAt_sound hmk).1
       | multi3 f q off => exact (Arm64MemCallSim.callKeyAt_multi3 hmk).1
-    have hmc_ex : ∃ stubId : UInt32, (slotMc ir plan i u).1 = some stubId ∧
-        ⟨stubId, k⟩ ∈ (after ir plan isl i si u).memCalls.toList := by
-      rw [after_memCalls (isl := isl) A.inS A.one]
-      unfold slotMc slotMemCall
-      rw [hop]
-      dsimp only
-      rw [hmk]
-      unfold Arm64MemCall.allocMemCall
-      dsimp only
-      cases hf : Arm64MemCall.findMemCall u.memCalls k with
-      | some tid =>
-        refine ⟨tid, rfl, ?_⟩
-        unfold Arm64MemCall.findMemCall at hf
-        cases hq : u.memCalls.find? (fun e => e.key == k) with
-        | none => rw [hq] at hf; cases hf
-        | some x =>
-          rw [hq] at hf; cases hf
-          have hmem := Array.mem_toList_iff.mpr (Array.mem_of_find?_eq_some hq)
-          have hxk : x.key = k := by have e := Array.find?_some hq; exact beq_iff_eq.mp e
-          cases x; dsimp only at hxk; subst hxk; exact hmem
-      | none =>
-        refine ⟨_, rfl, ?_⟩
-        simp only [Array.toList_push]
-        exact List.mem_append_right _ (List.mem_singleton.mpr rfl)
-    obtain ⟨stubId, hmc, hmemStub⟩ := hmc_ex
     obtain ⟨cs, gcs, hcsOff, xStub, -⟩ := H'.memCalls _ hmemStub
     change CodeBufExtends (Arm64MemCall.emitArm64MemCallStub cs.buf (pcToBlk ir plan k.callee.toNat) k) (fin ir plan).1 at xStub
     rw [hcal] at xStub

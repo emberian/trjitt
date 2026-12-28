@@ -206,7 +206,9 @@ theorem allocMemCall_spec (k? : Option StubKey) (o : Array UInt32) (q : Array Qu
           by have e := Array.find?_some hq; exact beq_iff_eq.mp e⟩
     | none =>
       dsimp only
-      exact .inr ⟨k, rfl, rfl, rfl, rfl⟩
+      split
+      · exact .inr ⟨k, rfl, rfl, rfl, rfl⟩
+      · exact .inl ⟨rfl, rfl, fun _ h => by cases h⟩
 
 /-- The ids of a queue lie in `[lo, hi)`, once each. -/
 structure Ids (lo hi : Nat) (l : List UInt32) : Prop where

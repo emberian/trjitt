@@ -115,7 +115,12 @@ def callKeyAt (ir : PackedIrProg) (blockStart pc : Nat) (tgt : UInt32) : Option 
 def findMemCall (q : Array QueuedMemCall) (k : StubKey) : Option UInt32 :=
   (q.find? (fun e => e.key == k)).map (·.targetId)
 
-/-- Reuse or allocate a dense target ID for `k?` in `(offs, q)`. -/
+/-- Routines an island may hold. A call that would need one more is an ordinary call. Without a bound, a text that calls many wrappers with
+    many lengths gets a routine of several hundred bytes for every two slots, and calls that no longer reach. No program of the corpus has
+    more than 251 in all its islands together (Whirlpool). -/
+abbrev memCallCap : Nat := 256
+
+/-- Reuse or allocate a dense target ID for `k?` in `(offs, q)`. A new routine asks for room in the queue. -/
 def allocMemCall (k? : Option StubKey) (offs : Array UInt32) (q : Array QueuedMemCall) :
     Option UInt32 × Array UInt32 × Array QueuedMemCall :=
   match k? with
@@ -124,8 +129,10 @@ def allocMemCall (k? : Option StubKey) (offs : Array UInt32) (q : Array QueuedMe
     match findMemCall q k with
     | some tid => (some tid, offs, q)
     | none =>
-      let tid := offs.size.toUInt32
-      (some tid, offs.push 0, q.push ⟨tid, k⟩)
+      if q.size < memCallCap then
+        let tid := offs.size.toUInt32
+        (some tid, offs.push 0, q.push ⟨tid, k⟩)
+      else (none, offs, q)
 
 /-! ## 2. Call-Site Depth Check & 7-Word Refusal Tail -/
 

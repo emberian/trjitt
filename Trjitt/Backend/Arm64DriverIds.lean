@@ -106,7 +106,11 @@ theorem allocMemCall_keeps (X : Nat) (k? : Option StubKey) (o : Array UInt32) (q
   | some k =>
     dsimp only
     cases findMemCall q k with
-    | none => dsimp only; exact .push (h := .refl _ _) _
+    | none =>
+      dsimp only
+      split
+      · exact .push (h := .refl _ _) _
+      · exact .refl _ _
     | some _ => exact .refl _ _
 
 section Phases

@@ -467,27 +467,67 @@ structure Walk where
     let kind := kindIn K w
     kind == 2 || (kind == 1 && rawDst w ≤ h))
 
+/-- Process the slot after recording its piece. The continuation is
+    inlined into the walk and carries all four arrays separately. -/
+@[inline] private def walkStep (p : PackedIrProg) (K : ByteArray) (text : Bool) (pc k : UInt32) (h : UInt8) (lo : UInt64)
+    (piece recs edges asked : ByteArray) (nextPiece : UInt32 → UInt8 → ByteArray → ByteArray → ByteArray → ByteArray → Walk) : Walk :=
+  let tag := IrOpView.byte0 lo
+  let g := if among 0x022000be tag then most h (IrOpView.byte2 lo) else h
+  if plain p K text pc tag g then nextPiece k g piece recs edges asked
+  else if branches p K text pc lo then
+    let edges := push edges (IrOpView.packHi (jump pc (IrOpView.half2 lo)) k)
+    if tag == 10 then nextPiece (k + 1) 0 piece (push recs (IrOpView.packHi (pc + 1) h.toUInt32)) edges asked
+    else nextPiece k h piece recs edges asked
+  else
+    let r := rare p K text pc lo h
+    let f := IrOpView.word0 r
+    let edges := if f &&& 1024 != 0 then push edges (IrOpView.packHi (IrOpView.word1 r) k) else edges
+    let edges := if f &&& 2048 != 0 then push edges (IrOpView.packHi (pc + 2) k) else edges
+    let asked := if f &&& 256 != 0 then push asked (IrOpView.packHi pc (k ||| ((f >>> 9) <<< 31))) else asked
+    if tag == 10 || tag == 18 then nextPiece (k + 1) 0 piece (push recs (IrOpView.packHi (pc + 1) f.toUInt8.toUInt32)) edges asked
+    else nextPiece k f.toUInt8 piece recs edges asked
+
+/-- Empty slots still belong to their piece. Once the piece ID is written
+    no raw text, register or control-flow check is needed for such a slot. -/
+@[inline] private def skipEmpty (p : PackedIrProg) (K : ByteArray) (text : Bool) (pc k : UInt32) (h : UInt8) (lo : UInt64)
+    (piece recs edges asked : ByteArray) (nextPiece : UInt32 → UInt8 → ByteArray → ByteArray → ByteArray → ByteArray → Walk) : Walk :=
+  if IrOpView.byte0 lo == 0 then nextPiece k h piece recs edges asked
+  else walkStep p K text pc k h lo piece recs edges asked nextPiece
+
+/-- The general step on an empty slot returns exactly the old high register
+    with every flag clear. This holds for either value of the callx flag
+    and arbitrary high bytes of the slot, even away from block leaders. -/
+private theorem skipEmpty_eq : skipEmpty = walkStep := by
+  funext p K text pc k h lo piece recs edges asked nextPiece
+  unfold skipEmpty
+  split
+  · rename_i ht
+    have ht := beq_iff_eq.mp ht
+    have hp : ∀ g, plain p K text pc (IrOpView.byte0 lo) g = false := by rw [ht]; intro; rfl
+    have hb : branches p K text pc lo = false := by unfold branches; dsimp only; rw [ht]; rfl
+    have hh : high lo = 0 := by unfold high; dsimp only; rw [ht]; rfl
+    have hm : most h 0 = h := by
+      unfold most
+      exact ite_eq_right (fun hlt => Nat.not_lt_zero h.toNat (UInt8.lt_iff_toNat_lt.mp hlt))
+    have hr : rare p K text pc lo h = IrOpView.packHi h.toUInt32 0 := by simp [rare, ht, hh, hm]
+    have bits : ∀ r : UInt8, r.toUInt32.toUInt8 = r ∧ r.toUInt32 &&& 256 = 0 ∧ r.toUInt32 &&& 1024 = 0 ∧ r.toUInt32 &&& 2048 = 0 :=
+      SlotWord.tag_all (by decide +kernel)
+    obtain ⟨back, a, b, c⟩ := bits h
+    unfold walkStep
+    dsimp only
+    rw [hp, hb, hr, IrOpView.word0_packHi, back, a, b, c, ht] <;> rfl
+  · rfl
+
+#trjitt_verify_axioms skipEmpty_eq
+
 /-- Over the slots from `pc` on. `k` is the number of the piece, and `h` the highest register it writes so far. -/
 def walk (p : PackedIrProg) (K : ByteArray) (text : Bool) : Nat → UInt32 → UInt32 → UInt8 → ByteArray → ByteArray → ByteArray → ByteArray → Walk
   | 0, pc, _, h, piece, recs, edges, asked => ⟨piece, push recs (IrOpView.packHi pc h.toUInt32), edges, asked⟩
   | n + 1, pc, k, h, piece, recs, edges, asked =>
     let piece := put piece pc k
     let lo := SlotWord.lo p pc
-    let tag := IrOpView.byte0 lo
-    let g := if among 0x022000be tag then most h (IrOpView.byte2 lo) else h
-    if plain p K text pc tag g then walk p K text n (pc + 1) k g piece recs edges asked
-    else if branches p K text pc lo then
-      let edges := push edges (IrOpView.packHi (jump pc (IrOpView.half2 lo)) k)
-      if tag == 10 then walk p K text n (pc + 1) (k + 1) 0 piece (push recs (IrOpView.packHi (pc + 1) h.toUInt32)) edges asked
-      else walk p K text n (pc + 1) k h piece recs edges asked
-    else
-      let r := rare p K text pc lo h
-      let f := IrOpView.word0 r
-      let edges := if f &&& 1024 != 0 then push edges (IrOpView.packHi (IrOpView.word1 r) k) else edges
-      let edges := if f &&& 2048 != 0 then push edges (IrOpView.packHi (pc + 2) k) else edges
-      let asked := if f &&& 256 != 0 then push asked (IrOpView.packHi pc (k ||| ((f >>> 9) <<< 31))) else asked
-      if tag == 10 || tag == 18 then walk p K text n (pc + 1) (k + 1) 0 piece (push recs (IrOpView.packHi (pc + 1) f.toUInt8.toUInt32)) edges asked
-      else walk p K text n (pc + 1) k f.toUInt8 piece recs edges asked
+    skipEmpty p K text pc k h lo piece recs edges asked
+      (fun j r a b c d => walk p K text n (pc + 1) j r a b c d)
 
 /-! ### The proposal -/
 
@@ -1219,6 +1259,8 @@ theorem walk_spec (p : PackedIrProg) (text : Bool) (hN : p.numSlots < 2 ^ 31) : 
     have pc1 : (pc + 1).toNat = pc.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change pc.toNat + 1 < _; omega)
     have k1 : (k + 1).toNat = m + 1 := by rw [UInt32.toNat_add, hk]; exact Nat.mod_eq_of_lt (by change m + 1 < _; omega)
     unfold walk
+    rw [skipEmpty_eq]
+    unfold walkStep
     dsimp only
     by_cases hp : plain p (opcodeKinds p.version) text pc (IrOpView.byte0 (SlotWord.lo p pc))
       (if among 0x022000be (IrOpView.byte0 (SlotWord.lo p pc)) = true then most h (IrOpView.byte2 (SlotWord.lo p pc)) else h) = true

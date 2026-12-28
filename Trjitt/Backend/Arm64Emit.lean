@@ -641,38 +641,6 @@ def measureSliceGuardWords (env : EmitEnv) : SliceKind → Nat
     else
       measureWindowGuardWords env.ver env.cfg g0 + measureWindowGuardWords env.ver env.cfg g1
 
-/-- Emit slice guard preamble (`0`, `1`, or `2` 1-branch `WindowGuardPlan` guards). -/
-def emitSliceGuardToBuf (b : CodeBuf) (env : EmitEnv) : SliceKind → CodeBuf
-  | .plain => b
-  | .guarded1 g0 =>
-    if env.useIndexedWin then
-      let tbl0 := if g0.writable then arm64WrWinTblOff else arm64RoWinTblOff
-      emitArm64IndexedWinGuard b g0 tbl0 (env.coldDeoptOf g0.coldDeoptSliceId) true
-    else if env.useWinExt then
-      let extH := if g0.writable then env.helperWinExtStore else env.helperWinExtLoad
-      emitWindowGuardWithExtToBuf b env.ver env.cfg g0 extH (env.coldDeoptOf g0.coldDeoptSliceId)
-    else
-      emitWindowGuardToBuf b env.ver env.cfg g0 (env.coldDeoptOf g0.coldDeoptSliceId)
-  | .guarded2 g0 g1 =>
-    if env.useIndexedWin then
-      let tbl0 := if g0.writable then arm64WrWinTblOff else arm64RoWinTblOff
-      let tbl1 := if g1.writable then arm64WrWinTblOff else arm64RoWinTblOff
-      let b1 := emitArm64IndexedWinGuard b g0 tbl0 (env.coldDeoptOf g0.coldDeoptSliceId) true
-      emitArm64IndexedWinGuard b1 g1 tbl1 (env.coldDeoptOf g1.coldDeoptSliceId) true
-    else if env.useWinExt then
-      let extH0 := if g0.writable then env.helperWinExtStore else env.helperWinExtLoad
-      let extH1 := if g1.writable then env.helperWinExtStore else env.helperWinExtLoad
-      let b1 := emitWindowGuardWithExtToBuf b env.ver env.cfg g0 extH0 (env.coldDeoptOf g0.coldDeoptSliceId)
-      emitWindowGuardWithExtToBuf b1 env.ver env.cfg g1 extH1 (env.coldDeoptOf g1.coldDeoptSliceId)
-    else
-      let b1 := emitWindowGuardToBuf b env.ver env.cfg g0 (env.coldDeoptOf g0.coldDeoptSliceId)
-      emitWindowGuardToBuf b1 env.ver env.cfg g1 (env.coldDeoptOf g1.coldDeoptSliceId)
-
-@[simp] theorem emitSliceGuardToBuf_size (b : CodeBuf) (env : EmitEnv) (k : SliceKind) :
-    (emitSliceGuardToBuf b env k).bytes.size = b.bytes.size + 4 * measureSliceGuardWords env k := by
-  cases k <;> cases h1 : env.useIndexedWin <;> cases h2 : env.useWinExt <;>
-    simp [emitSliceGuardToBuf, measureSliceGuardWords, h1, h2] <;> omega
-
 /-- Exact closed-form word count for all ops in slot range `[pc, endPc)` of `ir`. -/
 def measureSlotRangeWords (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : Nat :=
   if h : pc < endPc then
@@ -884,53 +852,9 @@ def measureSlotRangeLoop (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : 
   funext ir env pc endPc
   rw [measureSlotRangeLoop, measureSlotsRaw_eq, measureSlotRangeFrom_eq, Nat.zero_add]
 
-/-- Single-source emission loop over slot range `[pc, endPc)` directly into `CodeBuf`. -/
-def emitSlotRangeToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) : CodeBuf :=
-  if h : pc < endPc then
-    let op := ir.getSlot pc
-    let stride := opSlotStride op
-    have : endPc - (pc + stride) < endPc - pc := by have := opSlotStride_pos op; omega
-    match selectPair64 ir (fixedFrame4K env.ver env.cfg) pc endPc op with
-    | some pair => emitSlotRangeToBuf (b.emitArm64Word pair.word) ir env (pc + 2) endPc
-    | none => emitSlotRangeToBuf (emitOpToBuf b env pc op) ir env (pc + stride) endPc
-  else b
-termination_by endPc - pc
-
-theorem emitSlotRangeToBuf_size (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (pc endPc : Nat) :
-    (emitSlotRangeToBuf b ir env pc endPc).bytes.size =
-      b.bytes.size + 4 * measureSlotRangeWords ir env pc endPc := by
-  unfold emitSlotRangeToBuf measureSlotRangeWords
-  split
-  · rename_i h
-    dsimp only
-    have _hpos := opSlotStride_pos (ir.getSlot pc)
-    split
-    · rename_i pair _
-      rw [emitSlotRangeToBuf_size (b.emitArm64Word pair.word) ir env (pc + 2) endPc, emitArm64Word_size]
-      omega
-    · rw [emitSlotRangeToBuf_size (emitOpToBuf b env pc (ir.getSlot pc)) ir env
-        (pc + opSlotStride (ir.getSlot pc)) endPc, emitOpToBuf_size]
-      omega
-  · simp
-termination_by endPc - pc
-decreasing_by all_goals omega
-
 /-- Exact closed-form word count of a single `MachSlice` (`0` dummy emission!). -/
 def measureSliceWords (ir : PackedIrProg) (env : EmitEnv) (sl : MachSlice) : Nat :=
   measureSliceGuardWords env sl.kind + measureSlotRangeWords ir env sl.startPc.toNat sl.endPc.toNat
-
-/-- Single-source ARMv8-A emitter for one `MachSlice` directly into `CodeBuf`. -/
-def emitSliceToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (sl : MachSlice) : CodeBuf :=
-  let b1 := emitSliceGuardToBuf b env sl.kind
-  emitSlotRangeToBuf b1 ir env sl.startPc.toNat sl.endPc.toNat
-
-/-- **Closed-Form Slice Measure Equality (`emitSlice_words_eq_measure`):**
-    The exact number of bytes appended by `emitSliceToBuf` equals `4 * measureSliceWords`! -/
-theorem emitSlice_words_eq_measure (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (sl : MachSlice) :
-    (emitSliceToBuf b ir env sl).bytes.size = b.bytes.size + 4 * measureSliceWords ir env sl := by
-  unfold emitSliceToBuf measureSliceWords
-  rw [emitSlotRangeToBuf_size, emitSliceGuardToBuf_size]
-  omega
 
 /-- Exact closed-form word count for block CU-metering header (`SUBS xCu, #blockMaxCu; B.LT oocStub`). -/
 @[inline] def measureBlockHeaderWords (blockMaxCu : UInt32) : Nat :=
@@ -992,19 +916,6 @@ def measureSlicesLoop (ir : PackedIrProg) (env : EmitEnv) (l : List MachSlice) :
   funext ir env l
   rw [measureSlicesLoop, measureSlicesFrom_eq, Nat.zero_add]
 
-def emitSlicesToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) : List MachSlice → CodeBuf
-  | [] => b
-  | sl :: rest => emitSlicesToBuf (emitSliceToBuf b ir env sl) ir env rest
-
-theorem emitSlicesToBuf_size (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (sls : List MachSlice) :
-    (emitSlicesToBuf b ir env sls).bytes.size = b.bytes.size + 4 * measureSlicesWords ir env sls := by
-  induction sls generalizing b with
-  | nil => simp [emitSlicesToBuf, measureSlicesWords]
-  | cons sl rest ih =>
-    simp only [emitSlicesToBuf, measureSlicesWords]
-    rw [ih, emitSlice_words_eq_measure]
-    omega
-
 /-- Whether a `MachBlock` falls through cleanly or ends with an unconditional terminator / overrun.
     When `needsOverrunJump = true` (last block at `endPc == numSlots` with fallthrough), adds 1 word `B epOverrun`. -/
 def measureBlockWords (ir : PackedIrProg) (env : EmitEnv) (blk : MachBlock)
@@ -1012,24 +923,6 @@ def measureBlockWords (ir : PackedIrProg) (env : EmitEnv) (blk : MachBlock)
   measureBlockHeaderWords blk.blockMaxCu +
     measureSlicesWords ir env blk.slices.toList +
     (if needsFallthroughB then 1 else 0)
-
-/-- Single-source ARMv8-A emitter for one `MachBlock` directly into `CodeBuf`. -/
-def emitBlockToBuf (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv) (blk : MachBlock)
-    (oocStub : UInt32) (fallthroughTarget : Option UInt32 := none) : CodeBuf :=
-  let b1 := emitBlockHeaderToBuf b blk.blockMaxCu oocStub
-  let b2 := emitSlicesToBuf b1 ir env blk.slices.toList
-  match fallthroughTarget with
-  | none => b2
-  | some tgt => emitBToTarget b2 tgt
-
-/-- **Closed-Form Block Measure Equality (`emitBlock_words_eq_measure`):**
-    The exact number of bytes appended by `emitBlockToBuf` equals `4 * measureBlockWords`! -/
-theorem emitBlock_words_eq_measure (b : CodeBuf) (ir : PackedIrProg) (env : EmitEnv)
-    (blk : MachBlock) (oocStub : UInt32) (ft : Option UInt32) :
-    (emitBlockToBuf b ir env blk oocStub ft).bytes.size =
-      b.bytes.size + 4 * measureBlockWords ir env blk ft.isSome := by
-  unfold emitBlockToBuf measureBlockWords
-  cases ft <;> simp [emitSlicesToBuf_size] <;> omega
 
 /-! ## 4. Shared Runtime Helpers, Epilogue, Compact Cold Handlers & `.pc_table` -/
 
@@ -2596,12 +2489,7 @@ def compileArm64 (ir : PackedIrProg) (plan : MachPlan) : CompiledArtifact :=
 #trjitt_verify_axioms emitCalleeRetHelperToBuf_size
 #trjitt_verify_axioms emitImmJcc_size
 #trjitt_verify_axioms emitOpToBuf_size
-#trjitt_verify_axioms emitSliceGuardToBuf_size
-#trjitt_verify_axioms emitSlotRangeToBuf_size
-#trjitt_verify_axioms emitSlice_words_eq_measure
 #trjitt_verify_axioms emitBlockHeaderToBuf_size
-#trjitt_verify_axioms emitSlicesToBuf_size
-#trjitt_verify_axioms emitBlock_words_eq_measure
 #trjitt_verify_axioms emitCallxHelperToBuf_size
 #trjitt_verify_axioms emitResolvePcHelperToBuf_size
 #trjitt_verify_axioms applyArm64Fixups_size

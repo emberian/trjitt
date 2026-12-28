@@ -50,19 +50,19 @@ entrypoint behind `libleansvm_jit.{dylib,so}`:
 - `trjitt_cabi_parse_elf`: single-pass strict sBPF `v0..v3` ELF64 `.so` parsing & relocation
   validation backed by `Trjitt.Sbpf.parseElf` (`Trjitt.ElfReloc.loadRelocatedElf`).
 - `trjitt_cabi_verify_sbpf`: static sBPF `v0..v3` verifier backed by `Trjitt.Sbpf.verifyProgram`.
-- `trjitt_cabi_compile_code`: single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
+- `trjitt_cabi_compile_code_preset_workers`: single-source `verifyProgramWithConfig` → `liftVerifiedProgramWithRaw` →
   verified `PackedIr` optimizer → `buildMachPlan` → `compileFor`: `Arm64TargetCompile.compileArm64Target` / `X64Safe.compileIn`,
   the compilers of the target theorems.
-- `trjitt_cabi_compile_code_with_config`: explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`,
+- `trjitt_cabi_compile_code_with_config_preset_workers`: explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`,
   `stackFrameSize`, `enableStackFrameGaps`) compilation matching `include/trjitt_host.h`.
-- `trjitt_cabi_compile_code_with_registries`: raw un-mutated `.text` + verified `v0..v2`
+- `trjitt_cabi_compile_code_with_registries_preset_workers`: raw un-mutated `.text` + verified `v0..v2`
   dual-registry resolution via `Trjitt.LegacyRegistry.resolveLegacyCalls` (`O(1)` identity on v3).
-- `trjitt_cabi_compile_elf`: full ELF parse + relocation + verify + optimize + native codegen.
+- `trjitt_cabi_compile_elf_preset_workers`: full ELF parse + relocation + verify + optimize + native codegen.
 - Plus `Trjitt.ExecSemHost` (`trjitt_cabi_sem_prepare` & `trjitt_cabi_sem_exec`) for
   `TRJITT_HOST_FLAG_EXEC_SEMANTICS` / `SBPF_JIT_BACKEND=trjitt-sem`.
 
-The four `*_preset` compilation exports take an additional leading policy byte.
-The original exports select full optimization, preserving their signatures.
+They take the number of threads and the pipeline first. `*CAbiPreset` is what each is with one thread, and what the theorems below speak of
+(`compileCodeCAbiPresetWorkers_eq` and its neighbours).
 Single-source frontend invariant: `verifyAndCompilePackedWithPreset` routes through the proved
 `verifyProgramWithConfig` + `liftVerifiedProgramWithRaw` path (`verifyProgramWithConfig_liftWithRaw_eq_sbpf`),
 eliminating any unproved verifier twin between C-ABI compilation and `Sbpf.runFuel` consensus semantics.
@@ -213,7 +213,6 @@ theorem rejectImage_false {arch : UInt32} {b : ByteArray} (h : rejectImage arch 
 /-- `lean_svm_jit_compile_code()` backing export.
     `arch = 1` → ARMv8-A, `arch = 2` → SysV x86-64 (`compileFor`).
     Returns `(status_u64, machine_code_bytes)`. -/
-@[export trjitt_cabi_compile_code_preset]
 def compileCodeCAbiPreset (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32) :
     UInt64 × ByteArray :=
   match Version.ofFlags sbpfVer with
@@ -225,15 +224,9 @@ def compileCodeCAbiPreset (preset : OptPreset) (code : ByteArray) (startPc : UIn
       if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
-@[export trjitt_cabi_compile_code]
-def compileCodeCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32) :
-    UInt64 × ByteArray :=
-  compileCodeCAbiPreset .full code startPc sbpfVer arch
-
 /-- Host-configurable compilation export (`include/trjitt_host.h` `trjitt_host_compile_sbpf`):
     passes explicit `AgaveConfig` (`textVaddr`, `maxCallDepth`, `stackFrameSize`,
     `enableStackFrameGaps`) into `verifyAndCompilePacked`. -/
-@[export trjitt_cabi_compile_code_with_config_preset]
 def compileCodeWithConfigCAbiPreset (preset : OptPreset)
     (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
@@ -248,20 +241,11 @@ def compileCodeWithConfigCAbiPreset (preset : OptPreset)
       if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
-@[export trjitt_cabi_compile_code_with_config]
-def compileCodeWithConfigCAbi
-    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
-    UInt64 × ByteArray :=
-  compileCodeWithConfigCAbiPreset .full code startPc sbpfVer arch
-    textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-
 /-- Host-configurable dual-registry compilation export (`trjitt_host_compile_sbpf_with_registries`):
     accepts raw, un-mutated `.text` bytes plus sorted little-endian `syscallKeys` (`4B` entries)
     and `funcKeysAndPcs` (`8B` `(hash, target_pc)` pairs), resolves legacy `v0..v2` `0x85` calls
     in verified Lean (`Trjitt.LegacyRegistry.resolveLegacyCalls`, `O(1)` identity on `v3`),
     then runs `compileCodeWithConfigCAbi`. -/
-@[export trjitt_cabi_compile_code_with_registries_preset]
 def compileCodeWithRegistriesCAbiPreset (preset : OptPreset)
     (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
@@ -273,16 +257,6 @@ def compileCodeWithRegistriesCAbiPreset (preset : OptPreset)
     let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
     compileCodeWithConfigCAbiPreset preset resolved startPc sbpfVer arch
       textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-
-@[export trjitt_cabi_compile_code_with_registries]
-def compileCodeWithRegistriesCAbi
-    (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) (arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (syscallKeys funcKeysAndPcs : ByteArray) :
-    UInt64 × ByteArray :=
-  compileCodeWithRegistriesCAbiPreset .full code startPc sbpfVer arch
-    textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    syscallKeys funcKeysAndPcs
 
 /-- Verify once. Keep only relocated text and the leader bitset, releasing
     any expanded IR slots before the first invocation. -/
@@ -341,7 +315,6 @@ private def compileElfUsing
     Parses + relocates ELF64 `.so`, verifies `.text` under `verifyProgramWithConfig`, optimizes
     via `cabiOptPass`, builds `MachPlan`, and emits native ARM64 (`arch=1`) or x86-64 (`arch=2`)
     code alongside relocated `.rodata` and metadata (`#[status, version, entry_pc, rodata_vaddr]`). -/
-@[export trjitt_cabi_compile_elf_preset]
 def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) :
     Array UInt64 × (ByteArray × ByteArray) :=
   compileElfUsing (verifyAndCompilePackedWithPreset preset) elf arch
@@ -577,16 +550,11 @@ theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (totalW
 #trjitt_verify_axioms compileBatch_eq
 #trjitt_verify_axioms compileBatch_ordered
 
-@[export trjitt_cabi_compile_batch]
-def compileBatchCAbi (items : Array CompileItem) (arch : UInt32) : Array ElfResult :=
-  compileBatch items arch
-
 @[export trjitt_cabi_compile_batch_workers]
 def compileBatchCAbiWorkers (items : Array CompileItem) (arch : UInt32) (totalWorkers : UInt32) :
     Array ElfResult :=
   compileBatch items arch totalWorkers.toNat
 
-@[export trjitt_cabi_compile_elf]
 def compileElfCAbi (elf : ByteArray) (arch : UInt32) :
     Array UInt64 × (ByteArray × ByteArray) :=
   compileElfCAbiPreset .full elf arch
@@ -630,22 +598,6 @@ theorem verifySbpfCAbi_zero_iff (code : ByteArray) (sbpfVer : UInt32) :
       constructor
       · intro _; exact ⟨ver, prog, rfl, hp⟩
       · intro _; trivial
-
-/-- On sBPF `v3` (`sbpfVer = 3`), `compileCodeWithRegistriesCAbi` is bit-for-bit identical to
-    `compileCodeWithConfigCAbi` (zero bytecode scanning or mutation; `resolveLegacyCalls_staticSyscalls_id`). -/
-theorem compileCodeWithRegistriesCAbi_v3_eq
-    (code : ByteArray) (startPc : UInt64) (arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (syscallKeys funcKeysAndPcs : ByteArray) :
-    compileCodeWithRegistriesCAbi code startPc 3 arch
-      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs =
-    compileCodeWithConfigCAbi code startPc 3 arch
-      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps := by
-  unfold compileCodeWithRegistriesCAbi compileCodeWithRegistriesCAbiPreset compileCodeWithConfigCAbi
-  have hv : Version.ofFlags 3 = some .v3 := rfl
-  rw [hv]
-  dsimp only
-  rw [Trjitt.LegacyRegistry.resolveLegacyCalls_staticSyscalls_id .v3 syscallKeys funcKeysAndPcs code rfl]
 
 /-- Successful compilation identifies the verified program, well-formed
     optimized IR and machine plan, and exact bytes for the chosen policy.
@@ -733,7 +685,7 @@ theorem verifyAndCompilePackedQuick_ok_preserves_sbpf
             (Sbpf.runFuel prog sys fuel st)) :=
   verifyAndCompilePackedWithPreset_ok_preserves_sbpf .quick ver cfg code entryPc arch bytes hslots hOk
 
-/-- **C ABI Compilation & Consensus Semantics Bridge (`compileCodeCAbi` → `Sbpf.runFuel`):** -/
+/-- **C ABI Compilation & Consensus Semantics Bridge (`compileCodeCAbiPreset` → `Sbpf.runFuel`):** -/
 theorem compileCodeCAbiPreset_ok_preserves_semantics (preset : OptPreset)
     (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
     (hslots : code.size / 8 + 1 < 2 ^ 32)
@@ -777,26 +729,6 @@ theorem compileCodeCAbiPreset_ok_preserves_semantics (preset : OptPreset)
       refine ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, ?_, hsound⟩
       simp only [hne, Bool.false_eq_true, ↓reduceIte]
       exact hbytes
-
-theorem compileCodeCAbi_ok_preserves_semantics
-    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileCodeCAbi code startPc sbpfVer arch).1 = 0) :
-    ∃ ver prog,
-      Version.ofFlags sbpfVer = some ver ∧
-      verifyProgramWithConfig ver code startPc.toNat (AgaveConfig.forVersion ver) = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileCodeCAbi code startPc sbpfVer arch).2 =
-        codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) :=
-  compileCodeCAbiPreset_ok_preserves_semantics .full code startPc sbpfVer arch hslots hOk
 
 /-- **Host-Config C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithConfigCAbi` → `Sbpf.runFuel`):** -/
 theorem compileCodeWithConfigCAbiPreset_ok_preserves_semantics (preset : OptPreset)
@@ -849,32 +781,7 @@ theorem compileCodeWithConfigCAbiPreset_ok_preserves_semantics (preset : OptPres
       simp only [hne, Bool.false_eq_true, ↓reduceIte]
       exact hbytes
 
-theorem compileCodeWithConfigCAbi_ok_preserves_semantics
-    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileCodeWithConfigCAbi code startPc sbpfVer arch
-              textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).1 = 0) :
-    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    ∃ ver prog,
-      Version.ofFlags sbpfVer = some ver ∧
-      verifyProgramWithConfig ver code startPc.toNat cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileCodeWithConfigCAbi code startPc sbpfVer arch
-        textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
-        codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) :=
-  compileCodeWithConfigCAbiPreset_ok_preserves_semantics .full code startPc sbpfVer arch
-    textVaddr maxCallDepth stackFrameSize enableStackFrameGaps hslots hOk
-
-/-- **Dual-Registry C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithRegistriesCAbi` → `Sbpf.runFuel`):** -/
+/-- **Dual-Registry C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithRegistriesCAbiPreset` → `Sbpf.runFuel`):** -/
 theorem compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics (preset : OptPreset)
     (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
     (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
@@ -918,34 +825,6 @@ theorem compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics (preset : Opt
     injection hv' with hveq
     subst hveq
     exact ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, hbytes, hsound⟩
-
-theorem compileCodeWithRegistriesCAbi_ok_preserves_semantics
-    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (syscallKeys funcKeysAndPcs : ByteArray)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileCodeWithRegistriesCAbi code startPc sbpfVer arch
-              textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).1 = 0) :
-    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    ∃ ver prog,
-      Version.ofFlags sbpfVer = some ver ∧
-      let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-      verifyProgramWithConfig ver resolved startPc.toNat cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog resolved
-      let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileCodeWithRegistriesCAbi code startPc sbpfVer arch
-        textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
-        codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) :=
-  compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics .full code startPc sbpfVer arch
-    textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    syscallKeys funcKeysAndPcs hslots hOk
 
 /-- **ELF64 `.so` C ABI Compilation & Consensus Semantics Bridge (`compileElfCAbi` → `Sbpf.runFuel`):** -/
 theorem compileElfCAbiPreset_ok_preserves_semantics (preset : OptPreset)
@@ -1591,11 +1470,7 @@ def certifyIntrinsicCAbi (program : Trjitt.Decompile.FissionCert.Prog) (entry : 
 #trjitt_verify_axioms verifyErrorToCode_ne_zero
 #trjitt_verify_axioms verifyErrorToCode_lt_zero
 #trjitt_verify_axioms verifySbpfCAbi_zero_iff
-#trjitt_verify_axioms compileCodeWithRegistriesCAbi_v3_eq
 #trjitt_verify_axioms verifyAndCompilePacked_ok_preserves_sbpf
-#trjitt_verify_axioms compileCodeCAbi_ok_preserves_semantics
-#trjitt_verify_axioms compileCodeWithConfigCAbi_ok_preserves_semantics
-#trjitt_verify_axioms compileCodeWithRegistriesCAbi_ok_preserves_semantics
 #trjitt_verify_axioms compileElfCAbi_ok_preserves_semantics
 
 end Trjitt.CAbiExports

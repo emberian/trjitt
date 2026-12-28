@@ -352,16 +352,6 @@ abbrev fixupKindRel8  : UInt8 := 1
   b.withBytes fun bytes =>
     CodeBuf.pushTriple bytes (rexU8 true (src.val ≥ 8) false (dst.val ≥ 8)) 0x19 (modrmU8 3 src.val dst.val)
 
-@[inline] def emitAdc64ri8 (b : CodeBuf) (dst : X64Reg) (imm : Int8) : CodeBuf :=
-  b.withBytes fun bytes =>
-    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x83 (modrmU8 3 2 dst.val)
-        |>.push (imm8U8 imm.toUInt8)
-
-@[inline] def emitSbb64ri8 (b : CodeBuf) (dst : X64Reg) (imm : Int8) : CodeBuf :=
-  b.withBytes fun bytes =>
-    CodeBuf.pushTriple bytes (rexU8 true false false (dst.val ≥ 8)) 0x83 (modrmU8 3 3 dst.val)
-        |>.push (imm8U8 imm.toUInt8)
-
 @[inline] def emitCmovcc64rr (b : CodeBuf) (cc : X64Cond) (dst src : X64Reg) : CodeBuf :=
   b.withBytes fun bytes =>
     CodeBuf.pushTriple bytes (rexU8 true (dst.val ≥ 8) false (src.val ≥ 8)) 0x0F ((0x40 + cc.code).toUInt8)
@@ -672,12 +662,6 @@ theorem emitAdc64rr_bytes (b : CodeBuf) (dst src : X64Reg) :
 
 theorem emitSbb64rr_bytes (b : CodeBuf) (dst src : X64Reg) :
     (emitSbb64rr b dst src).bytes = CodeBuf.pushBytes b.bytes ((sbb64rr dst src).map byteToU8) := rfl
-
-theorem emitAdc64ri8_bytes (b : CodeBuf) (dst : X64Reg) (imm : Int8) :
-    (emitAdc64ri8 b dst imm).bytes = CodeBuf.pushBytes b.bytes ((adc64ri8 dst imm).map byteToU8) := rfl
-
-theorem emitSbb64ri8_bytes (b : CodeBuf) (dst : X64Reg) (imm : Int8) :
-    (emitSbb64ri8 b dst imm).bytes = CodeBuf.pushBytes b.bytes ((sbb64ri8 dst imm).map byteToU8) := rfl
 
 theorem emitCmovcc64rr_bytes (b : CodeBuf) (cc : X64Cond) (dst src : X64Reg) :
     (emitCmovcc64rr b cc dst src).bytes = CodeBuf.pushBytes b.bytes ((cmovcc64rr cc dst src).map byteToU8) := rfl

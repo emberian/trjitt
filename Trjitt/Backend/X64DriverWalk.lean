@@ -399,16 +399,6 @@ instance grew_emitSbb64rr {b₀ : CodeBuf} (b : CodeBuf) (dst src : X64Reg)
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSbb64rr; x64_prefix)
 
-instance grew_emitAdc64ri8 {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg) (imm : Int8)
-    [h : Grew b₀ b] : Grew b₀ (emitAdc64ri8 b dst imm) :=
-  h.pure (by rcases b with ⟨_, _, _⟩; rfl)
-    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitAdc64ri8; x64_prefix)
-
-instance grew_emitSbb64ri8 {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg) (imm : Int8)
-    [h : Grew b₀ b] : Grew b₀ (emitSbb64ri8 b dst imm) :=
-  h.pure (by rcases b with ⟨_, _, _⟩; rfl)
-    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSbb64ri8; x64_prefix)
-
 instance grew_emitCmovcc64rr {b₀ : CodeBuf} (b : CodeBuf) (cc : X64Cond) (dst src : X64Reg)
     [h : Grew b₀ b] : Grew b₀ (emitCmovcc64rr b cc dst src) :=
   h.pure (by rcases b with ⟨_, _, _⟩; rfl)
@@ -877,10 +867,6 @@ instance grew_emitX64Cmp32Imm {b₀ : CodeBuf} (b : CodeBuf) (cond : JmpCond) (l
 instance grew_emitX64Cmp32Reg {b₀ : CodeBuf} (b : CodeBuf) (cond : JmpCond) (lhs rhs : Reg) [Grew b₀ b] :
     Grew b₀ (emitX64Cmp32Reg b cond lhs rhs) := by
   unfold emitX64Cmp32Reg; grew_auto
-
-instance grew_emitX64PubkeyEqCmp {b₀ : CodeBuf} (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) [Grew b₀ b] :
-    Grew b₀ (emitX64PubkeyEqCmp b wa wb da db) := by
-  unfold emitX64PubkeyEqCmp; grew_auto
 
 instance grew_emitX64MacroCuRefund {b₀ : CodeBuf} (b : CodeBuf) (tmp : X64Reg) (cc : X64Cond) (ct ca : UInt8) [Grew b₀ b] :
     Grew b₀ (emitX64MacroCuRefund b tmp cc ct ca) := by

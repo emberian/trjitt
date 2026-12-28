@@ -7,6 +7,7 @@ and root-namespace declarations. Only import trusted builds: loading extensions 
 Inspect compiler substitutions independently of kernel axiom dependencies. Check result premises
 on public *_sound, *_spec and *_e2e theorems, reader-facing names, and AxiomGate targets.
 The contradiction checks look for incompatible bare premises and types with no constructors. Consistency still needs a witness.
+Report a pass or an emitter that has theorems and that no exported function and no `main` reaches (`unused.component`).
 Use --json for the complete inventory or --self-test for synthetic positive and negative controls.
 -/
 
@@ -403,6 +404,172 @@ private def audit (named : Suffixes) (gates : Gates) (report : Report) : MetaM R
           r := { r with findings := r.findings.push ⟨"P0", "axiom.illegal", mod, name, s!"depends on {ax}"⟩ }
   return r
 
+/-! ## What is proved and run by nothing -/
+
+/-- Components that no program reaches and that stay, by name or by module, each with its reason. An entry that is no longer needed is
+reported too. -/
+private def keptUnused : Array (Name × String) :=
+  let pieces := "an emitter cut in pieces, to prove where each piece lies in an image"
+  #[
+    (`Trjitt.Backend.Arm64Meter, "open: the ARM64 emitter is to charge off a spanning tree, as the x86-64 one does"),
+    (`Trjitt.Ir.StackAliasFold.stackAliasFoldPass, "the first stage of Quick by itself, for the proofs of what Quick keeps"),
+    (`Trjitt.Ir.cabiOptPass, "Full, under the name the older theorems use"),
+    (`Trjitt.Decompile.SkewWindow.Code.ir, "names the program of a kept path in a theorem about a host"),
+    (`Trjitt.Backend.X64LayoutProofs, pieces),
+    (`Trjitt.Backend.X64LazyLayoutProofs, pieces),
+    (`Trjitt.Backend.X64LazyLinkProofs, pieces),
+    (`Trjitt.Backend.X64LazyMeterProofs, pieces),
+    (`Trjitt.Backend.X64LazyStackProofs, pieces),
+    (`Trjitt.Backend.X64LazyRuntimePlacement, pieces)
+  ]
+
+/-- What a program is compiled from, through and to. -/
+private def codeTypes : List Name :=
+  [`Trjitt.Ir.PackedIrProg, `Trjitt.Tactics.FrameSpec.CodeBuf, `Trjitt.Backend.X64Emit.EmitState,
+    `Trjitt.Decompile.Kind.Graph, `Trjitt.Decompile.Kind.HGraph]
+
+/-- A pass, or a definition that makes code out of code. -/
+private def isComponent (type : Expr) : Bool :=
+  let made := type.getForallBody
+  made.getAppFn.isConstOf `Trjitt.Ir.VerifiedPackedPass ||
+    ((made.getAppFn.constName? :: made.getAppArgs.toList.map (·.getAppFn.constName?)).any fun n => n.any codeTypes.contains) &&
+      (type.find? fun e => e.isForall && e.bindingDomain!.getAppFn.constName?.any codeTypes.contains).isSome
+
+/-- The constants that running `e` can use. Types of binders are left out: a proposition there runs nothing. -/
+private partial def runs (e : Expr) : StateM (Std.HashSet Expr × Array Name) Unit := do
+  if (← get).1.contains e then return
+  modify fun (s, a) => (s.insert e, a)
+  match e with
+  | .const n _ => modify fun (s, a) => (s, a.push n)
+  | .app f a => runs f; runs a
+  | .lam _ _ b _ => runs b
+  | .letE _ _ v b _ => runs v; runs b
+  | .mdata _ b => runs b
+  | .proj _ _ b => runs b
+  | _ => pure ()
+
+/-- `seen` and all that `roots` run: through definitions, and through what the compiler puts in their place. -/
+private def reach (env : Environment) (roots : Array Name) (seen : NameSet) : NameSet := Id.run do
+  let csimp := (Compiler.CSimp.ext.getState env).map
+  let mut seen := seen
+  let mut todo := roots
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if seen.contains n then continue
+    let some ci := env.find? n | continue
+    if ci.isTheorem then continue
+    seen := seen.insert n
+    if let some e := csimp.find? n then todo := todo.push e.toDeclName
+    if let some m := Compiler.getImplementedBy? env n then todo := todo.push m
+    todo := todo.push (Compiler.mkUnsafeRecName n)
+    if let some v := ci.value? (allowOpaque := true) then todo := todo ++ ((runs v).run ({}, #[])).2.2
+  return seen
+
+/-- `seen` and all that the statements and proofs of `roots` mention. -/
+private def restsOn (env : Environment) (roots : Array Name) (seen : NameSet) : NameSet := Id.run do
+  let mut seen := seen
+  let mut todo := roots
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if seen.contains n then continue
+    let some ci := env.find? n | continue
+    seen := seen.insert n
+    todo := todo ++ ci.type.getUsedConstants ++ ((ci.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[]
+  return seen
+
+/-- The words of the C that calls the exported functions. -/
+private def calledFromC : IO (Std.HashSet String) := do
+  let mut words := {}
+  for dir in (["ffi", "sim", "include", "tests"] : List System.FilePath) do
+    unless ← dir.pathExists do continue
+    for file in ← dir.walkDir do
+      if file.extension.any ["c", "h"].contains then
+        for w in (← IO.FS.readFile file).split (fun c => !(c.isAlphanum || c == '_')) do
+          if w.startsWith "trjitt_" then words := words.insert w.toString
+  return words
+
+/-- The constants on the two sides of each equation in `type`. -/
+private partial def equations (type : Expr) : Array (Array Name × Array Name) := Id.run do
+  if (type.find? (·.isConstOf ``Eq)).isNone then return #[]
+  let (_, _, out) := (go type).run ({}, #[])
+  return out
+where
+  go (e : Expr) : StateM (Std.HashSet Expr × Array (Array Name × Array Name)) Unit := do
+    if (← get).1.contains e then return
+    modify fun (s, a) => (s.insert e, a)
+    if let some (_, a, b) := e.eq? then modify fun (s, out) => (s, out.push (a.getUsedConstants, b.getUsedConstants))
+    match e with
+    | .app f a => go f; go a
+    | .lam _ t b _ | .forallE _ t b _ => go t; go b
+    | .letE _ _ v b _ => go v; go b
+    | .mdata _ b | .proj _ _ b => go b
+    | _ => pure ()
+
+/-- A component that is in some theorem and in no program. Emitters are also written a second time to state what the first one does. A second
+form is one that an equation sets against an emitter in use, or that such a form is made of, or that a proof about programs or about a result
+named for readers rests on. Those are left out. For a pass only an equation counts whose other side is all in use. Code that is still a list
+of bytes or words has no type of its own and is not seen here. -/
+private def unused (envs : Array Environment) (named : Suffixes) (inC : Std.HashSet String) : Array Finding := Id.run do
+  let mut out := #[]
+  let mut live : NameSet := {}
+  let mut rest : NameSet := {}
+  let mut told : NameSet := {}
+  for env in envs do
+    let own := env.header.modules.zipIdx.filter fun (m, _) => (`Trjitt).isPrefixOf m.module
+    let names := own.flatMap fun (_, i) => env.header.moduleData[i]!.constants
+    let called := fun n => (getExportNameFor? env n).any fun c => inC.contains c.toString
+    let roots := (names.map (·.name)).filter fun n => called n || n == `main
+    let csimp := (Compiler.CSimp.ext.getState env).thmNames
+    let results := (names.map (·.name)).filter fun n => namedBySuffix named n || csimp.contains n
+    -- Closures go on from one environment to the next. Only `main` is another in each.
+    live := reach env roots (live.erase `main)
+    rest := restsOn env (roots ++ results) (rest.erase `main)
+    for ci in names do
+      if ci.isTheorem then for c in ci.type.getUsedConstants do told := told.insert c
+  let mut idle : NameSet := {}
+  for env in envs do
+    for (m, i) in env.header.modules.zipIdx do
+      unless (`Trjitt).isPrefixOf m.module do continue
+      for ci in env.header.moduleData[i]!.constants do
+        if !ci.isTheorem && told.contains ci.name && !live.contains ci.name && isComponent ci.type then idle := idle.insert ci.name
+  let mut second : Array Name := #[]
+  let mut equal : NameSet := {}
+  for env in envs do
+    for (m, i) in env.header.modules.zipIdx do
+      unless (`Trjitt).isPrefixOf m.module do continue
+      for ci in env.header.moduleData[i]!.constants do
+        unless ci.isTheorem && (ci.type.find? fun e => e.constName?.any idle.contains).isSome do continue
+        for (a, b) in equations ci.type do
+          for (x, y) in [(a, b), (b, a)] do
+            let parts := x.filter fun n => (env.find? n).any (isComponent ·.type)
+            if parts.any live.contains then second := second ++ y
+            if !parts.isEmpty && parts.all live.contains then equal := y.foldl .insert equal
+    rest := reach env (second.filter fun n => !live.contains n) rest
+  let mut done : NameSet := {}
+  let mut met : NameSet := {}
+  for env in envs do
+    for (m, i) in env.header.modules.zipIdx do
+      unless (`Trjitt).isPrefixOf m.module && !done.contains m.module do continue
+      done := done.insert m.module
+      for ci in env.header.moduleData[i]!.constants do
+        let n := ci.name
+        if let some c := getExportNameFor? env n then
+          unless inC.contains c.toString do
+            out := out.push ⟨"P0", "unused.export", m.module, n, s!"no C file names {c}"⟩
+        unless idle.contains n && !n.isInternalDetail && (IR.findEnvDecl env n).isSome do continue
+        let pass := ci.type.getForallBody.getAppFn.isConstOf `Trjitt.Ir.VerifiedPackedPass
+        if if pass then equal.contains n else rest.contains n then continue
+        if let some (k, _) := keptUnused.find? fun (k, _) => k == n || k == m.module then
+          met := met.insert k
+          continue
+        out := out.push ⟨"P0", "unused.component", m.module, n, "proved, and no exported function and no `main` reaches it"⟩
+  for (n, why) in keptUnused do
+    if done.contains `Trjitt.CAbiExports && !met.contains n then
+      out := out.push ⟨"P0", "unused.kept", `Trjitt.EnvAudit, n, s!"no longer an unused component: {why}"⟩
+  return out
+
 private def discover : IO (Array Name) := do
   let root : System.FilePath := ".lake/build/lib/lean"
   let mut modules := #[]
@@ -506,7 +673,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     if json then IO.println (Json.mkObj [("passed", toJson count)]).compress
     else IO.println s!"Self-test passed: {count}/{count} planted defects detected (100%), clean controls passed."
     return 0
-  let targets := args.filter (· != "--json")
+  let targets := args.filter fun a => a != "--json" && a != "--only-unused"
   let mods ← if targets.isEmpty then discover else pure (targets.toArray.map String.toName)
   let envs ← environments mods
   let mut named : Suffixes := {}
@@ -515,10 +682,15 @@ unsafe def run (args : List String) : IO UInt32 := do
   let gates ← readGates (Std.HashSet.ofArray <|
     (envs.flatMap (·.header.moduleNames)).filter (`Trjitt).isPrefixOf)
   let mut r : Report := {}
+  if args.contains "--only-unused" then
+    for f in unused envs named (← calledFromC) do IO.println s!"{f.rule} {f.moduleName} {f.declaration}: {f.detail}"
+    return 0
   for env in envs do
     let (result, _, _) ← (audit named gates r).toIO
       { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 } { env }
     r := result
+  -- Part of the library reaches less than all of it.
+  if targets.isEmpty then r := { r with findings := r.findings ++ unused envs named (← calledFromC) }
   if r.modules.isEmpty then throw <| IO.userError "No Trjitt modules in import closure"
   let key := fun (f : Finding) => s!"{f.severity} {f.moduleName} {f.declaration} {f.rule} {f.detail}"
   let order := fun (a b : Binding) =>

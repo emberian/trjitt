@@ -108,7 +108,6 @@ instance (r : BitVec 5) (w : MemWidth) (d : BitVec 5) (n : Nat) : Grew a (emitFa
 instance (r : BitVec 5) (w : MemWidth) (d : BitVec 5) (n : Nat) : Grew a (emitFastWinStoreRegToBuf b r w d n) := by unfold emitFastWinStoreRegToBuf; grow
 instance (r : BitVec 5) (w : MemWidth) (n : Nat) (i : Int32) : Grew a (emitFastWinStoreImmToBuf b r w n i) := by unfold emitFastWinStoreImmToBuf; grow
 instance (c : BitVec 4) (x y : UInt8) : Grew a (emitCuDeltaToBuf b c x y) := by unfold emitCuDeltaToBuf; grow
-instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Grew a (emitArm64InitRegionSlot b t g i c r) := by unfold emitArm64InitRegionSlot; grow
 instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Grew a (emitRegionSlotWithLimit b t g i c r) := by unfold emitRegionSlotWithLimit; grow
 instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Grew a (emitArm64InitRegionTables b v c x y r) := by unfold emitArm64InitRegionTables; grow
 instance (e : EmitEnv) (w : MemWidth) (d r : Reg) (o : Int16) (t : UInt32) : Grew a (emitSlowLoadToBuf b e w d r o t) := by unfold emitSlowLoadToBuf; grow

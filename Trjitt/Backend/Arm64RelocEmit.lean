@@ -209,7 +209,6 @@ instance (r : BitVec 5) (w : MemWidth) (d : BitVec 5) (n : Nat) : Em C T N a (em
 instance (r : BitVec 5) (w : MemWidth) (d : BitVec 5) (n : Nat) : Em C T N a (emitFastWinStoreRegToBuf b r w d n) := by unfold emitFastWinStoreRegToBuf; em
 instance (r : BitVec 5) (w : MemWidth) (n : Nat) (i : Int32) : Em C T N a (emitFastWinStoreImmToBuf b r w n i) := by unfold emitFastWinStoreImmToBuf; em
 instance (c : BitVec 4) (x y : UInt8) : Em C T N a (emitCuDeltaToBuf b c x y) := by unfold emitCuDeltaToBuf; em
-instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Em C T N a (emitArm64InitRegionSlot b t g i c r) := by unfold emitArm64InitRegionSlot; em
 instance (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : Em C T N a (emitRegionSlotWithLimit b t g i c r) := by unfold emitRegionSlotWithLimit; em
 instance (v : Version) (c : AgaveConfig) (x y : Nat) (r : BitVec 5) : Em C T N a (emitArm64InitRegionTables b v c x y r) := by unfold emitArm64InitRegionTables; em
 instance (v : Version) (c : AgaveConfig) : Em C T N a (emitCallFrameToBuf b v c) := by unfold emitCallFrameToBuf; em

@@ -43,6 +43,32 @@ instance : Missing := ⟨0⟩
 """
 
 
+# One emitter that C calls, a second form of it, a rival with a theorem and one without, a pass, and an export that no C file names.
+PARTS = """
+namespace Trjitt.Tactics.FrameSpec
+structure CodeBuf where
+  n : Nat
+end Trjitt.Tactics.FrameSpec
+namespace Trjitt.Ir
+structure VerifiedPackedPass where
+  n : Nat
+end Trjitt.Ir
+namespace Trjitt.Parts
+open Trjitt.Tactics.FrameSpec
+def used (b : CodeBuf) : CodeBuf := ⟨b.n + 1⟩
+def form (b : CodeBuf) : CodeBuf := ⟨1 + b.n⟩
+def rival (b : CodeBuf) : CodeBuf := ⟨b.n + 2⟩
+def untold (b : CodeBuf) : CodeBuf := ⟨b.n + 3⟩
+def pass : Trjitt.Ir.VerifiedPackedPass := ⟨4⟩
+@[export trjitt_called] def called (n : Nat) : Nat := (used ⟨n⟩).n
+@[export trjitt_nobody] def nobody (n : Nat) : Nat := n
+theorem used_eq (b : CodeBuf) : used b = form b := by simp [used, form, Nat.add_comm]
+theorem rival_n (b : CodeBuf) : (rival b).n = b.n + 2 := rfl
+theorem pass_n : pass.n = 4 := rfl
+end Trjitt.Parts
+"""
+
+
 def private(name):
     return "_private.Trjitt.AuditCases.0." + name
 
@@ -90,6 +116,24 @@ def main():
         run = subprocess.run([binary, "--json"] + ["Trjitt." + name for name in roots], env=env, cwd=root,
                              text=True, stdout=subprocess.PIPE)
         assert run.returncode == 0 and len(json.loads(run.stdout)["modules"]) == 2, run.stdout
+
+    # With no target the audit walks a built tree and asks what no program reaches.
+    with tempfile.TemporaryDirectory() as root:
+        built = Path(root, ".lake/build/lib/lean/Trjitt")
+        for folder in (built, Path(root, "Trjitt"), Path(root, "ffi")):
+            folder.mkdir(parents=True)
+        Path(root, "ffi/host.c").write_text("long trjitt_called(long n);\n")
+        path = Path(root, "Trjitt/Parts.lean")
+        path.write_text(PARTS)
+        env = dict(os.environ, LEAN_PATH=str(built.parent) + os.pathsep + os.environ["LEAN_PATH"])
+        subprocess.run(["lean", "-o", built / "Parts.olean", path], cwd=root, env=env, check=True)
+        run = subprocess.run([binary, "--json"], env=env, cwd=root, text=True, stdout=subprocess.PIPE)
+        issues = [f for f in json.loads(run.stdout)["findings"] if f["rule"].startswith("unused.")]
+        assert run.returncode == 1 and {(f["rule"], f["declaration"]) for f in issues} == {
+            ("unused.component", "Trjitt.Parts.rival"),
+            ("unused.component", "Trjitt.Parts.pass"),
+            ("unused.export", "Trjitt.Parts.nobody"),
+        }, issues
 
 
 if __name__ == "__main__":

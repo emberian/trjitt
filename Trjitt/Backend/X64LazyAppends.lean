@@ -343,16 +343,6 @@ instance appends_emitSbb64rr {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf
   h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
     (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSbb64rr; x64_prefix))
 
-instance appends_emitAdc64ri8 {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg) (imm : Int8)
-    [h : Appends P b₀ b] : Appends P b₀ (emitAdc64ri8 b dst imm) :=
-  h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
-    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitAdc64ri8; x64_prefix))
-
-instance appends_emitSbb64ri8 {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg) (imm : Int8)
-    [h : Appends P b₀ b] : Appends P b₀ (emitSbb64ri8 b dst imm) :=
-  h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)
-    (by rcases b with ⟨bytes, pcs, fx⟩; unfold emitSbb64ri8; x64_prefix))
-
 instance appends_emitCmovcc64rr {P : UInt32 → Prop} {b₀ : CodeBuf} (b : CodeBuf) (cc : X64Cond) (dst src : X64Reg)
     [h : Appends P b₀ b] : Appends P b₀ (emitCmovcc64rr b cc dst src) :=
   h.trans (Appends.of_prefix (by rcases b with ⟨_, _, _⟩; rfl)

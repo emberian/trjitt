@@ -46,7 +46,7 @@ optimization pipeline via two orthogonal verified constructions:
      and `0`-alloc `meet`).
    - `fastRedStoreElimSpec` (same 68-byte active-masked `FastSlotTable` tracking writable `[r10+off]`
      `.b8` slots, upgraded to full cross-block RPO + 2-predecessor diamond `meet`).
-3. **Single Shared `(cfg, flow, mprot)` Pipeline (`optimizePackedFused`):**
+3. **Single Shared `(cfg, flow, mprot)` Pipeline (`fusedPass`):**
    - Computes `(cfg, flow, mprot)` **ONCE** (`buildFusedCfg`, `buildExactFlow`, `buildFusedMacroProt`).
    - Runs `fusedForwardSpec` in **ONE** RPO walk using `RC = 1` FBIP destructuring (`setSlotLinear`,
      `bitSetSetLinear`, erased `Ghost` proofs, zero `p` retention across writes).
@@ -5532,7 +5532,7 @@ theorem fusedForwardPass_numSlots_eq (p : PackedIrProg) :
     (fusedForwardPass.run p).numSlots = p.numSlots :=
   (runHeaderRpoPass_hdr snapshotSpec walkForward walkForward_eq p).numSlots_eq
 
-/-! ## 4. Single-CFG Fused Pipeline (`runFusedFrameWinAccWith`, `optimizePackedFused`, `optimizePackedFusedFull`) -/
+/-! ## 4. Single-CFG Fused Pipeline (`runFusedFrameWinAccWith`, `fusedPass`, `optimizePackedFusedFull`) -/
 
 @[inline] private def runFusedFrameWinAccWith (p : PackedIrProg) (cfg : CfgSummary) (mprot : BitSet)
     (hsz : p.slots.size = 16 * p.numSlots) : FusedFrameWinAcc p mprot :=
@@ -5679,7 +5679,7 @@ private def runOptimizePackedFused (quick : Bool) (p : PackedIrProg) : PackedIrP
       DeadStoreAndCopyDce.deadDefElimPass.run (rewriteDomWindowsWith p2 cfg flow)
   else p
 
-/-- **Single-CFG Fused IR Optimization Pipeline (`optimizePackedFused`):**
+/-- **Single-CFG Fused IR Optimization Pipeline (`fusedPass`):**
     Verified zero-validator composition of all 7 IR optimization passes (`copyProp`,
     `affineOrigins`, `spillForward`, `redStoreElim`, `frameAndWindowRce`, `domWindowHoist`,
     `deadDefElim`) sharing ONE `(cfg, flow, mprot)` build and ONE fused 4-way RPO walk. -/
@@ -5963,44 +5963,11 @@ theorem optimizePackedQuick_numSlots_eq (p : PackedIrProg) :
         ((runQuickFrameWinAcc res.1 (BitSet.empty 0) hsz1).hdr.numSlots_eq.trans hhdr1.numSlots_eq)
   · rfl
 
-def optimizePackedFused := fusedPass false
-
-theorem optimizePackedFused_numSlots_eq (p : PackedIrProg) :
-    (optimizePackedFused.run p).numSlots = p.numSlots :=
-  fusedPass_numSlots_eq false p
-
 #trjitt_verify_axioms optimizePackedForwardWin
 #trjitt_verify_axioms optimizePackedForwardWin_numSlots_eq
 #trjitt_verify_axioms optimizePackedQuick
 #trjitt_verify_axioms optimizePackedQuick_numSlots_eq
 
-/-- The shared forward and window passes, exposed for timing independently of DCE. -/
-def runOptimizePackedFusedPreDce (p : PackedIrProg)
-    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) : PackedIrProg :=
-  let cfg := buildFusedCfg p
-  let flow := buildExactFlow p cfg
-  let mprot := buildFusedMacroProt p
-  have hbw := buildFusedCfg_blocks_wf p h.2
-  have hdisj := buildFusedCfg_blocks_disjoint p h.2
-  have hflow := buildExactFlow_sound p cfg
-  let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
-    ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
-  let p1 := acc1.prog
-  have hhdr1 := acc1.inv.hdr
-  have hsz1 : p1.slots.size = 16 * p1.numSlots := by rw [hhdr1.slotsSz_eq, hhdr1.numSlots_eq]; exact h.1
-  let acc2 := runFusedFrameWinAccWith p1 cfg mprot hsz1
-  rewriteDomWindowsWith acc2.prog cfg flow
-
-theorem runOptimizePackedFused_eq_deadDef (p : PackedIrProg)
-    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
-    optimizePackedFused.run p =
-      DeadStoreAndCopyDce.deadDefElimPass.run (runOptimizePackedFusedPreDce p h) := by
-  change runOptimizePackedFused false p = _
-  unfold runOptimizePackedFused
-  simp only [h]
-  rfl
-
-#trjitt_verify_axioms runOptimizePackedFused_eq_deadDef
 
 open FastLiveness
 
@@ -6598,89 +6565,6 @@ private def mkFusedWitnessProg (ops : List IrOpView) (leadPcs : List Nat := [0])
   }
   (ops.zipIdx).foldl (fun acc (op, pc) => setSlotLinear acc pc op) baseProg
 
-/-- **Witness 1 (All 7 Passes Firing Together in One `optimizePackedFused.run` Call):**
-    - `pc 0`: `mov64 r2, r1` → dead after `copyProp` rewrites `pc 3` & `pc 5` → `.nop 1` (`deadDefElim`)
-    - `pc 1`: `mov64 r3, r10` → dead after `affineOrigins` rewrites `pc 3, 4, 5` → `.nop 1` (`deadDefElim`)
-    - `pc 2`: `add64 r3, -16` → dead after `affineOrigins` → `.nop 1` (`deadDefElim`)
-    - `pc 3`: `stx .b8 [r3 + 8], r2` → `copyProp` (`r2→r1`) + `affineOrigins` (`[r10-8]`) + `frameWin` → `.fastFrameStoreReg .b8 1 (-8)`
-    - `pc 4`: `ldx .b8 r4, [r3 + 8]` → `affineOrigins` (`[r10-8]`) + `spillForward` → `.alu64Reg .mov 4 1`
-    - `pc 5`: `stx .b8 [r3 + 8], r2` → `copyProp` + `affineOrigins` + `redStoreElim` → `.nop 1`
-    - `pc 6`, `pc 9`, `pc 12`: non-`r10` `[r6+24]`, `[r6+0]`, dominated `[r6+40]` across 4-block diamond →
-      `frameWin` + `domWindowHoist` unifies all 3 onto `(ws = 0, minOff = 0)`! -/
-private def witnessAll7Prog : PackedIrProg :=
-  mkFusedWitnessProg [
-    .alu64Reg .mov 2 1,
-    .alu64Reg .mov 3 10,
-    .alu64Imm .add 3 (-16),
-    .stx .b8 3 2 8,
-    .ldx .b8 4 3 8,
-    .stx .b8 3 2 8,
-    .ldx .b8 5 6 24,
-    .alu64Reg .add 4 5,
-    .jcc64Imm .eq 4 2 0,
-    .ldx .b8 5 6 0,
-    .ja 1,
-    .alu64Imm .add 4 7,
-    .ldx .b8 0 6 40,
-    .alu64Reg .add 0 4,
-    .exit
-  ] [0, 9, 11, 12]
-
-private theorem runOptimizePackedFusedPreDce_slots_eq (p : PackedIrProg)
-    (h : p.slots.size = 16 * p.numSlots ∧ p.numSlots < 2 ^ 32) :
-    (runOptimizePackedFusedPreDce p h).slots.size = 16 * (runOptimizePackedFusedPreDce p h).numSlots := by
-  unfold runOptimizePackedFusedPreDce
-  dsimp only
-  let cfg := buildFusedCfg p
-  let flow := buildExactFlow p cfg
-  let mprot := buildFusedMacroProt p
-  have hbw := buildFusedCfg_blocks_wf p h.2
-  have hdisj := buildFusedCfg_blocks_disjoint p h.2
-  have hflow := buildExactFlow_sound p cfg
-  let acc1 := runHeaderRpoAccWith snapshotSpec walkForward walkForward_eq p cfg flow hflow mprot h.1 h.2
-    ⟨hbw.1, hbw.2.1, hbw.2.2.2⟩ hdisj
-  have hsz1 : acc1.prog.slots.size = 16 * acc1.prog.numSlots := by
-    rw [acc1.inv.hdr.slotsSz_eq, acc1.inv.hdr.numSlots_eq]; exact h.1
-  let acc2 := runFusedFrameWinAccWith acc1.prog cfg mprot hsz1
-  have hrel3 := rewriteDomWindowsWith_rel acc2.prog cfg flow
-  rw [hrel3.hdr.slotsSz_eq, hrel3.hdr.numSlots_eq, acc2.hdr.slotsSz_eq, acc2.hdr.numSlots_eq]
-  exact hsz1
-
-set_option maxRecDepth 4096 in
-private theorem witnessAll7Ok :
-    witnessAll7Prog.slots.size = 16 * witnessAll7Prog.numSlots ∧ witnessAll7Prog.numSlots < 2 ^ 32 := by
-  decide +kernel
-
-private def witnessAll7PreDce : PackedIrProg :=
-  runOptimizePackedFusedPreDce witnessAll7Prog witnessAll7Ok
-
-private def witnessAll7Opt : PackedIrProg :=
-  optimizePackedFused.run witnessAll7Prog
-
-set_option maxRecDepth 8192 in
-set_option maxHeartbeats 2000000 in
-theorem witness_fused_all_passes_fire :
-    witnessAll7Opt.getSlot 0 = .nop 1 ∧
-    witnessAll7Opt.getSlot 2 = .nop 1 ∧
-    witnessAll7Opt.getSlot 3 = .fastFrameStoreReg .b8 1 (-8) ∧
-    witnessAll7Opt.getSlot 4 = .alu64Reg .mov 4 1 ∧
-    witnessAll7Opt.getSlot 5 = .nop 1 ∧
-    witnessAll7Opt.getSlot 6 = .fastWinLoad 0 .b8 5 6 24 24 ∧
-    witnessAll7Opt.getSlot 9 = .fastWinLoad 0 .b8 5 6 0 0 ∧
-    witnessAll7Opt.getSlot 12 = .fastWinLoad 0 .b8 0 6 40 40 := by
-  have hrun : witnessAll7Opt = DeadStoreAndCopyDce.deadDefElimPass.run witnessAll7PreDce :=
-    runOptimizePackedFused_eq_deadDef witnessAll7Prog witnessAll7Ok
-  rw [hrun]
-  change (runDeadDefElim witnessAll7PreDce).getSlot 0 = _ ∧ (runDeadDefElim witnessAll7PreDce).getSlot 2 = _ ∧
-    (runDeadDefElim witnessAll7PreDce).getSlot 3 = _ ∧ (runDeadDefElim witnessAll7PreDce).getSlot 4 = _ ∧
-    (runDeadDefElim witnessAll7PreDce).getSlot 5 = _ ∧ (runDeadDefElim witnessAll7PreDce).getSlot 6 = _ ∧
-    (runDeadDefElim witnessAll7PreDce).getSlot 9 = _ ∧ (runDeadDefElim witnessAll7PreDce).getSlot 12 = _
-  have hsz3 : witnessAll7PreDce.slots.size = 16 * witnessAll7PreDce.numSlots :=
-    runOptimizePackedFusedPreDce_slots_eq witnessAll7Prog witnessAll7Ok
-  have hmac3 : (scanProgFlags witnessAll7PreDce).hasMacroOp = false := by decide +kernel
-  rw [runDeadDefElim_straight hsz3 (by decide +kernel) hmac3 (m := exitUseMask) (by decide +kernel) (by decide +kernel)]
-  decide +kernel
-
 /-- **Witness 2 (Cross-Block 2-Predecessor Diamond Meet in `fusedForwardPass`):**
     4-block diamond `B0 -> {B1, B2} -> B3` where `B0` establishes copy `r2 = r1`, affine
     origin `r3 = r10 - 16`, and writable frame store `[r10 - 8] = r1`. Neither `B1` nor `B2`
@@ -6956,11 +6840,8 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms fusedForwardSpec
 #trjitt_verify_axioms fusedForwardPass
 #trjitt_verify_axioms fusedForwardPass_numSlots_eq
-#trjitt_verify_axioms optimizePackedFused
-#trjitt_verify_axioms optimizePackedFused_numSlots_eq
 #trjitt_verify_axioms optimizePackedFusedFull
 #trjitt_verify_axioms optimizePackedFusedFull_numSlots_eq
-#trjitt_verify_axioms witness_fused_all_passes_fire
 #trjitt_verify_axioms witness_fused_diamond_meet
 #trjitt_verify_axioms witness_fused_full_macro
 #trjitt_verify_axioms witness_r10_stack_arg_and_3way_wins
@@ -6969,51 +6850,5 @@ end NonVacuityWitnesses
 #trjitt_verify_axioms witness_quick_macro_fusion
 
 
-/-- Run a forward transducer before macro fusion. A macro can impose extra
-    shape constraints on any of its tail slots, even ones it never executes. -/
-@[inline] def HeaderRpoSpec.beforeMacros (s : HeaderRpoSpec) :
-    VerifiedPackedPass packedSemantics.runFuel :=
-  let pass := mkHeaderRpoPassWith s (walkFusedRpoBlockLoop s) rfl
-  { name := s.name
-    run := fun p => if hasAnyMacroTagLoop p.slots p.numSlots p.numSlots 0 then p else pass.run p
-    entryPc_eq := fun p => by split <;> first | rfl | exact pass.entryPc_eq p
-    wf := fun p h => by split <;> first | exact h | exact pass.wf p h
-    sound := fun p sys hs fuel vm he => by
-      split
-      · exact OutcomeObsEq.refl _
-      · exact pass.sound p sys hs fuel vm he }
-
-theorem HeaderRpoSpec.beforeMacros_hdr (s : HeaderRpoSpec) (p : PackedIrProg) :
-    ProgHeaderEq (s.beforeMacros.run p) p := by
-  unfold beforeMacros
-  dsimp only
-  split
-  · exact .refl _
-  · exact runHeaderRpoPass_hdr s _ rfl p
-
-theorem HeaderRpoSpec.beforeMacros_slots (s : HeaderRpoSpec) (p : PackedIrProg) :
-    s.beforeMacros.run p = p ∨
-      ∀ q < p.numSlots,
-        (∀ k sp ct ca a b c d x y, p.getSlot q ≠ .macroOp k sp ct ca a b c d x y) ∧
-        ((s.beforeMacros.run p).getSlot q = p.getSlot q ∨
-          ∃ t, (s.beforeMacros.run p).getSlot q = s.rewriteOp p t (p.getSlot q)) := by
-  unfold beforeMacros
-  dsimp only
-  split
-  · exact .inl rfl
-  rename_i hm
-  simp only [mkHeaderRpoPassWith, runHeaderRpoPass]
-  split
-  · refine .inr fun q hq => ⟨?_, ?_⟩
-    · intro k sp ct ca a b c d x y he
-      exact hasAnyMacroTagLoop_false p.slots p.numSlots p.numSlots 0 (Bool.eq_false_iff.mpr hm)
-        q (Nat.zero_le _) (by omega) hq
-        (getSlot_macroOp_tag_ge29 p q ⟨_, _, _, _, _, _, _, _, _, _, he⟩)
-    · exact ((runHeaderRpoAccWith s (walkFusedRpoBlockLoop s) rfl p _ _ _ _ _ _ _ _).inv.slotRewritten q hq).imp_right
-        fun h => ⟨_, h⟩
-  · exact .inl rfl
-
-#trjitt_verify_axioms HeaderRpoSpec.beforeMacros
-#trjitt_verify_axioms HeaderRpoSpec.beforeMacros_slots
 
 end Trjitt.Ir.FusedPipeline

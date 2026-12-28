@@ -884,37 +884,6 @@ theorem fusedCmpBranch_add32_eq {b cb : CodeBuf} {offs : Array UInt32} {i j : Na
 
 /-! ## Slice entry -/
 
-/-- A plain slice has no window probe and is a zero-step transition. -/
-theorem plain_guard (env : EmitEnv) (b : CodeBuf) (s : ArmState) :
-    emitSliceGuardToBuf b env .plain = b ∧ StepN arm64HostMachine 0 s s :=
-  ⟨rfl, .zero s⟩
-
-open Trjitt.Backend.IndexedWinGuard in
-/-- The production indexed single-window slice either establishes a valid
-host pointer at the body or reaches the resolved deoptimization target. -/
-theorem sliceGuard_indexed (zones : ZoneMap) (env : EmitEnv) (useIdx : env.useIndexedWin = true)
-    (a : NativeArena) (vm : VmState) (base : BitVec 64) (code : ByteArray)
-    (b : CodeBuf) (i miss : Nat) (g : WindowGuardPlan) (s : ArmState)
-    (hr : g.baseReg.toNat < 11) (hs : 0 < g.span.toNat)
-    (hb : CanonicalRegionBands vm.mem) (hv : Arm64RegRel vm s)
-    (hm : GuestMemMapped a vm.mem s)
-    (ht : Arm64IndexedTableLoaded env.ver env.cfg a vm.mem g.writable
-      (if g.writable then arm64WrWinTblOff else arm64RoWinTblOff) s)
-    (hc : Arm64IndexedWinGuardLoaded code b i miss g
-      (if g.writable then arm64WrWinTblOff else arm64RoWinTblOff)
-      (env.coldDeoptOf g.coldDeoptSliceId) true)
-    (hl : AtWord base code i s) :
-    let start := vm.getReg g.baseReg + sext32To64 g.minOff
-    ∃ k t, StepN arm64HostMachine k s t ∧ Arm64RegRel vm t ∧ GuestMemMapped a vm.mem t ∧
-      CodeBuf.LoadedArm64 t base code ∧
-      ((r .PC t = wordAddr base (i + ((emitSliceGuardToBuf b env (.guarded1 g)).bytes.size -
-        b.bytes.size) / 4) ∧ CheckedWinPtrValid a vm g (r (.GPR (winRegOf g.winSlot)) t)) ∨
-       (r .PC t = wordAddr base miss ∧ r (.GPR (winRegOf g.winSlot)) t = start.toBitVec)) := by
-  obtain ⟨k,_,hl',hv',hm',_,_,_,_,hends⟩ := emitArm64IndexedWinGuard_spec zones env.ver env.cfg
-    a vm base code b i miss g _ _ true s hr hs (by split <;> decide) hb hv hm ht hc hl.1 hl.2
-  refine ⟨k,_,stepN_arm64HostMachine_of_runSteps k s,hv',hm',hl',hends.imp_left fun hh => ?_⟩
-  simpa [emitSliceGuardToBuf_size, measureSliceGuardWords, useIdx] using hh
-
 /-! ## Calls and EXIT dispatch -/
 
 /-- The maximum includes the root frame. On a full stack only CMP and
@@ -1722,8 +1691,6 @@ end MovExit
 #trjitt_verify_axioms emitBlockHeaderToBuf_large
 #trjitt_verify_axioms jcc32Imm_eq
 #trjitt_verify_axioms fusedCmpBranch_add32_eq
-#trjitt_verify_axioms plain_guard
-#trjitt_verify_axioms sliceGuard_indexed
 #trjitt_verify_axioms emitCallPushToBuf_guard
 #trjitt_verify_axioms exit_dispatch
 #trjitt_verify_axioms emitEpEntry_spec

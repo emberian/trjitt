@@ -231,10 +231,6 @@ def appendFixup (buf : ByteArray) (pos tgt : UInt32) (kind : UInt8) : ByteArray 
   match b with
   | ⟨bytes, pcOffs, fixups⟩ => ⟨appendWord bytes v, pcOffs, fixups⟩
 
-/-- Append a signed 32-bit little-endian integer onto `b.bytes`. -/
-@[inline] def emitI32LE (b : CodeBuf) (v : Int32) : CodeBuf :=
-  b.emitU32LE v.toUInt32
-
 /-- Append a single 32-bit ARMv8-A instruction word in little-endian order. -/
 @[inline] def emitArm64Word (b : CodeBuf) (w : BitVec 32) : CodeBuf :=
   b.emitU32LE (UInt32.ofBitVec w)
@@ -379,9 +375,6 @@ theorem isPrefix_emitU32LE (b : CodeBuf) (v : UInt32) : IsPrefix b.bytes (b.emit
   rw [emitU32LE, appendWord_eq_pushWord]
   exact (((isPrefix_push _ _).trans (isPrefix_push _ _)).trans (isPrefix_push _ _)).trans (isPrefix_push _ _)
 
-theorem isPrefix_emitI32LE (b : CodeBuf) (v : Int32) : IsPrefix b.bytes (b.emitI32LE v).bytes :=
-  isPrefix_emitU32LE b v.toUInt32
-
 theorem isPrefix_emitBytes (b : CodeBuf) (bs : List UInt8) :
     IsPrefix b.bytes (b.emitBytes bs).bytes :=
   isPrefix_pushBytes b.bytes bs
@@ -457,10 +450,6 @@ theorem sliceAt_emitU32LE (b : CodeBuf) (v : UInt32) :
     SliceAt (b.emitU32LE v).bytes b.bytes.size (u32LEBytes v) := by
   rw [emitU32LE, appendWord_eq_pushWord]
   exact sliceAt_pushBytes b.bytes (u32LEBytes v)
-
-theorem sliceAt_emitI32LE (b : CodeBuf) (v : Int32) :
-    SliceAt (b.emitI32LE v).bytes b.bytes.size (i32LEBytes v) :=
-  sliceAt_emitU32LE b v.toUInt32
 
 theorem sliceAt_emitRel32Fixup (b : CodeBuf) (targetId : UInt32) (kind : UInt8 := 0) :
     SliceAt (b.emitRel32Fixup targetId kind).bytes b.bytes.size (u32LEBytes 0) :=

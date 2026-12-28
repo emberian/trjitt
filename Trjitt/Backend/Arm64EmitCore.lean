@@ -1260,25 +1260,6 @@ def emitFastWinStoreImmToBuf (b : CodeBuf) (winReg : BitVec 5) (w : MemWidth) (d
   else if s % 4096 == 0 && s / 4096 < 4096 then 1
   else measureMovImm64Words span.toUInt64 + 1
 
-/-- Emit `CMP xTmp3, span` (`SUBS XZR, xTmp3, span`) so `B.LO` triggers iff `xTmp3 <u span`
-    (so `xTmp3 == span`, including `span == 4096`, SUCCEEDS in 1 `SUBS #1, LSL #12`!). -/
-def emitCmpSpanToBuf (b : CodeBuf) (span : UInt32) : CodeBuf :=
-  let s := span.toNat
-  if s < 4096 then
-    b.emitArm64Word (encodeCmpImm64 xTmp3 (BitVec.ofNat 12 s) 0#1)
-  else if s % 4096 == 0 && s / 4096 < 4096 then
-    b.emitArm64Word (encodeCmpImm64 xTmp3 (BitVec.ofNat 12 (s / 4096)) 1#1)
-  else
-    (emitMovImm64ToBuf b xTmp2 span.toUInt64).emitArm64Word (encodeCmpReg64 xTmp3 xTmp2)
-
-@[simp] theorem emitCmpSpanToBuf_size (b : CodeBuf) (span : UInt32) :
-    (emitCmpSpanToBuf b span).bytes.size = b.bytes.size + 4 * measureCheckSpanLeWords span := by
-  unfold emitCmpSpanToBuf measureCheckSpanLeWords
-  dsimp only
-  split
-  · simp
-  · split <;> simp <;> omega
-
 /-- Measure one region probe (`baseImm2 ∈ {2,3,4}` for stack/heap/input) in `emitWindowGuardToBuf`.
     When `checkGap = true` (sBPF v0 stack guard gaps), adds 4 words rejecting windows overlapping odd frames. -/
 @[inline] def measureRegionProbeWords (span : UInt32) (checkGap : Bool) (isLast : Bool) : Nat :=
@@ -1318,117 +1299,6 @@ def measureWindowGuardWords (_ver : Version) (cfg : AgaveConfig) (g : WindowGuar
     let rodataW := 7 + measureCheckSpanLeWords g.span + 1
     addrW + stackW + inputW + heapW + rodataW
 
-/-- Emit a single region probe (base `regionHi << 32`, ctx pair `pairImm7`, miss branch `missWords` ahead
-    or directly to `coldDeoptTarget` when `isLast = true`, success branch `doneWords` ahead when `!isLast`). -/
-def emitRegionProbeToBuf (b : CodeBuf) (winReg : BitVec 5) (regionHi : BitVec 16)
-    (pairImm7 : BitVec 7) (span : UInt32) (checkGap : Bool) (isLast : Bool)
-    (doneWords : Nat) (coldDeoptTarget : UInt32) : CodeBuf :=
-  let cmpW := measureCheckSpanLeWords span
-  let gapW := if checkGap then (if span.toNat ≤ 4096 then 4 else 5) else 0
-  let tailW := if isLast then 1 else 2
-  -- Total words from start of this probe = 7 + cmpW + gapW + tailW.
-  -- Word indices:
-  --  0: MOVZ xTmp2, #regionHi, LSL #32
-  --  1: SUBS xTmp2, xTmp1, xTmp2
-  --  2: B.LO miss  (distance = (7 + cmpW + gapW + tailW) - 2 = 5 + cmpW + gapW + tailW)
-  --  3: LDP winReg, xTmp3, [xCtx, #pairImm7*8]
-  --  4: SUBS xTmp3, xTmp3, xTmp2
-  --  5: B.LO miss  (distance = 2 + cmpW + gapW + tailW)
-  --  6 .. 6+cmpW-1: emitCmpSpanToBuf span
-  --  6+cmpW: B.LO miss (distance = 1 + gapW + tailW)
-  let missAt2 := BitVec.ofInt 19 (Int.ofNat (5 + cmpW + gapW + tailW))
-  let missAt5 := BitVec.ofInt 19 (Int.ofNat (2 + cmpW + gapW + tailW))
-  let missAt6 := BitVec.ofInt 19 (Int.ofNat (1 + gapW + tailW))
-  let emitMiss (b' : CodeBuf) (imm : BitVec 19) : CodeBuf :=
-    if isLast then emitBcondToTarget b' Cond.cc coldDeoptTarget true
-    else b'.emitArm64Word (encodeBcond Cond.cc imm)
-  let b1 := b.emitArm64Word (encodeMovz64 xTmp2 regionHi 2#2)
-  let b2 := b1.emitArm64Word (encodeSubsReg64 xTmp2 xTmp1 xTmp2)
-  let b3 := emitMiss b2 missAt2
-  let b4 := b3.emitArm64Word (encodeLdp64Signed winReg xTmp3 xCtx pairImm7)
-  let b5 := b4.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp2)
-  let b6 := emitMiss b5 missAt5
-  let b7 := emitCmpSpanToBuf b6 span
-  let b8 := emitMiss b7 missAt6
-  let b9 :=
-    if checkGap then
-      -- Reject if `off` OR `off + span - 1` lies in an odd 4 KiB stack frame (bit 12 set),
-      -- or if `span > 4096` (conservatively deopt to slow path).
-      if span.toNat ≤ 4096 then
-        let spanSub1 := if span.toNat == 0 then 0 else span.toNat - 1
-        let ba := b8.emitArm64Word (encodeAddImm64 xTmp3 xTmp2 (BitVec.ofNat 12 spanSub1))
-        let bb := ba.emitArm64Word (encodeOrrReg64 xTmp3 xTmp3 xTmp2)
-        let bc := bb.emitArm64Word (encodeUbfx64 xTmp3 xTmp3 12 1)
-        if isLast then emitCbnzToTarget bc xTmp3 coldDeoptTarget true
-        else bc.emitArm64Word (encodeCbnz64 xTmp3 (BitVec.ofInt 19 (Int.ofNat (1 + tailW))))
-      else
-        -- Span > 4096 with stack gaps: always miss stack probe to cold deopt
-        let ba := b8.emitArm64Word encodeNop
-        let bb := ba.emitArm64Word encodeNop
-        let bc := bb.emitArm64Word encodeNop
-        let bd := bc.emitArm64Word encodeNop
-        if isLast then emitBToTarget bd coldDeoptTarget
-        else bd.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (1 + tailW))))
-    else b8
-  let b10 := b9.emitArm64Word (encodeAddReg64 winReg winReg xTmp2)
-  if isLast then b10
-  else b10.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat doneWords)))
-
-@[simp] theorem emitRegionProbeToBuf_size (b : CodeBuf) (wr : BitVec 5) (rhi : BitVec 16)
-    (p7 : BitVec 7) (span : UInt32) (cg il : Bool) (dw : Nat) (cold : UInt32) :
-    (emitRegionProbeToBuf b wr rhi p7 span cg il dw cold).bytes.size =
-      b.bytes.size + 4 * measureRegionProbeWords span cg il := by
-  unfold emitRegionProbeToBuf measureRegionProbeWords
-  dsimp only
-  cases cg <;> cases il <;> simp [measureBcondWords] <;> try omega
-  all_goals (split <;> simp [measureBcondWords] <;> omega)
-
-/-- Emit dual-window 1-branch guard for `WindowGuardPlan`:
-    - `writable = false`: checks `stack` (`+0x78`), `input` (`+0x98`), `heap` (`+0x88`), `.rodata` (`+0x68`).
-    - `writable = true`: checks `stack` (`+0xC8`), `input` (`+0xE8`), `heap` (`+0xD8`).
-    On hit, `xWin0`/`xWin1` holds the exact host base pointer `region_ptr + (baseReg + minOff - region_vaddr)`
-    with `span` valid bytes (`<=` bound, so `span == 4096` succeeds!). On miss, jumps straight to
-    `coldDeoptTarget` (island-local `imm19`-near cold deopt slice). -/
-def emitWindowGuardToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
-    (g : WindowGuardPlan) (coldDeoptTarget : UInt32) : CodeBuf :=
-  let winReg := winRegOf g.winSlot
-  let b0 := emitAddImm64DeltaToBuf b xTmp1 (gprOf g.baseReg) g.minOff
-  let checkGap := cfg.enableStackFrameGaps && cfg.stackFrameSize == 4096
-  let inputW := measureRegionProbeWords g.span false false
-  if g.writable then
-    let heapW := measureRegionProbeWords g.span false true
-    let b1 := emitRegionProbeToBuf b0 winReg 2#16 25#7 g.span checkGap false (1 + inputW + heapW) coldDeoptTarget
-    let b2 := emitRegionProbeToBuf b1 winReg 4#16 29#7 g.span false    false (1 + heapW)          coldDeoptTarget
-    emitRegionProbeToBuf           b2 winReg 3#16 27#7 g.span false    true  0                    coldDeoptTarget
-  else
-    let heapW := measureRegionProbeWords g.span false false
-    let rodataW := 7 + measureCheckSpanLeWords g.span + 1
-    let b1 := emitRegionProbeToBuf b0 winReg 2#16 15#7 g.span checkGap false (1 + inputW + heapW + rodataW) coldDeoptTarget
-    let b2 := emitRegionProbeToBuf b1 winReg 4#16 19#7 g.span false    false (1 + heapW + rodataW)          coldDeoptTarget
-    let b3 := emitRegionProbeToBuf b2 winReg 3#16 17#7 g.span false    false (1 + rodataW)                  coldDeoptTarget
-    -- Final read-only `.rodata` probe (`+0x68/+0x70`, `imm7 = 13`, `rodata_vaddr` at `+0xA8`, `imm12 = 21`)
-    let r1 :=
-      if ver.lowerRodataVaddr then b3.emitArm64Word (encodeMovz64 xTmp2 0#16 0#2)
-      else b3.emitArm64Word (encodeLdr64 xTmp2 xCtx 21#12)
-    let r2 := r1.emitArm64Word (encodeSubsReg64 xTmp2 xTmp1 xTmp2)
-    let r3 := emitBcondToTarget r2 Cond.cc coldDeoptTarget true
-    let r4 := r3.emitArm64Word (encodeLdp64Signed winReg xTmp3 xCtx 13#7)
-    let r5 := r4.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp2)
-    let r6 := emitBcondToTarget r5 Cond.cc coldDeoptTarget true
-    let r7 := emitCmpSpanToBuf r6 g.span
-    let r8 := emitBcondToTarget r7 Cond.cc coldDeoptTarget true
-    r8.emitArm64Word (encodeAddReg64 winReg winReg xTmp2)
-
-@[simp] theorem emitWindowGuardToBuf_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
-    (g : WindowGuardPlan) (cold : UInt32) :
-    (emitWindowGuardToBuf b ver cfg g cold).bytes.size =
-      b.bytes.size + 4 * measureWindowGuardWords ver cfg g := by
-  unfold emitWindowGuardToBuf measureWindowGuardWords
-  dsimp only
-  cases g.writable
-  · cases ver.lowerRodataVaddr <;> simp [measureBcondWords] <;> omega
-  · simp; omega
-
 /-- Exact closed-form word count of `emitWindowGuardWithExtToBuf` (flat 4-region probes +
     `ext_regions` fast resolution tail for `direct_mapping` accounts). -/
 def measureWindowGuardWithExtWords (_ver : Version) (cfg : AgaveConfig) (g : WindowGuardPlan) : Nat :=
@@ -1444,66 +1314,6 @@ def measureWindowGuardWithExtWords (_ver : Version) (cfg : AgaveConfig) (g : Win
     let rodataW := 9 + measureCheckSpanLeWords g.span
     baseW + stackW + inputW + heapW + rodataW + extW
 
-/-- Emit dual-window 1-branch guard with `direct_mapping` `ext_regions` fast resolution:
-    - First probes the 4 standard flat regions (`stack`, `input`, `heap`, and `.rodata` if `!writable`).
-    - On flat miss, checks `ctx->ext_regions_count` (`+0x110`): if `0`, jumps immediately to
-      `coldDeoptTarget`; otherwise calls shared `extHelperTarget` (`helperResolveWindowExtLoad` /
-      `helperResolveWindowExtStore`, preserving `x30` & all guest/window regs) to resolve
-      `[baseReg + minOff, baseReg + minOff + span)` directly into `xWin0`/`xWin1`!
-    - Thus `direct_mapping` (`10 × 1 MB`) executes straight-line 1-instruction `[xWin + delta]`
-      loads/stores at full native speed and ONLY deopts on true OOB / RO / COW traps. -/
-def emitWindowGuardWithExtToBuf (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
-    (g : WindowGuardPlan) (extHelperTarget coldDeoptTarget : UInt32) : CodeBuf :=
-  let winReg := winRegOf g.winSlot
-  let b0 := emitAddImm64DeltaToBuf b xTmp1 (gprOf g.baseReg) g.minOff
-  let checkGap := cfg.enableStackFrameGaps && cfg.stackFrameSize == 4096
-  let inputW := measureRegionProbeWords g.span false false
-  let heapW  := measureRegionProbeWords g.span false false
-  let extW   := 7 + measureMovImm64Words g.span.toUInt64
-  let emitTryExt (bIn : CodeBuf) : CodeBuf :=
-    let e1 := bIn.emitArm64Word (encodeLdr64 xTmp2 xCtx 34#12)
-    let e2 := emitCbzToTarget e1 xTmp2 coldDeoptTarget true
-    let e3 := emitMovImm64ToBuf e2 xTmp2 g.span.toUInt64
-    let e4 := e3.emitArm64Word (encodeStp64Pre 30#5 31#5 31#5 (BitVec.ofInt 7 (-2)))
-    let e5 := emitBlToTarget e4 extHelperTarget
-    let e6 := e5.emitArm64Word (encodeLdp64Post 30#5 31#5 31#5 2#7)
-    let e7 := emitCbzToTarget e6 xTmp1 coldDeoptTarget true
-    e7.emitArm64Word (encodeMovReg64 winReg xTmp1)
-  if g.writable then
-    let b1 := emitRegionProbeToBuf b0 winReg 2#16 25#7 g.span checkGap false (1 + inputW + heapW + extW) coldDeoptTarget
-    let b2 := emitRegionProbeToBuf b1 winReg 4#16 29#7 g.span false    false (1 + heapW + extW)          coldDeoptTarget
-    let b3 := emitRegionProbeToBuf b2 winReg 3#16 27#7 g.span false    false (1 + extW)                  coldDeoptTarget
-    emitTryExt b3
-  else
-    let cmpW := measureCheckSpanLeWords g.span
-    let rodataW := 9 + cmpW
-    let b1 := emitRegionProbeToBuf b0 winReg 2#16 15#7 g.span checkGap false (1 + inputW + heapW + rodataW + extW) coldDeoptTarget
-    let b2 := emitRegionProbeToBuf b1 winReg 4#16 19#7 g.span false    false (1 + heapW + rodataW + extW)          coldDeoptTarget
-    let b3 := emitRegionProbeToBuf b2 winReg 3#16 17#7 g.span false    false (1 + rodataW + extW)                  coldDeoptTarget
-    let r1 :=
-      if ver.lowerRodataVaddr then b3.emitArm64Word (encodeMovz64 xTmp2 0#16 0#2)
-      else b3.emitArm64Word (encodeLdr64 xTmp2 xCtx 21#12)
-    let r2 := r1.emitArm64Word (encodeSubsReg64 xTmp2 xTmp1 xTmp2)
-    let r3 := r2.emitArm64Word (encodeBcond Cond.cc (BitVec.ofInt 19 (Int.ofNat (7 + cmpW))))
-    let r4 := r3.emitArm64Word (encodeLdp64Signed winReg xTmp3 xCtx 13#7)
-    let r5 := r4.emitArm64Word (encodeSubsReg64 xTmp3 xTmp3 xTmp2)
-    let r6 := r5.emitArm64Word (encodeBcond Cond.cc (BitVec.ofInt 19 (Int.ofNat (4 + cmpW))))
-    let r7 := emitCmpSpanToBuf r6 g.span
-    let r8 := r7.emitArm64Word (encodeBcond Cond.cc 3#19)
-    let r9 := r8.emitArm64Word (encodeAddReg64 winReg winReg xTmp2)
-    let r10 := r9.emitArm64Word (encodeB (BitVec.ofInt 26 (Int.ofNat (1 + extW))))
-    emitTryExt r10
-
-@[simp] theorem emitWindowGuardWithExtToBuf_size (b : CodeBuf) (ver : Version) (cfg : AgaveConfig)
-    (g : WindowGuardPlan) (extH cold : UInt32) :
-    (emitWindowGuardWithExtToBuf b ver cfg g extH cold).bytes.size =
-      b.bytes.size + 4 * measureWindowGuardWithExtWords ver cfg g := by
-  unfold emitWindowGuardWithExtToBuf measureWindowGuardWithExtWords
-  dsimp only
-  cases g.writable
-  · cases ver.lowerRodataVaddr <;> simp [measureBcondWords] <;> omega
-  · simp [measureBcondWords]; omega
-
 /-! ### 7B. Single-Source 5-Entry Indexed Region Table `WinGuard` (10 words) -/
 
 /-- Size in bytes of one 5-entry `(adj_base, eff_len)` region table (`5 × 16 B = 80 B`). -/
@@ -1515,38 +1325,6 @@ abbrev arm64RegionTablesTotalBytes : Nat := 160
 /-- Offset of `roTbl` (`[x29 + 0 .. 80)`) and `wrTbl` (`[x29 + 80 .. 160)`) anchored at `x29` (FP). -/
 abbrev arm64RoWinTblOff : Nat := 0
 abbrev arm64WrWinTblOff : Nat := 80
-
-/-- Emit ARMv8-A code populating one 16-byte table slot `[tblBase + tblOff + tag * 16]`
-    from `(ptrCtxOff, lenCtxOff)` in `xCtx` (`x0`), clamping `eff_len := 0` when `len > 2^32`
-    (or when `checkRoVaddr = true` and `ctx.rodata_vaddr ≠ tag * 2^32`).
-    Defaults `tblBase := 29#5` (`x29` permanent entry frame pointer, valid at ALL call depths
-    and inside `helperSyscall`!). Clobbers only `xTmp1`, `xTmp2`, `xTmp3`, `xWin0`, and NZCV. -/
-def emitArm64InitRegionSlot (b : CodeBuf) (tblOff : Nat) (tag : Nat)
-    (ctxPairImm7 : BitVec 7) (checkRoVaddr : Bool := false) (tblBase : BitVec 5 := 29#5) : CodeBuf :=
-  -- `LDP xTmp1, xTmp2, [xCtx, #ctxPairImm7 * 8]` -> `xTmp1 = host_ptr`, `xTmp2 = len`
-  let b1 := b.emitArm64Word (encodeLdp64Signed xTmp1 xTmp2 xCtx ctxPairImm7)
-  -- `MOVZ xTmp3, #1, LSL #32` (`0x1_0000_0000`)
-  let b2 := b1.emitArm64Word (encodeMovz64 xTmp3 1#16 2#2)
-  -- `CMP xTmp2, xTmp3; CSEL xTmp2, xTmp2, XZR, LS` (`eff_len := if len ≤ 2^32 then len else 0`)
-  let b3 := b2.emitArm64Word (encodeCmpReg64 xTmp2 xTmp3)
-  let b4 := b3.emitArm64Word (encodeCsel64 xTmp2 xTmp2 31#5 Cond.ls)
-  let b5 :=
-    if checkRoVaddr then
-      -- `LDR xTmp3, [xCtx, #0xA8]` (`ctxOffRodataVaddr = 21 * 8`); verify `== tag << 32`
-      let c1 := b4.emitArm64Word (encodeLdr64 xTmp3 xCtx 21#12)
-      let c2 := c1.emitArm64Word (encodeMovz64 xWin0 (BitVec.ofNat 16 tag) 2#2)
-      let c3 := c2.emitArm64Word (encodeCmpReg64 xTmp3 xWin0)
-      c3.emitArm64Word (encodeCsel64 xTmp2 xTmp2 31#5 Cond.eq)
-    else b4
-  -- `adj_base := host_ptr - (tag << 32)` (no-op when `tag == 0`)
-  let b6 :=
-    if tag == 0 then b5
-    else
-      let d1 := b5.emitArm64Word (encodeMovz64 xTmp3 (BitVec.ofNat 16 tag) 2#2)
-      d1.emitArm64Word (encodeSubReg64 xTmp1 xTmp1 xTmp3)
-  -- `STP xTmp1, xTmp2, [tblBase, #(tblOff + tag * 16)]`
-  let imm7 := BitVec.ofInt 7 (Int.ofNat ((tblOff + tag * 16) / 8))
-  b6.emitArm64Word (encodeStp64Signed xTmp1 xTmp2 tblBase imm7)
 
 /-- Emit ARMv8-A code populating one 16-byte table slot `[tblBase + tblOff + tag * 16]`
     from `(ptrCtxOff, lenCtxOff)` in `xCtx` (`x0`), clamping `eff_len := 0` when `len > 2^32`.
@@ -2101,8 +1879,6 @@ def emitMacroToBuf (b : CodeBuf) (kind : MacroKind) (cuTaken cuAlt : UInt8)
 #trjitt_verify_axioms emitFastWinLoadToBuf_size
 #trjitt_verify_axioms emitFastWinStoreRegToBuf_size
 #trjitt_verify_axioms emitFastWinStoreImmToBuf_size
-#trjitt_verify_axioms emitWindowGuardToBuf_size
-#trjitt_verify_axioms emitWindowGuardWithExtToBuf_size
 #trjitt_verify_axioms emitArm64SubSpanFlagsToBuf_size
 #trjitt_verify_axioms emitArm64IndexedWinGuard_size
 #trjitt_verify_axioms emitMacroToBuf_size

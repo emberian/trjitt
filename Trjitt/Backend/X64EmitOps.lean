@@ -907,28 +907,6 @@ def emitX64Endian (b : CodeBuf) (kind : EndianKind) (dst : Reg) : CodeBuf :=
 
 /-! ## 5. All 19 Native Zen 5 `MacroKind` Emitters -/
 
-/-- Emit branchless 256-bit (`4 × u64`) `Pubkey` equality comparison setting `ZF = 1` iff equal.
-    Uses `XOR r64, [winB + dB + 8*i]` (`0x33`) and preserves `win0`, `win1`, and all guest regs! -/
-def emitX64PubkeyEqCmp (b : CodeBuf) (winSlotA winSlotB : UInt8) (deltaA deltaB : UInt16) : CodeBuf :=
-  let wA := winHostReg winSlotA
-  let wB := winHostReg winSlotB
-  let dA : Int32 := Int32.ofInt deltaA.toNat
-  let dB : Int32 := Int32.ofInt deltaB.toNat
-  -- Save `r11` on stack (`PUSH`/`POP` do NOT modify `RFLAGS`!) so `OR r11, rax` leaves exact `ZF`!
-  let b := emitPush64 b r11
-  let b := emitMov64rm b r11 wA dA
-  let b := emitXor64rm b r11 wB dB
-  let b := emitMov64rm b rax wA (dA + 8)
-  let b := emitXor64rm b rax wB (dB + 8)
-  let b := emitAlu64rr b .or r11 rax
-  let b := emitMov64rm b rax wA (dA + 16)
-  let b := emitXor64rm b rax wB (dB + 16)
-  let b := emitAlu64rr b .or r11 rax
-  let b := emitMov64rm b rax wA (dA + 24)
-  let b := emitXor64rm b rax wB (dB + 24)
-  let b := emitAlu64rr b .or r11 rax
-  emitPop64 b r11
-
 /-- Decode 4-bit macro CU cost (`0` encodes `16`, matching `PackedSem.decodeMacroCu`). -/
 @[inline] def decodeMacroCuX64 (raw : UInt8) : Nat :=
   if raw == 0 then 16 else raw.toNat

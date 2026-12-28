@@ -151,7 +151,7 @@ theorem elf_export_workers_x64_size {workers : UInt32} {o : OptPreset}
   rw [hi.1]
   exact ⟨hi.2, (rejectImage_false ht).2 rfl⟩
 
-/-- The same of `trjitt_cabi_compile_elf`. -/
+/-- The same of the full pipeline on one thread. -/
 theorem elf_export_x64_size (hok : (compileElfCAbi elf 2).1[0]! = 0) :
     let b := (compileElfCAbi elf 2).2.1
     b.size ≠ 0 ∧ 3 * b.size < 2 ^ 31 := by
@@ -160,7 +160,7 @@ theorem elf_export_x64_size (hok : (compileElfCAbi elf 2).1[0]! = 0) :
   rw [compileElfCAbiPresetWorkers_eq] at h
   exact h
 
-/-- `trjitt_cabi_compile_elf` is the full pipeline on one thread. -/
+/-- The full pipeline on one thread. -/
 theorem elf_export (hok : (compileElfCAbi elf arch).1[0]! = 0) :
     ∃ i : ElfImage elf arch, i.Returned := by
   obtain ⟨i, h1, h2⟩ := elf_export_workers (workers := 1) (o := .full) (elf := elf) (arch := arch)

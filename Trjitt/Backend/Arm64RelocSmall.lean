@@ -504,11 +504,6 @@ theorem chained_of_wf {size : Nat} : ∀ {fs : List Fixup}, (∀ f ∈ fs, f.1.t
     simp only [chained, Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨h1 g (List.mem_cons_self ..), chained_of_wf (fun x hx => h x (List.mem_cons_of_mem _ hx)) h2⟩
 
-theorem regionSlot_long (b : CodeBuf) (t g : Nat) (i : BitVec 7) (c : Bool) (r : BitVec 5) : b.bytes.size + 20 ≤ (emitArm64InitRegionSlot b t g i c r).bytes.size := by
-  unfold emitArm64InitRegionSlot
-  dsimp only
-  (repeat' split) <;> simp only [emitArm64Word_size] <;> omega
-
 /-- The prologue is longer than the slack. -/
 theorem start_long : 128 ≤ (start ir plan).buf.bytes.size := by
   have tables : ∀ (b : CodeBuf) (v : Version) (c : AgaveConfig) (x y : Nat), b.bytes.size + 80 ≤ (emitArm64InitRegionTables b v c x y).bytes.size := by

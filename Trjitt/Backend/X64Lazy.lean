@@ -1071,10 +1071,6 @@ def compactWithWorkers (workers : Nat) (ir : PackedIrProg) (owner callback table
   let (index, stream) := leaderIndex n leaders positions
   return (code ++ index ++ stream, helpers.set! 17 code.size.toUInt32)
 
-@[export trjitt_compact_runtime]
-def compact (ir : PackedIrProg) (owner callback table : UInt64) : ByteArray × Array UInt32 :=
-  compactWithWorkers 1 ir owner callback table
-
 @[export trjitt_compact_runtime_workers]
 def compactRuntimeWorkers (workers : UInt32) (ir : PackedIrProg) (owner callback table : UInt64) :
     ByteArray × Array UInt32 :=

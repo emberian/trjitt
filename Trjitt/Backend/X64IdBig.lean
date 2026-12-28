@@ -91,10 +91,6 @@ instance big_emitAdc64rr {b₀ : CodeBuf} (b : CodeBuf) (dst src : X64Reg) [h : 
     Big b₀ (emitAdc64rr b dst src) := h.then (inferInstance : Grew b (emitAdc64rr b dst src))
 instance big_emitSbb64rr {b₀ : CodeBuf} (b : CodeBuf) (dst src : X64Reg) [h : Big b₀ b] :
     Big b₀ (emitSbb64rr b dst src) := h.then (inferInstance : Grew b (emitSbb64rr b dst src))
-instance big_emitAdc64ri8 {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg) (imm : Int8) [h : Big b₀ b] :
-    Big b₀ (emitAdc64ri8 b dst imm) := h.then (inferInstance : Grew b (emitAdc64ri8 b dst imm))
-instance big_emitSbb64ri8 {b₀ : CodeBuf} (b : CodeBuf) (dst : X64Reg) (imm : Int8) [h : Big b₀ b] :
-    Big b₀ (emitSbb64ri8 b dst imm) := h.then (inferInstance : Grew b (emitSbb64ri8 b dst imm))
 instance big_emitCmovcc64rr {b₀ : CodeBuf} (b : CodeBuf) (cc : X64Cond) (dst src : X64Reg) [h : Big b₀ b] :
     Big b₀ (emitCmovcc64rr b cc dst src) := h.then (inferInstance : Grew b (emitCmovcc64rr b cc dst src))
 instance big_emitTest64rr {b₀ : CodeBuf} (b : CodeBuf) (x y : X64Reg) [h : Big b₀ b] :
@@ -253,8 +249,6 @@ instance big_emitX64Cmp32Imm {b₀ : CodeBuf} (b : CodeBuf) (cond : JmpCond) (lh
     Big b₀ (emitX64Cmp32Imm b cond lhs imm) := h.then (inferInstance : Grew b (emitX64Cmp32Imm b cond lhs imm))
 instance big_emitX64Cmp32Reg {b₀ : CodeBuf} (b : CodeBuf) (cond : JmpCond) (lhs rhs : Reg) [h : Big b₀ b] :
     Big b₀ (emitX64Cmp32Reg b cond lhs rhs) := h.then (inferInstance : Grew b (emitX64Cmp32Reg b cond lhs rhs))
-instance big_emitX64PubkeyEqCmp {b₀ : CodeBuf} (b : CodeBuf) (wa wb : UInt8) (da db : UInt16) [h : Big b₀ b] :
-    Big b₀ (emitX64PubkeyEqCmp b wa wb da db) := h.then (inferInstance : Grew b (emitX64PubkeyEqCmp b wa wb da db))
 instance big_emitX64MacroCuRefund {b₀ : CodeBuf} (b : CodeBuf) (tmp : X64Reg) (cc : X64Cond) (ct ca : UInt8) [h : Big b₀ b] :
     Big b₀ (emitX64MacroCuRefund b tmp cc ct ca) := h.then (inferInstance : Grew b (emitX64MacroCuRefund b tmp cc ct ca))
 instance big_reloadWindows {b₀ : CodeBuf} (b : CodeBuf) (c0 c1 s0 s1 : Bool) [h : Big b₀ b] :

@@ -181,10 +181,6 @@ theorem CodeBufFixupsWf.emitU32LE {b : CodeBuf} (h : CodeBufFixupsWf b) (v : UIn
     CodeBufFixupsWf (b.emitU32LE v) :=
   h.of_appendBytes rfl (CodeBuf.isPrefix_emitU32LE b v).1
 
-theorem CodeBufFixupsWf.emitI32LE {b : CodeBuf} (h : CodeBufFixupsWf b) (v : Int32) :
-    CodeBufFixupsWf (b.emitI32LE v) :=
-  h.of_appendBytes rfl (CodeBuf.isPrefix_emitI32LE b v).1
-
 theorem CodeBufFixupsWf.emitArm64Word {b : CodeBuf} (h : CodeBufFixupsWf b) (w : BitVec 32) :
     CodeBufFixupsWf (b.emitArm64Word w) :=
   h.emitU32LE (UInt32.ofBitVec w)
@@ -350,9 +346,6 @@ theorem CodeBufExtends.emitU16LE (b : CodeBuf) (v : UInt16) : CodeBufExtends b (
 
 theorem CodeBufExtends.emitU32LE (b : CodeBuf) (v : UInt32) : CodeBufExtends b (b.emitU32LE v) :=
   CodeBufExtends.of_appendBytes (CodeBuf.isPrefix_emitU32LE b v) rfl
-
-theorem CodeBufExtends.emitI32LE (b : CodeBuf) (v : Int32) : CodeBufExtends b (b.emitI32LE v) :=
-  CodeBufExtends.of_appendBytes (CodeBuf.isPrefix_emitI32LE b v) rfl
 
 theorem CodeBufExtends.emitArm64Word (b : CodeBuf) (w : BitVec 32) :
     CodeBufExtends b (b.emitArm64Word w) :=
@@ -1448,7 +1441,6 @@ end SimCombinators
 #trjitt_verify_axioms CodeBufFixupsWf.emitU8
 #trjitt_verify_axioms CodeBufFixupsWf.emitU16LE
 #trjitt_verify_axioms CodeBufFixupsWf.emitU32LE
-#trjitt_verify_axioms CodeBufFixupsWf.emitI32LE
 #trjitt_verify_axioms CodeBufFixupsWf.emitArm64Word
 #trjitt_verify_axioms CodeBufFixupsWf.emitArm64Words
 #trjitt_verify_axioms CodeBufFixupsWf.emitBytes
@@ -1464,7 +1456,6 @@ end SimCombinators
 #trjitt_verify_axioms CodeBufExtends.emitU8
 #trjitt_verify_axioms CodeBufExtends.emitU16LE
 #trjitt_verify_axioms CodeBufExtends.emitU32LE
-#trjitt_verify_axioms CodeBufExtends.emitI32LE
 #trjitt_verify_axioms CodeBufExtends.emitArm64Word
 #trjitt_verify_axioms CodeBufExtends.emitArm64Words
 #trjitt_verify_axioms CodeBufExtends.emitBytes

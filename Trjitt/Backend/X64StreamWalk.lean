@@ -621,6 +621,37 @@ def survey (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
       else survey ir cfg live n (i + 1) hs os bs out
     else (((hs, os), bs), out)
 
+/-- With equal seeds the two header arrays get the same pushes, even when some
+    blocks are skipped. Keep one array until the end, then share it with the plan. -/
+private def surveyOne (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    Nat → Nat → Array Header → Array MachBlock → ByteArray → ((Array Header × Array Header) × Array MachBlock) × ByteArray
+  | 0, _, hs, bs, out => (((hs, hs), bs), out)
+  | n + 1, i, hs, bs, out =>
+    if i < cfg.blockStart.size && i < cfg.blockEnd.size then
+      let s := cfg.blockStart[i]!
+      let e := cfg.blockEnd[i]!
+      if s < e && e.toNat ≤ ir.numSlots && ir.isLeader s.toNat && Reach.keep live s.toNat then
+        let j := hs.size.toUInt32
+        let out := tally ir j s e (e.toNat - s.toNat + 1) s 0 0 0 0 out
+        let units := word out j 2
+        let b : MachBlock := if word out j 3 &&& 64 == 0 then ⟨j, s, e, units, 0x07ff, 0x07ff, #[]⟩ else cut ir j s e
+        let h : Header := ⟨j, s, e, units⟩
+        surveyOne ir cfg live n (i + 1) (hs.push h) (bs.push b) out
+      else surveyOne ir cfg live n (i + 1) hs bs out
+    else (((hs, hs), bs), out)
+
+private theorem surveyOne_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    ∀ n i hs bs out, surveyOne ir cfg live n i hs bs out = survey ir cfg live n i hs hs bs out
+  | 0, _, _, _, _ => rfl
+  | n + 1, i, hs, bs, out => by
+    rw [surveyOne, survey]
+    split
+    · dsimp only
+      split <;> exact surveyOne_eq ir cfg live n _ _ _ _
+    · rfl
+
+#trjitt_verify_axioms surveyOne_eq
+
 /-- Record `j` is about the block of header `h`. -/
 structure Rec (ir : PackedIrProg) (out : ByteArray) (j : Nat) (h : Header) : Prop where
   start : word out j.toUInt32 0 = h.startPc
@@ -740,7 +771,7 @@ def buildRecs (ir : PackedIrProg) (cfg : CfgSummary) : Input × ByteArray :=
   let live := ReachWords.mask ir cfg
   let n := min bounds.blockStart.size bounds.blockEnd.size
   let (r, recs) :=
-    if hot.slots.size % 16 == 0 && hot.numSlots < 0x800000 && n < 0x800000 then survey hot bounds live n 0 #[] #[] #[] (ElfReloc.zeroByteArray (32 * n))
+    if hot.slots.size % 16 == 0 && hot.numSlots < 0x800000 && n < 0x800000 then surveyOne hot bounds live n 0 #[] #[] (ElfReloc.zeroByteArray (32 * n))
     else (walk hot bounds live n 0 #[] #[] #[], .empty)
   (inputOf ir cfg r, recs)
 
@@ -757,7 +788,7 @@ theorem buildRecs_eq (ir : PackedIrProg) (cfg : CfgSummary) :
     simp only [targets_eq, Array.getElem?_map]
   unfold buildRecs
   dsimp only
-  rw [bounds_eq, ReachWords.mask_eq]
+  rw [bounds_eq, ReachWords.mask_eq, surveyOne_eq]
   split
   · rename_i h
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h

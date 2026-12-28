@@ -1,6 +1,7 @@
 import Trjitt.Ir.PassBase
 import Trjitt.Backend.Reach
 import Trjitt.Ir.MacroLiveness
+import Trjitt.Ir.FastFrontend
 
 /-! Separate canonical callx entry points from direct native block starts.
     Only freshly lifted slots can opt in. After an indirect landing the existing
@@ -734,6 +735,21 @@ private theorem agreesRawFast_eq (ver : Version) (text : ByteArray) (pc : Nat) (
          first | rfl | (symm; exact (hEqSlot _).symm))
   · simp only [hsz, ↓reduceIte, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
 
+/-- `agreesRawFast`, asked only where the slot's words are not at once those that the frontend writes for the instruction. -/
+@[inline] private def agreesWords (p : PackedIrProg) (pc : Nat) (lo hi : UInt64) : Bool :=
+  if FastFrontend.wordsAgree p.version p.rawText p.numSlots pc lo hi then true
+  else agreesRawFast p.version p.rawText pc p.version.staticSyscalls lo hi
+
+private theorem agreesWords_eq (p : PackedIrProg) (pc : Nat) (lo hi : UInt64) :
+    agreesWords p pc lo hi = agreesRawFast p.version p.rawText pc p.version.staticSyscalls lo hi := by
+  unfold agreesWords
+  split
+  · rename_i h
+    obtain ⟨i, h1, h2⟩ := FastFrontend.wordsAgree_sound h p.version.staticSyscalls
+    rw [agreesRawFast_eq, h1]
+    exact (decide_eq_true h2).symm
+  · rfl
+
 private def scanFast (p : PackedIrProg) : Nat → Nat → BitSet → Option BitSet
   | 0, _, bs => some bs
   | n + 1, pc, bs =>
@@ -745,7 +761,7 @@ private def scanFast (p : PackedIrProg) : Nat → Nat → BitSet → Option BitS
         scanFast p n (pc + 1) bs
       else
         let slotHi := FastByteSlab.baReadU64LE p.slots (slotBase + 8)
-        if agreesRawFast p.version p.rawText pc p.version.staticSyscalls slotLo slotHi then
+        if agreesWords p pc slotLo slotHi then
           let next :=
             match tag with
             | 15 =>
@@ -801,7 +817,7 @@ private def scanFast (p : PackedIrProg) : Nat → Nat → BitSet → Option BitS
           unfold IrOpView.decodeSlot
           split <;> first | exact absurd ‹_› h0 | rfl
         simp only [hb0, hneEmp, Bool.false_eq_true, ↓reduceIte]
-        rw [agreesRawFast_eq]
+        rw [agreesWords_eq, agreesRawFast_eq]
         by_cases hag : (match decodeAtWithMode p.version p.rawText pc p.version.staticSyscalls with
             | .ok i => decide (IrOpView.decodeSlot lo hi = IrOpView.ofInsn i)
             | .error _ => false) = true

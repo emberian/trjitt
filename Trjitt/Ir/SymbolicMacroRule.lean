@@ -779,47 +779,211 @@ private structure ScanEdit where
     { q with leaders := clearLeadersSpan entry q.leaders e.pc (e.span - 1) }
   else q
 
-private def collectScanEdits (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+private theorem winScanStep_allEmpty (p : PackedIrProg) (pc : Nat) (lo hi : UInt64)
+    (hslot : p.getSlot pc = IrOpView.decodeSlot lo hi)
+    (hne24 : (IrOpView.byte0 lo == 24) = false) :
+    ((WinExpect.empty, WinExpect.empty), (WinExpect.empty, WinExpect.empty)) =
+      winScanStep p pc ((WinExpect.empty, WinExpect.empty), (WinExpect.empty, WinExpect.empty)) := by
+  unfold winScanStep; rw [hslot]
+  generalize hop : IrOpView.decodeSlot lo hi = op
+  cases op <;> try rfl
+  unfold IrOpView.decodeSlot at hop
+  split at hop <;> first | (rename_i h; rw [h] at hne24; exact absurd hne24 (by decide)) | cases hop
+
+private theorem winScanStep_writeDst (p : PackedIrProg) (pc : Nat) (lo hi : UInt64)
+    (c0 c1 p0 p1 : WinExpect)
+    (hslot : p.getSlot pc = IrOpView.decodeSlot lo hi)
+    (ht : IrOpView.byte0 lo = 1 ∨ IrOpView.byte0 lo = 2 ∨ IrOpView.byte0 lo = 3 ∨
+          IrOpView.byte0 lo = 4 ∨ IrOpView.byte0 lo = 5 ∨ IrOpView.byte0 lo = 7 ∨
+          IrOpView.byte0 lo = 21 ∨ IrOpView.byte0 lo = 25) :
+    let dst := IrOpView.byte2 lo
+    ((p0.joinSpec (c0.clearIf dst), p1.joinSpec (c1.clearIf dst)), (WinExpect.empty, WinExpect.empty)) =
+      winScanStep p pc ((c0, c1), (p0, p1)) := by
+  unfold winScanStep; rw [hslot]; unfold IrOpView.decodeSlot
+  rcases ht with h | h | h | h | h | h | h | h <;> rw [h] <;> rfl
+
+private theorem winScanStep_other (p : PackedIrProg) (pc : Nat) (lo hi : UInt64)
+    (c0 c1 p0 p1 : WinExpect)
+    (hslot : p.getSlot pc = IrOpView.decodeSlot lo hi)
+    (h0 : IrOpView.byte0 lo ≠ 0) (h1 : IrOpView.byte0 lo ≠ 1) (h2 : IrOpView.byte0 lo ≠ 2)
+    (h3 : IrOpView.byte0 lo ≠ 3) (h4 : IrOpView.byte0 lo ≠ 4) (h5 : IrOpView.byte0 lo ≠ 5)
+    (h6 : IrOpView.byte0 lo ≠ 6) (h7 : IrOpView.byte0 lo ≠ 7) (h20 : IrOpView.byte0 lo ≠ 20)
+    (h21 : IrOpView.byte0 lo ≠ 21) (h24 : IrOpView.byte0 lo ≠ 24) (h25 : IrOpView.byte0 lo ≠ 25) :
+    ((p0.joinSpec c0, p1.joinSpec c1), (WinExpect.empty, WinExpect.empty)) =
+      winScanStep p pc ((c0, c1), (p0, p1)) := by
+  unfold winScanStep; rw [hslot]
+  generalize hop : IrOpView.decodeSlot lo hi = op
+  unfold IrOpView.decodeSlot at hop
+  split at hop <;> rename_i ht <;> subst hop <;> first
+    | exact absurd ht h0
+    | exact absurd ht h1
+    | exact absurd ht h2
+    | exact absurd ht h3
+    | exact absurd ht h4
+    | exact absurd ht h5
+    | exact absurd ht h6
+    | exact absurd ht h7
+    | exact absurd ht h20
+    | exact absurd ht h21
+    | exact absurd ht h24
+    | exact absurd ht h25
+    | rfl
+
+private def collectScanEditsFlat (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
     (scan : CertifiedScanner p fl m live) :
-    (fuel pc : Nat) → (st : (WinExpect × WinExpect) × (WinExpect × WinExpect)) →
-    st = winScanState p pc → Array ScanEdit → Array ScanEdit
-  | 0, _, _, _, edits => edits
-  | fuel + 1, pc, st, hs, edits =>
+    (fuel pc : Nat) → (c0 c1 p0 p1 : WinExpect) →
+    ((c0, c1), (p0, p1)) = winScanState p pc → Array ScanEdit → Array ScanEdit
+  | 0, _, _, _, _, _, _, edits => edits
+  | fuel + 1, pc, c0, c1, p0, p1, hs, edits =>
     if pc ≥ p.numSlots then edits
     else
-      match scan pc st.1 (by rw [hs]; rfl) with
+      match scan pc (c0, c1) (congrArg Prod.fst hs) with
       | some r =>
-        collectScanEdits p fl m live scan fuel (pc + r.span)
-          (winScanAdvance p r.span pc st) (by rw [hs, winScanAdvance_eq])
+        let adv := winScanAdvance p r.span pc ((c0, c1), (p0, p1))
+        collectScanEditsFlat p fl m live scan fuel (pc + r.span)
+          adv.1.1 adv.1.2 adv.2.1 adv.2.2 (by dsimp only [adv]; rw [hs, winScanAdvance_eq])
           (edits.push ⟨pc, r.op2, r.span, r.clrInteriorLeaders⟩)
       | none =>
-        collectScanEdits p fl m live scan fuel (pc + 1)
-          (winScanStep p pc st) (by rw [hs]; rfl) edits
+        let base := 16 * pc
+        if hsz : base + 16 ≤ p.slots.size then
+          let lo := FastByteSlab.baReadU64LE p.slots base
+          have hslot : p.getSlot pc =
+              IrOpView.decodeSlot lo (FastByteSlab.baReadU64LE p.slots (base + 8)) := by
+            unfold PackedIrProg.getSlot
+            rw [PackedIrProg.getSlotRaw_eq_fast]
+            unfold PackedIrProg.getSlotRawFast
+            simp only [base, hsz, ↓reduceIte, lo]
+          if h24 : IrOpView.byte0 lo == 24 then
+            let hi := FastByteSlab.baReadU64LE p.slots (base + 8)
+            let f := IrOpView.byte1 lo
+            let ws : UInt8 := f &&& (1 : UInt8)
+            let wr : Bool := ((f >>> 1) &&& (1 : UInt8)) == 1
+            let wf : WinFact := ⟨IrOpView.byte2 lo, Int32.ofUInt32 (IrOpView.word0 hi), IrOpView.word1 hi, wr⟩
+            let o0 := if ws == 0 then .exact wf else c0
+            let o1 := if ws == 0 then c1 else .exact wf
+            collectScanEditsFlat p fl m live scan fuel (pc + 1)
+              (p0.joinSpec o0) (p1.joinSpec o1) .empty .empty
+              (by
+                change _ = winScanStep p pc (winScanState p pc)
+                rw [← hs]
+                have ht : IrOpView.byte0 lo = 24 := beq_iff_eq.mp h24
+                simp only [winScanStep, hslot, IrOpView.decodeSlot, ht, winTransfer1, hi, f, ws, wr, wf, o0, o1]
+                split <;> rfl) edits
+          else
+            match c0, c1, p0, p1, hs with
+            | .empty, .empty, .empty, .empty, hs =>
+              collectScanEditsFlat p fl m live scan fuel (pc + 1) .empty .empty .empty .empty
+                (by
+                  change _ = winScanStep p pc (winScanState p pc)
+                  rw [← hs]
+                  exact winScanStep_allEmpty p pc lo _ hslot (Bool.eq_false_iff.mpr h24)) edits
+            | c0, c1, p0, p1, hs =>
+              let t := IrOpView.byte0 lo
+              if h0 : t == 0 then
+                collectScanEditsFlat p fl m live scan fuel (pc + 1) p0 p1 .empty .empty
+                  (by
+                    change _ = winScanStep p pc (winScanState p pc)
+                    rw [← hs]; unfold winScanStep; rw [hslot]; unfold IrOpView.decodeSlot
+                    rw [show IrOpView.byte0 lo = 0 from beq_iff_eq.mp h0]; rfl) edits
+              else if h6 : t == 6 then
+                let dst := IrOpView.byte2 lo
+                collectScanEditsFlat p fl m live scan fuel (pc + 1) p0 p1 (c0.clearIf dst) (c1.clearIf dst)
+                  (by
+                    change _ = winScanStep p pc (winScanState p pc)
+                    rw [← hs]; unfold winScanStep; rw [hslot]; unfold IrOpView.decodeSlot
+                    rw [show IrOpView.byte0 lo = 6 from beq_iff_eq.mp h6]; rfl) edits
+              else if hwr : t == 1 || t == 2 || t == 3 || t == 4 || t == 5 || t == 7 || t == 21 || t == 25 then
+                let dst := IrOpView.byte2 lo
+                collectScanEditsFlat p fl m live scan fuel (pc + 1)
+                  (p0.joinSpec (c0.clearIf dst)) (p1.joinSpec (c1.clearIf dst)) .empty .empty
+                  (by
+                    change _ = winScanStep p pc (winScanState p pc)
+                    rw [← hs]
+                    apply winScanStep_writeDst p pc lo _ c0 c1 p0 p1 hslot
+                    simp only [t, Bool.or_eq_true, beq_iff_eq] at hwr
+                    rcases hwr with (((((((h | h) | h) | h) | h) | h) | h) | h) <;> simp [h]) edits
+              else if h20 : t == 20 then
+                collectScanEditsFlat p fl m live scan fuel (pc + 1)
+                  (p0.joinSpec (c0.clearIf 10)) (p1.joinSpec (c1.clearIf 10)) .empty .empty
+                  (by
+                    change _ = winScanStep p pc (winScanState p pc)
+                    rw [← hs]; unfold winScanStep; rw [hslot]; unfold IrOpView.decodeSlot
+                    rw [show IrOpView.byte0 lo = 20 from beq_iff_eq.mp h20]; rfl) edits
+              else
+                collectScanEditsFlat p fl m live scan fuel (pc + 1)
+                  (p0.joinSpec c0) (p1.joinSpec c1) .empty .empty
+                  (by
+                    change _ = winScanStep p pc (winScanState p pc)
+                    rw [← hs]
+                    simp only [t, Bool.or_eq_true, beq_iff_eq, not_or] at h0 h6 hwr h20 h24
+                    exact winScanStep_other p pc lo _ c0 c1 p0 p1 hslot
+                      h0 hwr.1.1.1.1.1.1.1 hwr.1.1.1.1.1.1.2 hwr.1.1.1.1.1.2
+                      hwr.1.1.1.1.2 hwr.1.1.1.2 h6 hwr.1.1.2 h20 hwr.1.2 h24 hwr.2) edits
+        else
+          collectScanEditsFlat p fl m live scan fuel (pc + 1) p0 p1 .empty .empty
+            (by
+              change _ = winScanStep p pc (winScanState p pc)
+              rw [← hs]; unfold winScanStep
+              have hslot : p.getSlot pc = .empty := by
+                unfold PackedIrProg.getSlot
+                rw [PackedIrProg.getSlotRaw_eq_fast]
+                unfold PackedIrProg.getSlotRawFast
+                simp only [base, hsz, ↓reduceIte]; rfl
+              rw [hslot]) edits
 
-private theorem collectScanEdits_eq (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
-    (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (st : (WinExpect × WinExpect) × (WinExpect × WinExpect))
-    (hs : st = winScanState p pc) (edits : Array ScanEdit) (acc : PackedIrProg) :
-    (collectScanEdits p fl m live scan fuel pc st hs edits).foldl (ScanEdit.write p.entryPc) acc =
-      applyCertifiedScannerLoop p fl m live scan fuel pc st hs (edits.foldl (ScanEdit.write p.entryPc) acc) := by
-  induction fuel generalizing pc st edits with
+attribute [specialize scan] collectScanEditsFlat
+
+private theorem collectScanEditsFlat_eq (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+    (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (c0 c1 p0 p1 : WinExpect)
+    (hs : ((c0, c1), (p0, p1)) = winScanState p pc) (edits : Array ScanEdit) (acc : PackedIrProg) :
+    (collectScanEditsFlat p fl m live scan fuel pc c0 c1 p0 p1 hs edits).foldl (ScanEdit.write p.entryPc) acc =
+      applyCertifiedScannerLoop p fl m live scan fuel pc ((c0, c1), (p0, p1)) hs (edits.foldl (ScanEdit.write p.entryPc) acc) := by
+  induction fuel generalizing pc c0 c1 p0 p1 edits with
   | zero => rfl
   | succ fuel ih =>
-    rw [collectScanEdits, applyCertifiedScannerLoop]
+    rw [collectScanEditsFlat, applyCertifiedScannerLoop]
     split
     · rfl
-    · cases scan pc st.1 (by rw [hs]; rfl) with
-      | none => exact ih _ _ _ _
+    · cases scan pc (c0, c1) (congrArg Prod.fst hs) with
       | some r =>
         dsimp only
         rw [ih, Array.foldl_push]
         rfl
+      | none =>
+        have stepEq : ∀ c0' c1' p0' p1' (h' : ((c0', c1'), (p0', p1')) = winScanState p (pc + 1)),
+            (collectScanEditsFlat p fl m live scan fuel (pc + 1) c0' c1' p0' p1' h' edits).foldl (ScanEdit.write p.entryPc) acc =
+            applyCertifiedScannerLoop p fl m live scan fuel (pc + 1) (winScanStep p pc ((c0, c1), (p0, p1))) (by rw [hs]; rfl)
+              (edits.foldl (ScanEdit.write p.entryPc) acc) := by
+          intro c0' c1' p0' p1' h'
+          refine (ih (pc + 1) c0' c1' p0' p1' h' edits).trans ?_
+          have hcongr : ∀ s1 s2 (h1 : s1 = winScanState p (pc + 1)) (h2 : s2 = winScanState p (pc + 1)), s1 = s2 →
+              applyCertifiedScannerLoop p fl m live scan fuel (pc + 1) s1 h1 (edits.foldl (ScanEdit.write p.entryPc) acc) =
+              applyCertifiedScannerLoop p fl m live scan fuel (pc + 1) s2 h2 (edits.foldl (ScanEdit.write p.entryPc) acc) := by
+            intro s1 s2 h1 h2 he; subst he; rfl
+          exact hcongr _ _ h' (by rw [hs]; rfl) (h'.trans (by rw [hs]; rfl))
+        dsimp only
+        split
+        · split
+          · exact stepEq _ _ _ _ _
+          · split
+            · exact stepEq _ _ _ _ _
+            · split
+              · exact stepEq _ _ _ _ _
+              · split
+                · exact stepEq _ _ _ _ _
+                · split
+                  · exact stepEq _ _ _ _ _
+                  · split
+                    · exact stepEq _ _ _ _ _
+                    · exact stepEq _ _ _ _ _
+        · exact stepEq _ _ _ _ _
 
 /-- Project the entry before the fold. A late projection would keep the
     original program alive while its slots and leaders are being updated. -/
-@[noinline] private def scanInput (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
+@[noinline, specialize scan] private def scanInput (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
     (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (st : (WinExpect × WinExpect) × (WinExpect × WinExpect))
     (hs : st = winScanState p pc) : Nat × Array ScanEdit :=
-  (p.entryPc, collectScanEdits p fl m live scan fuel pc st hs #[])
+  (p.entryPc, collectScanEditsFlat p fl m live scan fuel pc st.1.1 st.1.2 st.2.1 st.2.2 hs #[])
 
 @[inline] private def scanThenWrite (p : PackedIrProg) (fl : ProgFlags) (m : UInt16) (live : ByteArray)
     (scan : CertifiedScanner p fl m live) (fuel pc : Nat) (st : (WinExpect × WinExpect) × (WinExpect × WinExpect))
@@ -830,7 +994,7 @@ private theorem collectScanEdits_eq (p : PackedIrProg) (fl : ProgFlags) (m : UIn
 @[csimp] theorem applyCertifiedScannerLoop_eq_scanThenWrite :
     @applyCertifiedScannerLoop = @scanThenWrite := by
   funext p fl m live scan fuel pc st hs acc
-  exact (collectScanEdits_eq p fl m live scan fuel pc st hs #[] acc).symm
+  exact (collectScanEditsFlat_eq p fl m live scan fuel pc st.1.1 st.1.2 st.2.1 st.2.2 hs #[] acc).symm
 
 #trjitt_verify_axioms applyCertifiedScannerLoop_eq_scanThenWrite
 

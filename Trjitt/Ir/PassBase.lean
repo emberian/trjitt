@@ -4,6 +4,7 @@ import Trjitt.Ir.PackedCodec
 import Trjitt.Ir.PackedSem
 import Trjitt.Ir.CfgSummary
 import Trjitt.Backend.BitVecBridges
+import Trjitt.Ir.SlabCursor
 
 /-!
 # Shared Pass Proof Foundations, `ByteArray` / `GuestMem` Laws, & `ExactFlow` (`Trjitt.Ir.PassBase`)
@@ -1266,6 +1267,52 @@ def buildExactFlow (p : PackedIrProg) (cfg : CfgSummary) : ExactFlow :=
   let p1Init := secondPredSlab nb
   let (inDeg, p0, p1, hcr) := scanFlowLoop p cfg n 0 inDeg0 p0Init p1Init false
   { numSlots := n, numBlocks := nb, inDeg, blkPredPc0 := p0, blkPredPc1 := p1, hasCallReg := hcr }
+
+/-- `scanFlowLoop` with an unboxed cursor. Every place that a step touches is a sum of the cursor and a small number, so that all of it stays in
+    registers. -/
+private def scanFlowU (p : PackedIrProg) (cfg : CfgSummary) (n q : UInt32) (inDeg p0 p1 : ByteArray) (hcr : Bool) :
+    ByteArray × ByteArray × ByteArray × Bool :=
+  if h : q < n then
+    let (inDeg', p0', p1', hcr') := stepFlowSlot p cfg q.toNat inDeg p0 p1 hcr
+    scanFlowU p cfg n (q + 1) inDeg' p0' p1' hcr'
+  else (inDeg, p0, p1, hcr)
+termination_by n.toNat - q.toNat
+decreasing_by exact SlabCursor.next_lt h
+
+private theorem scanFlowU_eq (p : PackedIrProg) (cfg : CfgSummary) (n : UInt32) :
+    ∀ rem q inDeg p0 p1 hcr, n.toNat - q.toNat = rem → scanFlowU p cfg n q inDeg p0 p1 hcr = scanFlowLoop p cfg rem q.toNat inDeg p0 p1 hcr
+  | 0, q, _, _, _, _, hrem => by
+    rw [scanFlowU, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega)]; rfl
+  | rem + 1, q, _, _, _, _, hrem => by
+    have := n.toNat_lt
+    have h1 : (q + 1).toNat = q.toNat + 1 := SlabCursor.u32_add_toNat (by show q.toNat + 1 < 2 ^ 32; omega)
+    rw [scanFlowU, dite_eq_left (UInt32.lt_iff_toNat_lt.mpr (by omega)), scanFlowLoop]
+    dsimp only
+    rw [scanFlowU_eq p cfg n rem (q + 1) _ _ _ _ (by omega), h1]
+
+private def buildExactFlowFast (p : PackedIrProg) (cfg : CfgSummary) : ExactFlow :=
+  let n := p.numSlots
+  let nb := cfg.numBlocks
+  let inDeg0 := flowMarkBarrier (zeroByteArray n) p.entryPc
+  let p0Init := zeroByteArray (4 * nb)
+  let p1Init := secondPredSlab nb
+  let (inDeg, p0, p1, hcr) :=
+    if n < 2 ^ 27 then scanFlowU p cfg n.toUInt32 0 inDeg0 p0Init p1Init false else scanFlowLoop p cfg n 0 inDeg0 p0Init p1Init false
+  { numSlots := n, numBlocks := nb, inDeg, blkPredPc0 := p0, blkPredPc1 := p1, hasCallReg := hcr }
+
+@[csimp] private theorem buildExactFlow_eq_fast : @buildExactFlow = @buildExactFlowFast := by
+  funext p cfg
+  unfold buildExactFlow buildExactFlowFast
+  have h : ∀ a b c, (if p.numSlots < 2 ^ 27 then scanFlowU p cfg p.numSlots.toUInt32 0 a b c false else scanFlowLoop p cfg p.numSlots 0 a b c false) =
+      scanFlowLoop p cfg p.numSlots 0 a b c false := fun a b c => by
+    split
+    · rename_i hn
+      exact scanFlowU_eq p cfg _ p.numSlots 0 _ _ _ _ (by rw [SlabCursor.toUInt32_toNat hn]; rfl)
+    · rfl
+  dsimp only
+  rw [h]
+
+#trjitt_verify_axioms buildExactFlow_eq_fast
 
 /-- Structural soundness certificate of `ExactFlow` (proved by induction over `scanFlowLoop`!). -/
 structure ExactFlowSound (p : PackedIrProg) (cfg : CfgSummary) (f : ExactFlow) : Prop where

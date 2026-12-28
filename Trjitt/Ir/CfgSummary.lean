@@ -1,5 +1,6 @@
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.OpMeta
+import Trjitt.Ir.SlabCursor
 
 /-!
 # Target-Independent `CfgSummary`, Iterative RPO, & `UInt16` Liveness Fixpoint (`Trjitt.Ir.CfgSummary`)
@@ -248,6 +249,66 @@ def partitionBlocksLoop (p : PackedIrProg) :
     else
       let p2b' := writeU32LE p2b (4 * pc) noBlockId
       partitionBlocksLoop p rem (pc + 1) starts ends p2b'
+
+/-- `partitionBlocksLoop` with an unboxed cursor. -/
+private def partitionU (p : PackedIrProg) (last n pc : UInt32) (starts ends : Array UInt32) (p2b : ByteArray) :
+    Array UInt32 × Array UInt32 × ByteArray :=
+  if h : pc < n then
+    if SlabCursor.testU32 p.leaders pc then
+      let ends1 := if starts.size > 0 then ends.set! (starts.size - 1) pc else ends
+      partitionU p last n (pc + 1) (starts.push pc) (ends1.push last) (writeU32LE p2b (4 * pc.toNat) starts.size.toUInt32)
+    else partitionU p last n (pc + 1) starts ends (writeU32LE p2b (4 * pc.toNat) noBlockId)
+  else (starts, ends, p2b)
+termination_by n.toNat - pc.toNat
+decreasing_by all_goals exact SlabCursor.next_lt h
+
+/-- `partitionBlocksLoop` once more, for programs that a 32-bit cursor does not reach through. -/
+private def partitionPlain (p : PackedIrProg) : Nat → Nat → Array UInt32 → Array UInt32 → ByteArray → Array UInt32 × Array UInt32 × ByteArray
+  | 0, _, starts, ends, p2b => (starts, ends, p2b)
+  | rem + 1, pc, starts, ends, p2b =>
+    if p.isLeader pc then
+      let ends1 := if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32 else ends
+      partitionPlain p rem (pc + 1) (starts.push pc.toUInt32) (ends1.push p.numSlots.toUInt32) (writeU32LE p2b (4 * pc) starts.size.toUInt32)
+    else partitionPlain p rem (pc + 1) starts ends (writeU32LE p2b (4 * pc) noBlockId)
+
+private theorem partitionPlain_eq (p : PackedIrProg) :
+    ∀ rem pc starts ends p2b, partitionPlain p rem pc starts ends p2b = partitionBlocksLoop p rem pc starts ends p2b
+  | 0, _, _, _, _ => rfl
+  | rem + 1, pc, starts, ends, p2b => by
+    unfold partitionPlain partitionBlocksLoop
+    dsimp only
+    split <;> exact partitionPlain_eq p rem _ _ _ _
+
+private theorem partitionU_eq (p : PackedIrProg) (n : UInt32) :
+    ∀ rem pc starts ends p2b, n.toNat - pc.toNat = rem →
+      partitionU p p.numSlots.toUInt32 n pc starts ends p2b = partitionBlocksLoop p rem pc.toNat starts ends p2b
+  | 0, pc, _, _, _, hrem => by
+    rw [partitionU, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega)]; rfl
+  | rem + 1, pc, starts, ends, p2b, hrem => by
+    have := n.toNat_lt
+    have h1 : (pc + 1).toNat = pc.toNat + 1 := SlabCursor.u32_add_toNat (by show pc.toNat + 1 < 2 ^ 32; omega)
+    have hp : pc.toNat.toUInt32 = pc := UInt32.ofNat_toNat
+    rw [partitionU, dite_eq_left (UInt32.lt_iff_toNat_lt.mpr (by omega)), partitionBlocksLoop, SlabCursor.testU32_eq]
+    unfold PackedIrProg.isLeader
+    dsimp only
+    split <;> rw [partitionU_eq p n rem (pc + 1) _ _ _ (by omega), h1] <;> simp only [hp]
+
+private def partitionBlocksFast (p : PackedIrProg) (rem pc : Nat) (starts ends : Array UInt32) (p2b : ByteArray) :
+    Array UInt32 × Array UInt32 × ByteArray :=
+  if pc + rem < 2 ^ 27 then partitionU p p.numSlots.toUInt32 (pc + rem).toUInt32 pc.toUInt32 starts ends p2b
+  else partitionPlain p rem pc starts ends p2b
+
+@[csimp] private theorem partitionBlocksLoop_eq_fast : @partitionBlocksLoop = @partitionBlocksFast := by
+  funext p rem pc starts ends p2b
+  unfold partitionBlocksFast
+  split
+  · rename_i h
+    have e1 := SlabCursor.toUInt32_toNat h
+    have e2 : pc.toUInt32.toNat = pc := SlabCursor.toUInt32_toNat (by omega)
+    rw [partitionU_eq p _ rem _ _ _ _ (by omega), e2]
+  · exact (partitionPlain_eq p _ _ _ _ _).symm
+
+#trjitt_verify_axioms partitionBlocksLoop_eq_fast
 
 private theorem array_push_get!_lt {α : Type} [Inhabited α] (a : Array α) (v : α) (i : Nat)
     (hi : i < a.size) : (a.push v)[i]! = a[i]! := by

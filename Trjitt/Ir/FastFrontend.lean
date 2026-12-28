@@ -6,6 +6,7 @@ import Trjitt.Ir.PackedCodec
 import Trjitt.Ir.PackedSem
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.PassBase
+import Trjitt.Ir.SlabCursor
 import Trjitt.Backend.MachPlan
 
 /-!
@@ -400,7 +401,7 @@ private theorem markStep_plain (n : Nat) (slots : ByteArray) (perm : Bool) (i : 
     split <;> first | rfl | exact absurd h (by decide)
   · simp only [hz, ↓reduceIte]
 
-@[csimp] theorem markLeaders_eq_fast : @verifyRawMarkLeadersLoopExact = @markLeadersFast := by
+private theorem markLeaders_eq_plain : @verifyRawMarkLeadersLoopExact = @markLeadersFast := by
   funext n slots perm rem i bs
   induction rem generalizing i bs with
   | zero => rfl
@@ -413,6 +414,150 @@ private theorem markStep_plain (n : Nat) (slots : ByteArray) (perm : Bool) (i : 
       cases verifyRawMarkLeadersStepExact n slots perm i bs with
       | error => rfl
       | ok => exact ih _ _
+
+section Unboxed
+open SlabCursor FastByteSlab
+
+/-- The exact step, out of line: inlined, it would bring its closures into the walk. -/
+@[noinline] private def markExact (n : Nat) (slots : ByteArray) (permissive : Bool) (i : Nat) (bs : BitSet) : Except VerifyError BitSet :=
+  verifyRawMarkLeadersStepExact n slots permissive i bs
+
+/-- `markLeadersFast` over the bare bits. A transfer whose target is in order is marked here, everything else is left to the exact step. -/
+private def markLeadersU (slots : ByteArray) (permissive : Bool) (n i : UInt32) (nb : Nat) (bits : ByteArray) : Except VerifyError BitSet :=
+  if h : i < n then
+    let lo := baReadU64LE slots (i <<< 4).toNat
+    let tag := IrOpView.byte0 lo
+    if tag - 10 ≥ 9 then markLeadersU slots permissive n (i + 1) nb bits
+    else if tag ≥ 16 then markLeadersU slots permissive n (i + 1) nb (if i + 1 < n then setU32 bits (i + 1) else bits)
+    else
+      let tgt := if tag == 15 then baReadU32LE slots ((i <<< 4).toNat + 8) else jumpU32 i (Int16.ofUInt16 (IrOpView.half2 lo))
+      if tgt < n && IrOpView.byte0 (baReadU64LE slots (tgt <<< 4).toNat) != 0 then
+        let bits := setU32 bits tgt
+        markLeadersU slots permissive n (i + 1) nb (if i + 1 < n then setU32 bits (i + 1) else bits)
+      else
+        match markExact n.toNat slots permissive i.toNat ⟨nb, bits⟩ with
+        | .error e => .error e
+        | .ok ⟨nb, bits⟩ => markLeadersU slots permissive n (i + 1) nb bits
+  else .ok ⟨nb, bits⟩
+termination_by n.toNat - i.toNat
+decreasing_by all_goals exact next_lt h
+
+private theorem markLeadersU_eq (slots : ByteArray) (perm : Bool) (n : UInt32) (hn : n.toNat < 2 ^ 27) (hsz : slots.size = 16 * n.toNat) :
+    ∀ rem i nb bits, n.toNat - i.toNat = rem →
+      markLeadersU slots perm n i nb bits = verifyRawMarkLeadersLoopExact n.toNat slots perm rem i.toNat ⟨nb, bits⟩
+  | 0, i, nb, bits, hrem => by
+    rw [markLeadersU, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega)]; rfl
+  | rem + 1, i, nb, bits, hrem => by
+    have hlt : i < n := UInt32.lt_iff_toNat_lt.mpr (by omega)
+    have hpc : (i <<< 4).toNat = 16 * i.toNat := u32_shl4_toNat (by omega)
+    have hi1 : (i + 1).toNat = i.toNat + 1 := u32_add_toNat (by show i.toNat + 1 < 2 ^ 32; omega)
+    have hfit : 16 * i.toNat + 16 ≤ slots.size := by omega
+    have ih := fun nb bits => markLeadersU_eq slots perm n hn hsz rem (i + 1) nb bits (by omega)
+    simp only [hi1] at ih
+    have hnext : ∀ b : ByteArray, (⟨nb, if i + 1 < n then setU32 b (i + 1) else b⟩ : BitSet) =
+        if i.toNat + 1 < n.toNat then (⟨nb, b⟩ : BitSet).set (i.toNat + 1) else ⟨nb, b⟩ := fun b => by
+      have : (i + 1 < n) = (i.toNat + 1 < n.toNat) := by rw [UInt32.lt_iff_toNat_lt, hi1]
+      simp only [this]
+      split
+      · rw [setU32_eq, hi1]
+      · rfl
+    have hrd : ∀ k, k + 8 ≤ slots.size → readU64LE slots k = baReadU64LE slots k := fun k hk => by
+      rw [readU64LE_eq_fast]; exact ite_eq_left hk
+    have hword : baReadU32LE slots (16 * i.toNat + 8) = IrOpView.word0 (baReadU64LE slots (16 * i.toNat + 8)) := by
+      unfold baReadU64LE
+      rw [ite_eq_left (by omega : 16 * i.toNat + 8 + 8 ≤ slots.size)]
+      exact (IrOpView.word0_packHi _ _).symm
+    rw [markLeadersU, dite_eq_left hlt]
+    unfold verifyRawMarkLeadersLoopExact markExact
+    dsimp only
+    rw [hpc, hword]
+    have hj := jumpU32_eq (pc := i) (by omega) (Int16.ofUInt16 (IrOpView.half2 (baReadU64LE slots (16 * i.toNat))))
+    have hc : ∀ bs, verifyRawMarkLeadersStepExact n.toNat slots perm i.toNat bs = markControl n.toNat slots perm i.toNat bs := fun bs => by rw [markControl_eq]
+    -- a target in order
+    have hbranch : ∀ tgt : UInt32, (decide (tgt < n) && IrOpView.byte0 (baReadU64LE slots (tgt <<< 4).toNat) != 0) = true →
+        rawCheckTgtExact n.toNat slots i.toNat tgt.toNat = .ok () := fun tgt ht => by
+      simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq] at ht
+      have h1 := UInt32.lt_iff_toNat_lt.mp ht.1
+      have h2 := ht.2
+      rw [u32_shl4_toNat (by omega)] at h2
+      unfold rawCheckTgtExact rawSlotEmptyExact
+      dsimp only
+      rw [ite_eq_right (by omega), ite_eq_left (by omega : 16 * tgt.toNat + 16 ≤ slots.size), hrd _ (by omega), beq_eq_false_iff_ne.mpr h2]; rfl
+    generalize hlo : baReadU64LE slots (16 * i.toNat) = lo at hj ⊢
+    split
+    · rename_i ht
+      have hg : goesOn slots i.toNat = true := by
+        unfold goesOn
+        rw [ite_eq_left hfit, hrd _ (by omega), hlo]
+        revert ht
+        generalize IrOpView.byte0 lo = t
+        exact u8_all (P := fun t => t - 10 ≥ 9 → (decide (t < 10) || decide (18 < t)) = true) (by decide +kernel) t
+      rw [markStep_plain n.toNat slots perm i.toNat ⟨nb, bits⟩ hg]
+      exact ih nb bits
+    · rename_i ht
+      split
+      · rename_i h16
+        have hs : verifyRawMarkLeadersStepExact n.toNat slots perm i.toNat ⟨nb, bits⟩ = .ok ⟨nb, if i + 1 < n then setU32 bits (i + 1) else bits⟩ := by
+          rw [hc]; unfold markControl
+          dsimp only
+          rw [ite_eq_left hfit, hrd _ (by omega), hlo, hnext]
+          revert ht h16
+          generalize IrOpView.byte0 lo = t
+          intro ht h16
+          have := u8_all (P := fun t => ¬ t - 10 ≥ 9 → t ≥ 16 → t = 16 ∨ t = 17 ∨ t = 18) (by decide +kernel) t ht h16
+          rcases this with rfl | rfl | rfl <;> rfl
+        rw [hs]
+        exact ih nb _
+      · rename_i h16
+        generalize htgt : (if (IrOpView.byte0 lo == 15) = true then IrOpView.word0 (baReadU64LE slots (16 * i.toNat + 8)) else
+          jumpU32 i (Int16.ofUInt16 (IrOpView.half2 lo))) = tgt
+        split
+        · rename_i hok
+          have hb := hbranch tgt hok
+          have hltn : ¬ tgt.toNat ≥ n.toNat := by
+            have := UInt32.lt_iff_toNat_lt.mp (of_decide_eq_true (Bool.and_eq_true_iff.mp hok).1); omega
+          have hs : verifyRawMarkLeadersStepExact n.toNat slots perm i.toNat ⟨nb, bits⟩ =
+              .ok ⟨nb, if i + 1 < n then setU32 (setU32 bits tgt) (i + 1) else setU32 bits tgt⟩ := by
+            rw [hc]; unfold markControl
+            dsimp only
+            rw [ite_eq_left hfit, hrd _ (by omega), hrd _ (by omega), hlo, hnext, setU32_eq]
+            clear hok
+            revert ht h16 htgt
+            generalize IrOpView.byte0 lo = t
+            intro ht h16 htgt
+            have := u8_all (P := fun t => ¬ t - 10 ≥ 9 → ¬ t ≥ 16 → t = 10 ∨ t = 11 ∨ t = 12 ∨ t = 13 ∨ t = 14 ∨ t = 15) (by decide +kernel) t ht h16
+            rcases this with rfl | rfl | rfl | rfl | rfl | rfl
+            iterate 5
+              · have e : jumpU32 i (Int16.ofUInt16 (IrOpView.half2 lo)) = tgt := htgt
+                rw [e] at hj
+                rw [← hj, hb]; rfl
+            · have e : IrOpView.word0 (baReadU64LE slots (16 * i.toNat + 8)) = tgt := htgt
+              rw [e, decide_eq_false hltn, Bool.and_false, ite_eq_right Bool.false_ne_true, hb]; rfl
+          rw [hs]
+          exact ih nb _
+        · cases verifyRawMarkLeadersStepExact n.toNat slots perm i.toNat ⟨nb, bits⟩ with
+          | error => rfl
+          | ok b => cases b; exact ih _ _
+
+private def markLeadersTop (numSlots : Nat) (slots : ByteArray) (permissive : Bool) (rem i : Nat) (bs : BitSet) : Except VerifyError BitSet :=
+  if numSlots < 2 ^ 27 ∧ slots.size = 16 * numSlots ∧ i + rem = numSlots then
+    match bs with | ⟨nb, bits⟩ => markLeadersU slots permissive numSlots.toUInt32 i.toUInt32 nb bits
+  else markLeadersFast numSlots slots permissive rem i bs
+
+@[csimp] theorem markLeaders_eq_fast : @verifyRawMarkLeadersLoopExact = @markLeadersTop := by
+  funext n slots perm rem i bs
+  unfold markLeadersTop
+  split
+  · rename_i h
+    obtain ⟨h1, h2, h3⟩ := h
+    have e1 := toUInt32_toNat h1
+    have e2 : i.toUInt32.toNat = i := toUInt32_toNat (by omega)
+    have := markLeadersU_eq slots perm n.toUInt32 (by omega) (by omega) rem i.toUInt32 bs.numBits bs.bytes (by omega)
+    rw [e1, e2] at this
+    exact this.symm
+  · rw [markLeaders_eq_plain]
+
+end Unboxed
 
 #trjitt_verify_axioms markLeaders_eq_fast
 
@@ -830,6 +975,48 @@ private theorem wordClass_zero (ver : Version) : wordClass ver 0 = 0 := rfl
                     cases u
                     exact ih (n - (pc + insn.slots)) (by have := insn.slots_pos; omega) _ _ rfl
     · simp only [h, ↓reduceDIte, ↓reduceIte]
+
+/-- Slot words `lo` and `hi` are what the decoder writes for the instruction at `pc`. It says no where the decoder itself has to be asked. -/
+def wordsAgree (ver : Version) (text : ByteArray) (n pc : Nat) (lo hi : UInt64) : Bool :=
+  if pc * 8 + 8 ≤ text.size then
+    let w := wordAt text pc
+    let k := wordClass ver w.toUInt32.toUInt8
+    if k != 0 then wordOk k.toUInt8 n pc (wDst w) (wSrc w) (wOff w) (wImm w) && lo == wordLo k (wDst w) (wSrc w) (wOff w) && hi == wordHi k (wImm w)
+    else if w.toUInt32.toUInt8 == 0x18 then
+      wideOk ver text pc w (wordAt text (pc + 1)) && lo == IrOpView.packLo 6 0 (wDst w) 0 0 0 &&
+        hi == ((wImm w).toUInt64 ||| ((wImm (wordAt text (pc + 1))).toUInt64 <<< 32))
+    else
+      let near := wSrc w == 1
+      callOk ver text n pc w && lo == IrOpView.packLo (if near then 15 else 16) 0 0 0 0 0 &&
+        hi == IrOpView.packHi (if near then (callTo pc w).toNat.toUInt32 else wImm w) 0
+  else false
+
+theorem wordsAgree_sound {ver : Version} {text : ByteArray} {n pc : Nat} {lo hi : UInt64} (h : wordsAgree ver text n pc lo hi = true) (perm : Bool) :
+    ∃ i, decodeAtWithMode ver text pc perm = .ok i ∧ IrOpView.decodeSlot lo hi = IrOpView.ofInsn i := by
+  have done : ∀ {i : Insn} {a b : UInt64}, (IrOpView.ofInsn i).encodeSlot = (a, b) → lo = a → hi = b → IrOpView.decodeSlot lo hi = IrOpView.ofInsn i :=
+    fun {i a b} he h1 h2 => by
+      have := IrOpView.decodeSlot_encodeSlot (IrOpView.ofInsn i) (IrOpView.ofInsn_wf i)
+      rw [he] at this
+      rw [h1, h2]; exact this
+  unfold wordsAgree at h
+  split at h
+  · rename_i hz
+    dsimp only at h
+    split at h
+    · rename_i hk
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      obtain ⟨i, h1, -, -, -, h5⟩ := word_ok ver text n pc perm _ _ _ _ _ (read_words hz) (by simpa using hk) h.1.1
+      exact ⟨i, h1, done h5 h.1.2 h.2⟩
+    · split at h
+      · simp only [Bool.and_eq_true, beq_iff_eq] at h
+        obtain ⟨i, h1, -, -, -, h5⟩ := wide_ok ver text n pc perm hz h.1.1
+        exact ⟨i, h1, done h5 h.1.2 h.2⟩
+      · simp only [Bool.and_eq_true] at h
+        obtain ⟨i, h1, -, -, -, h5⟩ := call_ok ver text n pc perm hz h.1.1
+        exact ⟨i, h1, done h5 (beq_iff_eq.mp h.1.2) (beq_iff_eq.mp h.2)⟩
+  · cases h
+
+#trjitt_verify_axioms wordsAgree_sound
 
 /-- One v3 instruction: a relative call back to slot zero. -/
 def backCall : ByteArray := ⟨#[0x85, 0x10, 0, 0, 255, 255, 255, 255]⟩
@@ -1416,6 +1603,12 @@ private def slotTag (p : PackedIrProg) (pc : Nat) := IrOpView.byte0 (p.getSlotRa
   let base := 16 * pc
   if base + 16 ≤ p.slots.size then IrOpView.byte0 (readU64LE p.slots base) else 0
 
+private theorem readU64LE_tag (p : PackedIrProg) {pc : Nat} (h : 16 * pc + 16 ≤ p.slots.size) :
+    slotTagFast p pc = IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (16 * pc)) := by
+  unfold slotTagFast
+  dsimp only
+  rw [ite_eq_left h, readU64LE_eq_fast]; unfold readU64LEFast; rw [ite_eq_left (by omega)]
+
 @[csimp] private theorem slotTag_eq : slotTag = slotTagFast := by
   funext p pc
   unfold slotTag slotTagFast PackedIrProg.getSlotRaw
@@ -1482,6 +1675,72 @@ def buildCallFlagsCfg (p : PackedIrProg) : CfgSummary :=
   { numBlocks := 0, blockStart := #[], blockEnd := #[], pcToBlock := ByteArray.empty, rpoOrder := #[], predCount := ByteArray.empty,
     singlePred := ByteArray.empty, liveIn := ByteArray.empty, liveOut := ByteArray.empty,
     hasInternalCalls := hInt, hasSyscalls := hSys, hasCallReg := hCReg }
+
+/-- `callFlagsLoop` over the bare slab. Three tags of thirty say something. -/
+private def callFlagsU (slots : ByteArray) (n pc : UInt32) (hInt hSys hCReg : Bool) : Bool × Bool × Bool :=
+  if h : pc < n then
+    if hInt && hSys && hCReg then (hInt, hSys, hCReg) else
+    let tag := IrOpView.byte0 (FastByteSlab.baReadU64LE slots (pc <<< 4).toNat)
+    if tag - 15 ≥ 3 then callFlagsU slots n (pc + 1) hInt hSys hCReg
+    else if tag == 15 then callFlagsU slots n (pc + 1) true hSys hCReg
+    else if tag == 16 then callFlagsU slots n (pc + 1) hInt true hCReg
+    else callFlagsU slots n (pc + 1) true hSys true
+  else (hInt, hSys, hCReg)
+termination_by n.toNat - pc.toNat
+decreasing_by all_goals exact SlabCursor.next_lt h
+
+private theorem callFlagsU_eq (p : PackedIrProg) (n : UInt32) (hn : n.toNat < 2 ^ 27) (hsz : p.slots.size = 16 * n.toNat) :
+    ∀ rem pc a b c, n.toNat - pc.toNat = rem → callFlagsU p.slots n pc a b c = callFlagsLoop p rem pc.toNat a b c
+  | 0, pc, a, b, c, hrem => by
+    rw [callFlagsU, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega)]; rfl
+  | rem + 1, pc, a, b, c, hrem => by
+    have hlt : pc < n := UInt32.lt_iff_toNat_lt.mpr (by omega)
+    have hpc1 : (pc + 1).toNat = pc.toNat + 1 := SlabCursor.u32_add_toNat (by show pc.toNat + 1 < 2 ^ 32; omega)
+    have ih := fun a b c => callFlagsU_eq p n hn hsz rem (pc + 1) a b c (by omega)
+    simp only [hpc1] at ih
+    have ht : slotTag p pc.toNat = IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (pc <<< 4).toNat) := by
+      rw [slotTag_eq, SlabCursor.u32_shl4_toNat (by omega), readU64LE_tag p (by omega)]
+    rw [callFlagsU, dite_eq_left hlt]
+    unfold callFlagsLoop
+    rw [ht]
+    generalize IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (pc <<< 4).toNat) = t
+    dsimp only
+    split
+    · rfl
+    · split
+      · rename_i h3
+        obtain ⟨h1, h2, h3⟩ := SlabCursor.u8_all (P := fun t => t - 15 ≥ 3 → (t == 15) = false ∧ (t == 16) = false ∧ (t == 17) = false)
+          (by decide +kernel) t h3
+        simp only [h1, h2, h3, Bool.or_false]
+        exact ih _ _ _
+      · rename_i h3
+        have := SlabCursor.u8_all (P := fun t => ¬ t - 15 ≥ 3 → t = 15 ∨ t = 16 ∨ t = 17) (by decide +kernel) t h3
+        rcases this with rfl | rfl | rfl
+        · simpa using ih true b c
+        · simpa using ih a true c
+        · simpa using ih true b true
+
+private def buildCallFlagsCfgFast (p : PackedIrProg) : CfgSummary :=
+  let (hInt, hSys, hCReg) :=
+    if p.numSlots < 2 ^ 27 ∧ p.slots.size = 16 * p.numSlots then callFlagsU p.slots p.numSlots.toUInt32 0 false false false
+    else callFlagsLoop p p.numSlots 0 false false false
+  { numBlocks := 0, blockStart := #[], blockEnd := #[], pcToBlock := ByteArray.empty, rpoOrder := #[], predCount := ByteArray.empty,
+    singlePred := ByteArray.empty, liveIn := ByteArray.empty, liveOut := ByteArray.empty,
+    hasInternalCalls := hInt, hasSyscalls := hSys, hasCallReg := hCReg }
+
+@[csimp] private theorem buildCallFlagsCfg_eq_fast : @buildCallFlagsCfg = @buildCallFlagsCfgFast := by
+  funext p
+  have h : (if p.numSlots < 2 ^ 27 ∧ p.slots.size = 16 * p.numSlots then callFlagsU p.slots p.numSlots.toUInt32 0 false false false
+      else callFlagsLoop p p.numSlots 0 false false false) = callFlagsLoop p p.numSlots 0 false false false := by
+    split
+    · rename_i hg
+      have e := SlabCursor.toUInt32_toNat hg.1
+      exact callFlagsU_eq p _ (by omega) (by omega) p.numSlots 0 _ _ _ (by rw [e]; rfl)
+    · rfl
+  unfold buildCallFlagsCfg buildCallFlagsCfgFast
+  rw [h]
+
+#trjitt_verify_axioms buildCallFlagsCfg_eq_fast
 
 private theorem flags_true (p : PackedIrProg) : ∀ rem pc starts ends,
     (partitionBlocksAndFlagsLoop p rem pc starts ends true true true).2.2 = (true, true, true)

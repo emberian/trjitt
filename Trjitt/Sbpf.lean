@@ -669,6 +669,24 @@ structure VerifiedProgram where
 def jumpTargetPc (pc : Nat) (off : Int16) : Nat :=
   ((pc : Int) + 1 + off.toInt).toNat
 
+/-- `jumpTargetPc` without a signed number: every pass asks it for every branch. -/
+@[inline] def jumpTargetPcFast (pc : Nat) (off : Int16) : Nat :=
+  if off.toUInt16 < 0x8000 then pc + 1 + off.toUInt16.toNat else pc + 1 - (0 - off.toUInt16).toNat
+
+@[csimp] theorem jumpTargetPc_eq_fast : @jumpTargetPc = @jumpTargetPcFast := by
+  funext pc off
+  have h : off.toInt = if 2 * off.toUInt16.toNat < 2 ^ 16 then (off.toUInt16.toNat : Int) else (off.toUInt16.toNat : Int) - (2 ^ 16 : Nat) :=
+    BitVec.toInt_eq_toNat_cond off.toBitVec
+  have hb := off.toUInt16.toNat_lt
+  have hs : (0 - off.toUInt16).toNat = (2 ^ 16 - off.toUInt16.toNat) % 2 ^ 16 := by
+    rw [UInt16.toNat_sub]; rfl
+  unfold jumpTargetPc jumpTargetPcFast
+  rw [h, hs]
+  split <;> rename_i hu
+  · have hu : off.toUInt16.toNat < 0x8000 := by omega
+    rw [ite_eq_left (UInt16.lt_iff_toNat_lt.mpr hu)]; omega
+  · rw [ite_eq_right (fun h => by have h : off.toUInt16.toNat < 0x8000 := UInt16.lt_iff_toNat_lt.mp h; omega)]; omega
+
 theorem Insn.slots_pos (i : Insn) : 1 ≤ i.slots := by
   cases i <;> simp [Insn.slots]
 

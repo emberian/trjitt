@@ -1,0 +1,12 @@
+Work of the compiler on one program, 28 December 2026.
+Program: raydium_cpmm, 84,997 slots, 522 function entries. x86-64, Quick, one thread, the exported compile call with registries.
+Counted with Callgrind on an x86-64 Linux server, two compiles in one process, the second one quoted. Order of the runs: old, new, new, old.
+The four images are byte-identical.
+
+library    first compile    second compile    small allocations
+6a87896      287,761,111       287,753,749              235,021
+d286c73      282,248,488       282,293,102              225,287
+642c77a      281,254,607       281,273,950              225,287
+
+Per slot at 642c77a: 281,273,950 / 84,997 = 3,309.
+The count before f304c3b, 7,321 per slot on the same program and the same call, is in the message of that commit.

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.X64CodeBuf
+import Trjitt.Backend.X64Packed
 import Trjitt.FastByteSlab
 import Trjitt.NativeExec
 
@@ -338,6 +339,57 @@ theorem pushFixup_eq (s : Slab) (big : Bool) (pos tgt : UInt32) (kind : UInt8) :
   simp only [pushFixup, transfer_eq, append_eq]
   rfl
 
+/-- The low `k` bytes of a word, taken off one at a time as the fallback of `trjitt_ba_push_packed` does. -/
+def lowBytes : Nat → UInt64 → List UInt8
+  | 0, _ => []
+  | k + 1, w => w.toUInt8 :: lowBytes k (w >>> 8)
+
+/-- The fast path stores all eight bytes of the word, for which it asks room, and lets only `n` of them count. -/
+def pushPacked (s : Slab) (big : Bool) (w : UInt64) (n : UInt8) : Result s :=
+  if h : n.toNat ≤ 8 ∧ s.rc = 1 ∧ 8 ≤ s.cap - s.bytes.size then
+    ⟨bulk s.bytes ((transfer big (bytes64 w)).take n.toNat), .inPlace, fun _ => h.2.1⟩
+  else ⟨pushes s.bytes (lowBytes n.toNat w), .pushFallback, by simp⟩
+
+/-- All eight bytes that the fast path stores are inside the array's block. -/
+theorem pushPacked_safe (s : Slab) (big : Bool) (w : UInt64) (n : UInt8) (h : (pushPacked s big w n).path = .inPlace) :
+    s.bytes.size + 8 ≤ s.cap ∧ s.base + s.bytes.size + 8 ≤ sizeMax := by
+  unfold pushPacked at h
+  split at h
+  · have := s.fits
+    have := s.extent
+    omega
+  · contradiction
+
+theorem lowBytes_take (w : UInt64) : ∀ k, k ≤ 8 → (bytes64 w).take k = lowBytes k w := by
+  have shift (a b : Nat) (ha : a < 64) (hb : b < 64) (hab : a + b < 64) :
+      (w >>> a.toUInt64) >>> b.toUInt64 = w >>> (a + b).toUInt64 := by
+    apply UInt64.toNat_inj.mp
+    simp only [UInt64.toNat_shiftRight, Nat.toUInt64, UInt64.toNat_ofNat']
+    rw [Nat.mod_eq_of_lt (by omega : a < 2 ^ 64), Nat.mod_eq_of_lt (by omega : b < 2 ^ 64), Nat.mod_eq_of_lt (by omega : a + b < 2 ^ 64),
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb, Nat.mod_eq_of_lt hab, Nat.shiftRight_add]
+  have s2 : w >>> 8 >>> 8 = w >>> 16 := shift 8 8 (by decide) (by decide) (by decide)
+  have s3 : w >>> 16 >>> 8 = w >>> 24 := shift 16 8 (by decide) (by decide) (by decide)
+  have s4 : w >>> 24 >>> 8 = w >>> 32 := shift 24 8 (by decide) (by decide) (by decide)
+  have s5 : w >>> 32 >>> 8 = w >>> 40 := shift 32 8 (by decide) (by decide) (by decide)
+  have s6 : w >>> 40 >>> 8 = w >>> 48 := shift 40 8 (by decide) (by decide) (by decide)
+  have s7 : w >>> 48 >>> 8 = w >>> 56 := shift 48 8 (by decide) (by decide) (by decide)
+  intro k hk
+  obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 := by omega
+  all_goals simp [bytes64, lowBytes, s2, s3, s4, s5, s6, s7]
+
+theorem pushes_lowBytes (k : Nat) (w : UInt64) (b : ByteArray) : pushes b (lowBytes k w) = packedLoop k w b := by
+  induction k generalizing w b with
+  | zero => rfl
+  | succ k ih => exact ih (w >>> 8) (b.push w.toUInt8)
+
+theorem pushPacked_eq (s : Slab) (big : Bool) (w : UInt64) (n : UInt8) :
+    (pushPacked s big w n).bytes = Backend.X64CodeBuf.pushPacked s.bytes w n := by
+  unfold pushPacked Backend.X64CodeBuf.pushPacked
+  split
+  · rename_i h
+    rw [transfer_eq, lowBytes_take w _ h.1, bulk_eq, pushes_lowBytes]
+  · exact pushes_lowBytes _ _ _
+
 /-- A boxed length is saturated before clipping. A boxed offset is
     always outside the slab, regardless of the address of the mpz. -/
 def fillCount (s : Slab) (p q off len : Nat) : Nat :=
@@ -477,6 +529,8 @@ theorem nativeZero_eq : zeroPayload NativeExec.RawExecBuf.byteSize =
 #trjitt_verify_axioms push32_eq
 #trjitt_verify_axioms push64_eq
 #trjitt_verify_axioms pushFixup_eq
+#trjitt_verify_axioms pushPacked_safe
+#trjitt_verify_axioms pushPacked_eq
 #trjitt_verify_axioms fill_safe
 #trjitt_verify_axioms fill_eq
 #trjitt_verify_axioms zeroPayload_eq

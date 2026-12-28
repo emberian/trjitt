@@ -1,0 +1,16 @@
+{
+  "metadata": {
+    "upload_type": "publication",
+    "publication_type": "preprint",
+    "creators": [
+      { "name": "Arlynx, Ember", "orcid": "0009-0002-3750-9516" }
+    ],
+    "access_right": "open",
+    "license": "cc-by-4.0",
+    "language": "eng",
+    "related_identifiers": [
+      { "identifier": "https://github.com/emberian/trjitt", "relation": "isSupplementedBy", "resource_type": "software" },
+      { "identifier": "https://github.com/emberian/emberdancer", "relation": "isSupplementedBy", "resource_type": "software" }
+    ]
+  }
+}

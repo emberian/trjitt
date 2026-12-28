@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.X64MemCall
+import Trjitt.Backend.SlotWord
 
 /-!
 # Direct-call recognition and guarded x86-64 code for compiler-builtins multiply
@@ -218,15 +219,26 @@ def multi3Cert (v : Version) (text : ByteArray) (f : Nat) : Option Shape :=
 def atEntry (ir : Trjitt.Ir.PackedIrProg) (f : Nat) : Option Shape :=
   multi3Cert ir.version ir.rawText f
 
+/-- The callees of the calls from slot `pc` of the text on that could be the routine. Before version 3 the word of a call says where it goes, and most
+    callees do not begin as the routine does. -/
+def callees (v : Version) (text : ByteArray) (n : UInt32) : Nat → UInt32 → List Nat → List Nat
+  | 0, _, found => found
+  | k + 1, pc, found =>
+    let q := SlotWord.nextCall text n n.toNat pc
+    if q < n then
+      let w : UInt64 := FastByteSlab.baReadU64LE text (SlotWord.off 3 q)
+      let to : UInt32 := (w >>> 32).toUInt32 + q + 1
+      let first : UInt8 := (FastByteSlab.baReadU64LE text (SlotWord.off 3 to)).toUInt8
+      if !v.staticSyscalls && first != (if v.moveMemClasses then 0x9f else 0x7b) then callees v text n k (q + 1) found
+      else match raw v text q.toNat with
+        | some (.callImm f) => callees v text n k (q + 1) (if !found.contains f && (guess v text f).isSome then f :: found else found)
+        | _ => callees v text n k (q + 1) found
+    else found
+
 /-- Look through raw call words. The verifier requires opcode zero on LDDW
     continuations. Candidates are hints, including when called with unverified input. -/
-def candidates (v : Version) (text : ByteArray) : List Nat := Id.run do
-  let mut found : Std.HashSet Nat := {}
-  for pc in [:text.size / 8] do
-    if text.get! (pc * 8) == 0x85 then
-      if let some (.callImm f) := raw v text pc then
-        if (guess v text f).isSome then found := found.insert f
-  return found.toList
+def candidates (v : Version) (text : ByteArray) : List Nat :=
+  callees v text (text.size / 8).toUInt32 (text.size / 8) 0 []
 
 def discover (ir : Trjitt.Ir.PackedIrProg) : List (Nat × Shape) :=
   (candidates ir.version ir.rawText).filterMap fun f => (atEntry ir f).map (f, ·)

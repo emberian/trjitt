@@ -54,9 +54,23 @@ def in_proof(code: str, at: int) -> bool:
 HOT_C_NO_CLOSURE_LOOPS = [
     "emitX64SliceBody_go",
     "emitPackedLoop",
-    "X64Xmm_walkSlotsFast",
+    "X64Xmm_Flat_skip",
+    "X64Xmm_Flat_slots",
+    "X64Xmm_Flat_event",
+    "X64Xmm_Flat_backward",
     "solveLVarWorklist",
+    "Arm64Emit_walkRaw",
+    "Arm64Emit_measureSlotsRaw",
 ]
+
+# Loops over every slot or every block of the program, in front of the emitter. A loop with several tables packs them once, where it ends.
+FLAT_LOOPS = re.compile(
+    r"_(?:X64Xmm_Flat_(?:skip|slots|event|findW|findC|dropW|dropC|dropOp|basesFrom|head1|head2|slices)"
+    r"|SlotWord_nextCall|Reach_(?:hush|markGo)|FrameSaves_(?:checkDown|paint|gather|join)|Partition_(?:linkU|flattenU|singles)"
+    r"|Meter_Table_scanU|Meter_Plan_(?:looksFirst|light|scatter|digits|places|radix|ascending)|Meter_Plan_Forest_(?:join|climb|connect|release))"
+    r"(?:___redArg)?$")
+
+TABLE_CODE = re.compile(r"_(?:X64Xmm_Flat|SlotWord|Reach|FrameSaves|Partition|Meter)_")
 
 HOT_C_SLAB_EMITTERS = [
     "Trjitt/Tactics/FrameSpec.c",
@@ -132,14 +146,30 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
     if name.endswith(("_X64Emit_emitOrdinaryBlock", "_X64Emit_emitX64Slice")):
         if "_emitX64SliceBody(" in body or "_emitPackedSlice(" not in body:
             fail("slice emission bypasses the packed slot loop")
-    if name.endswith(("_X64Emit_emitPackedLoop", "_X64Xmm_walkSlotsFast")):
+    if name.endswith("_X64Emit_emitPackedLoop"):
         if re.search(r"lean_alloc_ctor\([1-9]\d*, 0, ", body):
             fail("slot loop constructs decoded operation views")
-        emit = name.endswith("_emitPackedLoop")
-        if body.count("lean_alloc_ctor(0, 2, 0)") > (3 if emit else 2):
+        if body.count("lean_alloc_ctor(0, 2, 0)") > 3:
             fail("slot loop boxes intermediate state")
-        if body.count("_uncommonOp(" if emit else "_activeSlot(") != 1:
+        if body.count("_uncommonOp(") != 1:
             fail("expected a single general decoder fallback")
+    # The passes in front of the emitter: tables of words, and nothing on the heap for a slot or a block.
+    if re.search(FLAT_LOOPS, name):
+        for op in ("lean_alloc_ctor(", "lean_alloc_closure(", "lean_apply_", "lean_box_uint32(", "lean_box_uint64(", "lean_array_push(", "_List_"):
+            if op in body:
+                fail(f"flat pre-pass loop has {op}")
+    # A table that is still held when it is written is copied, once for every turn of the loop.
+    if re.search(TABLE_CODE, name):
+        written = set(re.findall(r"(?:trjitt_ba_write_u\d+_le|lean_byte_array_f?set)\((v_\w+),", body))
+        for v in re.findall(r"lean_inc(?:_ref)?(?:_n)?\((v_\w+)", body):
+            # A field taken out of an object that is then let go is no second reference.
+            if v in written and not re.search(rf"\b{v} = lean_ctor_get\(", body):
+                fail(f"table {v} is written while another reference to it is held")
+    if name.endswith("_X64Xmm_Flat_event") and "_X64Xmm_Flat_rare(" not in body:
+        fail("vector pre-pass lost the general decoder of its rare operations")
+    if "_X64Xmm_plan" in name and "Fast" in name:
+        if re.search(r"_List_(?:foldl|filter|reverse)", body):
+            fail("vector plan walks a list")
     if name.endswith("_X64Emit_emitX64Slice"):
         if "_clobberScan(" not in body or "_sliceClobbersWinRegs(" in body:
             fail("window spill scan bypasses the packed clobber test")
@@ -155,36 +185,22 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
     if name.endswith("_X64Xmm_returnsToFast") and ("lean_alloc_ctor(" in body or
                                                   "_Sbpf_decodeAtWithMode(" in body):
         fail("fallthrough filter allocates a decoded call")
-    if name.endswith("_X64Xmm_walkSlice") and "_X64Xmm_Live_head(" in body:
-        fail("XMM scan allocates an intermediate head result")
-    if name.endswith("_Meter_checkedOwned"):
-        if body.count("_Meter_index(") != 1 or "_Meter_makeAt(" not in body or "_Meter_check(" in body:
-            fail("meter planner and checker must share one PC index")
-    if name.endswith("_Meter_makeAt") and ("_Meter_index(" in body or "_Forest_propose(" not in body):
+    if re.search(r"_Meter_checkedOwned(?:___|$)", name) and "_lam_" not in name:
+        if body.count("_Table_starts(") != 1 or "_Meter_index(" in body or "_Meter_check(" in body:
+            fail("meter planner and checker must share one table of the blocks")
+    if name.endswith("_Meter_propose") and ("_Meter_index(" in body or "_Forest_propose(" not in body):
         fail("meter planning rebuilds the index or bypasses the compact forest")
-    if name.endswith("_Meter_Plan_flags") and body.count("lean_mk_array(") != 2:
-        fail("meter header and call flags must have separate backing arrays")
-    if name.endswith(("_Forest_join", "_Forest_climb", "_Forest_connect", "_Forest_releaseInOrder")):
+    if name.endswith("_Meter_Plan_scratch") and body.count("trjitt_zero_byte_array(") != 3:
+        fail("meter scratch allocator must create three independent tables")
+    if name.endswith("_FrameSaves_scratch") and body.count("trjitt_zero_byte_array(") != 4:
+        fail("frame scratch allocator must create four independent tables")
+    if name.endswith(("_Forest_join", "_Forest_climb", "_Forest_connect", "_Forest_release")):
         if any(op in body for op in ("lean_alloc_ctor(", "lean_alloc_closure(", "lean_box_uint64(",
                                      "lean_array_set(", "_Plan_top(", "_Plan_off(")):
             fail("meter forest boxes a node or traverses separate parent and offset arrays")
         if name.endswith("_Forest_join") and ("trjitt_ba_write_u64_le(" not in body or
                                                re.search(r"lean_inc(?:_ref)?\(v_nodes_\d+_\)", body)):
             fail("meter merge must update a single owned node slab")
-    if name.endswith(("_X64Emit_Meter_make", "_X64Emit_Meter_makeAt")):
-        # Mutable suffixes contain the header/calls/free flags and counters.
-        # A single shared seed can occur both within and across these calls.
-        owners = {}
-        for phase, count in (("flow", 3), ("functions", 2), ("walk", 4), ("release", 4)):
-            for args in worker_args(body, "Meter_Plan_" + phase):
-                for arg in args[-count:]:
-                    if arg in owners:
-                        fail(f"meter scratch {arg} reused by {owners[arg]} and {phase}")
-                    owners[arg] = phase
-    if name.endswith("_Meter_Plan_scratch3___redArg") and body.count("lean_mk_array(") != 3:
-        fail("meter scratch allocator must create three independent arrays")
-    if name.endswith("_Meter_checkedOwned") and "_Array_mapMUnsafe_map" in body:
-        fail("in-place header map retains the input for checking")
     if rel.name in ("X64Emit.c", "X64PlanDefs.c") and "_Meter_checked(" in body:
         fail("meter call bypasses the owned header scan")
 
@@ -202,11 +218,10 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 ln = c_src.count("\n", 0, m.start()) + 1
                 errors.append(f"C-IR {rel}:{ln}: `lean_byte_array_copy_slice(..., 1)` (`exact := true` causes quadratic realloc)")
 
-        # The proof-side checked function still uses map. It must have a
-        # compiled replacement and both production call sites must use it.
-        if rel.name == "X64Meter.c" and "_Meter_checkedOwned(" not in c_src:
-            if "Meter_checked_spec" in c_src and "_Array_mapMUnsafe_map" in c_src:
-                errors.append(f"C-IR {rel}: in-place meter map still shares headers with the checker")
+        # The cold dictionary is two flat tables. Node-based maps box every
+        # key looked up and allocate a node for every key entered.
+        if rel == pathlib.Path("Trjitt/Backend/ColdOp.c") and "DHashMap" in c_src:
+            errors.append(f"C-IR {rel}: the cold dictionary uses a node-based hash map")
 
         if rel == pathlib.Path("Trjitt/Backend/X64Emit.c"):
             if not re.search(r"_putCells___at_\w+_X64Emit_layoutWithMeter_\w+\(", c_src):
@@ -215,7 +230,8 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
         # 2. Hot inner loops must not allocate heap closures
         for fname, body in extract_c_functions(c_src):
             if rel.stem in {"FusedPipeline", "DeadStoreAndCopyDce", "DomWindowHoist",
-                             "X64Meter", "X64Emit", "X64Xmm", "X64PlanDefs", "CAbiExports"}:
+                             "X64Meter", "X64Emit", "X64Xmm", "X64XmmFast", "FrameSaves", "Reach", "Partition", "SlotWord",
+                             "X64PlanDefs", "CAbiExports"}:
                 audit_optimizer(rel, fname, body, errors)
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
                 if "lean_alloc_closure(" in body:
@@ -235,6 +251,17 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                         continue
                     if re.search(r"Arm64Emit_(?:IdxRange_forInLoop\w*|chainReplay|emit\w+)\(", span):
                         errors.append(f"C-IR {rel}:{fname}: {slab} retained across emission for a delayed size read")
+
+            # A search of the cold dictionary allocates nothing and never divides.
+            if re.search(r"_ColdPool_(?:findWord|findPair|place|enter|rehash|rawMidWord)$", fname):
+                for call in ("lean_alloc_", "lean_box_uint64(", "lean_nat_mod(", "lean_uint64_mod("):
+                    if call in body:
+                        errors.append(f"C-IR {rel}:{fname}: unexpected {call} in the cold dictionary")
+            if re.search(r"_addMidEntriesBy(?:Fast)?_go", fname) and not fname.endswith("_boxed"):
+                if "DHashMap" in body or "lean_uint64_mod(" in body:
+                    errors.append(f"C-IR {rel}:{fname}: map node or division for each indirect-call target")
+                if re.search(r"___at_.*_spec__\d+$", fname) and "_rawMidWord(" not in body:
+                    errors.append(f"C-IR {rel}:{fname}: decodes every new instruction through `Insn`")
 
             # Audit the concrete workers. Generic walkers and match splitters
             # still exist for other callers and legitimately apply functions.

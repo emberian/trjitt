@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.X64FundedDiv64Walk
+import Trjitt.Backend.SlotWord
 import Trjitt.Backend.X64FundedMulti3Core
 
 /-!
@@ -411,18 +412,20 @@ def hint (b : ByteArray) (f : Nat) : Option Bool :=
     else none
   else none
 
-/-- The callees of direct calls that `hint` picks, from `n` slots of the text at byte `o` on. -/
-def scan (ir : PackedIrProg) : Nat → Nat → List (Nat × Bool) → List (Nat × Bool)
+/-- The callees of direct calls that `hint` picks, from slot `pc` of the text on. -/
+def scan (ir : PackedIrProg) (n : UInt32) : Nat → UInt32 → List (Nat × Bool) → List (Nat × Bool)
   | 0, _, found => found
-  | n + 1, o, found =>
-    if ir.rawText.get! o != 0x85 then scan ir n (o + 8) found else
-    match ir.getSlot (o / 8) with
-    | .callImm f => match hint ir.rawText f.toNat with
-      | some r => scan ir n (o + 8) (if found.any (·.1 == f.toNat) then found else (f.toNat, r) :: found)
-      | none => scan ir n (o + 8) found
-    | _ => scan ir n (o + 8) found
+  | k + 1, pc, found =>
+    let q := SlotWord.nextCall ir.rawText n n.toNat pc
+    if q < n then
+      if IrOpView.byte0 (SlotWord.lo ir q) != 15 then scan ir n k (q + 1) found else
+      let f := (IrOpView.word0 (FastByteSlab.baReadU64LE ir.slots (16 * q.toNat + 8))).toNat
+      match hint ir.rawText f with
+      | some r => scan ir n k (q + 1) (if found.any (·.1 == f) then found else (f, r) :: found)
+      | none => scan ir n k (q + 1) found
+    else found
 
-def candidates (ir : PackedIrProg) : List (Nat × Bool) := scan ir (ir.rawText.size / 8) 0 []
+def candidates (ir : PackedIrProg) : List (Nat × Bool) := scan ir (ir.rawText.size / 8).toUInt32 (ir.rawText.size / 8) 0 []
 
 def targets (ir : PackedIrProg) : List (Nat × Plan) :=
   (candidates ir).filterMap fun x => (select ir x.1 x.2).map (x.1, ·)
@@ -507,6 +510,17 @@ def splitPart (q : Plan) (bias disp : Int32) : List Byte :=
   let big := mov64rr rax (nReg q.byReg) ++ (shift64imm .shr rax 1 ++
     (alu64rr .cmp rax (dReg q.byReg) ++ (guardJcc .b (divPart q bias disp ++ small).length ++ (divPart q bias disp ++ small))))
   alu64rr .cmp (nReg q.byReg) (dReg q.byReg) ++ (guardJcc .b (big.length - small.length) ++ big)
+
+private def splitShared (q : Plan) (bias disp : Int32) : List Byte :=
+  let small := smallPart q bias disp
+  let both := divPart q bias disp ++ small
+  let big := mov64rr rax (nReg q.byReg) ++ (shift64imm .shr rax 1 ++
+    (alu64rr .cmp rax (dReg q.byReg) ++ (guardJcc .b both.length ++ both)))
+  alu64rr .cmp (nReg q.byReg) (dReg q.byReg) ++ (guardJcc .b (big.length - small.length) ++ big)
+
+@[csimp] theorem splitPart_eq_shared : @splitPart = @splitShared := rfl
+
+#trjitt_verify_axioms splitPart_eq_shared
 
 def stubBytes (q : Plan) (bias disp : Int32) : List Byte :=
   let zero (r : X64Reg) (cc : X64Cond) := guarded (alu64ri32 .cmp r 0) cc

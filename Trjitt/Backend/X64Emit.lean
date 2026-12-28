@@ -5,7 +5,7 @@ import Trjitt.Backend.X64FundedWideCore
 import Trjitt.Backend.X64FundedMulti3Core
 import Trjitt.Backend.X64MemCall
 import Trjitt.Backend.WindowEdges
-import Trjitt.Backend.X64Xmm
+import Trjitt.Backend.X64XmmFast
 import Trjitt.Backend.HostSim
 import Trjitt.AxiomGate
 import Trjitt.Sbpf

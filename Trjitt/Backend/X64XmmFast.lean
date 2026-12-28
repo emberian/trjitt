@@ -5,11 +5,11 @@ import Trjitt.Backend.X64CodeBuf
 # The vector plan over one byte slab
 
 `X64Xmm.plan` says what to keep in terms of lists: at most six window pointers, at most three frame slots, and the marks of the whole program. This
-module runs the same two passes over a single owned byte array and proves that they give the same plan (`plan_eq_fast`).
+module walks the input once and resolves the recorded reads on a single owned byte array. It proves equality of the entire plan (`plan_eq_fast`).
 
 * The registers name the entries. A register is taken in turn, so the list from the newest entry on is the ring of registers behind the next one, less
   those that are not in use (`Rep.wins`, `ringW_next`), and one mask says which these are. A slot where nothing happens is a test of two masks (`idle`).
-* The marks follow the state in the same array, three double words each. Behind a slice or at a label where nothing is kept, nothing can be needed, and
+* Only reads take three words. A mark without a read takes one, with a run length so an unused stretch can be skipped in one step. Behind a slice or at a label where nothing is kept, nothing can be needed, and
   there is no mark (`Good.idle`).
 * Backward, a mask of the registers needed takes the place of the list of certificates: a register names its certificate (`Ok.inj`).
 
@@ -23,7 +23,7 @@ open Trjitt.Ir Trjitt.Sbpf Trjitt.FastByteSlab Trjitt.Backend.X64BlockRun
 
 /-! ## 1. The slab
 
-One byte array holds the state of the forward pass in its first 36 words and the marks behind them, three double words each. -/
+One byte array holds the state of the forward pass in its first 36 words followed by the marks, one or three double words each. -/
 
 @[inline] def rd (b : ByteArray) (k : Nat) : UInt32 := baReadU32LE b (4 * k)
 @[inline] def wr (b : ByteArray) (k : Nat) (v : UInt32) : ByteArray := baWriteU32LE b (4 * k) v
@@ -216,13 +216,80 @@ def findC (b : ByteArray) (off : Int32) (m i : UInt32) : Nat → UInt8 → UInt8
   | 0, _ => 0
   | k + 1, r => if has m r && rd b (cAt r) == off.toUInt32 && i - rd b (cAt r + 1) ≤ 32 then r else findC b off m i k (prevC r)
 
+/-! The two register banks have fixed sizes. At their actual bounds the
+    folds below expose constant slab offsets and bits, with no loop counter. -/
+
+@[inline] def three {α : Type} (f : UInt8 → α → α) (r : UInt8) (a : α) : α :=
+  f (r + 1 + 1) (f (r + 1) (f r a))
+
+@[inline] def six {α : Type} (f : UInt8 → α → α) (r : UInt8) (a : α) : α :=
+  three f (r + 1 + 1 + 1) (three f r a)
+
+@[inline] def baseBits (b : ByteArray) (m : UInt32) (n : Nat) (r : UInt8) (a : UInt16) : UInt16 :=
+  if n == 6 then six (fun s v => if has m s then v ||| baseBit b s else v) r a
+  else basesFrom b m n r a
+
+@[csimp] theorem basesFrom_eq : basesFrom = baseBits := by
+  funext b m n r a
+  unfold baseBits
+  split
+  · rename_i h; rw [beq_iff_eq.mp h]; rfl
+  · rfl
+
+@[inline] def dropBases (b : ByteArray) (d : UInt16) (n : Nat) (r : UInt8) (m : UInt32) : UInt32 :=
+  if n == 6 then six (fun s v => if has v s && d &&& baseBit b s != 0 then v ^^^ bit s else v) r m
+  else dropW b d n r m
+
+@[csimp] theorem dropW_eq : dropW = dropBases := by
+  funext b d n r m
+  unfold dropBases
+  split
+  · rename_i h; rw [beq_iff_eq.mp h]; rfl
+  · rfl
+
+@[inline] def dropOverlaps (b : ByteArray) (off bytes : Int32) (n : Nat) (r : UInt8) (m : UInt32) : UInt32 :=
+  if n == 3 then three (fun s v =>
+    let o := Int32.ofUInt32 (rd b (cAt s))
+    if has v s && !(off + bytes ≤ o || o + 8 ≤ off) then v ^^^ bit s else v) r m
+  else dropC b off bytes n r m
+
+@[csimp] theorem dropC_fixed : dropC = dropOverlaps := by
+  funext b off bytes n r m
+  unfold dropOverlaps
+  split
+  · rename_i h; rw [beq_iff_eq.mp h]; rfl
+  · rfl
+
+#trjitt_verify_axioms basesFrom_eq
+#trjitt_verify_axioms dropW_eq
+#trjitt_verify_axioms dropC_fixed
+
 @[inline] def setAll (b : ByteArray) (m : UInt32) : ByteArray :=
   let s := basesFrom b m 6 7 0
   wr (wr b 30 m) 31 s.toUInt32
 
-/-- A mark: what it is, the registers it reads and those it may write, the offsets, the slot. -/
+/-- A label, replay, store, or check with no reads is inert when nothing is
+    needed. Only a register pair (the save targets), or one store register,
+    need be recorded beside the kind and PC. -/
+@[inline] def short (k x y : UInt8) : Bool :=
+  k == 0 || k == 2 || k == 3 || (k == 1 && x == 0 && y == 0)
+
+/-- Last word of a mark. A nonzero run counts consecutive one-word marks,
+    including this one. Restart after 255, so a long run takes several skips. -/
+@[inline] def footer (k a c run : UInt8) (pc : UInt32) : UInt64 :=
+  IrOpView.packLo k a c run pc.toUInt16 (pc >>> 16).toUInt16
+
+@[inline] def footerPc (t : UInt64) : UInt32 :=
+  (IrOpView.half2 t).toUInt32 + ((IrOpView.half3 t).toUInt32 <<< 16)
+
+@[inline] def extend (z : UInt8) : UInt8 := if z == 255 then 1 else z + 1
+
 @[inline] def mark (b : ByteArray) (kind x0 x1 s0 s1 : UInt8) (d0 d1 pc : UInt32) : ByteArray :=
-  push (push (push b (IrOpView.packLo kind x0 x1 s0 s1.toUInt16 0)) (IrOpView.packHi d0 d1)) pc.toUInt64
+  if short kind x0 x1 then
+    let z := IrOpView.byte3 (rq b (b.size / 8 - 1))
+    push b (footer kind (if kind == 3 then x0 else s0) s1 (extend z) pc)
+  else
+    push (push (push b (IrOpView.packLo kind x0 x1 s0 s1.toUInt16 0)) (IrOpView.packHi d0 d1)) (footer 0 0 0 0 pc)
 
 /-- The pointer of guard `g` goes to the next register, beside the windows among `m`. -/
 @[inline] def keep (b : ByteArray) (g : WindowGuardPlan) (m : UInt32) : ByteArray :=
@@ -237,10 +304,17 @@ def findC (b : ByteArray) (off : Int32) (m i : UInt32) : Nat → UInt8 → UInt8
 /-- The offset of guard `g` in the window of register `r`. -/
 @[inline] def deltaOf (b : ByteArray) (g : WindowGuardPlan) (r : UInt8) : UInt32 := g.minOff.toUInt32 - rd b (wAt r)
 
+/-- The base mask rules out the entire ring on a miss. A register without a
+    mask bit still takes the general path, even in an ill-formed guard. -/
+@[inline] def lookupW (b : ByteArray) (g : WindowGuardPlan) (m now : UInt32) : UInt8 :=
+  let d := IrOpView.regBit g.baseReg
+  if d != 0 && (rd b 31).toUInt16 &&& d == 0 then 0
+  else findW b g m now 6 (prevW (cur b))
+
 def head1 (b : ByteArray) (g : WindowGuardPlan) (pc : UInt32) (single one fits : Bool) : ByteArray :=
   let m := rd b 30
   let now := rd b 34
-  let x := findW b g m now 6 (prevW (cur b))
+  let x := lookupW b g m now
   if x != 0 then
     let d := deltaOf b g x
     mark (wr (if single then wr b 30 (m &&& 0x1fff) else b) 34 (now + 1)) 1 x 0 0 0 d 0 pc
@@ -256,10 +330,10 @@ def head2 (b : ByteArray) (g h : WindowGuardPlan) (pc : UInt32) : ByteArray :=
   let m := rd b 30
   let now := rd b 34
   let c := cur b
-  let x := findW b g m now 6 (prevW c)
+  let x := lookupW b g m now
   if x != 0 then
     let d := deltaOf b g x
-    let y := findW b h m now 6 (prevW c)
+    let y := lookupW b h m now
     if y != 0 then
       let e := deltaOf b h y
       mark (wr b 34 (now + 1)) 1 x y 0 0 d e pc
@@ -268,7 +342,7 @@ def head2 (b : ByteArray) (g h : WindowGuardPlan) (pc : UInt32) : ByteArray :=
       let s1 := saveOf b h 1
       mark (wr (keep b h m) 34 (now + 1)) 1 x 0 s0 s1 d 0 pc
   else
-    let y := findW b h (clr m c) now 6 (prevW c)
+    let y := lookupW b h (clr m c) now
     let s0 := saveOf b g 0
     let s1 := saveOf b g 1
     if y != 0 then
@@ -318,25 +392,6 @@ theorem add_stride {stop pc : UInt32} (hs : stop.toNat ≤ 2 ^ 31) (h : pc < sto
   have := stride_pos lo
   rw [UInt32.toNat_add, Nat.mod_eq_of_lt (by omega)]
 
-/-- The next slot from `pc` on where something happens. -/
-def skip (slots : ByteArray) (m bases stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) (pc : UInt32) : UInt32 :=
-  if _h : pc < stop then
-    let lo := loU slots pc
-    if idle lo m bases then skip slots m bases stop hs (pc + stride lo) else pc
-  else pc
-termination_by stop.toNat - pc.toNat
-decreasing_by
-  have h1 := UInt32.lt_iff_toNat_lt.mp _h
-  have h2 := stride_pos lo
-  have h3 := add_stride hs _h lo
-  exact Nat.sub_lt_sub_left h1 (by change pc.toNat < (pc + stride lo).toNat; omega)
-
-theorem skip_ge (slots : ByteArray) (m bases stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) (pc : UInt32) : pc.toNat ≤ (skip slots m bases stop hs pc).toNat := by
-  fun_induction skip slots m bases stop hs pc with
-  | case1 pc h lo hi ih => rw [add_stride hs h] at ih; omega
-  | case2 => exact Nat.le_refl _
-  | case3 => exact Nat.le_refl _
-
 @[inline] def clear (b : ByteArray) : ByteArray := wr (wr b 30 0) 31 0
 
 /-- The windows with a base in `d` end. -/
@@ -351,6 +406,11 @@ theorem skip_ge (slots : ByteArray) (m bases stop : UInt32) (hs : stop.toNat ≤
   wr b 30 (dropOp b op 3 13 (rd b 30))
 
 @[inline] def widthOf (w : UInt8) : Int32 := match w with | 0 => 1 | 1 => 2 | 2 => 4 | _ => 8
+
+/-- Tag 28 spans two slots. The fused bit test leaves the destination
+    alone. For a real write below r10, only a window can be lost. -/
+@[inline] def fusedMask (lo : UInt64) : UInt16 :=
+  if fusedWritesDst (aluOpOfU8 (IrOpView.byte1 lo)) then IrOpView.regBit (IrOpView.half3 lo).toUInt8 else 0
 
 /-- Over the slot `pc` with first word `lo`, in slice `i`. -/
 def event (ir : PackedIrProg) (lo : UInt64) (pc i : UInt32) (b : ByteArray) : ByteArray :=
@@ -375,21 +435,30 @@ def event (ir : PackedIrProg) (lo : UInt64) (pc i : UInt32) (b : ByteArray) : By
     else b
   else if tag < 32 && (0x020000fe >>> tag.toUInt32) &&& 1 != 0 && IrOpView.byte2 lo < 10 then endW b (IrOpView.regBit (IrOpView.byte2 lo))
   else if tag < 32 && (0x01178701 >>> tag.toUInt32) &&& 1 != 0 then clear b
+  else if tag == 28 && (IrOpView.half3 lo).toUInt8 < 10 then endW b (fusedMask lo)
   else rare ir pc b
 
-def slots (ir : PackedIrProg) (stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) (i pc : UInt32) (b : ByteArray) : ByteArray :=
-  let q := skip ir.slots (rd b 30) (rd b 31) stop hs pc
-  if _h : q < stop then
-    let lo := loU ir.slots q
-    slots ir stop hs i (q + stride lo) (event ir lo q i b)
+/-- Carry the two hot masks across ordinary slots. One low-word load gives
+    both the event and the stride, even at a slot that changes the state. -/
+def scan (ir : PackedIrProg) (stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) (i pc m bases : UInt32) (b : ByteArray) : ByteArray :=
+  if _h : pc < stop then
+    let lo := loU ir.slots pc
+    let next := pc + stride lo
+    if idle lo m bases then scan ir stop hs i next m bases b
+    else
+      let b := event ir lo pc i b
+      scan ir stop hs i next (rd b 30) (rd b 31) b
   else b
 termination_by stop.toNat - pc.toNat
 decreasing_by
-  have h1 := UInt32.lt_iff_toNat_lt.mp _h
-  have h2 := stride_pos lo
-  have h3 : pc.toNat ≤ q.toNat := skip_ge ir.slots (rd b 30) (rd b 31) stop hs pc
-  have h4 := add_stride hs _h lo
-  exact Nat.sub_lt_sub_left (by omega) (by change pc.toNat < (q + stride lo).toNat; omega)
+  all_goals
+    have h1 := UInt32.lt_iff_toNat_lt.mp _h
+    have h2 := stride_pos lo
+    have h3 := add_stride hs _h lo
+    exact Nat.sub_lt_sub_left h1 (by change pc.toNat < (pc + stride lo).toNat; omega)
+
+@[inline] def slots (ir : PackedIrProg) (stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) (i pc : UInt32) (b : ByteArray) : ByteArray :=
+  scan ir stop hs i pc (rd b 30) (rd b 31) b
 
 /-! ### Slices and blocks. The empty slab says that something was out of range. -/
 
@@ -406,7 +475,9 @@ def head (ir : PackedIrProg) (blk : MachBlock) (sl : MachSlice) (b : ByteArray) 
   | .guarded1 g =>
     if fitsG g then
       let s := sl.startPc.toNat
-      head1 b g sl.startPc (singletonHead ir s sl.endPc.toNat) (s + 1 == sl.endPc.toNat) (singletonHeadFits ir blk sl g)
+      let copies := decide (rd b 30 ≥ 0x2000)
+      let one := s + 1 == sl.endPc.toNat
+      head1 b g sl.startPc (copies && singletonHead ir s sl.endPc.toNat) one ((one || copies) && singletonHeadFits ir blk sl g)
     else .empty
   | .guarded2 g h => if fitsG g && fitsG h && g.winSlot != h.winSlot then head2 b g h sl.startPc else .empty
 
@@ -487,18 +558,29 @@ def without (x : UInt8) : List Frame → List Frame
     let p := p.modify pc fun h => { h with frame := x }
     if has m x then go m fs p else go (m ||| bit x) (⟨(IrOpView.word0 d).toUInt16.toInt16, x⟩ :: fs) p
 
-/-- Over the first `n` marks. -/
+@[inline] def expand (k a c : UInt8) : UInt64 :=
+  IrOpView.packLo k (if k == 3 then a else 0) 0 a c.toUInt16 0
+
+/-- Resolve the reads in the first `n` words. Jump over a run of producers
+    and boundaries at once unless a consumer still needs a register. -/
 def backward (b : ByteArray) : Nat → UInt32 → List Frame → Plan → Plan
   | 0, _, _, p => p
   | n + 1, m, fs, p =>
-    let q := 18 + 3 * n
-    step (rq b q) (rq b (q + 1)) (rq b (q + 2)) m fs p (backward b n)
+    let t := rq b (18 + n)
+    let z := IrOpView.byte3 t
+    if z == 0 then
+      step (rq b (18 + (n - 2))) (rq b (18 + (n - 1))) (footerPc t).toUInt64 m fs p (backward b (n - 2))
+    else if m == 0 then backward b (n - (z.toNat - 1)) m fs p
+    else
+      step (expand (IrOpView.byte0 t) (IrOpView.byte1 t) (IrOpView.byte2 t)) 0 (footerPc t).toUInt64 m fs p (backward b n)
+termination_by n _ _ _ => n
+decreasing_by all_goals omega
 
 def start (n numSlots : Nat) : ByteArray :=
   let rec go : Nat → ByteArray → ByteArray
     | 0, b => b
     | k + 1, b => go k (push b 0)
-  let b := go 18 (ByteArray.emptyWithCapacity (144 + 24 * (2 * n + numSlots / 16)))
+  let b := go 18 (ByteArray.emptyWithCapacity (144 + 8 * (2 * n + numSlots / 16)))
   wr (wr b 32 7) 33 13
 
 
@@ -1170,17 +1252,26 @@ theorem step_go {α : Type} (w d pc : UInt64) (m : UInt32) (fs : List Frame) (p 
   repeat' split
   all_goals first | rfl | contradiction
 
-theorem backward_congr {b b' : ByteArray} : ∀ {n : Nat}, (∀ q, 18 ≤ q → q < 18 + 3 * n → rq b' q = rq b q) → ∀ m fs p, backward b' n m fs p = backward b n m fs p
-  | 0, _, _, _, _ => rfl
+theorem backward_congr {b b' : ByteArray} : ∀ {n : Nat}, (∀ q, 18 ≤ q → q < 18 + n → rq b' q = rq b q) → ∀ m fs p, backward b' n m fs p = backward b n m fs p
+  | 0, _, _, _, _ => by rw [backward, backward]
   | n + 1, h, m, fs, p => by
-    unfold backward
+    conv => lhs; rw [backward]
+    conv => rhs; rw [backward]
     dsimp only
-    rw [step_go, step_go (go := backward b n), h _ (by omega) (by omega), h _ (by omega) (by omega), h _ (by omega) (by omega)]
-    exact backward_congr (fun q h1 h2 => h q h1 (by omega)) _ _ _
+    rw [h _ (by omega) (by omega)]
+    split
+    · rw [step_go, step_go (go := backward b (n - 2)), h _ (by omega) (by omega), h _ (by omega) (by omega)]
+      exact backward_congr (fun q h1 h2 => h q h1 (by omega)) _ _ _
+    split
+    · exact backward_congr (fun q h1 h2 => h q h1 (by omega)) _ _ _
+    · rw [step_go, step_go (go := backward b n)]
+      exact backward_congr (fun q h1 h2 => h q h1 (by omega)) _ _ _
+termination_by n _ _ _ _ => n
+decreasing_by all_goals omega
 
-/-- **The `n` marks of the slab are `ms`**, for whatever is needed behind the state `L`. -/
+/-- **The `n` words of the slab represent `ms`**, for whatever is needed behind the state `L`. -/
 def Good (b : ByteArray) (n : Nat) (L : Live) (ms : List Mark) : Prop :=
-  b.size = 144 + 24 * n ∧ ∀ cs m fs p, (∀ c ∈ cs, c ∈ L.avail) → Need cs m fs → backward b n m fs p = (ms.foldl back (cs, p)).2
+  b.size = 144 + 8 * n ∧ ∀ cs m fs p, (∀ c ∈ cs, c ∈ L.avail) → Need cs m fs → backward b n m fs p = (ms.foldl back (cs, p)).2
 
 /-- The marks are not touched. -/
 def Same (b b' : ByteArray) : Prop := b'.size = b.size ∧ ∀ q, 18 ≤ q → rq b' q = rq b q
@@ -1203,37 +1294,105 @@ theorem Good.same {b b' : ByteArray} {n : Nat} {L L' : Live} {ms : List Mark} (h
 def StepOk (M : Mark) (w d pc : UInt64) (L L' : Live) : Prop := ∀ cs m fs p, (∀ c ∈ cs, c ∈ L'.avail) → Need cs m fs →
   ∃ cs', (∀ c ∈ cs', c ∈ L.avail) ∧ let r := step w d pc m fs p (fun a b c => (a, b, c)); Need cs' r.1 r.2.1 ∧ back (cs, p) M = (cs', r.2.2)
 
-theorem mark_size (b : ByteArray) (k x0 x1 s0 s1 : UInt8) (d0 d1 pc : UInt32) : (mark b k x0 x1 s0 s1 d0 d1 pc).size = b.size + 24 := by
-  unfold mark; simp only [push_size]
+theorem footer_pc (k a c z : UInt8) (pc : UInt32) : footerPc (footer k a c z pc) = pc := by
+  unfold footerPc footer
+  rw [IrOpView.half2_packLo, IrOpView.half3_packLo]
+  apply UInt32.toNat_inj.mp
+  simp only [UInt32.toNat_add, UInt16.toNat_toUInt32, UInt32.toNat_toUInt16, UInt32.toNat_shiftLeft,
+    UInt32.toNat_shiftRight, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, show (16 : UInt32).toNat % 32 = 16 from rfl]
+  have := pc.toNat_lt
+  omega
+
+theorem extend_spec (z : UInt8) :
+    (extend z == 0) = false ∧ ((extend z).toNat - 1 = z.toNat ∨ (extend z).toNat - 1 = 0) :=
+  u8_all (p := fun z => (extend z == 0) = false ∧ ((extend z).toNat - 1 = z.toNat ∨ (extend z).toNat - 1 = 0))
+    256 (by decide) (by decide +kernel) z z.toNat_lt
+
+/-- With no demand, the last word gives a suffix that can be skipped.
+    This also holds at the beginning, regardless of the last state word. -/
+theorem jump (b : ByteArray) (n : Nat) (fs : List Frame) (p : Plan) :
+    backward b (n - (IrOpView.byte3 (rq b (18 + n - 1))).toNat) 0 fs p = backward b n 0 fs p := by
+  cases n with
+  | zero => rw [Nat.zero_sub]
+  | succ n =>
+    rw [show 18 + (n + 1) - 1 = 18 + n by omega]
+    generalize hz : IrOpView.byte3 (rq b (18 + n)) = z
+    by_cases h : z = 0
+    · rw [h]; rfl
+    have hpos : 0 < z.toNat := Nat.pos_of_ne_zero (fun he => h (UInt8.toNat_inj.mp he))
+    conv => rhs; rw [backward]
+    dsimp only
+    rw [hz, ite_eq_right (by simpa using h), ite_eq_left (beq_self_eq_true _),
+      show n + 1 - z.toNat = n - (z.toNat - 1) by omega]
+
+theorem short_step {α : Type} {k x y : UInt8} (h : short k x y = true) (a c : UInt8) (d : UInt64) (pc : UInt32)
+    (m : UInt32) (fs : List Frame) (p : Plan) (go : UInt32 → List Frame → Plan → α) :
+    step (IrOpView.packLo k x y a c.toUInt16 0) d pc.toUInt64 m fs p go =
+      if m == 0 then go m fs p else step (expand k (if k == 3 then x else a) c) 0 pc.toUInt64 m fs p go := by
+  simp only [short, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+  rcases h with ((rfl | rfl) | rfl) | ⟨⟨rfl, rfl⟩, rfl⟩ <;>
+    by_cases hm : m = 0 <;> simp [step, expand, useAt, hm]
+
+theorem mark_size (b : ByteArray) (k x0 x1 s0 s1 : UInt8) (d0 d1 pc : UInt32) :
+    (mark b k x0 x1 s0 s1 d0 d1 pc).size = b.size + 8 * (if short k x0 x1 then 1 else 3) := by
+  unfold mark
+  split <;> simp only [push_size] <;> omega
 
 theorem mark_rd {b : ByteArray} (hs : 144 ≤ b.size) (k x0 x1 s0 s1 : UInt8) (d0 d1 pc : UInt32) {j : Nat} (hj : j < 36) :
     rd (mark b k x0 x1 s0 s1 d0 d1 pc) j = rd b j := by
   unfold mark
-  rw [rd_push (by simp only [push_size]; omega), rd_push (by simp only [push_size]; omega), rd_push (by omega)]
+  split
+  · exact rd_push (by omega) _
+  · rw [rd_push (by simp only [push_size]; omega), rd_push (by simp only [push_size]; omega), rd_push (by omega)]
+
+theorem backward_mark {b : ByteArray} {n : Nat} (hz : b.size = 144 + 8 * n)
+    (k x y a c : UInt8) (d0 d1 pc : UInt32) (m : UInt32) (fs : List Frame) (p : Plan) :
+    backward (mark b k x y a c d0 d1 pc) (n + if short k x y then 1 else 3) m fs p =
+      step (IrOpView.packLo k x y a c.toUInt16 0) (IrOpView.packHi d0 d1) pc.toUInt64 m fs p (backward b n) := by
+  unfold mark
+  split
+  · rename_i hs
+    let z := IrOpView.byte3 (rq b (18 + n - 1))
+    let t := footer k (if k == 3 then x else a) c (extend z) pc
+    rw [show b.size / 8 - 1 = 18 + n - 1 by omega, short_step hs, backward]
+    dsimp only
+    rw [rq_push_self (show b.size = 8 * (18 + n) by omega), footer_pc]
+    simp only [footer, IrOpView.byte3_packLo, IrOpView.byte0_packLo, IrOpView.byte1_packLo,
+      IrOpView.byte2_packLo, (extend_spec _).1, Bool.false_eq_true, ↓reduceIte]
+    have old : ∀ q, 18 ≤ q → q < 18 + n → rq (push b t) q = rq b q := fun _ _ _ => rq_push (by omega) _
+    split
+    · rename_i hm
+      rw [beq_iff_eq] at hm
+      subst m
+      change backward (push b t) (n - ((extend z).toNat - 1)) 0 fs p = _
+      rw [backward_congr (b := b) (n := n - ((extend z).toNat - 1)) (fun q h1 h2 => old q h1 (by omega))]
+      rcases (extend_spec z).2 with he | he
+      · rw [he]; exact jump b n fs p
+      · rw [he, Nat.sub_zero]
+    · rw [step_go, step_go (go := backward b n)]
+      exact backward_congr old _ _ _
+  · have old : ∀ q, 18 ≤ q → q < 18 + n →
+        rq (push (push (push b (IrOpView.packLo k x y a c.toUInt16 0)) (IrOpView.packHi d0 d1)) (footer 0 0 0 0 pc)) q = rq b q := by
+      intro q _ _
+      rw [rq_push (by simp only [push_size]; omega), rq_push (by simp only [push_size]; omega), rq_push (by omega)]
+    rw [backward]
+    dsimp only
+    rw [rq_push_self (by simp only [push_size]; omega), footer_pc]
+    simp only [footer, IrOpView.byte3_packLo, beq_self_eq_true, ↓reduceIte]
+    rw [show n + 2 - 2 = n by omega, show n + 2 - 1 = n + 1 by omega,
+      rq_push (by simp only [push_size]; omega), rq_push (by simp only [push_size]; omega), rq_push_self (by omega),
+      rq_push (by simp only [push_size]; omega), rq_push_self (by simp only [push_size]; omega),
+      step_go, step_go (go := backward b n)]
+    exact backward_congr old _ _ _
 
 theorem Good.mark {b b' : ByteArray} {n : Nat} {L L' : Live} {ms : List Mark} (h : Good b n L ms) (hs : Same b b') {M : Mark} {k x0 x1 s0 s1 : UInt8} {d0 d1 pc : UInt32}
-    (H : StepOk M (IrOpView.packLo k x0 x1 s0 s1.toUInt16 0) (IrOpView.packHi d0 d1) pc.toUInt64 L L') : Good (mark b' k x0 x1 s0 s1 d0 d1 pc) (n + 1) L' (M :: ms) := by
-  have hz : b'.size = 144 + 24 * n := by rw [hs.1, h.1]
+    (H : StepOk M (IrOpView.packLo k x0 x1 s0 s1.toUInt16 0) (IrOpView.packHi d0 d1) pc.toUInt64 L L') :
+    Good (mark b' k x0 x1 s0 s1 d0 d1 pc) (n + if short k x0 x1 then 1 else 3) L' (M :: ms) := by
+  have hz : b'.size = 144 + 8 * n := by rw [hs.1, h.1]
   refine ⟨by rw [mark_size]; omega, fun cs m fs p hc hn => ?_⟩
   obtain ⟨cs', h1, h2, h3⟩ := H cs m fs p hc hn
-  have old : ∀ q, 18 ≤ q → q < 18 + 3 * n → rq (Flat.mark b' k x0 x1 s0 s1 d0 d1 pc) q = rq b q := fun q h4 h5 => by
-    unfold Flat.mark
-    rw [rq_push (by simp only [push_size]; omega), rq_push (by simp only [push_size]; omega), rq_push (by omega), hs.2 q h4]
-  have q0 : rq (Flat.mark b' k x0 x1 s0 s1 d0 d1 pc) (18 + 3 * n) = IrOpView.packLo k x0 x1 s0 s1.toUInt16 0 := by
-    unfold Flat.mark
-    rw [rq_push (by simp only [push_size]; omega), rq_push (by simp only [push_size]; omega), rq_push_self (by omega)]
-  have q1 : rq (Flat.mark b' k x0 x1 s0 s1 d0 d1 pc) (18 + 3 * n + 1) = IrOpView.packHi d0 d1 := by
-    unfold Flat.mark
-    rw [rq_push (by simp only [push_size]; omega), rq_push_self (by simp only [push_size]; omega)]
-  have q2 : rq (Flat.mark b' k x0 x1 s0 s1 d0 d1 pc) (18 + 3 * n + 2) = pc.toUInt64 := by
-    unfold Flat.mark
-    rw [rq_push_self (by simp only [push_size]; omega)]
-  unfold backward
-  dsimp only
-  rw [step_go, q0, q1, q2, List.foldl_cons, h3]
-  dsimp only
-  rw [backward_congr old]
-  exact h.2 cs' _ _ _ h1 h2
+  rw [backward_mark hz, step_go, List.foldl_cons, h3]
+  exact (h.same (L' := L) hs fun _ h => h).2 cs' _ _ _ h1 h2
 
 theorem Rep.congr {b b' : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) (hs : 144 ≤ b'.size) (hb : ∀ k, k < 36 → rd b' k = rd b k) : Rep b' i L where
   size := hs
@@ -1595,6 +1754,25 @@ theorem tag_load {lo hi : UInt64} (h : IrOpView.byte0 lo ≠ 21) (w : MemWidth) 
   generalize IrOpView.byte0 lo = t at h
   split <;> intro e <;> first | exact h rfl | cases e
 
+theorem fused_over {lo hi : UInt64} {op : IrOpView} (hop : op = IrOpView.decodeSlot lo hi)
+    (ht : (IrOpView.byte0 lo == 28 && decide ((IrOpView.half3 lo).toUInt8 < 10)) = true) (L : Live) :
+    L.over op = { L with wins := L.wins.filter fun w => fusedMask lo &&& IrOpView.regBit w.g.baseReg == 0 } := by
+  rw [Bool.and_eq_true, beq_iff_eq] at ht
+  have hc : carries op = true := by rw [hop]; unfold IrOpView.decodeSlot; rw [ht.1]; rfl
+  have hm : op.defRegMask = fusedMask lo := by rw [hop]; unfold IrOpView.decodeSlot; rw [ht.1]; rfl
+  have hk : ∀ off, keptOp off op = true := fun off => by
+    unfold keptOp
+    rw [hm, hop]
+    unfold IrOpView.decodeSlot
+    rw [ht.1]
+    change (fusedMask lo &&& IrOpView.regBit 10 == 0 && true) = true
+    unfold fusedMask
+    split
+    · rw [(low_reg (of_decide_eq_true ht.2)).1]; rfl
+    · rfl
+  have e : (L.copies.filter fun c => keptOp c.off op) = L.copies := List.filter_eq_self.mpr fun c _ => hk c.off
+  rw [Rep.over_eq hc, hm, e]
+
 theorem event_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : Rep b i L) (G : Good b n L ms) {j : UInt32} (hj : j.toNat = i) {lo hi : UInt64} {pc : UInt32}
     (hop : ir.getSlot pc.toNat = IrOpView.decodeSlot lo hi) : Did (event ir lo pc j b) i (L.slot pc.toNat (ir.getSlot pc.toNat)) ms := by
   have need : ∀ {M : Mark}, (L.slot pc.toNat (ir.getSlot pc.toNat)).2 = some M → ∀ cs, (∀ c ∈ cs, c ∈ (L.slot pc.toNat (ir.getSlot pc.toNat)).1.avail) → ∀ c ∈ M.need cs, c ∈ L.avail :=
@@ -1719,7 +1897,7 @@ theorem event_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
         have hsl : L.slot pc.toNat (ir.getSlot pc.toNat) = (L.over (ir.getSlot pc.toNat), some (.load pc.toNat c.cert)) := by rw [slot_eq, sl, h2]
         rw [hsl]
         rw [hsl] at need
-        refine ⟨hr.mark .., n + 1, G.mark sm ?_⟩
+        refine ⟨hr.mark .., _, G.mark sm ?_⟩
         rw [h3, ← h4]
         exact stepOk_load hr.ok h1 (need rfl) _ _ _ _
       · rw [ite_eq_right (by rw [h2]; decide)]
@@ -1752,6 +1930,9 @@ theorem event_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
       simp only [Bool.or_eq_true, beq_iff_eq] at tc
       rcases tc with ((((((((t | t) | t) | t) | t) | t) | t) | t) | t) | t <;> rw [t] <;> rfl
     exact quiet (by rw [Rep.over_clear hc]; exact h.clear) (Same.refl b).clear (slotOver_none (fun s o e' => absurd e' (ns _ _ _)) nl)
+  split
+  · rename_i tf
+    exact quiet (by rw [fused_over hop tf]; exact h.endW _) ((Same.refl b).endW _) (slotOver_none (fun s o e' => absurd e' (ns _ _ _)) nl)
   · refine quiet (h.rare ir pc) ?_ (slotOver_none (fun s o e' => absurd e' (ns _ _ _)) nl)
     unfold rare
     dsimp only
@@ -1843,6 +2024,18 @@ theorem has_low_bit {a : UInt16} {d : UInt8} (h : d < 10) (h0 : has a.toUInt32 d
   · rw [← e, h0, Bool.and_false]
   · rw [decide_eq_false e, Bool.false_and]
 
+theorem Rep.no_copies {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) (hm : (rd b 30).toNat < 8192) : L.copies = [] := by
+  cases hc : L.copies with
+  | nil => rfl
+  | cons c cs =>
+    have hx := (h.ok.copies c (by rw [hc]; exact List.mem_cons_self)).1
+    have := (h.cop_iff hx).mpr ⟨c, by rw [hc]; exact List.mem_cons_self, rfl⟩
+    rw [has_eq _ (by omega)] at this
+    have h1 := Nat.ge_two_pow_of_testBit this
+    have h2 : 2 ^ 13 ≤ 2 ^ c.x.toNat := Nat.pow_le_pow_right (by decide) hx.1
+    change (rd b 30).toNat < 2 ^ 13 at hm
+    omega
+
 theorem idle_slot {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) {lo hi : UInt64} {pc : Nat} (hop : ir.getSlot pc = IrOpView.decodeSlot lo hi)
     (hi' : idle lo (rd b 30) (rd b 31) = true) : L.slot pc (ir.getSlot pc) = (L, none) := by
   rw [slot_eq]
@@ -1900,17 +2093,7 @@ theorem idle_slot {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) {lo hi : 
         · exact ht
       rw [Bool.and_eq_true] at ht
       have hm := UInt32.lt_iff_toNat_lt.mp (of_decide_eq_true ht.2)
-      have e2 : L.copies = [] := by
-        cases hc : L.copies with
-        | nil => rfl
-        | cons c cs =>
-          have hx := (h.ok.copies c (by rw [hc]; exact List.mem_cons_self)).1
-          have := (h.cop_iff hx).mpr ⟨c, by rw [hc]; exact List.mem_cons_self, rfl⟩
-          rw [has_eq _ (by omega)] at this
-          have h1 := Nat.ge_two_pow_of_testBit this
-          have h2 : 2 ^ 13 ≤ 2 ^ c.x.toNat := Nat.pow_le_pow_right (by decide) hx.1
-          change (rd b 30).toNat < 2 ^ 13 at hm
-          omega
+      have e2 := h.no_copies hm
       have e' : ir.getSlot pc = .fastFrameLoad (memWidthOfU8 (IrOpView.byte1 lo)) (IrOpView.byte2 lo) (Int16.ofUInt16 (IrOpView.half2 lo)) := by
         rw [hop]; unfold IrOpView.decodeSlot; rw [t21]; rfl
       rw [e']; exact empty_load e2 _ _ _
@@ -1927,58 +2110,39 @@ theorem idle_slot {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) {lo hi : 
     rw [over_all H.2.1 (fun w _ => by rw [H.1, UInt16.zero_and]) fun c _ => H.2.2.1 _]
     exact H.2.2.2 _
 
-theorem skip_spec (hz : ir.slots.size % 16 = 0) {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) (ms : List Mark) (stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) :
-    ∀ (n : Nat) (pc : UInt32), stop.toNat - pc.toNat ≤ n →
-      W ir stop.toNat pc.toNat L ms = W ir stop.toNat (skip ir.slots (rd b 30) (rd b 31) stop hs pc).toNat L ms := by
-  intro n
-  induction n with
-  | zero =>
-    intro pc hn
-    rw [skip, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega)]
-  | succ n ih =>
-    intro pc hn
-    rw [skip]
-    split
-    · rename_i hlt
-      have hlt' := UInt32.lt_iff_toNat_lt.mp hlt
-      dsimp only
-      split
-      · rename_i hid
-        obtain ⟨hi, hop⟩ := lo_slot hz pc
-        have := stride_pos (loU ir.slots pc)
-        have e := add_stride hs hlt (loU ir.slots pc)
-        rw [W_step hlt', idle_slot h hop hid, ← ih _ (by omega), e, stride_eq _ hi, ← hop]; rfl
-      · rfl
-    · rfl
-
 theorem slots_spec (hz : ir.slots.size % 16 = 0) (stop : UInt32) (hs : stop.toNat ≤ 2 ^ 31) {i : Nat} {j : UInt32} (hj : j.toNat = i) :
     ∀ (n : Nat) (pc : UInt32) (b : ByteArray) (L : Live) (ms : List Mark) (k : Nat), stop.toNat - pc.toNat ≤ n → Rep b i L → Good b k L ms →
       Rep (slots ir stop hs j pc b) i (W ir stop.toNat pc.toNat L ms).1 ∧ ∃ k, Good (slots ir stop hs j pc b) k (W ir stop.toNat pc.toNat L ms).1 (W ir stop.toNat pc.toNat L ms).2 := by
   intro n
+  unfold slots
   induction n with
   | zero =>
     intro pc b L ms k hn h G
-    have hge := skip_ge ir.slots (rd b 30) (rd b 31) stop hs pc
-    rw [slots, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega), W_done (by omega)]
+    rw [scan, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega), W_done (by omega)]
     exact ⟨h, k, G⟩
   | succ n ih =>
     intro pc b L ms k hn h G
-    have hge := skip_ge ir.slots (rd b 30) (rd b 31) stop hs pc
-    rw [skip_spec hz h ms stop hs _ pc (Nat.le_refl _), slots]
-    dsimp only
-    generalize skip ir.slots (rd b 30) (rd b 31) stop hs pc = q at hge ⊢
+    rw [scan]
     split
     · rename_i hlt
       have hlt' := UInt32.lt_iff_toNat_lt.mp hlt
-      obtain ⟨hi, hop⟩ := lo_slot hz q
-      have := stride_pos (loU ir.slots q)
-      have e := add_stride hs hlt (loU ir.slots q)
-      obtain ⟨h1, k', h2⟩ := event_spec h G hj hop
-      have := ih (q + stride (loU ir.slots q)) _ _ _ k' (by omega) h1 h2
-      rw [e, stride_eq _ hi, ← hop] at this
-      rw [W_step hlt']; exact this
-    · rename_i hge'
-      rw [W_done (Nat.not_lt.mp fun h => hge' (UInt32.lt_iff_toNat_lt.mpr h))]
+      obtain ⟨hi, hop⟩ := lo_slot hz pc
+      have := stride_pos (loU ir.slots pc)
+      have e := add_stride hs hlt (loU ir.slots pc)
+      dsimp only
+      rw [W_step hlt']
+      split
+      · rename_i hid
+        have H := ih (pc + stride (loU ir.slots pc)) _ _ _ k (by omega) h G
+        rw [e, stride_eq _ hi, ← hop] at H
+        rw [idle_slot h hop hid]
+        exact H
+      · obtain ⟨h1, k', h2⟩ := event_spec h G hj hop
+        have H := ih (pc + stride (loU ir.slots pc)) _ _ _ k' (by omega) h1 h2
+        rw [e, stride_eq _ hi, ← hop] at H
+        exact H
+    · rename_i hge
+      rw [W_done (Nat.not_lt.mp fun h => hge (UInt32.lt_iff_toNat_lt.mpr h))]
       exact ⟨h, k, G⟩
 
 /-! ## 9. The guards of a slice -/
@@ -2024,6 +2188,25 @@ theorem findW_spec {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) (g : Win
     have := h.ok.wins w hw
     rw [show w.x = 0 from e] at this; exact absurd this.1 (by decide)
   · exact .inr ⟨h1, by rw [h2]; rfl⟩
+
+theorem lookupW_spec {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) (g : WindowGuardPlan) {m : UInt32} {ws : List Window}
+    (hm : ws.map (·.x) = (ringW L.cursor).filter (has m)) (hs : ∀ w ∈ ws, w ∈ L.wins) :
+    let x := lookupW b g m (rd b 34)
+    (∃ w ∈ L.wins, L.find ws g = some w ∧ x = w.x ∧ x ≠ 0) ∨ (L.find ws g = none ∧ x = 0) := by
+  unfold lookupW
+  dsimp only
+  split
+  · rename_i hz
+    rw [Bool.and_eq_true, bne_iff_ne, h.bases.kept] at hz
+    refine .inr ⟨?_, rfl⟩
+    cases he : L.find ws g with
+    | none => rfl
+    | some w =>
+      obtain ⟨hw, hc⟩ := find_spec he
+      have := (winsKept_iff _ _).mp hz.2 w (hs w hw)
+      rw [(covers_spec hc).1, UInt16.and_self] at this
+      exact absurd this hz.1
+  · exact findW_spec h g hm hs
 
 /-- Part of the state, with the base registers counted again. -/
 theorem Rep.sub {b : ByteArray} {i : Nat} {L : Live} (h : Rep b i L) {m : UInt32} {kw : Window → Bool} {kc : Copy → Bool}
@@ -2270,7 +2453,7 @@ theorem head1_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
   have hs := h.size
   unfold head1
   dsimp only
-  rcases findW_spec h g h.wins fun _ h => h with ⟨w, h1, h2, h3, h4⟩ | ⟨h1, h2⟩
+  rcases lookupW_spec h g h.wins fun _ h => h with ⟨w, h1, h2, h3, h4⟩ | ⟨h1, h2⟩
   · rw [ite_eq_left (bne_iff_ne.mpr h4)]
     have e : L.head1 g pc.toNat single one fits = ({ L with copies := if single then [] else L.copies, count := L.count + 1 }, .head pc.toNat (some (w.use g)) none 0 0) := by
       unfold Live.head1; rw [h2]
@@ -2288,7 +2471,7 @@ theorem head1_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
         rwa [all_filter_nil] at this
       · exact ⟨h, Same.refl b, rfl⟩
     have hr' := hr.1.next (now := rd b 34) hr.2.2.symm (by rw [hr.2.2]; exact ht)
-    refine ⟨hr'.mark .., n + 1, G.mark (hr.2.1.wr (by decide) _) ?_⟩
+    refine ⟨hr'.mark .., _, G.mark (hr.2.1.wr (by decide) _) ?_⟩
     rw [h3]
     exact stepOk_head hr'.ok (use_reads h h1 g) (none_reads 0) (by decide) (by decide) need
   · rw [ite_eq_right (by rw [h2]; decide)]
@@ -2350,7 +2533,7 @@ theorem head1_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
       split
       · exact (Same.refl b).keep hx g m
       · exact ((Same.refl b).keep hx g m).wr (by decide) _
-    refine ⟨hf.mark .., n + 1, G.mark sm ?_⟩
+    refine ⟨hf.mark .., _, G.mark sm ?_⟩
     rw [(save_eq h g 0).1, (save_eq h g 1).1]
     exact stepOk_head hf.ok (none_reads 0) (none_reads 0) (save_eq h g 0).2 (save_eq h g 1).2 need
 
@@ -2367,14 +2550,14 @@ theorem head2_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
   have hx : 7 ≤ (cur b).toNat ∧ (cur b).toNat ≤ 12 := by rw [h.cur_eq]; exact h.ok.cursor
   unfold head2
   dsimp only
-  rcases findW_spec h g h.wins fun _ h => h with ⟨w, h1, h2, h3, h4⟩ | ⟨h1, h2⟩
+  rcases lookupW_spec h g h.wins fun _ h => h with ⟨w, h1, h2, h3, h4⟩ | ⟨h1, h2⟩
   · rw [ite_eq_left (bne_iff_ne.mpr h4)]
-    rcases findW_spec h g' h.wins fun _ h => h with ⟨v, k1, k2, k3, k4⟩ | ⟨k1, k2⟩
+    rcases lookupW_spec h g' h.wins fun _ h => h with ⟨v, k1, k2, k3, k4⟩ | ⟨k1, k2⟩
     · rw [ite_eq_left (bne_iff_ne.mpr k4)]
       have e : L.head2 g g' pc.toNat = ({ L with count := L.count + 1 }, .head pc.toNat (some (w.use g)) (some (v.use g')) 0 0) := by unfold Live.head2; rw [h2]; dsimp only; rw [k2]
       rw [e] at need ⊢
       have hr := h.next rfl ht
-      refine ⟨hr.mark .., n + 1, G.mark ((Same.refl b).wr (by decide) _) ?_⟩
+      refine ⟨hr.mark .., _, G.mark ((Same.refl b).wr (by decide) _) ?_⟩
       rw [h3, k3]
       exact stepOk_head hr.ok (use_reads h h1 g) (use_reads h k1 g') (by decide) (by decide) need
     · rw [ite_eq_right (by rw [k2]; decide)]
@@ -2383,7 +2566,7 @@ theorem head2_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
       rw [e] at need ⊢
       have ec := keep_count hx hs g' (rd b 30)
       have hr := (h.self g').next (now := rd b 34) ec.symm (by rw [ec]; exact ht)
-      refine ⟨hr.mark .., n + 1, G.mark (((Same.refl b).keep hx _ _).wr (by decide) _) ?_⟩
+      refine ⟨hr.mark .., _, G.mark (((Same.refl b).keep hx _ _).wr (by decide) _) ?_⟩
       rw [h3, (save_eq h g' 0).1, (save_eq h g' 1).1]
       exact stepOk_head hr.ok (use_reads h h1 g) (none_reads 0) (save_eq h g' 0).2 (save_eq h g' 1).2 need
   · rw [ite_eq_right (by rw [h2]; decide)]
@@ -2395,14 +2578,14 @@ theorem head2_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
         exact bne_comm
       · have := (mem_ringW _ h.ok.cursor r).mp hr
         rw [has_clr (by omega) (by omega), Bool.and_eq_true] at hh; exact hh.1
-    rcases findW_spec h g' hm fun _ h => (List.mem_filter.mp h).1 with ⟨v, k1, k2, k3, k4⟩ | ⟨k1, k2⟩
+    rcases lookupW_spec h g' hm fun _ h => (List.mem_filter.mp h).1 with ⟨v, k1, k2, k3, k4⟩ | ⟨k1, k2⟩
     · rw [ite_eq_left (bne_iff_ne.mpr k4)]
       have e : L.head2 g g' pc.toNat = ({ L.keep g with count := L.count + 1 }, .head pc.toNat none (some (v.use g')) (L.saves g 0) (L.saves g 1)) := by
         unfold Live.head2; rw [h1]; dsimp only; rw [k2]
       rw [e] at need ⊢
       have ec := keep_count hx hs g (rd b 30)
       have hr := (h.self g).next (now := rd b 34) ec.symm (by rw [ec]; exact ht)
-      refine ⟨hr.mark .., n + 1, G.mark (((Same.refl b).keep hx _ _).wr (by decide) _) ?_⟩
+      refine ⟨hr.mark .., _, G.mark (((Same.refl b).keep hx _ _).wr (by decide) _) ?_⟩
       rw [k3, (save_eq h g 0).1, (save_eq h g 1).1]
       exact stepOk_head hr.ok (none_reads 0) (use_reads h k1 g') (save_eq h g 0).2 (save_eq h g 1).2 need
     · rw [ite_eq_right (by rw [k2]; decide)]
@@ -2415,7 +2598,7 @@ theorem head2_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : 
       have hx' : 7 ≤ (cur (Flat.keep b g (rd b 30))).toNat ∧ (cur (Flat.keep b g (rd b 30))).toNat ≤ 12 := by rw [hM.cur_eq]; exact hM.ok.cursor
       have ec' := (keep_count hx' hM.size g' (rd (Flat.keep b g (rd b 30)) 30)).trans ec
       have hr := (hM.self g').next (now := rd b 34) ec'.symm (by rw [ec']; exact ht)
-      refine ⟨hr.mark .., n + 1, G.mark ((((Same.refl b).keep hx _ _).keep hx' _ _).wr (by decide) _) ?_⟩
+      refine ⟨hr.mark .., _, G.mark ((((Same.refl b).keep hx _ _).keep hx' _ _).wr (by decide) _) ?_⟩
       rw [(save_eq h g 0).1, (save_eq h g 1).1, (save_eq hM g' 0).1, (save_eq hM g' 1).1]
       have ap : ∀ ws : UInt8, L.saves g ws = 0 ∨ (L.keep g).saves g' ws = 0 := fun ws => by
         unfold Live.saves
@@ -2452,6 +2635,18 @@ theorem now_lt {b : ByteArray} (h : ¬ rd b 34 ≥ 0xfffffff0) : (rd b 34).toNat
   change (rd b 34).toNat < 4294967280 at this
   omega
 
+/-- A singleton with a trailing plain suffix only affects outstanding
+    frame copies. With none, only an exact one-slot probe can affect count. -/
+theorem head1_lazy {L : Live} (g : WindowGuardPlan) (pc : Nat) (single one fits copies : Bool)
+    (hc : copies = false → L.copies = []) :
+    L.head1 g pc (copies && single) one ((one || copies) && fits) = L.head1 g pc single one fits := by
+  cases copies with
+  | true => simp
+  | false =>
+    have h := hc rfl
+    unfold Live.head1
+    cases L.find L.wins g <;> cases one <;> simp [h]
+
 theorem head_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : Rep b i L) (G : Good b n L ms) (ht : (rd b 34).toNat < 2 ^ 32 - 1) (blk : MachBlock) (sl : MachSlice) :
     Runs (head ir blk sl b) i (emit (L.head ir blk sl) ms) := by
   have need : KindFits sl.kind → ∀ {M : Mark}, (L.head ir blk sl).2 = some M → ∀ cs, (∀ c ∈ cs, c ∈ (L.head ir blk sl).1.avail) → ∀ c ∈ M.need cs, c ∈ L.avail :=
@@ -2466,6 +2661,11 @@ theorem head_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : R
     dsimp only
     split
     · rename_i hf
+      have e := head1_lazy (L := L) g sl.startPc.toNat (singletonHead ir sl.startPc.toNat sl.endPc.toNat)
+        (sl.startPc.toNat + 1 == sl.endPc.toNat) (singletonHeadFits ir blk sl g) (decide (rd b 30 ≥ 0x2000))
+        (fun he => h.no_copies (UInt32.lt_iff_toNat_lt.mp (UInt32.not_le.mp (of_decide_eq_false he))))
+      dsimp only at need
+      rw [← e] at need ⊢
       exact .inr (head1_spec h G ht (need (fits_iff hf) rfl))
     · exact .inl rfl
   | guarded2 g g' =>
@@ -2505,7 +2705,7 @@ theorem slice_spec (hz : ir.slots.size % 16 = 0) {b : ByteArray} {i n : Nat} {L 
     split
     · rename_i hm
       exact ⟨h3, n2, G2.idle (h3.zero_iff.mp (beq_iff_eq.mp hm)) rfl⟩
-    · exact ⟨h3.mark .., n2 + 1, G2.mark (Same.refl c) (stepOk_done h3.ok (fun cs hc c hc' => hc c hc') _ _ _ _ _)⟩
+    · exact ⟨h3.mark .., _, G2.mark (Same.refl c) (stepOk_done h3.ok (fun cs hc c hc' => hc c hc') _ _ _ _ _)⟩
   unfold endS
   cases hk : sl.kind with
   | plain => exact ⟨h3, n2, G2.same (Same.refl c) sub⟩
@@ -2582,7 +2782,7 @@ theorem door_spec {b : ByteArray} {i n : Nat} {L : Live} {ms : List Mark} (h : R
       | nil => exact absurd hw hf
       | cons w ws => rfl
     rw [e]
-    refine ⟨hr'.mark .., n + 1, G.mark ((((Same.refl b).wr (by decide) _).wr (by decide) _).wr (by decide) _) (stepOk_door hr'.ok (fun cs hc c hc' => ?_) _ _ _ _ _)⟩
+    refine ⟨hr'.mark .., _, G.mark ((((Same.refl b).wr (by decide) _).wr (by decide) _).wr (by decide) _) (stepOk_door hr'.ok (fun cs hc c hc' => ?_) _ _ _ _ _)⟩
     rcases mem_avail.mp (hc c hc') with ⟨w, hw, e⟩ | ⟨f, hf, -⟩
     · exact mem_avail.mpr (.inl ⟨w, hw, e⟩)
     · cases hf
@@ -2671,11 +2871,11 @@ theorem go_zero : ∀ (k : Nat) (b : ByteArray), (∀ i, i < b.size → b.get! i
     exact ⟨by rw [start.go, this.1]; omega, this.2⟩
 
 theorem start_spec (n numSlots : Nat) : Rep (start n numSlots) 0 {} ∧ Good (start n numSlots) 0 {} [] := by
-  obtain ⟨h1, h2⟩ := go_zero 18 (ByteArray.emptyWithCapacity (144 + 24 * (2 * n + numSlots / 16))) fun i hi => absurd hi (Nat.not_lt_zero i)
-  have h1 : (start.go 18 (ByteArray.emptyWithCapacity (144 + 24 * (2 * n + numSlots / 16)))).size = 144 := h1
+  obtain ⟨h1, h2⟩ := go_zero 18 (ByteArray.emptyWithCapacity (144 + 8 * (2 * n + numSlots / 16))) fun i hi => absurd hi (Nat.not_lt_zero i)
+  have h1 : (start.go 18 (ByteArray.emptyWithCapacity (144 + 8 * (2 * n + numSlots / 16)))).size = 144 := h1
   unfold start
   dsimp only
-  generalize start.go 18 (ByteArray.emptyWithCapacity (144 + 24 * (2 * n + numSlots / 16))) = b at h1 h2 ⊢
+  generalize start.go 18 (ByteArray.emptyWithCapacity (144 + 8 * (2 * n + numSlots / 16))) = b at h1 h2 ⊢
   have z : ∀ k, k < 36 → rd b k = 0 := fun k hk => by
     unfold rd baReadU32LE
     rw [ite_eq_left (by omega), h2 _ (by omega), h2 _ (by omega), h2 _ (by omega), h2 _ (by omega)]; rfl
@@ -2688,7 +2888,7 @@ theorem start_spec (n numSlots : Nat) : Rep (start n numSlots) 0 {} ∧ Good (st
     exact (none_ _ fun r hr => by have := (mem_ringW 7 (by decide) r).mp hr; omega).symm
   · rw [o _ (by decide) (by decide) (by decide)]
     exact (none_ _ fun r hr => by have := (mem_ringC 13 (by decide) r).mp hr; omega).symm
-  · rfl
+  · rw [backward]; rfl
 
 
 end Flat
@@ -2701,7 +2901,7 @@ def planFast (ir : PackedIrProg) (n : Nat) (getBlock : Nat → MachBlock) (edges
   if ir.slots.size % 16 != 0 then plan ir n getBlock edges hasPro else
   let b := Flat.blocks ir getBlock edges hasPro n 0 0xffffffff (Flat.start n ir.numSlots)
   if b.size == 0 then plan ir n getBlock edges hasPro
-  else Flat.backward b ((b.size - 144) / 24) 0 [] (Array.replicate ir.numSlots {})
+  else Flat.backward b ((b.size - 144) / 8) 0 [] (Array.replicate ir.numSlots {})
 
 open Flat in
 @[csimp] theorem plan_eq_fast : @plan = @planFast := by
@@ -2718,7 +2918,7 @@ open Flat in
   obtain ⟨h1, h2⟩ := start_spec n ir.numSlots
   rcases block_spec hz edges hasPro getBlock n 0 0xffffffff _ 0 0 {} [] h1 h2 with h | ⟨s, h, k, G⟩
   · exact absurd (beq_iff_eq.mpr h) h0
-  · rw [G.1, show (144 + 24 * k - 144) / 24 = k by omega]
+  · rw [G.1, show (144 + 8 * k - 144) / 8 = k by omega]
     exact (G.2 [] 0 [] _ (fun _ h => by cases h) ⟨fun r hr => has_zero hr, rfl⟩).symm
 
 #trjitt_verify_axioms plan_eq_fast

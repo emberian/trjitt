@@ -1952,6 +1952,19 @@ private theorem rawStrideOf_range (lo : UInt64) : 1 ≤ rawStrideOf lo ∧ rawSt
   repeat' split
   all_goals first | decide | (rename_i h; simp only [beq_iff_eq] at h; omega) | omega
 
+/-- Read the upper word only in arms that consume it. Its own bounds check
+    covers the entire slot, even when only the lower word is present. -/
+@[inline] private def packedHi (ir : PackedIrProg) (pc : UInt32) : UInt64 :=
+  FastByteSlab.baReadU64LE ir.slots (16 * pc.toNat + 8)
+
+private theorem packedHi_eq (ir : PackedIrProg) (pc : UInt32) :
+    packedHi ir pc = Meter.hiAt ir pc.toNat := by
+  unfold packedHi Meter.hiAt
+  split
+  · rfl
+  · unfold FastByteSlab.baReadU64LE
+    rw [ite_eq_right (by omega : ¬ 16 * pc.toNat + 8 + 8 ≤ ir.slots.size)]
+
 /- Keep the writable buffer separate from the state while stepping. The state carries
    a constant empty buffer in its place. This lets Lean reuse the incoming state at
    the end of the slice and at a fallback, without retaining a second reference to
@@ -1962,7 +1975,6 @@ private def emitPackedLoop (ir : PackedIrProg) (plan : MachPlan) (endPc : UInt32
   if inside : pc < endPc then
     let tasks := state.toEmitTasks
     let lo := Meter.loAt ir pc.toNat
-    let hi := Meter.hiAt ir pc.toNat
     let a := IrOpView.byte1 lo
     let dst := IrOpView.byte2 lo
     let src := IrOpView.byte3 lo
@@ -1971,32 +1983,32 @@ private def emitPackedLoop (ir : PackedIrProg) (plan : MachPlan) (endPc : UInt32
     let other (_ : Unit) :=
       let next := pc + (rawStrideOf lo).toUInt32
       let units := cu + (rawMaxCuOf lo).toUInt64
-      let ⟨ts, out⟩ := emitPackedOther ir plan state cb pc lo hi paid cu w0 w1 slow memStart
+      let ⟨ts, out⟩ := emitPackedOther ir plan state cb pc lo (packedHi ir pc) paid cu w0 w1 slow memStart
       emitPackedLoop ir plan endPc bound paid w0 w1 slow xmm memStart next units ⟨ts, default⟩ out
     match IrOpView.byte0 lo with
     | 1 =>
       if trapsOnDiv (aluOpOfU8 a) then other () else
-        step (emitX64Alu64ImmToBuf ir.version cb (aluOpOfU8 a) dst (Int32.ofUInt32 (IrOpView.word0 hi)) 0 0 w0 w1)
+        step (emitX64Alu64ImmToBuf ir.version cb (aluOpOfU8 a) dst (Int32.ofUInt32 (IrOpView.word0 (packedHi ir pc))) 0 0 w0 w1)
     | 2 =>
       if trapsOnDiv (aluOpOfU8 a) then other () else
         step (emitX64Alu64RegToBuf cb (aluOpOfU8 a) dst src 0 0 w0 w1)
     | 3 =>
       if trapsOnDiv (aluOpOfU8 a) then other () else
-        step (emitX64Alu32ImmToBuf ir.version cb (aluOpOfU8 a) dst (Int32.ofUInt32 (IrOpView.word0 hi)) 0 0 w0 w1)
+        step (emitX64Alu32ImmToBuf ir.version cb (aluOpOfU8 a) dst (Int32.ofUInt32 (IrOpView.word0 (packedHi ir pc))) 0 0 w0 w1)
     | 4 =>
       if trapsOnDiv (aluOpOfU8 a) then other () else
         step (emitX64Alu32RegToBuf ir.version cb (aluOpOfU8 a) dst src 0 0 w0 w1)
     | 5 => step (emitX64Endian cb (endianOfU8 a) dst)
-    | 6 => emitPackedLoop ir plan endPc bound paid w0 w1 slow xmm memStart (pc + 2) (cu + 1) state (emitPackedLddw cb dst hi)
+    | 6 => emitPackedLoop ir plan endPc bound paid w0 w1 slow xmm memStart (pc + 2) (cu + 1) state (emitPackedLddw cb dst (packedHi ir pc))
     | 10 =>
       let id := resolveJumpTarget tasks.targets (target32 pc (Int16.ofUInt16 (IrOpView.half2 lo))).toNat
       step (emitPackedJump cb id (boundOffsetTasks tasks id))
     | 11 | 12 | 13 | 14 =>
       let id := resolveJumpTarget tasks.targets (target32 pc (Int16.ofUInt16 (IrOpView.half2 lo))).toNat
       let target := boundOffsetTasks tasks id
-      step (emitPackedCond (emitPackedCmp cb (IrOpView.byte0 lo) lo hi) (jmpCondOfU8 a) id target)
+      step (emitPackedCond (emitPackedCmp cb (IrOpView.byte0 lo) lo (packedHi ir pc)) (jmpCondOfU8 a) id target)
     | 15 =>
-      let t := IrOpView.word0 hi
+      let t := IrOpView.word0 (packedHi ir pc)
       let pro := tasks.targets.directProFor t.toNat
       if plainCall ir tasks.targets t.toNat pro paid cu then
         step (emitPackedDirect cb pc pro)
@@ -2016,7 +2028,7 @@ private def emitPackedLoop (ir : PackedIrProg) (plan : MachPlan) (endPc : UInt32
     | 23 =>
       if slow then other () else
       step (emitPackedFrameImm cb (memWidthOfU8 a) (x64FrameDisp tasks.targets.frameBias (Int16.ofUInt16 (IrOpView.half2 lo)))
-        (Int32.ofUInt32 (IrOpView.word0 hi)))
+        (Int32.ofUInt32 (IrOpView.word0 (packedHi ir pc))))
     | 24 => step cb
     | 25 =>
       if slow then other () else
@@ -2026,10 +2038,11 @@ private def emitPackedLoop (ir : PackedIrProg) (plan : MachPlan) (endPc : UInt32
       step (emitPackedWinStore cb (a &&& 1) (memWidthOfU8 (a >>> 1)) src (IrOpView.half3 lo))
     | 27 =>
       if slow then other () else
-      step (emitPackedWinImm cb (a &&& 1) (memWidthOfU8 (a >>> 1)) (IrOpView.half3 lo) (Int32.ofUInt32 (IrOpView.word0 hi)))
+      step (emitPackedWinImm cb (a &&& 1) (memWidthOfU8 (a >>> 1)) (IrOpView.half3 lo) (Int32.ofUInt32 (IrOpView.word0 (packedHi ir pc))))
     | 29 =>
       let kind := MacroKind.ofU8 a
       if slow || kind == .pubkeyEqBranch then other () else
+      let hi := packedHi ir pc
       let r01 := IrOpView.half2 lo
       let r23 := IrOpView.half3 lo
       let out := emitX64MacroStraightLineToBuf cb kind (src &&& 0x0F) (src >>> 4)
@@ -2099,7 +2112,7 @@ private theorem emitPackedLoop_eq (ir : PackedIrProg) (plan : MachPlan) (endPc :
       split
       · rfl
       · simp [Nat.toUInt64]
-    simp only [next, stride, units', jump, nop, emitPackedOther_eq, uncommonOp]
+    simp only [packedHi_eq, next, stride, units', jump, nop, emitPackedOther_eq, uncommonOp]
     rw [← hop]
     generalize emitPackedLoop ir plan endPc bound paid w0 w1 slow xmm memStart = rec
     rw [hop]

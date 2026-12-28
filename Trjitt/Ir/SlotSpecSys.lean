@@ -1,6 +1,6 @@
 import Trjitt.AxiomGate
 import Trjitt.SvmSyscalls
-import Trjitt.Backend.BackwardBuf
+import Trjitt.ByteCopy
 import Trjitt.Ir.SlotSpecPrefix
 
 /-!
@@ -44,15 +44,15 @@ theorem blit_get! (dst : ByteArray) (dOff : Nat) (src : ByteArray) (sOff len i :
   unfold blitBytesSlice
   simp only [hcond, ↓reduceIte]
   by_cases h1 : i < dOff
-  · rw [BackwardBuf.copySlice_inPlace_get!_left src dst sOff dOff len i false hsrc hdst h1]
+  · rw [ByteCopy.copySlice_inPlace_get!_left src dst sOff dOff len i false hsrc hdst h1]
     have hn : ¬ (dOff ≤ i ∧ i < dOff + len) := by omega
     simp only [hn, ↓reduceIte]
   · by_cases h2 : i < dOff + len
     · obtain ⟨k, rfl⟩ : ∃ k, i = dOff + k := ⟨i - dOff, by omega⟩
-      rw [BackwardBuf.copySlice_inPlace_get!_mid src dst sOff dOff len k false hsrc hdst (by omega)]
+      rw [ByteCopy.copySlice_inPlace_get!_mid src dst sOff dOff len k false hsrc hdst (by omega)]
       have hy : dOff ≤ dOff + k ∧ dOff + k < dOff + len := by omega
       simp only [hy, and_self, ↓reduceIte, Nat.add_sub_cancel_left]
-    · rw [BackwardBuf.copySlice_inPlace_get!_right src dst sOff dOff len i false hsrc hdst
+    · rw [ByteCopy.copySlice_inPlace_get!_right src dst sOff dOff len i false hsrc hdst
         (by omega) hi]
       have hn : ¬ (dOff ≤ i ∧ i < dOff + len) := by omega
       simp only [hn, ↓reduceIte]

@@ -175,7 +175,6 @@ Details: [split execution and synthesized traces](docs/symbolic-pool-fission.md)
         │  Quick: single-pass linear frame and dual-window lowering (runQuickFrameWinAcc)
         │  Full:  4-way forward RPO (copies, origins, spills, redundant stores), frame/window
         │         lowering, dominator window hoisting, dead code, 19 fused idioms
-        │  (also standalone proved passes: RodataFold compile-time .rodata load folding)
         ▼
   MachPlan: which registers and window checks each block uses, and the order of the blocks
         │
@@ -314,7 +313,7 @@ It does not show that the premises of a theorem hold together somewhere. For tha
 ### What is proved
 
 1. **Loader and verifier.** `Sbpf.verifyProgramWithConfig` (`v0..v3`, `LegacyRegistry`) and the relocating ELF loader, with a theorem for each kind of file it refuses ([`ElfRelocLoaderProofs`](Trjitt/ElfRelocLoaderProofs.lean)). Agreement with the runtime itself is tested: of `18,000` mutated files, `solana-sbpf` refused `4,086` under the rules in question, and the loader accepted none of them. The parity is not complete: of the same files the loader accepts `1,680` that `solana-sbpf` refuses by other rules (sizes in headers, order and overlap of sections, lengths of symbol names, the entry point), refuses `55` that it accepts, and loads `245` with other bytes. Both adapters and emberdancer load files with the runtime's own loader.
-2. **Optimizers.** Lifting, `optimizePackedQuick` and `optimizePackedFusedFull` with all 19 idioms, for every program; the in-place loops that replace the plain definitions; [`FrameBounds`](Trjitt/Ir/FrameBounds.lean), by which every unchecked frame access of a fixed-frame program stays in its stack; and [`RodataFold`](Trjitt/Ir/RodataFold.lean) (`foldRodata_sound`), compile-time `.rodata` constant-address load folding under `RodataPinned`.
+2. **Optimizers.** Lifting, `optimizePackedQuick` and `optimizePackedFusedFull` with all 19 idioms, for every program; the in-place loops that replace the plain definitions; and [`FrameBounds`](Trjitt/Ir/FrameBounds.lean), by which every unchecked frame access of a fixed-frame program stays in its stack.
 3. **Order and threads.** `BlockOrder.arrange_spec`: whatever layout hint a host gives, every block is in the image exactly once. `buildMachPlanWithWorkers_eq`, `imageFor_eq` and `compileBatch_ordered` give the bytes of sequential compilation. Hot code emitted by several threads (`Compact` only) is tested against the serial order.
 4. **x86-64 images.** Whole programs with internal calls, `callx`, system calls, faults, blocks that cannot be paid for, failed window checks, shared window checks, shared wrapper-call memory routines ([`X64MemCall`](Trjitt/Backend/X64MemCall.lean)), and windows and spills kept in vector registers (`image_x64_ends`, `image_x64_every`). The export tests the size of the image itself (`registries_export_x64_size`). [`X64Safe.target`](Trjitt/Backend/X64Inst.lean) is an instance of `VerifiedTarget`: for every program in the contract, `compileIn` gives an image that simulates it. The C library calls that function.
 5. **ARM64 images.** The same kinds of programs, with constant division, paired loads and stores, and the search through the account table (`image_arm64_ends`, `image_arm64_every`). [`Arm64Safe.target`](Trjitt/Backend/Arm64Inst.lean) is an instance of `VerifiedTarget` too: for every program in the contract, `compileArm64` gives an image that simulates it, if the image's branches reach. The C library returns that image or none (`target_image`). [`image_on`](Trjitt/ExportsProved.lean) is one statement for both backends.
@@ -342,7 +341,7 @@ What limits the compiler, most important first.
 6. **The 8-lane compiler** beyond its vector instructions.
 7. **The edges of the contract.** [`X64ContractGaps`](Trjitt/Backend/X64ContractGaps.lean) has a witness for each clause that a precondition needs: handlers that change `r10` while halting, programs whose `callx` returns to no block start, and a call depth of zero are outside. The verifier and both pipelines establish the clauses on programs.
 
-Proved, and not used by anything yet: the meter that charges fewer blocks, on ARM64 (`Arm64Meter`; x86-64 has it), the linear check of memory tables (`RegionTableLinear`), value numbering and the folding of base offsets (`Pipeline.house`).
+Proved, and not used by anything yet: the meter that charges fewer blocks, on ARM64 (`Arm64Meter`; x86-64 has it), and the linear check of memory tables (`RegionTableLinear`).
 
 ### What the theorems compare with
 

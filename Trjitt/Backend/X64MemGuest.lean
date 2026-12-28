@@ -1,5 +1,5 @@
 import Trjitt.Backend.X64MemWholeCmp
-import Trjitt.Backend.BackwardBuf
+import Trjitt.ByteCopy
 import Trjitt.DiscreteExtRegions
 import Trjitt.Ir.ByteFrame
 

@@ -23,7 +23,6 @@ import Trjitt.Backend.X64Emit
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.Arm64FastFinalize
 import Trjitt.Backend.X64Lazy
-import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.X64Simd8Emit
 import Trjitt.Ir.SlotSpecialize
 import Trjitt.Ir.SlotSpecBehind

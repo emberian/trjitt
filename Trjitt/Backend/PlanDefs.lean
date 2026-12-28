@@ -1,4 +1,5 @@
-import Trjitt.Ir.LowerMem
+import Trjitt.Ir.Lower
+import Trjitt.Ir.OpClass
 import Trjitt.Ir.TargetIrWf
 import Trjitt.Ir.FastFrontend
 import Trjitt.Backend.ColdStepperProofs

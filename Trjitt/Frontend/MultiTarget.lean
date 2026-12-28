@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Frontend.StructuredImp
-import Trjitt.Ir.GeneralMiddleend
 import Trjitt.SbpfEncode
 
 /-!
@@ -13,25 +12,6 @@ the byte verifier. Neither frontend needs a target-specific optimizer.
 set_option autoImplicit false
 namespace Trjitt
 open Sbpf Ir Backend
-
-namespace VerifiedFrontend.Pipeline
-open GeneralMiddleend
-
-/-- Composition is right to left in function notation. The full preset
-runs first. GVN conservatively keeps a result containing macro tags. -/
-def general : Pipeline :=
-  ((full.append knownBitsElidePass bits_wf).append LoopLicm.loopLicmPass licm_wf).append
-    cfgGvnConstPropPass cfgGvnConstPropPass_targetIrWf
-
-set_option maxHeartbeats 1200000 in
-theorem general_run (i : PackedIrProg) :
-    general.pass.run i = (cfgGvnConstPropPass.run ∘ LoopLicm.loopLicmPass.run ∘
-      knownBitsElidePass.run ∘ OptPreset.full.pass.run) i := by
-  simp only [Function.comp_apply, general, append, full, preset, VerifiedPackedPass.compose]
-
-#trjitt_verify_axioms general
-#trjitt_verify_axioms general_run
-end VerifiedFrontend.Pipeline
 
 namespace StructuredImp.Nested
 open VerifiedFrontend (Pipeline Cpu nativeImage)
@@ -48,8 +28,7 @@ private def block (body : List Stmt) : Stmt := body.foldr .seq .skip
 
 /-- Each row writes 2*r1+3 to the first stack cell twice. The first visit
 copies it to the second cell, the other adds 3 to the summand. Sum both
-rows, then add the second cell and the invariant. The inner guard is
-repeated to exercise dominating-comparison elimination. -/
+rows, then add the second cell and the invariant. -/
 def source : Stmt := block [
   .act (.update .mov 4 (.lit 3)),
   .whileDo (.nonzero 1) (block [
@@ -100,11 +79,11 @@ def sbpf : ExportsProved.Text where
   hcfg := layoutWf
   small := by decide +kernel
 
-def optimized := Pipeline.general.pass.run packed
-def image (cpu : Cpu) := nativeImage cpu .general 1 #[] packed
+def optimized := Pipeline.full.pass.run packed
+def image (cpu : Cpu) := nativeImage cpu .full 1 #[] packed
 
 theorem compiled (cpu : Cpu) :
-    compiler.compileTo cpu .general 1 #[] source = .ok (image cpu) :=
+    compiler.compileTo cpu .full 1 #[] source = .ok (image cpu) :=
   compiler.compileTo_ok _ _ _ _ (p := source) lowered
 
 def answer : Flow → Option (ExitCode × UInt64 × Int64)

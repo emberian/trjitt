@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Frontend.StructuredImp
-import Trjitt.Ir.BaseOffsetFoldWf
 import Trjitt.TieredSound
 import Trjitt.FaultObsProved
 import Trjitt.ElfExportsProved
@@ -17,8 +16,7 @@ code, the units, the place and `r0` of the source run, and after `ok` with its m
 
 * `Target`: what the three backends have in common, to the final memory. `x64`, `arm64`, `rv64` are the three.
 * `ends`: the statement. `sbpf_ends` is it for sBPF text and `structuredImp_ends` for `StructuredImp`. In both the middle end
-  and the target are free: `Pipeline.house` puts the base-offset fold and value numbering before a pipeline and known bits and
-  the loop pass behind it.
+  and the target are free: `Pipeline.prepend` and `Pipeline.append` put a pass before or behind a pipeline.
 * `preset_x64`, `preset_arm64`, `elf_x64`, `elf_arm64`: with a pipeline for the middle end the image is the one the C interface
   returns, for a text and for a relocated ELF. The ELF export tests the size of an x86-64 image itself, so `elf_x64` asks for
   status 0 and nothing about the bytes.
@@ -41,7 +39,7 @@ set_option autoImplicit false
 /-! ## 0. Middle ends -/
 
 namespace Trjitt.VerifiedFrontend.Pipeline
-open Sbpf Ir Ir.GeneralMiddleend
+open Sbpf Ir
 
 /-- The pipeline keeps the version, the configuration, the number of slots and the text of a program. -/
 def Headed (M : Pipeline) : Prop := ∀ p, SameHeader (M.pass.run p) p
@@ -56,21 +54,8 @@ theorem Headed.append {M : Pipeline} (h : M.Headed) {q : VerifiedPackedPass pack
     {pres : ∀ i, TargetIrWf i → TargetIrWf (q.run i)} (hq : ∀ p, SameHeader (q.run p) p) :
     (M.append q pres).Headed := fun p => (hq (M.pass.run p)).trans (h p)
 
-/-- **Every pass there is, in the order each is made for**: the base-offset fold and value numbering while nothing is fused, a
-    pipeline, then known bits and the loop pass on what it fused. -/
-def house (o : OptPreset) : Pipeline :=
-  ((((preset o).prepend cfgGvnConstPropPass fun i h f => ⟨cfgGvnConstPropPass_targetIrWf i h, cfgGvnConstPropPass_fresh i f⟩).prepend
-    BaseOffsetFold.baseOffsetFoldPass offsets_wf).append knownBitsElidePass bits_wf).append LoopLicm.loopLicmPass licm_wf
-
-theorem house_run (o : OptPreset) (p : PackedIrProg) : (house o).pass.run p =
-    LoopLicm.loopLicmPass.run (knownBitsElidePass.run (o.pass.run (cfgGvnConstPropPass.run (BaseOffsetFold.baseOffsetFoldPass.run p)))) := rfl
-
-theorem Headed.house (o : OptPreset) : (house o).Headed :=
-  (((Headed.preset o).prepend fun p => .of_hdr (cfgGvnConstPropPass_hdr p)).prepend fun p => .of_hdr (BaseOffsetFold.baseOffsetFoldPass_hdr p)).append
-    (fun p => .of_hdr (KnownBitsElide.header p)) |>.append fun p => .of_hdr (LoopLicm.header p)
-
-#trjitt_verify_axioms house
-#trjitt_verify_axioms Headed.house
+#trjitt_verify_axioms Headed.prepend
+#trjitt_verify_axioms Headed.append
 
 end Trjitt.VerifiedFrontend.Pipeline
 

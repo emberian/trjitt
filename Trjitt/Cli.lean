@@ -74,8 +74,6 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.applyArm64Fixups_eq_fast
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.compileArm64_eq_fast
 #trjitt_verify_axioms Trjitt.Backend.FastFinalize.appendSliceFast_eq_pushSliceLoop
-#trjitt_verify_axioms Trjitt.Backend.ArenaFinalize.IVarX64Emitter.emitJmpToLabel_backEdge_rel8_exact
-#trjitt_verify_axioms Trjitt.Backend.ArenaFinalize.IVarX64Emitter.bindLabelHere_resolves_waiters
 #trjitt_verify_axioms Trjitt.TestIsaSemantics.wrapArm64Body_size
 #trjitt_verify_axioms Trjitt.CAbiExports.verifySbpfCAbi_zero_iff
 #trjitt_verify_axioms Trjitt.CAbiExports.verifyAndCompilePacked_ok_preserves_sbpf

@@ -49,7 +49,6 @@ def targets : Array (String × Name × Name × List Name) :=
     ("ArrangeSpec", `Trjitt.Backend.BlockOrder, `Trjitt.Backend.BlockOrder.arrange_spec, ir ++ [`Trjitt.Backend.BlockOrder]),
     ("FrameAccess", `Trjitt.Ir.FrameBounds, `Trjitt.Ir.frameAccess_in_stack, ir),
     ("FullPasses", `Trjitt.Ir.FusedPipeline, `Trjitt.Ir.FusedPipeline.optimizePackedFusedFull_run_eq, ir ++ [`Trjitt.Ir.FusedPipeline]),
-    ("SkewElideTarget", `Trjitt.Ir.SkewElide, `Trjitt.Ir.SkewElide.skewElide_target_sound, exp ++ [`Trjitt.Ir.SkewElide]),
     -- memory, calls, one-step functions, replacement
     ("TxRuns", `Trjitt.ExportsTransaction, `Trjitt.ExportsProved.Text.tx_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text]),
     ("EmberdancerRuns", `Trjitt.HostRuns, `Trjitt.ExportsProved.Text.emberdancer_runs, exp ++ [`Trjitt.Backend.X64ProgramWitness, `Trjitt.Backend.X64EntryLive, `Trjitt.ExportsProved.Text, `Trjitt.HostGlue]),

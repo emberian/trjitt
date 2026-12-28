@@ -51,7 +51,6 @@ import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Ir.SymbolicMacroRule
 import Trjitt.Ir.MacroRules
 import Trjitt.Ir.FusedPipeline
-import Trjitt.Ir.RodataFold
 import Trjitt.Ir.FrameBounds
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Lcnf.ParallelMoves
@@ -81,7 +80,6 @@ import Trjitt.Backend.ColdOp
 import Trjitt.Backend.MachPlan
 import Trjitt.Ir.OptPreset
 import Trjitt.Backend.TextImage
-import Trjitt.Ir.LowerMem
 import Trjitt.Backend.X64PlanDefs
 import Trjitt.Backend.X64Cover
 import Trjitt.Backend.Arm64PlanDefs
@@ -91,7 +89,6 @@ import Trjitt.Backend.HostSim
 import Trjitt.Backend.VerifiedTarget
 import Trjitt.Backend.TargetCfgSim
 import Trjitt.Backend.CodeSep
-import Trjitt.Backend.BackwardBuf
 import Trjitt.Backend.IndexedWinGuard
 import Trjitt.Backend.Arm64EmitCore
 import Trjitt.Backend.Arm64ExtStepper
@@ -102,7 +99,6 @@ import Trjitt.Backend.Arm64ProofBase
 import Trjitt.Backend.Arm64CoreSpecs
 import Trjitt.Backend.Arm64MacroProofs
 import Trjitt.Backend.Arm64MemCallProofs
-import Trjitt.Backend.X64Insn15
 import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.X64ColdStepper
@@ -143,7 +139,6 @@ import Trjitt.Backend.X64LazyStageProofs
 import Trjitt.Backend.X64LazyProbeTable
 import Trjitt.Backend.X64LazyProbeProofs
 import Trjitt.Backend.X64LazyRuntimePlacement
-import Trjitt.Backend.ArenaFinalize
 import Trjitt.Backend.TargetAdequacy
 import Trjitt.Backend.ColdStepperProofs
 import Trjitt.Backend.RelaxationProofs
@@ -190,9 +185,6 @@ import Trjitt.Ir.MacroTails
 import Trjitt.Ir.Lower
 import Trjitt.Ir.LowerPair
 import Trjitt.Ir.OpClass
-import Trjitt.Ir.LowerIr
-import Trjitt.Ir.LowerWf
-import Trjitt.Backend.LowerSim
 import Trjitt.Backend.MachPlanKinds
 import Trjitt.Backend.CfgTraceSim
 import Trjitt.Backend.MachPlanBounds
@@ -650,8 +642,6 @@ import Trjitt.Decompile.JupiterSlices
 import Trjitt.Decompile.JupiterFastLane
 import Trjitt.Decompile.PoolFission
 import Trjitt.Decompile.PoolFissionSlice
-import Trjitt.Decompile.PoolFissionGpu
-import Trjitt.Decompile.PoolFissionWitness
 import Trjitt.Decompile.FissionTapeWitness
 import Trjitt.Decompile.ShiftCert
 import Trjitt.Decompile.PathTake
@@ -700,6 +690,7 @@ import Trjitt.Ir.SlotSpecPrefix
 import Trjitt.Ir.SlotSpecCert
 import Trjitt.Ir.SlotSpecWorld
 import Trjitt.Ir.SlotSpecCall
+import Trjitt.ByteCopy
 import Trjitt.Ir.SlotSpecSys
 import Trjitt.Ir.SlotSpecHost
 import Trjitt.Ir.SlotSpecFacts
@@ -742,19 +733,14 @@ import Trjitt.CpiSolanaReadsWitness
 import Trjitt.CpiSolanaCallMarks
 import Trjitt.Decompile.KindHandover
 import Trjitt.Decompile.KindCalledCut
-import Trjitt.Decompile.KindStamped
 import Trjitt.Decompile.KindBehind
 import Trjitt.Decompile.KindLoopSandwich
 import Trjitt.Decompile.KindReentryStitch
 import Trjitt.Ir.SkewMeter
-import Trjitt.Backend.X64SkewMeterPlan
-import Trjitt.Ir.SkewElide
 import Trjitt.Ir.StackAliasFold
-import Trjitt.Decompile.SkewWaveState
 import Trjitt.Decompile.Multi3Packed
 import Trjitt.AssuranceCapstone
 import Trjitt.ElfExportsProved
-import Trjitt.Ir.BaseOffsetFoldWf
 import Trjitt.UnifiedCapstone
 import Trjitt.SkewReplay
 import Trjitt.Ir.SlotSpecLogObs
@@ -777,13 +763,9 @@ import Trjitt.Backend.NativeChargeRun
 import Trjitt.Backend.NativeChargeWitness
 import Trjitt.Frontend.VerifiedFrontend
 import Trjitt.Frontend.StructuredImp
-import Trjitt.Ir.GeneralMiddleend
 import Trjitt.Frontend.MultiTarget
 import Trjitt.Frontend.MultiTargetStages
 import Trjitt.Frontend.MultiTargetRuns
-import Trjitt.Ir.BaseOffsetFold
-import Trjitt.Ir.LoopLicm
-import Trjitt.Backend.LoopWindowHoist
 import Trjitt.Backend.Arm64IsaAuditSound
 import Trjitt.Backend.SkewGrowthView
 import Trjitt.Backend.SkewReadTrace
@@ -812,8 +794,6 @@ import Trjitt.Backend.X64FundedWideLeaf
 import Trjitt.Backend.X64FundedWideSim
 import Trjitt.Backend.X64FundedWideStub
 import Trjitt.Backend.X64FundedShift128Static
-import Trjitt.Ir.CfgGvnConstProp
-import Trjitt.Ir.KnownBitsElide
 import Trjitt.Backend.Rv64Target
 import Trjitt.Decompile.SymTail
 import Trjitt.Decompile.TokenLifecycleBytecode

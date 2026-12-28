@@ -14,7 +14,7 @@ variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.Guest
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.FrameSpec Trjitt.Emit.MemAndCallSim Trjitt.Tactics.ZellicX86Sim
 open Trjitt.Emit.X64Stepper Trjitt.Emit.X64Encoder
-open Trjitt.Backend.BackwardBuf (copySlice_inPlace_get!_mid copySlice_inPlace_get!_left copySlice_inPlace_get!_right)
+open Trjitt.ByteCopy (copySlice_inPlace_get!_mid copySlice_inPlace_get!_left copySlice_inPlace_get!_right)
 open Trjitt.Backend Trjitt.Backend.X64IsaLemmas
 open Trjitt.Backend.X64HostOracle
 open Trjitt.Backend.X64StoreFault Trjitt.Backend.X64StoreFaultGuest Trjitt.Backend.X64MemFill

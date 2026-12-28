@@ -228,8 +228,8 @@ private def pSt (base : VmState) (pc k : Nat) (R : Regs) (m : GuestMem)
     win1 := w1
     coldMidBlock := false }
 
-/-- `n` pure `.cont` steps of `stepPackedIr` (used to bridge `execMulti3Call` to both
-    `packedSemantics.runState` and `SkewElide.packedDeoptStep`). -/
+/-- `n` pure `.cont` steps of `stepPackedIr` (used to bridge `execMulti3Call` to
+    `packedSemantics.runState`). -/
 def packedContIter (p : PackedIrProg) (sys : SyscallHandler) :
     Nat → PackedIrState → Option PackedIrState
   | 0, s => some s

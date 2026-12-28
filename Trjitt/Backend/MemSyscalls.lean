@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.SvmSyscalls
-import Trjitt.Backend.BackwardBuf
+import Trjitt.ByteCopy
 import Trjitt.Ir.ByteFrame
 
 /-!
@@ -13,7 +13,7 @@ units less and the new bytes in place. Both backends answer such calls in machin
 namespace Trjitt.Backend.MemSyscalls
 
 open BitVec Trjitt.Sbpf Trjitt.Ir Trjitt.SvmSyscalls
-open Trjitt.Backend.BackwardBuf (copySlice_inPlace_get!_mid copySlice_inPlace_get!_left copySlice_inPlace_get!_right)
+open Trjitt.ByteCopy (copySlice_inPlace_get!_mid copySlice_inPlace_get!_left copySlice_inPlace_get!_right)
 
 abbrev Byte := BitVec 8
 

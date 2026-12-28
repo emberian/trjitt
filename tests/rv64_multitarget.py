@@ -141,7 +141,7 @@ def main():
         subprocess.run(["tests/run_lean.sh", "tests/MultiTargetCompiler.lean", str(folder)],
                        cwd=ROOT, check=True)
         for source in ("imp", "sbpf"):
-            for stage in ("raw", "quick", "full", "bits", "licm", "general"):
+            for stage in ("raw", "quick", "full"):
                 replay(folder / f"{source}-{stage}.bin")
 
 

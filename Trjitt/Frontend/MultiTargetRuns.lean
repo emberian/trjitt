@@ -182,7 +182,7 @@ theorem all_run : ∃ t, eval source (handler defaultSyscallHandler) 64 input = 
     Rv64Run optimized (image .rv64) (input.vm 0) t.vm := by
   obtain ⟨t, run, ret, cu⟩ := source_run
   exact ⟨t, run, ret, cu, compiler.successful (p := source) (x := input) (y := t) (fuel := 64)
-    .general lowered bounds default_independent (by show 11 ≤ input.regs.size; decide +kernel) run⟩
+    .full lowered bounds default_independent (by show 11 ≤ input.regs.size; decide +kernel) run⟩
 
 #trjitt_verify_axioms bounds
 #trjitt_verify_axioms all_run

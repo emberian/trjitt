@@ -18,17 +18,6 @@ open Sbpf Ir Backend StructuredImp StructuredImp.Nested
 open VerifiedFrontend (Cpu Pipeline)
 open Arm64ProgramSim (callState codeAt ctxAt frameBase)
 
-/-- The false edge here falls off the program. An explicit ja 0 would
-jump out of range. The pass must preserve the final conditional. -/
-private def lastBranch : PackedIrProg :=
-  let p : PackedIrProg := {
-    version := .v0, entryPc := 0, numSlots := 2, leaders := (BitSet.empty 2).set 0,
-    slots := zeroByteArray 32, rawText := zeroByteArray 16 }
-  (p.setSlot 0 (.alu64Imm .mov 1 0)).setSlot 1 (.jcc64Imm .ne 1 (-2) 0)
-
-example : (KnownBitsElide.knownBitsElide.run lastBranch).getSlot 1 =
-    .jcc64Imm .ne 1 (-2) 0 := by decide +kernel
-
 open Rv64.Loop in
 set_option maxRecDepth 32000 in
 /-- Both exported presets return on an input which takes a back edge.
@@ -137,17 +126,10 @@ private def row {P S Fuel Err : Type} (f : VerifiedFrontend P S Fuel Err) (src :
     | throw (IO.userError "StructuredImp did not return")
   let .ok p := f.lower src | throw (IO.userError s!"{label} did not lower")
   let a := OptPreset.full.pass.run p
-  let b := GeneralMiddleend.knownBitsElidePass.run a
-  let c := LoopLicm.loopLicmPass.run b
-  let d := cfgGvnConstPropPass.run c
-  IO.println s!"# {label} changed slots full={edits p a} knownBits={edits a b} licm={edits b c} gvn={edits c d}"
   if label == "imp" then
-    unless edits p a > 0 && edits a b > 0 && edits b c > 0 && edits c d > 0 do
-      throw (IO.userError "a middleend stage no longer fires on the nested kernel")
-  let bits := Pipeline.full.append GeneralMiddleend.knownBitsElidePass GeneralMiddleend.bits_wf
-  let licm := bits.append LoopLicm.loopLicmPass GeneralMiddleend.licm_wf
+    unless edits p a > 0 do throw (IO.userError "the Full pipeline no longer changes the nested kernel")
   for (mode, o, expected) in ([("raw", .identity, p), ("quick", .quick, OptPreset.quick.pass.run p),
-      ("full", .full, a), ("bits", bits, b), ("licm", licm, c), ("general", .general, d)] :
+      ("full", .full, a)] :
       List (String × Pipeline × PackedIrProg)) do
     let ir := o.pass.run p
     unless ir.slots == expected.slots && ir.leaders.bytes == expected.leaders.bytes do

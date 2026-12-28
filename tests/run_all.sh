@@ -241,7 +241,7 @@ only "python3 -c 'import unicorn' 2> /dev/null && [ -f \"\$LIB/lean/Trjitt/Backe
 # Lean tests, in Lean's interpreter.
 only "$x86 && [ $OS = Linux ] && command -v objdump > /dev/null" "needs x86-64 Linux and objdump" add runtime_init "" lake env python3 tests/runtime_init.py "$LIB/libleansvm_jit.$so"
 only "[ -x .lake/build/bin/trjitt-check-env ]" "no trjitt-check-env (lake build trjitt-check-env)" add check_env_audit "" lake env python3 tests/check_env_audit.py
-for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend CfgGvnConstProp KnownBitsElide LcnfBackendBench LoopLicm PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64Xmm; do only "$oleans" "$nooleans" l $t; done
+for t in ByteFfi CpiBatchFission FissionWitness FrameEscape GuardEntries HostLayout KindBranch32 KindBytes KindUnequal LazyFrontend LcnfBackendBench PairSelection StructuredImp PathWindow SimdBatch Arm64Meter TapeStampReads X64Xmm; do only "$oleans" "$nooleans" l $t; done
 only "$oleans" "$nooleans" l KindTrainingSentinel
 only "$oleans" "$nooleans" l SlotSpecFastIntrinsics
 only "[ -f \"\${TEST_RACE:-}/meteora_dlmm.so\" ] && $oleans" "needs TEST_RACE, or $nooleans" l X64FundedDivModRemShift "${TEST_RACE:-}"
@@ -276,7 +276,7 @@ BELONGS=(
   run_code_buffer_copies.sh code_buffer_copies.c
   Arm64ImageMem.lean Arm64Multi3.lean Arm64Pubkey.lean Avx512ByteParity.lean Avx512EncoderVectors.lean
   BlockLeaders.lean EarlyKernel.lean fission_cert_mutations.c account_roles_conformance.c
-  mainnet_run_bench.c simd_batch.c kind_handover_bench.c LoopLicmCensus.lean
+  mainnet_run_bench.c simd_batch.c kind_handover_bench.c
 )
 missing=0
 for f in tests/*; do

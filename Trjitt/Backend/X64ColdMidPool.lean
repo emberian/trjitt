@@ -178,14 +178,13 @@ theorem OffsOk.push {ir : PackedIrProg} {mid : Nat → Bool} {words words' : Byt
     rw [getElem!_pos _ _ (by rw [Array.size_push]; omega), Array.getElem_push_lt hlt, ← getElem!_pos offs pc hlt]
     exact slice_mono (h.ok pc (by omega) hm i hi) hp
 
-theorem midGo_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (he : empty.toNat < 2 ^ 29) (buckets : UInt64)
-    (hB : 0 < buckets.toNat) :
+theorem midGo_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (he : empty.toNat < 2 ^ 29) (mask : UInt64) :
     ∀ (fuel pc : Nat) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray), count ≤ pc + fuel → pc ≤ count →
-      Dict p → CodeBuf.SliceAt p.words (8 * empty.toNat) (tokBytes emptyWord) → OffsOk ir mid p.words pc offs → MemoOk ir p.words buckets.toNat memo →
-      (ColdPool.addMidEntriesBy.go ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) buckets pc fuel p offs memo).1.words.size < 2 ^ 32 →
+      Dict p → CodeBuf.SliceAt p.words (8 * empty.toNat) (tokBytes emptyWord) → OffsOk ir mid p.words pc offs → MemoOk ir p.words (mask.toNat + 1) memo →
+      (ColdPool.addMidEntriesBy.go ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) mask pc fuel p offs memo).1.words.size < 2 ^ 32 →
       OffsOk ir mid
-        (ColdPool.addMidEntriesBy.go ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) buckets pc fuel p offs memo).1.words count
-        (ColdPool.addMidEntriesBy.go ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) buckets pc fuel p offs memo).2 := by
+        (ColdPool.addMidEntriesBy.go ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) mask pc fuel p offs memo).1.words count
+        (ColdPool.addMidEntriesBy.go ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) mask pc fuel p offs memo).2 := by
   intro fuel
   induction fuel with
   | zero =>
@@ -202,9 +201,9 @@ theorem midGo_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty
     rw [ite_eq_right hge] at hs ⊢
     by_cases hm : mid pc = true
     · rw [ite_eq_left hm] at hs ⊢
-      generalize hb : (((baReadU64LE ir.rawText (pc * 8) ^^^ (baReadU64LE ir.rawText (pc * 8) >>> 32)) * 0x9e3779b97f4a7c15) >>> 32 % buckets) = b at hs ⊢
-      have hlt : b.toNat < buckets.toNat := by
-        rw [← hb, UInt64.toNat_mod]; exact Nat.mod_lt _ hB
+      generalize hb : (ColdPool.hashWord (baReadU64LE ir.rawText (pc * 8)) &&& mask) = b at hs ⊢
+      have hlt : b.toNat < mask.toNat + 1 := by
+        rw [← hb, UInt64.toNat_and]; exact Nat.lt_succ_of_le Nat.and_le_right
       split at hs
       · rename_i hit
         rw [ite_eq_left hit]
@@ -230,7 +229,7 @@ theorem midGo_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty
         | ok insn =>
           rw [hd] at hs
           simp only [inline] at hs ⊢
-          have hle := Nat.lt_of_le_of_lt (poolLe_midGo ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) buckets fuel (pc + 1)
+          have hle := Nat.lt_of_le_of_lt (poolLe_midGo ir count mid empty (fun q => q < ir.numSlots && ir.getSlot q == .empty) mask fuel (pc + 1)
             (p.intern (midWord ir insn).1 (midWord ir insn).2).1 _ _).words.1 hs
           have hI := intern_spec D (midWord ir insn).1 (midWord ir insn).2 hle
           have hword : ∀ i, decodesTo ir pc i → CodeBuf.SliceAt (p.intern (midWord ir insn).1 (midWord ir insn).2).1.words
@@ -288,7 +287,7 @@ theorem midGo_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty
       exact ih (pc + 1) p _ memo (by omega) (by omega) D hZ (hO.push (CodeBuf.IsPrefix.refl _) _ (fun h => absurd h hm) he fun h => absurd h hm) hM hs
 
 /-- **The words of the slots in the middle of a block.** -/
-theorem midEntries_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) {p : ColdPool} (D : Dict p) (hn : ir.numSlots < 2 ^ 32)
+theorem midEntries_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) {p : ColdPool} (D : Dict p)
     (hs : (p.addMidEntriesBy ir count mid).1.words.size < 2 ^ 32) :
     OffsOk ir mid (p.addMidEntriesBy ir count mid).1.words count (p.addMidEntriesBy ir count mid).2.2 ∧
       (p.addMidEntriesBy ir count mid).2.1.toNat < 2 ^ 29 ∧
@@ -296,14 +295,13 @@ theorem midEntries_spec (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) {
   unfold ColdPool.addMidEntriesBy at hs ⊢
   dsimp only at hs ⊢
   have hgo := poolLe_midGo ir count mid (p.intern (packColdWord coldOpcEmpty 0 0 0 0) none).2
-    (fun q => q < ir.numSlots && ir.getSlot q == .empty) (ir.numSlots / 4 + 1).toUInt64 count 0
+    (fun q => q < ir.numSlots && ir.getSlot q == .empty) ((2 ^ Nat.log2 (ir.numSlots / 4 + 1)).toUInt64 - 1) count 0
     (p.intern (packColdWord coldOpcEmpty 0 0 0 0) none).1 (Array.emptyWithCapacity count)
-    (zeroByteArray (12 * (ir.numSlots / 4 + 1).toUInt64.toNat))
+    (zeroByteArray (12 * (((2 ^ Nat.log2 (ir.numSlots / 4 + 1)).toUInt64 - 1).toNat + 1)))
   have hle := Nat.lt_of_le_of_lt hgo.words.1 hs
   have hI := intern_spec D (packColdWord coldOpcEmpty 0 0 0 0) none hle
-  have hB : (ir.numSlots / 4 + 1).toUInt64.toNat = ir.numSlots / 4 + 1 := Nat.mod_eq_of_lt (by omega)
   have he := index_lt hI.at_ hle
-  exact ⟨midGo_spec ir count mid _ he _ (by omega) count 0 _ _ _ (by omega) (Nat.zero_le _) hI.dict hI.at_
+  exact ⟨midGo_spec ir count mid _ he _ count 0 _ _ _ (by omega) (Nat.zero_le _) hI.dict hI.at_
     ⟨rfl, fun pc h => absurd h (Nat.not_lt_zero _), fun pc h => absurd h (Nat.not_lt_zero _), fun pc h => absurd h (Nat.not_lt_zero _)⟩
     ⟨zeroByteArray_size _, fun b hb h => absurd (Trjitt.ArenaSlabs.baReadU64LE_zeroByteArray _ _) h, fun b hb => by
       rw [Trjitt.ArenaSlabs.baReadU32LE_zeroByteArray]; decide, fun b hb h => absurd (Trjitt.ArenaSlabs.baReadU64LE_zeroByteArray _ _) h⟩ hs, he,

@@ -305,6 +305,158 @@ def sumBlockMaxCuLoop (ir : PackedIrProg) : Nat → Nat → Nat → Nat → Nat
     else
       cuAcc
 
+/-- One slot, one unit, and no window: one test for what `rawStrideOf`, `rawMaxCuOf` and the window classifier find out in a chain of them. -/
+@[inline] private def unitTag (lo : UInt64) : Bool := lo.toUInt8 < 19 && lo.toUInt8 != 6
+
+private theorem unitTag_facts {lo : UInt64} (h : unitTag lo = true) :
+    IrOpView.byte0 lo < 19 ∧ rawStrideOf lo = 1 ∧ rawMaxCuOf lo = 1 := by
+  have e : IrOpView.byte0 lo = lo.toUInt8 := rfl
+  unfold unitTag at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq] at h
+  have hn : lo.toUInt8.toNat < 19 := UInt8.lt_iff_toNat_lt.mp h.1
+  have ne : ∀ k : UInt8, 19 ≤ k.toNat → (lo.toUInt8 == k) = false := fun k hk =>
+    beq_false_of_ne fun x => by rw [x] at hn; omega
+  have h29 : ¬ lo.toUInt8 ≥ 29 := fun x => by
+    have : 29 ≤ lo.toUInt8.toNat := UInt8.le_iff_toNat_le.mp x
+    omega
+  refine ⟨h.1, ?_, ?_⟩
+  · unfold rawStrideOf
+    simp only [e, beq_false_of_ne h.2, ne 28 (by decide), h29, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+  · unfold rawMaxCuOf
+    simp only [e, ne 19 (by decide), ne 28 (by decide), h29, Bool.false_eq_true, ↓reduceIte]
+
+private theorem slot_off {c n : UInt64} (h : c < n) (hn : n.toNat ≤ 2 ^ 32) : (16 * c).toNat = 16 * c.toNat := by
+  have := UInt64.lt_iff_toNat_lt.mp h
+  rw [UInt64.toNat_mul]; exact Nat.mod_eq_of_lt (by show 16 * c.toNat < 2 ^ 64; omega)
+
+private theorem rawLoAt_slab {ir : PackedIrProg} {c n : UInt64} (h : c < n) (hn : n.toNat ≤ 2 ^ 32) (hs : 16 * n.toNat ≤ ir.slots.size) :
+    FastByteSlab.baReadU64LE ir.slots (16 * c).toNat = rawLoAt ir c.toNat := by
+  have h' := UInt64.lt_iff_toNat_lt.mp h
+  rw [slot_off h hn]
+  unfold rawLoAt
+  dsimp only
+  rw [ite_eq_left (show 16 * c.toNat + 16 ≤ ir.slots.size by omega)]
+
+private theorem step_toNat {c n k : UInt64} (h : c < n) (hn : n.toNat ≤ 2 ^ 32) (hk : k.toNat < 2 ^ 32) : (c + k).toNat = c.toNat + k.toNat := by
+  have := UInt64.lt_iff_toNat_lt.mp h
+  rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
+
+private theorem small_toNat {n : Nat} (h : n < 2 ^ 32) : n.toUInt64.toNat = n := Nat.mod_eq_of_lt (by omega)
+
+/-- `sumBlockMaxCuLoop` on machine words. On `Nat` each step tests both operands of every sum and product for a big number. -/
+private def sumCuWords (ir : PackedIrProg) (e : UInt64) : Nat → UInt64 → UInt32 → UInt32
+  | 0, _, cu => cu
+  | fuel + 1, c, cu =>
+    if c < e then
+      let lo := FastByteSlab.baReadU64LE ir.slots (16 * c).toNat
+      if unitTag lo then sumCuWords ir e fuel (c + 1) (cu + 1)
+      else if lo.toUInt8 ≥ 20 && lo.toUInt8 < 28 then sumCuWords ir e fuel (c + 1) (cu + 1)
+      else sumCuWords ir e fuel (c + (rawStrideOf lo).toUInt64) (cu + (rawMaxCuOf lo).toUInt32)
+    else cu
+
+private theorem stride_lt (lo : UInt64) : rawStrideOf lo < 256 := by
+  unfold rawStrideOf
+  dsimp only
+  have := (IrOpView.byte2 lo).toNat_lt
+  repeat' split
+  all_goals omega
+
+private theorem maxCu_lt (lo : UInt64) : rawMaxCuOf lo < 256 := by
+  have hm : ∀ x : UInt8, machDecodeMacroCu x < 256 := fun x => by
+    have := x.toNat_lt
+    unfold machDecodeMacroCu IrOpView.decodeMacroCu
+    split <;> omega
+  unfold rawMaxCuOf
+  dsimp only
+  have := (IrOpView.byte1 lo).toNat_lt
+  have h1 := hm (IrOpView.byte3 lo &&& 15)
+  have h2 := hm (IrOpView.byte3 lo >>> 4)
+  repeat' split
+  all_goals omega
+
+/-- Frame and window operations too are one slot and one unit. -/
+private theorem winTag_facts {lo : UInt64} (h : (lo.toUInt8 ≥ 20 && lo.toUInt8 < 28) = true) : rawStrideOf lo = 1 ∧ rawMaxCuOf lo = 1 := by
+  have e : IrOpView.byte0 lo = lo.toUInt8 := rfl
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  have h1 : 20 ≤ lo.toUInt8.toNat := UInt8.le_iff_toNat_le.mp h.1
+  have h2 : lo.toUInt8.toNat < 28 := UInt8.lt_iff_toNat_lt.mp h.2
+  have ne : ∀ k : UInt8, k.toNat < 20 ∨ 28 ≤ k.toNat → (lo.toUInt8 == k) = false := fun k hk =>
+    beq_false_of_ne fun x => by rw [x] at h1 h2; omega
+  have h29 : ¬ lo.toUInt8 ≥ 29 := fun x => by
+    have : 29 ≤ lo.toUInt8.toNat := UInt8.le_iff_toNat_le.mp x
+    omega
+  constructor
+  · unfold rawStrideOf
+    simp only [e, ne 6 (by decide), ne 28 (by decide), h29, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+  · unfold rawMaxCuOf
+    simp only [e, ne 19 (by decide), ne 28 (by decide), h29, Bool.false_eq_true, ↓reduceIte]
+
+private theorem sumCuWords_eq (ir : PackedIrProg) (e : UInt64) (hn : e.toNat ≤ 2 ^ 32) (hs : 16 * e.toNat ≤ ir.slots.size) :
+    ∀ (fuel : Nat) (c : UInt64) (cu : UInt32), cu.toNat + 256 * fuel < 2 ^ 32 →
+      (sumCuWords ir e fuel c cu).toNat = sumBlockMaxCuLoop ir fuel c.toNat e.toNat cu.toNat
+  | 0, _, _, _ => rfl
+  | fuel + 1, c, cu, hc => by
+    rw [sumCuWords, sumBlockMaxCuLoop]
+    by_cases h : c < e
+    · rw [ite_eq_left h, ite_eq_left (UInt64.lt_iff_toNat_lt.mp h)]
+      dsimp only
+      rw [rawLoAt_slab h hn hs]
+      generalize rawLoAt ir c.toNat = lo
+      have h1 := stride_lt lo
+      have h2 := maxCu_lt lo
+      have h3 : ∀ x : UInt32, x.toNat < 256 → (cu + x).toNat = cu.toNat + x.toNat := fun x hx => by
+        rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
+      split
+      · rename_i hu
+        rw [sumCuWords_eq ir e hn hs fuel _ _ (by rw [h3 1 (by decide)]; show cu.toNat + 1 + _ < _; omega), step_toNat h hn (by decide),
+          h3 1 (by decide), (unitTag_facts hu).2.1, (unitTag_facts hu).2.2]
+        rfl
+      split
+      · rename_i hu
+        rw [sumCuWords_eq ir e hn hs fuel _ _ (by rw [h3 1 (by decide)]; show cu.toNat + 1 + _ < _; omega), step_toNat h hn (by decide),
+          h3 1 (by decide), (winTag_facts hu).1, (winTag_facts hu).2]
+        rfl
+      · have e1 : (rawStrideOf lo).toUInt64.toNat = rawStrideOf lo := small_toNat (by omega)
+        have e2 : (rawMaxCuOf lo).toUInt32.toNat = rawMaxCuOf lo := Nat.mod_eq_of_lt (by omega)
+        have h4 := h3 (rawMaxCuOf lo).toUInt32 (by omega)
+        rw [sumCuWords_eq ir e hn hs fuel _ _ (by omega), step_toNat h hn (by omega), h4, e1, e2]
+    · rw [ite_eq_right h, ite_eq_right fun x => h (UInt64.lt_iff_toNat_lt.mpr x)]
+
+private def sumBlockMaxCuLoopSlow (ir : PackedIrProg) : Nat → Nat → Nat → Nat → Nat
+  | 0, _, _, cuAcc => cuAcc
+  | fuel + 1, cur, endPc, cuAcc =>
+    if cur < endPc then
+      let lo := rawLoAt ir cur
+      sumBlockMaxCuLoopSlow ir fuel (cur + rawStrideOf lo) endPc (cuAcc + rawMaxCuOf lo)
+    else cuAcc
+
+private theorem sumSlow_eq (ir : PackedIrProg) : ∀ fuel cur endPc cu,
+    sumBlockMaxCuLoop ir fuel cur endPc cu = sumBlockMaxCuLoopSlow ir fuel cur endPc cu
+  | 0, _, _, _ => rfl
+  | fuel + 1, cur, endPc, cu => by
+    rw [sumBlockMaxCuLoop, sumBlockMaxCuLoopSlow]
+    dsimp only
+    rw [sumSlow_eq ir fuel]
+
+private def sumBlockMaxCuLoopFast (ir : PackedIrProg) (fuel cur endPc cuAcc : Nat) : Nat :=
+  if fuel < 0x800000 && cur < 0x80000000 && endPc < 0x80000000 && 16 * endPc ≤ ir.slots.size && cuAcc == 0 then
+    (sumCuWords ir endPc.toUInt64 fuel cur.toUInt64 0).toNat
+  else sumBlockMaxCuLoopSlow ir fuel cur endPc cuAcc
+
+@[csimp] private theorem sumBlockMaxCuLoop_eq_fast : sumBlockMaxCuLoop = sumBlockMaxCuLoopFast := by
+  funext ir fuel cur endPc cu
+  unfold sumBlockMaxCuLoopFast
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
+    have e1 : endPc.toUInt64.toNat = endPc := small_toNat (by omega)
+    rw [sumCuWords_eq ir _ (by omega) (by omega) fuel _ 0 (by show 0 + _ < _; omega), e1, small_toNat (by omega), h5]
+    rfl
+  · exact sumSlow_eq ir fuel cur endPc cu
+
+#trjitt_verify_axioms sumBlockMaxCuLoop_eq_fast
+
 /-- Record compact `FaultDesc` entries directly from raw slot words (`0` `IrOpView` boxes). -/
 @[inline] private def appendOpFaultDescsRaw (ir : PackedIrProg) (faults : Array FaultDesc)
     (pc blockMaxCu cuUsed : Nat) (lo : UInt64) : Array FaultDesc :=
@@ -596,6 +748,136 @@ def buildPlainSliceLoop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
         buildPlainSliceLoop ir ep endPc innerFuel (jCur + strideJ) (slCu + opCuJ)
     else
       (endPc.toUInt64 <<< 32) ||| slCu.toUInt64
+
+/-- The step of `buildPlainSliceLoop` on machine words, as long as the slots are plain at a glance. `slow` goes on from anything else. -/
+@[specialize] private def plainWords (ir : PackedIrProg) (e : UInt64) (slow : Nat → Nat → UInt32 → UInt64) : Nat → UInt64 → UInt32 → UInt64
+  | 0, j, cu => slow 0 j.toNat cu
+  | fuel + 1, j, cu =>
+    if j < e then
+      let lo := FastByteSlab.baReadU64LE ir.slots (16 * j).toNat
+      if unitTag lo then plainWords ir e slow fuel (j + 1) (cu + 1)
+      else if lo.toUInt8 ≥ 24 && lo.toUInt8 < 28 then (j <<< 32) ||| cu.toUInt64
+      else if lo.toUInt8 ≥ 20 && lo.toUInt8 < 24 then plainWords ir e slow fuel (j + 1) (cu + 1)
+      else slow (fuel + 1) j.toNat cu
+    else slow (fuel + 1) j.toNat cu
+
+private def buildPlainSliceLoopSlow (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) :
+    Nat → Nat → UInt32 → UInt64
+  | 0, jCur, slCu =>
+    let slEndPc : UInt32 := if jCur < ep then jCur.toUInt32 else endPc
+    (slEndPc.toUInt64 <<< 32) ||| slCu.toUInt64
+  | innerFuel + 1, jCur, slCu =>
+    if jCur < ep then
+      let lo := rawLoAt ir jCur
+      let tag := IrOpView.byte0 lo
+      let stopsPlain : Bool :=
+        tag == 24 ||
+        (tag ≥ 29 && MacroKind.ofU8 (IrOpView.byte1 lo) == .pubkeyEqBranch) ||
+        fastWinInfoRawCPS ir jCur lo (fun _ _ _ _ _ => true) (fun _ => false)
+      if stopsPlain then
+        (jCur.toUInt32.toUInt64 <<< 32) ||| slCu.toUInt64
+      else
+        buildPlainSliceLoopSlow ir ep endPc innerFuel (jCur + rawStrideOf lo) (slCu + (rawMaxCuOf lo).toUInt32)
+    else
+      (endPc.toUInt64 <<< 32) ||| slCu.toUInt64
+
+private theorem plainSlow_eq (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) : ∀ fuel j cu,
+    buildPlainSliceLoop ir ep endPc fuel j cu = buildPlainSliceLoopSlow ir ep endPc fuel j cu
+  | 0, _, _ => rfl
+  | fuel + 1, j, cu => by
+    rw [buildPlainSliceLoop, buildPlainSliceLoopSlow]
+    dsimp only
+    rw [plainSlow_eq ir ep endPc fuel]
+
+/-- A tag below 24, `lddw` and `nop` aside, neither stops a plain slice nor costs or spans more than one. -/
+private theorem plain_step (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) (fuel j : Nat) (cu : UInt32) (hj : j < ep)
+    (h : IrOpView.byte0 (rawLoAt ir j) < 24) (h6 : IrOpView.byte0 (rawLoAt ir j) ≠ 6) (h19 : IrOpView.byte0 (rawLoAt ir j) ≠ 19) :
+    buildPlainSliceLoop ir ep endPc (fuel + 1) j cu = buildPlainSliceLoop ir ep endPc fuel (j + 1) (cu + 1) := by
+  rw [buildPlainSliceLoop, ite_eq_left hj]
+  dsimp only
+  generalize hg : IrOpView.byte0 (rawLoAt ir j) = t at h h6 h19
+  have hn : t.toNat < 24 := UInt8.lt_iff_toNat_lt.mp h
+  have ne : ∀ k : UInt8, 24 ≤ k.toNat → (t == k) = false := fun k hk =>
+    beq_false_of_ne fun x => by rw [x] at hn; omega
+  have h29 : ¬ t ≥ 29 := fun x => by
+    have : 29 ≤ t.toNat := UInt8.le_iff_toNat_le.mp x
+    omega
+  simp only [fastWinInfoRawCPS, rawStrideOf, rawMaxCuOf, hg, ne 24 (by decide), ne 25 (by decide), ne 26 (by decide), ne 27 (by decide),
+    ne 28 (by decide), beq_false_of_ne h6, beq_false_of_ne h19, h29, decide_false, Bool.false_and, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+  rfl
+
+/-- A window operation stops it. -/
+private theorem plain_stop (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) (fuel j : Nat) (cu : UInt32) (hj : j < ep)
+    (h : IrOpView.byte0 (rawLoAt ir j) = 24 ∨ IrOpView.byte0 (rawLoAt ir j) = 25 ∨ IrOpView.byte0 (rawLoAt ir j) = 26 ∨
+      IrOpView.byte0 (rawLoAt ir j) = 27) :
+    buildPlainSliceLoop ir ep endPc (fuel + 1) j cu = (j.toUInt32.toUInt64 <<< 32) ||| cu.toUInt64 := by
+  rw [buildPlainSliceLoop, ite_eq_left hj]
+  dsimp only
+  refine ite_eq_left ?_
+  rcases h with h | h | h | h <;> simp only [h, fastWinInfoRawCPS] <;> rfl
+
+private theorem plainWords_eq (ir : PackedIrProg) (e : UInt64) (endPc : UInt32) (hn : e.toNat ≤ 2 ^ 32) (hs : 16 * e.toNat ≤ ir.slots.size) :
+    ∀ (fuel : Nat) (j : UInt64) (cu : UInt32),
+      plainWords ir e (buildPlainSliceLoopSlow ir e.toNat endPc) fuel j cu = buildPlainSliceLoop ir e.toNat endPc fuel j.toNat cu
+  | 0, _, _ => (plainSlow_eq ..).symm
+  | fuel + 1, j, cu => by
+    rw [plainWords]
+    by_cases h : j < e
+    · have h' := UInt64.lt_iff_toNat_lt.mp h
+      rw [ite_eq_left h]
+      dsimp only
+      rw [rawLoAt_slab h hn hs]
+      have e1 : (j + 1).toNat = j.toNat + 1 := step_toNat h hn (by decide)
+      have b0 : ∀ lo : UInt64, IrOpView.byte0 lo = lo.toUInt8 := fun _ => rfl
+      split
+      · rename_i hu
+        have hf := (unitTag_facts hu).1
+        have h6 : IrOpView.byte0 (rawLoAt ir j.toNat) ≠ 6 := by
+          unfold unitTag at hu; simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at hu; exact hu.2
+        have hf' : (IrOpView.byte0 (rawLoAt ir j.toNat)).toNat < 19 := UInt8.lt_iff_toNat_lt.mp hf
+        rw [plainWords_eq ir e endPc hn hs fuel, e1, plain_step ir _ endPc fuel _ cu h' (UInt8.lt_iff_toNat_lt.mpr (by show _ < 24; omega)) h6
+          (fun x => by rw [x] at hf'; exact absurd hf' (by decide))]
+      split
+      · rename_i hw
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hw
+        have w1 : 24 ≤ (rawLoAt ir j.toNat).toUInt8.toNat := UInt8.le_iff_toNat_le.mp hw.1
+        have w2 : (rawLoAt ir j.toNat).toUInt8.toNat < 28 := UInt8.lt_iff_toNat_lt.mp hw.2
+        rw [plain_stop ir _ endPc fuel _ cu h' (by
+          simp only [b0, ← UInt8.toNat_inj]
+          show _ = 24 ∨ _ = 25 ∨ _ = 26 ∨ _ = 27
+          omega)]
+        congr 2
+        apply UInt64.toNat_inj.mp
+        rw [UInt32.toNat_toUInt64]
+        exact (Nat.mod_eq_of_lt (by omega)).symm
+      split
+      · rename_i hw
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hw
+        have w1 : 20 ≤ (rawLoAt ir j.toNat).toUInt8.toNat := UInt8.le_iff_toNat_le.mp hw.1
+        rw [plainWords_eq ir e endPc hn hs fuel, e1, plain_step ir _ endPc fuel _ cu h' hw.2
+          (fun x => by rw [b0] at x; rw [x] at w1; exact absurd w1 (by decide)) (fun x => by rw [b0] at x; rw [x] at w1; exact absurd w1 (by decide))]
+      · exact (plainSlow_eq ..).symm
+    · rw [ite_eq_right h]; exact (plainSlow_eq ..).symm
+
+@[inline] private def buildPlainSliceLoopFast (ir : PackedIrProg) (ep : Nat) (endPc : UInt32) (fuel j : Nat) (cu : UInt32) : UInt64 :=
+  if ep < 0x80000000 && j < 0x80000000 && 16 * ep ≤ ir.slots.size then
+    plainWords ir ep.toUInt64 (buildPlainSliceLoopSlow ir ep endPc) fuel j.toUInt64 cu
+  else buildPlainSliceLoopSlow ir ep endPc fuel j cu
+
+@[csimp] private theorem buildPlainSliceLoop_eq_fast : buildPlainSliceLoop = buildPlainSliceLoopFast := by
+  funext ir ep endPc fuel j cu
+  unfold buildPlainSliceLoopFast
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨h1, h2⟩, h3⟩ := h
+    have e1 : ep.toUInt64.toNat = ep := small_toNat (by omega)
+    have := plainWords_eq ir ep.toUInt64 endPc (by omega) (by omega) fuel j.toUInt64 cu
+    rw [e1, small_toNat (by omega)] at this
+    exact this.symm
+  · exact plainSlow_eq ir ep endPc fuel j cu
+
+#trjitt_verify_axioms buildPlainSliceLoop_eq_fast
 
 /-- Finalize one guarded slice from unboxed scalar state and push onto `sls` (`0` tuple boxes). -/
 @[inline] def finishGuardedSlicePush (ep : Nat) (endPc : UInt32)
@@ -1048,6 +1330,76 @@ def directBoundsLoop (hot : PackedIrProg) :
       let ends := if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32 else ends
       directBoundsLoop hot n (pc+1) (starts.push pc.toUInt32) (ends.push hot.numSlots.toUInt32)
     else directBoundsLoop hot n (pc+1) starts ends
+
+/-- `BitSet.test` on a machine word. -/
+@[inline] private def bitAt (b : ByteArray) (c : UInt64) : Bool :=
+  let k := (c >>> 3).toNat
+  if k < b.size then ((b.get! k >>> (c.toUInt8 &&& 7)) &&& 1) == 1 else false
+
+private theorem bitAt_eq (bs : BitSet) (c : UInt64) : bitAt bs.bytes c = bs.test c.toNat := by
+  have h1 : (c >>> 3).toNat = c.toNat / 8 := by
+    rw [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; rfl
+  have h2 : c.toUInt8 &&& 7 = (c.toNat % 8).toUInt8 := by
+    apply UInt8.toNat_inj.mp
+    rw [UInt8.toNat_and, UInt64.toNat_toUInt8, show (7 : UInt8).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    show _ = c.toNat % 8 % 256
+    omega
+  unfold bitAt BitSet.test
+  simp only [h1, h2]
+
+private def directBoundsWords (leaders : ByteArray) (total : UInt32) :
+    Nat → UInt64 → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
+  | 0, _, starts, ends => (starts, ends)
+  | n+1, c, starts, ends =>
+    if bitAt leaders c then
+      let ends := if starts.size > 0 then ends.set! (starts.size - 1) c.toUInt32 else ends
+      directBoundsWords leaders total n (c+1) (starts.push c.toUInt32) (ends.push total)
+    else directBoundsWords leaders total n (c+1) starts ends
+
+private theorem directBoundsWords_eq (hot : PackedIrProg) : ∀ (n : Nat) (c : UInt64) (starts ends : Array UInt32), c.toNat + n < 2 ^ 64 →
+    directBoundsWords hot.leaders.bytes hot.numSlots.toUInt32 n c starts ends = directBoundsLoop hot n c.toNat starts ends
+  | 0, _, _, _, _ => rfl
+  | n+1, c, starts, ends, h => by
+    have e1 : (c + 1).toNat = c.toNat + 1 := by rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by show c.toNat + 1 < _; omega)
+    have e2 : c.toUInt32 = c.toNat.toUInt32 := by
+      apply UInt32.toNat_inj.mp; rw [UInt64.toNat_toUInt32]; rfl
+    rw [directBoundsWords, directBoundsLoop, bitAt_eq]
+    unfold PackedIrProg.isLeader
+    split
+    · dsimp only; rw [directBoundsWords_eq hot n _ _ _ (by omega), e1, e2]
+    · rw [directBoundsWords_eq hot n _ _ _ (by omega), e1]
+
+private def directBoundsLoopSlow (hot : PackedIrProg) :
+    Nat → Nat → Array UInt32 → Array UInt32 → Array UInt32 × Array UInt32
+  | 0, _, starts, ends => (starts, ends)
+  | n+1, pc, starts, ends =>
+    if hot.isLeader pc then
+      let ends := if starts.size > 0 then ends.set! (starts.size - 1) pc.toUInt32 else ends
+      directBoundsLoopSlow hot n (pc+1) (starts.push pc.toUInt32) (ends.push hot.numSlots.toUInt32)
+    else directBoundsLoopSlow hot n (pc+1) starts ends
+
+private theorem directBoundsSlow_eq (hot : PackedIrProg) : ∀ n pc starts ends,
+    directBoundsLoop hot n pc starts ends = directBoundsLoopSlow hot n pc starts ends
+  | 0, _, _, _ => rfl
+  | n+1, pc, starts, ends => by
+    rw [directBoundsLoop, directBoundsLoopSlow]
+    dsimp only
+    rw [directBoundsSlow_eq hot n, directBoundsSlow_eq hot n]
+
+private def directBoundsLoopFast (hot : PackedIrProg) (n pc : Nat) (starts ends : Array UInt32) : Array UInt32 × Array UInt32 :=
+  if n < 0x80000000 && pc == 0 then directBoundsWords hot.leaders.bytes hot.numSlots.toUInt32 n 0 starts ends
+  else directBoundsLoopSlow hot n pc starts ends
+
+@[csimp] private theorem directBoundsLoop_eq_fast : directBoundsLoop = directBoundsLoopFast := by
+  funext hot n pc starts ends
+  unfold directBoundsLoopFast
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    rw [directBoundsWords_eq hot n 0 _ _ (by show 0 + n < _; omega), h.2]; rfl
+  · exact directBoundsSlow_eq hot n pc starts ends
+
+#trjitt_verify_axioms directBoundsLoop_eq_fast
 
 /-- Repartition the hot stream separately from raw indirect rejoin points.
     Do not index incoming liveness by block ID after the partition changes.
@@ -1814,6 +2166,36 @@ def localSlice (s : MachSlice) : MachSlice :=
     | .guarded1 g => .guarded1 { g with coldDeoptSliceId := 0 }
     | .guarded2 g h => .guarded2 { g with coldDeoptSliceId := 0 } { h with coldDeoptSliceId := 0 } }
 
+/-- Most slices are plain or the first guarded one of their block, whose number is 0 already. -/
+private def localSliceFast (s : MachSlice) : MachSlice :=
+  match s.kind with
+  | .plain => s
+  | .guarded1 g => if g.coldDeoptSliceId == 0 then s else { s with kind := .guarded1 { g with coldDeoptSliceId := 0 } }
+  | .guarded2 g h =>
+    if g.coldDeoptSliceId == 0 && h.coldDeoptSliceId == 0 then s
+    else { s with kind := .guarded2 { g with coldDeoptSliceId := 0 } { h with coldDeoptSliceId := 0 } }
+
+@[csimp] private theorem localSlice_eq_fast : localSlice = localSliceFast := by
+  funext s
+  obtain ⟨a, b, c, d, k⟩ := s
+  cases k with
+  | plain => rfl
+  | guarded1 g =>
+    obtain ⟨_, _, _, _, _, _, i⟩ := g
+    simp only [localSlice, localSliceFast]
+    split
+    · rename_i h; rw [beq_iff_eq] at h; subst h; rfl
+    · rfl
+  | guarded2 g h =>
+    obtain ⟨_, _, _, _, _, _, i⟩ := g
+    obtain ⟨_, _, _, _, _, _, j⟩ := h
+    simp only [localSlice, localSliceFast]
+    split
+    · rename_i h; simp only [Bool.and_eq_true, beq_iff_eq] at h; obtain ⟨h1, h2⟩ := h; subst h1; subst h2; rfl
+    · rfl
+
+#trjitt_verify_axioms localSlice_eq_fast
+
 /-- A single plain slice carries exactly the enclosing block bounds.
     The emitter and register planner can iterate those bounds directly. -/
 def compactSlices (s e : UInt32) (xs : Array MachSlice) : Array MachSlice :=
@@ -2013,6 +2395,63 @@ private theorem fill_eq (ir : PackedIrProg) : ∀ n next (t : Array CallxEntryKi
       · rw [← fill_eq]
         simp only [Array.set!_eq_setIfInBounds, Array.map_setIfInBounds, code]
       · exact fill_eq ir pc _ _
+
+private def fillWords (ir : PackedIrProg) : Nat → Array Nat → Array Nat
+  | 0, t => t
+  | pc+1, t =>
+    let c := pc.toUInt64
+    if bitAt ir.leaders.bytes c then fillWords ir pc t
+    else if (FastByteSlab.baReadU64LE ir.slots (16 * c).toNat).toUInt8 == 0 then fillWords ir pc t
+    else fillWords ir pc (t.set! pc (0x100000001 + c).toNat)
+
+private theorem fillWords_eq (ir : PackedIrProg) : ∀ (n : Nat) (t : Array Nat), n ≤ 2 ^ 31 → 16 * n ≤ ir.slots.size → fillWords ir n t = fill ir n t
+  | 0, _, _, _ => rfl
+  | pc+1, t, h, hs => by
+    have e1 : pc.toUInt64.toNat = pc := small_toNat (by omega)
+    have e2 : (0x100000001 + pc.toUInt64).toNat = midBase + pc.toUInt32.toNat := by
+      rw [UInt64.toNat_add, e1, show pc.toUInt32.toNat = pc from Nat.mod_eq_of_lt (by omega)]
+      exact Nat.mod_eq_of_lt (by show 0x100000001 + pc < _; omega)
+    have e3 : emptySlot ir pc = ((FastByteSlab.baReadU64LE ir.slots (16 * pc.toUInt64).toNat).toUInt8 == 0) := by
+      have := congrFun (congrFun emptySlot_eq_tag ir) pc
+      rw [this, rawLoAt_slab (n := (pc + 1).toUInt64) (UInt64.lt_iff_toNat_lt.mpr (by rw [e1, small_toNat (by omega)]; omega))
+        (by rw [small_toNat (by omega)]; omega) (by rw [small_toNat (by omega)]; omega), e1]
+      unfold emptyTag
+      rw [machSlotTag_eq]
+      unfold machSlotTagFast rawLoAt
+      dsimp only
+      split <;> rfl
+    rw [fillWords, fill]
+    dsimp only
+    rw [bitAt_eq, e1, e2, e3, fillWords_eq ir pc _ (by omega) (by omega), fillWords_eq ir pc _ (by omega) (by omega)]
+    unfold PackedIrProg.isLeader
+    split
+    · rfl
+    · cases ((FastByteSlab.baReadU64LE ir.slots (16 * pc.toUInt64).toNat).toUInt8 == 0) <;> rfl
+
+private def fillSlow (ir : PackedIrProg) : Nat → Array Nat → Array Nat
+  | 0, t => t
+  | pc+1, t =>
+    if ir.isLeader pc then fillSlow ir pc t
+    else if !emptySlot ir pc then fillSlow ir pc (t.set! pc (midBase + pc.toUInt32.toNat))
+    else fillSlow ir pc t
+
+private theorem fillSlow_eq (ir : PackedIrProg) : ∀ n t, fill ir n t = fillSlow ir n t
+  | 0, _ => rfl
+  | pc+1, t => by rw [fill, fillSlow, fillSlow_eq ir pc, fillSlow_eq ir pc]
+
+private def fillFast (ir : PackedIrProg) (n : Nat) (t : Array Nat) : Array Nat :=
+  if n ≤ 0x80000000 && 16 * n ≤ ir.slots.size then fillWords ir n t else fillSlow ir n t
+
+@[csimp] private theorem fill_eq_fast : fill = fillFast := by
+  funext ir n t
+  unfold fillFast
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact (fillWords_eq ir n t h.1 h.2).symm
+  · exact fillSlow_eq ir n t
+
+#trjitt_verify_axioms fill_eq_fast
 
 private def table (ir : PackedIrProg) (hs : Array Header) : Array Nat :=
   let n := ir.numSlots

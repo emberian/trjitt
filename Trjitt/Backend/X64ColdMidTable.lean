@@ -376,7 +376,7 @@ theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
   have hw := hle.words.1
   have D : Dict (sDeopt ir (drvInp plan)).coldRawPool := hf0.dict (by have := hmid.words.1; omega) (dict_init _)
   obtain ⟨hO, hE, hZ⟩ := midEntries_spec ir (drvInp plan).targets.size (fun pc => decide ((drvInp plan).targets[pc]! ≥ X64Stream.midBase)) D
-    (by omega) (by rw [← m1]; omega)
+    (by rw [← m1]; omega)
   rw [← m2] at hO hE hZ
   rw [← m1] at hO hZ
   rw [T.size] at hO

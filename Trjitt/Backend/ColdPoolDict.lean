@@ -44,29 +44,86 @@ def tokBytes (t : Token) : List UInt8 := word8 t.1 ++ (match t.2 with | some v =
 
 /-! ## The dictionary -/
 
-/-- **Every index the dictionary knows is the place of its word**, and word 0 is the end mark. -/
+/-- The words are whole, and word 0 is the end mark. That an index found is the place of its word needs no invariant: `findWord_spec`. -/
 structure Dict (p : ColdPool) : Prop where
   align : p.words.size % 8 = 0
   zero  : CodeBuf.SliceAt p.words 0 [0]
-  index : ∀ w i, p.index[w]? = some i → CodeBuf.SliceAt p.words (8 * i.toNat) (tokBytes (w, none))
-  wide  : ∀ w v i, p.wide[(w, v)]? = some i → CodeBuf.SliceAt p.words (8 * i.toNat) (tokBytes (w, some v))
 
 theorem dict_init (n : Nat) : Dict (ColdPool.init n) := by
   have e : (ColdPool.init n).words = CodeBuf.pushBytes (ByteArray.emptyWithCapacity (2 * n + 8)) (word8 0) := pushU64LE_eq _ _
   have h0 : CodeBuf.SliceAt (ColdPool.init n).words 0 (word8 0) := by
     rw [e]; exact CodeBuf.sliceAt_pushBytes (ByteArray.emptyWithCapacity (2 * n + 8)) (word8 0)
-  refine ⟨by rw [e, CodeBuf.pushBytes_size, word8_length]; simp [ByteArray.size, ByteArray.emptyWithCapacity]; rfl, ?_, fun w i h => ?_, fun w v i h => ?_⟩
-  · rw [show word8 0 = [0] ++ [0, 0, 0, 0, 0, 0, 0] by decide +kernel] at h0
-    exact (slice_append.mp h0).1
-  · simp [ColdPool.init] at h
-  · simp [ColdPool.init] at h
+  refine ⟨by rw [e, CodeBuf.pushBytes_size, word8_length]; simp [ByteArray.size, ByteArray.emptyWithCapacity]; rfl, ?_⟩
+  rw [show word8 0 = [0] ++ [0, 0, 0, 0, 0, 0, 0] by decide +kernel] at h0
+  exact (slice_append.mp h0).1
 
-theorem lookup_some {α : Type} [BEq α] [Hashable α] [EquivBEq α] [LawfulHashable α] {m : Std.HashMap α UInt32} {k : α} {i : UInt32}
-    (h : ColdPool.lookup m k = some i) : m[k]? = some i := by
-  unfold ColdPool.lookup at h
-  split at h
-  · cases h
-  · exact h
+/-- A word read is a word that stands there. -/
+theorem slice_of_read {b : ByteArray} {o : Nat} (h : o + 8 ≤ b.size) : CodeBuf.SliceAt b o (word8 (FastByteSlab.baReadU64LE b o)) := by
+  refine ⟨by rw [word8_length]; exact h, fun i hi => ?_⟩
+  rw [word8_length] at hi
+  have h4 : o + 4 ≤ b.size := by omega
+  have h8 : o + 4 + 4 ≤ b.size := by omega
+  simp only [word8, toBytesLE, List.getElem_map, List.getElem_range, FastByteSlab.baReadU64LE, FastByteSlab.baReadU32LE, h, h4, h8, ↓reduceIte,
+    Nat.add_assoc, Nat.reduceAdd]
+  apply UInt8.eq_of_toBitVec_eq
+  rw [byteToU8_toBitVec]
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  rcases i with _ | _ | _ | _ | _ | _ | _ | _ | i
+  all_goals first | omega | skip
+  all_goals
+    rcases j with _ | _ | _ | _ | _ | _ | _ | _ | j
+  all_goals first | omega | skip
+  all_goals
+    simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt32.toBitVec_toUInt64, UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft,
+      UInt8.toBitVec_toUInt32, BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.shiftLeft_eq',
+      BitVec.getLsbD_shiftLeft, BitVec.toNat_umod, UInt64.toNat_toBitVec, UInt32.toNat_toBitVec, UInt64.toNat_ofNat, UInt32.toNat_ofNat]
+    simp
+
+/-- **What a search returns is the place of its word**, whatever the table holds. -/
+theorem findWord_spec (words tab : ByteArray) (w mask : UInt64) : ∀ (fuel : Nat) (pos : UInt64),
+    (ColdPool.findWord words tab w mask fuel pos != 0) = true →
+      CodeBuf.SliceAt words (8 * (ColdPool.findWord words tab w mask fuel pos).toNat) (tokBytes (w, none))
+  | 0, _, h => absurd h (by simp [ColdPool.findWord])
+  | fuel + 1, pos, h => by
+    rw [ColdPool.findWord] at h ⊢
+    simp only [ColdPool.wordAt_eq] at h ⊢
+    split at h
+    · exact absurd h (by decide)
+    · rename_i h0
+      rw [ite_eq_right h0]
+      split at h
+      · rename_i hit
+        rw [ite_eq_left hit]
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hit
+        rw [tokBytes, List.append_nil, ← hit.1]
+        exact slice_of_read hit.2
+      · rename_i miss
+        rw [ite_eq_right miss]
+        exact findWord_spec words tab w mask fuel _ h
+
+theorem findPair_spec (words tab : ByteArray) (w v mask : UInt64) : ∀ (fuel : Nat) (pos : UInt64),
+    (ColdPool.findPair words tab w v mask fuel pos != 0) = true →
+      CodeBuf.SliceAt words (8 * (ColdPool.findPair words tab w v mask fuel pos).toNat) (tokBytes (w, some v))
+  | 0, _, h => absurd h (by simp [ColdPool.findPair])
+  | fuel + 1, pos, h => by
+    rw [ColdPool.findPair] at h ⊢
+    simp only [ColdPool.wordAt_eq] at h ⊢
+    split at h
+    · exact absurd h (by decide)
+    · rename_i h0
+      rw [ite_eq_right h0]
+      split at h
+      · rename_i hit
+        rw [ite_eq_left hit]
+        simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hit
+        obtain ⟨⟨h1, h2⟩, h3⟩ := hit
+        refine slice_append.mpr ⟨?_, ?_⟩
+        · rw [← h1]; exact slice_of_read (by omega)
+        · rw [word8_length]; dsimp only; rw [← h2]; exact slice_of_read h3
+      · rename_i miss
+        rw [ite_eq_right miss]
+        exact findPair_spec words tab w v mask fuel _ h
 
 /-- What interning a token leaves: a dictionary that knows it, with the words before it in place. -/
 structure Interned (p p' : ColdPool) (t : Token) (i : UInt32) : Prop where
@@ -78,8 +135,8 @@ structure Interned (p p' : ColdPool) (t : Token) (i : UInt32) : Prop where
 theorem intern_spec {p : ColdPool} (D : Dict p) (w : UInt64) (lit : Option UInt64)
     (hs : (p.intern w lit).1.words.size < 2 ^ 32) : Interned p (p.intern w lit).1 (w, lit) (p.intern w lit).2 := by
   obtain ⟨words, refs, index, wide⟩ := p
-  obtain ⟨d1, d2, d3, d4⟩ := D
-  dsimp only at d1 d2 d3 d4
+  obtain ⟨d1, d2⟩ := D
+  dsimp only at d1 d2
   have hoff : ∀ (ys : List UInt8), (CodeBuf.pushBytes words ys).size < 2 ^ 32 →
       8 * (words.size / 8).toUInt32.toNat = words.size := fun ys h => by
     rw [CodeBuf.pushBytes_size] at h
@@ -91,47 +148,33 @@ theorem intern_spec {p : ColdPool} (D : Dict p) (w : UInt64) (lit : Option UInt6
   | none =>
     unfold ColdPool.intern at hs ⊢
     dsimp only at hs ⊢
-    cases hl : ColdPool.lookup index w with
-    | some i => exact ⟨⟨d1, d2, d3, d4⟩, CodeBuf.IsPrefix.refl _, rfl, d3 w i (lookup_some hl)⟩
-    | none =>
-      rw [hl] at hs
+    by_cases hl : (ColdPool.lookupWord words index w != 0) = true
+    · rw [ite_eq_left hl]
+      exact ⟨⟨d1, d2⟩, CodeBuf.IsPrefix.refl _, rfl, findWord_spec words index w _ _ _ hl⟩
+    · rw [ite_eq_right hl] at hs ⊢
       dsimp only at hs ⊢
       have e : pushU64LE words w = CodeBuf.pushBytes words (tokBytes (w, none)) := by
         rw [pushU64LE_eq, tokBytes, List.append_nil]
       rw [e] at hs ⊢
       have hp := prefix_push words (tokBytes (w, none))
-      refine ⟨⟨?_, slice_mono d2 hp, fun w' i h => ?_, fun w' v i h => slice_mono (d4 w' v i h) hp⟩, hp, rfl, hat _ hs⟩
-      · show (CodeBuf.pushBytes words _).size % 8 = 0
-        rw [CodeBuf.pushBytes_size, tokBytes, List.append_nil, word8_length]; omega
-      · dsimp only at h
-        rw [Std.HashMap.getElem?_insert] at h
-        split at h
-        · rename_i he
-          have he' : w = w' := by simpa using he
-          cases h; subst he'; exact hat _ hs
-        · exact slice_mono (d3 w' i h) hp
+      refine ⟨⟨?_, slice_mono d2 hp⟩, hp, rfl, hat _ hs⟩
+      show (CodeBuf.pushBytes words _).size % 8 = 0
+      rw [CodeBuf.pushBytes_size, tokBytes, List.append_nil, word8_length]; omega
   | some v =>
     unfold ColdPool.intern at hs ⊢
     dsimp only at hs ⊢
-    cases hl : ColdPool.lookup wide (w, v) with
-    | some i => exact ⟨⟨d1, d2, d3, d4⟩, CodeBuf.IsPrefix.refl _, rfl, d4 w v i (lookup_some hl)⟩
-    | none =>
-      rw [hl] at hs
+    by_cases hl : (ColdPool.lookupPair words wide w v != 0) = true
+    · rw [ite_eq_left hl]
+      exact ⟨⟨d1, d2⟩, CodeBuf.IsPrefix.refl _, rfl, findPair_spec words wide w v _ _ _ hl⟩
+    · rw [ite_eq_right hl] at hs ⊢
       dsimp only at hs ⊢
       have e : pushU64LE (pushU64LE words w) v = CodeBuf.pushBytes words (tokBytes (w, some v)) := by
         rw [pushU64LE_eq, pushU64LE_eq, tokBytes, ← CodeBuf.pushBytes_append]
       rw [e] at hs ⊢
       have hp := prefix_push words (tokBytes (w, some v))
-      refine ⟨⟨?_, slice_mono d2 hp, fun w' i h => slice_mono (d3 w' i h) hp, fun w' v' i h => ?_⟩, hp, rfl, hat _ hs⟩
-      · show (CodeBuf.pushBytes words _).size % 8 = 0
-        rw [CodeBuf.pushBytes_size, tokBytes, List.length_append, word8_length, word8_length]; omega
-      · dsimp only at h
-        rw [Std.HashMap.getElem?_insert] at h
-        split at h
-        · rename_i he
-          have he' : (w, v) = (w', v') := by simpa using he
-          cases h; cases he'; exact hat _ hs
-        · exact slice_mono (d4 w' v' i h) hp
+      refine ⟨⟨?_, slice_mono d2 hp⟩, hp, rfl, hat _ hs⟩
+      show (CodeBuf.pushBytes words _).size % 8 = 0
+      rw [CodeBuf.pushBytes_size, tokBytes, List.length_append, word8_length, word8_length]; omega
 
 /-! ## References -/
 
@@ -169,7 +212,7 @@ theorem poolLe_intern (p : ColdPool) (w : UInt64) (lit : Option UInt64) : PoolLe
 
 theorem poolLe_pushRef (p : ColdPool) (i : UInt32) : PoolLe p (p.pushRef i) := by
   obtain ⟨words, refs, index, wide⟩ := p
-  refine ⟨CodeBuf.IsPrefix.refl _, ?_, fun _ h => ⟨h.align, h.zero, h.index, h.wide⟩⟩
+  refine ⟨CodeBuf.IsPrefix.refl _, ?_, fun _ h => ⟨h.align, h.zero⟩⟩
   show CodeBuf.IsPrefix refs (ColdPool.pushIndex refs i)
   rw [pushIndex_eq]; exact prefix_push _ _
 
@@ -208,9 +251,9 @@ theorem poolLe_appendRun (p : ColdPool) (ir : PackedIrProg) (sp ep cost : Nat) :
 theorem appendAt_eq (p : ColdPool) (ir : PackedIrProg) (sp ep cost : Nat) : p.appendAt ir sp ep cost =
     ((p.appendRun ir sp ep cost).1, p.refs.size.toUInt32, (p.appendRun ir sp ep cost).2) := rfl
 
-theorem poolLe_midGo (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (isEmpty : Nat → Bool) (buckets : UInt64) :
+theorem poolLe_midGo (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (isEmpty : Nat → Bool) (mask : UInt64) :
     ∀ (fuel pc : Nat) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray),
-      PoolLe p (ColdPool.addMidEntriesBy.go ir count mid empty isEmpty buckets pc fuel p offs memo).1 := by
+      PoolLe p (ColdPool.addMidEntriesBy.go ir count mid empty isEmpty mask pc fuel p offs memo).1 := by
   intro fuel
   induction fuel with
   | zero => intro pc p offs memo; exact .refl p
@@ -235,6 +278,8 @@ theorem poolLe_addMid (p : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Na
   unfold ColdPool.addMidEntriesBy
   exact (poolLe_intern p _ _).trans (poolLe_midGo _ _ _ _ _ _ _ _ _ _ _)
 
+#trjitt_verify_axioms findWord_spec
+#trjitt_verify_axioms findPair_spec
 #trjitt_verify_axioms intern_spec
 #trjitt_verify_axioms poolLe_appendRun
 #trjitt_verify_axioms poolLe_addMid

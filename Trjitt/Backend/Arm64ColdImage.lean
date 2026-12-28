@@ -194,7 +194,7 @@ theorem Setting.word (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (
   have hle := (midPool_le ir plan).words.1
   have D : Dict (cold ir plan).pool := F.coldGood.dict (by omega)
   have hw' : ((cold ir plan).pool.addMidEntries ir plan.callxTable).1.words.size < 2 ^ 32 := by rw [← em]; exact hw
-  obtain ⟨hO, hE, hZ⟩ := midEntries_spec ir plan.callxTable.size (fun pc => match plan.callxTable[pc]! with | .coldMidBlock .. => true | _ => false) D (by have := TT.small; omega) hw'
+  obtain ⟨hO, hE, hZ⟩ := midEntries_spec ir plan.callxTable.size (fun pc => match plan.callxTable[pc]! with | .coldMidBlock .. => true | _ => false) D hw'
   have eO : ((cold ir plan).pool.addMidEntriesBy ir plan.callxTable.size (fun pc => match plan.callxTable[pc]! with | .coldMidBlock .. => true | _ => false)) = midPool ir plan (cold ir plan).pool := em.symm
   rw [eO] at hO hE hZ
   have fin' : ∀ {i : UInt32} {tok : Token}, tableWord ir plan pc = 0x80000000 ||| i → i.toNat < 2 ^ 29 → CodeBuf.SliceAt (thePool ir plan).words (8 * i.toNat) (tokBytes tok) → tok = textTok ir pc →

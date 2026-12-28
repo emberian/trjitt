@@ -139,7 +139,7 @@ theorem Issued.streamed {p q : ColdPool} {toks : List Token} (h : Issued p toks 
   | stop p =>
     have e : (p.pushRef 0).refs = CodeBuf.pushBytes p.refs (refBytes 0) := by
       obtain ⟨ws, rs, ix, wd⟩ := p; exact pushIndex_eq rs 0
-    refine ⟨⟨D.align, D.zero, D.index, D.wide⟩, CodeBuf.IsPrefix.refl _, by rw [e]; exact prefix_push _ _, ?_⟩
+    refine ⟨⟨D.align, D.zero⟩, CodeBuf.IsPrefix.refl _, by rw [e]; exact prefix_push _ _, ?_⟩
     intro img W k r hW h1 h2
     rw [e] at h2
     exact .stop (refAt_of_slice (h2.slice (CodeBuf.sliceAt_pushBytes p.refs (refBytes 0)))) (by
@@ -157,7 +157,7 @@ theorem Issued.streamed {p q : ColdPool} {toks : List Token} (h : Issued p toks 
         cases lit <;> simp only [ColdPool.intern] <;> split <;> simp only [pushU64LE_size] <;> omega
     have hs1 : (p.intern w lit).1.words.size < 2 ^ 32 := Nat.lt_of_le_of_lt (by have := hle hq; generalize (p.intern w lit).1 = p1 at this ⊢; obtain ⟨_, _, _, _⟩ := p1; exact this) hs
     have I := intern_spec D w lit hs1
-    have S := ih ⟨I.dict.align, I.dict.zero, I.dict.index, I.dict.wide⟩ hs
+    have S := ih ⟨I.dict.align, I.dict.zero⟩ hs
     have e : ((p.intern w lit).1.pushRef (p.intern w lit).2).refs = CodeBuf.pushBytes p.refs (refBytes (p.intern w lit).2) := by
       rw [← I.refs]
       generalize (p.intern w lit).1 = p1

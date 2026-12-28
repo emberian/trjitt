@@ -23,7 +23,7 @@ extern lean_obj_res trjitt_ba_push_fixup(lean_obj_arg ba, uint32_t pos, uint32_t
     static inline __attribute__((unused)) TYPE trjitt_inl_read_u##BITS(b_lean_obj_arg ba, b_lean_obj_arg off_obj) {           \
         if (LEAN_UNLIKELY(!lean_is_scalar(off_obj))) return 0;                                                                \
         size_t off = lean_unbox(off_obj), sz = lean_sarray_size(ba);                                                          \
-        if (LEAN_UNLIKELY(off > sz || sz - off < sizeof(TYPE))) return 0;                                                     \
+        if (LEAN_UNLIKELY(off + sizeof(TYPE) > sz)) return 0; /* off < 2^63, no carry */                                      \
         TYPE v;                                                                                                               \
         __builtin_memcpy(&v, lean_sarray_cptr(ba) + off, sizeof v);                                                           \
         return v;                                                                                                             \
@@ -31,7 +31,7 @@ extern lean_obj_res trjitt_ba_push_fixup(lean_obj_arg ba, uint32_t pos, uint32_t
     static inline __attribute__((unused)) lean_obj_res trjitt_inl_write_u##BITS(lean_obj_arg ba, b_lean_obj_arg off_obj, TYPE v) { \
         if (LEAN_UNLIKELY(!lean_is_scalar(off_obj))) return ba;                                                               \
         size_t off = lean_unbox(off_obj), sz = lean_sarray_size(ba);                                                          \
-        if (LEAN_UNLIKELY(off > sz || sz - off < sizeof(TYPE))) return ba;                                                    \
+        if (LEAN_UNLIKELY(off + sizeof(TYPE) > sz)) return ba;                                                                \
         lean_object *out = LEAN_LIKELY(lean_is_exclusive(ba)) ? ba : lean_sarray_ensure_exclusive(ba);                        \
         __builtin_memcpy(lean_sarray_cptr(out) + off, &v, sizeof v);                                                          \
         return out;                                                                                                           \
@@ -63,7 +63,7 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_array_push(lean_ob
 
 static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_pair(lean_obj_arg ba, uint8_t a, uint8_t b) {
     size_t n = lean_sarray_size(ba);
-    if (LEAN_LIKELY(lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 2U)) {
+    if (LEAN_LIKELY(lean_is_exclusive(ba) && n + 2U <= lean_sarray_capacity(ba))) {
         uint8_t *dst = lean_sarray_cptr(ba) + n;
         dst[0] = a;
         dst[1] = b;
@@ -75,7 +75,7 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_pair(lean_obj
 
 static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_triple(lean_obj_arg ba, uint8_t a, uint8_t b, uint8_t c) {
     size_t n = lean_sarray_size(ba);
-    if (LEAN_LIKELY(lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 3U)) {
+    if (LEAN_LIKELY(lean_is_exclusive(ba) && n + 3U <= lean_sarray_capacity(ba))) {
         uint8_t *dst = lean_sarray_cptr(ba) + n;
         dst[0] = a;
         dst[1] = b;
@@ -88,7 +88,7 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_triple(lean_o
 
 static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_u32_le(lean_obj_arg ba, uint32_t v) {
     size_t n = lean_sarray_size(ba);
-    if (LEAN_LIKELY(lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 4U)) {
+    if (LEAN_LIKELY(lean_is_exclusive(ba) && n + 4U <= lean_sarray_capacity(ba))) {
         __builtin_memcpy(lean_sarray_cptr(ba) + n, &v, 4U);
         lean_sarray_set_size(ba, n + 4U);
         return ba;
@@ -98,7 +98,7 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_u32_le(lean_o
 
 static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_u64_le(lean_obj_arg ba, uint64_t v) {
     size_t n = lean_sarray_size(ba);
-    if (LEAN_LIKELY(lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 8U)) {
+    if (LEAN_LIKELY(lean_is_exclusive(ba) && n + 8U <= lean_sarray_capacity(ba))) {
         __builtin_memcpy(lean_sarray_cptr(ba) + n, &v, 8U);
         lean_sarray_set_size(ba, n + 8U);
         return ba;
@@ -110,7 +110,7 @@ static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_fixup(
     lean_obj_arg ba, uint32_t pos, uint32_t target, uint8_t kind
 ) {
     size_t n = lean_sarray_size(ba);
-    if (LEAN_LIKELY(lean_is_exclusive(ba) && lean_sarray_capacity(ba) - n >= 9U)) {
+    if (LEAN_LIKELY(lean_is_exclusive(ba) && n + 9U <= lean_sarray_capacity(ba))) {
         uint8_t *dst = lean_sarray_cptr(ba) + n;
         __builtin_memcpy(dst, &pos, 4U);
         __builtin_memcpy(dst + 4U, &target, 4U);

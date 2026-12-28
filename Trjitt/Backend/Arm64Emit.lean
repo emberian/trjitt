@@ -1610,7 +1610,7 @@ private structure IdxRange where
   start : Nat
   stop  : Nat
 
-@[inline] private def IdxRange.forInLoop {m : Type u → Type v} [Monad m] {β : Type u}
+@[specialize] private def IdxRange.forInLoop {m : Type u → Type v} [Monad m] {β : Type u}
     (i : Nat) (rem : Nat) (acc : β) (f : Nat → β → m (ForInStep β)) : m β :=
   match rem with
   | 0 => pure acc
@@ -1619,7 +1619,7 @@ private structure IdxRange where
     | .done b  => pure b
     | .yield b => forInLoop (i + 1) n b f
 
-private instance [Monad m] : ForIn m IdxRange Nat where
+@[inline] private instance [Monad m] : ForIn m IdxRange Nat where
   forIn r init f := IdxRange.forInLoop r.start (r.stop - r.start) init f
 
 /-- Per-island block range `[startBlk, endBlk)` keeping each island `<= 640 KiB` (`163,840` words). -/
@@ -2139,6 +2139,18 @@ def walkSlotsRaw (ir : PackedIrProg) (c : SliceCtx) (n : Nat) (t : SlotWalk) : S
 
 #trjitt_verify_axioms walkSlots_eq_raw
 
+/-- The environment as one object. Inlined, its thirty fields would be captured one by one by every loop body of the driver. -/
+@[noinline] def EmitEnv.held (e : EmitEnv) : EmitEnv := e
+
+/-- The environment of block `bi`. Upper bounds use long branches. Stay within the hot island so no unmeasured cold footer can intervene. -/
+@[noinline] def EmitEnv.atBlock (e : EmitEnv) (near : UInt32 → Bool) (bounds : Array Nat) (bi : Nat) : EmitEnv :=
+  { e with
+    isNearBlock := near
+    bitNear := fun tgt => near tgt && bounds[max bi tgt.toNat + 1]! - bounds[min bi tgt.toNat]! < 8192 }
+
+/-- The environment behind the slots of an island. -/
+@[noinline] def EmitEnv.inIsland (e : EmitEnv) (near : UInt32 → Bool) : EmitEnv := { e with isNearBlock := near }
+
 /-- Emit code and fixups. The first targets already contain the block offsets. -/
 def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) : CodeBuf × Array UInt32 :=
   let nBlks := plan.blocks.size
@@ -2194,7 +2206,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       let bid := pcToBlkArr[pc]!
       if bid == 0xFFFFFFFF then epOverrunId else bid
     else epOverrunId
-  let baseEnv : EmitEnv := {
+  let baseEnv : EmitEnv := EmitEnv.held {
     ver := plan.version, cfg := plan.cfg, numSlots := nSlots
     hasInternalCalls := plan.hasInternalCalls, hasSyscalls := plan.hasSyscalls
     hasCallReg := plan.hasCallReg
@@ -2279,15 +2291,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
         buf := emitBlockHeaderToBuf buf blk.blockMaxCu oocTgt
         -- The word in front of the last operation emitted so far
         let mut last : UInt32 := buf.bytes.size.toUInt32
-        let slotEnv : EmitEnv := {
-          baseEnv with
-          isNearBlock := isNearInIsland
-          -- Upper bounds use long branches. Stay within the hot
-          -- island so no unmeasured cold footer can intervene.
-          bitNear := fun tgt =>
-            isNearInIsland tgt &&
-              bounds[max bi tgt.toNat + 1]! - bounds[min bi tgt.toNat]! < 8192
-        }
+        let slotEnv := baseEnv.atBlock isNearInIsland bounds bi
         -- Emit slices inside block, queueing island-local fault & deopt stubs as needed
         for si in IdxRange.mk 0 blk.slices.size do
           let sl := blk.slices[si]!
@@ -2351,7 +2355,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
           -- The checks of this slice serve the next block too: enter it behind its own. A cold replay goes on at the original branch.
           if si == 0 && edges[bi]!.reuseNext && isNearInIsland (bi + 1).toUInt32 then
             let pc := sl.endPc.toNat
-            buf := emitSharedEdgeToBuf buf { baseEnv with isNearBlock := isNearInIsland } pc (ir.getSlot pc)
+            buf := emitSharedEdgeToBuf buf (baseEnv.inIsland isNearInIsland) pc (ir.getSlot pc)
               plan.blocks[bi+1]!.blockMaxCu (bi + 1).toUInt32 (nBlks + 29 + (bi + 1)).toUInt32
           -- Mark resume point immediately after slice
           (buf, targetOffs) := buf.recordTarget targetOffs resumeTgt
@@ -2378,7 +2382,7 @@ def compileArm64BodyWithWorkers (workers : Nat) (ir : PackedIrProg) (plan : Mach
       let isNearInIsland (tgtId : UInt32) : Bool :=
         tgtId.toNat < blkToIsland.size && blkToIsland[tgtId.toNat]! == isl.islandId
       -- Flush this island's ultra-compact cold footer (`2` words/fault stub, `2` words/OOC, `5` words/deopt!)
-      let coldEnv : EmitEnv := { baseEnv with isNearBlock := isNearInIsland }
+      let coldEnv : EmitEnv := (baseEnv.inIsland isNearInIsland)
       (buf, targetOffs, faultTableBytes, faultCount) :=
         emitFaultStubs coldEnv helperFaultTableId islandFaultStubs buf targetOffs faultTableBytes faultCount
       for (oocTgt, desc) in islandOocTargets do

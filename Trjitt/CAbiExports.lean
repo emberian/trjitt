@@ -11,6 +11,7 @@ import Trjitt.Ir.PackedSem
 import Trjitt.Ir.CfgSummary
 import Trjitt.Ir.FastLiveness
 import Trjitt.Ir.FastFrontend
+import Trjitt.Ir.FrontWalk
 import Trjitt.Ir.DomWindowHoist
 import Trjitt.Ir.DeadStoreAndCopyDce
 import Trjitt.Ir.OptPreset

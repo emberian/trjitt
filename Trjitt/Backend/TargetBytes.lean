@@ -1,3 +1,4 @@
+import Trjitt.Ir.FrontWalk
 import Trjitt.Backend.X64Cover
 import Trjitt.Backend.X64Laid
 import Trjitt.Backend.Arm64CoverFast

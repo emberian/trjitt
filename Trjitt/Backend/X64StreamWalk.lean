@@ -283,6 +283,69 @@ theorem bounds_eq (hot : PackedIrProg) (cfg : CfgSummary) : bounds hot cfg = dir
   unfold bounds directBounds
   rw [h]
 
+/-! In slot order, every end is the next start. Retain one boundary vector
+and one final sentinel. The reordered path still needs both columns. -/
+
+private def edges (b : ByteArray) : Nat → UInt64 → UInt8 → Array UInt32 → Array UInt32
+  | 0, _, _, a => a
+  | n + 1, c, w, a =>
+    let w := if c &&& 7 == 0 then leaderByte b (c >>> 3).toNat else w
+    edges b n (c + 1) (w >>> 1) (if w &&& 1 == 1 then a.push c.toUInt32 else a)
+
+private def Adjacent (total : UInt32) (a b : Array UInt32) : Prop :=
+  b.size = a.size ∧ ∀ j, j < a.size → b[j]! = (a.push total)[j + 1]!
+
+private theorem push_at_end {a : Array UInt32} {x : UInt32} {j : Nat}
+    (e : j = a.size) (h : j < (a.push x).size) : (a.push x)[j] = x := by
+  subst j
+  exact Array.getElem_push_eq
+
+private theorem adjacent_step {a b : Array UInt32} {total : UInt32} (h : Adjacent total a b) (x : UInt32) :
+    Adjacent total (a.push x) ((if a.size > 0 then b.set! (a.size - 1) x else b).push total) := by
+  have he := h.1
+  let c := if a.size > 0 then b.set! (a.size - 1) x else b
+  have hc : c.size = a.size := by
+    unfold c
+    split <;> simp [Array.set!_eq_setIfInBounds, he]
+  change Adjacent total (a.push x) (c.push total)
+  refine ⟨by simp only [Array.size_push, hc], fun j hj => ?_⟩
+  rw [Array.size_push] at hj
+  rw [getElem!_pos _ _ (by rw [Array.size_push, hc]; omega),
+      getElem!_pos ((a.push x).push total) _ (by simp only [Array.size_push]; omega)]
+  by_cases last : j = a.size
+  · subst j
+    rw [push_at_end hc.symm, push_at_end (a := a.push x) (by simp)]
+  rw [Array.getElem_push_lt (by omega), Array.getElem_push_lt (by rw [Array.size_push]; omega)]
+  have pos : a.size > 0 := by omega
+  simp only [c, ite_eq_left pos, Array.set!_eq_setIfInBounds]
+  by_cases penult : j + 1 = a.size
+  · rw [push_at_end penult]
+    have ej : j = a.size - 1 := by omega
+    subst j
+    rw [Array.getElem_setIfInBounds_self]
+  · rw [Array.getElem_setIfInBounds_ne _ (by omega : a.size - 1 ≠ j), Array.getElem_push_lt (by omega)]
+    have prev := h.2 j (by omega)
+    rw [getElem!_pos _ _ (by omega), getElem!_pos _ _ (by rw [Array.size_push]; omega),
+      Array.getElem_push_lt (by omega)] at prev
+    exact prev
+
+private theorem edges_eq (b : ByteArray) (total : UInt32) :
+    ∀ n c w a z, Adjacent total a z →
+      let r := scan b total n c w a z
+      edges b n c w a = r.1 ∧ Adjacent total r.1 r.2 ∧ r.1.size ≤ a.size + n
+  | 0, _, _, _, _, h => ⟨rfl, h, Nat.le_refl _⟩
+  | n + 1, c, w, a, z, h => by
+    dsimp only
+    rw [edges, scan]
+    dsimp only
+    generalize (if c &&& 7 == 0 then leaderByte b (c >>> 3).toNat else w) = v
+    split
+    · obtain ⟨e, h', size⟩ := edges_eq b total n (c + 1) (v >>> 1) _ _ (adjacent_step h c.toUInt32)
+      rw [Array.size_push] at size
+      exact ⟨e, h', by omega⟩
+    · obtain ⟨e, h', size⟩ := edges_eq b total n (c + 1) (v >>> 1) _ _ h
+      exact ⟨e, h', by omega⟩
+
 /-! ### Where an indirect call goes -/
 
 /-- `X64Stream.fill` with the leader bits of eight slots in a register: the bit of slot `c - 1` is the highest of `w`. -/
@@ -418,6 +481,72 @@ def flagsOf (ir : PackedIrProg) (e : UInt32) : Nat → UInt32 → UInt32 → UIn
 
 @[inline] def close (out : ByteArray) (i s e units fl last sure : UInt32) : ByteArray :=
   put (put (put (put (put (put out (8 * i) s) (8 * i + 1) e) (8 * i + 2) units) (8 * i + 3) fl) (8 * i + 4) sure) (8 * i + 5) last
+
+theorem word_ix {j w : UInt32} (hj : j.toNat < 2 ^ 23) (hw : w.toNat < 8) : (8 * j + w).toNat = 8 * j.toNat + w.toNat := by
+  rw [UInt32.toNat_add, UInt32.toNat_mul, show (8 : UInt32).toNat = 8 from rfl]; omega
+
+private theorem same_set {a b : ByteArray} {p : Nat} {x y : UInt8} (h : a = b) (e : x = y) :
+    a.set! p x = b.set! p y := by rw [h, e]
+
+set_option maxHeartbeats 600000 in
+/-- Two adjacent words have exactly the representation read by the meter. -/
+private theorem write_pair (b : ByteArray) (p : Nat) (x y : UInt32) (h : p + 8 ≤ b.size) :
+    FastByteSlab.baWriteU64LE b p (IrOpView.packHi x y) =
+      FastByteSlab.baWriteU32LE (FastByteSlab.baWriteU32LE b p x) (p + 4) y := by
+  unfold FastByteSlab.baWriteU64LE
+  rw [ite_eq_left h]
+  have h' : p + 4 + 4 ≤ (FastByteSlab.baWriteU32LE b p x).size := by
+    rw [FastByteSlab.baWriteU32LE_size]; omega
+  rw [FastByteSlab.baWriteU32LE, ite_eq_left h', FastByteSlab.baWriteU32LE,
+      ite_eq_left (by omega : p + 4 ≤ b.size)]
+  simp only [Nat.add_assoc, Nat.reduceAdd]
+  iterate 8 (apply same_set)
+  · rfl
+  all_goals
+    apply UInt8.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp (disch := omega) [IrOpView.packHi, BitVec.getLsbD_of_ge]
+  all_goals
+    simp [show 8 + i < 32 by omega, show 16 + i < 32 by omega, show 24 + i < 32 by omega,
+      show ¬ 32 + i < 32 by omega, show ¬ 40 + i < 32 by omega,
+      show ¬ 48 + i < 32 by omega, show ¬ 56 + i < 32 by omega,
+      show 40 + i - 32 = 8 + i by omega, show 48 + i - 32 = 16 + i by omega,
+      show 56 + i - 32 = 24 + i by omega]
+
+/-- Keep the original partial writes on truncated records and wrapped indices. -/
+@[inline] private def closePacked (out : ByteArray) (i s e units fl last sure : UInt32) : ByteArray :=
+  if i < 0x800000 && off 2 (8 * i + 6) ≤ out.size then
+    let out := FastByteSlab.baWriteU64LE out (off 2 (8 * i)) (IrOpView.packHi s e)
+    let out := FastByteSlab.baWriteU64LE out (off 2 (8 * i + 2)) (IrOpView.packHi units fl)
+    FastByteSlab.baWriteU64LE out (off 2 (8 * i + 4)) (IrOpView.packHi sure last)
+  else close out i s e units fl last sure
+
+@[csimp] private theorem close_eq_packed : close = closePacked := by
+  funext out i s e u f l r
+  unfold closePacked
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    have hi : i.toNat < 2 ^ 23 := UInt32.lt_iff_toNat_lt.mp h.1
+    have ix (w : UInt32) (hw : w.toNat < 8) : off 2 (8 * i + w) = 32 * i.toNat + 4 * w.toNat := by
+      rw [SlotWord.off_eq (by decide), word_ix hi hw, show 2 ^ (2 : UInt64).toNat = 4 from rfl]
+      omega
+    have ix0 := ix 0 (by decide)
+    rw [UInt32.add_zero, show (0 : UInt32).toNat = 0 from rfl, Nat.mul_zero, Nat.add_zero] at ix0
+    have room := h.2
+    rw [ix 6 (by decide), show (6 : UInt32).toNat = 6 from rfl] at room
+    unfold close put
+    simp only [ix0, ix 1 (by decide), ix 2 (by decide), ix 3 (by decide), ix 4 (by decide), ix 5 (by decide),
+      show (1 : UInt32).toNat = 1 from rfl, show (2 : UInt32).toNat = 2 from rfl,
+      show (3 : UInt32).toNat = 3 from rfl, show (4 : UInt32).toNat = 4 from rfl,
+      show (5 : UInt32).toNat = 5 from rfl, Nat.reduceMul]
+    rw [write_pair _ _ r _ (by simp only [FastByteSlab.baWriteU64LE_size]; omega),
+        write_pair _ _ u _ (by simp only [FastByteSlab.baWriteU64LE_size]; omega),
+        write_pair _ _ s _ (by omega)]
+  · rfl
+
+#trjitt_verify_axioms close_eq_packed
 
 /-- Over the operations of block `i` from `pc` on. `cu` are the least units before it, `mx` the most. -/
 def tally (ir : PackedIrProg) (i s e : UInt32) : Nat → UInt32 → UInt32 → UInt32 → UInt32 → UInt32 → ByteArray → ByteArray
@@ -659,33 +788,50 @@ def survey (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
     else (((hs, os), bs), out)
 
 /-- With equal seeds the two header arrays get the same pushes, even when some
-    blocks are skipped. Keep one array until the end, then share it with the plan. -/
-private def surveyOne (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    blocks are skipped. The end column can be a shifted view of the starts. -/
+private def surveyRows (ir : PackedIrProg) (a b : Array UInt32) (shift : Nat) (live : Option BitSet) :
     Nat → Nat → Array Header → Array MachBlock → ByteArray → ((Array Header × Array Header) × Array MachBlock) × ByteArray
   | 0, _, hs, bs, out => (((hs, hs), bs), out)
   | n + 1, i, hs, bs, out =>
-    if i < cfg.blockStart.size && i < cfg.blockEnd.size then
-      let s := cfg.blockStart[i]!
-      let e := cfg.blockEnd[i]!
-      if s < e && e.toNat ≤ ir.numSlots && ir.isLeader s.toNat && Reach.keep live s.toNat then
+    if i < a.size && i + shift < b.size then
+      let s := a[i]!
+      let e := b[i + shift]!
+      if s < e && e.toNat ≤ ir.numSlots && bitOf ir.leaders.bytes s.toUInt64 && Reach.keep live s.toNat then
         let j := hs.size.toUInt32
         let out := tally ir j s e (e.toNat - s.toNat + 1) s 0 0 0 0 out
         let units := word out j 2
-        let b : MachBlock := if word out j 3 &&& 64 == 0 then ⟨j, s, e, units, 0x07ff, 0x07ff, #[]⟩ else cut ir j s e
+        let block : MachBlock := if word out j 3 &&& 64 == 0 then ⟨j, s, e, units, 0x07ff, 0x07ff, #[]⟩ else cut ir j s e
         let h : Header := ⟨j, s, e, units⟩
-        surveyOne ir cfg live n (i + 1) (hs.push h) (bs.push b) out
-      else surveyOne ir cfg live n (i + 1) hs bs out
+        surveyRows ir a b shift live n (i + 1) (hs.push h) (bs.push block) out
+      else surveyRows ir a b shift live n (i + 1) hs bs out
     else (((hs, hs), bs), out)
 
-private theorem surveyOne_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
-    ∀ n i hs bs out, surveyOne ir cfg live n i hs bs out = survey ir cfg live n i hs hs bs out
+private theorem surveyRows_eq (ir : PackedIrProg) (cfg : CfgSummary) (a b : Array UInt32)
+    (shift : Nat) (live : Option BitSet)
+    (hb : ∀ j, (decide (j < a.size) && decide (j + shift < b.size)) =
+      (decide (j < cfg.blockStart.size) && decide (j < cfg.blockEnd.size)))
+    (vals : ∀ j, j < cfg.blockStart.size → j < cfg.blockEnd.size →
+      a[j]! = cfg.blockStart[j]! ∧ b[j + shift]! = cfg.blockEnd[j]!) :
+    ∀ n i hs bs out, surveyRows ir a b shift live n i hs bs out = survey ir cfg live n i hs hs bs out
   | 0, _, _, _, _ => rfl
   | n + 1, i, hs, bs, out => by
-    rw [surveyOne, survey]
+    rw [surveyRows, survey, hb]
     split
-    · dsimp only
-      split <;> exact surveyOne_eq ir cfg live n _ _ _ _
+    · rename_i inside
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at inside
+      obtain ⟨s, e⟩ := vals i inside.1 inside.2
+      dsimp only
+      rw [s, e, bitOf_eq, UInt32.toNat_toUInt64]
+      change (if _ && ir.isLeader _ && _ then _ else _) = _
+      split <;> exact surveyRows_eq ir cfg a b shift live hb vals n _ _ _ _
     · rfl
+
+@[inline] private def surveyOne (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :=
+  surveyRows ir cfg.blockStart cfg.blockEnd 0 live
+
+private theorem surveyOne_eq (ir : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    ∀ n i hs bs out, surveyOne ir cfg live n i hs bs out = survey ir cfg live n i hs hs bs out :=
+  surveyRows_eq ir cfg _ _ 0 live (fun _ => rfl) (fun _ _ _ => ⟨rfl, rfl⟩)
 
 #trjitt_verify_axioms surveyOne_eq
 
@@ -700,9 +846,6 @@ structure Rec (ir : PackedIrProg) (out : ByteArray) (j : Nat) (h : Header) : Pro
 
 /-- Every header has its record. -/
 def Recs (ir : PackedIrProg) (hs : Array Header) (out : ByteArray) : Prop := ∀ j (h : j < hs.size), Rec ir out j hs[j]
-
-theorem word_ix {j w : UInt32} (hj : j.toNat < 2 ^ 23) (hw : w.toNat < 8) : (8 * j + w).toNat = 8 * j.toNat + w.toNat := by
-  rw [UInt32.toNat_add, UInt32.toNat_mul, show (8 : UInt32).toNat = 8 from rfl]; omega
 
 theorem close_size (out : ByteArray) (i s e u f l r : UInt32) : (close out i s e u f l r).size = out.size := by
   unfold close; simp only [X64Emit.Meter.put_size]
@@ -801,15 +944,64 @@ theorem survey_eq (ir : PackedIrProg) (hz : ir.slots.size % 16 = 0) (hN : ir.num
     callxTable := #[] }
   ⟨info, hs, (if cfg.hasCallReg then targets ir hs else #[]), fun i => bs[i]?.getD default⟩
 
+/-- Allocate at most one header and one block slot per candidate. In physical
+    order the sentinel closes the last block, even when there are no leaders. -/
+private def records (hot : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :=
+  if hot.slots.size % 16 == 0 && hot.numSlots < 0x800000 && cfg.rpoOrder.isEmpty then
+    let a := edges hot.leaders.bytes hot.numSlots 0 0 #[]
+    let n := a.size
+    let v := a.push hot.numSlots.toUInt32
+    surveyRows hot v v 1 live n 0 (Array.emptyWithCapacity n) (Array.emptyWithCapacity n)
+      (ElfReloc.zeroByteArray (32 * n))
+  else
+    let c := bounds hot cfg
+    let n := min c.blockStart.size c.blockEnd.size
+    if hot.slots.size % 16 == 0 && hot.numSlots < 0x800000 && n < 0x800000 then
+      surveyOne hot c live n 0 (Array.emptyWithCapacity n) (Array.emptyWithCapacity n)
+        (ElfReloc.zeroByteArray (32 * n))
+    else (walk hot c live n 0 #[] #[] #[], .empty)
+
+private theorem records_eq (hot : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :
+    records hot cfg live =
+      let c := bounds hot cfg
+      let n := min c.blockStart.size c.blockEnd.size
+      if hot.slots.size % 16 == 0 && hot.numSlots < 0x800000 && n < 0x800000 then
+        surveyOne hot c live n 0 #[] #[] (ElfReloc.zeroByteArray (32 * n))
+      else (walk hot c live n 0 #[] #[] #[], .empty) := by
+  unfold records
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    have small : hot.numSlots < 0x80000000 := by omega
+    have pair := edges_eq hot.leaders.bytes hot.numSlots.toUInt32 hot.numSlots 0 0 #[] #[]
+      ⟨rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
+    dsimp only at pair
+    obtain ⟨eq, adj, le⟩ := pair
+    simp only [bounds, BlockOrder.arrange, small, h.2, ↓reduceIte, eq]
+    generalize scan hot.leaders.bytes hot.numSlots.toUInt32 hot.numSlots 0 0 #[] #[] = r at adj le ⊢
+    obtain ⟨a, b⟩ := r
+    dsimp only at adj le ⊢
+    rw [adj.1, Nat.min_self]
+    have hn : a.size < 0x800000 := by simp only [Array.size_empty, Nat.zero_add] at le; omega
+    simp only [h.1.1, h.1.2, hn, decide_true, beq_self_eq_true, Bool.and_self, ↓reduceIte, surveyOne_eq]
+    apply surveyRows_eq
+    · intro j
+      simp only [Array.size_push, adj.1]
+      apply Bool.eq_iff_iff.mpr
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      omega
+    · intro j hj _
+      dsimp only at hj ⊢
+      refine ⟨?_, (adj.2 j hj).symm⟩
+      rw [getElem!_pos _ _ (by rw [Array.size_push]; omega), Array.getElem_push_lt hj, getElem!_pos a j hj]
+  · rfl
+
+#trjitt_verify_axioms records_eq
+
 /-- `X64Stream.build` with its blocks made, and the records of its headers; no record where the program is too large for them. -/
 def buildRecs (ir : PackedIrProg) (cfg : CfgSummary) : Input × ByteArray :=
   let hot := Reach.directView ir
-  let bounds := bounds hot cfg
-  let live := ReachWords.mask ir cfg
-  let n := min bounds.blockStart.size bounds.blockEnd.size
-  let (r, recs) :=
-    if hot.slots.size % 16 == 0 && hot.numSlots < 0x800000 && n < 0x800000 then surveyOne hot bounds live n 0 #[] #[] (ElfReloc.zeroByteArray (32 * n))
-    else (walk hot bounds live n 0 #[] #[] #[], .empty)
+  let (r, recs) := records hot cfg (ReachWords.mask ir cfg)
   (inputOf ir cfg r, recs)
 
 theorem buildRecs_eq (ir : PackedIrProg) (cfg : CfgSummary) :
@@ -824,6 +1016,8 @@ theorem buildRecs_eq (ir : PackedIrProg) (cfg : CfgSummary) :
     dsimp only
     simp only [targets_eq, Array.getElem?_map]
   unfold buildRecs
+  dsimp only
+  rw [records_eq]
   dsimp only
   rw [bounds_eq, ReachWords.mask_eq, surveyOne_eq]
   split

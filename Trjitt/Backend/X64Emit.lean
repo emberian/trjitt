@@ -105,21 +105,72 @@ abbrev pcCells (val : Nat → UInt32) (group : Nat) (start : CodeBuf) : CodeBuf 
 
 /-- Keep both accumulators separate across short cells. Only the group's
     final result needs a pair, and neither fixups nor labels change here. -/
-@[specialize] private def putCells (val : Nat → UInt32) :
+@[specialize] private def putCellsNat (val : Nat → UInt32) :
     Nat → Nat → ByteArray → Array UInt32 → ByteArray × Array UInt32
   | 0, _, bytes, tail => (bytes, tail)
   | n+1, pc, bytes, tail =>
     let v := val pc
     let small := v >= 0x40000000 && v < 0x4000ff00
     let u := if small then v.toUInt16 else 0xff00 + tail.size.toUInt16
-    putCells val n (pc+1) (CodeBuf.pushPair bytes u.toUInt8 (u >>> 8).toUInt8)
+    putCellsNat val n (pc+1) (CodeBuf.pushPair bytes u.toUInt8 (u >>> 8).toUInt8)
       (if small then tail else tail.push v)
+
+/-- Within a 256-cell group the absolute slot is also the loop counter.
+    Keep it unboxed and use the general loop if the exclusive end does not fit. -/
+@[specialize] private def putCells (val : Nat → UInt32) (stop pc : UInt32)
+    (bytes : ByteArray) (tail : Array UInt32) : ByteArray × Array UInt32 :=
+  if h : pc < stop then
+    let v := val pc.toNat
+    let small := v >= 0x40000000 && v < 0x4000ff00
+    let u := if small then v.toUInt16 else 0xff00 + tail.size.toUInt16
+    putCells val stop (pc + 1) (CodeBuf.pushPair bytes u.toUInt8 (u >>> 8).toUInt8)
+      (if small then tail else tail.push v)
+  else (bytes, tail)
+termination_by stop.toNat - pc.toNat
+decreasing_by
+  have hp := UInt32.lt_iff_toNat_lt.mp h
+  have hs := stop.toNat_lt
+  rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]
+  omega
+
+private theorem putCells_eq (val : Nat → UInt32) (stop : UInt32) :
+    ∀ (n : Nat) (pc : UInt32) (bytes : ByteArray) (tail : Array UInt32),
+      pc.toNat + n = stop.toNat →
+      putCells val stop pc bytes tail = putCellsNat val n pc.toNat bytes tail := by
+  intro n
+  induction n with
+  | zero =>
+    intro pc bytes tail eq
+    rw [putCells, dite_eq_right (show ¬ pc < stop from fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega), putCellsNat]
+  | succ n ih =>
+    intro pc bytes tail eq
+    have hs := stop.toNat_lt
+    have next : (pc + 1).toNat = pc.toNat + 1 := by
+      rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]
+      omega
+    have lt : pc < stop := UInt32.lt_iff_toNat_lt.mpr (by omega)
+    rw [putCells, dite_eq_left lt, putCellsNat, ih (pc+1) _ _ (by omega), next]
+
+@[inline] private def putGroup (val : Nat → UInt32) (pc : Nat) (bytes : ByteArray) :
+    ByteArray × Array UInt32 :=
+  if pc + 256 < 2 ^ 32 then putCells val (pc + 256).toUInt32 pc.toUInt32 bytes #[]
+  else putCellsNat val 256 pc bytes #[]
+
+private theorem putGroup_eq (val : Nat → UInt32) (pc : Nat) (bytes : ByteArray) :
+    putGroup val pc bytes = putCellsNat val 256 pc bytes #[] := by
+  unfold putGroup
+  split
+  · rename_i h
+    have hp : pc.toUInt32.toNat = pc := Nat.mod_eq_of_lt (by show pc < 2^32; omega)
+    have hs : (pc + 256).toUInt32.toNat = pc + 256 := Nat.mod_eq_of_lt h
+    rw [putCells_eq val _ 256 _ _ _ (by omega), hp]
+  · rfl
 
 @[inline] private def pcCellsFast (val : Nat → UInt32) (group : Nat) (start : CodeBuf) :
     CodeBuf × Array UInt32 :=
   match start with
   | ⟨bytes, pcs, fs⟩ =>
-    let (out, tail) := putCells val 256 (group*256) bytes #[]
+    let (out, tail) := putGroup val (group*256) bytes
     (⟨out, pcs, fs⟩, tail)
 
 @[csimp] theorem pcCells_eq_fast : pcCells = pcCellsFast := by
@@ -133,18 +184,18 @@ abbrev pcCells (val : Nat → UInt32) (group : Nat) (start : CodeBuf) : CodeBuf 
       pure (.yield (r.1.emitU16LE (0xff00 + r.2.size.toUInt16), r.2.push v))
   have loop : ∀ n pc b tl,
       (forIn (List.range' pc n) (CodeBuf.mk b pcs fs, tl) step : Id _).run =
-      let (out, tail) := putCells val n pc b tl
+      let (out, tail) := putCellsNat val n pc b tl
       (CodeBuf.mk out pcs fs, tail) := by
     intro n
     induction n with
     | zero => intros; rfl
     | succ n ih =>
       intro pc b tl
-      rw [List.range'_succ, List.forIn_cons, putCells]
+      rw [List.range'_succ, List.forIn_cons, putCellsNat]
       dsimp only [step]
       split <;> exact ih _ _ _
   unfold pcCells pcCellsFast
-  simp only [Id.run_bind, Id.run_pure, Std.Legacy.Range.forIn_eq_forIn_range']
+  simp only [Id.run_bind, Id.run_pure, putGroup_eq, Std.Legacy.Range.forIn_eq_forIn_range']
   have h := loop 256 (group*256) bytes #[]
   simp [Std.Legacy.Range.size, step] at h ⊢
   rw [h]

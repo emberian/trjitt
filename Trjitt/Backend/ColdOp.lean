@@ -1337,6 +1337,62 @@ private theorem memo_off (h mask : UInt64) :
     rw [UInt64.toNat_mul]; exact Nat.mod_eq_of_lt (by show _ * 12 < _; omega)
   exact ⟨h2, by rw [UInt64.toNat_add, h2]; exact Nat.mod_eq_of_lt (by show _ * 12 + 8 < _; omega)⟩
 
+/-- One indirect entry, shared by the natural and machine-word walks.
+    The continuation carries the pool and both arrays without a tuple per PC. -/
+@[inline] private def midStep (ir : PackedIrProg) (empty : UInt32) (isEmpty : Nat → Bool)
+    (mask : UInt64) (pc : Nat) (raw : UInt64) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray)
+    (next : ColdPool → Array UInt32 → ByteArray → ColdPool × Array UInt32) : ColdPool × Array UInt32 :=
+  let cacheable := raw != 0 && raw.toUInt8 != 0x18 && raw.toUInt8 != 0x85
+  let pos := (hashWord raw &&& mask) * 12
+  if cacheable && Trjitt.FastByteSlab.baReadU64LE memo pos.toNat == raw then
+    let i := Trjitt.FastByteSlab.baReadU32LE memo (pos + 8).toNat
+    next p (offs.push i) memo
+  else
+    let w := if cacheable then rawMidWord ir.version raw
+      else if raw.toUInt8 == 0x85 then rawCallWord (ir.rawText.size / 8) ir.numSlots isEmpty pc raw else 0
+    if w != 0 then
+      let (p, i) := p.intern w none
+      let memo := if cacheable then
+          let m := Trjitt.FastByteSlab.baWriteU64LE memo pos.toNat raw
+          Trjitt.FastByteSlab.baWriteU32LE m (pos + 8).toNat i
+        else memo
+      next p (offs.push i) memo
+    else if raw.toUInt8 == 0x18 && !ir.version.disableLddw && pc * 8 + 16 ≤ ir.rawText.size && (textAt ir.rawText (pc + 1)).toUInt8 == 0 then
+      let (p, i) := p.intern (packColdWord coldOpcLddw ((raw.toUInt32 >>> 8).toUInt8 &&& 15) 0 0 0)
+        (some ((raw >>> 32).toUInt32.toUInt64 ||| ((textAt ir.rawText (pc + 1) >>> 32).toUInt32.toUInt64 <<< 32)))
+      next p (offs.push i) memo
+    else
+    match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
+    | .error _ => next p (offs.push empty) memo
+    | .ok insn =>
+      let (w, lit) := inline (encodeColdMidInsn ir.version ir.numSlots isEmpty insn)
+      let (p, i) := p.intern w lit
+      let memo := if cacheable then
+          let m := Trjitt.FastByteSlab.baWriteU64LE memo pos.toNat raw
+          Trjitt.FastByteSlab.baWriteU32LE m (pos + 8).toNat i
+        else memo
+      next p (offs.push i) memo
+
+/-- For a table that fits in a word, the distance to the end is already the
+    fuel. Fetch text only for a middle entry. The byte offset fits in 35 bits. -/
+@[specialize] private def midCursor (ir : PackedIrProg) (stop : UInt32) (mid : Nat → Bool)
+    (empty : UInt32) (isEmpty : Nat → Bool) (mask : UInt64)
+    (pc : UInt32) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray) : ColdPool × Array UInt32 :=
+  if h : pc < stop then
+    if mid pc.toNat then
+      let raw := Trjitt.FastByteSlab.baReadU64LE ir.rawText (8 * pc.toUInt64).toNat
+      midStep ir empty isEmpty mask pc.toNat raw p offs memo
+        (fun q os m => midCursor ir stop mid empty isEmpty mask (pc + 1) q os m)
+    else midCursor ir stop mid empty isEmpty mask (pc + 1) p (offs.push empty) memo
+  else (p, offs)
+termination_by stop.toNat - pc.toNat
+decreasing_by
+  all_goals
+    have hp := UInt32.lt_iff_toNat_lt.mp h
+    have hs := stop.toNat_lt
+    rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]
+    omega
+
 /-- `addMidEntriesBy` with `rawMidWord` in front of the decoder. -/
 @[inline] private def addMidEntriesByFast (pool : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) :
     ColdPool × UInt32 × Array UInt32 :=
@@ -1351,40 +1407,14 @@ private theorem memo_off (h mask : UInt64) :
       if pc ≥ count then (p, offs)
       else
         if mid pc then
-          let raw := textAt ir.rawText pc
-          let cacheable := raw != 0 && raw.toUInt8 != 0x18 && raw.toUInt8 != 0x85
-          let pos := (hashWord raw &&& mask) * 12
-          if cacheable && Trjitt.FastByteSlab.baReadU64LE memo pos.toNat == raw then
-            let i := Trjitt.FastByteSlab.baReadU32LE memo (pos + 8).toNat
-            go (pc + 1) fuel' p (offs.push i) memo
-          else
-            let w := if cacheable then rawMidWord ir.version raw
-              else if raw.toUInt8 == 0x85 then rawCallWord (ir.rawText.size / 8) ir.numSlots isEmpty pc raw else 0
-            if w != 0 then
-              let (p, i) := p.intern w none
-              let memo := if cacheable then
-                  let m := Trjitt.FastByteSlab.baWriteU64LE memo pos.toNat raw
-                  Trjitt.FastByteSlab.baWriteU32LE m (pos + 8).toNat i
-                else memo
-              go (pc + 1) fuel' p (offs.push i) memo
-            else if raw.toUInt8 == 0x18 && !ir.version.disableLddw && pc * 8 + 16 ≤ ir.rawText.size && (textAt ir.rawText (pc + 1)).toUInt8 == 0 then
-              let (p, i) := p.intern (packColdWord coldOpcLddw ((raw.toUInt32 >>> 8).toUInt8 &&& 15) 0 0 0)
-                (some ((raw >>> 32).toUInt32.toUInt64 ||| ((textAt ir.rawText (pc + 1) >>> 32).toUInt32.toUInt64 <<< 32)))
-              go (pc + 1) fuel' p (offs.push i) memo
-            else
-            match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
-            | .error _ => go (pc + 1) fuel' p (offs.push empty) memo
-            | .ok insn =>
-              let (w, lit) := inline (encodeColdMidInsn ir.version ir.numSlots isEmpty insn)
-              let (p, i) := p.intern w lit
-              let memo := if cacheable then
-                  let m := Trjitt.FastByteSlab.baWriteU64LE memo pos.toNat raw
-                  Trjitt.FastByteSlab.baWriteU32LE m (pos + 8).toNat i
-                else memo
-              go (pc + 1) fuel' p (offs.push i) memo
+          midStep ir empty isEmpty mask pc (textAt ir.rawText pc) p offs memo
+            (fun q os m => go (pc + 1) fuel' q os m)
         else go (pc + 1) fuel' p (offs.push empty) memo
-  let (p', offs) := go 0 count p (Array.emptyWithCapacity count)
-    (zeroByteArray (12 * (mask.toNat + 1)))
+  let start := Array.emptyWithCapacity count
+  let memo := zeroByteArray (12 * (mask.toNat + 1))
+  let (p', offs) := if count < 2 ^ 32 then
+      midCursor ir count.toUInt32 mid empty isEmpty mask 0 p start memo
+    else go 0 count p start memo
   (p', empty, offs)
 
 private theorem addMid_go_eq (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (isEmpty : Nat → Bool) (mask : UInt64) :
@@ -1398,7 +1428,7 @@ private theorem addMid_go_eq (ir : PackedIrProg) (count : Nat) (mid : Nat → Bo
     intro pc p offs memo
     rw [addMidEntriesBy.go, addMidEntriesByFast.go]
     dsimp only
-    simp only [textAt_eq, (memo_off _ _).1, (memo_off _ _).2]
+    simp only [midStep, textAt_eq, (memo_off _ _).1, (memo_off _ _).2]
     split
     · rfl
     split
@@ -1446,11 +1476,51 @@ private theorem addMid_go_eq (ir : PackedIrProg) (count : Nat) (mid : Nat → Bo
       | error => exact ih _ _ _ _
       | ok insn => exact ih _ _ _ _
 
+private theorem midCursor_eq (ir : PackedIrProg) (stop : UInt32) (mid : Nat → Bool)
+    (empty : UInt32) (isEmpty : Nat → Bool) (mask : UInt64) :
+    ∀ (fuel : Nat) (pc : UInt32) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray),
+      pc.toNat + fuel = stop.toNat →
+      midCursor ir stop mid empty isEmpty mask pc p offs memo =
+        addMidEntriesByFast.go ir stop.toNat mid empty isEmpty mask pc.toNat fuel p offs memo := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro pc p offs memo eq
+    rw [midCursor, dite_eq_right (show ¬ pc < stop from fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega), addMidEntriesByFast.go]
+  | succ fuel ih =>
+    intro pc p offs memo eq
+    have h : pc < stop := UInt32.lt_iff_toNat_lt.mpr (by omega)
+    have hs := stop.toNat_lt
+    have next : (pc + 1).toNat = pc.toNat + 1 := by
+      rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]
+      omega
+    have step := fun q os m => ih (pc + 1) q os m (by omega)
+    simp only [next] at step
+    have raw : textAt ir.rawText pc.toNat =
+        Trjitt.FastByteSlab.baReadU64LE ir.rawText (8 * pc.toUInt64).toNat := by
+      unfold textAt
+      have less : pc.toNat < 0x100000000 := pc.toNat_lt
+      have wide : pc.toNat.toUInt64 = pc.toUInt64 := by
+        apply UInt64.toNat_inj.mp
+        rw [UInt32.toNat_toUInt64]
+        exact Nat.mod_eq_of_lt (by show pc.toNat < 2 ^ 64; omega)
+      rw [ite_eq_left less, wide]
+    have lt : ¬ pc.toNat ≥ stop.toNat := by omega
+    rw [midCursor, dite_eq_left h, addMidEntriesByFast.go, ite_eq_right lt]
+    simp only [raw, step]
+
 @[csimp] private theorem addMidEntriesBy_eq_fast : addMidEntriesBy = addMidEntriesByFast := by
   funext pool ir count mid
   unfold addMidEntriesBy addMidEntriesByFast
   dsimp only
   rw [addMid_go_eq]
+  split
+  · rename_i h
+    have e : count.toUInt32.toNat = count := Nat.mod_eq_of_lt h
+    have start : (0 : UInt32).toNat + count = count.toUInt32.toNat := by rw [e, UInt32.toNat_zero, Nat.zero_add]
+    rw [midCursor_eq _ _ _ _ _ _ count 0 _ _ _ start, e]
+    rfl
+  · rfl
 
 #trjitt_verify_axioms addMidEntriesBy_eq_fast
 

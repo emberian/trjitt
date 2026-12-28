@@ -240,7 +240,7 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
     if name.endswith("_X64Emit_clobberLoop"):
         if body.count("lean_alloc_ctor(") > 2 or "_opClobbersWinRegs(" in body:
             fail("window spill scan boxes intermediate views or clobber flags")
-    if "_putCells___at_" in name and re.search(r"_X64Emit_layout(?:WithMeter|Given)_", name):
+    if ("_putCells___at_" in name or "_putCellsNat___at_" in name) and re.search(r"_X64Emit_layout(?:WithMeter|Given)_", name):
         if ("lean_apply_" in body or "lean_alloc_closure(" in body or
                 body.count("lean_alloc_ctor(") > 1 or "trjitt_ba_push_pair(" not in body):
             fail("indirect-call cell loop boxes its accumulators or calls through a closure")
@@ -298,8 +298,15 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 for word in (r"uint32_t v_endPc_", r"uint32_t v_pc_", r"uint64_t v_cu_"):
                     if word not in head:
                         errors.append(f"C-IR {rel}: the cursor of the packed slot loop is boxed, expected {word[:-1]}")
-            if not re.search(r"_putCells___at_\w+_X64Emit_layout(?:WithMeter|Given)_\w+\(", c_src):
-                errors.append(f"C-IR {rel}: missing specialized indirect-call cell loop")
+            # Check the actual specializations, not generic workers or boxed wrappers.
+            for loop in ("putCells", "ColdPool_midCursor"):
+                heads = re.findall(rf"_{loop}___at_\w+_X64Emit_layout(?:WithMeter|Given)_spec__\d+"
+                                   r"\(([^;{}]*)\)\s*\{", c_src)
+                if not heads:
+                    errors.append(f"C-IR {rel}: missing specialized indirect-call loop {loop}")
+                for head in heads:
+                    if "uint32_t v_pc_" not in head or "uint32_t v_stop_" not in head:
+                        errors.append(f"C-IR {rel}: boxed indirect-call cursor in {loop}")
 
         audit_walks(rel, c_src, errors)
 
@@ -333,11 +340,13 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 for call in ("lean_alloc_", "lean_box_uint64(", "lean_nat_mod(", "lean_uint64_mod("):
                     if call in body:
                         errors.append(f"C-IR {rel}:{fname}: unexpected {call} in the cold dictionary")
-            if re.search(r"_addMidEntriesBy(?:Fast)?_go", fname) and not fname.endswith("_boxed"):
+            if re.search(r"_(?:addMidEntriesBy(?:Fast)?_go|ColdPool_midCursor)", fname) and not fname.endswith("_boxed"):
                 if "DHashMap" in body or "lean_uint64_mod(" in body:
                     errors.append(f"C-IR {rel}:{fname}: map node or division for each indirect-call target")
                 if re.search(r"___at_.*_spec__\d+$", fname) and "_rawMidWord(" not in body:
                     errors.append(f"C-IR {rel}:{fname}: decodes every new instruction through `Insn`")
+                if "_midCursor___at_" in fname and ("lean_apply_" in body or "lean_alloc_closure(" in body):
+                    errors.append(f"C-IR {rel}:{fname}: indirect-call walk uses a closure")
 
             # Audit the concrete workers. Generic walkers and match splitters
             # still exist for other callers and legitimately apply functions.

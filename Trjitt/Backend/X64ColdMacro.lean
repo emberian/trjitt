@@ -14,6 +14,7 @@ state behind them, or a halt the C caller cannot tell apart. `macroB` decides it
 -/
 
 namespace Trjitt.Backend.X64ColdMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.BitVecBridges Trjitt.Backend.ColdOp Trjitt.Backend.X64ColdSim Trjitt.Backend.X64BlockRun

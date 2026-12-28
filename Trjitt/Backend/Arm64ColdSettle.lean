@@ -11,6 +11,7 @@ in `x16`. If they suffice the code goes on behind it. If not, the units and the 
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

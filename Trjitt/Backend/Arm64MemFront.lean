@@ -11,6 +11,7 @@ the built-in answer, including overlapping moves. These paths need no lazy callb
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -348,9 +349,10 @@ theorem hash_eq {x : BitVec 64} {hash h : UInt32} (hx : x.setWidth 32 = hash.toB
   omega
 
 /-- What the host has done for a call: nothing, or all of it, and that only with the host's leave. -/
-def FrontOut (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (hash : UInt32) (F : Nat) (base : Site) (z0 : Sy) (u : ArmState) : Prop :=
-  Refused ver env L vm.mem F base z0 u ∨
-    (Memory.read_bytes 8 (env.ctx + BitVec.ofNat 64 0xC0) z0.M = memLeaveWord ∧ hash ∈ memHashes ∧ Answered ver env L c vm hash F base z0 u)
+def FrontOut (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (hash : UInt32) (F : Nat) (base : Site) (z0 : Sy) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  Refused ver env L vm.mem F base z0 u policy ∨
+    (Memory.read_bytes 8 (env.ctx + BitVec.ofNat 64 0xC0) z0.M = memLeaveWord ∧ hash ∈ memHashes ∧ Answered ver env L c vm hash F base z0 u policy)
 
 /-- With in-image answers disabled, the leave check alone selects the host helper. -/
 theorem mem_run_host_dispatch (hver : base.ver = ver) (o : At base 0 z t)
@@ -595,6 +597,7 @@ private theorem look_flat {F n j : Nat} (wr : Bool) (o : At base (lk wr) z t) (R
 /-- The zero sentinel cannot be the host address of the first byte of a mapped slice. -/
 private theorem win_nonzero {va : Nat} {wr : Bool} {p : BitVec 64}
     (w : WinPtr L m va n wr p) (hm : GuestMapped ver env L m t) (hn : 0 < n) : p ≠ 0#64 := by
+  haveI := hm.policy_ok
   obtain ⟨o, hv, hne, lo, hi, -, he⟩ := w.region hm.ext_ok
   have owns := X64HostOracle.owns_of_valid (L := L) hv
   have hc := hm.owned_canon _ owns

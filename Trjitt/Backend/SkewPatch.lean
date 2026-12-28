@@ -11,6 +11,13 @@ def HostLayout.openRow (L : HostLayout) (C : Capacity) (k : Nat) : HostLayout :=
 
 variable {C : Capacity} {L L' : HostLayout} {m : GuestMem} {v : UInt64} {n k : Nat}
 
+theorem HostLayout.openRow_wider (L : HostLayout) (C : Capacity) (k : Nat) : L.Wider (L.openRow C k) :=
+  ⟨rfl, rfl, fun j _ => ⟨rfl, rfl, rfl, by
+    show (L.ext j).len.toNat ≤ (if j = k then ((L.ext j).reveal C).len else (L.ext j).len).toNat
+    split
+    · exact (L.ext j).len_le C
+    · exact Nat.le_refl _⟩⟩
+
 theorem HostLayout.openRow_same (L : HostLayout) (C : Capacity) (k : Nat) :
     (L.openRow C k).reveal C = L.reveal C := by
   suffices e : ((L.openRow C k).reveal C).ext = (L.reveal C).ext from

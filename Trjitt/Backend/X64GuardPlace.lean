@@ -10,6 +10,7 @@ resolver are in the image.
 -/
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics.FrameSpec

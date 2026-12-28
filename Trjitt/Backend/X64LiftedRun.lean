@@ -14,6 +14,7 @@ checked like any other. A program entered at the second slot of an `lddw` halts 
 -/
 
 namespace Trjitt.Backend.X64PlannerCover
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim

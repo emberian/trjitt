@@ -13,6 +13,7 @@ the cursor's relaxed offset, with every field aimed at the relaxed offset of its
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf
 open Trjitt.Ir

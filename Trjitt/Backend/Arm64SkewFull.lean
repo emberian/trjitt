@@ -91,7 +91,7 @@ theorem sys_returns (hw : EnvWf env) (hsys : MemorySyscalls sys)
   have writes := hsys.writes hash vm e.regs
   have recheck : ∀ {u z}, GuestMapped ver env (L.reveal C) z u →
       GuestMapped ver env (L.reveal C) z u (SkewTableOk C) :=
-    fun h => { h with ext_ok := (complete_reveal L C).skew h.ext_ok }
+    fun h => { h with ext_ok := (complete_reveal L C).skew h.ext_ok, policy_ok := inferInstance }
   cases ho : sys hash vm with
   | cont vm' =>
     rw [ho] at writes

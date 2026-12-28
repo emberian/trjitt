@@ -9,6 +9,7 @@ formed for relaxation whenever it is shorter than 4 GiB.
 -/
 
 namespace Trjitt.Backend.X64DriverWalk
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf
 open Trjitt.Ir

@@ -8,6 +8,7 @@ instruction of the stub is where `LoneCode` says, and the fault path is a run of
 -/
 
 namespace Trjitt.Backend.X64SingletonLayout
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

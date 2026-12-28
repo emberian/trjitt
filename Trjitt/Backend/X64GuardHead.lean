@@ -7,6 +7,7 @@ import Trjitt.Backend.X64GuardStages
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

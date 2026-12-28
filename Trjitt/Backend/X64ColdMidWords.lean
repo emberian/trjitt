@@ -9,6 +9,7 @@ the unconditional branch, up to the jump label.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -176,7 +177,7 @@ theorem ja_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict 
     (h : AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26)) w st s) :
     ∃ st', stepOpView prog sys (.ja d) st true = .cont st' ∧ st'.vm.pc = jumpTargetPc st.vm.pc d ∧ st'.vm.cu = st.vm.cu - 1 ∧
       st'.coldMidBlock = !prog.isLeader st'.vm.pc ∧
-      ExecReach arch.profile s (InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st') := by
+      ExecReach arch.profile s (fun s' => InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st' s') := by
   refine ⟨_, rfl, rfl, rfl, rfl, ?_⟩
   refine ExecReach.trans (to_midCases I hMC hm hcu hW (show 21 < (coldOpcJa &&& coldOpcMask).toNat by decide)
     (show (coldOpcJa &&& coldOpcMask).toNat < 30 by decide) (show (0 : UInt8).toNat < 11 by decide)

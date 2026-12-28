@@ -9,6 +9,7 @@ again, or at the epilogue.
 -/
 
 namespace Trjitt.Backend.X64OpSimCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -82,7 +83,7 @@ theorem afterCall {q kH : Nat} {s t : State} (hwf : AbiWf a) (hq : q + 8 ≤ a.s
     (`s0`); the first words of the caller's frame are kept; a halting one has returned to the C caller. -/
 def SyscallDone (arch : X64Arch) (a : X64Abi) (img : ByteArray) (ver : Version) (cfg : AgaveConfig)
     (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (HL : HostLayout)
-    (st : PackedIrState) (kR : Nat) (o : StepOutcome) (s0 s : State) (g : HostSide) : Prop :=
+    (st : PackedIrState) (kR : Nat) (o : StepOutcome) (s0 s : State) (g : HostSide) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   match o with
   | .cont vm' => g = .of vm' ∧ ∃ HL' : HostLayout,
       Between arch.profile (movedAbi a HL') img ver cfg vm' bias ret thunk kR { vm := vm' } 0 s ∧
@@ -98,7 +99,7 @@ def SyscallDone (arch : X64Arch) (a : X64Abi) (img : ByteArray) (ver : Version) 
 /-- What holds at the resume block's exit, on the way to either end. `t` is the state after the
     callback. -/
 structure FarSide (arch : X64Arch) (a : X64Abi) (img : ByteArray) (ver : Version)
-    (HL' : HostLayout) (vmN : VmState) (q : Nat) (t s : State) : Prop where
+    (HL' : HostLayout) (vmN : VmState) (q : Nat) (t s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   env    : HostEnv arch.profile a img s
   mapped : GuestMapped ver arch.profile.feat (oracleEnv a) HL' vmN.mem s
   keep   : ∀ x : Addr, a.stackBase.toNat + (q + 24) ≤ x.toNat →

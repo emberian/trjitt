@@ -15,6 +15,7 @@ index changes. The instructions are placed in `X64WinResolverCode`.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec

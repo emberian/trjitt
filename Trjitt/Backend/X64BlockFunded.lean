@@ -9,6 +9,7 @@ plan with the facts of a planned one; `X64BlockEntry` supplies those.
 -/
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

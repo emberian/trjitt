@@ -11,6 +11,7 @@ import Trjitt.Backend.Arm64ImageFits
 -/
 
 namespace Trjitt.Backend.Arm64PlannedCover
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach

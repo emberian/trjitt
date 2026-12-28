@@ -11,6 +11,7 @@ behind the slice, or where a comparison of two keys at its end sent the guest, o
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -92,7 +93,8 @@ theorem funded_step (X : Setting ir plan H base fb) {st : PackedIrState} {i n : 
     exact (slotSim_alu base b (fin ir plan).1 (fin ir plan).2 (coldEnv ir plan isl) i n ir sys st s ⟨hW.operands, (vers X).1, by rw [hop]; rfl⟩ L.size hcu hpc L.cold (by rw [← hc]; exact L.rel) hw hz ext L.at').span
 
 /-- **Where the host is behind the replay** of the slots up to `e`, with `M` units left to pay behind them. -/
-def ReplayEnds (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (e M : Nat) (resume : UInt32) (g : HostSide) (st : PackedIrState) (u : ArmState) : Prop :=
+def ReplayEnds (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (e M : Nat) (resume : UInt32) (g : HostSide) (st : PackedIrState) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 g ∧ st1.vm.pc = e ∧ (M : Int) ≤ st1.vm.cu.toInt ∧ Live ir plan env base sp ra fb st1 M (wordOf (fin ir plan).2 resume) u) ∨
     (∃ c st1 c' st2, GPath ir sys c st st1 ∧ Took ir sys c' st1 st2 ∧ Guest ir sys st2 g ∧ Arrived ir plan env base sp ra fb st2 u) ∨
     ∃ code vm, Fated ir sys code vm st ∧ Failed env sp ra code vm u
@@ -108,7 +110,7 @@ theorem replay_chain (X : Setting ir plan H base fb) {isl resume : UInt32} {a0 e
     ChainOk t → ChainIn ir plan true (chainReplay ir (coldEnv ir plan isl) (fid plan 23) resume e fuel pc owed t) → Guest ir sys st g → st.vm.pc = pc → Strides ir pc e → Strides ir a0 pc →
     (∀ q, Strides ir pc q → q < e → ((ir.getSlot q).isKey = false ∧ leavesBlock (ir.getSlot q) = false) ∨ ∃ gs, KeyIn ir gs q) → owed = blockCuSum ir pc e + M → (owed : Int) ≤ st.vm.cu.toInt → owed < 2 ^ 32 →
     Live ir plan env base sp ra fb st owed (chainWord t) s →
-    OGo H g s (ReplayEnds ir plan env sys base sp ra fb e M resume g st)
+    OGo H g s (fun u => ReplayEnds ir plan env sys base sp ra fb e M resume g st u)
   | 0, _, _, _, _, _, h, _, _, _, _, _, _, _, _, _, _, _ => absurd h (Nat.not_lt_zero _)
   | fuel + 1, pc, owed, t, st, s, hf, Ok, In, Gu, hpc, hst, hs0, ops, hsum, fund, small, L => by
     have R := X.cov.reloc

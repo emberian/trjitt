@@ -21,6 +21,7 @@ the window register. `sim_checkedWindow` is the slot itself.
 -/
 
 namespace Trjitt.Backend.X64OpSimWinGuard
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -108,19 +109,20 @@ class WindowBounds (policy : HostLayout → GuestMem → Prop) : Prop where
   bound : ∀ {L m}, policy L m → ∀ rid, L.opened rid ≤
     if (getRegion m rid).writable then (getRegion m rid).data.size else 0
 
-instance : WindowBounds TableOk where
-  bound h := h.opened
+instance {P : HostLayout → GuestMem → Prop} [TablePolicy P] : WindowBounds P where
+  bound h := TablePolicy.opened h
 
 /-- **A passed table check is a window.** When `lo + span` is at most the length word of entry
     `tag`, the window of `span > 0` bytes at `tag * 2^32 + lo` lies in one flat region, writable
     for the write table, and address plus `adj_base` is its host pointer. -/
-theorem table_hit {policy : HostLayout → GuestMem → Prop} [WindowBounds policy]
+theorem table_hit {policy : HostLayout → GuestMem → Prop}
     (hm : GuestMapped ver feat env HL st.vm.mem s policy) {tag lo span : Nat} {wr : Bool}
     (ht : tag < 5) (h0 : 0 < span)
     (hle : lo + span ≤ (tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k))
       (entryWord wr tag 1)).toNat) :
     WinPtr HL st.vm.mem (tag * 2 ^ 32 + lo) span wr (BitVec.ofNat 64 (tag * 2 ^ 32 + lo) +
       tblWords ver cfg (fun k => env.field64 s.proc.mm.mem (8 * k)) (entryWord wr tag 0)) := by
+  haveI := hm.policy_ok
   have pr := hm.flat_ptr .rodata
   have ps := hm.flat_ptr .stack
   have ph := hm.flat_ptr .heap
@@ -473,7 +475,7 @@ theorem emitX64Op_checkedWindow {pc : Nat} {paid : Int} {cuB : Nat} {w0 w1 slow 
 
 /-- The effect of a slot without code: the invariant, the host state and every host window. -/
 def WinSlotEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
-    (HL : HostLayout) (L : X64Site) (top : Nat) : Effect := fun st s st' t =>
+    (HL : HostLayout) (L : X64Site) (top : Nat) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun st s st' t =>
   MemInv ver cfg feat env HL L top st' t ∧ t = s ∧ st'.vm.mem = st.vm.mem ∧
     st'.vm.regs = st.vm.regs ∧
     ∀ reg b mo span wr, WinAt HL st s reg b mo span wr → WinAt HL st' t reg b mo span wr
@@ -499,7 +501,7 @@ theorem sim_checkedWindow (hws : ws = 0 ∨ ws = 1)
     (hcu : ¬ st.vm.cu ≤ 0) (hpc : st.vm.pc < ir.numSlots) (hcold : st.coldMidBlock = false)
     (hI : MemInv ver cfg a.profile.feat env HL L top st ms.1)
     (hrel : X64Boundary ms.1 st (n + 1)) (hat : X64At a.profile.feat env.code.base img off ms.1) :
-    SlotStep a (fun s0 s s1 t => WinSlotEff ver cfg a.profile.feat env HL L top s0 s s1 t ∧
+    SlotStep a (fun s0 s s1 t => (WinSlotEff ver cfg a.profile.feat env HL L top) s0 s s1 t ∧
         WinExpectHolds s1 ws (.exact ⟨base, mo, span, wr⟩))
       env.code.base img ir sys st ms n (st.vm.pc + 1) off := by
   have hstep := stepPackedIr_hot (sys := sys) hcu hpc hcold hop

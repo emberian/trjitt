@@ -8,6 +8,7 @@ import Trjitt.Backend.ColdPoolDict
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64IsaLemmas

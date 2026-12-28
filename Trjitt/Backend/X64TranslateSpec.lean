@@ -10,6 +10,7 @@ keeps, whether or not the store path called the host on the way. `LoadTranslated
 -/
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim
@@ -53,7 +54,7 @@ structure Returned (feat : Features) (env : HostEnv) (hi top : Nat) (s : State) 
     value. -/
 structure LoadTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env : HostEnv)
     (L : HostLayout) (m : GuestMem) (w : MemWidth) (addr : UInt64) (res : BitVec 64)
-    (s' : State) (P : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (s' : State) (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   mapped : GuestMapped ver feat env L m s' P
   fault  : m.loadWithCfg cfg w addr = none → res = 0
   hit    : ∀ v, m.loadWithCfg cfg w addr = some v →
@@ -68,7 +69,7 @@ structure LoadTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) (
     spare memory for those still pending. -/
 structure StoreTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env : HostEnv)
     (L L' : HostLayout) (m : GuestMem) (w : MemWidth) (addr v : UInt64) (res : BitVec 64)
-    (s s' : State) : Prop where
+    (s s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   flat  : L'.flatPtr = L.flatPtr
   serv  : L.Servable feat env m s → L'.Servable feat env m s'
   trans : Translated ver feat cfg env L' m w addr v res s'
@@ -77,7 +78,7 @@ structure StoreTranslated (ver : Version) (feat : Features) (cfg : AgaveConfig) 
     memory and preserves servability if it held on entry. This predicate records neither the
     reason for refusal nor whether a callback occurred. -/
 structure StoreRefused (ver : Version) (feat : Features) (env : HostEnv) (L L' : HostLayout) (m : GuestMem)
-    (res : BitVec 64) (s s' : State) : Prop where
+    (res : BitVec 64) (s s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   low    : (s.cpu.gpr.get Trjitt.Emit.X64Encoder.r15).toInt < 0
   zero   : res = 0
   layout : L' = L

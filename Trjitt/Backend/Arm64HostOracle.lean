@@ -124,7 +124,7 @@ def EntryAt (e : ExtEntry) (s : ArmState) (a : BitVec 64) : Prop :=
 /-- The guest memory `m` is what the host state `s` holds under layout `L`. -/
 structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (s : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   flat_vaddr    : ∀ rid, rid ≠ .rodata → (getRegion m rid).vaddr = flatBase rid
   flat_size     : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ 2 ^ 32
   rodata_vaddr  : if ver.lowerRodataVaddr then m.rodata.vaddr = 0
@@ -164,6 +164,8 @@ structure GuestMapped (ver : Version) (env : HostEnv) (L : HostLayout) (m : Gues
   owned_code    : ∀ sp, L.Owns m sp → sp.disjoint env.code
   owned_nonnull : ∀ sp, L.Owns m sp → sp.len ≠ 0 → sp.base ≠ 0
   apart         : Apart L m
+  /-- The policy is one native code can run under. -/
+  policy_ok     : X64HostOracle.TablePolicy tables := by infer_instance
 
 /-- `GuestMapped` survives any change of state that keeps the owned spans and the region and
     table fields of the context. -/
@@ -230,7 +232,7 @@ structure CallAbi (env : HostEnv) (s : ArmState) : Prop where
   x0    : r (.GPR 0#5) s = env.ctx
   align : (r (.GPR 31#5) s).toNat % 16 = 0
   sp_in : env.stack.base.toNat ≤ (r (.GPR 31#5) s).toNat ∧
-          (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len
+          (r (.GPR 31#5) s).toNat + 16 ≤ env.stack.base.toNat + env.stack.len
   err   : r .ERR s = .None
 
 /-- What compiled code finds in memory whenever it runs: the context's trampoline is a host address
@@ -263,7 +265,8 @@ theorem EnvWf.ready_apart {env : HostEnv} (h : EnvWf env) {x : BitVec 64} (hx : 
 
 /-- They are off everything the guest owns. -/
 theorem GuestMapped.ready_apart {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
-    (h : GuestMapped ver env L m s) {x : BitVec 64} (hx : ReadyByte env x) {sp : HostSpan} (ho : L.Owns m sp) :
+    {P : HostLayout → GuestMem → Prop} (h : GuestMapped ver env L m s P) {x : BitVec 64} (hx : ReadyByte env x)
+    {sp : HostSpan} (ho : L.Owns m sp) :
     x.toNat < sp.base.toNat ∨ sp.base.toNat + sp.len ≤ x.toNat := by
   have h1 := (h.owned_sep sp ho).1
   have h2 := h.owned_code sp ho
@@ -296,7 +299,7 @@ structure AapcsReturn (env : HostEnv) (s t : ArmState) : Prop where
 /-- State at the first instruction of a `FAULT_STORE_AV` callback. -/
 structure FaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   abi    : CallAbi env s
   kind   : env.faultKind s = 2
   fvaddr : env.faultVaddr s = vaddr.toBitVec
@@ -316,7 +319,7 @@ def RegsHeld (env : HostEnv) (s t : ArmState) : Prop :=
     lengths of the flat regions. The remapped account entries can have different COW flags. -/
 structure FaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   cu    : env.cu t = cu
   regs  : RegsHeld env s t
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t tables ∧
@@ -338,7 +341,7 @@ def ArmLoadHit (L : HostLayout) (m : GuestMem) (vaddr : UInt64) (width : Nat) : 
     dispatch argument. -/
 structure LoadFaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   abi       : CallAbi env s
   kind      : env.faultKind s = 1
   fvaddr    : env.faultVaddr s = vaddr.toBitVec
@@ -354,12 +357,12 @@ structure LoadFaultEntry (ver : Version) (env : HostEnv) (L : HostLayout) (m : G
     the retried load hits (`ArmLoadHit L' m vaddr width`), and `fault_vaddr`, `fault_len`, `fault_kind` are zero. -/
 structure LoadFaultResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem)
     (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   cu    : env.cu t = cu
   regs  : RegsHeld env s t
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t tables ∧
             (env.exitCode t = 0 →
-              ArmLoadHit L' m vaddr width ∧
+              ArmLoadHit L' m vaddr width ∧ L.Wider L' ∧
               env.faultVaddr t = 0 ∧ env.faultLen t = 0 ∧ env.faultKind t = 0) ∧
             (env.exitCode t ≠ 0 →
               L'.opened = L.opened ∧ L'.count = L.count ∧ L'.ext = L.ext)
@@ -371,7 +374,7 @@ def CtxHolds (env : HostEnv) (vm : VmState) (s : ArmState) : Prop :=
 /-- State at the first instruction of the callback for guest syscall `hash`. -/
 structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : VmState)
     (hash : UInt32) (s : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   abi    : CallAbi env s
   kind   : env.faultKind s = 0
   id     : env.syscallId s = hash.toBitVec
@@ -387,7 +390,7 @@ structure SyscallEntry (ver : Version) (env : HostEnv) (L : HostLayout) (vm : Vm
     pointer into it. -/
 def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout)
     (vm : VmState) (hash : UInt32) (t : ArmState)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop :=
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop :=
   match sys hash vm with
   | .cont vm' =>
     env.exitCode t = 0 ∧ CtxHolds env vm' t ∧
@@ -405,7 +408,7 @@ def SyscallResult (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : Ho
 /-- What one call may do: `call s g t g'` relates the machine state and the host's private guest
     state at the callee's first instruction to those after its `RET`. -/
 structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler)
-    (tables : HostLayout → GuestMem → Prop := TableOk) where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) where
   call : ArmState → HostSide → ArmState → HostSide → Prop
   /-- A host that lets the image answer memory system calls goes on as the built-in handler does where that one goes on. -/
   mem : env.answers = true → MemSyscalls.BuiltinMem sys
@@ -433,18 +436,20 @@ structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler
       (∃ L m vaddr width cu, LoadFaultEntry ver env L m vaddr width cu s tables)) ∨
      (∃ L vm hash, SyscallEntry ver env L vm hash s tables ∧ g = .of vm)) → ∃ t g', call s g t g'
 
-/-- The callback may repack the whole table. The retry is in its returned layout. -/
+/-- On a successful load-fault callback (`ctx.exit_code = 0`), the table widens in place (`L.Wider L'`:
+    row count, `vmAddr`, `hostPtr`, and `flags` stay fixed while row lengths grow monotonically) and
+    the retried load hits in the returned layout `L'`. -/
 theorem HostCallContract.load_open {ver : Version} {env : HostEnv}
     {sys : SyscallHandler} {tables : HostLayout → GuestMem → Prop}
     (H : HostCallContract ver env sys tables)
     {s g t g' L m v n cu} (hc : H.call s g t g')
     (he : LoadFaultEntry ver env L m v n cu s tables) (ok : GuestLoadOk m v n) :
     g' = g ∧ env.exitCode t = 0 ∧ ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧
-      GuestMapped ver env L' m t tables ∧ L'.LoadHit m v n := by
+      GuestMapped ver env L' m t tables ∧ L'.LoadHit m v n ∧ L.Wider L' := by
   obtain ⟨hr, hg⟩ := H.load_sound hc he
   obtain ⟨L', hf, hm, served, _⟩ := hr.remap
   have live := H.load_live hc he ok
-  exact ⟨hg, live, L', hf, hm, (served live).1⟩
+  exact ⟨hg, live, L', hf, hm, (served live).1, (served live).2.1⟩
 
 #trjitt_verify_axioms HostCallContract.load_open
 
@@ -487,8 +492,8 @@ theorem refuse_field64 {env : HostEnv} (hw : EnvWf env) (s : ArmState) {off : Na
   omega
 
 theorem refuse_mapped {ver : Version} {env : HostEnv} (hw : EnvWf env) {L : HostLayout}
-    {m : GuestMem} {s : ArmState} (hm : GuestMapped ver env L m s) :
-    GuestMapped ver env L m (refuseState env s) := by
+    {m : GuestMem} {s : ArmState} {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) :
+    GuestMapped ver env L m (refuseState env s) P := by
   refine hm.frame (fun sp hsp a h1 h2 => refuse_mem hw s ?_) (fun i hi => refuse_mem hw s ?_)
   · have hd := (hm.owned_sep sp hsp).1
     unfold HostSpan.disjoint HostEnv.ctxSpan at hd

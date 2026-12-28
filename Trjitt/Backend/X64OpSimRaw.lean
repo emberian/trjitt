@@ -12,6 +12,7 @@ end cover every raw memory slot the emitter writes, whichever way the guest acce
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64OpSimRaw
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -180,14 +181,14 @@ end Around
 
 /-- The effect of a raw memory slot: `SlowEff`, and a spilled second window is back in its register. -/
 def RawEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site)
-    (top : Nat) (w1 : Bool) (rs : List X64Reg) : Effect := fun st s st' t =>
-  SlowEff ver cfg feat env L top rs st s st' t ∧
+    (top : Nat) (w1 : Bool) (rs : List X64Reg) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun st s st' t =>
+  SlowEff ver cfg feat env L top rs policy st s st' t ∧
   (w1 = true → t.cpu.gpr.get x64Win1 = xmmLo t 6)
 
 /-- The effect of a raw load: `LoadEff`, and a spilled second window is back in its register. -/
 def RawLoadEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site)
-    (top : Nat) (w1 : Bool) (rs : List X64Reg) : Effect := fun st s st' t =>
-  LoadEff ver cfg feat env HL L top rs st s st' t ∧
+    (top : Nat) (w1 : Bool) (rs : List X64Reg) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun st s st' t =>
+  LoadEff ver cfg feat env HL L top rs policy st s st' t ∧
   (w1 = true → t.cpu.gpr.get x64Win1 = xmmLo t 6)
 
 /-- The translation helper and the fault stub a raw slot refers to: both target ids are bound inside
@@ -254,12 +255,13 @@ theorem load_then_reload {rs : List X64Reg} {next : Nat} (hrs : rcx ∈ rs)
     OSlotStep a H (RawLoadEff ver ir.cfg a.profile.feat env HL L top w1 rs)
       (finalizeX64CodeBuf cb offs tid).1 ir st ms g n next
       (x64RemapOff cb offs (reloadWindows b false true w0 w1).bytes.size) := by
-  obtain ⟨st', mt, k, e1, e2, e3, e4, e5, run, hrel, hat, hI, hk, hv⟩ := h
+  obtain ⟨st', mt, k, e1, e2, e3, e4, e5, run, hrel, hat, ⟨HL', hwid, hI⟩, hk, hv⟩ := h
   obtain ⟨k2, m2, run2, hI2, hsim2, hat2, hwin, hk2, hv2⟩ :=
     reload_run (w0 := w0) hI hrel.1 hw wf ext hat
   refine ⟨st', m2, k + k2, e1, e2, e3, e4, e5,
     run.trans (X64Arch.stepN_oracle_of_machine a H g run2), ⟨hsim2, ?_⟩, hat2,
-    ⟨hI2, hk.trans (hk2.mono (fun r hr => by rw [List.mem_singleton.mp hr]; exact hrs)), hv2.trans hv⟩,
+    ⟨⟨HL', hwid, hI2⟩, hk.trans (hk2.mono (fun r hr => by rw [List.mem_singleton.mp hr]; exact hrs)),
+      fun x => (xmmLo_of_vec hv2 x).trans (hv x)⟩,
     fun h => (hwin h).trans (xmmLo_of_vec hv2 6).symm⟩
   rw [hk2 x64Cu (by decide)]; exact hrel.2
 

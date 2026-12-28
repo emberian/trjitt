@@ -20,6 +20,7 @@ good for this access only; a store may have called the host, so the layout of gu
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64SingletonSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -70,11 +71,11 @@ abbrev Access := HostLayout → State → Prop
 /-- Behind the call: the pointer is ready, or the host is on the stub's fault path with `r` units back on the meter. -/
 inductive LoneBack (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site)
     (top : Nat) (img : ByteArray) (st : PackedIrState) (n r : Int) (offR offF : Nat) (va : UInt64) (pk : BitVec 64)
-    (Acc : Access) (NoAcc vk : Prop) (s t : State) : Prop
+    (Acc : Access) (NoAcc vk : Prop) (s t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   | ready (HL' : HostLayout) (mem : MemInv ver cfg feat env HL' L top st t)
       (rel : X64Boundary t st (n + 1)) (at_ : X64At feat env.code.base img offR t)
       (keep : Keep [rax, rcx, rdx] s.cpu.gpr t.cpu.gpr) (acc : Acc HL' t)
-      (vec : vk → HL' = HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y)
+      (vec : vk → HL.Wider HL' ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y)
   | fault (HL' : HostLayout) (mem : MemInv ver cfg feat env HL' L top st t)
       (rel : X64Boundary t st (n + 1 - r)) (at_ : X64At feat env.code.base img (offF + (alu64ri32 .add rsp 8).length) t)
       (addr : t.cpu.gpr.get rdx = va.toBitVec) (packed : t.cpu.gpr.get rcx = pk)
@@ -171,8 +172,8 @@ theorem lone_call {c1 c2 : CodeBuf} {tid miss fault helper epi : UInt32} {wr : B
   have cu0 := hrel.2
   cases hend with
   | hit A rip keep win =>
-    have hvec : vk → HL = HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo m3.1 y = xmmLo ms.1 y := fun h =>
-      ⟨rfl, fun y hy => ((A.vec h).2 y hy).trans (by unfold xmmLo; rw [hv2])⟩
+    have hvec : vk → HL.Wider HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo m3.1 y = xmmLo ms.1 y := fun h =>
+      ⟨HostLayout.Wider.refl HL, fun y hy => ((A.vec h).2 y hy).trans (by unfold xmmLo; rw [hv2])⟩
     have hk : ∀ r, r ≠ rax → r ≠ rcx → r ≠ rdx → m3.1.cpu.gpr.get r = ms.1.cpu.gpr.get r := fun r n1 n2 n3 => by
       by_cases hs : r = rsp
       · subst hs; rw [A.rsp, hhi]; exact congrArg _ (by omega)
@@ -185,7 +186,7 @@ theorem lone_call {c1 c2 : CodeBuf} {tid miss fault helper epi : UInt32} {wr : B
     · rw [hk _ (hostReg_ne_rax i) (hostReg_ne_rcx i) (hostReg_ne_rdx i)]; exact hrel.1.2.2 i
     · rw [hk _ (by decide) (by decide) (by decide)]; exact hrel.2
   | done HL' u A rip keep ne q mem pkru =>
-    have hvec : vk → HL' = HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo m3.1 y = xmmLo ms.1 y := fun h =>
+    have hvec : vk → HL.Wider HL' ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo m3.1 y = xmmLo ms.1 y := fun h =>
       ⟨(A.vec h).1, fun y hy => ((A.vec h).2 y hy).trans (by unfold xmmLo; rw [hv2])⟩
     have hk : ∀ r, r ≠ rax → r ≠ rcx → r ≠ rdx → m3.1.cpu.gpr.get r = ms.1.cpu.gpr.get r := fun r n1 n2 n3 => by
       by_cases hs : r = rsp
@@ -513,7 +514,7 @@ theorem storeAcc_of_win {w : MemWidth} {va v : UInt64} {span : Nat} {t : State}
     (hg : cfg.enableStackFrameGaps = false) (hs : w.bytes.toNat ≤ span)
     (hI : MemInv ver cfg a.profile.feat env HL L top st t)
     (h : WinPtr HL st.vm.mem va.toNat span true (t.cpu.gpr.get rdx)) :
-    StoreAcc ver cfg a.profile.feat env st.vm.mem w va v HL t := by
+    StoreAcc (policy := policy) ver cfg a.profile.feat env st.vm.mem w va v HL t := by
   obtain ⟨m', sp, o, h1, h2, h3⟩ := h.store (cfg := cfg) (δ := 0) (addr := va) (w := w) hI.mapped hI.env_ok hg
     (by omega) rfl v
   rw [addr_add_zero] at h2
@@ -531,7 +532,7 @@ theorem loadAcc_of_helper {policy : HostLayout → GuestMem → Prop} {w : MemWi
 theorem storeAcc_of_helper {w : MemWidth} {va v : UInt64} {HL' : HostLayout} {m : GuestMem} {feat : Features} {u t : State}
     (h : Translated ver feat cfg env HL' m w va v (t.cpu.gpr.get rdx) u) (hne : t.cpu.gpr.get rdx ≠ 0)
     (hm : t.proc.mm.mem = u.proc.mm.mem) (hpk : t.cpu.pkru = u.cpu.pkru) :
-    StoreAcc ver cfg feat env m w va v HL' t := by
+    StoreAcc (policy := policy) ver cfg feat env m w va v HL' t := by
   cases hl : m.storeWithCfg cfg w va v with
   | none => exact absurd (h.fault hl) hne
   | some m' =>
@@ -638,7 +639,7 @@ theorem lone_saved {r : Int} {offF : Nat} {c : CodeBuf} {x : UInt8} {va : UInt64
       MemInv ver cfg a.profile.feat env HL' L top st mt.1 ∧ X64Boundary mt.1 st (n + 1) ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1
         (x64RemapOff cb offs (saveBuf c x).bytes.size) mt.1 ∧
-      Keep [rax, rcx, rdx] s0.cpu.gpr mt.1.cpu.gpr ∧ Acc HL' mt.1 ∧ (vk → HL' = HL ∧ VecKept x s0 mt.1) ∧
+      Keep [rax, rcx, rdx] s0.cpu.gpr mt.1.cpu.gpr ∧ Acc HL' mt.1 ∧ (vk → HL.Wider HL' ∧ VecKept x s0 mt.1) ∧
       (x ≠ 0 → xmmLo mt.1 (xreg x) = mt.1.cpu.gpr.get rdx)) ∨
     ((NoAcc ∨ (ms.1.cpu.gpr.get x64Cu).toInt < 0) ∧ ∃ HL', MemInv ver cfg a.profile.feat env HL' L top st ms.1 ∧
       X64Boundary ms.1 st (n + 1 - r) ∧
@@ -680,8 +681,8 @@ theorem lone_saved {r : Int} {offF : Nat} {c : CodeBuf} {x : UInt8} {va : UInt64
 /-- What a lone access leaves: the invariant under the layout then in force, every register but the scratch
     ones and `rs`, layout and vector registers unless the host was called, and the saved copy of the pointer, which is `P`. -/
 def LoneEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top : Nat)
-    (rs : List X64Reg) (x : UInt8) (vk : Prop) (P : HostLayout → BitVec 64 → Prop) : Effect := fun _ s st' t =>
-  (∃ HL', MemInv ver cfg feat env HL' L top st' t ∧ (vk → HL' = HL) ∧ (x ≠ 0 → P HL' (xmmLo t (xreg x)))) ∧ Keep ([rax, rcx, rdx] ++ rs) s.cpu.gpr t.cpu.gpr ∧
+    (rs : List X64Reg) (x : UInt8) (vk : Prop) (P : HostLayout → BitVec 64 → Prop) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun _ s st' t =>
+  (∃ HL', MemInv ver cfg feat env HL' L top st' t ∧ (vk → HL.Wider HL') ∧ (x ≠ 0 → P HL' (xmmLo t (xreg x)))) ∧ Keep ([rax, rcx, rdx] ++ rs) s.cpu.gpr t.cpu.gpr ∧
   (vk → VecKept x s t) ∧ (x ≠ 0 → xmmLo t (xreg x) = t.cpu.gpr.get rdx)
 
 /-- **A refused lone access.** The guest halts with an access violation, or the meter is below 0 and the host refused a store. The
@@ -899,7 +900,7 @@ theorem sim_loneStore {v : UInt64} {out : CodeBuf → CodeBuf} (hbase : base.toN
   have hs : gd.span.toNat = w.bytes.toNat := by rw [G.span, width32]
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
   refine lone_slot (vk := False)
-    (Acc := StoreAcc ver ir.cfg a.profile.feat env st.vm.mem w (st.vm.getReg base + sextInt64 off.toInt) v)
+    (Acc := StoreAcc (policy := policy) ver ir.cfg a.profile.feat env st.vm.mem w (st.vm.getReg base + sextInt64 off.toInt) v)
     (NoAcc := st.vm.mem.storeWithCfg ir.cfg w (st.vm.getReg base + sextInt64 off.toInt) v = none)
     P.save (by decide)
     (by rw [G.base]; exact hbase) (by rw [G.base, G.min, minOff_eq]) P.pc P.ref hI hrel P.wf P.cbWf P.buf yS P.len P.size P.front

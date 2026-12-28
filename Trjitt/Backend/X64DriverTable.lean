@@ -16,6 +16,7 @@ code (`Small`), which every earlier state of the same emission inherits.
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf
 open Trjitt.Ir

@@ -9,6 +9,7 @@ held when the run began (or the byte of the fill), and only the scratch register
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

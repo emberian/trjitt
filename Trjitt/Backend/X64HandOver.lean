@@ -12,6 +12,7 @@ end (`body_run`). `label_arrive`, `behind_arrive`: from a label or from behind a
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ProgramMem (HostReads)
 
@@ -46,7 +47,7 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-- **In front of the head of block `i`**, for a guest with `β` units more than the meter stands for. -/
 def Stood (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (E : Nat → VmState → Int → PackedIrState → State → Prop) (i : Nat) (vmE : VmState) (β : Int)
-    (st : PackedIrState) (s : State) : Prop :=
+    (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   i < plan.blocks.size ∧ st.vm.pc = ((drvInp plan).block i).startPc.toNat ∧ st.coldMidBlock = false ∧
     ((LiveIn arch a ir plan vmE (doorAt ir plan i) st (-(meterAt ir plan i).phi + β) s ∧ Certified arch a ir plan vmE st s) ∨
       ∃ j, i = j + 1 ∧ E j vmE β st s)
@@ -347,8 +348,9 @@ theorem mid_arrive (X : Setting arch a ir plan fast H) (hcr : CallxLive ir plan)
     exact ⟨k, mt, r, .inr (.inr ⟨h2', .of_told h2 h3⟩)⟩
 
 /-- What the C caller is told when the guest halts with `code` in `vm` and the meter then stands at `v`. -/
-def Tells (a : X64Abi) (code : ExitCode) (vm : VmState) (v : Int) (t : State) : Prop :=
-  if 0 ≤ v then HaltRel a code { vm with cu := Int64.ofInt v } t ∧ (code = .ok → HostReads a vm.mem t)
+def Tells (a : X64Abi) (code : ExitCode) (vm : VmState) (v : Int) (t : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  if 0 ≤ v then HaltRel a code { vm with cu := Int64.ofInt v } t ∧ (code = .ok → HostReads a vm.mem t policy)
   else Told0 a t
 
 /-- **Behind the operation that ends block `i`**, for a guest `st` in front of it. -/

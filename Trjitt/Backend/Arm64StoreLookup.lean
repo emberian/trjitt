@@ -9,6 +9,7 @@ from: the writable views of stack, input and heap, then the search of the ext-re
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

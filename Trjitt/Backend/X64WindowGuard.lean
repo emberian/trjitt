@@ -11,6 +11,7 @@ the guest operations. `ride_guarded` summarizes the outcomes of these paths.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

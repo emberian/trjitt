@@ -15,6 +15,7 @@ halts and the host is at a trap stub. `run_block` chains it.
 -/
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -371,7 +372,7 @@ theorem JccOp.branchTo {op : IrOpView} {off : Int16} (h : JccOp op off) (pc : Na
 /-- The guest is at `pc` with `c` units still needed for the rest of the block and debit `d` held,
     and the host is at image offset `off` under the invariant of the straight-line slots. -/
 structure Cursor (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
-    (fast : Bool) (F : Nat) (img : ByteArray) (off : Nat) (d : Int) (c : Nat) (pc : Nat) (st : PackedIrState) (s : State) : Prop where
+    (fast : Bool) (F : Nat) (img : ByteArray) (off : Nat) (d : Int) (c : Nat) (pc : Nat) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc   : st.vm.pc = pc
   cold : st.coldMidBlock = false
   fund : (c : Int) ≤ st.vm.cu.toInt
@@ -396,7 +397,7 @@ variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler}
 
 /-- The step moved nothing in guest memory, under any layout, and kept the vector registers. -/
 def Calmly (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
-    (st : PackedIrState) (s : State) (st' : PackedIrState) (t : State) : Prop :=
+    (st : PackedIrState) (s : State) (st' : PackedIrState) (t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   st'.vm.mem = st.vm.mem ∧ t.cpu.vec = s.cpu.vec ∧ ∀ HL, MemInv ver cfg feat env HL L top st s → MemInv ver cfg feat env HL L top st' t
 
 /-- A register-only step moves the cursor. -/

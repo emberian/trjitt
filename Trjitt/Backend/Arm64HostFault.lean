@@ -10,6 +10,7 @@ back: a `FaultResult`, with the spilled registers still on the stack.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -51,7 +52,7 @@ theorem Cells.get {s : ArmState} {l : List Cell} (h : Cells s l) {a : BitVec 64}
 
 /-- What the helper has after the callee returned. -/
 structure Back (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (base : BitVec 64) (i : Nat)
-    (s : ArmState) (v : UInt64) (width : Nat) (S : Nat) (t : ArmState) : Prop where
+    (s : ArmState) (v : UInt64) (width : Nat) (S : Nat) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc      : r .PC t = wordAddr base (i + 17)
   err     : r .ERR t = .None
   prog    : t.program = s.program

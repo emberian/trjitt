@@ -23,6 +23,7 @@ the host's layout of guest memory and without it. `Live` is that state at an ima
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64MemBetween
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ProgramMem (HostReads hostReads_of_mapped)
 open ZellicX86
@@ -161,7 +162,7 @@ theorem movedAbi_self (hL : LayoutOf a HL) : movedAbi a HL = a := by
     debit outstanding, and the invariant of the memory slots holds, for some layout of guest memory. -/
 def Live (prof : Profile) (a : X64Abi) (img : ByteArray) (ver : Version) (cfg : AgaveConfig) (vmE : VmState)
     (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState)
-    (n : Int) (s : State) : Prop :=
+    (n : Int) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   X64Boundary s st n ∧ X64At prof.feat a.codeBase img k s ∧
     ∃ HL, MemInv ver cfg prof.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a) st s
 

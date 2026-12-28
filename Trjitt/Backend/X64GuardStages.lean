@@ -11,6 +11,7 @@ replay the repair makes the certificates good again.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -93,7 +94,7 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-- Between the checks of a slice: the invariant under one layout of guest memory. -/
 abbrev AtGuard (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (HL : HostLayout) (st : PackedIrState)
-    (n : Int) (k : Nat) (t : State) : Prop :=
+    (n : Int) (k : Nat) (t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
     (ThunkAt ir plan a.codeBase)) (entryTop a) st t ∧ X64Boundary t st n ∧
   X64At arch.profile.feat a.codeBase (compileX64 ir plan).code k t

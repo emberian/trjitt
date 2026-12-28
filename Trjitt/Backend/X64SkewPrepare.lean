@@ -25,7 +25,7 @@ theorem complete_move (h : Complete C L) (i : Nat) (a : Addr) :
 
 theorem recheck (h : Complete C L) (hm : GuestMapped ver feat env L m s) :
     GuestMapped ver feat env L m s (ReadMap C) :=
-  { hm with ext_ok := ⟨h.skew hm.ext_ok, fun k _ _ => congrArg ExtEntry.len (h k)⟩ }
+  { hm with ext_ok := ⟨h.skew hm.ext_ok, fun k _ _ => congrArg ExtEntry.len (h k)⟩, policy_ok := inferInstance }
 
 def fill (C : Capacity) (L : HostLayout) (s : State) : Nat → ZellicX86.Memory
   | 0 => s.proc.mm.mem
@@ -67,6 +67,7 @@ theorem prepare (hm : GuestMapped ver feat env L m s (ReadMap C)) (he : EnvOk fe
       | ext i hi => exact .ext i hi
     exact { h with
       ext_ok := hm.ext_ok.skew.logical
+      policy_ok := inferInstance
       ext_at := fun k hk => by rw [← L.prefix_done C k hk]; exact h.ext_at k hk
       ext_write := fun k hk => by rw [← L.prefix_done C k hk]; exact h.ext_write k hk
       owned_canon := fun sp o => h.owned_canon sp (owns sp o)

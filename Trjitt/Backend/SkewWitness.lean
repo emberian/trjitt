@@ -60,6 +60,7 @@ theorem mapped : GuestMapped .v3 X64Machine.zellicBaseProfile.feat faultEnv shut
         obtain rfl : k = 0 := Nat.lt_one_iff.mp hk
         unfold ExtEntry.At; decide +kernel
       ext_ok := ?_
+      policy_ok := inferInstance
       ext_write := fun k _ h => absurd h (by show ¬ ((10 : BitVec 32) &&& 3 = 1); decide)
       ext_sync := fault_ext (by unfold X86RegionBytesSynced; decide +kernel)
       ext_sorted := fun i j hij hj => absurd (Nat.lt_one_iff.mp hj) (by omega)

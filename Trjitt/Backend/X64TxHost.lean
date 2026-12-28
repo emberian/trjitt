@@ -455,7 +455,9 @@ theorem answer_exists_with {Q : HostLayout → Prop} (start : Q L)
     (step : ∀ {K}, Q K → ∀ i a, Q (moveAcct K i a))
     {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver feat env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
     ∃ t L1, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = code ∧ CtxHolds env vm' t.proc.mm.mem ∧
-      env.faultKind t.proc.mm.mem = 0 ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L1 vm'.mem t ∧ L1.Servable feat env vm'.mem t ∧ Q L1 := by
+      env.faultKind t.proc.mm.mem = 0 ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L1 vm'.mem t ∧ L1.Servable feat env vm'.mem t ∧ Q L1 ∧
+      t.proc.mm.mem.map = s.proc.mm.mem.map ∧ t.proc.sighand = s.proc.sighand ∧
+      t.proc.signal = s.proc.signal ∧ t.thread.pending = s.thread.pending := by
   obtain ⟨L1, mem1, p⟩ := privatize he.env_ok he.mapped he.room
     (fun i => (vm'.mem.extRegions[i]!).data ≠ (vm.mem.extRegions[i]!).data) vm.mem.extRegions.size
   have henv1 : EnvOk feat env (s.withMem mem1) := SameMap.envOk he.env_ok rfl p.quiet.same
@@ -466,7 +468,8 @@ theorem answer_exists_with {Q : HostLayout → Prop} (start : Q L)
   have ht := ctx_top he.env_ok
   refine ⟨answerState env vm' code (s.withMem mem2), L1, sysv_of_quiet he.env_ok he.abi q (answerState_sysv henv2 habi2),
     answerState_exitCode henv2, answerState_holds henv2, (answerState_faultKind henv2).trans (Eq.trans (rd32_congr fun k hk => ?_) he.kind), p.flat,
-    answerState_mapped henv2 hm2, ?_, p.preserve start step⟩
+    answerState_mapped henv2 hm2, ?_, p.preserve start step,
+    ((SameMap.refl henv2.noalias).write _ _).map.trans q.same.map, rfl, rfl, rfl⟩
   · rw [addr_add_add]
     have e : (env.ctx.add (0x104 + k)).toNat = env.ctx.toNat + (0x104 + k) := add_toNat (by omega)
     exact q.ctx _ (by omega) (by omega) (by omega)
@@ -476,7 +479,7 @@ theorem answer_exists_with {Q : HostLayout → Prop} (start : Q L)
 theorem answer_exists {hash : UInt32} {vm vm' : VmState} (he : SyscallEntry ver feat env L vm hash s) (hw : MemWrites vm.mem vm'.mem) (code : BitVec 32) :
     ∃ t L1, SysVReturn feat env s t ∧ env.exitCode t.proc.mm.mem = code ∧ CtxHolds env vm' t.proc.mm.mem ∧
       env.faultKind t.proc.mm.mem = 0 ∧ L1.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L1 vm'.mem t ∧ L1.Servable feat env vm'.mem t := by
-  obtain ⟨t, l, a, b, c, d, e, f, g, -⟩ := answer_exists_with (Q := fun _ => True) trivial
+  obtain ⟨t, l, a, b, c, d, e, f, g, -, -⟩ := answer_exists_with (Q := fun _ => True) trivial
     (fun _ _ _ => trivial) he (vm' := vm') hw code
   exact ⟨t, l, a, b, c, d, e, f, g⟩
 

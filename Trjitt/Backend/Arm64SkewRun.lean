@@ -36,7 +36,7 @@ theorem Frame.next {dst : Reg} (hd : dst.toNat < 10)
       31#5 ≠ sbpfGpr d.val := by decide
   obtain ⟨cx, fp, sp⟩ := ne ⟨dst.toNat, hd⟩
   have same := a.kept 31#5 sp (by decide) (by decide) (by decide) (by decide)
-  obtain ⟨K, ptr, host⟩ := a.mapped
+  obtain ⟨K, ptr, _, host⟩ := a.mapped
   exact ⟨K, ptr, host, (a.kept _ cx (by decide) (by decide) (by decide) (by decide)).trans h.ctx,
     (congrArg BitVec.toNat (a.kept _ fp (by decide) (by decide) (by decide) (by decide))).trans h.fp,
     CheckSPAlignment_of_r_sp_eq same h.aligned, by rw [same]; exact h.room,

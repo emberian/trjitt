@@ -9,6 +9,7 @@ program whose underfunded blocks are served and whose text and call targets `Tex
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -60,7 +61,7 @@ theorem step_end {st : PackedIrState} (h : st.vm.pc = ir.numSlots) (b : Bool) : 
 
 /-- Behind the last slot the mode does not matter. -/
 theorem stands_end (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {st : PackedIrState} (h : st.vm.pc = ir.numSlots) (b : Bool) {m : ArmState × HostSide}
-    (S : Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m) : Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) { st with coldMidBlock := b } m := by
+    (S : Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st m) : Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) { st with coldMidBlock := b } m := by
   rcases S with S | ⟨i, S⟩ | ⟨code, vm, hf, r⟩
   · have := S.inside; omega
   · have h1 := X.cov.bounds S.lt
@@ -88,7 +89,7 @@ theorem stands_end (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
 def Moved (O : ExitCode → VmState → ArmState × X64HostOracle.HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop :=
   (∃ (st' : PackedIrState) (k : Nat) (t : ArmState), stepPackedIr ir sys st = .cont st' ∧ StepN (oracleMachine H) k (s, .of st.vm) (t, .of st'.vm) ∧
     (st'.vm.mem.stack.data.size = st.vm.mem.stack.data.size ∧ st'.vm.mem.stack.writable = st.vm.mem.stack.writable) ∧
-    Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st' (t, .of st'.vm)) ∨
+    Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st' (t, .of st'.vm)) ∨
   ∃ (code : ExitCode) (vm : VmState) (k : Nat) (m' : ArmState × HostSide), stepPackedIr ir sys st = .halt code vm ∧ 1 ≤ k ∧ StepN (oracleMachine H) k (s, .of st.vm) m' ∧
     O code vm m'
 
@@ -253,7 +254,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
   -- calls, returns and syscalls
   have hd63 : st.vm.frames.size < 2 ^ 63 := hsize
   have called_step : ∀ {tgt : Nat}, stepPackedIr ir sys st = .cont (called ir st tgt (!ir.isLeader tgt)) → tgt < ir.numSlots → ¬ st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth → afterB ir (st.vm.pc + 1) = true →
-      Go s (CallAt ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) (st.vm.cu - 1).toBitVec (fixedFrame4K plan.version plan.cfg) (st.vm.pc + 1) tgt (Tf ir plan (lid (coreN ir plan) 18))) → Moved O ir plan H base sp ra fb st s := by
+      Go s (fun u => CallAt ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) (st.vm.cu - 1).toBitVec (fixedFrame4K plan.version plan.cfg) (st.vm.pc + 1) tgt (Tf ir plan (lid (coreN ir plan) 18)) u) → Moved O ir plan H base sp ra fb st s := by
     intro tgt hs htgt hx ha ⟨k, t, run, hc⟩
     obtain ⟨k2, t2, run2, S⟩ := call_out (H := H) X hcr TT Rt hz htgt hx (after_le ha hlt) hc (.of st.vm)
     exact .inl ⟨_, _, t2, hs, (stepN_oracle H _ run).trans run2, ⟨rfl, rfl⟩, S⟩
@@ -317,7 +318,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
           have := after_le (TO.calls q hqn hc) hqn
           rw [hq] at this
           exact this
-      have conclude : (∃ k2 t2, StepN (oracleMachine H) k2 (t, .of st.vm) (t2, .of st.vm) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) (returned st st.vm.frames.back!) (t2, .of st.vm)) → Moved O ir plan H base sp ra fb st s := by
+      have conclude : (∃ k2 t2, StepN (oracleMachine H) k2 (t, .of st.vm) (t2, .of st.vm) ∧ Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) (returned st st.vm.frames.back!) (t2, .of st.vm)) → Moved O ir plan H base sp ra fb st s := by
         rintro ⟨k3, t2, run3, S⟩
         refine .inl ⟨_, _, t2, hs, run'.trans run3, ⟨rfl, rfl⟩, ?_⟩
         rcases Nat.lt_or_ge (returned st st.vm.frames.back!).vm.pc ir.numSlots with hp | hp
@@ -335,7 +336,7 @@ theorem text_moves (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys 
         obtain ⟨k3, t3, r3, hb3, ha3, I3, hm3⟩ := return_tail (n := 0) hz rel onv.at'.1 I h0 Uv ho (S.addr hp hwf.numSlots_lt base) (fetch_emitted_word w' (by omega) x' onv.at'.1)
         have L : Live ir plan env base sp ra fb (returned st st.vm.frames.back!) 0 (behind ir plan i) t3 :=
           ⟨hb3, by rw [show behind ir plan i - 1 + 1 = behind ir plan i by omega] at ha3; exact ha3, ⟨arena, o', by rw [hic]; exact I3, F.pop⟩, by rw [hm3]; exact cal, size', rfl⟩
-        obtain ⟨k4, t4, r4, S4⟩ := last_moves (W := InText ir plan env base sp ra fb) X hO (m := (t3, .of st.vm)) S.lt (fun hp => .next reach (by
+        obtain ⟨k4, t4, r4, S4⟩ := last_moves (W := fun st s => InText ir plan env base sp ra fb st s) X hO (m := (t3, .of st.vm)) S.lt (fun hp => .next reach (by
           have := hs; rw [place.2 hp] at this; exact this)) S.stop.symm L
         exact conclude ⟨_, t4, (stepN_oracle H _ r3).trans r4, S4⟩
   | callImm t =>
@@ -511,7 +512,7 @@ theorem cold_of (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys bas
     (hH : ∀ {isl : Arm64Island} {i : Nat} {t : HotSt} {k : Nat} {st : PackedIrState} {m : ArmState × HostSide}, Guest ir sys st m.2 → AtSlice ir plan env base sp ra fb isl i t k st m.1 →
       checks ir plan i k ≠ [] → Headed O ir plan H base sp ra fb isl i t k st m)
     (hT : CallxLive ir plan → TextOk ir plan) :
-    ColdTo O ir plan H base sp ra fb (InText ir plan env base sp ra fb) where
+    ColdTo O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) where
   broke := hB
   head := hH
   land hcr L g := landed_text X hcr (hT hcr).table L g

@@ -19,6 +19,7 @@ stack. Calls, returns and syscalls need no extra argument, since the fact is abo
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64EntryLive
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -38,7 +39,7 @@ open Trjitt.Backend.X64DriverTotal Trjitt.Backend.X64ColdOoc Trjitt.Backend.X64M
 
 /-- **The C call of an image on guest state `vm`.** -/
 structure AbiCall (prof : Profile) (a : X64Abi) (img : ByteArray) (ver : Version) (cfg : AgaveConfig)
-    (vm : VmState) (s : State) : Prop where
+    (vm : VmState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   wf     : AbiWf a
   room   : StackRoom a cfg
   pre    : AbiEntryPre prof a img 0 vm s

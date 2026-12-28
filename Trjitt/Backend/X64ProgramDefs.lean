@@ -21,6 +21,7 @@ next block behind its window checks.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ProgramMem (HostReads)
 
@@ -178,7 +179,8 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-- The joint state in front of a slot, as the slot theorems take it: `d` is what the meter lacks of the guest's units, `c` what the guest can surely pay. -/
 abbrev Cur (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (vmE : VmState)
-    (off : Nat) (d : Int) (c pc : Nat) (st : PackedIrState) (s : State) : Prop :=
+    (off : Nat) (d : Int) (c pc : Nat) (st : PackedIrState) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Cursor ir.version ir.cfg arch.profile.feat (oracleEnv a)
     (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) fast
     ir.cfg.stackFrameSize (compileX64 ir plan).code off d c pc st s
@@ -216,7 +218,7 @@ abbrev Rest (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (s : E
     ((drvInp plan).block i).endPc.toNat ((drvInp plan).block i).blockMaxCu.toNat (invertedPc ir plan i).isSome
 
 /-- **The certificates in front of the guest's slot hold**, under the layout of guest memory the invariant is about. -/
-def Certified (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) : Prop :=
+def Certified (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ HL, MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
     (ThunkAt ir plan a.codeBase)) (entryTop a) st s ∧ AllHold ir.cfg HL (certsAt ir plan st.vm.pc) st s
 
@@ -252,14 +254,16 @@ def CallFrom (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) (vm
 /-- Caller-visible observations, with a specified reason for any missing
     return-data agreement on exhaustion. -/
 def ObservedWith (a : X64Abi) (code : ExitCode) (vm : VmState) (m : X64Arch.MachineState × HostSide)
-    (exception : Prop) : Prop :=
-  Observed a code vm m.1.1 ∧ (code = .ok → HostReads a vm.mem m.1.1 ∧ m.2 = .of vm) ∧
+    (exception : Prop)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  Observed a code vm m.1.1 ∧ (code = .ok → HostReads a vm.mem m.1.1 policy ∧ m.2 = .of vm) ∧
     (code = .outOfCompute → m.2 = .of vm ∨ exception)
 
 /-- The state-only observation forgets the prefix. The exhausting reply
     must still give this very final VM. `Ends` keeps the prefix as well. -/
-def ObservedMem (a : X64Abi) (sys : SyscallHandler) (code : ExitCode) (vm : VmState) (m : X64Arch.MachineState × HostSide) : Prop :=
-  ObservedWith a code vm m (∃ ir st, ExhaustingCall ir sys st vm)
+def ObservedMem (a : X64Abi) (sys : SyscallHandler) (code : ExitCode) (vm : VmState) (m : X64Arch.MachineState × HostSide)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  ObservedWith a code vm m (∃ ir st, ExhaustingCall ir sys st vm) policy
 
 theorem ObservedWith.failed {a : X64Abi} {code : ExitCode} {vm : VmState} {m : X64Arch.MachineState × HostSide}
     {P : Prop} (h : code ≠ .ok) (g : code = .outOfCompute → m.2 = .of vm) (o : Observed a code vm m.1.1) :
@@ -416,7 +420,7 @@ def Rides (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (f
 
 /-- **In front of what is left of block `i`**: a slot, a window item, or the block's end behind an operation that hands on. -/
 def Inside (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (i : Nat) (vmE : VmState) (β : Int) (st : PackedIrState)
-    (s : State) : Prop :=
+    (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ (es e : EmitState) (pc cu : Nat), Walk (fixedIds ir (drvInp plan)) (blockS0 ir plan i) es ∧ Rest ir plan fast i es pc cu e ∧
     pc ≤ ((drvInp plan).block i).endPc.toNat ∧ (hot ir (drvInp plan) (i + 1)).1 = blockFinish ir plan i e ∧
     Strides ir ((drvInp plan).block i).startPc.toNat pc ∧

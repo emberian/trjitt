@@ -11,6 +11,7 @@ guest's run ends.
 -/
 
 namespace Trjitt.Backend.X64ColdMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.FrameSpec

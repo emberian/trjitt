@@ -11,6 +11,7 @@ does (`Answered`), consulting the host via `lLoadSlow` when a read slice lands i
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -28,7 +29,7 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {L : HostLayout}
   {t : ArmState} {c : SyscallCfg} {vm : VmState} {hash : UInt32}
 
 /-- A call that passed the first checks. -/
-structure Entry (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (F n : Nat) (z : Sy) (t : ArmState) : Prop where
+structure Entry (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (F n : Nat) (z : Sy) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   ready : Ready ver env L vm.mem F z t
   mem   : t.mem = z.M
   room  : env.stack.base.toNat + 160 ≤ (z.G 31#5).toNat
@@ -44,10 +45,12 @@ structure Entry (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg
   cu    : 10 ≤ vm.cu.toUInt64.toNat
 
 /-- The routine did the handler's work. -/
-def Answered (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (hash : UInt32) (F : Nat) (base : Site) (z0 : Sy) (u : ArmState) : Prop :=
+def Answered (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (hash : UInt32) (F : Nat) (base : Site) (z0 : Sy) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ m', solanaBuiltinSyscallHandler c hash vm = .cont (answer vm m') ∧ Served ver env L vm.mem m' F base z0 u
 
-abbrev Out (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (hash : UInt32) (F : Nat) (base : Site) (z0 : Sy) (u : ArmState) : Prop :=
+abbrev Out (ver : Version) (env : HostEnv) (L : HostLayout) (c : SyscallCfg) (vm : VmState) (hash : UInt32) (F : Nat) (base : Site) (z0 : Sy) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Refused ver env L vm.mem F base z0 u ∨ Answered ver env L c vm hash F base z0 u
 
 /-- Two scratch registers in front do not matter. -/
@@ -89,6 +92,7 @@ theorem refuse_now {m : GuestMem} (hver : base.ver = ver) (R : Ready ver env L m
 
 /-- A slice that is found does not wrap. -/
 theorem win_fits {m : GuestMem} {va : Nat} {wr : Bool} {p : BitVec 64} (w : WinPtr L m va n wr p) (hm : GuestMapped ver env L m t) : p.toNat + n ≤ 2 ^ 64 := by
+  haveI := hm.policy_ok
   obtain ⟨o, hv, hne, lo, hi, -, he⟩ := w.region hm.ext_ok
   have h := hm.owned_canon _ (X64HostOracle.owns_of_valid hv)
   rw [X64HostOracle.span_of_ne hne] at h

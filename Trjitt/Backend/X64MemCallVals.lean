@@ -21,6 +21,7 @@ Pure-IR (`PackedSem`) soundness layer for `X64MemCall`:
 -/
 
 namespace Trjitt.Backend.X64MemCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.SvmSyscalls

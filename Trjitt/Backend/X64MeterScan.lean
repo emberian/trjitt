@@ -11,6 +11,7 @@ block costs. So the numbers of a right plan are small (`meterSmall_of`).
 set_option autoImplicit false
 
 namespace Trjitt.Backend.X64MeterCheck
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit.Meter
 open Trjitt.Backend.MachPlanSliceProofs

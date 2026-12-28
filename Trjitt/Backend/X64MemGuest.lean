@@ -12,6 +12,7 @@ A slice the lookup found is the slice `resolveReadSlice` reads and `locateWrite`
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.FrameSpec Trjitt.Emit.MemAndCallSim
@@ -71,6 +72,7 @@ theorem read_slice (hm : GuestMapped ver prof.feat env HL m s) (hg : cfg.enableS
   unfold resolveReadSlice
   rw [h0, slice_flat hg]
   simp only [Bool.false_eq_true, ↓reduceIte]
+  haveI := hm.policy_ok.toReadableTable
   obtain ⟨o, hv, hne, lo, hi, -, he⟩ := w.region hm.ext_ok
   cases o with
   | table => exact absurd rfl hne
@@ -118,6 +120,7 @@ theorem write_slice (hm : GuestMapped ver prof.feat env HL m s) (hg : cfg.enable
   have hp : 0 < len.toNat := by omega
   unfold locateWrite
   rw [slice_flat hg]
+  haveI := hm.policy_ok.toReadableTable
   obtain ⟨o, hv, hne, lo, hi, hwr, he⟩ := w.region hm.ext_ok
   cases o with
   | table => exact absurd rfl hne
@@ -235,6 +238,19 @@ theorem mapped_setSlice (hm : GuestMapped ver prof.feat env HL m s) (henv : EnvO
   · obtain ⟨i, hi, rfl⟩ := hx
     exact (hV i hi).trans (rin i hi).symm
   · exact (hfr.read x hx).trans (rout x hx).symm
+
+theorem setSlice_ext_eq {m : GuestMem} {d : SliceDst} {data : ByteArray}
+    (hsz : data.size = (d.region m).data.size) :
+    (m.setSlice d data).extRegions.size = m.extRegions.size ∧
+    ∀ i, i < m.extRegions.size → ((m.setSlice d data).extRegions[i]!).data.size = (m.extRegions[i]!).data.size := by
+  cases d with
+  | stack | input | heap => exact ⟨rfl, fun _ _ => rfl⟩
+  | ext i =>
+    refine ⟨by show (m.extRegions.set! i _).size = _; simp [Array.set!_eq_setIfInBounds], fun j hj => ?_⟩
+    show ((m.extRegions.set! i _)[j]!).data.size = _
+    by_cases h : j = i
+    · subst h; rw [getElem!_set!_self _ _ _ hj]; exact hsz
+    · rw [getElem!_set!_ne _ _ _ _ h]
 
 end
 

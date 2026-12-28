@@ -12,6 +12,7 @@ slot without a block, and the distance from the table to the block's code for a 
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics.FrameSpec

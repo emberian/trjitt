@@ -64,6 +64,20 @@ theorem MissSpare.mono {F : Nat} {l l' : List (BitVec 5)} {s t : ArmState}
     (h : MissSpare env F l s t) (hl : ∀ x ∈ l, x ∈ l') : MissSpare env F l' s t :=
   ⟨h.err, fun rn hn => h.gpr rn fun hm => hn (hl rn hm), h.above⟩
 
+theorem MissSpare.trans {F : Nat} {l : List (BitVec 5)} {s t u : ArmState}
+    (h : MissSpare env F l s t) (h' : MissSpare env F l t u) (h1 : 31#5 ∉ l) : MissSpare env F l s u :=
+  ⟨h'.err, fun rn hn => (h'.gpr rn hn).trans (h.gpr rn hn),
+   fun x ha hb hc => (h'.above x (by rw [h.gpr _ h1]; exact ha) hb hc).trans (h.above x ha hb hc)⟩
+
+theorem Spare.toMiss {F : Nat} {l : List (BitVec 5)} {s t : ArmState}
+    (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
+    (hlo : env.stack.base.toNat ≤ (r (.GPR 31#5) s).toNat)
+    (h : Spare l s t) : MissSpare env F l s t := by
+  have hcs := hwf.ctx_stack
+  unfold HostSpan.disjoint HostEnv.ctxSpan at hcs; dsimp only at hcs
+  refine ⟨h.err, h.gpr, fun x ha hb _ => h.mem x (by unfold Below64; omega) ?_⟩
+  unfold Hint; rw [hx]; omega
+
 theorem Spare.transMiss {F : Nat} {l : List (BitVec 5)} {s t u : ArmState}
     (hwf : EnvWf env) (hx : r (.GPR xCtx) s = env.ctx)
     (hlo : env.stack.base.toNat ≤ (r (.GPR 31#5) s).toNat)
@@ -132,7 +146,7 @@ theorem key_load {F : Nat} (H : HostCallContract ver env sys) (g : HostSide)
 
 /-- A key word may be read under a new layout. The next word must use
 the returned host memory. The callback may clobber x18 on either path. -/
-theorem key_load_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
+theorem key_load_oracle {P : HostLayout → GuestMem → Prop}
     {F : Nat} (H : HostCallContract ver env sys P) (g : HostSide)
     {rd b : BitVec 5} {off v : UInt64} {load : UInt32} {miss k : Nat} (C : LAt base img T n i (keyLoadL rd b off load miss)) (hrd : rd ≠ 31#5)
     (hb : b ≠ 31#5 ∧ b ≠ 13#5 ∧ b ≠ 15#5) (hmiss : miss < 2 ^ 18) (at' : AtWord base img i s) (err : r .ERR s = .None) (align : CheckSPAlignment s)
@@ -147,6 +161,7 @@ theorem key_load_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.Re
     match m.load .b8 (v + off + UInt64.ofNat (8 * k)) with
     | some x => AtWord base img (i + measureKeyLoadWords off) t ∧ MissSpare env F [13#5, 14#5, 15#5, 18#5, rd] s t ∧ r (.GPR rd) t = x.toBitVec
     | none => AtWord base img (i + measureKeyLoadWords off - 2 + miss) t ∧ MissSpare env F [13#5, 14#5, 15#5, 18#5] s t := by
+  haveI := hm.mapped.policy_ok
   obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, -⟩ := C
   -- the address
   have go := Go.trans ((On.start err at').mov (by decide) c1) fun u hu =>
@@ -168,7 +183,7 @@ theorem key_load_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.Re
   have hmu : HostMem ver env HL m F u P := hm.congr hwf mem
   cases hld : m.load .b8 (v + off + UInt64.ofNat (8 * k)) with
   | some x =>
-    obtain ⟨k1, t, r1, p, val, err', prog, regs, above, HL', flat, host⟩ :=
+    obtain ⟨k1, t, r1, p, val, err', prog, regs, above, HL', flat, -, host⟩ :=
       slowLoadLazy_served H base _ (T load) _ F .b8 rd hrd g
         hu.at'.2 hu.err (CheckSPAlignment_of_r_sp_eq (keep _ (by decide) (by decide)) align)
         (c5 u hl) (c6 u hl) (c7.word u hl) (c8 u hl) (Fix.word u hl) (c10 u hl) ⟨c7.lo, c7.hi⟩ ⟨Fix.lo, Fix.hi⟩

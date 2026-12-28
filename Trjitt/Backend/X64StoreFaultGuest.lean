@@ -16,6 +16,7 @@ translate helper computes:
 -/
 
 namespace Trjitt.Backend.X64StoreFaultGuest
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64HostOracle
@@ -413,7 +414,7 @@ theorem no_candidate_of_count {addr : UInt64}
   · omega
 
 /-- **The search never misses**: the candidate of an access of up to 8 bytes inside an account shows all of it. -/
-theorem candidate_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) (h8 : len ≤ 8) {i : Nat}
+theorem candidate_holds (hm : GuestMapped ver feat env L m s TableOk) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) (h8 : len ≤ 8) {i : Nat}
     (hi : i < m.extRegions.size) (h : Within (m.extRegions[i]!) addr len) :
     ∃ c, Candidate L addr c ∧ L.home c = .ext i ∧ addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat := by
   obtain ⟨a1, a2⟩ := h
@@ -421,7 +422,7 @@ theorem candidate_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {l
   exact ⟨c, hc, hh, by have := hc.le; omega⟩
 
 /-- **Nor for a flat region behind its open part.** -/
-theorem flat_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) (h8 : len ≤ 8) {rid : MemRegionId}
+theorem flat_holds (hm : GuestMapped ver feat env L m s TableOk) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) (h8 : len ≤ 8) {rid : MemRegionId}
     (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (h : Within (getRegion m rid) addr len) (hno : ¬ L.Open addr len) :
     ∃ c, Candidate L addr c ∧ L.home c = .flat rid ∧ addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat := by
   obtain ⟨a1, a2⟩ := h
@@ -436,8 +437,8 @@ theorem flat_holds (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : 
 theorem open_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len : Nat} (h1 : 1 ≤ len) {rid : MemRegionId} (hr : rid ≠ .rodata)
     (h2 : (flatBase rid).toNat ≤ addr.toNat) (h3 : addr.toNat - (flatBase rid).toNat + len ≤ L.opened rid) :
     (getRegion m rid).writable = true ∧ Within (getRegion m rid) addr len := by
-  have h4 := hm.ext_ok.opened_le rid
-  refine ⟨hm.ext_ok.opened_rw (by omega), ?_, ?_⟩
+  have h4 := hm.policy_ok.opened_le hm.ext_ok rid
+  refine ⟨hm.policy_ok.opened_rw hm.ext_ok (by omega), ?_, ?_⟩
   · rw [hm.flat_vaddr rid hr]; exact h2
   · rw [hm.flat_vaddr rid hr]; omega
 
@@ -445,8 +446,8 @@ theorem open_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {len :
 theorem entry_within (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c len : Nat} (hc : c < L.count)
     (hle : (L.ext c).vmAddr.toNat ≤ addr.toNat) (hb : addr.toNat - (L.ext c).vmAddr.toNat + len ≤ (L.ext c).len.toNat) :
     Within (regionOf m (L.home c)) addr len := by
-  have := (hm.ext_ok.piece c hc).lo
-  have := (hm.ext_ok.piece c hc).hi
+  have := (hm.policy_ok.piece hm.ext_ok c hc).lo
+  have := (hm.policy_ok.piece hm.ext_ok c hc).hi
   unfold Within; omega
 
 theorem candidate_within_host (hm : GuestMapped ver feat env L m s) {addr : UInt64} {c : Nat}
@@ -462,7 +463,7 @@ theorem entry_writable (hm : GuestMapped ver feat env L m s)
     (hf : (L.ext c).flags &&& 3 = 1 ∨ (L.ext c).flags &&& 3 = 2) :
     m.storeWithCfg cfg w addr v =
       some (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) := by
-  rw [store_shown hm hcfg (hm.ext_ok.home c hc) v (entry_within hm hc hle hb), ((hm.ext_ok.piece c hc).writable_iff).mpr hf]
+  rw [store_shown hm hcfg (hm.policy_ok.home hm.ext_ok c hc) v (entry_within hm hc hle hb), ((hm.policy_ok.piece hm.ext_ok c hc).writable_iff).mpr hf]
   rfl
 
 /-- With `1` the native code returns `host_ptr + (addr - vm_addr)`; with `2` it asks the host first. -/
@@ -485,27 +486,27 @@ theorem candidate_readonly (hm : GuestMapped ver feat env L m s)
   have hw : (regionOf m (L.home c)).writable = false := by
     cases h : (regionOf m (L.home c)).writable
     · rfl
-    · rcases ((hm.ext_ok.piece c hc.lt).writable_iff).mp h with h1 | h1
+    · rcases ((hm.policy_ok.piece hm.ext_ok c hc.lt).writable_iff).mp h with h1 | h1
       · exact absurd h1 hf1
       · exact absurd h1 hf2
-  rw [store_shown hm hcfg (hm.ext_ok.home c hc.lt) v (candidate_within_host hm hc hb), hw]
+  rw [store_shown hm hcfg (hm.policy_ok.home hm.ext_ok c hc.lt) v (candidate_within_host hm hc hb), hw]
   rfl
 
-/-- Past the end of the candidate, for a store that is not open: the guest store fails, whatever the entry's flags say. -/
+/-- Past the end of a candidate that is neither copy-on-write nor growable, for a store that is not open: the guest store fails. -/
 theorem candidate_oob (hm : GuestMapped ver feat env L m s)
     (hcfg : cfg.enableStackFrameGaps = false) {w : MemWidth} {addr : UInt64} {c : Nat}
     (hc : Candidate L addr c) (v : UInt64)
     (hno : ¬ L.Open addr w.bytes.toNat)
-    (hnb : (L.ext c).len.toNat < addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat) :
+    (hnb : (L.ext c).len.toNat < addr.toNat - (L.ext c).vmAddr.toNat + w.bytes.toNat)
+    (h6 : (L.ext c).flags &&& 6 = 0) :
     m.storeWithCfg cfg w addr v = none := by
-  refine store_none hm hcfg v (fun rid hr hin => Bool.eq_false_iff.mpr fun hw => ?_) ?_
-  · obtain ⟨c', hc', -, hb⟩ := flat_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hr hw hin hno
-    rw [← hc.unique hc'] at hb
-    omega
-  intro i hi hin
-  obtain ⟨c', hc', -, hb⟩ := candidate_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hi hin
-  rw [← hc.unique hc'] at hb
-  omega
+  cases hs : m.storeWithCfg cfg w addr v with
+  | none => rfl
+  | some m' =>
+    have ok : GuestStoreOk m addr w.bytes.toNat := (store_isSome_iff hm hcfg w addr v).mp (by rw [hs]; rfl)
+    obtain ⟨k, hk, h | h⟩ := hm.policy_ok.store hm.ext_ok (regions_of_mapped hm) (memWidth_bytes_pos w) (memWidth_bytes_le w) ok hno
+    · rw [← hc.unique hk] at h; omega
+    · rw [← hc.unique hk] at h; exact absurd h6 h.2
 
 /-- No entry starts at or below `addr` (an empty table included), for a store that is not open:
     the guest store fails. -/
@@ -514,16 +515,14 @@ theorem no_candidate_none (hm : GuestMapped ver feat env L m s)
     (hno : ¬ L.Open addr w.bytes.toNat)
     (hnc : ∀ j, j < L.count → addr.toNat < (L.ext j).vmAddr.toNat) :
     m.storeWithCfg cfg w addr v = none := by
-  refine store_none hm hcfg v (fun rid hr hin => Bool.eq_false_iff.mpr fun hw => ?_) ?_
-  · obtain ⟨c, hc, -⟩ := flat_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hr hw hin hno
-    have := hnc c hc.lt
-    have := hc.le
+  cases hs : m.storeWithCfg cfg w addr v with
+  | none => rfl
+  | some m' =>
+    have ok : GuestStoreOk m addr w.bytes.toNat := (store_isSome_iff hm hcfg w addr v).mp (by rw [hs]; rfl)
+    obtain ⟨k, hk, -⟩ := hm.policy_ok.store hm.ext_ok (regions_of_mapped hm) (memWidth_bytes_pos w) (memWidth_bytes_le w) ok hno
+    have := hnc k hk.lt
+    have := hk.le
     omega
-  intro i hi hin
-  obtain ⟨c, hc, -⟩ := candidate_holds hm (memWidth_bytes_pos w) (memWidth_bytes_le w) hi hin
-  have := hnc c hc.lt
-  have := hc.le
-  omega
 
 /-- After a successful fault callback the guest store succeeds. -/
 theorem storeHit_store (hm : GuestMapped ver feat env L m s)
@@ -884,7 +883,8 @@ theorem guestMapped_of_write {o₀ : Owner} {off : Nat} {bs : List Byte}
       ext_ptr := (hf _ (by decide)).trans hm.ext_ptr
       ext_ptr_ne := hm.ext_ptr_ne
       ext_at := ?_
-      ext_ok := hm.ext_ok.congr hshape
+      ext_ok := hm.policy_ok.congr hm.ext_ok hshape
+      policy_ok := hm.policy_ok
       ext_write := fun k hk h => spanPerm_frame hw.pkru hchk (hm.ext_write k hk h)
       ext_sync := ?_
       ext_sorted := ?_
@@ -1079,8 +1079,8 @@ theorem guestMapped_store_home_bytes (hm : GuestMapped ver feat env L m s) (henv
     (hpk : s'.cpu.pkru = s.cpu.pkru) :
     GuestMapped ver feat env L (writeOwner m (L.home c) (addr.toNat - (regionOf m (L.home c)).vaddr.toNat) w v) s' ∧ EnvOk feat env s' := by
   have hin := entry_within hm hc hle hb
-  have ho := hm.ext_ok.home c hc
-  rw [(hm.ext_ok.piece c hc).at_ hle] at hmem
+  have ho := hm.policy_ok.home hm.ext_ok c hc
+  rw [(hm.policy_ok.piece hm.ext_ok c hc).at_ hle] at hmem
   cases hh : L.home c with
   | table => exact absurd hh ho.2.1
   | flat rid =>

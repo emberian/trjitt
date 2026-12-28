@@ -9,6 +9,7 @@ and the block body. A block binds one id below `B`, its start pc
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf
 open Trjitt.Ir

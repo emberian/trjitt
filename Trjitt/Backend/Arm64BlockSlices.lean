@@ -10,6 +10,7 @@ records what the block has charged up to there.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.MachPlanSliceProofs

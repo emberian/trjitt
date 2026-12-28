@@ -14,6 +14,7 @@ The size of an image alone does not give `relocOk`: `TBZ` reaches 32 KiB, so its
 -/
 
 namespace Trjitt.Backend.Arm64Relocation
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

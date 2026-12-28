@@ -10,6 +10,7 @@ in a block. `door_looksBack` is the head of the block itself; the head a covered
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics.FrameSpec

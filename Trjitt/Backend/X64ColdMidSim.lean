@@ -11,6 +11,7 @@ Covered here are the instructions that stay in their function (`Plain`). `X64Col
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -85,7 +86,7 @@ structure MidImage (arch : X64Arch) {a : X64Abi} {sys : SyscallHandler} (prog : 
 
 /-- At the word of an interior slot. -/
 def AtSlot (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray) (off : UInt32 → Nat) (n : Nat) (pool : UInt32)
-    (mc : X64ColdMidConfig) (vmE : VmState) (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (st : PackedIrState) (s : State) : Prop :=
+    (mc : X64ColdMidConfig) (vmE : VmState) (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Interior prog st ∧ ∃ e, PcEntry img (off mc.pcTableTgt) st.vm.pc e ∧ (∀ i, (prog.getSlot st.vm.pc == .empty) = false →
       decodeAtWithMode prog.version prog.rawText st.vm.pc prog.version.staticSyscalls = .ok i →
       TokAt img (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat)
@@ -96,10 +97,11 @@ def AtSlot (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray)
 /-- Out of the middle of a block: at the code of a block, at the overrun stub, or out of compute behind the last slot and back in the
     C caller. -/
 def Left (arch : X64Arch) (a : X64Abi) (prog : PackedIrProg) (img : ByteArray) (off : UInt32 → Nat) (mc : X64ColdMidConfig) (vmE : VmState)
-    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (K : Nat → Nat) (st : PackedIrState) (s : State) : Prop :=
+    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (K : Nat → Nat) (st : PackedIrState) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (st.vm.pc < prog.numSlots ∧ prog.isLeader st.vm.pc = true ∧
-    Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (K st.vm.pc) st 0 s) ∨
-  (prog.numSlots ≤ st.vm.pc ∧ ¬ st.vm.cu ≤ 0 ∧ Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (off mc.overrunStubTgt) st 0 s) ∨
+    Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (K st.vm.pc) st 0 s policy) ∨
+  (prog.numSlots ≤ st.vm.pc ∧ ¬ st.vm.cu ≤ 0 ∧ Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (off mc.overrunStubTgt) st 0 s policy) ∨
   (prog.numSlots ≤ st.vm.pc ∧ st.vm.cu ≤ 0 ∧ Told a 0 .outOfCompute st.vm s)
 
 /-- **The jump to a slot.** -/
@@ -230,7 +232,7 @@ theorem mid_enter (X : MidImage arch prog H img off n core pool tl ts epi mc dic
     (hL : Live arch.profile a img prog.version prog.cfg vmE bias ret thunk (off coldMid) st 0 s)
     (h16 : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 16) = ((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3)
     (h24 : load64 s.proc.mm.mem (Addr.add (s.cpu.gpr.get rsp) 24) = BitVec.ofNat 64 st.vm.pc) :
-    ExecReach arch.profile s (AtSlot arch a prog img off n pool mc vmE bias ret thunk st) := by
+    ExecReach arch.profile s (fun s' => AtSlot arch a prog img off n pool mc vmE bias ret thunk st s') := by
   obtain ⟨HL, q, S⟩ := start_of_live X.abi himg hL
   obtain ⟨hb, hat, -⟩ := hL
   have hrsp : s.cpu.gpr.get rsp = a.stackBase.add (q + 16) := S.rsp

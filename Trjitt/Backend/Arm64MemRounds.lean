@@ -10,6 +10,7 @@ copies and of the fill are instances: `up_run`, `down_run`, `fill_run`.
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

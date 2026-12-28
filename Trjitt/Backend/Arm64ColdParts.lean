@@ -8,6 +8,7 @@ part that runs from slot to slot.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec

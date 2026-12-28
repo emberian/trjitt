@@ -11,6 +11,7 @@ in, or unwind to the C caller.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -115,8 +116,9 @@ variable {arch : X64Arch} {ver : Version} {a : X64Abi} {sys : SyscallHandler}
 
 /-- **At label 20**, about to call slot `tgt` out of the slot `st` stands at. -/
 def OutAt (arch : X64Arch) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (off : UInt32 → Nat) (n : Nat) (vmE : VmState)
-    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (st : PackedIrState) (tgt : Nat) (t : State) : Prop :=
-  Live arch.profile a img ver cfg vmE bias ret thunk (off (lid n 20)) st 1 t ∧
+    (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (st : PackedIrState) (tgt : Nat) (t : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  Live arch.profile a img ver cfg vmE bias ret thunk (off (lid n 20)) st 1 t policy ∧
     load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 (st.vm.pc + 1) ∧
     load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 24) = BitVec.ofNat 64 tgt
 
@@ -370,8 +372,9 @@ theorem live_jmp (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ 
 /-- **At the `call` of the trampoline**, out of a syscall word: the hash in `eax`, the slot in `ecx`, the slot behind it in the frame. -/
 structure AtSys (arch : X64Arch) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (off : UInt32 → Nat) (n : Nat) (tramp : UInt32)
     (vmE : VmState) (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (st : PackedIrState) (hash : UInt32) (k : Nat)
-    (t : State) : Prop where
-  live : Live arch.profile a img ver cfg vmE bias ret thunk k st 1 t
+    (t : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
+  live : Live arch.profile a img ver cfg vmE bias ret thunk k st 1 t policy
   rax  : t.cpu.gpr.rax = hash.toBitVec.setWidth 64
   rcx  : t.cpu.gpr.rcx = st.vm.pc.toUInt32.toBitVec.setWidth 64
   next : load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 (st.vm.pc + 1)

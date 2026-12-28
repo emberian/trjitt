@@ -179,6 +179,11 @@ theorem store_candidate (T : SkewTableOk C L m) (R : Regions m) (h1 : 1 ≤ n) (
     rw [f, h] at eq
     exact absurd eq (by decide)
 
+instance (capacity : Capacity) : TablePolicy (SkewTableOk capacity) where
+  opened h := h.logical.opened
+  store h R _ _ h1 h8 ok closed := h.store_candidate R h1 h8 ok closed
+  congr h s := h.congr s
+
 /-- Account identity comes from the shared extent information, never from
 the visible prefix length alone. -/
 theorem accounts_unique {entry : Nat → ExtEntry → Prop} {byte : ZellicX86.Addr → BitVec 8}

@@ -10,6 +10,7 @@ import Trjitt.Emit.ConstDivTotal
 -/
 
 namespace Trjitt.Backend.Arm64CoverCheck
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Emit.ConstDiv (chooseUdiv64Magic_isSome chooseUdiv32Magic_isSome)

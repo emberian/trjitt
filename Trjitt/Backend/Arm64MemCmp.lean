@@ -11,6 +11,7 @@ of the first pair of bytes that differ, or 0 (`Diff`).
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

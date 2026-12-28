@@ -22,6 +22,7 @@ falls in is copy-on-write or may grow. This file follows that path:
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim

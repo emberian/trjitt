@@ -10,6 +10,7 @@ with the guest back in its registers, to the overrun entry, or out of compute.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -137,7 +138,7 @@ theorem resolve_run {k0 tgt j : Nat} {table cold : UInt32} {off : UInt64} {F : B
 /-! ## Out of the stepper, with the guest in its registers -/
 
 /-- The host at word `k` with the guest back in its registers and nothing of the stepper left on the stack. -/
-structure Outside (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (cu : BitVec 64) (G : Regs) (t : ArmState) : Prop where
+structure Outside (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (cu : BitVec 64) (G : Regs) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   held : Held ver env sp fb lr HL m R E t
   ctx  : G 0#5 = env.ctx
   regs : RegsG R G

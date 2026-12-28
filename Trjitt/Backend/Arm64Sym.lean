@@ -10,6 +10,7 @@ function to compute with. The cold stepper and the memory routine are proved wit
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64BranchFrames
@@ -38,6 +39,7 @@ theorem atWord_kept {img : ByteArray} {i q : Nat} {s t : ArmState} (h : AtWord b
 end Trjitt.Backend.Arm64ProgramSim
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64BranchFrames
@@ -59,6 +61,7 @@ theorem stpAt {base : BitVec 64} {i : Nat} {s : ArmState} {a b rn : BitVec 5} (i
 end Trjitt.Backend.Arm64SlowMem
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

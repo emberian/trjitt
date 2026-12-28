@@ -10,6 +10,7 @@ balance is negative. See `word_step` in `X64ColdSim` for execution from the loop
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -105,7 +106,8 @@ theorem ofInt_pred (v : Int) : BitVec.ofInt 64 v - 1#64 = BitVec.ofInt 64 (v - 1
 /-- What one word leaves: the invariant for the guest's next state, or the caller. The guest has `β` units more than the meter, and `v`
     is what the meter is worth behind the word: below 0, a store may be refused. -/
 def Stepped (arch : X64Arch) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (p : Nat) (G : List Fact)
-    (E : State) (HL : HostLayout) (md rf cu rd : BitVec 64) (k : Nat) (β v : Int) (o : PackedStepOutcome) (s' : State) : Prop :=
+    (E : State) (HL : HostLayout) (md rf cu rd : BitVec 64) (k : Nat) (β v : Int) (o : PackedStepOutcome) (s' : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (match o with
   | .cont st' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧
       Cold ver cfg arch.profile a img p G E HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md rf cu rd k s'
@@ -120,8 +122,8 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
     {β : Int} (hpos : 1 ≤ st.vm.cu.toInt) (hrng : -2 ^ 62 < st.vm.cu.toInt - β ∧ st.vm.cu.toInt - β < 2 ^ 63)
     (hcu : backCu md rf cu = BitVec.ofInt 64 (st.vm.cu.toInt - β)) {rd' : BitVec 64} {q : Nat} (hT : TokAt img q tok)
     (hdec : AtDecode a p s0 off n (coldF HL G (regOf st.vm)) st.vm.pc md rf cu rd' q (unpackColdWord tok.1).opc s) :
-    X64Arch.OReach arch H s (Stepped arch ver cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) β (st.vm.cu.toInt - 1 - β)
-      (stepOpView prog sys (IrOpView.ofInsn i) st cold)) := by
+    X64Arch.OReach arch H s (fun s' => Stepped arch ver cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28)) β (st.vm.cu.toInt - 1 - β)
+      (stepOpView prog sys (IrOpView.ofInsn i) st cold) s') := by
   subst hver hcfg
   obtain ⟨P, hE, hG, hGc, C, HC, hpool, htl, hts, hb, ⟨bE, ooc, com, hem⟩, hLd, hSt⟩ := Rd
   obtain ⟨w, lit⟩ := tok
@@ -156,8 +158,8 @@ theorem insn_step (Rd : Ready arch H cfg img off n pool tl ts epi mid dict bias 
           o = .cont st' ∧ st'.vm.mem = st.vm.mem ∧ regOf st'.vm = upd (regOf st.vm) d.toNat v ∧ st'.vm.pc = st.vm.pc + 1) →
         (aluEval prog.version w32 op imm (regOf st.vm d.toNat) y = none → ∃ vm : VmState, o = .halt .divByZeroOrOverflow vm ∧
           vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ vm.regs = st.vm.regs) →
-      X64Arch.OReach arch H s (Stepped arch prog.version prog.cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28))
-        β (st.vm.cu.toInt - 1 - β) o) := by
+      X64Arch.OReach arch H s (fun s' => Stepped arch prog.version prog.cfg a img p G E HL md (payRf md rf) (payCu md cu) rd' (off (lid n 28))
+        β (st.vm.cu.toInt - 1 - β) o s') := by
     intro w32 imm op d y hf hd hs hy o hsome hnone
     refine lift_exec (ExecReach.trans (alu_step P hG C h hW hf hd hs hy hdec) fun s1 h1 => ?_)
     cases hv : aluEval prog.version w32 op imm (regOf st.vm d.toNat) y with

@@ -16,6 +16,7 @@ with a vector register: the frame store that makes a copy, and the frame load th
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -38,6 +39,7 @@ open Trjitt.Backend.X64StoreFault (Is Keep)
 /-! ## Certificates -/
 
 namespace Cert
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 /-- **The meaning of a certificate**, under the layout `HL` of guest memory. -/
 def Holds (cfg : AgaveConfig) (HL : HostLayout) (st : PackedIrState) (s : State) : Cert → Prop
@@ -71,6 +73,13 @@ theorem Cert.Holds.step {cfg : AgaveConfig} {HL : HostLayout} {st st' : PackedIr
     obtain ⟨k1, k2⟩ := hl.2 off hk
     exact ⟨h.1, v, by rw [k1]; exact k2 v h1, (show xmmLo t (xreg x) = _ from hv).trans h2⟩
 
+/-- A certificate survives widening of the host layout. -/
+theorem Cert.Holds.wider {cfg : AgaveConfig} {HL HL' : HostLayout} {st : PackedIrState} {s : State} {c : Cert}
+    (h : c.Holds cfg HL st s) (hw : HL.Wider HL') : c.Holds cfg HL' st s := by
+  cases c with
+  | win x base mo span wr => exact ⟨h.1, h.2.imp id fun hh => ⟨hh.1, hh.2.wider hw⟩⟩
+  | slot x off => exact h
+
 /-- A host step that moves neither the guest nor the register. -/
 theorem Cert.Holds.same {cfg : AgaveConfig} {HL : HostLayout} {st : PackedIrState} {s t : State} {c : Cert}
     (h : c.Holds cfg HL st s) (hv : xmmLo t (xreg c.reg) = xmmLo s (xreg c.reg)) : c.Holds cfg HL st t := by
@@ -96,6 +105,10 @@ def Passes (xmm : X64Xmm.Plan) (pc : Nat) (op : IrOpView) (cs cs' : List Cert) :
 /-- Every certificate of the list holds. -/
 abbrev AllHold (cfg : AgaveConfig) (HL : HostLayout) (cs : List Cert) (st : PackedIrState) (s : State) : Prop :=
   ∀ c ∈ cs, c.Holds cfg HL st s
+
+theorem AllHold.wider {cfg : AgaveConfig} {HL HL' : HostLayout} {cs : List Cert} {st : PackedIrState} {s : State}
+    (h : AllHold cfg HL cs st s) (hw : HL.Wider HL') : AllHold cfg HL' cs st s :=
+  fun c hc => (h c hc).wider hw
 
 /-- Over a slot that makes none and leaves the vector registers alone. -/
 theorem Passes.over {xmm : X64Xmm.Plan} {pc : Nat} {op : IrOpView} {cs cs' : List Cert} (h : Passes xmm pc op cs cs')

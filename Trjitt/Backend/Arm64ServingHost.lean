@@ -175,7 +175,7 @@ theorem owned_table {c : Nat} (T : TableOk L m) (hw : (L.ext c).flags &&& 3 = 1 
     exact ⟨k, ⟨hc.lt, by rw [(o k).1]; exact hc.le, fun x h7 h8 => by rw [(o x).1]; exact hc.last x h7 h8⟩, h5, by rw [(o k).1, (o k).2.1]; exact h6⟩
 
 /-- **Serving is sound.** The same guest memory is mapped, and entry `c` now takes the store. -/
-theorem served_result_with {P : HostLayout → GuestMem → Prop} (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
+theorem served_result_with {P : HostLayout → GuestMem → Prop} [X64HostOracle.TablePolicy P] (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVec 64}
     (he : FaultEntry ver env L m v width cu s) (ht : Takes L v width c)
     (check : TableOk (owned L c) m → P (owned L c) m) :
     FaultResult ver env L m v width cu s (servedState env L.extPtr c (L.ext c).flags s) P ∧
@@ -276,7 +276,7 @@ theorem served_result_with {P : HostLayout → GuestMem → Prop} (hwf : EnvWf e
         cases o <;> rfl
       intro o o' h1 h2 h3
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
-  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, { hmap with ext_ok := check hmap.ext_ok }, fun _ => ⟨.inr ?_, ?_, ?_, ?_⟩, fun _ => rfl⟩,
+  refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega), owned L c, rfl, { hmap with ext_ok := check hmap.ext_ok, policy_ok := inferInstance }, fun _ => ⟨.inr ?_, ?_, ?_, ?_⟩, fun _ => rfl⟩,
     (field 4 0x60 (by decide)).trans he.exit0⟩
   · obtain ⟨o1, o2, _, o4⟩ := owned_ext L c c
     exact ⟨c, ⟨hlt, by rw [o1]; exact ht.cand.le, fun x h1 h2 => by rw [(owned_ext L c x).1]; exact ht.cand.last x h1 h2⟩,
@@ -381,7 +381,7 @@ theorem opened_mem (hC : env.ctx.toNat + 0x118 ≤ 2 ^ 64) {rid : MemRegionId} (
   exact ⟨l4.keep e, fun x hx => (congrFun e x).trans (m4 x hx)⟩
 
 /-- **Opening is sound**, for a store that the region takes. -/
-theorem opened_result_with {P : HostLayout → GuestMem → Prop} (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} {n : Nat}
+theorem opened_result_with {P : HostLayout → GuestMem → Prop} [X64HostOracle.TablePolicy P] (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} {rid : MemRegionId} {n : Nat}
     (he : FaultEntry ver env L m v width cu s) (hr : rid ≠ .rodata) (hw : (getRegion m rid).writable = true) (hn : n = (getRegion m rid).data.size)
     (h1 : (getRegion m rid).vaddr.toNat ≤ v.toNat) (h2 : v.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size)
     (check : TableOk (openAll L rid n) m → P (openAll L rid n) m) :
@@ -463,7 +463,7 @@ theorem opened_result_with {P : HostLayout → GuestMem → Prop} (hwf : EnvWf e
       rw [hs, hs]; exact hm.apart o o' h1 h2 h3
   have hx : env.exitCode t = 0 := (field 4 0x60 (by omega)).trans he.exit0
   have hv := hm.flat_vaddr rid hr
-  refine ⟨⟨(field 8 0x58 (by omega)).trans he.cu, fun x h1 h2 => mem x (by unfold OpenedArea; omega), openAll L rid n, rfl, { hmap with ext_ok := check hmap.ext_ok },
+  refine ⟨⟨(field 8 0x58 (by omega)).trans he.cu, fun x h1 h2 => mem x (by unfold OpenedArea; omega), openAll L rid n, rfl, { hmap with ext_ok := check hmap.ext_ok, policy_ok := inferInstance },
     fun _ => ⟨.inl ⟨rid, hr, by rw [← hv]; exact h1, ?_⟩, ?_, ?_, ?_⟩, fun h => absurd hx h⟩, hx⟩
   · show _ ≤ (if rid = rid then n else _)
     rw [ite_eq_left rfl, ← hv, hn]; exact h2
@@ -534,7 +534,7 @@ theorem Serves.aapcs {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) :
   | opens L m v width cu rid he hr _ _ _ e => rw [e]; exact opened_aapcs hwf _ he hr
 
 /-- **Serving is a right answer to every fault that the state may stand for.** -/
-theorem Serves.result_with {P : HostLayout → GuestMem → Prop}
+theorem Serves.result_with {P : HostLayout → GuestMem → Prop} [X64HostOracle.TablePolicy P]
     (take : ∀ k, TableOk (owned L k) m → P (owned L k) m)
     (flat : ∀ r n, TableOk (openAll L r n) m → P (openAll L r n) m)
     {t : ArmState} (h : Serves ver env s t) (hwf : EnvWf env) {v : UInt64} {width : Nat} {cu : BitVec 64} (he : FaultEntry ver env L m v width cu s) :

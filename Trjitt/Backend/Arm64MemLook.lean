@@ -10,6 +10,7 @@ import Trjitt.Backend.Arm64MemTable
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -33,7 +34,7 @@ theorem Calm.trans {ctx sp : BitVec 64} {M M' M'' : Memory} (h : Calm ctx sp M M
 
 /-- What a lookup needs: the guest in host memory, the tables at `x29`, a ready trampoline, and room below `sp`. -/
 structure Ready (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat) (z : Sy) (t : ArmState)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   mapped    : GuestMapped ver env L m t policy
   tables    : RegionTables ver L m F t
   hostReady : HostReady env t

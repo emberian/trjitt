@@ -14,6 +14,7 @@ updated `GuestMapped` / `RegionTables` / `HostReady`, and untouched host stack a
 -/
 
 namespace Trjitt.Backend.Arm64MemCallExec
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -39,7 +40,8 @@ set_option autoImplicit false
 
 inductive MemCallExecOut (ver : Version) (irCfg : AgaveConfig) (env : HostEnv) (L : HostLayout)
     (c : SyscallCfg) (st : PackedIrState) (fb : BitVec 64) (jStub : Nat) (k : X64MemCall.Key)
-    (base : BitVec 64) (img : ByteArray) (u t : ArmState) : Prop
+    (base : BitVec 64) (img : ByteArray) (u t : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   | refused
       (atOut : AtWord base img (jStub + (memCallBodyWords k).length) t)
       (err   : r .ERR t = .None)
@@ -69,7 +71,7 @@ inductive MemCallExecOut (ver : Version) (irCfg : AgaveConfig) (env : HostEnv) (
       (rcu    : r (.GPR 12#5) t = r (.GPR 12#5) u - 14#64)
       (gpr    : ∀ rn, rn ∉ ([1#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) →
                   r (.GPR rn) t = r (.GPR rn) u)
-      (mapped : GuestMapped ver env L m' t)
+      (mapped : GuestMapped ver env L m' t policy)
       (tables : RegionTables ver L m' fb.toNat t)
       (ready  : HostReady env t)
       (stack  : ∀ a : BitVec 64, env.stack.base.toNat ≤ a.toNat →
@@ -99,7 +101,7 @@ inductive MemCallExecOut (ver : Version) (irCfg : AgaveConfig) (env : HostEnv) (
       (rcu    : r (.GPR 12#5) t = r (.GPR 12#5) u - 15#64)
       (gpr    : ∀ rn, rn ∉ ([1#5, 3#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) →
                   r (.GPR rn) t = r (.GPR rn) u)
-      (mapped : GuestMapped ver env L m' t)
+      (mapped : GuestMapped ver env L m' t policy)
       (tables : RegionTables ver L m' fb.toNat t)
       (ready  : HostReady env t)
       (stack  : ∀ a : BitVec 64, env.stack.base.toNat ≤ a.toNat →
@@ -133,7 +135,7 @@ inductive MemCallExecOut (ver : Version) (irCfg : AgaveConfig) (env : HostEnv) (
       (rcu    : r (.GPR 12#5) t = r (.GPR 12#5) u - 18#64)
       (gpr    : ∀ rn, rn ∉ ([1#5, 5#5, 12#5, 13#5, 14#5, 15#5, 16#5, 17#5] : List (BitVec 5)) →
                   r (.GPR rn) t = r (.GPR rn) u)
-      (mapped : GuestMapped ver env L mem2 t)
+      (mapped : GuestMapped ver env L mem2 t policy)
       (tables : RegionTables ver L mem2 fb.toNat t)
       (ready  : HostReady env t)
       (stack  : ∀ a : BitVec 64, env.stack.base.toNat ≤ a.toNat →
@@ -1554,6 +1556,7 @@ private theorem host_disj_of_guest_disj {ver : Version} {env : HostEnv} {L : Hos
     (wD : WinPtr L m va n wa D) (wS : WinPtr L m vb n wb S)
     (hvd : va + n ≤ vb ∨ vb + n ≤ va) :
     D.toNat + n ≤ S.toNat ∨ S.toNat + n ≤ D.toNat := by
+  haveI := hm.policy_ok
   obtain ⟨o1, hv1, hne1, lo1, hi1, -, he1⟩ := wD.region hm.ext_ok
   obtain ⟨o2, hv2, hne2, lo2, hi2, -, he2⟩ := wS.region hm.ext_ok
   have hc1 := hm.owned_canon _ (owns_of_valid hv1)
@@ -2481,7 +2484,7 @@ private theorem memCall_copy_exec {ver : Version} {irCfg : AgaveConfig} {env : H
            else
              copyLoopWords [encodeMovReg64 1#5 2#5, encodeSubImm64 12#5 12#5 14#12, encodeRet 30#5]))))).length =
       (memCallBodyWords k).length) :
-    Go tIn (MemCallExecOut ver irCfg env L c st fb jStub k base img u) := by
+    Go tIn (fun t => MemCallExecOut ver irCfg env L c st fb jStub k base img u t) := by
   let body := memCallBodyWords k
   let n : Nat := k.len.toNat
   let len : Nat := (st.vm.getReg 3).toNat
@@ -2649,7 +2652,7 @@ private theorem memCall_set_exec {ver : Version} {irCfg : AgaveConfig} {env : Ho
            setLoopWords
              [encodeUbfx64 3#5 3#5 0 8, encodeMovReg64 1#5 2#5, encodeSubImm64 12#5 12#5 15#12, encodeRet 30#5])).length =
       (memCallBodyWords k).length) :
-    Go tIn (MemCallExecOut ver irCfg env L c st fb jStub k base img u) := by
+    Go tIn (fun t => MemCallExecOut ver irCfg env L c st fb jStub k base img u t) := by
   let body := memCallBodyWords k
   let n : Nat := k.len.toNat
   let len : Nat := (st.vm.getReg 3).toNat
@@ -2801,7 +2804,7 @@ private theorem memCall_cmp_exec {ver : Version} {irCfg : AgaveConfig} {env : Ho
          (if k.len.toNat != 0 then cmpFastEqChunks (k.len.toNat / 16) 0 ++ cmpMismatchTailWords
           else cmpMismatchTailWords))))).length =
       (memCallBodyWords k).length) :
-    Go tIn (MemCallExecOut ver irCfg env L c st fb jStub k base img u) := by
+    Go tIn (fun t => MemCallExecOut ver irCfg env L c st fb jStub k base img u t) := by
   let body := memCallBodyWords k
   let n : Nat := k.len.toNat
   let len : Nat := (st.vm.getReg 3).toNat
@@ -2937,7 +2940,7 @@ private theorem memCall_cmp_exec {ver : Version} {irCfg : AgaveConfig} {env : Ho
       On2 base img jStub body mT zT tT → SubAt body mT cmpMismatchTailWords →
       zT.M = t1.mem → Same [1#5, 13#5, 14#5, 15#5, 16#5, 17#5] (here u).G zT.G →
       zT.G 16#5 = A → zT.G 17#5 = B →
-      Go tT (MemCallExecOut ver irCfg env L c st fb jStub k base img u) := by
+      Go tT (fun t => MemCallExecOut ver irCfg env L c st fb jStub k base img u t) := by
     intro mT zT tT oT hsT hMT sT g16T g17T
     unfold cmpMismatchTailWords at hsT
     obtain ⟨hsHS, hsEpi⟩ := hsT.append

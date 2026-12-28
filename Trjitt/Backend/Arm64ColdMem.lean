@@ -9,6 +9,7 @@ store may call the host for a copy-on-write region, so it runs on the oracle mac
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -29,7 +30,7 @@ def OGo {policy : HostLayout → GuestMem → Prop} {ver : Version} {env : HostE
   ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Q t
 
 section
-variable {ver : Version} {env : HostEnv} {sys : SyscallHandler}  {policy : HostLayout → GuestMem → Prop} {H : HostCallContract ver env sys policy} {g : HostSide} {sp fb lr dep : BitVec 64} {HL : HostLayout} {m : GuestMem}
+variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {H : HostCallContract ver env sys policy} {g : HostSide} {sp fb lr dep : BitVec 64} {HL : HostLayout} {m : GuestMem}
   {R : Nat → UInt64} {E : Memory} {s t : ArmState}
   {base : BitVec 64} {img : ByteArray} {T : UInt32 → Nat} {n : Nat} {P : Par} {G G' : Regs} {pc : Nat} {md rf cu rd : BitVec 64} {k : Nat}
 
@@ -61,13 +62,14 @@ theorem Ground.align16 (g : Ground env sp fb) : Aligned (sp - 16#64) 4 := by
   exact aligned4_add_mul16 sp (-1) g.align
 
 /-- **A load.** A `TRJITT_EXT_REGION_LAZY_READ` region may open behind it. -/
-theorem load_step {policy : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable policy]
+theorem load_step {policy : HostLayout → GuestMem → Prop}
     {H : HostCallContract ver env sys policy} (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {w : MemWidth} {st av : UInt32}
     (C : LAt base img T n k (ldL w av P.tl ++ [bTo st])) (h : On base img k ⟨G, noF, s.mem⟩ s) (L : Loop env sp fb dep pc md rf cu G) (h1 : G 1#5 = rd)
     (Hd : Held ver env sp fb lr HL m R E s policy) {b : Nat} {o : Int16} (hb : b < 11) (h7 : G 7#5 = BitVec.ofNat 64 b) (h8 : G 8#5 = (sextInt64 o.toInt).toBitVec) :
     OGo H g s (fun t => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ match m.load w (R b + sextInt64 o.toInt) with
       | some x => ∃ G', On base img (T st) ⟨G', noF, t.mem⟩ t ∧ G' 10#5 = x.toBitVec ∧ Same memRegs G G' ∧ Held ver env sp fb lr HL' m R E t policy
       | none => Cold ver env sp fb lr dep E base img HL' m R pc md rf cu rd (T av) t policy) := by
+  haveI := Hd.host.mapped.policy_ok
   pieces [ldL] at C
   obtain ⟨c1, ⟨c2, c3, c4, -⟩, c5, -⟩ := C
   obtain ⟨l1, l2, l3, l4⟩ := g0.lines

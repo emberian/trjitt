@@ -11,6 +11,7 @@ behind its checks, to the end of the slice or over such an edge.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -130,7 +131,7 @@ abbrev edgeSt (ir : PackedIrProg) (plan : MachPlan) (sl : MachSlice) (B : EmitSt
 
 /-- **Over an edge out of block `i`**, for a guest at block `i + 1` with `β` units more than the meter: the host has the windows of that block's first
     slice, in front of the meter's part for the block. -/
-def Edged (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (vmE : VmState) (β : Int) (st : PackedIrState) (s : State) : Prop :=
+def Edged (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (i : Nat) (vmE : VmState) (β : Int) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ (HL : HostLayout) (x : EmitState) (body : UInt32), (hot ir (drvInp plan) (i + 1)).2 = some body ∧
     ((drvInp plan).block (i + 1)).slices.isEmpty = false ∧ kindAt ir (drvInp plan) (i + 1) ≠ .plain ∧
     (∀ g ∈ guardsOf (kindAt ir (drvInp plan) (i + 1)), spills ir ((drvInp plan).block (i + 1)).slices[0]! g = false) ∧
@@ -485,11 +486,11 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) {i : Nat}
     rw [this]; exact hA
   have body : ∀ {ks : List WindowGuardPlan}, (∀ g ∈ ks, g ∈ guardPair g0 g1) →
       (∀ x, Strides ir sl.startPc.toNat x → x < guardStop ir plan i g1 sl → ∀ g ∈ ks, (ir.getSlot x).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
-      (∃ (n k : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState), 1 ≤ n ∧ PPath ir sys n st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
+      (∃ (HL' : HostLayout) (n k : Nat) (st' : PackedIrState) (mt : X64Arch.MachineState), 1 ≤ n ∧ PPath ir sys n st st' ∧ StepN (arch.oracleMachine H) k m (mt, m.2) ∧
         Guest ir plan fast sys vm0 vmE st' m.2 ∧
         (X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat sl.startPc.toNat st.vm →
           X64MemCall.ValsHold ir ((drvInp plan).block i).startPc.toNat (guardStop ir plan i g1 sl) st'.vm) ∧
-        InGuard ir.version ir.cfg arch.profile.feat (oracleEnv a) HL (a.site vmE (x64FrameBias ir plan.cfg)
+        InGuard ir.version ir.cfg arch.profile.feat (oracleEnv a) HL' (a.site vmE (x64FrameBias ir plan.cfg)
           (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) fast ir.cfg.stackFrameSize (spillsOf ir plan i sl g0 g1).1
           (spillsOf ir plan i sl g0 g1).2 ks (certsAt ir plan (guardStop ir plan i g1 sl)) (compileX64 ir plan).code
           (offAt ir plan (bodyPart ir plan i s sl g0 g1)) ((meterAt ir plan i).paid -
@@ -501,14 +502,14 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) {i : Nat}
       (rest := st.vm.cu.toInt.toNat - blockCuSum ir sl.startPc.toNat (guardStop ir plan i g1 sl)) P'
       (X.ctx vmE hi) I h.slot hbd (by omega) k1 w0r wO (fun x hx hlt g hg => guard_scratch h g hg x hx hlt)
       (fun x hx hlt g hg => h.bases g hg x hx hlt) k2 h.passes st m.1 G.cacheless
-      ⟨hpc, hcold, G.valid, by omega, hR, by rw [eimg]; exact hA', hI, hframe, hH, hC⟩ h.lt with ⟨st', mt', k', t1, t3, t4⟩ | hs
+      ⟨hpc, hcold, G.valid, by omega, hR, by rw [eimg]; exact hA', hI, hframe, hH, hC⟩ h.lt with ⟨HL', st', mt', k', -, t1, t3, t4⟩ | hs
     case inr =>
       -- the guest halts on the way
-      obtain ⟨n, k, off', n', st1, mt, p, r, s1, s0, s2, s3, s4, s5, s6⟩ := hs
+      obtain ⟨n, k, off', n', st1, mt, HL', p, r, s1, s0, s2, s3, s4, s5, s6⟩ := hs
       have P1 : Plain ir st1 := ⟨by obtain ⟨_, _, _, _, _, _, _, _, _, hx, _⟩ := s6; exact hx, s1, (trap_local s2).2.1⟩
       have hle := p.le
       exact .inr (Out.before p r rfl (X.out_of_halt ((tasks_edgePart.trans A.walk.tasks).trans (hot_tasks_exit ir _ hi')) P1 (trap_local s2).2.2.2 (by omega) ⟨by omega, by omega⟩
-        ⟨s3, by rw [eimg] at s4; exact s4, HL, s5⟩ s6))
+        ⟨s3, by rw [eimg] at s4; exact s4, HL', s5⟩ s6))
     left
     rw [eimg] at t4
     have t4 : InGuard _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (((drvInp plan).block i).blockMaxCu.toNat -
@@ -517,23 +518,23 @@ theorem guarded_tail (X : Setting arch a ir plan fast H) {i : Nat}
     rw [show innerCerts ir plan sl (guardPair g0 g1) (guardStop ir plan i g1 sl) = certsAt ir plan (guardStop ir plan i g1 sl) from
       ite_eq_right (by have := h.lt; omega)] at t4
     obtain ⟨⟨n, p, hn⟩, G', -, hV⟩ := Guest.slice X (by omega) (fun q h1 h2 => slice_plain (h.ops q h1 h2)) t1 (by rw [hpc]; exact .refl _) hcold hR.1.2.1 G
-    exact ⟨n, k', st', mt', hn (by rw [hpc]; exact h.lt), p, t3, G', fun hv => by
+    exact ⟨HL', n, k', st', mt', hn (by rw [hpc]; exact h.lt), p, t3, G', fun hv => by
       have := hV ((drvInp plan).block i).startPc.toNat hd (hpc.symm ▸ hv)
       rwa [t4.pc] at this, t4⟩
   cases hR' : slRoute ir plan i sl with
   | none =>
-    rcases body (ks := []) (fun _ h => by cases h) (fun _ _ _ _ h => by cases h) with ⟨n, k, st', mt, hn, t1, t2, G', hV', t4⟩ | hm
+    rcases body (ks := []) (fun _ h => by cases h) (fun _ _ _ _ h => by cases h) with ⟨HL', n, k, st', mt, hn, t1, t2, G', hV', t4⟩ | hm
     case inr => exact .inr hm
     have eO : edgePart ir plan i s sl g0 g1 = bodyPart ir plan i s sl g0 g1 := by unfold edgePart; rw [hR']; rfl
     rw [eO]
-    exact .inl ⟨n, st', k, (mt, m.2), hn, t1, t2, G', ⟨t4.pc, t4.cold, t4.fund, t4.rel, t4.at_, ⟨HL, t4.mem⟩, t4.frame⟩, ⟨HL, t4.mem,
+    exact .inl ⟨n, st', k, (mt, m.2), hn, t1, t2, G', ⟨t4.pc, t4.cold, t4.fund, t4.rel, t4.at_, ⟨HL', t4.mem⟩, t4.frame⟩, ⟨HL', t4.mem,
       by rw [t4.pc]; exact t4.certs⟩, hV'⟩
   | some rt =>
     obtain ⟨body', k0⟩ := rt
     have hne : slRoute ir plan i sl ≠ none := by rw [hR']; simp
     have E := h.edge hne
     obtain ⟨-, est⟩ := stop_shared (g1 := g1) (.inl hne)
-    rcases body (ks := guardPair g0 g1) (fun _ h => h) (fun x hx hlt g hg => E.keeps g hg x hx (est ▸ hlt)) with ⟨n, k, st', mt, hn, t1, t2, G', _, t4⟩ | hm
+    rcases body (ks := guardPair g0 g1) (fun _ h => h) (fun x hx hlt g hg => E.keeps g hg x hx (est ▸ hlt)) with ⟨HL', n, k, st', mt, hn, t1, t2, G', _, t4⟩ | hm
     case inr => exact .inr hm
     have hlands := h.lands
     rw [est] at t4 hlands

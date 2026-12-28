@@ -9,6 +9,7 @@ slack `relocOk` leaves (`branch_short`). So `relocOk` alone gives the `Link` tha
 -/
 
 namespace Trjitt.Backend.Arm64Relocation
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder

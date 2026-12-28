@@ -10,6 +10,7 @@ callee and the depth stub where their targets resolve to.
 -/
 
 namespace Trjitt.Backend.Arm64CallDivDriver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

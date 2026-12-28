@@ -11,6 +11,7 @@ helper results `slowLoadLazy_hit` and `slowLoadLazy_miss` in `Arm64LoadLazy`.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -25,9 +26,10 @@ open Trjitt.Backend.X64StoreFaultGuest (Within)
 variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
 
 /-- A served access has a non-null host address: 0 means "no region" to the caller. -/
-theorem host_ne_zero {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {p : MemRegion × BitVec 64}
+theorem host_ne_zero {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {p : MemRegion × BitVec 64}
     (hp : p ∈ placed L m) {v : UInt64} {n : Nat} (hn : 1 ≤ n) (hin : Within p.1 v n) :
     p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) ≠ 0#64 := by
+  haveI := hm.policy_ok
   -- the first byte lies in a span that the guest owns
   have own : ∃ sp o, L.Owns m sp ∧ p.2 + BitVec.ofNat 64 (v.toNat - p.1.vaddr.toNat) = sp.base + BitVec.ofNat 64 o ∧ o < sp.len := by
     obtain ⟨h1, h2⟩ := hin
@@ -124,7 +126,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
     (hH : -(2 ^ 25 : Int) ≤ (H : Int) - (i + 2 : Nat) ∧ (H : Int) - (i + 2 : Nat) < 2 ^ 25)
     (hF : -(2 ^ 18 : Int) ≤ (F : Int) - (i + 4 : Nat) ∧ (F : Int) - (i + 4 : Nat) < 2 ^ 18)
     (hw : HelperAt false base H s (loadHelperWords ver))
-    (hm : GuestMapped ver env L m s) (hwf : EnvWf env)
+    (hm : GuestMapped ver env L m s X64HostOracle.TableOk) (hwf : EnvWf env)
     (hx : r (.GPR xCtx) s = env.ctx)
     (room : env.stack.base.toNat + 48 ≤ (r (.GPR 31#5) s).toNat ∧
       (r (.GPR 31#5) s).toNat ≤ env.stack.base.toNat + env.stack.len)
@@ -167,7 +169,7 @@ theorem slowLoad (base : BitVec 64) (i H F : Nat) (w : MemWidth) (dst : BitVec 5
   have k3 : ∀ rn, rn ≠ 31#5 → rn ≠ 30#5 → r (.GPR rn) t3 = r (.GPR rn) t1 := fun rn h1 h2 =>
     (f3.gpr rn (regBit_disj_of_ne (a := 30#5) (b := rn) (Ne.symm h2))).trans (o2 rn h1)
   -- the helper sees the same guest memory
-  have hm3 : GuestMapped ver env L m t3 := by
+  have hm3 : GuestMapped ver env L m t3 X64HostOracle.TableOk := by
     refine hm.frame (fun sp hsp' a h1 h2 => (congrFun m3 a).trans (mem2 a ?_))
       (fun j hj => (congrFun m3 _).trans (mem2 _ ?_))
     · have hdj := (hm.owned_sep sp hsp').2

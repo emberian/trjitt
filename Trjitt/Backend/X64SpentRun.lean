@@ -12,6 +12,7 @@ These endpoint equalities leave intermediate host events unspecified.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ProgramMem (HostReads)
 
@@ -234,7 +235,7 @@ theorem hand_spent (X : Setting arch a ir plan fast H) {i cu : Nat} (hi : i < pl
 
 /-- In front of the head of block `i` with `v` units, less than none, and pending calls that return to `rs`. -/
 def SpentAt (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (E : Nat → VmState → Int → PackedIrState → State → Prop) (sys : SyscallHandler)
-    (vm0 vmE : VmState) (i : Nat) (v : Int) (rs : List Meter.At) (m : X64Arch.MachineState × HostSide) : Prop :=
+    (vm0 vmE : VmState) (i : Nat) (v : Int) (rs : List Meter.At) (m : X64Arch.MachineState × HostSide) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ st, Guest ir plan fast sys vm0 vmE st m.2 ∧ Stood arch a ir plan E i vmE (st.vm.cu.toInt - v) st m.1.1 ∧ rs = sites ir plan st.vm.frames
 
 /-- The guest that can pay for block `i`, with the same meter. -/

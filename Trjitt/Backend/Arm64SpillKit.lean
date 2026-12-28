@@ -9,6 +9,7 @@ into the context, and pairs and words spilled relative to the stack pointer. Eac
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

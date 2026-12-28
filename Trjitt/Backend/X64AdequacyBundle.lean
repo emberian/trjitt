@@ -12,6 +12,7 @@ configuration, so the caller's entry says that the guest stack covers the config
 -/
 
 namespace Trjitt.Backend.X64AdequacyBundle
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.ZellicX86Sim
@@ -63,7 +64,7 @@ theorem siteWf_inhabited (arch : X64Arch) : SiteWf ⟨arch, callAbi (2 ^ 31 - 1)
   asks := rfl
 
 /-- **A host** for the image `art` of a version `ver` program compiled for `cfg`: what its callbacks do, and that the placement has room. -/
-structure Host (s : Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (sys : SyscallHandler) where
+structure Host (s : Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (sys : SyscallHandler) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) where
   call   : HostCallContract ver s.arch.profile (oracleEnv s.abi) sys
   serves : X64StoreFault.ServesFaults call
   wf     : AbiWf s.abi
@@ -206,7 +207,7 @@ end
 /-! ## 3. The bundle, for one program -/
 
 /-- **An adequate simulation of one program**: the fields of `TargetAdequacyBundle` that speak of a program, at `ir` and `plan`. -/
-structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
+structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Type where
   sim : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
     PackedSegmentSimSpec host.machine packedSemantics ir sys
   /-- It speaks of every state the guest passes through. -/
@@ -217,7 +218,7 @@ structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
     vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize) →
     vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64 → ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20 →
     (compileX64 ir plan).code.size < 2 ^ 20 →
-    ∃ (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (m : HostedState), Entered host vm m
+    ∃ (host : Host s (compileX64 ir plan) ir.version ir.cfg sys X64HostOracle.TableOk) (m : HostedState), Entered host vm m
   accepts : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) {vm : VmState}
     {m : HostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
   loads : ∀ (s : Site) {sys : SyscallHandler} (host : Host s (compileX64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)
@@ -263,7 +264,7 @@ theorem host_entered {s : Site} (hs : SiteWf s) {art : CompiledArtifact} (hsz : 
     (hm : vm.mem = canonicalStackGuestMem ver (cfg.maxCallDepth * cfg.stackFrameSize)) (hr : vm.getReg 10 = 0x200000000 + cfg.stackFrameSize.toUInt64)
     (hG : cfg.enableStackFrameGaps = false) (hD : 0 < cfg.maxCallDepth) (hL : cfg.maxCallDepth < 2 ^ 31)
     (hF : cfg.stackFrameSize < 2 ^ 31) (hS : cfg.maxCallDepth * cfg.stackFrameSize ≤ 2 ^ 20) :
-    ∃ (host : Host s art ver cfg sys) (m : HostedState), Entered host vm m := by
+    ∃ (host : Host s art ver cfg sys X64HostOracle.TableOk) (m : HostedState), Entered host vm m := by
   have hc := hs.code
   have hst := stackOk_canonical hG hD hF hS hm hr
   refine ⟨⟨registerHost ver s.arch.profile (oracleEnv s.abi) hsys, registerHost_serves _ _ _ hsys, hs.wf, hs.room _ hL, by omega,

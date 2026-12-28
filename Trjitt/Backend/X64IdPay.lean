@@ -12,6 +12,7 @@ added there, up to `k`. `Big` is what pays. `X64IdCount` puts the emitters toget
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics.FrameSpec

@@ -1,5 +1,6 @@
 import Trjitt.Backend.Arm64WinCheck
 import Trjitt.Backend.Arm64FrameSlot
+import Trjitt.Backend.Arm64SkewLdx
 import Trjitt.Backend.X64LoadGuest
 import Trjitt.Backend.Arm64OpSimMacro
 import Trjitt.Backend.X64GuardedSlots
@@ -15,6 +16,7 @@ stay held: a slot of the slice writes neither window register, and nothing in it
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
@@ -93,6 +95,7 @@ theorem winPtr_load (h : WinPtr L m va span wr p) (hm : GuestMapped ver env L m 
     (hδ : δ + w.bytes.toNat ≤ span) (ha : addr.toNat = va + δ) :
     ∃ v, m.loadWithCfg cfg w addr = some v ∧ setWidth 64 (read_mem_bytes w.bytes.toNat (p + BitVec.ofNat 64 δ) s) = v.toBitVec := by
   have hw := (memWidth_bytes_pos w).1
+  haveI := hm.policy_ok
   obtain ⟨o, hv, hne, lo, hi, -, hp⟩ := h.region hm.ext_ok
   subst hp
   have hin : Within (regionOf m o) addr w.bytes.toNat := ⟨by omega, by omega⟩
@@ -115,6 +118,7 @@ theorem winPtr_store (h : WinPtr L m va span true p) (hm : GuestMapped ver env L
     (hδ : δ + w.bytes.toNat ≤ span) (ha : addr.toNat = va + δ) : WritesTo L m addr w (p + BitVec.ofNat 64 δ) := by
   have hw := (memWidth_bytes_pos w).1
   have hg := GuestMapped.regions hm
+  haveI := hm.policy_ok
   obtain ⟨o, hv, hne, lo, hi, hwr, hp⟩ := h.region hm.ext_ok
   subst hp
   have hin : Within (regionOf m o) addr w.bytes.toNat := ⟨by omega, by omega⟩
@@ -167,7 +171,7 @@ def WinHeld (L : HostLayout) (st : PackedIrState) (s : ArmState) (g : WindowGuar
   WinPtr L st.vm.mem (st.vm.getReg g.baseReg + sextInt64 g.minOff.toInt).toNat g.span.toNat g.writable (r (.GPR (winRegOf g.winSlot)) s)
 
 /-- **The windows of `gs` are held.** -/
-def Held (ver : Version) (env : HostEnv) (gs : List WindowGuardPlan) (st : PackedIrState) (s : ArmState) : Prop :=
+def Held (ver : Version) (env : HostEnv) (gs : List WindowGuardPlan) (st : PackedIrState) (s : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∀ g ∈ gs, ∃ L, GuestMapped ver env L st.vm.mem s ∧ WinHeld L st s g
 
 section Keep
@@ -302,6 +306,24 @@ theorem Held.direct {st' : PackedIrState} {t : ArmState} {T : Nat} (h : Held ir.
   intro g hg
   refine ⟨L, hq.same.mapped, (h.at hg hm.mapped).keep ?_ (hb g hg) hq.layout⟩
   rcases winRegOf_cases g.winSlot with e | e <;> rw [e] <;> exact hq.kept.gpr _ (by decide) (by decide) (by decide) (by decide)
+
+/-- A lazy-read load keeps every window whose base it does not write: the host only widens rows in place. -/
+theorem Held.afterRead {st' : PackedIrState} {t : ArmState} {T : Nat} {dst : Reg} (hd : dst.toNat < 10)
+    (h : Held ir.version env gs st s) (hm : HostMem ir.version env L st.vm.mem T s)
+    (hq : AfterRead ir.version env policy L st.vm.mem T (gprOf dst) s t) (hmem : st'.vm.mem = st.vm.mem)
+    (hb : ∀ g ∈ gs, st'.vm.getReg g.baseReg = st.vm.getReg g.baseReg) : Held ir.version env gs st' t := by
+  obtain ⟨L', -, wide, hm'⟩ := hq.mapped
+  intro g hg
+  have hW := h.at hg hm.mapped
+  have hreg : r (.GPR (winRegOf g.winSlot)) t = r (.GPR (winRegOf g.winSlot)) s := by
+    obtain ⟨-, n1, n2, n4⟩ := winRegOf_facts g.winSlot
+    exact hq.kept _ (Ne.symm (n4 ⟨dst.toNat, by omega⟩)) n1 n2
+      (by rcases winRegOf_cases g.winSlot with e | e <;> rw [e] <;> decide)
+      (by rcases winRegOf_cases g.winSlot with e | e <;> rw [e] <;> decide)
+  refine ⟨L', by rw [hmem]; exact hm'.mapped, ?_⟩
+  unfold WinHeld at hW ⊢
+  rw [hreg, hb g hg, hmem]
+  exact ⟨hW.1, hW.2.wider wide⟩
 
 end Slots
 

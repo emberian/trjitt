@@ -8,6 +8,7 @@ in the invariant for the guest's halt.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -36,7 +37,7 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {i : Insn} (hi : RegsIn i) {tok : Token} (he : encodeColdInsn ver i = some tok) {st : PackedIrState}
     (hsz : 11 ≤ st.vm.regs.size) (cold : Bool) {mc : BitVec 64} {q : Nat} (hT : TokAt img q tok)
     (A : AtOp ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf mc rd q (unpackColdWord tok.1) (T (lid n 5) + 1) G t) :
-    OGo H g t (SteppedAt ver env sp fb lr dep E base img T n HL md rf mc rd st (stepOpView prog sys (IrOpView.ofInsn i) st cold)) := by
+    OGo H g t (fun u => SteppedAt ver env sp fb lr dep E base img T n HL md rf mc rd st (stepOpView prog sys (IrOpView.ofInsn i) st cold) u) := by
   subst hver
   obtain ⟨w, lit⟩ := tok
   have alu : ∀ {w32 imm : Bool} {op : AluOp} {d : UInt8} {y : UInt64}, AluFields prog.version w32 imm op d (unpackColdWord w) → d.toNat < 11 → rhsOf (regOf st.vm) (unpackColdWord w) = y →
@@ -45,7 +46,7 @@ theorem insn_step (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt
           o = .cont st' ∧ st'.vm.mem = st.vm.mem ∧ regOf st'.vm = upd (regOf st.vm) d.toNat v ∧ st'.vm.pc = st.vm.pc + 1 ∧ st'.vm.cu = st.vm.cu - 1) →
         (aluEval prog.version w32 op imm (regOf st.vm d.toNat) y = none → ∃ vm : VmState, o = .halt .divByZeroOrOverflow vm ∧
           vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ vm.regs = st.vm.regs) →
-      OGo H g t (SteppedAt prog.version env sp fb lr dep E base img T n HL md rf mc rd st o) := by
+      OGo H g t (fun u => SteppedAt prog.version env sp fb lr dep E base img T n HL md rf mc rd st o u) := by
     intro w32 imm op d y hf hd hy hz o hsome hnone
     refine (alu_word C g0 hf hd hy hz A).lift.mono fun s1 h1 => ?_
     cases hv : aluEval prog.version w32 op imm (regOf st.vm d.toNat) y with

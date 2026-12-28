@@ -13,6 +13,7 @@ the block's first slot, also one that has nothing left where the plan has no tes
 set_option autoImplicit false
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

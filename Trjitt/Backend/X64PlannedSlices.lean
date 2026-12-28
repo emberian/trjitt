@@ -10,6 +10,7 @@ stepper replays (`replays_whole`), and what the emitter's scan of a slice sees (
 -/
 
 namespace Trjitt.Backend.X64PlannedSlices
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.PlannedIr (chain_ranges)
 open Trjitt.Sbpf Trjitt.Ir

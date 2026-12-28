@@ -12,6 +12,7 @@ asks for. An entry without bytes may hold any base; the check never adds it. `wi
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
@@ -109,7 +110,7 @@ theorem tables_loaded (hm : GuestMapped ver env L m s) (ht : RegionTables ver L 
       SameEntry (mkRegionTableEntry ver cfg arena m wr tag) (slotAdj tag (W (if wr then flatWptrOff rid else flatPtrOff rid)))
         (slotEff tag false (W (if wr then flatWlenOff rid else flatLenOff rid)) (W 0xA8)) := by
     intro tag rid h1 h2 h3 h4
-    have h := entry_flat (arena := arena) (wr := wr) h1 h2 hg ((hm.flat_vaddr rid h3).trans h4.symm) (hm.flat_size rid h3) (fun _ => h3) (fun _ => hm.ext_ok.opened rid)
+    have h := entry_flat (arena := arena) (wr := wr) h1 h2 hg ((hm.flat_vaddr rid h3).trans h4.symm) (hm.flat_size rid h3) (fun _ => h3) (fun _ => hm.policy_ok.opened hm.ext_ok rid)
     rw [X64Adequacy.slotEff_false]
     cases wr <;> simp only [Bool.false_eq_true, ↓reduceIte] at h ⊢
     · rw [hW.ptr, hW.len, hp]; exact h

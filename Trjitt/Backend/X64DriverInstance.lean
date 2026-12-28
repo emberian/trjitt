@@ -11,6 +11,7 @@ number of bytes, bounded encoder by encoder (`Costs`).
 -/
 
 namespace Trjitt.Backend.X64DriverTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf
 open Trjitt.Ir
@@ -539,6 +540,7 @@ theorem fits_of_small (ir : PackedIrProg) (plan : MachPlan) (hcr : plan.hasCallR
 /-! ## A compiled program -/
 
 namespace Covered
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Ir
 open Trjitt.Backend.X64SliceSim

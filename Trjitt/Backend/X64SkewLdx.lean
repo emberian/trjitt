@@ -55,7 +55,7 @@ theorem read_back {w : MemWidth} {src : Sbpf.Reg} {disp : Int32} {tail : List By
   refine X64Arch.OReach.mono (hT.translated HL st.vm.mem s1 (hi - 16) top w _ h232 A.entry
     (callbackReady_of hI hhi hroom hle hal A) A.rip A.raxV A.loaded A.mapped
     (hI.serv.frame A.pkru A.frame.check (fun _ => rfl) rfl)) ?_
-  rintro s' ⟨HL', res, R, xmm, hflat, hserv', hm', htab, out⟩
+  rintro s' ⟨HL', res, R, xmm, _, hflat, hserv', hm', htab, out⟩
   refine ⟨HL', res, back_of_returned hI hroom hle P.len A R hflat hserv' hm' (htab tab1), ?_,
     fun x => (xmm x).trans (xmmLo_of_vec A.vec x)⟩
   exact out

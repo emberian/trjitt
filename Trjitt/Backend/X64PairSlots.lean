@@ -10,6 +10,7 @@ is the program's own slot (`op_end_at`). What the two did to the guest is the ma
 -/
 
 namespace Trjitt.Backend.X64Native
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ColdMacro (HaltsAt Alike Cacheless MacroAt Matches PairAt pairInsns storePairInsns pairToks storePairToks pair_sound storePair_sound slot_ne_lt)
 open Trjitt.Backend.X64ColdSim (runToks runToks_not_ok)

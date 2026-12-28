@@ -11,6 +11,7 @@ call, the system call or the `exit` that the block ends with (`Hand`).
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ProgramMem (HostReads)
 
@@ -336,7 +337,7 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
     refine ⟨c, st', mt, k, t1, X64Arch.stepN_oracle_of_machine arch H m.2 t2, hg.meta.2.2, ⟨t3, t4, by omega, t6, t7, ⟨HL, t8⟩,
       fun hq => framePos_of hI t8 (stepPackedIr_r10 X.cov.wf.operands C.cold (guarded_r10 hg) (cont_of_took t1)) (C.inv.frame hq)⟩, HL, t8, ?_⟩
     rw [t3, ← hm1]
-    exact hp.over (guarded_made hg) hA (fun c _ => by unfold xmmLo; rw [t9.1]) hl
+    exact hp.over (guarded_made hg) hA (fun c _ => t9.1 (xreg c.reg)) hl
   · refine S.imp (fun ⟨c, st', mt, k, t1, t2, t3, C', hc⟩ => ⟨c, st', mt, k, t1, t2, t3, C', ?_⟩) id
     obtain ⟨q1, q2, q3⟩ := hc hbr
     obtain ⟨HL, hI, hA⟩ := hK
@@ -352,12 +353,12 @@ theorem local_step (X : Setting arch a ir plan fast H) {vmE : VmState} {i : Nat}
     rw [m3'] at hcost hcuB
     rw [m2, m3']
     rcases trap_step (H := H) (g := m.2) (ms := m.1) (sys := sys) (X.ctx vmE hi) X.image (placed_block X.cov.fits X.starts hi') w0 h1 ht hlt hcuB
-      C.cold (by omega) C.rel hI C.at_ with ⟨st', mt, k, t1, t2, t3, t4, t5, t6, t7, t8, t9⟩ | h
+      C.cold (by omega) C.rel hI C.at_ with ⟨st', mt, k, t1, t2, t3, t4, t5, t6, t7, ⟨HL', hwid, t8⟩, t9⟩ | h
     · have hl := trap_leaves (sys := sys) ht hcu hlt C.cold t1
-      refine .inl ⟨1, st', mt, k, t1, t2, m4, ⟨t3, t4, by omega, t6, t7, ⟨HL, t8⟩,
-        fun hq => framePos_of hI t8 (stepPackedIr_r10 X.cov.wf.operands C.cold (ht.run (fast := fast) (F := 0)).r10 (cont_of_took t1)) (C.inv.frame hq)⟩, HL, t8, ?_⟩
+      refine .inl ⟨1, st', mt, k, t1, t2, m4, ⟨t3, t4, by omega, t6, t7, ⟨HL', t8⟩,
+        fun hq => framePos_of hI t8 (stepPackedIr_r10 X.cov.wf.operands C.cold (ht.run (fast := fast) (F := 0)).r10 (cont_of_took t1)) (C.inv.frame hq)⟩, HL', t8, ?_⟩
       rw [t3, ← m1]
-      exact hp.over (trap_made ht) hA (fun c _ => by unfold xmmLo; rw [t9.1]) hl
+      exact hp.over (trap_made ht) (hA.wider hwid) (fun c _ => t9.1 (xreg c.reg)) hl
     · exact .inr (.inr (.inl h))
 
 /-- Nothing is claimed behind a slot that is no operation of a slice and no conditional branch. -/

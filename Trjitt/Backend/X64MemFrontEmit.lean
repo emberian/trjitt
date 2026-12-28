@@ -9,6 +9,7 @@ two callees in place.
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf
 open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step Trjitt.Emit.X64Stepper

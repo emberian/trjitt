@@ -8,6 +8,7 @@ the guest's next step does, `outOfCompute` when the meter is used up and `execut
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

@@ -10,6 +10,7 @@ two guards in front of them: a zero divisor, and `INT_MIN / -1`.
 -/
 
 namespace Trjitt.Backend.Arm64OpSimDiv
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf

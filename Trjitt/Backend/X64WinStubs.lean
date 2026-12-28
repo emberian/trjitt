@@ -10,6 +10,7 @@ probe a compiled program asked for is where `ProbeBound` says, with the resolver
 -/
 
 namespace Trjitt.Backend.X64WinProbeSite
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -63,11 +64,12 @@ theorem compiled_resolver (h : DriverFits ir plan) {wr : Bool} (hq : flagOf (sSy
     exact resolver_grew _ _
 
 /-- What a call of the resolver needs: its id is bound inside the image, and the code there resolves windows. -/
-structure ResolverOk (prof : Profile) (env : HostEnv) (ir : PackedIrProg) (plan : MachPlan) (wr : Bool) : Prop where
+structure ResolverOk (prof : Profile) (env : HostEnv) (ir : PackedIrProg) (plan : MachPlan) (wr : Bool)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   lt   : (resolverId (drvTargets ir (drvInp plan)) wr).toNat < (compileX64CodeBuf ir plan).2.size
   le   : (compileX64CodeBuf ir plan).2[(resolverId (drvTargets ir (drvInp plan)) wr).toNat]!.toNat ≤ (compileX64CodeBuf ir plan).1.bytes.size
   ins  : land ir plan (resolverId (drvTargets ir (drvInp plan)) wr) < (compileX64 ir plan).code.size
-  code : ResolvesAt prof ir.version env (compileX64 ir plan).code (land ir plan (resolverId (drvTargets ir (drvInp plan)) wr)) wr
+  code : ResolvesAt prof ir.version env (compileX64 ir plan).code (land ir plan (resolverId (drvTargets ir (drvInp plan)) wr)) wr policy
 
 theorem resolver_ok (h : DriverFits ir plan) (prof : Profile) {env : HostEnv} (hlen : (compileX64 ir plan).code.size ≤ env.code.len)
     {wr : Bool} (hq : flagOf (sSyscall ir (drvInp plan)) wr = true) : ResolverOk prof env ir plan wr := by

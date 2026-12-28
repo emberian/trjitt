@@ -10,6 +10,7 @@ every table, `COW` and `GROWABLE` entries included.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
@@ -53,8 +54,8 @@ theorem inRegion_nat {vm len v n : BitVec 64} :
     exact ⟨a, by omega, by omega⟩
 
 /-- Entries start in order. -/
-theorem raw_sorted {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {j k : Nat} (hjk : j ≤ k) (hk : k < L.count) :
-    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := (X64HostOracle.ReadableTable.mono hm.ext_ok) j k hjk hk
+theorem raw_sorted {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {j k : Nat} (hjk : j ≤ k) (hk : k < L.count) :
+    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat := (hm.policy_ok.mono hm.ext_ok) j k hjk hk
 
 /-- The search ends at an entry of the table: the last one at or below the address, or the first if there is none. -/
 theorem find_ends (L : HostLayout) (v : UInt64) (n : BitVec 64) (h0 : 0 < L.count) :
@@ -133,31 +134,30 @@ theorem find_refuse (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64
     (hno : ¬ L.Open v n.toNat) (hf : storeFind v.toBitVec n (rawTable L L.count) = .refuse) :
     ¬ GuestStoreOk m v n.toNat := by
   intro hok
-  -- the region that takes the store is in the table there
-  have key : ∃ c, Candidate L v c ∧ (regionOf m (L.home c)).writable = true ∧ v.toNat + n.toNat ≤ (L.ext c).vmAddr.toNat + (L.ext c).len.toNat := by
-    rcases hok with ⟨rid, hr, hw, h1, h2⟩ | ⟨i, hi, hw, h1, h2⟩
-    · have hv := hm.flat_vaddr rid hr
-      have hlt : L.opened rid < (getRegion m rid).data.size :=
-        Nat.lt_of_not_le fun hle => hno ⟨rid, hr, by rw [← hv]; exact h1, by rw [← hv]; omega⟩
-      obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.shut rid hr hw hlt v n.toNat hn h8 h1 (by omega)
-      exact ⟨c, hc, by rw [hh]; exact hw, he⟩
-    · obtain ⟨c, hc, hh, he⟩ := hm.ext_ok.covers i hi v n.toNat hn h8 h1 (by omega)
-      exact ⟨c, hc, by rw [hh]; exact hw, he⟩
-  obtain ⟨c, hc, hwr, he⟩ := key
+  obtain ⟨c, hc, hst⟩ := hm.policy_ok.store hm.ext_ok (GuestMapped.regions hm) hn h8 hok hno
   have hle := hc.le
   rw [find_at n hc] at hf
-  have hw := ((X64HostOracle.ReadableTable.piece hm.ext_ok) c hc.lt).writable_iff
   revert hf
   unfold StoreEntry.find
   have a1 : ¬ v.toBitVec.toNat < (rawEntry L c).vm.toNat := by
     show ¬ v.toNat < (L.ext c).vmAddr.toNat
     omega
-  have a2 : InRegion (rawEntry L c).vm (rawEntry L c).len v.toBitVec n := inRegion_nat.mpr ⟨hle, by show v.toNat - (L.ext c).vmAddr.toNat + _ ≤ (L.ext c).len.toNat; omega⟩
-  rw [ite_eq_right a1, ite_eq_left a2]
-  by_cases p1 : (rawEntry L c).flags &&& 3 = 1
-  · rw [ite_eq_left p1]; exact fun h => nomatch h
-  · have p2 : (rawEntry L c).flags &&& 3 = 2 := (hw.mp hwr).resolve_left p1
-    rw [ite_eq_right p1, ite_eq_left p2]; exact fun h => nomatch h
+  rw [ite_eq_right a1]
+  rcases hst with ⟨hb, hfl⟩ | ⟨hnb, hfl⟩
+  · have a2 : InRegion (rawEntry L c).vm (rawEntry L c).len v.toBitVec n :=
+      inRegion_nat.mpr ⟨hle, hb⟩
+    rw [ite_eq_left a2]
+    rcases hfl with p1 | p2
+    · have p1' : (rawEntry L c).flags &&& 3 = 1 := p1
+      rw [ite_eq_left p1']; exact fun h => nomatch h
+    · have p2' : (rawEntry L c).flags &&& 3 = 2 := p2
+      by_cases p1 : (rawEntry L c).flags &&& 3 = 1
+      · rw [ite_eq_left p1]; exact fun h => nomatch h
+      · rw [ite_eq_right p1, ite_eq_left p2']; exact fun h => nomatch h
+  · have a2 : ¬ InRegion (rawEntry L c).vm (rawEntry L c).len v.toBitVec n :=
+      fun hin => hnb (inRegion_nat.mp hin).2
+    have hfl' : ¬ (rawEntry L c).flags &&& 6 = 0 := hfl
+    rw [ite_eq_right a2, ite_eq_right hfl']; exact fun h => nomatch h
 
 /-- **After a served callback the search hits**, or the store is open. `StoreHit` is what the host contract promises. -/
 theorem find_of_storeHit {v : UInt64} {n : BitVec 64}

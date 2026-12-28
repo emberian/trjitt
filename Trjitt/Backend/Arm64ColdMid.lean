@@ -9,6 +9,7 @@ stepper keeps every promise `Arm64ProgramSim.Cold` asks for.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -96,7 +97,7 @@ theorem call_out (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) (TT :
     {tgt : Nat} (htgt : tgt < ir.numSlots) (hd : ¬ st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth) (back : st.vm.pc + 1 ≤ ir.numSlots ∧ (st.vm.pc + 1 < ir.numSlots → ir.isLeader (st.vm.pc + 1) = true))
     {s : ArmState} (h : CallAt ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) (st.vm.cu - 1).toBitVec (fixedFrame4K plan.version plan.cfg) (st.vm.pc + 1) tgt
       (Tf ir plan (lid (coreN ir plan) 18)) s) (g : HostSide) :
-    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) (called ir st tgt (!ir.isLeader tgt)) (t, g) := by
+    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) (called ir st tgt (!ir.isLeader tgt)) (t, g) := by
   obtain ⟨G, on, o, top, e16, e17⟩ := h
   have hic := calls_of X.cov hcr
   have g0 := Rt.ground X
@@ -221,7 +222,7 @@ theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
     (hb : Boundary s st 0) {arena : NativeArena} {o : Nat → Bool} (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s)
     (F : FramesOk ir plan o st.vm.frames) (C : Caller env.ctx sp ra fb s.mem) (hz : 11 ≤ st.vm.regs.size) (hcold : st.vm.pc < ir.numSlots → st.coldMidBlock = false)
     (h13 : r (.GPR 13#5) s = BitVec.ofNat 64 st.vm.pc) (place : st.vm.pc ≤ ir.numSlots ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true)) (g : HostSide) :
-    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (t, g) := by
+    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st (t, g) := by
   have hN := X.cov.wf.numSlots_lt
   have D := (Setting.mid X hcr).disp
   unfold dispL at D
@@ -325,7 +326,7 @@ theorem disp_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys
 
 /-- **A callee's return into the stepper.** -/
 theorem resumed_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) {s : ArmState} (h : Resumed ir plan env base sp ra fb st s) (g : HostSide) :
-    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (t, g) := by
+    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st (t, g) := by
   have hcr := h.callx
   obtain ⟨kc, C⟩ := (Setting.mid X hcr).call
   have e19 := call_lab C

@@ -11,6 +11,7 @@ image (`table_slice`): no branch lies inside a table, so the relocation pass lea
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.Arm64Encoder

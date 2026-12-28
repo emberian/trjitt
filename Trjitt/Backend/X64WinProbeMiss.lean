@@ -15,6 +15,7 @@ the sibling window is saved and restored on both paths.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
@@ -88,7 +89,7 @@ structure ProbeCode (P : Nat → List Byte → Prop) (w o : X64Reg) (d : Int32) 
     frame header above it, and the window tables of the entry frame at `top`. -/
 structure ProbeEntry (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
     (HL : HostLayout) (m : GuestMem) (s : State) (hp top : Nat)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   tf     : s.cpu.rflags.tf = false
   ac     : s.cpu.rflags.ac = false
   df     : s.cpu.rflags.df = false

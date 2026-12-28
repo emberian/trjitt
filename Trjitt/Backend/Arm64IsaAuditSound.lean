@@ -11,6 +11,7 @@ branch even when the subsequent instruction fetch will fail.
 set_option autoImplicit false
 
 namespace Trjitt.Backend.Arm64IsaAuditSound
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec Trjitt.Sbpf Trjitt.Emit.Arm64Encoder Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.Arm64HostOracle Trjitt.Backend.Arm64ExtStepper

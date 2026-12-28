@@ -24,6 +24,7 @@ the state between slots to the state between slots, or to the C caller.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ReturnSites
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -149,13 +150,13 @@ variable {arch : X64Arch} {a : X64Abi} {vmE : VmState} {sys : SyscallHandler} {s
 
 /-- The joint state of a compiled program with its own return addresses. -/
 abbrev LiveIn (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (off : Nat)
-    (st : PackedIrState) (n : Int) (s : State) : Prop :=
+    (st : PackedIrState) (n : Int) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE
     (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) off st n s
 
 /-- **Behind a return**: behind the caller's block or its copy, or, for a call out of the middle of a block, behind the stepper's pop tail with
     the return slot in the frame. -/
-def CameBack (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (β : Int) (st : PackedIrState) (t : State) : Prop :=
+def CameBack (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (β : Int) (st : PackedIrState) (t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (∃ e, ReturnsTo ir plan st.vm.pc e ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st β t) ∨
   (CallxLive ir plan ∧ LiveIn arch a ir plan vmE (midPop ir plan + (popTail .mid).flatten.length) st β t ∧
     load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 st.vm.pc)
@@ -738,7 +739,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
           simp only [asks, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq]
           exact ⟨UInt32.toNat_inj.mp hl0, hns⟩
         have hfl := resolver_flag ir (drvInp plan) (Nat.le_refl _) hkHot ha
-        have R := X64WinProbeSite.resolver_ok h arch.profile (env := oracleEnv a) himg hfl
+        have R := X64WinProbeSite.resolver_ok (policy := policy) h arch.profile (env := oracleEnv a) himg hfl
         exact ⟨R.ins, R.code⟩
       have hresS : k.len.toNat = 0 → k.kind ≠ .cmp →
           land ir plan (ir.numSlots + 11).toUInt32 < (compileX64 ir plan).code.size ∧
@@ -748,7 +749,7 @@ theorem call_mem_run {t : UInt32} {vm0 : VmState} {memStart : Option Nat}
           simp only [asks, ↓reduceIte, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq]
           exact ⟨UInt32.toNat_inj.mp hl0, hnc⟩
         have hfl := resolver_flag ir (drvInp plan) (Nat.le_refl _) hkHot ha
-        have R := X64WinProbeSite.resolver_ok h arch.profile (env := oracleEnv a) himg hfl
+        have R := X64WinProbeSite.resolver_ok (policy := policy) h arch.profile (env := oracleEnv a) himg hfl
         exact ⟨R.ins, R.code⟩
       -- Invoke `X64MemCall.memCall_live`
       have hkR : offAt ir plan s + itemsLen (callSiteItems st.vm.pc.toUInt32 0 tid) < (compileX64 ir plan).code.size := by
@@ -810,7 +811,7 @@ theorem exit_run (h : DriverFits ir plan) (hs : StartsWf ir (drvInp plan)) (hcfg
         else HaltRel a .outOfCompute { st.vm with cu := 0, pc := 0 })) ∨
     (st.vm.frames.size > 0 ∧
       stepPackedIr ir sys st = .cont (PackedIrState.clearWins (returnedVm st st.vm.frames.back!)) ∧
-      ExecReach arch.profile ms.1 (CameBack arch a ir plan vmE β { vm := returnedVm st st.vm.frames.back! })) := by
+      ExecReach arch.profile ms.1 (fun s' => CameBack arch a ir plan vmE β { vm := returnedVm st st.vm.frames.back! } s')) := by
   have hn : ir.numSlots < 2 ^ 32 := hir.numSlots_lt
   have hpc32 : st.vm.pc = st.vm.pc.toUInt32.toNat := (toUInt32_toNat_of_lt (by omega)).symm
   have hrf : refundOf paid cu = 0 := by unfold refundOf; omega

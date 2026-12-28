@@ -17,6 +17,7 @@ ext-region table pointer is all ones, which no `GuestMapped` state allows.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -235,7 +236,7 @@ theorem RegionTables.same {L1 L2 : HostLayout} {m1 m2 : GuestMem} {F : Nat} {s t
     exact (hW.rodata hv).trans (r1.symm.trans r2)
 
 /-- The state behind the loads, for a call that came back at `s`. `P`: the syscall continues. -/
-structure Resumed (ver : Version) (env : HostEnv) (base : BitVec 64) (j F : Nat) (fixed : Bool) (P : Prop) (s t : ArmState) : Prop where
+structure Resumed (ver : Version) (env : HostEnv) (base : BitVec 64) (j F : Nat) (fixed : Bool) (P : Prop) (s t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   run    : ∃ k, StepN arm64HostMachine k s t
   pc     : r .PC t = wordAddr base j
   err    : r .ERR t = .None
@@ -378,7 +379,7 @@ theorem resume (hwf : EnvWf env) (base : BitVec 64) (i F : Nat) (fixed : Bool) (
 
 /-- What a call of the host leaves, for a call entered at `s` with the guest `vm`. -/
 structure TrampBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32)
-    (F : Nat) (fixed : Bool) (s t : ArmState) (g' : HostSide) : Prop where
+    (F : Nat) (fixed : Bool) (s t : ArmState) (g' : HostSide) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc     : r .PC t = r (.GPR 30#5) s
   err    : r .ERR t = .None
   prog   : t.program = s.program
@@ -692,7 +693,7 @@ theorem trampolineHelper (H : HostCallContract ver env sys) (base : BitVec 64) (
 def GuestIn (vm : VmState) (t : ArmState) : Prop := (∀ k : Fin 11, r (.GPR (sbpfGpr k.val)) t = (vm.regs[k.val]!).toBitVec) ∧ r (.GPR xCu) t = vm.cu.toBitVec
 
 /-- **What the helper hands back**: the handler's answer in the registers and in the regions, wherever it was worked out. -/
-def SysEnd (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32) (F : Nat) (fixed : Bool) (t : ArmState) (g' : HostSide) : Prop :=
+def SysEnd (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32) (F : Nat) (fixed : Bool) (t : ArmState) (g' : HostSide) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   match sys hash vm with
   | .cont vm' =>
     r (.GPR xTmp1) t = 0#64 ∧ GuestIn vm' t ∧ g' = .of vm' ∧
@@ -703,13 +704,14 @@ def SysEnd (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayou
 
 /-- What the caller of the helper finds, for a call entered at `s` with the guest `vm`. -/
 structure SysBack (ver : Version) (env : HostEnv) (sys : SyscallHandler) (L : HostLayout) (vm : VmState) (hash : UInt32)
-    (F : Nat) (fixed : Bool) (base : BitVec 64) (img : ByteArray) (s t : ArmState) (g' : HostSide) : Prop where
+    (F : Nat) (fixed : Bool) (base : BitVec 64) (img : ByteArray) (s t : ArmState) (g' : HostSide)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc     : r .PC t = r (.GPR 30#5) s
   err    : r .ERR t = .None
   loaded : CodeBuf.LoadedArm64 t base img
   sp     : r (.GPR 31#5) t = r (.GPR 31#5) s
   gpr    : ∀ rn ∈ ([xCtx, xCallDepth, 29#5, 30#5] : List (BitVec 5)), r (.GPR rn) t = r (.GPR rn) s
-  done   : SysEnd ver env sys L vm hash F fixed t g'
+  done   : SysEnd ver env sys L vm hash F fixed t g' policy
   ready  : HostReady env t
   /-- The native stack from the caller's stack pointer up, except the region tables. -/
   above  : ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len →

@@ -11,6 +11,7 @@ stores are two ordinary accesses (`pair_plain`, `storePair_plain`).
 -/
 
 namespace Trjitt.Backend.X64ColdMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64BlockRun

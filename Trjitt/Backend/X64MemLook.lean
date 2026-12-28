@@ -11,6 +11,7 @@ entry frame answer first, then the resolver of further input regions.
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -50,14 +51,15 @@ def Looking (env : HostEnv) (s0 : State) (hp : Nat) (x c b : BitVec 64) (mem : Z
     (vec.zmm (xmmOf 1)).setWidth 64 = c ∧ (vec.zmm (xmmOf 2)).setWidth 64 = b
 
 /-- The routine and the two resolvers it calls, in the image at `J`. -/
-structure Placed (prof : Profile) (ver : Version) (env : HostEnv) (img : ByteArray) (J : Nat) (res : Bool → Nat) (s0 : State) : Prop where
+structure Placed (prof : Profile) (ver : Version) (env : HostEnv) (img : ByteArray) (J : Nat) (res : Bool → Nat) (s0 : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   fits   : img.size ≤ env.code.len
   reach  : env.code.len < 2 ^ 31
   loaded : CodeBuf.LoadedX64 prof.feat s0 env.code.base img
   code   : ∀ {o bs}, Ins o bs → CodeBuf.SliceAt img (J + o) (bs.map byteToU8)
   inside : ∀ w, res w < img.size
   after  : J + 1643 < img.size
-  answers : ∀ w, ResolvesAt prof ver env img (res w) w
+  answers : ∀ w, ResolvesAt prof ver env img (res w) w policy
   /-- The seven calls of a resolver. -/
   calls  : ∀ {o w},
     (o, w) ∈ [(1129, true), (1162, false), (1195, false), (1228, false), (1261, true),
@@ -515,7 +517,7 @@ structure LazyReady (prof : Profile) (env : HostEnv) (HL : HostLayout) (m : Gues
 structure Rebased (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
     (img : ByteArray) (HL : HostLayout) (m : GuestMem) (hp top : Nat) (s0 : State)
     (HL' : HostLayout) (s0' : State)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   cpu    : s0'.cpu = s0.cpu
   thread : s0'.thread = s0.thread
   probe  : ProbeEntry ver cfg prof.feat env HL' m s0' hp top policy
@@ -744,7 +746,7 @@ theorem lazyHead_run {va out : X64Reg} {v : UInt64} (R : Regs va out)
     hR.serv.frame is5.pkru fr5.check (fun _ => rfl) rfl
   refine X64Arch.OReach.trans (LP.loads.run HL m s5 (hp - 8) top n v (by omega) hE5 hC5 is5.rip
     (by rw [is5.gpr, gprs_get_set_ne _ (by decide)]; exact g4_ax) hload5 hm5 hserv5) ?_
-  rintro s6 ⟨HL', ptr, Ret, hxmms, hflat, hserv6, hm6, htab6_imp, hout⟩
+  rintro s6 ⟨HL', ptr, Ret, hxmms, _, hflat, hserv6, hm6, htab6_imp, hout⟩
   have htab6 := htab6_imp htab5
   -- 7: rebase `s0' := { s6 with cpu := s0.cpu, thread := s0.thread }`
   let s0' : State := { s6 with cpu := s0.cpu, thread := s0.thread }

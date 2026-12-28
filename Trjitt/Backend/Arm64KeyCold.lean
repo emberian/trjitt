@@ -11,6 +11,7 @@ first load that faults or for want of units (`Stops`), and the host is at the ep
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -116,10 +117,11 @@ theorem key_cold (X : Setting ir plan H base fb) {g : HostSide} {st : PackedIrSt
   have glo := G0.lo
   have ghi := G0.hi
   have gle := G0.le
-  have key : ∀ k : Fin 11, sbpfGpr k.val ∉ keyRegs ∧ sbpfGpr k.val ≠ 31#5 := by decide
+  have key : ∀ k : Fin 11, sbpfGpr k.val ∉ keyMissRegs ∧ sbpfGpr k.val ≠ 31#5 := by decide
+  have keyR : ∀ k : Fin 11, sbpfGpr k.val ∉ keyRegs := by decide
   have e12 : r (.GPR 12#5) s = st.vm.cu.toBitVec := L.rel.2.1.trans (BitVec.sub_zero _)
   obtain ⟨arena, o, I, F⟩ := L.inv
-  obtain ⟨HL, -, M⟩ := I.mapped
+  obtain ⟨HL, hL, M⟩ := I.mapped
   have ld : ∀ j, st.vm.mem.loadWithCfg ir.cfg .b8 (keyAddr st.vm x y o1 o2 j) = keyWord st.vm.mem (st.vm.getReg x + sextInt64 o1) (st.vm.getReg y + sextInt64 o2) j := fun j => by
     unfold GuestMem.loadWithCfg; simp only [X.cov.wf.noGaps, Bool.not_false, ↓reduceIte]
   simp only [ld]
@@ -148,21 +150,22 @@ theorem key_cold (X : Setting ir plan H base fb) {g : HostSide} {st : PackedIrSt
   have K0 : KeyHost ir.version env HL st.vm.mem fb.toNat (gprOf x) (gprOf y) (st.vm.getReg x) (st.vm.getReg y) s :=
     ⟨L.rel.1, I.spAligned, M, L.ctx, congrArg BitVec.toNat L.fp, by omega, gle, by omega, boundaryReg L.rel hx, boundaryReg L.rel hy⟩
   refine OGo.trans (key_loop H g cR (key ⟨x.toNat, hx⟩) (key ⟨y.toNat, hy⟩) X.wf (fun s hl => by rw [hload]; exact (Setting.helps X).load s hl) 3 0 0 (by decide) (Nat.le_refl _) (fun j h => absurd h (by omega))
-    ⟨fun _ q h => absurd h (Nat.not_lt_zero _), fun _ => rfl⟩ (K0.next X.wf (key ⟨x.toNat, hx⟩).1 (key ⟨y.toNat, hy⟩).1 S0) hu.at' ((hu.gpr _).trans (by show BitVec.partInstall _ _ _ _ = _; decide))) fun v hv => ?_
+    ⟨fun _ q h => absurd h (Nat.not_lt_zero _), fun _ => rfl⟩ (K0.next X.wf (keyR ⟨x.toNat, hx⟩) (keyR ⟨y.toNat, hy⟩) S0) hu.at' ((hu.gpr _).trans (by show BitVec.partInstall _ _ _ _ = _; decide))) fun v hv => ?_
   rw [hw] at hv
-  have low : ∀ {q : Nat}, Spare keyRegs u v → AtWord base (image ir plan) q v → Spare keyRegs s v ∧ Live ir plan env base sp ra fb st 0 q v := fun S1 a => by
-    have S := S0.trans S1 (by decide) (by decide)
-    exact ⟨S, L.low64 S.err a (fun rn h => S.gpr rn h) fun x h1 h2 => S.mem x h1 (by rw [L.ctx]; exact h2)⟩
   cases hv with
-  | all c ok hc4 same sp1 h17 at' =>
-    obtain ⟨S, L1⟩ := low sp1 at'
+  | all c ok hc4 same sp1 host1 h17 at' =>
     have Sm : MissSpare env fb.toNat keyMissRegs s v :=
-      ⟨S.err, fun rn h => S.gpr rn fun h' => h (by revert rn; decide),
-       fun x ha hb _ => S.mem x (by unfold Below64; omega) (by unfold Hint; rw [L.ctx]; have := hc.apart; omega)⟩
+      (S0.mono (l' := keyMissRegs) (by decide)).transMiss X.wf L.ctx (by omega) sp1 (by decide)
+    obtain ⟨HL', flat', M'⟩ := host1
+    have keyInv : ∀ rn ∈ ([0#5, 29#5, 30#5, 31#5, Arm64IsaLemmas.xCallDepth, Arm64IsaLemmas.xFrameTop] : List (BitVec 5)), rn ∉ keyMissRegs := by decide
+    have L1 : Live ir plan env base sp ra fb st 0 (i + 1 + w) v :=
+      L.afterOracle I F X.room hL flat' rfl rfl rfl (fun rn hr => Sm.gpr rn (keyInv rn hr)) Sm.above M'
+        ⟨Sm.err, (Sm.gpr _ (by decide)).trans L.rel.2.1, fun k => (Sm.gpr _ (key k).1).trans (L.rel.2.2 k)⟩
+        at' rfl L.cold
     obtain ⟨g1, g2, C⟩ := cG
     obtain ⟨g3, g4, g5, g6, -⟩ := lat_append.mp C
-    have v12 : r (.GPR 12#5) v = st.vm.cu.toBitVec := (S.gpr _ (by decide)).trans e12
-    refine (Go.trans ((On.start S.err at').run (T := T) (n := n) [cmpI 12#5 16#12] ⟨g1, trivial⟩ ⟨trivial, trivial⟩) fun w1 h1 => ?_).lift
+    have v12 : r (.GPR 12#5) v = st.vm.cu.toBitVec := (Sm.gpr _ (by decide)).trans e12
+    refine (Go.trans ((On.start Sm.err at').run (T := T) (n := n) [cmpI 12#5 16#12] ⟨g1, trivial⟩ ⟨trivial, trivial⟩) fun w1 h1 => ?_).lift
     have f1 : h1.sy.F Cond.lt = some (decide (st.vm.cu.toInt < 16)) := by
       show some (evalJcc64 .slt (.ofBitVec (r (.GPR 12#5) v)) (.ofBitVec (BitVec.ofNat 64 16))) = _
       rw [v12]; exact congrArg some (units_lt 16 (by decide))

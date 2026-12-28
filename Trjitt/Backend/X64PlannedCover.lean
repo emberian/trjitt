@@ -10,6 +10,7 @@ image must satisfy `DriverFits`.
 -/
 
 namespace Trjitt.Backend.X64PlannedCover
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.PlannedIr (chain_ranges win_slot reg_lt span_ok width_pos access_of_info no_access cover_direct key_slot)
 open Trjitt.Sbpf Trjitt.Ir

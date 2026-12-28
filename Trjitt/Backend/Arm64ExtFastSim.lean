@@ -19,6 +19,7 @@ covers the access. `fastPath` claims no completeness.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -454,7 +455,7 @@ theorem search (base : BitVec 64) (i N : Nat) (hN : N < 2 ^ 64) :
 
 /-- A call of the fast path at word `j`, entered at `s`. -/
 structure LookCall (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (writable : Bool)
-    (base : BitVec 64) (j : Nat) (s : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (base : BitVec 64) (j : Nat) (s : ArmState) (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   words  : HasWords base j s (lookWords writable)
   align  : CheckSPAlignment s
   mapped : GuestMapped ver env L m s P
@@ -1241,7 +1242,7 @@ variable {writable : Bool} {base : BitVec 64} {j : Nat} {s : ArmState}
 
 /-- A call of what stands in front of a helper, at word `j`, entered at `s`. -/
 structure FastCall (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (writable : Bool)
-    (base : BitVec 64) (j : Nat) (s : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (base : BitVec 64) (j : Nat) (s : ArmState) (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   words  : HasWords base j s (fastWords writable)
   align  : CheckSPAlignment s
   mapped : GuestMapped ver env L m s P

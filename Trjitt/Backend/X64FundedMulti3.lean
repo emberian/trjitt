@@ -16,6 +16,7 @@ The meter at a direct call with zero refund has already paid for the call instru
 
 set_option autoImplicit false
 namespace Trjitt.Backend.X64FundedMulti3
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 open Trjitt.Sbpf Trjitt.Decompile Trjitt.Decompile.Summary
 
 def E.val (r : Regs) : E → UInt64
@@ -338,6 +339,7 @@ theorem multi3Cert_sound {f : Nat} {q : Shape} (hd : Decoded p v text v.staticSy
 /-! ## Register code with paired flag producer and consumer -/
 
 namespace Native
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 open ZellicX86
 open Trjitt.Emit.X64Encoder Trjitt.Emit.X64Step Trjitt.Tactics.ZellicX86Sim
 open Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64ConstDivSeq Trjitt.Backend.X64OpSimAlu32
@@ -742,6 +744,7 @@ inductive Block (p : Profile) where
   | math (code : Code p) (rest : Block p)
 
 namespace Block
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 def bytes : Block prof → List Byte
   | .done => []

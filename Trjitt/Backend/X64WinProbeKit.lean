@@ -11,6 +11,7 @@ registers the probe stub works with.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
@@ -27,6 +28,7 @@ open Trjitt.Backend.X64Adequacy (tblWords)
 /-! ## 1. Instructions -/
 
 namespace K
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 variable {prof : Profile} {pk : BitVec 32} {df : Bool} {s : State} {e : Addr} {k : Nat}
   {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}

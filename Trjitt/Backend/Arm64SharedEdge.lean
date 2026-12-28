@@ -11,6 +11,7 @@ at its label if the units do not suffice.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -118,7 +119,8 @@ theorem shared_of {isl : UInt32} {i k : Nat} (hi : i < plan.blocks.size) (h : sh
     rw [a1, a2]; omega
 
 /-- **In front of the way into the next block**: the host is behind the slots of the first slice, with its windows held. -/
-structure AtEdge (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (st : PackedIrState) (s : ArmState) : Prop where
+structure AtEdge (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   lt    : i < plan.blocks.size
   block : BlockAt ir plan isl i t
   pick  : (isl, t) = pickAt ir plan i
@@ -129,7 +131,8 @@ structure AtEdge (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp 
   held  : Held ir.version env (checks ir plan i 0) st s
 
 /-- Where the host may be behind the branch. -/
-inductive EdgeRes (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState) : Prop
+inductive EdgeRes (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   /-- At the label of the block a taken branch goes to. -/
   | jump (ends : (ir.getSlot (stopAt ir plan i 0)).isBlockTerminator = true) (lands : st.vm.pc ∈ Reach.starts ir (stopAt ir plan i 0) (ir.getSlot (stopAt ir plan i 0))) (inside : st.vm.pc < ir.numSlots)
       (live : Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan st.vm.pc)) s)

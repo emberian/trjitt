@@ -10,6 +10,7 @@ a guest register or memory. `cleared_at`: behind the clear the registers of the 
 -/
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -28,7 +29,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {i : Nat} {ver : Version} {cfg : 
 
 /-- The host between slots, at offset `k` of the image. -/
 def Stands (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top : Nat) (n : Int) (a : X64Arch)
-    (ir : PackedIrProg) (plan : MachPlan) (st : PackedIrState) (k : Nat) (s : State) : Prop :=
+    (ir : PackedIrProg) (plan : MachPlan) (st : PackedIrState) (k : Nat) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   MemInv ver cfg a.profile.feat env HL L top st s ∧ X64Boundary s st n ∧ X64At a.profile.feat env.code.base (compileX64 ir plan).code k s
 
 /-- The emission in front of the clear, and the label behind it. -/

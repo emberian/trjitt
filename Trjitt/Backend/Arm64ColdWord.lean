@@ -8,6 +8,7 @@ import Trjitt.Backend.Arm64ColdMem
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -45,7 +46,7 @@ variable {ver : Version} {env : HostEnv} {sys : SyscallHandler} {H : HostCallCon
 
 /-- The host behind the decoder of word `f`. -/
 structure AtOp (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64)
-    (pc : Nat) (md rf cu rd : BitVec 64) (q : Nat) (f : Fields) (k : Nat) (G : Regs) (t : ArmState) : Prop where
+    (pc : Nat) (md rf cu rd : BitVec 64) (q : Nat) (f : Fields) (k : Nat) (G : Regs) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   on   : On base img k ⟨G, noF, t.mem⟩ t
   loop : Loop env sp fb dep pc md rf cu G
   rd   : G 1#5 = rd
@@ -102,7 +103,8 @@ theorem to_mem (C : CoreAt base img T n P) (h : On base img (T (lid n 5) + 1) �
 
 /-- What one word leaves when the host's meter is `mc`: the invariant at the step-to-next label for the guest's next state, or a trap label for its halt. -/
 def SteppedAt (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout)
-    (md rf mc rd : BitVec 64) (st : PackedIrState) (o : PackedStepOutcome) (t : ArmState) : Prop :=
+    (md rf mc rd : BitVec 64) (st : PackedIrState) (o : PackedStepOutcome) (t : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   match o with
   | .cont st' => st'.vm.cu = st.vm.cu - 1 ∧ ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md rf mc rd (T (lid n 27)) t
   | .halt code vm => vm.regs = st.vm.regs ∧ vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ ∃ HL' j, (code = .accessViolation ∧ j = 14 ∨ code = .divByZeroOrOverflow ∧ (j = 11 ∨ j = 12)) ∧
@@ -111,7 +113,8 @@ def SteppedAt (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Me
 
 /-- What one word leaves: the invariant at the step-to-next label for the guest's next state, or a trap label for its halt. -/
 def Stepped (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout)
-    (md rf rd : BitVec 64) (st : PackedIrState) (o : PackedStepOutcome) (t : ArmState) : Prop :=
+    (md rf rd : BitVec 64) (st : PackedIrState) (o : PackedStepOutcome) (t : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   match o with
   | .cont st' => ∃ HL', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc md rf st'.vm.cu.toBitVec rd (T (lid n 27)) t
   | .halt code vm => vm.regs = st.vm.regs ∧ vm.pc = st.vm.pc ∧ vm.cu = st.vm.cu - 1 ∧ ∃ HL' j, (code = .accessViolation ∧ j = 14 ∨ code = .divByZeroOrOverflow ∧ (j = 11 ∨ j = 12)) ∧

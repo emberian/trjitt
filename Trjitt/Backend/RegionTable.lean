@@ -16,16 +16,6 @@ namespace Trjitt.Backend.X64HostOracle
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Tactics.ZellicX86Sim
 open ZellicX86 (Addr)
 
-/-- Where the guest's regions lie. -/
-structure Regions (m : GuestMem) : Prop where
-  flat_vaddr    : ∀ rid, rid ≠ .rodata → (getRegion m rid).vaddr = flatBase rid
-  flat_size     : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ 2 ^ 32
-  ext_sorted    : ∀ i j, i < j → j < m.extRegions.size →
-                    (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤ (m.extRegions[j]!).vaddr.toNat
-  ext_nowrap    : ∀ i, i < m.extRegions.size →
-                    (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤ 2 ^ 64
-  ext_flat_disj : ∀ i, i < m.extRegions.size → ∀ rid, guestDisjoint (m.extRegions[i]!) (getRegion m rid)
-
 /-- The guest address `b` is one of the region's. -/
 def Has (g : MemRegion) (b : Nat) : Prop := g.vaddr.toNat ≤ b ∧ b < g.vaddr.toNat + g.data.size
 
@@ -374,29 +364,6 @@ theorem TableOk.owned {L : HostLayout} {m : GuestMem} (T : TableOk L m) {k : Nat
   · exact p.at_ hle
   · have := p.lo; have := p.hi; show _ ≤ (regionOf m (L.home k)).data.size; omega
 
-/-- The physical table facts used by both load helpers, independently of how
-a host records the remaining readable extent. -/
-class ReadableTable (P : HostLayout → GuestMem → Prop) : Prop where
-  home : ∀ {L m}, P L m → ∀ k, k < L.count →
-    (L.home k).Valid m ∧ L.home k ≠ .table ∧ L.home k ≠ .flat .rodata
-  piece : ∀ {L m}, P L m → ∀ k, k < L.count →
-    Piece (regionOf m (L.home k)) (L.base (L.home k)) (L.ext k)
-  mono : ∀ {L m}, P L m → ∀ j k, j ≤ k → k < L.count →
-    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat
-  covers : ∀ {L m}, P L m → ∀ i, i < m.extRegions.size → ∀ (a : UInt64) (n : Nat), 1 ≤ n → n ≤ 8 →
-    (m.extRegions[i]!).vaddr.toNat ≤ a.toNat →
-    a.toNat + n ≤ (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size →
-    ∃ k, Candidate L a k ∧ L.home k = .ext i ∧
-      (a.toNat + n ≤ (L.ext k).vmAddr.toNat + (L.ext k).len.toNat ∨ (L.ext k).flags &&& 8 ≠ 0)
-
-instance : ReadableTable TableOk where
-  home h := h.home
-  piece h := h.piece
-  mono h := h.mono
-  covers h i hi a n h1 h8 lo stop :=
-    let ⟨k, c, e, b⟩ := h.covers i hi a n h1 h8 lo stop
-    ⟨k, c, e, .inl b⟩
-
 theorem ReadableTable.owned {P : HostLayout → GuestMem → Prop} [ReadableTable P] {L : HostLayout} {m : GuestMem} (T : P L m) {k : Nat} (hk : k < L.count) {a n : Nat}
     (hle : (L.ext k).vmAddr.toNat ≤ a) (hb : a - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat) :
     L.Owns m (span L m (L.home k)) ∧ Addr.add (L.ext k).hostPtr (a - (L.ext k).vmAddr.toNat) =
@@ -422,15 +389,6 @@ theorem TableOk.empty {L : HostLayout} {m : GuestMem} (hc : L.count = 0) (hm : m
   shut rid hr hw h := by rw [ho rid, hw] at h; exact absurd h (Nat.lt_irrefl _)
 
 /-! ## What a store leaves alone -/
-
-/-- Two regions at the same place, with the same access right. -/
-def SameSpot (g g' : MemRegion) : Prop := g'.vaddr = g.vaddr ∧ g'.data.size = g.data.size ∧ g'.writable = g.writable
-
-/-- Two guests with the same regions, whatever is in them. -/
-structure SameShape (m m' : GuestMem) : Prop where
-  flat  : ∀ rid, SameSpot (getRegion m rid) (getRegion m' rid)
-  count : m'.extRegions.size = m.extRegions.size
-  ext   : ∀ i, i < m.extRegions.size → SameSpot (m.extRegions[i]!) (m'.extRegions[i]!)
 
 theorem SameShape.symm {m m' : GuestMem} (h : SameShape m m') : SameShape m' m :=
   ⟨fun rid => ⟨(h.flat rid).1.symm, (h.flat rid).2.1.symm, (h.flat rid).2.2.symm⟩, h.count.symm, fun i hi => by
@@ -491,7 +449,46 @@ theorem Regions.congr {m m' : GuestMem} (R : Regions m) (h : SameShape m m') : R
     unfold guestDisjoint at this ⊢
     rw [(h.ext i hi').1, (h.ext i hi').2.1, (h.flat rid).1, (h.flat rid).2.1]; exact this
 
+/-- A store the guest may do and that is not open has an entry that holds its bytes and may be written. -/
+theorem TableOk.store_candidate {L : HostLayout} {m : GuestMem} (T : TableOk L m) (R : Regions m) {a : UInt64} {n : Nat}
+    (h1 : 1 ≤ n) (h8 : n ≤ 8) (ok : GuestStoreOk m a n) (closed : ¬ L.Open a n) :
+    ∃ k, Candidate L a k ∧
+      ((a.toNat - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat ∧
+        ((L.ext k).flags &&& 3 = 1 ∨ (L.ext k).flags &&& 3 = 2)) ∨
+       (¬ a.toNat - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat ∧ (L.ext k).flags &&& 6 ≠ 0)) := by
+  have key : ∃ k, Candidate L a k ∧ (regionOf m (L.home k)).writable = true ∧
+      a.toNat + n ≤ (L.ext k).vmAddr.toNat + (L.ext k).len.toNat := by
+    rcases ok with ⟨rid, hr, hw, lo, stop⟩ | ⟨i, hi, hw, lo, stop⟩
+    · have lt : L.opened rid < (getRegion m rid).data.size := by
+        refine Nat.lt_of_not_le fun h => closed ⟨rid, hr, ?_, ?_⟩ <;> rw [← R.flat_vaddr rid hr] <;> omega
+      obtain ⟨k, c, e, h⟩ := T.shut rid hr hw lt a n h1 h8 lo (by omega)
+      exact ⟨k, c, by rw [e]; exact hw, h⟩
+    · obtain ⟨k, c, e, h⟩ := T.covers i hi a n h1 h8 lo (by omega)
+      exact ⟨k, c, by rw [e]; exact hw, h⟩
+  obtain ⟨k, c, hw, h⟩ := key
+  exact ⟨k, c, .inl ⟨by have := c.le; omega, (T.piece k c.lt).writable_iff.mp hw⟩⟩
+
+instance : TablePolicy TableOk where
+  opened h := h.opened
+  store h R _ _ h1 h8 ok closed := h.store_candidate R h1 h8 ok closed
+  congr h s := h.congr s
+
+/-- The open part of a flat region lies inside it. -/
+theorem TablePolicy.opened_le {P : HostLayout → GuestMem → Prop} (I : TablePolicy P) {L : HostLayout} {m : GuestMem} (T : P L m)
+    (rid : MemRegionId) : L.opened rid ≤ (getRegion m rid).data.size := by
+  have := I.opened T rid
+  split at this <;> omega
+
+/-- What is open may be written. -/
+theorem TablePolicy.opened_rw {P : HostLayout → GuestMem → Prop} (I : TablePolicy P) {L : HostLayout} {m : GuestMem} (T : P L m)
+    {rid : MemRegionId} (h : 0 < L.opened rid) : (getRegion m rid).writable = true := by
+  have := I.opened T rid
+  split at this
+  · assumption
+  · omega
+
 #trjitt_verify_axioms TableOk.congr
+#trjitt_verify_axioms TableOk.store_candidate
 /-! ## Opening a flat region -/
 
 /-- `L` with the first `n` bytes of flat region `rid` open to stores. -/
@@ -532,11 +529,12 @@ end
 /-- **The host holds the accounts of `m`**, as the layout `L` has them: `entry k e` says that entry `k` of the table in host memory is `e`,
     `byte a` is the byte at `a`, and `count` is the number of entries. An entry shows a piece of an account, at the host address it names; every
     byte of an account is in some entry (`AccountsAt.shown`). -/
-structure AccountsAt (entry : Nat → ExtEntry → Prop) (byte : Addr → BitVec 8) (count : BitVec 64) (m : GuestMem) (L : HostLayout) : Prop where
+structure AccountsAt (entry : Nat → ExtEntry → Prop) (byte : Addr → BitVec 8) (count : BitVec 64) (m : GuestMem) (L : HostLayout)
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   count   : count = BitVec.ofNat 64 L.count
   small   : L.count < 2 ^ 64
   entries : ∀ k, k < L.count → entry k (L.ext k)
-  table   : TableOk L m
+  table   : policy L m
   regions : Regions m
   bytes   : ∀ i, i < m.extRegions.size → ∀ k, k < (m.extRegions[i]!).data.size → byte ((L.acct i).add k) = ((m.extRegions[i]!).data.get! k).toBitVec
 

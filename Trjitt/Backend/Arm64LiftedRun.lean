@@ -13,6 +13,7 @@ entered at an instruction, and every branch reaches its target. An image below 1
 -/
 
 namespace Trjitt.Backend.Arm64ProgramWitness
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64Emit

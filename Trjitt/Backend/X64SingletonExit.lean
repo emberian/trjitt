@@ -13,6 +13,7 @@ local labels included. `loneTrap_haltRel`: from the stub's fault path the host r
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64SingletonExit
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -290,7 +291,7 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
           (out (saveBuf (loneSite b gd pc refund tid) x)).bytes.size) mt.1 ∧
       ∃ HL', MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL' (a.site vmE bias ret thunk) (entryTop a) st' mt.1 ∧
         (x ≠ 0 → WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable
-          (xmmLo mt.1 (xreg x))) ∧ (gd.writable = false → HL' = HL ∧ VecKept x ms.1 mt.1)) ∨
+          (xmmLo mt.1 (xreg x))) ∧ (gd.writable = false → HL.Wider HL' ∧ VecKept x ms.1 mt.1)) ∨
     ∃ (vm' : VmState) (mt : X64Arch.MachineState) (k : Nat), StepN (arch.oracleMachine H) k (ms, g) (mt, g) ∧
       ((stepPackedIr ir sys st = .halt .accessViolation vm' ∧ 0 ≤ st.vm.cu.toInt - 1 - β ∧
           HaltRel a .accessViolation { vm' with cu := Int64.ofInt (st.vm.cu.toInt - 1 - β) } mt.1) ∨
@@ -330,7 +331,7 @@ theorem compiled_lone_live {arch : X64Arch} {a : X64Abi} {vmE : VmState} {bias :
         X64At arch.profile.feat a.codeBase (compileX64 ir plan).code off' mt.1 ∧
         ∃ HL', MemInv ir.version ir.cfg arch.profile.feat (oracleEnv a) HL' (a.site vmE bias ret thunk) (entryTop a) st' mt.1 ∧
         (x ≠ 0 → WinPtr HL' st.vm.mem (st.vm.getReg gd.baseReg + sextInt64 gd.minOff.toInt).toNat gd.span.toNat gd.writable
-          (xmmLo mt.1 (xreg x))) ∧ (gd.writable = false → HL' = HL ∧ VecKept x ms.1 mt.1) := by
+          (xmmLo mt.1 (xreg x))) ∧ (gd.writable = false → HL.Wider HL' ∧ VecKept x ms.1 mt.1) := by
     rintro rs vk W off' hV hW ⟨st', mt, k, h1, h2, h3, -, h5, h6, h7, h8, ⟨HL', e1, e2, e3⟩, -, e4, -⟩
     refine ⟨st', mt, k, h1, h2, h3, h5, h6, h7, h8, HL', e1, fun hx => hW _ _ (e3 hx), fun hr => ⟨e2 (hV hr), e4 (hV hr)⟩⟩
 

@@ -10,6 +10,7 @@ a register stored back, a lookup helper, a guest store.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -53,7 +54,7 @@ theorem Ground.lines (g : Ground env sp fb) : Lines env sp fb := by
 
 /-- **What memory holds.** `E` is memory at entry, `lr` the return address. -/
 structure Held (ver : Version) (env : HostEnv) (sp fb lr : BitVec 64) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (E : Memory) (t : ArmState)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   link  : extractLsb' 0 64 (Memory.read_bytes 16 (sp - 16#64) t.mem) = lr
   regs  : RegsAt env.ctx R t.mem
   host  : HostMem ver env HL m fb.toNat t policy
@@ -123,7 +124,7 @@ theorem Held.lazyLoaded {policy : HostLayout → GuestMem → Prop} {v : UInt64}
   have g1 := g.lo
   have g2 := g.le
   have g3 := g.hi
-  obtain ⟨ret, ready, _, _, HL', e, mp, tb, ans⟩ := o
+  obtain ⟨ret, ready, _, _, HL', e, mp, tb, ans, _⟩ := o
   have up : ∀ x : BitVec 64, sp.toNat - 16 ≤ x.toNat → x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < fb.toNat ∨ fb.toNat + 160 ≤ x.toNat) → t.mem x = s.mem x :=
     fun x a b c => ret.above x (by rw [hsp, l4]; exact a) b c
   refine ⟨HL', e, ⟨?_, fun i hi => ?_, ⟨mp, tb, ready⟩, fun x a b c => (up x (by omega) b c).trans (h.above x a b c)⟩, ans⟩

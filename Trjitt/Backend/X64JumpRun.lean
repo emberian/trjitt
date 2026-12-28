@@ -12,6 +12,7 @@ the meter first. `jccFixup_run` is the fixed-width conditional branch from a sta
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64OpSimWinMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

@@ -9,6 +9,7 @@ guest's memory, the bytes it writes are the ones the call writes, and nothing el
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -26,7 +27,7 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {H
 
 /-- What is known in a state the lookup reached. -/
 structure Sees (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (img : ByteArray) (s0 : State) (hp : Nat)
-    (s : State) : Prop where
+    (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   frame  : MemFrame (FastW env hp) s0.proc.mm.mem s.proc.mm.mem
   pkru   : s.cpu.pkru = s0.cpu.pkru
   df     : s.cpu.rflags.df = s0.cpu.rflags.df
@@ -92,7 +93,7 @@ theorem At.below (C : Code prof s0 (Addr.add env.code.base J) (Looks env s0 hp))
   simpa only [ccVal, decide_eq_true_eq] using this
 
 /-- `sol_memcpy_` and `sol_memmove_`: what an answer says. -/
-def Copied (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b : UInt64) (n : Nat) (s' : State) : Prop :=
+def Copied (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b : UInt64) (n : Nat) (s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ sC D S, GuestMapped ver prof.feat env HL m sC ∧ EnvOk prof.feat env sC ∧ WinPtr HL m a.toNat n true D ∧ WinPtr HL m b.toNat n false S ∧
     0 < n ∧ n < 2750 ∧ 10 ≤ (s0.cpu.gpr.get r15).toNat ∧ (a.toNat + n ≤ b.toNat ∨ b.toNat + n ≤ a.toNat) ∧
     Answered env s0 hp sC D n (fun i => sC.proc.mm.mem.readByte (S.add i)) s'
@@ -262,7 +263,7 @@ theorem copy_whole {arch : X64Arch} {sys : SyscallHandler}
       (by rw [b13]; exact w11))).mono fun _ hc' => ⟨HL', s0', hReb, .inr hc'⟩
 
 /-- `sol_memset_`: what an answer says. -/
-def Set (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b : UInt64) (n : Nat) (s' : State) : Prop :=
+def Set (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b : UInt64) (n : Nat) (s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ sC D, GuestMapped ver prof.feat env HL m sC ∧ EnvOk prof.feat env sC ∧ WinPtr HL m a.toNat n true D ∧
     0 < n ∧ n < 2750 ∧ 10 ≤ (s0.cpu.gpr.get r15).toNat ∧ Answered env s0 hp sC D n (fun _ => b.toBitVec.setWidth 8) s'
 

@@ -25,6 +25,7 @@ field per instruction, at its offset in the helper and with its resolved displac
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim
@@ -569,7 +570,7 @@ theorem flat_facts {ver : Version} {feat : Features} {env : HostEnv} {L : HostLa
     (hrid : rid ≠ .rodata) :
     rd64 s.proc.mm.mem (Addr.add env.ctx (flatWlenOff rid)) = BitVec.ofNat 64 (L.opened rid) ∧
     rd64 s.proc.mm.mem (Addr.add env.ctx (flatWptrOff rid)) = L.flatPtr rid ∧ L.opened rid ≤ 2 ^ 32 :=
-  ⟨hm.flat_wlen rid hrid, hm.flat_wptr rid hrid, Nat.le_trans (hm.ext_ok.opened_le rid) (hm.flat_size rid hrid)⟩
+  ⟨hm.flat_wlen rid hrid, hm.flat_wptr rid hrid, Nat.le_trans (hm.policy_ok.opened_le hm.ext_ok rid) (hm.flat_size rid hrid)⟩
 
 /-- The bounds test of a region attempt passes for an in-bounds access. -/
 theorem flat_bounds {o width size : Nat} (hb : o + width ≤ size) (hsz : size ≤ 2 ^ 32) :
@@ -1653,9 +1654,9 @@ theorem extFrame_of_entry {P : HostLayout → GuestMem → Prop} {prof : Profile
       tab_ne := hm.ext_ptr_ne }
 
 /-- The table's `vm_addr`s ascend. -/
-theorem ext_mono {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem}
+theorem ext_mono {P : HostLayout → GuestMem → Prop} {ver : Version} {feat : Features} {env : HostEnv} {L : HostLayout} {m : GuestMem}
     {s : State} (hm : GuestMapped ver feat env L m s P) :
-    ∀ i j, i ≤ j → j < L.count → (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := X64HostOracle.ReadableTable.mono hm.ext_ok
+    ∀ i j, i ≤ j → j < L.count → (L.ext i).vmAddr.toNat ≤ (L.ext j).vmAddr.toNat := hm.policy_ok.mono hm.ext_ok
 
 /-- The helper's extended-region exit, entered from the prologue's register file, is the
     helper's exit. -/
@@ -1943,16 +1944,28 @@ inductive _root_.Trjitt.Backend.X64OpSimMem.WinPtr (HL : HostLayout) (m : GuestM
       (hwr : wr = true → (HL.ext i).flags &&& 3 = 1)
       (hp : p = Addr.add (HL.ext i).hostPtr (va - (HL.ext i).vmAddr.toNat))
 
+/-- A window outlives a call that leaves the layout wider. -/
+theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.wider {HL K : HostLayout} {m : GuestMem}
+    {va n : Nat} {wr : Bool} {p : Addr} (h : X64OpSimMem.WinPtr HL m va n wr p) (w : HL.Wider K) :
+    X64OpSimMem.WinPtr K m va n wr p := by
+  cases h with
+  | flat rid lo hi hwr hp => exact .flat rid lo hi hwr (by rw [w.flatPtr]; exact hp)
+  | ext i hi lo hb hwr hp =>
+    obtain ⟨e1, e2, e3, e4⟩ := w.row i hi
+    exact .ext i (by rw [w.count]; exact hi) (by rw [e1]; exact lo) (by rw [e1]; omega) (by rw [e3]; exact hwr)
+      (by rw [e2, e1]; exact hp)
+
 /-- A window lies in one region, and its pointer is where the region has these bytes. -/
-theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.region {HL : HostLayout} {m : GuestMem}
-    {va n : Nat} {wr : Bool} {p : Addr} (h : X64OpSimMem.WinPtr HL m va n wr p) (T : TableOk HL m) :
+theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.region {P : HostLayout → GuestMem → Prop} [ReadableTable P]
+    {HL : HostLayout} {m : GuestMem}
+    {va n : Nat} {wr : Bool} {p : Addr} (h : X64OpSimMem.WinPtr HL m va n wr p) (T : P HL m) :
     ∃ o : Owner, o.Valid m ∧ o ≠ .table ∧ (regionOf m o).vaddr.toNat ≤ va ∧ va - (regionOf m o).vaddr.toNat + n ≤ (regionOf m o).data.size ∧
       (wr = true → (regionOf m o).writable = true) ∧ p = Addr.add (HL.base o) (va - (regionOf m o).vaddr.toNat) := by
   cases h with
   | flat rid lo hi hwr hp => exact ⟨.flat rid, trivial, by simp, lo, hi, hwr, hp⟩
   | ext i hi lo hb hwr hp =>
-    have hh := T.home i hi
-    have q := T.piece i hi
+    have hh := ReadableTable.home T i hi
+    have q := ReadableTable.piece T i hi
     have q1 := q.lo
     have q2 := q.hi
     exact ⟨HL.home i, hh.1, hh.2.1, by omega, by omega, fun h => q.writable_iff.mpr (.inl (hwr h)), hp.trans (q.at_ lo)⟩
@@ -1964,7 +1977,7 @@ theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.region {HL : HostLayout} {m : G
     `m'`. -/
 structure Translated (ver : Version) (feat : Features) (cfg : AgaveConfig) (env : HostEnv)
     (L : HostLayout) (m : GuestMem) (w : MemWidth) (addr v : UInt64) (res : BitVec 64)
-    (s' : State) : Prop where
+    (s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   env_ok : EnvOk feat env s'
   mapped : GuestMapped ver feat env L m s'
   fault  : m.storeWithCfg cfg w addr v = none → res = 0
@@ -2112,7 +2125,8 @@ theorem translated_entry {c : Nat} (hm : GuestMapped ver prof.feat env L m s) (h
       ((L.ext c).hostPtr + (addr.toBitVec - (L.ext c).vmAddr)) s' := by
   have hguest := X64StoreFaultGuest.entry_writable hm hcfg hc hle v hbd (Or.inl hfl)
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
-  obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hc hle hbd
+  haveI := hm.policy_ok
+  obtain ⟨how, hat, hfit⟩ := X64HostOracle.ReadableTable.owned hm.ext_ok hc hle hbd
   have hcan := hm.owned_canon _ how
   have hnn := hm.owned_nonnull _ how (by omega)
   rw [toBitVec_sub_eq hle]
@@ -2190,7 +2204,7 @@ theorem store_translate (prof : Profile) (ver : Version) (cfg : AgaveConfig) (en
       hbd h6).mono ?_
     intro s' hx
     exact ⟨0, hx, translated_none hE hm hx
-      (X64StoreFaultGuest.candidate_oob hm hcfg hc v hflat (by omega))⟩
+      (X64StoreFaultGuest.candidate_oob hm hcfg hc v hflat (by omega) h6)⟩
 
 /-- `store_translate` for the production store helper loaded at offset `off` of the image. -/
 theorem store_translate_loaded (prof : Profile) (ver : Version) (cfg : AgaveConfig)

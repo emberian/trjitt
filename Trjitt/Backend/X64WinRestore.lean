@@ -12,6 +12,7 @@ register was cleared goes to the miss label.
 -/
 
 namespace Trjitt.Backend.X64WinRestore
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

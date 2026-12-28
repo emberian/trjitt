@@ -25,7 +25,9 @@ theorem canon_fits (order : Array UInt32) {ir : PackedIrProg} (h : TargetIrWf ir
 
 /-- **Every program has an adequate image**, whatever the layout hint. -/
 def safeImage (order : Array UInt32) {ir : PackedIrProg} (h : TargetIrWf ir) {plan : MachPlan} (hp : CanonicalPlanWf packedSemantics ir plan)
-    (hcode : 3 * (compileIn order ir plan).code.size < 2 ^ 31) : SafeImage ir (compileIn order ir plan) := by
+    (hcode : 3 * (compileIn order ir plan).code.size < 2 ^ 31)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) :
+    SafeImage ir (compileIn order ir plan) policy := by
   obtain rfl : plan = planOf ir := hp.eq_buildBlockBounds
   rw [compileIn_eq] at hcode ⊢
   have W := canon_fits order h hcode
@@ -35,12 +37,12 @@ def safeImage (order : Array UInt32) {ir : PackedIrProg} (h : TargetIrWf ir) {pl
 
 /-- **The x86-64 backend with layout hints**, which may come from anywhere: `order` is any function of the program. -/
 @[instance_reducible] def targetIn (order : PackedIrProg → Array UInt32) : VerifiedTarget Site HostedState packedSemantics where
-  Host := Host
+  Host := fun s art ver cfg sys => Host s art ver cfg sys X64HostOracle.TableOk
   hostMachine := fun h => h.machine
   codeLoaded := codeLoaded
   codeFits := codeFits
   compile := fun _ ir => compileIn (order ir) ir
-  compile_sim := fun s _ _ _ host hir hp hsys hf => (safeImage _ hir hp hf).sim s host hsys
+  compile_sim := fun s _ _ _ host hir hp hsys hf => (safeImage (policy := X64HostOracle.TableOk) _ hir hp hf).sim s host hsys
   adequacy := {
     archWf := SiteWf
     archWf_inhabited := ⟨_, siteWf_inhabited X64Target.arch⟩
@@ -52,11 +54,11 @@ def safeImage (order : Array UInt32) {ir : PackedIrProg} (h : TargetIrWf ir) {pl
     readRetR0 := fun s m => readRetR0 s.abi m.1.1
     codeFits_of_small := fun s art _ h => codeFits_of_small s art h
     abi_entry_nonvacuous := fun s ir plan _ _ hs hir hp hsys _ hu hm hr hS hsz =>
-      (safeImage _ hir hp (codeFits_of_small s _ hsz)).nonvacuous s hs hsys hu hm hr hS hsz
+      (safeImage (policy := X64HostOracle.TableOk) _ hir hp (codeFits_of_small s _ hsz)).nonvacuous s hs hsys hu hm hr hS hsz
     abi_entry_loads_code := fun _ _ _ e => e.loaded
-    sim_accepts_abi_entry := fun s _ _ _ host hir hp hsys hf _ _ he e => (safeImage _ hir hp hf).accepts s host hsys he e
-    entry_loads_code := fun s _ _ _ host hir hp hsys hf _ _ h => (safeImage _ hir hp hf).loads s host hsys h
-    sim_observes_halt := fun s _ _ _ host hir hp hsys hf _ _ _ h => (safeImage _ hir hp hf).observes s host hsys h }
+    sim_accepts_abi_entry := fun s _ _ _ host hir hp hsys hf _ _ he e => (safeImage (policy := X64HostOracle.TableOk) _ hir hp hf).accepts s host hsys he e
+    entry_loads_code := fun s _ _ _ host hir hp hsys hf _ _ h => (safeImage (policy := X64HostOracle.TableOk) _ hir hp hf).loads s host hsys h
+    sim_observes_halt := fun s _ _ _ host hir hp hsys hf _ _ _ h => (safeImage (policy := X64HostOracle.TableOk) _ hir hp hf).observes s host hsys h }
 
 /-- **The x86-64 backend.** -/
 @[instance_reducible] instance target : VerifiedTarget Site HostedState packedSemantics := targetIn fun _ => #[]

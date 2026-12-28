@@ -43,6 +43,7 @@ theorem mapped : GuestMapped .v3 env shut faultGuest initial (SkewTableOk cap) :
         obtain rfl : k = 0 := Nat.lt_one_iff.mp hk
         unfold EntryAt; decide +kernel
       ext_ok := m.ext_ok.skew
+      policy_ok := inferInstance
       ext_sync := by
         intro i j hi hj
         obtain rfl : i = 0 := Nat.lt_one_iff.mp hi
@@ -82,7 +83,7 @@ theorem opens_zero (g : HostSide) :
   have ok : X64HostOracle.GuestLoadOk faultGuest 0x500000000 8 :=
     ⟨by decide, by decide, .inr ⟨0, by decide, by decide, by decide⟩⟩
   obtain ⟨t, g', call⟩ := H.returns (g := g) (.inl (.inr ⟨_, _, _, _, _, entry⟩))
-  obtain ⟨hg, live, L', flat, map, hit⟩ := H.load_open call entry ok
+  obtain ⟨hg, live, L', flat, map, hit, _⟩ := H.load_open call entry ok
   subst g'
   refine ⟨t, L', .succ (ms₁ := (t, g)) (.inr ⟨hat, call⟩) (.zero _), live, ?_, flat, map, hit⟩
   rintro rfl

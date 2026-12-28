@@ -28,6 +28,7 @@ discharged by the layout theorems.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -477,7 +478,8 @@ structure Setting (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir
 
 /-- **Where a `callx` into the middle of a block leaves the host**: at the entry of the cold stepper, with the
     target's slot and its run in the window registers. -/
-structure Landed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
+structure Landed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   rel    : Boundary s st 0
   code   : CodeBuf.LoadedArm64 s base (image ir plan)
   lands  : Landing base (fidWord ir plan 27) (tableWord ir plan st.vm.pc).toBitVec st.vm.pc s
@@ -489,7 +491,8 @@ structure Landed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp 
 
 /-- **Where an `exit` leaves the host when the stepper made the call**: behind the `blr` of the shared call sequence, whose two loads
     fetch the caller's link and the slot to go on from. `kept` says what the invariant is once they have run. -/
-structure Resumed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
+structure Resumed (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   rel    : Boundary s st 0
   code   : CodeBuf.LoadedArm64 s base (image ir plan)
   at'    : r .PC s = stepAt ir plan base
@@ -621,7 +624,8 @@ theorem Setting.halts (X : Setting ir plan H base fb) {vm : VmState} {n q : Nat}
 
 /-- The slot at `u`, with a live host in front of it. -/
 structure At (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (si : Nat) (u : SlotSt)
-    (st : PackedIrState) (s : ArmState) (n : Nat) : Prop where
+    (st : PackedIrState) (s : ArmState) (n : Nat)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   blk  : InBlock ir plan isl i t si u
   inS  : u.pc < stopAt ir plan i si
   one  : pairAt ir plan i si u = none
@@ -1022,17 +1026,26 @@ theorem At.ldx (X : Setting ir plan H base fb) (A : At ir plan env base sp ra fb
   have htop := I.site.top
   have help := X.cov.fits.loadHelper (base := base) (by rw [(vers X).2]; exact X.cov.wf.noGaps) A.live.at'.1
   rw [(vers X).1] at help
-  have h := ldx_slot_linked (sys := sys) (n := n) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 (slotMc ir plan i u).1) X.cov.reloc
+  have h := ldx_slot_linked_oracle (sys := sys) (n := n) (emv := slotEnv ir plan isl.islandId i (slotTraps ir plan plan.blocks[i]!.blockMaxCu.toNat u).1 (slotMc ir plan i u).1) X.cov.reloc
     H g (by rw [A.pc]; exact hop) hok.1 hok.2 X.cov.wf.noGaps A.live.size (A.funded (by omega)) (A.num X) A.live.cold rel A.blk.wf H'.size ext A.live.at' help
     hM X.wf A.live.ctx (congrArg BitVec.toNat A.live.fp) I.spAligned (by omega) hst.2 htop
-  rcases h with ⟨st', t', k, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ | ⟨hs, k, t', hk, hpc, kept, -, L', -, hM'⟩
+  rcases h with ⟨x, t', k, h1, h6, h7, h8, h9⟩ | ⟨hs, k, t', hk, hpc, kept, -, L', -, hM'⟩
   · have hf1 := A.fund
     rw [hc.1] at hf1
     have h8' : AtWord base (image ir plan) (word (after ir plan isl i si u)) t' := by rw [H'.next, hop, ← A.pc]; exact h8
-    refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) (stepN_oracle H g h6) (lay_of_eq h9.2.1) (by rw [h2, A.pc, hc.2.1]) (by rw [h3]; exact cu_pred_toInt (by omega)) ?_
-      fun gs hs hW hb => hW.loaded hok.1 X.wf h9 A.live.ctx ⟨by omega, by omega⟩ fun g hg => A.spares X hs (.inl ⟨h1, rfl⟩) (hb g hg)
+    obtain ⟨L', flat', -, hM'⟩ := h9.mapped
+    have hreg : ∀ rn ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)), r (.GPR rn) t' = r (.GPR rn) s := by
+      intro rn hrn
+      have key : ∀ d : Fin 10, ∀ y ∈ ([0#5, 29#5, 30#5, 31#5, xCallDepth, xFrameTop] : List (BitVec 5)),
+          y ≠ gprOf (UInt8.ofNat d.val) ∧ y ≠ xTmp1 ∧ y ≠ xTmp2 ∧ y ≠ xTmp3 ∧ y ≠ 18#5 := by decide
+      obtain ⟨n1, n2, n3, n4, n5⟩ := key ⟨dst.toNat, hok.1⟩ rn hrn
+      exact h9.kept rn (by simpa [UInt8.ofNat_toNat] using n1) n2 n3 n4 n5
+    have h10 : (wrote st dst x (st.vm.pc + 1)).vm.getReg 10 = st.vm.getReg 10 :=
+      vmState_getReg_setReg_ne _ dst 10 x (fun h => by rw [← h] at hok; exact absurd hok.1 (by decide))
+    refine .on (c := 1) (by rw [A.pc]; exact Nat.le_of_eq hc.1.symm) (.inl ⟨h1, rfl⟩) h6 (lay_of_eq rfl) (by rw [A.pc, hc.2.1]; rfl) (cu_pred_toInt (by omega)) ?_
+      fun gs hs hW hb => hW.afterRead hok.1 hM h9 rfl fun g hg => A.spares X hs (.inl ⟨h1, rfl⟩) (hb g hg)
     rw [A.pc, hc.1]
-    exact A.live.loaded hok.1 h9 h7 h8' h4 h5
+    exact A.live.afterOracle I F X.room hp flat' rfl rfl h10 hreg h9.above hM' h7 h8' (by simp [wrote, PackedIrState.setReg, VmState.setReg]) rfl
   · have hl := A.live
     rw [hc.1] at hl
     have hf : slotFaults (baseEnv ir plan).isInvalidCallImm false (ir.getSlot u.pc) = [(.avLoad, .accessViolation, faultKindLoadAv, w.bytes.toUInt32)] := by rw [hop]; rfl

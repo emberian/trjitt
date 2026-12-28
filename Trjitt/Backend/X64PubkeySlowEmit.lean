@@ -13,6 +13,7 @@ state and the PC and refund associated with each load.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64OpSimWinMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

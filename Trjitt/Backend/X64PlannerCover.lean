@@ -9,6 +9,7 @@ Call targets, and the slices as a partition of their block, for every plan `buil
 -/
 
 namespace Trjitt.Backend.X64PlannerCover
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.PlannedIr (toUInt32_small tableWf)
 open Trjitt.Sbpf Trjitt.Ir

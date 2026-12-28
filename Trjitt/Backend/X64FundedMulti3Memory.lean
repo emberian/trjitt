@@ -8,6 +8,7 @@ import Trjitt.Ir.ByteFrame
 
 set_option autoImplicit false
 namespace Trjitt.Backend.X64FundedMulti3.Native
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Decompile Trjitt.Decompile.Summary
 open Trjitt.Emit.MemAndCallSim Trjitt.Backend.FrameGuest

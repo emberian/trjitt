@@ -22,6 +22,7 @@ Bridges `memCall_exec` (`X64MemCallExec`) into the `Live` / `HaltRel` / `GPath` 
 -/
 
 namespace Trjitt.Backend.X64MemCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -674,7 +675,7 @@ private theorem answered_live {kS kR q nD : Nat} {s0 sC s' : State} {HL : HostLa
   replace hvm : 11 ≤ vm'.regs.size ∧ vm'.frames = st.vm.frames ∧ vm'.getReg 10 = st.vm.getReg 10 := by rw [e]; exact hvm
   replace hlay : ExtMemLayoutEq st.vm.mem vm'.mem := by rw [e]; exact hlay
   clear e
-  obtain ⟨⟨_, hsz_s, hwr_s, _, hsz_i, hwr_i, _, hsz_h, hwr_h, _, hsz_r, hwr_r⟩, _⟩ := hlay
+  obtain ⟨⟨_, hsz_s, hwr_s, _, hsz_i, hwr_i, _, hsz_h, hwr_h, _, hsz_r, hwr_r⟩, hszExt, hExtAt⟩ := hlay
   have hsz : ∀ rid, (getRegion vm'.mem rid).data.size = (getRegion st.vm.mem rid).data.size :=
     fun rid => by cases rid <;> simp [getRegion, hsz_s, hsz_i, hsz_h, hsz_r]
   obtain ⟨hHL, hB⟩ := between_of_memInv hwf hI0 hb0 ha0
@@ -744,12 +745,14 @@ private theorem answered_live {kS kR q nD : Nat} {s0 sC s' : State} {HL : HostLa
         rw [show s0.cpu.gpr.get rbp = _ from ht, stackOff_eq, hHL.2.1]
         exact congrArg (· - BitVec.ofNat 64 bias) (BitVec.add_comm _ _)) hsp' hB.df htab'
   rw [movedAbi_self hHL] at hB'
-  have one : OneTable HL st.vm.mem HL vm'.mem :=
-    ⟨hI0.mapped.ext_ok, hm'.ext_ok, regions_of_mapped hI0.mapped, regions_of_mapped hm',
-      rfl, fun _ _ => rfl, fun rid _ => hsz rid⟩
   exact ⟨hB'.rel.1, ⟨hB'.rip, hB'.loaded⟩, HL, by
     have hI' := memInv_of_between hwf hroom himg hB' hHL hm'
-      (hI0.serv.frame hwr.pkru hwr.frame.check hsz one.size fun i hi => (one.same hi).2.1) htr'
+      (hI0.serv.frame hwr.pkru hwr.frame.check hsz hszExt.symm fun i hi => by
+        have hi' : i < st.vm.mem.extRegions.size := hi
+        have hi'' : i < vm'.mem.extRegions.size := hszExt ▸ hi'
+        have h := (hExtAt i hi' hi'').2.1
+        rw [getElem!_pos _ i hi'', getElem!_pos _ i hi']
+        exact h.symm) htr'
     have hsite : a.site vm' bias ret thunk = a.site vmE bias ret thunk := by
       have hs1 : a.site vm' bias ret thunk = a.site st.vm bias ret thunk := by
         unfold X64Abi.site X64Abi.arena

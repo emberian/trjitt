@@ -13,6 +13,7 @@ bytes in it are the guest memory `setSlice` gives (`mapped_setSlice`).
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Emit.MemAndCallSim
@@ -65,6 +66,7 @@ theorem read_slice (hm : GuestMapped ver env L m s) (hg : cfg.enableStackFrameGa
   unfold resolveReadSlice
   rw [h0, slice_flat hg]
   simp only [Bool.false_eq_true, ↓reduceIte]
+  haveI := hm.policy_ok
   obtain ⟨o, hv, hne, lo, hi, -, he⟩ := w.region hm.ext_ok
   cases o with
   | table => exact absurd rfl hne
@@ -112,6 +114,7 @@ theorem write_slice (hm : GuestMapped ver env L m s) (hg : cfg.enableStackFrameG
   have hp : 0 < len.toNat := by omega
   unfold locateWrite
   rw [slice_flat hg]
+  haveI := hm.policy_ok
   obtain ⟨o, hv, hne, lo, hi, hwr, he⟩ := w.region hm.ext_ok
   cases o with
   | table => exact absurd rfl hne

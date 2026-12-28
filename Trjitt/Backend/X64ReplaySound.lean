@@ -9,6 +9,7 @@ a fused slot included, is one the stepper goes over as the guest does.
 -/
 
 namespace Trjitt.Backend.X64ColdMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.ColdOp Trjitt.Backend.Reach

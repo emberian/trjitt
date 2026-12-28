@@ -8,6 +8,7 @@ it has done what the handler does: the handler continues, and the host holds its
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.FrameSpec Trjitt.Emit.MemAndCallSim Trjitt.Tactics.ZellicX86Sim
@@ -93,10 +94,12 @@ theorem dispatch_run (P : Placed prof ver env img J res s0) (hc : env.code.canon
   · simp only [ccVal, c4, decide_false, Bool.not_false, ↓reduceIte] at h4 ⊢; exact ExecReach.refl h4
 
 /-- The routine did the handler's work. -/
-def Served (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (c : SyscallCfg) (hash : UInt32) (vm : VmState) (s0 : State) (hp : Nat) (s' : State) : Prop :=
+def Served (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (c : SyscallCfg) (hash : UInt32) (vm : VmState) (s0 : State) (hp : Nat) (s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   hash ∈ memHashes ∧ ∃ m' sC D n va, solanaBuiltinSyscallHandler c hash vm = .cont (answer vm m') ∧ GuestMapped ver prof.feat env HL m' s' ∧
     EnvOk prof.feat env sC ∧ GuestMapped ver prof.feat env HL vm.mem sC ∧ Trjitt.Backend.X64OpSimMem.WinPtr HL vm.mem va n true D ∧
-    Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s'
+    Answered env s0 hp sC D n (fun i => s'.proc.mm.mem.readByte (D.add i)) s' ∧
+    m'.extRegions.size = vm.mem.extRegions.size ∧
+    ∀ i, i < vm.mem.extRegions.size → (m'.extRegions[i]!).data.size = (vm.mem.extRegions[i]!).data.size
 
 theorem mem_run {arch : X64Arch} {sys : SyscallHandler}
     {H : HostCallContract ver arch.profile env sys} {tl : Nat}
@@ -131,8 +134,8 @@ theorem mem_run {arch : X64Arch} {sys : SyscallHandler}
     rintro s' ⟨HL', s0', hReb, h⟩
     refine ⟨HL', s0', hReb, h.imp id fun h => ?_⟩
     have h15' : s0'.cpu.gpr.get r15 = vm.cu.toBitVec := by rw [hReb.cpu]; exact h15
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := copied_sys hc hg (.inl rfl) hcu h15' rfl h
-    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, ⟨va, q6⟩, q7, q8⟩ := copied_sys hc hg (.inl rfl) hcu h15' rfl h
+    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4, q7, q8⟩
   simp only [c1, ↓reduceIte] at is
   by_cases c2 : hash = SYS_SOL_MEMCMP
   · subst c2
@@ -141,16 +144,16 @@ theorem mem_run {arch : X64Arch} {sys : SyscallHandler}
     rintro s' ⟨HL', s0', hReb, h⟩
     refine ⟨HL', s0', hReb, h.imp id fun h => ?_⟩
     have h15' : s0'.cpu.gpr.get r15 = vm.cu.toBitVec := by rw [hReb.cpu]; exact h15
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := differed_sys hc hg hcu h15' rfl h
-    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, ⟨va, q6⟩, q7, q8⟩ := differed_sys hc hg hcu h15' rfl h
+    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4, q7, q8⟩
   simp only [c2, ↓reduceIte] at is
   by_cases c3 : hash = SYS_SOL_MEMSET
   · subst c3
     simp only [↓reduceIte] at is
     refine (lift (set_whole P hE h1 h2 h3' hn ⟨vec, cf, zf, is⟩)).mono fun s' h =>
       ⟨HL, s0, R0, h.imp id fun h => ?_⟩
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := set_sys hc hg hcu h15 rfl h
-    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, ⟨va, q6⟩, q7, q8⟩ := set_sys hc hg hcu h15 rfl h
+    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4, q7, q8⟩
   simp only [c3, ↓reduceIte] at is
   by_cases c4 : hash = SYS_SOL_MEMMOVE
   · subst c4
@@ -159,8 +162,8 @@ theorem mem_run {arch : X64Arch} {sys : SyscallHandler}
     rintro s' ⟨HL', s0', hReb, h⟩
     refine ⟨HL', s0', hReb, h.imp id fun h => ?_⟩
     have h15' : s0'.cpu.gpr.get r15 = vm.cu.toBitVec := by rw [hReb.cpu]; exact h15
-    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, va, q6⟩ := copied_sys hc hg (.inr rfl) hcu h15' rfl h
-    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4⟩
+    obtain ⟨m', q1, q2, sC, D, q3, q4, q5, ⟨va, q6⟩, q7, q8⟩ := copied_sys hc hg (.inr rfl) hcu h15' rfl h
+    exact ⟨by decide, m', sC, D, _, va, q1, q2, q3, q5, q6, q4, q7, q8⟩
   · simp only [c4, ↓reduceIte] at is
     rw [addr_add_add] at is
     exact X64Arch.OReach.refl ⟨HL, s0, R0,

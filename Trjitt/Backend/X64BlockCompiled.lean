@@ -12,6 +12,7 @@ of a block. `X64BlockEntry` runs it.
 -/
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -81,7 +82,7 @@ theorem run_of_covered {G : Frag} {ir : PackedIrProg} {env : SliceEnv} (hnum : e
 
 /-- The host's side of a `Cursor`: it stands at `off` with the meter `n` units short of the guest's, whatever the guest has left. -/
 structure HostAt (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
-    (fast : Bool) (F : Nat) (img : ByteArray) (off : Nat) (n : Int) (st : PackedIrState) (s : State) : Prop where
+    (fast : Bool) (F : Nat) (img : ByteArray) (off : Nat) (n : Int) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   rel : X64Boundary s st n
   at_ : X64At feat env.code.base img off s
   inv : RunInv ver cfg feat env L top fast F st s

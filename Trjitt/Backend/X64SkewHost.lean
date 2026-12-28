@@ -23,6 +23,11 @@ instance (cap : Capacity) : ReadableTable (ReadMap cap) where
   mono h := h.skew.logical.mono
   covers h := h.skew.covers
 
+instance (cap : Capacity) : TablePolicy (ReadMap cap) where
+  opened h := h.skew.logical.opened
+  store h R _ _ h1 h8 ok closed := h.skew.store_candidate R h1 h8 ok closed
+  congr h s := ⟨h.skew.congr s, h.direct⟩
+
 theorem ReadMap.openRow (h : ReadMap C L m) (c : Nat) : ReadMap C (L.openRow C c) m := by
   refine ⟨h.skew.openRow c, fun k hk f => ?_⟩
   have d := h.direct k hk f
@@ -180,7 +185,7 @@ theorem served_result {v : UInt64} {n c : Nat} {cu : BitVec 64}
   have exit := (done_exitCode he.env_ok hq).trans he.exit0
   refine ⟨⟨(done_field64 he.env_ok hq 0x58 (by decide)).trans he.cu,
     fun i hi => done_field64 he.env_ok hq (8*i) (by omega), L.openRow C c, rfl,
-    finished he.env_ok hq.same hm, ?_, fun _ => ⟨o.hit m, done_fields he.env_ok hq.same⟩,
+    finished he.env_ok hq.same hm, ?_, fun _ => ⟨o.hit m, L.openRow_wider C c, done_fields he.env_ok hq.same⟩,
     fun ne => (ne exit).elim⟩, done_sysv he.env_ok he.abi hq, exit⟩
   intro sv
   have u : (L.openRow C c).Servable feat env m s := by

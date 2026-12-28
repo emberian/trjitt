@@ -11,6 +11,7 @@ state of a fixed-frame program, and `frameSafe_of_pos` turns it into the hypothe
 -/
 
 namespace Trjitt.Backend.X64ColdOoc
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 (Addr)
 open Trjitt.Sbpf Trjitt.Ir

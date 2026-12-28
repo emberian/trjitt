@@ -9,6 +9,7 @@ slot, `guarded_ok` for a slice behind window checks, `pubkey_ok` for a compariso
 -/
 
 namespace Trjitt.Backend.X64PlannedCover
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.PlanFlow Trjitt.Backend.MachPlanSliceProofs Trjitt.Backend.Reach

@@ -9,6 +9,7 @@ register, `r10` included, as a source.
 -/
 
 namespace Trjitt.Backend.X64MacroTotal
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.MachPlanSliceProofs

@@ -15,6 +15,7 @@ name the same 8 bytes.
 -/
 
 namespace Trjitt.Backend.X64OpSimWinMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -315,7 +316,7 @@ end Guest
 /-- The effect of `winLoadPair64` and `pubkeyEqBranch`: the invariant again, every general register
     outside `rs` and every vector register but `xmm0..xmm4`. -/
 def WinEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
-    (HL : HostLayout) (L : X64Site) (top : Nat) (rs : List X64Reg) : Effect := fun _ s st' t =>
+    (HL : HostLayout) (L : X64Site) (top : Nat) (rs : List X64Reg) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun _ s st' t =>
   MemInv ver cfg feat env HL L top st' t ∧ X64StoreFault.Keep rs s.cpu.gpr t.cpu.gpr ∧
     VecKeep s.cpu.vec t.cpu.vec
 
@@ -514,7 +515,7 @@ theorem store_half (sys : SyscallHandler) {ws r : UInt8} {k : Nat} {n : Int} {di
       StepN a.machine j ms mt ∧ X64Boundary mt.1 (storedTo st m') n ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
         (x64RemapOff cb offs (storeAtBuf b ws r disp).bytes.size) mt.1 ∧
-      MemEff ver cfg a.profile.feat env HL L top [rax] st ms.1 (storedTo st m') mt.1 ∧
+      MemEff ver cfg a.profile.feat env HL L top [rax] policy st ms.1 (storedTo st m') mt.1 ∧
       PackedIrStateValid (storedTo st m') ∧ WinHere HL (storedTo st m') mt.1 ws wf true := by
   obtain ⟨m', sp, o, hs, hwin, he, S⟩ := win_store hW hV hI.mapped hI.env_ok hg hwr hk hoff
     (st.vm.getReg r)

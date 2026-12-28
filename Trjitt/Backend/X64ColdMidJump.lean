@@ -9,6 +9,7 @@ import Trjitt.Backend.X64ColdMidEntry
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -37,7 +38,7 @@ variable {arch : X64Arch} {ver : Version} {a : X64Abi} {sys : SyscallHandler}
 
 /-- **In a mid-block run**: at image offset `k` of the stepper, with the guest in `st`. -/
 def InMid (prof : Profile) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (vmE : VmState) (bias : Nat)
-    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (s : State) : Prop :=
+    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ (E : State) (HL HL' : HostLayout) (q : Nat) (st0 : PackedIrState) (rd : BitVec 64),
     Start prof ver cfg a img vmE bias ret thunk HL q st0 E ∧ 11 ≤ st0.vm.regs.size ∧ Kept st0 st ∧ HL'.flatPtr = HL.flatPtr ∧
       Cold ver cfg prof a img (q + 16) (frameG a q 1#64 (wordAt a E q)) E HL' st.vm.mem (regOf st.vm) st.vm.pc 1#64 0#64
@@ -45,7 +46,7 @@ def InMid (prof : Profile) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img
 
 /-- At the word label with the word at image offset `w`. -/
 def AtWord (prof : Profile) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (vmE : VmState) (bias : Nat)
-    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (k w : Nat) (st : PackedIrState) (s : State) : Prop :=
+    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (k w : Nat) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   InMid prof ver cfg a img vmE bias ret thunk k st s ∧ s.cpu.gpr.rdx = a.codeBase.add w
 
 /-- The masked entry, scaled: the byte offset of its word in the pool. -/
@@ -63,8 +64,8 @@ theorem jump_word (I : ColdImage arch H cfg img off n core pool tl ts epi mid di
     (hN : mc.numSlots < 2 ^ 31) (hlt : st.vm.pc < mc.numSlots) (ht : off mc.pcTableTgt < img.size) {e : BitVec 32}
     (he : PcEntry img (off mc.pcTableTgt) st.vm.pc e) (hs : e.msb = false)
     (h : InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st s) :
-    ExecReach arch.profile s (AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26))
-      (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) st) := by
+    ExecReach arch.profile s (fun s' => AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26))
+      (off pool + 8 * (e &&& 0x3FFFFFFF#32).toNat) st s') := by
   obtain ⟨E, HL, HL', q, st0, rd, S, hsz, hk, hflat, h⟩ := h
   obtain ⟨kD, C⟩ := I.at_
   have P := S.place

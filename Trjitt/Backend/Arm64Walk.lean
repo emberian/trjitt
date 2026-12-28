@@ -11,6 +11,7 @@ read that term.
 -/
 
 namespace Trjitt.Backend.Arm64Walk
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

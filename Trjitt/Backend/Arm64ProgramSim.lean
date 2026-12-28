@@ -32,6 +32,7 @@ guest cannot pay, at the label until the guest halts (`Rel`).
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -57,7 +58,8 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 abbrev blockWord (ir : PackedIrProg) (plan : MachPlan) (i : Nat) : Nat := wordOf (fin ir plan).2 i.toUInt32
 
 /-- **At the label of block `i`** with no debit outstanding. -/
-structure AtBlock (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState) : Prop where
+structure AtBlock (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   lt   : i < plan.blocks.size
   pc   : st.vm.pc = plan.blocks[i]!.startPc.toNat
   live : Live ir plan env base sp ra fb st 0 (blockWord ir plan i) s
@@ -79,12 +81,14 @@ structure Guest (ir : PackedIrProg) (sys : SyscallHandler) (st : PackedIrState) 
 abbrev Seen (O : ExitCode → VmState → ArmState → Prop) : ExitCode → VmState → ArmState × HostSide → Prop := fun code vm m => O code vm m.1
 
 /-- **Where a cold path hands on a guest that can still pay**: behind block `i`, or in front of its last slot. -/
-def Onward (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState) : Prop :=
+def Onward (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (i : Nat) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (st.vm.pc = plan.blocks[i]!.endPc.toNat ∧ Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan plan.blocks[i]!.endPc.toNat)) s) ∨
     ∃ isl t si u, Front ir plan env base sp ra fb isl i t si u st s
 
 /-- **At a slot control goes to**, with no debit outstanding: a block starts there, or the program ends. -/
-structure Arrived (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
+structure Arrived (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   place : st.vm.pc = ir.numSlots ∨ st.vm.pc < ir.numSlots ∧ hotLeader ir st.vm.pc
   live  : Live ir plan env base sp ra fb st 0 (wordOf (fin ir plan).2 (pcToBlk ir plan st.vm.pc)) s
 
@@ -113,7 +117,8 @@ def Stands (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : Pa
     ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ O code vm t
 
 /-- **In front of slice `k`** of block `i`, before its checks. -/
-structure AtSlice (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat) (st : PackedIrState) (s : ArmState) : Prop where
+structure AtSlice (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (k : Nat) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   lt    : i < plan.blocks.size
   block : BlockAt ir plan isl i t
   pick  : (isl, t) = pickAt ir plan i
@@ -153,7 +158,7 @@ abbrev Cold (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.versi
 /-- **What the C caller is to see at the end** (`O`), from what it can read. `Observed` itself is an instance, and so is
     `Observed` with the guest's final memory (`Arm64ProgramMem`). An `ok` comes from an `exit` in the outermost
     activation, compiled or in the stepper, and there the host still holds the guest's memory. -/
-structure Ends (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) : Prop where
+structure Ends (O : ExitCode → VmState → ArmState × HostSide → Prop) (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   observed : ∀ {code vm m}, O code vm m → Observed env.ctx sp ra code vm m.1
   failed   : ∀ {code vm m}, code ≠ .ok → Observed env.ctx sp ra code vm m.1 → O code vm m
   exit     : ∀ {st : PackedIrState} {L : X64HostOracle.HostLayout} {s t : ArmState}, EnvWf env → HostMem ir.version env L st.vm.mem fb.toNat s → Arm64FaultPath.EndKept env.ctx s.mem t →

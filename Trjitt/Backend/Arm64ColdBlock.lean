@@ -12,6 +12,7 @@ only computes through the table of pure blocks, one the stepper has words for th
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -151,7 +152,7 @@ theorem chain_block (X : Setting ir plan H base fb) {i : Nat} (hi : i < plan.blo
     ⟨g0.wf (hsm x0) G.wf, g0.al G.al, G.steps, by have := G.room; have := g0.le; dsimp only; omega, fun hz => pg.dict hz (G.dict (Nat.lt_of_le_of_lt pg.words.1 hz))⟩
   have hqz : cs.buf.bytes.size = 4 * oocWord ir plan t := word_of_offset G.al o1 (Nat.le_trans g0.le x0.bytesPrefix.1) F.code
   have C0 := placed_plain (base := base) R F.ids (is := giveBackL plan.blocks[i]!.blockMaxCu.toNat) rfl G.wf hqz (by rw [← refund_code]; exact x0)
-  have go : OGo H m.2 s' (OocEnds ir plan env sys base sp ra fb plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat (lastAt plan i).toUInt32 m.2 st) := by
+  have go : OGo H m.2 s' (fun u => OocEnds ir plan env sys base sp ra fb plan.blocks[i]!.startPc.toNat plan.blocks[i]!.endPc.toNat (lastAt plan i).toUInt32 m.2 st u) := by
     refine OGo.trans (refund_step L C0).lift fun u L0 => ?_
     refine ooc_chain X hbd.2 (X.cov.leads hi) _ (by omega) Ok0 In Gu hpc (X.cov.strides hi) (.refl _) (fun q a b => X.cov.keyIn hi a b) ?_
     have : oocWord ir plan t + len (giveBackL plan.blocks[i]!.blockMaxCu.toNat) = chainWord ⟨emitRefundToBuf cs.buf plan.blocks[i]!.blockMaxCu.toNat, pool, cs.step, cs.stepN⟩ := by

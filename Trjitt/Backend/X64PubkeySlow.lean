@@ -16,6 +16,7 @@ is the whole of the macro.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64OpSimWinMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -75,12 +76,23 @@ theorem pkAcc_zero (x y : Nat → UInt64) : (pkAcc x y 4 == 0) =
   simp only [pkAcc, or_beq_zero, xor_beq_zero, beq_self_eq_true, Bool.and_true]
   cases x 0 == y 0 <;> cases x 1 == y 1 <;> cases x 2 == y 2 <;> cases x 3 == y 3 <;> rfl
 
-/-- The effect of the replay: the invariant, every general register but the scratch registers and the
-    meter, and the low half of every vector register but `xmm5` and `xmm6`. -/
+/-- The effect of the replay: the invariant under a widened layout, every general register but the
+    scratch registers and the meter, and the low half of every vector register but `xmm5` and `xmm6`. -/
 def ReplayEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
-    (HL : HostLayout) (L : X64Site) (top : Nat) : Effect := fun _ s st' t =>
-  MemInv ver cfg feat env HL L top st' t ∧ Keep [rax, rcx, rdx, x64Cu] s.cpu.gpr t.cpu.gpr ∧
+    (HL : HostLayout) (L : X64Site) (top : Nat) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun _ s st' t =>
+  (∃ HL', HL.Wider HL' ∧ MemInv ver cfg feat env HL' L top st' t) ∧ Keep [rax, rcx, rdx, x64Cu] s.cpu.gpr t.cpu.gpr ∧
     ∀ y, y ≠ 5 → y ≠ 6 → xmmLo t y = xmmLo s y
+
+/-- `SpanStep` on the oracle machine (the eight checked loads may call the lazy-read host). -/
+def OPubkeyStep (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler}
+    (H : HostCallContract ver a.profile env sys) (E : Effect) (img : ByteArray) (ir : PackedIrProg)
+    (st : PackedIrState) (ms : X64Arch.MachineState) (g : HostSide) (c : Nat) (n : Int) (next off' : Nat) : Prop :=
+  ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat),
+    ((stepPackedIr ir sys st = .cont st' ∧ c = 1) ∨
+      ∃ short, stepPackedIr ir sys st = .contSpan (c - 1) st' short ∧ 1 < c) ∧ st'.vm.pc = next ∧
+    st'.vm.cu = st.vm.cu - Int64.ofInt (c : Int) ∧ st'.vm.regs.size = st.vm.regs.size ∧
+    st'.coldMidBlock = false ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+    X64Boundary mt.1 st' n ∧ X64At a.profile.feat env.code.base img off' mt.1 ∧ E st ms.1 st' mt.1
 
 /-- The guest halts at slot `pc + i` of the macro at `addr`, and the host stands at the fault stub at
     image offset `F` with `refund` units of the block debit outstanding. -/
@@ -176,8 +188,8 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
       (x64RemapOff cb offs b.bytes.size) ms.1)
     (hT : LoadsAt a H ir.cfg (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs offs[tl.toNat]!.toNat)) :
-    (∃ tkn : Bool, SpanStep a (ReplayEff ver ir.cfg a.profile.feat env HL L top) env.code.base
-      (finalizeX64CodeBuf cb offs tid).1 ir sys st ms
+    (∃ tkn : Bool, OPubkeyStep a H (ReplayEff ver ir.cfg a.profile.feat env HL L top)
+      (finalizeX64CodeBuf cb offs tid).1 ir st ms g
       (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA)
       n
       (if tkn then pkTarget st.vm.pc span a1 else st.vm.pc + span.toNat)
@@ -230,7 +242,7 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
     (fun k hk => addr_offA st _ offA _ hk) (fun k hk => addr_offB st _ offB _ hk) T hI hrel hw wf hat hT
     4 (Nat.le_refl _) (by rw [hr4]; exact y0)
   rw [hr4] at hRnds
-  rcases hRnds with ⟨ok, m, m1, run1, hI1, hrel1, hat1, hk1, hx1, -, hzf⟩ |
+  rcases hRnds with ⟨ok, m, m1, HL1, run1, hwid1, hI1, hrel1, hat1, hk1, hx1, -, hzf⟩ |
     ⟨j, hj, old, hbad, k, mt, HL', run, hflat, hI2, hrel2, hat2, hfv⟩
   rotate_left
   · -- a fault
@@ -296,17 +308,18 @@ theorem sim_slowPubkey {H : HostCallContract ver a.profile env sys} {g : HostSid
       (if tkn then Ir.decodeMacroCu cuT else Ir.decodeMacroCu cuA) = c →
       (if tkn then pkTarget st.vm.pc span a1
         else st.vm.pc + (if false then 1 else span.toNat)) = next →
-      SpanStep a (ReplayEff ver ir.cfg a.profile.feat env HL L top) env.code.base
-        (finalizeX64CodeBuf cb offs tid).1 ir sys st ms c n next off' := by
+      OPubkeyStep a H (ReplayEff ver ir.cfg a.profile.feat env HL L top)
+        (finalizeX64CodeBuf cb offs tid).1 ir st ms g c n next off' := by
     intro k off' next back c G hrun hG hcuG hback hcost' hnext'
     rw [hcost', hnext'] at gstep
     obtain ⟨mt, run3, h2⟩ := a.of_execSteps hrun m1.2
     have hmem : mt.1.proc.mm.mem = m1.1.proc.mm.mem := by rw [h2.proc_eq]
     have hgp : ∀ r, r ≠ x64Cu → mt.1.cpu.gpr.get r = m1.1.cpu.gpr.get r := fun r hr => by
       rw [h2.gprs_eq]; exact hG r hr
-    refine ⟨_, mt, m + k, gstep, rfl, rfl, rfl, rfl, run1.trans run3,
+    refine ⟨_, mt, m + k, gstep, rfl, rfl, rfl, rfl,
+      run1.trans (X64Arch.stepN_oracle_of_machine a H g run3),
       ⟨⟨h2.tf_false, hrel1.1.2.1, fun i => ?_⟩, ?_⟩,
-      ⟨h2.rip_eq, loadedX64_of_same_mem_pkru hat1.2 hmem h2.pkru_eq⟩, ?_, ?_, ?_⟩
+      ⟨h2.rip_eq, loadedX64_of_same_mem_pkru hat1.2 hmem h2.pkru_eq⟩, ⟨HL1, hwid1, ?_⟩, ?_, ?_⟩
     · rw [hgp _ (hostReg_ne_x64Cu i)]
       exact hrel1.1.2.2 i
     · rw [h2.gprs_eq, hcuG, hrel1.2, show n + (mx : Int) = n + back + c by omega]

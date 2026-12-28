@@ -12,6 +12,7 @@ the guest cannot load.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64OpSimWinMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -81,8 +82,10 @@ theorem rounds_run {sys : SyscallHandler} {H : HostCallContract ver a.profile en
     ∀ k, k ≤ 4 → X64Ext (pkRounds b bA bB oA oB tl av k) cb →
       ((∀ i, i < 2 * k →
           st.vm.mem.loadWithCfg cfg .b8 (pkAddr X Y i) = some (pkWord st.vm.mem cfg X Y i)) ∧
-        ∃ (m : Nat) (mt : X64Arch.MachineState), StepN a.machine m ms mt ∧
-          MemInv ver cfg a.profile.feat env HL L top st mt.1 ∧ X64Boundary mt.1 st n ∧
+        ∃ (m : Nat) (mt : X64Arch.MachineState) (HL' : HostLayout),
+          StepN (a.oracleMachine H) m (ms, g) (mt, g) ∧
+          HL.Wider HL' ∧
+          MemInv ver cfg a.profile.feat env HL' L top st mt.1 ∧ X64Boundary mt.1 st n ∧
           X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1
             (x64RemapOff cb offs (pkRounds b bA bB oA oB tl av k).bytes.size) mt.1 ∧
           Keep [rax, rcx, rdx] ms.1.cpu.gpr mt.1.cpu.gpr ∧
@@ -99,7 +102,8 @@ theorem rounds_run {sys : SyscallHandler} {H : HostCallContract ver a.profile en
   | zero =>
     intro _ ext
     obtain ⟨m, mt, h1, h2, h3, h4, h5, h6, h7, h8⟩ := init_run hI hrel hw wf ext hat
-    exact .inl ⟨fun i hi => absurd hi (by omega), m, mt, h1, h2, h3, h4, h5, h8, h6, h7⟩
+    exact .inl ⟨fun i hi => absurd hi (by omega), m, mt, HL, X64Arch.stepN_oracle_of_machine a H g h1,
+      HostLayout.Wider.refl HL, h2, h3, h4, h5, h8, h6, h7⟩
   | succ k ih =>
     intro hk ext
     unfold pkRounds at ext ⊢
@@ -122,18 +126,17 @@ theorem rounds_run {sys : SyscallHandler} {H : HostCallContract ver a.profile en
     have y3 := x4.trans ext
     have y2 := x3.trans y3
     have y1 := x2.trans y2
-    rcases ih (by omega) (x1.trans y1) with ⟨old, m, m0, r0, i0, b0, a0, k0, o0, acc0, -⟩ | ⟨j, hj, F⟩
+    rcases ih (by omega) (x1.trans y1) with ⟨old, m, m0, HL0, r0, hw0, i0, b0, a0, k0, o0, acc0, -⟩ | ⟨j, hj, F⟩
     rotate_left
     · exact .inr ⟨j, by omega, F⟩
     -- the left word
     subst e1
     have h1 := word_load (H := H) (g := g) hA i0 b0 w0 wf y1 (T (2 * k) (by omega)) a0 hT
     rw [eA k (by omega)] at h1
-    rcases h1 with ⟨n1, m1, v, r1, i1, b1, v1, k1, hv, a1, p1, d1⟩ |
+    rcases h1 with ⟨n1, m1, HL1, v, r1, hw1, i1, b1, x5, k1, hv, a1, p1, d1⟩ |
       ⟨n1, m1, HL1, r1, hf1, i1, b1, hv, a1, f1⟩
     rotate_left
-    · exact .inr ⟨2 * k, by omega, old, hv, _, m1, HL1,
-        (X64Arch.stepN_oracle_of_machine a H g r0).trans r1, hf1, i1, b1, a1, f1⟩
+    · exact .inr ⟨2 * k, by omega, old, hv, _, m1, HL1, r0.trans r1, hf1.trans hw0.flatPtr, i1, b1, a1, f1⟩
     obtain ⟨hv', ev⟩ := pkWord_of hv
     subst e2
     obtain ⟨n2, m2, r2, i2, b2, a2, k2, u2, z2, o2⟩ := left_run i1 b1 w1 wf y2 a1 p1 d1
@@ -146,20 +149,20 @@ theorem rounds_run {sys : SyscallHandler} {H : HostCallContract ver a.profile en
       rcases Nat.lt_succ_iff_lt_or_eq.mp hi with h | h
       · exact old i h
       · rw [h]; exact hv'
-    rcases h3 with ⟨n3, m3, w, r3, i3, b3, v3, k3, hw', a3, p3, d3⟩ |
+    rcases h3 with ⟨n3, m3, HL3, w, r3, hw3, i3, b3, x7, k3, hw', a3, p3, d3⟩ |
       ⟨n3, m3, HL3, r3, hf3, i3, b3, hw', a3, f3⟩
     rotate_left
     · exact .inr ⟨2 * k + 1, by omega, old1, hw', _, m3, HL3,
-        (X64Arch.stepN_oracle_of_machine a H g ((r0.trans r1).trans r2)).trans r3, hf3, i3, b3, a3,
-        f3⟩
+        ((r0.trans r1).trans (X64Arch.stepN_oracle_of_machine a H g r2)).trans r3,
+        hf3.trans (hw0.trans hw1).flatPtr, i3, b3, a3, f3⟩
     obtain ⟨hw'', ew⟩ := pkWord_of hw'
-    have x5 : ∀ y, xmmLo m1.1 y = xmmLo m0.1 y := fun y => by unfold xmmLo; rw [v1]
-    have x7 : ∀ y, xmmLo m3.1 y = xmmLo m2.1 y := fun y => by unfold xmmLo; rw [v3]
     obtain ⟨n4, m4, r4, i4, b4, a4, k4, u4, z4, o4⟩ := right_run i3 b3 w3 wf ext a3 p3 d3
       ((x7 6).trans z2)
     rw [x7, u2, x5, acc0, ← ev, ← ew] at u4 z4
-    refine .inl ⟨fun i hi => ?_, _, m4, (((r0.trans r1).trans r2).trans r3).trans r4, i4, b4, a4, ?_, ?_,
-      u4, z4⟩
+    refine .inl ⟨fun i hi => ?_, _, m4, HL3,
+      (((r0.trans r1).trans (X64Arch.stepN_oracle_of_machine a H g r2)).trans r3).trans
+        (X64Arch.stepN_oracle_of_machine a H g r4),
+      (hw0.trans hw1).trans hw3, i4, b4, a4, ?_, ?_, u4, z4⟩
     · rcases Nat.lt_succ_iff_lt_or_eq.mp (show i < (2 * k + 1) + 1 by omega) with h | h
       · exact old1 i h
       · rw [h]; exact hw''

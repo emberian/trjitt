@@ -9,6 +9,7 @@ The driver allocates at most 14 ids for each slot of the program, and a constant
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64ColdStepper Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim Trjitt.Backend.MachPlanSliceProofs

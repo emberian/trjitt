@@ -8,6 +8,7 @@ the context and the native stack, and away from every other slice that is apart 
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -53,9 +54,10 @@ theorem lies_of_winPtr {va : Nat} {wr : Bool} {D : Addr} (h : WinPtr HL m va n w
     · show va = (getRegion m rid).vaddr.toNat + _; omega
   | ext i hi lo hb hwr hp =>
     subst hp
-    obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi lo hb
-    have hh := hm.ext_ok.home i hi
-    have hp := (hm.ext_ok.piece i hi).lo
+    haveI := hm.policy_ok
+    obtain ⟨how, hat, hfit⟩ := ReadableTable.owned hm.ext_ok hi lo hb
+    have hh := hm.policy_ok.home hm.ext_ok i hi
+    have hp := (hm.policy_ok.piece hm.ext_ok i hi).lo
     refine ⟨HL.home i, va - (regionOf m (HL.home i)).vaddr.toNat, ⟨hh.1, hh.2.1, hat, hfit, ?_, fun h => ?_⟩, ?_⟩
     · rw [hat]; exact subspan_perm (hm.owned_read _ how) hfit
     · exact subspan_perm (hm.ext_write i hi (hwr h)) hb

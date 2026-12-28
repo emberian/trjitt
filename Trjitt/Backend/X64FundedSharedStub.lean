@@ -11,6 +11,7 @@ the normal prologue, which owns that word. Success consumes it with RET.
 -/
 set_option autoImplicit false
 namespace Trjitt.Backend.X64FundedSharedStub
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec

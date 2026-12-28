@@ -9,6 +9,7 @@ stores off one register share an `ldp` or `stp`; `Front.pair` matches that word 
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -140,7 +141,8 @@ abbrev left (ir : PackedIrProg) (plan : MachPlan) (i pc : Nat) : Nat := blockCuS
 
 /-- **In front of a slot** of slice `si`, with the windows of the slice held. -/
 structure Front (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (isl : Arm64Island) (i : Nat) (t : HotSt) (si : Nat) (u : SlotSt)
-    (st : PackedIrState) (s : ArmState) : Prop where
+    (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   blk  : InBlock ir plan isl i t si u
   inS  : u.pc < stopAt ir plan i si
   live : Live ir plan env base sp ra fb st (left ir plan i u.pc) (word u) s
@@ -175,7 +177,8 @@ theorem Live.wrote {m j k next : Nat} {t' : ArmState} {d : Reg} {v : UInt64} (L 
 
 /-- **Two slots behind one word**: where the guest is after each, and the host behind both. -/
 structure PairRes (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (gs : List WindowGuardPlan) (K : Prop) (pc n j : Nat) (st : PackedIrState) (s : ArmState)
-    (st1 st2 : PackedIrState) (t : ArmState) : Prop where
+    (st1 st2 : PackedIrState) (t : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   took1 : stepPackedIr ir sys st = .cont st1
   took2 : stepPackedIr ir sys st1 = .cont st2
   run   : StepN arm64HostMachine 1 s t
@@ -273,7 +276,7 @@ theorem _root_.Trjitt.Backend.Arm64SlowMem.WritesTo.nowrap {ver : Version} {L : 
     rw [hh, add_toNat (by omega)]; omega
 
 /-- The guest's slot stores `x`, and the host has a place `A` for it. -/
-def Stores (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base fb : BitVec 64) (A : BitVec 64) (x : UInt64) (st : PackedIrState) (s : ArmState) : Prop :=
+def Stores (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base fb : BitVec 64) (A : BitVec 64) (x : UInt64) (st : PackedIrState) (s : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ arena o, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s ∧ FramesOk ir plan o st.vm.frames ∧
     ∃ HL : HostLayout, (∀ rid, HL.flatPtr rid = arena.regionPtr rid) ∧ HostMem ir.version env HL st.vm.mem fb.toNat s ∧
       ∃ addr m', WritesTo HL st.vm.mem addr .b8 A ∧ st.vm.mem.storeWithCfg ir.cfg .b8 addr x = some m' ∧ stepPackedIr ir sys st = .cont (X64OpSimMem.storedTo st m')

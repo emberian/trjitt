@@ -30,13 +30,13 @@ def ReadTrap {P : HostLayout → GuestMem → Prop} {ver : Version} {env : HostE
 
 structure AfterRead (ver : Version) (env : HostEnv) (P : HostLayout → GuestMem → Prop)
     (L : HostLayout) (m : GuestMem) (T : Nat) (dst : BitVec 5) (s t : ArmState) : Prop where
-  mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ HostMem ver env L' m T t P
+  mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ L.Wider L' ∧ HostMem ver env L' m T t P
   kept : ∀ rn, rn ≠ dst → rn ≠ xTmp1 → rn ≠ xTmp2 → rn ≠ xTmp3 → rn ≠ 18#5 →
     r (.GPR rn) t = r (.GPR rn) s
   above : ∀ a : BitVec 64, (r (.GPR 31#5) s).toNat ≤ a.toNat → a.toNat < env.stack.base.toNat + env.stack.len →
     (a.toNat < T ∨ T + 160 ≤ a.toNat) → t.mem a = s.mem a
 
-theorem ldx_slot_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P]
+theorem ldx_slot_oracle {P : HostLayout → GuestMem → Prop}
     {ir : PackedIrProg} {sys : SyscallHandler} {st : PackedIrState} {emv : EmitEnv}
     {env : HostEnv} {L : HostLayout} {w : MemWidth} {dst src : Reg} {off : Int16} {n J F T : Nat}
     (H : HostCallContract ir.version env sys P) (g : HostSide)
@@ -65,6 +65,7 @@ theorem ldx_slot_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.Re
       AtWord base (applyArm64Fixups cb offs) (i + measureOpWords emv st.vm.pc (.ldx w dst src off)) t ∧
       AfterRead ir.version env P L st.vm.mem T (gprOf dst) s t) ∨
       ReadTrap H L T base ir st s g w addr F := by
+  haveI := hm.mapped.policy_ok
   intro addr
   have hs31 : gprOf src ≠ 31#5 := sbpfGpr_ne_31 hs
   have hs13 : gprOf src ≠ xTmp1 := by
@@ -145,7 +146,7 @@ theorem ldx_slot_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.Re
     simp only [stepOpView, hl']
     rfl
   | some x =>
-    obtain ⟨k, t, hk, pc, hval, err, prog, kept, above, L', flat, host⟩ :=
+    obtain ⟨k, t, hk, pc, hval, err, prog, kept, above, L', flat, wide, host⟩ :=
       slowLoadLazy_served H base (i + A) J F T w (gprOf dst) hd31 g
       h1.here.at'.2 f1.err (CheckSPAlignment_of_r_sp_eq f1.sp hsp)
       (fetch_emitted_word wf1 z1 (hb2 ▸ x2) hl) (fetch_emitted_word wf2 z2 (hb3 ▸ x3) hl)
@@ -155,7 +156,7 @@ theorem ldx_slot_oracle {P : HostLayout → GuestMem → Prop} [X64HostOracle.Re
       ((congrArg BitVec.toNat (f1.gpr _ (by decide))).trans hT)
       (by rw [f1.sp]; exact hlo) (by rw [f1.sp]; exact hST) hhi addr v1' hv
     have after : AfterRead ir.version env P L st.vm.mem T (gprOf dst) s t :=
-      ⟨⟨L', flat, host⟩, fun rn nd n1 n2 n3 n4 =>
+      ⟨⟨L', flat, wide, host⟩, fun rn nd n1 n2 n3 n4 =>
         (kept rn nd n1 n2 n3 n4).trans (f1.gpr rn (regBit_disj_of_ne (a := xTmp1) (b := rn) (Ne.symm n1))),
         fun a h1 h2 h3 => (above a (by rw [f1.sp]; exact h1) h2 h3).trans (congrFun mem1 a)⟩
     have guest : stepPackedIr ir sys st = .cont (wrote st dst x (st.vm.pc + 1)) := by

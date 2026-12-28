@@ -7,13 +7,14 @@ import Trjitt.Backend.X64EmptyEntry
 -/
 
 namespace Trjitt.Backend.X64Safe
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.X64Emit Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim
 open Trjitt.Backend.X64AdequacyBundle Trjitt.Backend.X64Adequacy
 
 /-- **An adequate image of a program**: the fields of `TargetAdequacyBundle` that speak of a program, at `ir` and the image `art`. -/
-structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
+structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Type where
   sim : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys), TargetSyscallWf sys →
     PackedSegmentSimSpec host.machine packedSemantics ir sys
   units : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) (pc : Nat),
@@ -21,7 +22,7 @@ structure SafeImage (ir : PackedIrProg) (art : CompiledArtifact) : Type where
   nonvacuous : ∀ (s : Site) {sys : SyscallHandler} {vm : VmState}, SiteWf s → RegisterSyscalls sys → UnitsOk vm →
     vm.mem = canonicalStackGuestMem ir.version (ir.cfg.maxCallDepth * ir.cfg.stackFrameSize) →
     vm.getReg 10 = 0x200000000 + ir.cfg.stackFrameSize.toUInt64 → ir.cfg.maxCallDepth * ir.cfg.stackFrameSize ≤ 2 ^ 20 →
-    art.code.size < 2 ^ 20 → ∃ (host : Host s art ir.version ir.cfg sys) (m : HostedState), Entered host vm m
+    art.code.size < 2 ^ 20 → ∃ (host : Host s art ir.version ir.cfg sys X64HostOracle.TableOk) (m : HostedState), Entered host vm m
   accepts : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) {vm : VmState}
     {m : HostedState}, EntryState ir vm → Entered host vm m → (sim s host hsys).entryRel { vm := vm } m
   loads : ∀ (s : Site) {sys : SyscallHandler} (host : Host s art ir.version ir.cfg sys) (hsys : TargetSyscallWf sys)

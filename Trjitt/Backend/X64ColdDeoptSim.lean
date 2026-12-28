@@ -11,6 +11,7 @@ between slots, with what the block still owes, or has returned to the C caller.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -152,7 +153,8 @@ variable {arch : X64Arch} {ver : Version} {a : X64Abi} {sys : SyscallHandler}
 
 /-- What a cold run takes from the state between slots. The frame lies at `q + 16`. -/
 structure Start (prof : Profile) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (vmE : VmState) (bias : Nat)
-    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (HL : HostLayout) (q : Nat) (st : PackedIrState) (s : State) :
+    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (HL : HostLayout) (q : Nat) (st : PackedIrState) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) :
     Prop where
   inv   : MemInv ver cfg prof.feat (oracleEnv a) HL (a.site vmE bias ret thunk) (entryTop a) st s
   rsp   : s.cpu.gpr.rsp = a.stackBase.add (q + 16)

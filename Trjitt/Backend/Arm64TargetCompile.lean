@@ -15,6 +15,7 @@ If a branch does not reach, the compiler gives no image. So an image is adequate
 -/
 
 namespace Trjitt.Backend.Arm64TargetCompile
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation
@@ -42,7 +43,9 @@ theorem laid_wf (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (wf
 
 /-- **Every program is adequate**, once its branches reach. -/
 def laidAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan)
-    (fits : outputB ir plan = true) : AdequateFor ir plan :=
+    (fits : outputB ir plan = true)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) :
+    AdequateFor ir plan policy :=
   if he : (ir.getSlot ir.entryPc == .empty) = true then
     have F := output_fits fits
     emptyAdequate wf canon.toMachPlanWf he ⟨Nat.lt_trans F.1 (by decide), F.2.1⟩ F.2.2
@@ -72,7 +75,7 @@ theorem target_small (order : Array UInt32) (ir : PackedIrProg) (plan : MachPlan
 
 /-- **An adequate simulation of `ir` by the image `art`**: the fields of `TargetAdequacyBundle` that speak of a program, for a host of version `ver`
     and configuration `cfg`. -/
-structure AdequateImage (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (ir : PackedIrProg) : Type where
+structure AdequateImage (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (ir : PackedIrProg) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Type where
   sim : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys), TargetSyscallWf sys → PackedSegmentSimSpec host.machine packedSemantics ir sys
   units : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys) (pc : Nat), (sim s host hsys).endsUnit pc = true
   accepts : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s art ver cfg sys) (hsys : TargetSyscallWf sys) {vm : VmState}
@@ -103,10 +106,11 @@ def ofFor {ir : PackedIrProg} {plan : MachPlan} (A : AdequateFor ir plan) : Adeq
   ⟨fun s => A.sim s, fun s => A.units s, fun s => A.accepts s, fun s => A.loads s, fun s => A.holds s, fun s => A.side s⟩
 
 /-- **What the compiler makes of a program is adequate**, if it makes anything. -/
-def targetAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (hcode : (compileLaid ir plan).code.size ≠ 0) :
-    AdequateImage (compileLaid ir plan) ir.version ir.cfg ir :=
+def targetAdequate {ir : PackedIrProg} {plan : MachPlan} (wf : TargetIrWf ir) (canon : LaidPlanWf packedSemantics ir plan) (hcode : (compileLaid ir plan).code.size ≠ 0)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) :
+    AdequateImage (compileLaid ir plan) ir.version ir.cfg ir policy :=
   have h := compiled_reach hcode
-  compile_fast h ▸ ofFor (laidAdequate wf canon h)
+  compile_fast h ▸ ofFor (laidAdequate wf canon h policy)
 
 /-! ## 4. Both pipelines -/
 
@@ -127,15 +131,16 @@ theorem runPreset_header (o : Option OptPreset) (p : PackedIrProg) : SameHeader 
     block the optimizer makes, laid out in the order of any hint. No coverage check is left as a hypothesis. -/
 def pipeline_adequate (hcfg : TargetConfigWf cfg) (h : verifyProgramWithConfig ver text entry cfg = .ok prog) (hsz : text.size / 8 < 2 ^ 23)
     (o : Option OptPreset) (order : Array UInt32) {plan : MachPlan} (canon : LaidPlanWf packedSemantics (runPreset o (liftVerifiedProgramWithRaw prog text)) plan)
-    (hcode : (compileArm64Target order (runPreset o (liftVerifiedProgramWithRaw prog text)) plan).code.size ≠ 0) :
+    (hcode : (compileArm64Target order (runPreset o (liftVerifiedProgramWithRaw prog text)) plan).code.size ≠ 0)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) :
     AdequateImage (compileArm64Target order (runPreset o (liftVerifiedProgramWithRaw prog text)) plan) (runPreset o (liftVerifiedProgramWithRaw prog text)).version
-      (runPreset o (liftVerifiedProgramWithRaw prog text)).cfg (runPreset o (liftVerifiedProgramWithRaw prog text)) :=
+      (runPreset o (liftVerifiedProgramWithRaw prog text)).cfg (runPreset o (liftVerifiedProgramWithRaw prog text)) policy :=
   have wf0 := verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ h hsz
   have wf : TargetIrWf (runPreset o (liftVerifiedProgramWithRaw prog text)) := by
     rcases o with _ | o
     · exact wf0
     · exact optPreset_targetIrWf o _ wf0 (fresh_lifted prog text)
-  targetAdequate wf (laid_wf order wf canon) hcode
+  targetAdequate wf (laid_wf order wf canon) hcode policy
 
 end
 

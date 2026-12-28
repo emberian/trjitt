@@ -23,17 +23,19 @@ theorem laidIn (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (h :
 
 /-- **Every program has an adequate image**, whatever the layout hint, once its branches reach. -/
 def adequateIn (s : Arm64Site) (order : Array UInt32) {ir : PackedIrProg} {plan : MachPlan} (h : TargetIrWf ir) (hp : CanonicalPlanWf packedSemantics ir plan)
-    (hcode : codeFits s (compileArm64 ir (X64Safe.laid order ir plan))) : AdequateFor ir (X64Safe.laid order ir plan) :=
+    (hcode : codeFits s (compileArm64 ir (X64Safe.laid order ir plan)))
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) :
+    AdequateFor ir (X64Safe.laid order ir plan) policy :=
   laidAdequate h (laidIn order h hp) (hcode.2.elim (outputB_of_small h (laidIn order h hp)) fun k => k _ _ rfl)
 
 /-- **The ARM64 backend with layout hints**, which may come from anywhere: `order` is any function of the program. -/
 @[instance_reducible] def targetIn (order : PackedIrProg → Array UInt32) : VerifiedTarget Arm64Site ArmHostedState packedSemantics where
-  Host := Arm64Host
+  Host := fun s art ver cfg sys => Arm64Host s art ver cfg sys X64HostOracle.TableOk
   hostMachine := fun h => h.machine
   codeLoaded := codeLoaded
   codeFits := codeFits
   compile := fun _ ir plan => compileArm64 ir (X64Safe.laid (order ir) ir plan)
-  compile_sim := fun s _ _ _ host hir hp hsys hf => (adequateIn s _ hir hp hf).sim s host hsys
+  compile_sim := fun s _ _ _ host hir hp hsys hf => (adequateIn (policy := X64HostOracle.TableOk) s _ hir hp hf).sim s host hsys
   adequacy := {
     archWf := Arm64SiteWf
     archWf_inhabited := ⟨_, siteWf_inhabited 0⟩
@@ -47,10 +49,10 @@ def adequateIn (s : Arm64Site) (order : Array UInt32) {ir : PackedIrProg} {plan 
     abi_entry_nonvacuous := fun _ _ _ _ _ hs hir _ hsys _ _ hm hr hS hsz =>
       host_entered hs hsz hsys hm hr hir.noGaps hir.callDepth_pos hir.callDepth_lt hir.frameSize_lt hS
     abi_entry_loads_code := fun _ _ _ e => e.at'.1
-    sim_accepts_abi_entry := fun s _ _ _ host hir hp hsys hf _ _ he e => (adequateIn s _ hir hp hf).accepts s host hsys he e
-    entry_loads_code := fun s _ _ _ host hir hp hsys hf _ _ h => (adequateIn s _ hir hp hf).loads s host hsys h
+    sim_accepts_abi_entry := fun s _ _ _ host hir hp hsys hf _ _ he e => (adequateIn (policy := X64HostOracle.TableOk) s _ hir hp hf).accepts s host hsys he e
+    entry_loads_code := fun s _ _ _ host hir hp hsys hf _ _ h => (adequateIn (policy := X64HostOracle.TableOk) s _ hir hp hf).loads s host hsys h
     sim_observes_halt := fun s _ _ _ host hir hp hsys hf _ _ _ h =>
-      have ⟨h1, h2, h3, h4, h5, h6⟩ := observed_reads host.ctx ((adequateIn s _ hir hp hf).holds s host hsys h).1
+      have ⟨h1, h2, h3, h4, h5, h6⟩ := observed_reads host.ctx ((adequateIn (policy := X64HostOracle.TableOk) s _ hir hp hf).holds s host hsys h).1
       ⟨h1, h2, h3, h4, fun _ => h5, h6⟩ }
 
 /-- **The ARM64 backend.** -/

@@ -13,6 +13,7 @@ or the guest halts and the host stands at the slot's stub.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 open Trjitt.Backend.X64OpSimTrap (divOverflowId)
 
 open ZellicX86
@@ -155,7 +156,7 @@ theorem trap_host (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hop : Tra
       st'.vm.pc = st.vm.pc + 1 ∧ st'.coldMidBlock = false ∧ st'.vm.cu.toInt = st.vm.cu.toInt - 1 ∧ X64Boundary mt.1 st' (n + β) ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs
         (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (ir.getSlot st.vm.pc) paid cuB w0 w1 false none).cb.bytes.size) mt.1 ∧
-      MemInv ver ir.cfg a.profile.feat env HL L top st' mt.1 ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1) ∨
+      (∃ HL', HL.Wider HL' ∧ MemInv ver ir.cfg a.profile.feat env HL' L top st' mt.1) ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1) ∨
     RunHalt a H ir.cfg L top E cb offs tid ir β st ms g := by
   subst hver
   have wf := P.wf
@@ -167,11 +168,11 @@ theorem trap_host (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hop : Tra
     rw [toUInt32_toNat_of_lt (Nat.lt_of_lt_of_le h2 P.id32)]
     exact ⟨Nat.lt_of_lt_of_le h2 P.ids, P.bound i h1 h2⟩
   have done : ∀ {F : Effect} {off' : Nat}, OSlotStep a H F (finalizeX64CodeBuf cb offs tid).1 ir st ms g (n + β) (st.vm.pc + 1) off' →
-      (∀ st' t, F st ms.1 st' t → MemInv ir.version ir.cfg a.profile.feat env HL L top st' t ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 t) →
+      (∀ st' t, F st ms.1 st' t → (∃ HL', HL.Wider HL' ∧ MemInv ir.version ir.cfg a.profile.feat env HL' L top st' t) ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 t) →
       ∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Took ir sys 1 st st' ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
         st'.vm.pc = st.vm.pc + 1 ∧ st'.coldMidBlock = false ∧ st'.vm.cu.toInt = st.vm.cu.toInt - 1 ∧ X64Boundary mt.1 st' (n + β) ∧
         X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 off' mt.1 ∧
-        MemInv ir.version ir.cfg a.profile.feat env HL L top st' mt.1 ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1 := by
+        (∃ HL', HL.Wider HL' ∧ MemInv ir.version ir.cfg a.profile.feat env HL' L top st' mt.1) ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1 := by
     rintro F off' ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9⟩ hF
     obtain ⟨e1, e2⟩ := hF _ _ g9
     exact ⟨st', mt, k, .inl ⟨g1, rfl⟩, g6, g2, g5, by rw [g3]; exact cu_pred_toInt hc1, g7, g8, e1, e2⟩
@@ -192,7 +193,7 @@ theorem trap_host (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hop : Tra
       cases h <;> rename_i sg q _ _ <;> exact traps_of_div (by cases sg <;> cases q <;> rfl) hE
     rcases div_emitX64Op a env.code.base (sys := sys) h hcu hpc hcold hopv (fun src he => srcOk_of hM (hs src he)) hrel hw wf
       ext S hat with h | h | h
-    · exact .inl (done (.of_slotStep h) fun st' t e => ⟨memInv_quiet e.quiet hM, e.quiet.vec, e.2.1, e.2.2.1, e.2.2.2.1, e.2.2.2.2⟩)
+    · exact .inl (done (.of_slotStep h) fun st' t e => ⟨⟨HL, HostLayout.Wider.refl HL, memInv_quiet e.quiet hM⟩, fun i => xmmLo_of_vec e.quiet.vec i, e.2.1, e.2.2.1, e.2.2.2.1, e.2.2.2.2⟩)
     · exact .inr (halt_of_trap hM tr.1 hn30 (by decide) h hpc ⟨rfl, rfl, rfl⟩)
     · exact .inr (halt_of_trap hM tr.2 hn30 (by decide) h hpc ⟨rfl, rfl, rfl⟩)
   | load w d src off hs =>
@@ -208,7 +209,7 @@ theorem trap_host (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hop : Tra
     · refine .inl (done h fun st' t e => ?_)
       obtain ⟨⟨e1, e2, e3⟩, e4⟩ := e
       have h5 : t.cpu.gpr.get rdx = ms.1.cpu.gpr.get rdx := e2 _ ((by decide : ∀ d : Fin 10, rdx ∉ [rax, rcx, hostReg d]) d)
-      exact ⟨e1, e3, fun _ => h5, (fun h => nomatch h), fun _ h => by rw [h5, h]; unfold xmmLo; rw [e3], fun h _ => e4 h⟩
+      exact ⟨e1, e3, fun _ => h5, (fun h => nomatch h), fun _ h => by rw [h5, h, e3 5], fun h _ => e4 h⟩
     · exact .inr (halt_of_mem (hn ▸ tr) hn30 h hpc ⟨rfl, rfl, rfl⟩)
 
 /-- `trap_host` for a slot of an emission: `cu` units of the block debit are used in front of it. -/
@@ -222,7 +223,7 @@ theorem trap_step {T : FixedTargets} {S0 S1 s : EmitState} {cu : Nat} (X : Block
       st'.vm.pc = st.vm.pc + 1 ∧ st'.coldMidBlock = false ∧ st'.vm.cu.toInt = st.vm.cu.toInt - 1 ∧ X64Boundary mt.1 st' (paid - (cu + 1) + β) ∧
       X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs
         (slotOut ir plan paid w0 w1 st.vm.pc cu s).cb.bytes.size) mt.1 ∧
-      MemInv ver ir.cfg a.profile.feat env HL L top st' mt.1 ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1) ∨
+      (∃ HL', HL.Wider HL' ∧ MemInv ver ir.cfg a.profile.feat env HL' L top st' mt.1) ∧ WinRegs (ir.getSlot st.vm.pc) w0 w1 ms.1 mt.1) ∨
     RunHalt a H ir.cfg L top S1 cb offs tid ir β st ms g := by
   have hws : Walk B s (slotOut ir plan paid w0 w1 st.vm.pc cu s) := inferInstance
   have G := P.good_at h0 (hws.trans h1)

@@ -12,6 +12,7 @@ trace nor which guard sent execution to replay.
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -266,15 +267,15 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {E : Nat → VmState →
     (n := owed d + β - 16) (by show X64Boundary _ _ (owed d + β - 16 + ((16 : Nat) : Int)); rw [show owed d + β - 16 + ((16 : Nat) : Int) = owed d + β by omega]; exact hR) Gx.wf I.wf I.buf (by rw [← ecbS]; exact P.ext_at (wx.trans wy) wyE) av
     (P.target wx (wy.trans wyE) _) ⟨J.lt, J.valid, fun start hs => absurd rfl ((shortBackEdge_range _ _).mp hs).1, J.inImg⟩ lbl.lt
     (by rw [← hdcb]; exact lbl.offset) (by rw [eimg]; exact lbl.inside) (by rw [eimg, ecb, ← lab]; exact hAt) (by rw [hTx]; exact I.loads)
-  rcases R with ⟨tkn, st', mt, k, q1, q2, q3, -, q5, q6, q7, q8, q9⟩ | ⟨j, hj, hst, mt, k, HL', q1, -, q2, q3, -⟩
+  rcases R with ⟨tkn, st', mt, k, q1, q2, q3, -, q5, q6, q7, q8, ⟨HL', -, q9m⟩, -⟩ | ⟨j, hj, hst, mt, k, HL', q1, -, q2, q3, -⟩
   · have T : Took ir sys 16 st st' := by cases tkn <;> exact q1
     have G' : Guest ir plan fast sys vm0 vmE st' m.2 := G.step hcu0 hlt hcold (by rw [hop']; exact pubkey_local) T
-    have run := X64Arch.stepN_oracle_of_machine arch H m.2 q6
+    have run := q6
     have goes : ∀ {tgt : Nat}, tgt = pkTarget st.vm.pc 16 a1 ∨ tgt = st.vm.pc + 16 → st'.vm.pc = tgt → X64Boundary mt.1 st' (owed d + β - 16) →
         X64At arch.profile.feat (oracleEnv a).code.base (compileX64 ir plan).code (x64RemapOff (compileX64CodeBuf ir plan).1 (compileX64CodeBuf ir plan).2
           (compileX64CodeBuf ir plan).2[(resolveJumpTarget x.targets tgt).toNat]!.toNat) mt.1 → Out arch a ir plan fast E H i vm0 vmE β st m := fun ht hp h0 ha => by
       rw [hTx, jumpId_eq h rfl] at ha
-      exact pubkey_goes hd hq hop' hle ht hcold T run G' hp q5 ⟨by rw [← hc, show d.paid - (d.cuConsumedBefore.toNat : Int) - 16 + β = owed d + β - 16 by unfold owed; omega]; exact h0, ha, HL, q9.1⟩
+      exact pubkey_goes hd hq hop' hle ht hcold T run G' hp q5 ⟨by rw [← hc, show d.paid - (d.cuConsumedBefore.toNat : Int) - 16 + β = owed d + β - 16 by unfold owed; omega]; exact h0, ha, HL', q9m⟩
     rw [eimg] at q8
     cases tkn with
     | true => exact .inr (goes (.inl rfl) q2 q7 q8)
@@ -286,7 +287,7 @@ theorem pubkey_slow (X : Setting arch a ir plan fast H) {E : Nat → VmState →
         exact .inr (goes (.inr rfl) q2 q7 q8)
       | false =>
         rw [hne, ite_eq_right (by decide), ← hne, ← ecbS] at q8
-        have L1 : LiveIn arch a ir plan vmE (offAt ir plan y) st' (owed d + β - 16) mt.1 := ⟨q7, q8, HL, q9.1⟩
+        have L1 : LiveIn arch a ir plan vmE (offAt ir plan y) st' (owed d + β - 16) mt.1 := ⟨q7, q8, HL', q9m⟩
         obtain ⟨k', mu, r1, r2, r3⟩ := repair_run (H := H) (vmE := vmE) (ret := RetAt ir plan a.codeBase) (thunk := ThunkAt ir plan a.codeBase)
           (F := ir.cfg.stackFrameSize) h (((wx.trans wy).targets).trans P.targets) (P.cur (wx.trans wy) wyE) (P.cur ((wx.trans wy).trans wr) wj) hx' rej
           X.cov.wf.noGaps (fun hne => by

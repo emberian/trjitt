@@ -8,6 +8,7 @@ parked in a pair on the stack. `sys_back` picks them up behind the helper and go
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -51,7 +52,7 @@ theorem Held.park (h : Held ver env sp fb lr HL m R E s) (g : Ground env sp fb) 
 
 /-- **At the syscall helper**, out of a syscall word. -/
 structure AtHelper (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (mc : Arm64ColdMidConfig) (HL : HostLayout) (m : GuestMem)
-    (R : Nat → UInt64) (pc : Nat) (cu : BitVec 64) (hash : UInt32) (ks : Nat) (G : Regs) (u : ArmState) : Prop where
+    (R : Nat → UInt64) (pc : Nat) (cu : BitVec 64) (hash : UInt32) (ks : Nat) (G : Regs) (u : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   held  : Held ver env sp fb lr HL m R E u
   on    : On base img (T mc.helperSyscall) ⟨G, noF, u.mem⟩ u
   pair  : Memory.read_bytes 16 (sp - 16#64) u.mem = two lr (BitVec.ofNat 64 pc)

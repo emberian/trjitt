@@ -18,6 +18,7 @@ after a framed write given a mapping for the updated guest memory.
 -/
 
 namespace Trjitt.Backend.X64OpSimMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -264,7 +265,7 @@ abbrev helperRoom : Nat := 304
     the prologue saved, the image readable as data, and a call depth the guest can reach. -/
 structure MemInv (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
     (HL : HostLayout) (L : X64Site) (top : Nat) (st : PackedIrState) (s : State)
-    (policy : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   inv    : X64Rel.Inv feat L st s
   ctx    : env.ctx = L.arena.ctxBase
   code   : env.code = L.arena.codeSpan
@@ -511,7 +512,7 @@ end Inv
 /-- The effect of a memory slot: the invariant holds again, every general register outside `rs`
     and every vector register keeps its value. -/
 def MemEff (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv)
-    (HL : HostLayout) (L : X64Site) (top : Nat) (rs : List X64Reg) : Effect := fun _ s st' t =>
+    (HL : HostLayout) (L : X64Site) (top : Nat) (rs : List X64Reg) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun _ s st' t =>
   MemInv ver cfg feat env HL L top st' t ∧ Keep rs s.cpu.gpr t.cpu.gpr ∧ t.cpu.vec = s.cpu.vec
 
 /-- One CU charged, the guest memory replaced by `m'`, control at the next slot. -/
@@ -530,7 +531,7 @@ theorem keep_set (g : Gprs) (r : X64Reg) (v : BitVec 64) : Keep [r] g (g.set r v
     data, may be written, and writing the low bytes of `v` there turns the mapping of `m` into a
     mapping of `m'`, a memory of the same layout. -/
 structure StoreSite (ver : Version) (feat : Features) (env : HostEnv) (HL : HostLayout)
-    (m m' : GuestMem) (sp : HostSpan) (o : Nat) (w : MemWidth) (v : UInt64) (s : State) : Prop where
+    (m m' : GuestMem) (sp : HostSpan) (o : Nat) (w : MemWidth) (v : UInt64) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   owns : HL.Owns m sp
   fits : o + w.bytes.toNat ≤ sp.len
   perm : X86SpanPerm feat s ⟨Addr.add sp.base o, w.bytes.toNat⟩ .write
@@ -1346,7 +1347,7 @@ variable {ver : Version} {feat : Features} {cfg : AgaveConfig} {env : HostEnv} {
   {addr : UInt64} {δ : Nat}
 
 /-- The bytes at a window offset are a guest load. -/
-theorem WinPtr.load {policy : HostLayout → GuestMem → Prop} [ReadableTable policy]
+theorem WinPtr.load {policy : HostLayout → GuestMem → Prop}
     (h : WinPtr HL m va span wr p) (hm : GuestMapped ver feat env HL m s policy)
     (hcfg : cfg.enableStackFrameGaps = false) (hδ : δ + w.bytes.toNat ≤ span)
     (ha : addr.toNat = va + δ) :
@@ -1354,6 +1355,7 @@ theorem WinPtr.load {policy : HostLayout → GuestMem → Prop} [ReadableTable p
       X86SpanPerm feat s ⟨Addr.add p δ, w.bytes.toNat⟩ .read ∧
       (ofBytesLE (8 * w.bytes.toNat) (readBytes s.proc.mm.mem (Addr.add p δ) w.bytes.toNat)).setWidth
         64 = v.toBitVec := by
+  haveI := hm.policy_ok.toReadableTable
   cases h with
   | flat rid lo hi hwr hp =>
     subst hp
@@ -1407,7 +1409,8 @@ theorem WinPtr.store (h : WinPtr HL m va span true p) (hm : GuestMapped ver feat
     have hle : (HL.ext i).vmAddr.toNat ≤ addr.toNat := by omega
     have hb' : addr.toNat - (HL.ext i).vmAddr.toNat + w.bytes.toNat ≤ (HL.ext i).len.toNat := by omega
     have hs := X64StoreFaultGuest.entry_writable hm hcfg hi hle v hb' (Or.inl (hwr rfl))
-    obtain ⟨how, hat, hfit⟩ := hm.ext_ok.owned hi hle hb'
+    haveI := hm.policy_ok
+    obtain ⟨how, hat, hfit⟩ := ReadableTable.owned hm.ext_ok hi hle hb'
     have hp := X64StoreFault.subspan_perm (hm.ext_write i hi (hwr rfl)) hb'
     refine ⟨_, X64HostOracle.span HL m (HL.home i), _, hs, ?_, how, hfit, by rw [← hat]; exact hp,
       fun s'' h1 h2 => (X64StoreFaultGuest.guestMapped_store_home hm henv hi v hle hb' (by rw [hat]; exact h1) h2).1,
@@ -1562,6 +1565,7 @@ theorem sim_fastWinLoad {d : Fin 10}
       (finalizeX64CodeBuf cb offs tid).1 ir sys st ms n (st.vm.pc + 1)
       (x64RemapOff cb offs (emitX64FastWinLoad b ws w d.val.toUInt8 delta).bytes.size) := by
   have hpos := X64StoreFaultGuest.memWidth_bytes_pos w
+  haveI := hI.mapped.policy_ok
   obtain ⟨v, hl, hperm, hval⟩ := hW.2.load (cfg := ir.cfg) hI.mapped hg hspan
     (win_offset hW.1 (by omega) hoffs)
   have hbytes : (emitX64FastWinLoad b ws w d.val.toUInt8 delta).bytes =

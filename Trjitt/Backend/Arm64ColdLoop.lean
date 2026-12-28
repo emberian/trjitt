@@ -9,6 +9,7 @@ and `next_end` are the shared ends of an iteration, `again_run` goes back to the
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -49,7 +50,7 @@ theorem Loop.same (h : Loop env sp fb dep pc md rf cu G) {S : List (BitVec 5)} (
 /-- **The host inside a cold run**, at word `k`. -/
 def Cold (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64)
     (pc : Nat) (md rf cu rd : BitVec 64) (k : Nat) (t : ArmState)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop :=
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop :=
   ∃ G, On base img k ⟨G, noF, t.mem⟩ t ∧ Loop env sp fb dep pc md rf cu G ∧ G 1#5 = rd ∧ Held ver env sp fb lr HL m R E t policy
 
 /-- The pieces of the shared ends. -/

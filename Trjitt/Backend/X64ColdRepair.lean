@@ -13,6 +13,7 @@ slots from guest memory, and leaves the state between slots alone but for `rax`.
 -/
 
 namespace Trjitt.Backend.X64ColdRepair
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -47,7 +48,7 @@ variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {
 
 /-- The host stands between slots at the cursor `b`. -/
 structure Here (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (HL : HostLayout) (L : X64Site) (top : Nat) (n : Int) (st : PackedIrState)
-    (a : X64Arch) (cb : CodeBuf) (offs : Array UInt32) (ptid : UInt32) (b : CodeBuf) (ms : X64Arch.MachineState) : Prop where
+    (a : X64Arch) (cb : CodeBuf) (offs : Array UInt32) (ptid : UInt32) (b : CodeBuf) (ms : X64Arch.MachineState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   inv : MemInv ver cfg a.profile.feat env HL L top st ms.1
   rel : X64Boundary ms.1 st n
   at_ : X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs ptid).1 (x64RemapOff cb offs b.bytes.size) ms.1

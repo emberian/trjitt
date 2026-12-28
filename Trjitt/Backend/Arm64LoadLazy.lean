@@ -1109,7 +1109,7 @@ theorem loadSave (base : BitVec 64) (i : Nat) (s : ArmState) (C S : Nat)
 /-- State after the `FAULT_LOAD_AV` callback returned. -/
 structure LoadBack (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (base : BitVec 64) (i : Nat)
     (s : ArmState) (v : UInt64) (width : Nat) (S : Nat) (t : ArmState)
-    (P : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   pc      : r .PC t = wordAddr base (i + 17)
   err     : r .ERR t = .None
   prog    : t.program = s.program
@@ -1344,7 +1344,7 @@ theorem goBackLoad (ver : Version) (env : HostEnv) (base : BitVec 64) (i : Nat) 
 
 inductive LazyResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (base : BitVec 64) (i : Nat)
     (s : ArmState) (S F : Nat) (v : UInt64) (width : Nat) (t : ArmState)
-    (P : HostLayout → GuestMem → Prop := TableOk) : Prop
+    (P : HostLayout → GuestMem → Prop := by table_policy) : Prop
   | refused (kept : CowKept env s S F v t) (pc : r .PC t = wordAddr base (i - 11))
       (code : env.exitCode t ≠ 0) (invalid : ¬ GuestLoadOk m v width)
       (mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ L'.opened = L.opened ∧
@@ -1354,7 +1354,7 @@ inductive LazyResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : Guest
       (len : r (.GPR xWin1) t = BitVec.ofNat 64 width)
       (count : r (.GPR 21#5) t = r (.GPR 21#5) s + 1#64)
       (mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t P ∧
-        ArmLoadHit L' m v width)
+        ArmLoadHit L' m v width ∧ L.Wider L')
       (tables : ∃ W : Nat → BitVec 64, (∀ o, o + 8 ≤ 0x118 → env.field64 t o = W o) ∧
         Cells t ((tableItems ver).map (Item.cell W F)).reverse)
 
@@ -1433,7 +1433,7 @@ theorem lazyBlock {P : HostLayout → GuestMem → Prop}
   have runU := (((stepN_oracle H g rr1).trans r2).trans (stepN_oracle H g r3)).trans (stepN_oracle H g rr4)
   by_cases h0 : env.exitCode t2 = 0
   · have pc1 : r .PC u1 = wordAddr base (i + 4 + 27 + 1) := by rw [c4.pc, ite_eq_left h0]
-    obtain ⟨hit, _⟩ := hser h0
+    obtain ⟨hit, wide, _⟩ := hser h0
     have hcc := hwf.ctx_canon
     have hsc := hwf.stack_canon
     have hcs := hwf.ctx_stack
@@ -1458,7 +1458,7 @@ theorem lazyBlock {P : HostLayout → GuestMem → Prop}
         omega
       · rw [hwf.ctx_add (by omega)]; omega
     refine ⟨_, t8, runU.trans (stepN_oracle H g rr8),
-      .served (kept1 wb.err wb.prog wb.gpr wb.sp v8 wb.mem) pc8 n8' ?_ ⟨L', hfp, hm8, hit⟩
+      .served (kept1 wb.err wb.prog wb.gpr wb.sp v8 wb.mem) pc8 n8' ?_ ⟨L', hfp, hm8, hit, wide⟩
         ⟨fun o => env.field64 u1 o, fun o ho => ?_, wb.cells⟩⟩
     · rw [wb.gpr _ (by decide), hd _ (by decide) (by decide), back.count, f1 _ (by decide)]
     · refine read_congr (by decide) (fun k hk => wb.mem _ ?_)
@@ -1478,10 +1478,10 @@ theorem lazyBlock {P : HostLayout → GuestMem → Prop}
 def Below64 (sp a : BitVec 64) : Prop := sp.toNat - 64 ≤ a.toNat ∧ a.toNat < sp.toNat
 
 theorem mapped_below64 {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : ArmState}
-    (hm : GuestMapped ver env L m s) (hwf : EnvWf env) {sp : BitVec 64}
+    {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) (hwf : EnvWf env) {sp : BitVec 64}
     (room : env.stack.base.toNat + 64 ≤ sp.toNat ∧ sp.toNat ≤ env.stack.base.toNat + env.stack.len)
     {t : ArmState} (hmem : ∀ a, ¬ Below64 sp a → ¬ Hint env.ctx a → t.mem a = s.mem a) :
-    GuestMapped ver env L m t := by
+    GuestMapped ver env L m t P := by
   refine hm.frame (fun sp' hsp' a h1 h2 => hmem a ?_ ?_) (fun j hj => hmem _ ?_ ?_)
   · have hdj := (hm.owned_sep sp' hsp').2
     unfold HostSpan.disjoint at hdj; unfold Below64; omega
@@ -1504,13 +1504,14 @@ structure QuietLoadReturned (s t : ArmState) : Prop where
 /-- What `lazyLoadHelper` returns on `oracleMachine H` for any `1 ≤ width < 2 ^ 32`. -/
 structure LazyLoadOut (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat)
     (v : UInt64) (width : Nat) (s t : ArmState)
-    (P : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   ret    : StoreReturned env F s t
   ready  : HostReady env t
   addr   : r (.GPR xTmp1) t = 0#64 → r (.GPR xTmp3) t = v.toBitVec
   live   : GuestLoadOk m v width → r (.GPR xTmp1) t ≠ 0#64
+  /-- The layout the host left: every row of `L` is where it was, with at least as many bytes. -/
   mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t P ∧
-             RegionTables ver L' m F t ∧ ArmLoadOut L' m v width (r (.GPR xTmp1) t)
+             RegionTables ver L' m F t ∧ ArmLoadOut L' m v width (r (.GPR xTmp1) t) ∧ L.Wider L'
 
 /-- `storeEnter` together with `x18` preservation. -/
 theorem storeEnter_x18 {env : HostEnv} (base : BitVec 64) (j F : Nat) (s : ArmState)
@@ -1840,20 +1841,20 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
   have hcs := hwf.ctx_stack
   unfold HostSpan.disjoint HostEnv.ctxSpan at hcs
   dsimp only at hcs
-  have exitLoadHit : ∀ {L' : HostLayout} {u : ArmState}, Live ver env L L' m F v s u P →
+  have exitLoadHit : ∀ {L' : HostLayout} {u : ArmState}, Live ver env L L' m F v s u P → L.Wider L' →
       r .PC u = wordAddr base (j + 82) → ArmLoadOut L' m v width (r (.GPR xTmp1) u) →
       r (.GPR xTmp1) u ≠ 0#64 →
       ∃ k t, StepN arm64HostMachine k u t ∧ LazyLoadOut ver env L m F v width s t P := by
-    intro L' u h hpcu hout hne
+    intro L' u h wide hpcu hout hne
     obtain ⟨k, t, hk, ret, hmem, a1, _⟩ := storeLeave base (j + 82) F h.inside hpcu hsp whit
     refine ⟨k, t, hk, ret, h.ready.congr hwf (fun x _ => congrFun hmem x),
       fun hz => absurd (hz.symm.trans a1) hne.symm, fun _ h => hne (a1.symm.trans h), L', h.flat,
       h.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
-      h.tables.congr (fun x _ _ => congrFun hmem x), by rw [a1]; exact hout⟩
-  have exitLoadMiss : ∀ {L' : HostLayout} {u : ArmState}, Live ver env L L' m F v s u P →
+      h.tables.congr (fun x _ _ => congrFun hmem x), by rw [a1]; exact hout, wide⟩
+  have exitLoadMiss : ∀ {L' : HostLayout} {u : ArmState}, Live ver env L L' m F v s u P → L.Wider L' →
       r .PC u = wordAddr base (j + 75) → ArmLoadOut L' m v width 0#64 → ¬ GuestLoadOk m v width →
       ∃ k t, StepN arm64HostMachine k u t ∧ LazyLoadOut ver env L m F v width s t P := by
-    intro L' u h hpcu hout invalid
+    intro L' u h wide hpcu hout invalid
     obtain ⟨wm, wlv⟩ := wmiss.append
     have wm' : HasWords base (j + 75) u missWords := fun k hk => fetch_prog h.inside.program (wm k hk)
     obtain ⟨u1, d1, _, _, _⟩ := (Cur.start hpcu h.inside.err).step (j := j + 76)
@@ -1875,7 +1876,7 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
       rw [a5, a3, d2.frame.gpr _ (by decide)]; exact h.addr
     exact ⟨_, t, hkm.trans hk, ret, h3.ready.congr hwf (fun x _ => congrFun hmem x), fun _ => ha3, fun ok => (invalid ok).elim,
       L', h.flat, h3.mapped.frame (fun _ _ a _ _ => congrFun hmem a) (fun _ _ => congrFun hmem _),
-      h3.tables.congr (fun x _ _ => congrFun hmem x), by rw [hz]; exact hout⟩
+      h3.tables.congr (fun x _ _ => congrFun hmem x), by rw [hz]; exact hout, wide⟩
   obtain ⟨k0, t0, r0, p0, in0, z0, a0, b0, mem0⟩ := storeEnter (env := env) base j F s hpc herr hsp we (by omega)
     (fun x h1 h2 => by
       have := hwf.ctx_stack; unfold HostSpan.disjoint HostEnv.ctxSpan at this; dsimp only at this
@@ -1901,7 +1902,7 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
   obtain ⟨kg, rg⟩ := c1.run
   have e2 : v.toBitVec.toNat = v.toNat := rfl
   by_cases hov : 2 ^ 64 ≤ v.toBitVec.toNat + (width - 1)
-  · obtain ⟨k, t, hk, out⟩ := exitLoadMiss live1 (c1.pc.trans (by rw [ite_eq_left hov]))
+  · obtain ⟨k, t, hk, out⟩ := exitLoadMiss live1 (.refl L) (c1.pc.trans (by rw [ite_eq_left hov]))
       (load_wrap_none hm hw1 (by rw [← e2]; exact hov))
       (quiet_refusal hm hw1 (load_wrap_none hm hw1 (by rw [← e2]; exact hov))
         (fun h => Nat.not_lt_of_ge hov (by rw [e2]; exact h.1)))
@@ -1925,13 +1926,13 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
   | hit h0 =>
     rintro ⟨hout, hne, _⟩ ⟨u, cu, hu⟩
     obtain ⟨kl, rl⟩ := cu.run
-    obtain ⟨k, t, hk, out⟩ := exitLoadHit (live1.run hwf cu (by decide)) cu.pc (by rw [hu]; exact hout)
+    obtain ⟨k, t, hk, out⟩ := exitLoadHit (live1.run hwf cu (by decide)) (.refl L) cu.pc (by rw [hu]; exact hout)
       (by rw [hu]; exact hne)
     exact ⟨_, t, stepN_oracle H g ((run1.trans rl).trans hk), out⟩
   | refuse =>
     rintro ⟨hout, quiet⟩ ⟨u, cu⟩
     obtain ⟨kl, rl⟩ := cu.run
-    obtain ⟨k, t, hk, out⟩ := exitLoadMiss (live1.run hwf cu (by decide)) cu.pc hout (quiet_refusal hm hw1 hout quiet)
+    obtain ⟨k, t, hk, out⟩ := exitLoadMiss (live1.run hwf cu (by decide)) (.refl L) cu.pc hout (quiet_refusal hm hw1 hout quiet)
     exact ⟨_, t, stepN_oracle H g ((run1.trans rl).trans hk), out⟩
   | cow =>
     rintro hneed ⟨u, cu⟩
@@ -1965,10 +1966,10 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
            fun q hq hqn => by rw [← hext2]; exact hi.last q hq (by rw [hcnt2]; exact hqn)⟩
         rw [hiL.unique hc, hext2]
         exact hnotb
-      obtain ⟨k, t', hk, out⟩ := exitLoadMiss l2 pc hout2 invalid
+      obtain ⟨k, t', hk, out⟩ := exitLoadMiss l2 ⟨hp2, hcnt2, fun k _ => by rw [hext2]; exact ⟨rfl, rfl, rfl, Nat.le_refl _⟩⟩ pc hout2 invalid
       exact ⟨_, t', run2.trans (stepN_oracle H g hk), out⟩
     | served kept pc len count mapped tables =>
-      obtain ⟨L2, hp2, hm2, hpost⟩ := mapped
+      obtain ⟨L2, hp2, hm2, hpost, wide2⟩ := mapped
       obtain ⟨W, hW, cells⟩ := tables
       rw [show j + 86 - 77 = j + 9 by omega] at pc
       have l2 : Live ver env L L2 m F v s t P :=
@@ -1984,13 +1985,13 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
       | hit h0 =>
         rintro ⟨hout, hne, _⟩ ⟨u3, c3, hu3⟩
         obtain ⟨kl3, rl3⟩ := c3.run
-        obtain ⟨k, t', hk, out⟩ := exitLoadHit (l2.run hwf c3 (by decide)) c3.pc (by rw [hu3]; exact hout)
+        obtain ⟨k, t', hk, out⟩ := exitLoadHit (l2.run hwf c3 (by decide)) wide2 c3.pc (by rw [hu3]; exact hout)
           (by rw [hu3]; exact hne)
         exact ⟨_, t', run2.trans (stepN_oracle H g (rl3.trans hk)), out⟩
       | refuse =>
         rintro ⟨hout, _⟩ ⟨u3, c3⟩
         obtain ⟨kl3, rl3⟩ := c3.run
-        obtain ⟨k, t', hk, out⟩ := exitLoadMiss (l2.run hwf c3 (by decide)) c3.pc hout (quiet_refusal hm2 hw1 hout hquiet2)
+        obtain ⟨k, t', hk, out⟩ := exitLoadMiss (l2.run hwf c3 (by decide)) wide2 c3.pc hout (quiet_refusal hm2 hw1 hout hquiet2)
         exact ⟨_, t', run2.trans (stepN_oracle H g (rl3.trans hk)), out⟩
       | cow =>
         intro hneed2 _
@@ -2057,7 +2058,7 @@ theorem lazyLoadHelperAt {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
       ⟨p, h.err, h.program, fun rn h1 _ h3 _ => h.gpr rn h1 h3,
        fun x h1 h2 _ => above' h.mem x h1 h2, fun _ x h1 h2 => held' h.mem x h1 h2⟩,
       ready' h.mem, fun hz => absurd (hz.symm.trans h.addr) hne.symm,
-      fun _ hz => hne (h.addr.symm.trans hz), L, rfl, hm', tables' h.mem, by rw [h.addr]; exact hout⟩
+      fun _ hz => hne (h.addr.symm.trans hz), L, rfl, hm', tables' h.mem, by rw [h.addr]; exact hout, .refl L⟩
 
 /-! ## 6. Slow-load call sites (`slowLoadLazy_hit` & `slowLoadLazy_miss`) -/
 
@@ -2216,7 +2217,7 @@ theorem slowLoadLazy_lookup {P : HostLayout → GuestMem → Prop} [X64HostOracl
     (hhi : T + 160 ≤ env.stack.base.toNat + env.stack.len)
     (v : UInt64) (hv : r (.GPR xTmp1) s = v.toBitVec) :
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ StoreKept env T s t ∧
-      ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ HostMem ver env L' m T t P ∧
+      ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ L.Wider L' ∧ HostMem ver env L' m T t P ∧
       match m.load w v with
       | none => r .PC t = wordAddr base F ∧ r (.GPR xTmp3) t = v.toBitVec
       | some x => r .PC t = wordAddr base (i + 5) ∧
@@ -2262,7 +2263,7 @@ theorem slowLoadLazy_lookup {P : HostLayout → GuestMem → Prop} [X64HostOracl
     (by rw [sp3, n16]; omega) (by rw [sp3, n16]; omega) hhi v (memWidth_bytes_pos w).1 (by cases w <;> decide)
     ((k3 _ (by decide) (by decide)).trans ((g1.gpr _ (by decide)).trans hv))
     ((k3 _ (by decide) (by decide)).trans n1)
-  obtain ⟨ret, ready4, _, live, L', hp', hm4, tab4, ans⟩ := out
+  obtain ⟨ret, ready4, _, live, L', hp', hm4, tab4, ans, wide⟩ := out
   have pr4 : t4.program = s.program := ret.program.trans pr3
   have sp4 : r (.GPR 31#5) t4 = r (.GPR 31#5) s - 16#64 :=
     (ret.gpr _ (by decide) (by decide) (by decide) (by decide)).trans sp3
@@ -2302,7 +2303,7 @@ theorem slowLoadLazy_lookup {P : HostLayout → GuestMem → Prop} [X64HostOracl
   refine ⟨_, t6, run6, ⟨f6.err, f6.prog.trans pr5,
     fun rn h1 h2 h3 h4 => (all6 rn).trans (kept5.gpr rn h1 h2 h3 h4),
     fun a h1 h2 h3 => (congrFun f6.mem_eq_of_pure a).trans (kept5.above a h1 h2 h3)⟩,
-    L', hp', host6, ?_⟩
+    L', hp', wide, host6, ?_⟩
   rcases armLoadOut_settled hm4 w v live ans with ⟨hz4, hn⟩ | ⟨hne, p, hp, hin, hsome, hhost⟩
   · rw [hn]
     exact ⟨by rw [p6, ite_eq_left (by rw [x5]; exact hz4)], (all6 _).trans b5⟩
@@ -2341,7 +2342,7 @@ theorem slowLoadLazy_miss {P : HostLayout → GuestMem → Prop} [X64HostOracle.
     ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ r .PC t = wordAddr base F ∧
       StoreKept env T s t ∧ r (.GPR xTmp3) t = v.toBitVec ∧
       ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ HostMem ver env L' m T t P := by
-  obtain ⟨k, t, run, kept, L', flat, host, out⟩ :=
+  obtain ⟨k, t, run, kept, L', flat, -, host, out⟩ :=
     slowLoadLazy_lookup H base i J F T w g hpc herr hsp w0 w1 w2 w3 w4 hJ hF hw hwf hm hx hT hlo hST hhi v hv
   rw [hl] at out
   exact ⟨_, t, run, out.1, kept, out.2, L', flat, host⟩
@@ -2377,8 +2378,8 @@ theorem slowLoadLazy_served {P : HostLayout → GuestMem → Prop} [X64HostOracl
         r (.GPR rn) u = r (.GPR rn) s) ∧
       (∀ a : BitVec 64, (r (.GPR 31#5) s).toNat ≤ a.toNat → a.toNat < env.stack.base.toNat + env.stack.len →
         (a.toNat < T ∨ T + 160 ≤ a.toNat) → u.mem a = s.mem a) ∧
-      ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ HostMem ver env L' m T u P := by
-  obtain ⟨k, t, run, kept, L', flat, host, out⟩ :=
+      ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ L.Wider L' ∧ HostMem ver env L' m T u P := by
+  obtain ⟨k, t, run, kept, L', flat, wide, host, out⟩ :=
     slowLoadLazy_lookup H base i J F T w g hpc herr hsp w0 w1 w2 w3 w4 hJ hF hw hwf hm hx hT hlo hST hhi v hv
   rw [hl] at out
   obtain ⟨pc, val⟩ := out
@@ -2390,7 +2391,7 @@ theorem slowLoadLazy_served {P : HostLayout → GuestMem → Prop} [X64HostOracl
     f.err, f.prog.trans kept.program, fun rn nd h1 h2 h3 h4 =>
       (f.gpr rn (regBit_disj_of_ne (a := dst) (b := rn) (Ne.symm nd))).trans (kept.gpr rn h1 h2 h3 h4),
     fun a h1 h2 h3 => (congrFun f.mem_eq_of_pure a).trans (kept.above a h1 h2 h3),
-    L', flat, host.congr hwf f.mem_eq_of_pure⟩
+    L', flat, wide, host.congr hwf f.mem_eq_of_pure⟩
 
 #trjitt_verify_axioms slowLoadLazy_served
 

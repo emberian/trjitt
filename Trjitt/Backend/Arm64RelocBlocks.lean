@@ -9,6 +9,7 @@ binds every queued stub.
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64Encoder

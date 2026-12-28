@@ -81,6 +81,7 @@ theorem prepare (hm : GuestMapped ver env L m s (SkewTableOk C)) (he : EnvWf env
   refine ⟨q, ?_⟩
   exact { h with
     ext_ok := hm.ext_ok.logical
+    policy_ok := inferInstance
     ext_at := fun k hk => by rw [← L.prefix_done C k hk]; exact h.ext_at k hk
     owned_canon := fun sp o => h.owned_canon sp (owns sp o)
     owned_code := fun sp o => h.owned_code sp (owns sp o)

@@ -13,6 +13,7 @@ units or traps on the way, and the host reports that halt to the C caller.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -52,7 +53,8 @@ theorem ShortAt.failed (X : Setting ir plan H base fb) {st0 st : PackedIrState} 
   exact ⟨n', u10, r4, _, vm', .now hd, Failed.alike ⟨by decide, ho⟩ al⟩
 
 /-- **Where the host is behind the chain of block `i`**, which ends at `e`. -/
-def OocEnds (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (a e : Nat) (last : UInt32) (g : HostSide) (st : PackedIrState) (u : ArmState) : Prop :=
+def OocEnds (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (sys : SyscallHandler) (base sp ra fb : BitVec 64) (a e : Nat) (last : UInt32) (g : HostSide) (st : PackedIrState) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (∃ c st1, GPath ir sys c st st1 ∧ Guest ir sys st1 g ∧ ((st1.vm.pc = e ∧ Live ir plan env base sp ra fb st1 0 (wordOf (fin ir plan).2 (pcToBlk ir plan e)) u) ∨
       (Strides ir a st1.vm.pc ∧ st1.vm.pc < e ∧ leavesBlock (ir.getSlot st1.vm.pc) = true ∧ ir.getSlot st1.vm.pc ≠ .empty ∧ ((ir.getSlot st1.vm.pc).maxCu : Int) ≤ st1.vm.cu.toInt ∧
         Live ir plan env base sp ra fb st1 (ir.getSlot st1.vm.pc).maxCu (wordOf (fin ir plan).2 last) u))) ∨
@@ -69,7 +71,7 @@ theorem OocEnds.behind {a a' e c : Nat} {last : UInt32} {g : HostSide} {st st1 :
 theorem ooc_chain (X : Setting ir plan H base fb) {isl last : UInt32} {a0 e : Nat} (he : e ≤ ir.numSlots) (B : Bounds ir a0 e) {g : HostSide} : ∀ (fuel : Nat) {pc : Nat} {t : ChainSt} {st : PackedIrState} {s : ArmState}, e - pc < fuel →
     ChainOk t → ChainIn ir plan false (chainOoc ir (coldEnv ir plan isl) (fid plan 21) (pcToBlk ir plan e) last e fuel pc t) → Guest ir sys st g → st.vm.pc = pc → Strides ir pc e → Strides ir a0 pc →
     (∀ q, Strides ir pc q → q < e → (ir.getSlot q).isKey = true → ∃ gs, KeyIn ir gs q) → Live ir plan env base sp ra fb st 0 (chainWord t) s →
-    OGo H g s (OocEnds ir plan env sys base sp ra fb pc e last g st)
+    OGo H g s (fun u => OocEnds ir plan env sys base sp ra fb pc e last g st u)
   | 0, _, _, _, _, h, _, _, _, _, _, _, _, _ => absurd h (Nat.not_lt_zero _)
   | fuel + 1, pc, t, st, s, hf, Ok, In, Gu, hpc, hst, hs0, keys, L => by
     have R := X.cov.reloc

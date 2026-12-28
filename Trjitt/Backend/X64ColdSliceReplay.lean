@@ -9,6 +9,7 @@ exhaustion when the adjusted meter is negative. An early `Cut` is also possible.
 -/
 
 namespace Trjitt.Backend.X64ColdSlice
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -102,7 +103,8 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {sy
 
 /-- Between slots of the compiled image. -/
 abbrev LiveC (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (ret : Nat → Addr → Prop)
-    (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (n : Int) (s : State) : Prop :=
+    (thunk : CallKind → Addr → Prop) (k : Nat) (st : PackedIrState) (n : Int) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Live arch.profile a (compileX64 ir plan).code ir.version ir.cfg vmE (x64FrameBias ir plan.cfg) ret thunk k st n s
 
 /-- Where a cursor of the emission lands. -/
@@ -112,7 +114,8 @@ abbrev offOf (ir : PackedIrProg) (plan : MachPlan) (s : EmitState) : Nat :=
 /-- **At the rejoin label of a slice**: between slots with `n` units outstanding, the forwarded frame slots in their vector
     registers and the invalidated windows zero. -/
 def Rejoined (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (ret : Nat → Addr → Prop)
-    (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (st : PackedIrState) (n : Int) (s : State) : Prop :=
+    (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (st : PackedIrState) (n : Int) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   LiveC arch a ir plan vmE ret thunk (land ir plan d.rejoinTgt) st n s ∧
     ∃ v, ∀ y, X64XmmProofs.xmmLo s y = repaired ir.cfg st (hintOf ir plan d) v y
 
@@ -196,7 +199,7 @@ theorem repair_run (h : DriverFits ir plan) {x : EmitState} (hT : x.targets = dr
     {F : Nat} {n : Int} {st : PackedIrState} {s : State} (hF : (hintOf ir plan d).repair ≠ [] → FramePos F st)
     (hfit : ∀ f ∈ (hintOf ir plan d).repair, f.xmm.toNat < 16 ∧ frameFits F .b8 f.off = true)
     (hL : LiveC arch a ir plan vmE ret thunk (offOf ir plan x) st n s) :
-    X64Arch.OReach arch H s (Rejoined arch a ir plan vmE ret thunk d st n) := by
+    X64Arch.OReach arch H s (fun s' => Rejoined arch a ir plan vmE ret thunk d st n s') := by
   obtain ⟨h1, h2, HL, hI⟩ := hL
   refine oreach_step fun ms hms => ?_
   subst hms

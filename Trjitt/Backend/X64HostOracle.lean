@@ -163,6 +163,24 @@ structure HostLayout where
   ext     : Nat → ExtEntry
   home    : Nat → Owner
 
+/-- `K` has every row of `L` at the same place, with the same rights and at least as many of its bytes, and the flat regions where `L`
+    has them. A pointer into guest memory that is good under `L` is good under `K` (`WinPtr.wider`): native code may keep it over
+    a call that leaves the layout wider. -/
+structure HostLayout.Wider (L K : HostLayout) : Prop where
+  flatPtr : K.flatPtr = L.flatPtr
+  count   : K.count = L.count
+  row     : ∀ k, k < L.count → (K.ext k).vmAddr = (L.ext k).vmAddr ∧ (K.ext k).hostPtr = (L.ext k).hostPtr ∧
+              (K.ext k).flags = (L.ext k).flags ∧ (L.ext k).len.toNat ≤ (K.ext k).len.toNat
+
+theorem HostLayout.Wider.refl (L : HostLayout) : L.Wider L :=
+  ⟨rfl, rfl, fun _ _ => ⟨rfl, rfl, rfl, Nat.le_refl _⟩⟩
+
+theorem HostLayout.Wider.trans {L K M : HostLayout} (h : L.Wider K) (k : K.Wider M) : L.Wider M :=
+  ⟨k.flatPtr.trans h.flatPtr, k.count.trans h.count, fun i hi =>
+    have a := h.row i hi
+    have b := k.row i (by rw [h.count]; exact hi)
+    ⟨b.1.trans a.1, b.2.1.trans a.2.1, b.2.2.1.trans a.2.2.1, Nat.le_trans a.2.2.2 b.2.2.2⟩⟩
+
 /-- The guest region of an owner. The table is none. -/
 def regionOf (m : GuestMem) : Owner → MemRegion
   | .flat rid => getRegion m rid
@@ -275,6 +293,86 @@ structure TableOk (L : HostLayout) (m : GuestMem) : Prop where
              a.toNat + n ≤ (getRegion m rid).vaddr.toNat + (getRegion m rid).data.size →
              ∃ k, Candidate L a k ∧ L.home k = .flat rid ∧ a.toNat + n ≤ (L.ext k).vmAddr.toNat + (L.ext k).len.toNat
 
+/-- Where the guest's regions lie. -/
+structure Regions (m : GuestMem) : Prop where
+  flat_vaddr    : ∀ rid, rid ≠ .rodata → (getRegion m rid).vaddr = flatBase rid
+  flat_size     : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ 2 ^ 32
+  ext_sorted    : ∀ i j, i < j → j < m.extRegions.size →
+                    (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤ (m.extRegions[j]!).vaddr.toNat
+  ext_nowrap    : ∀ i, i < m.extRegions.size →
+                    (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size ≤ 2 ^ 64
+  ext_flat_disj : ∀ i, i < m.extRegions.size → ∀ rid, guestDisjoint (m.extRegions[i]!) (getRegion m rid)
+
+/-- Two regions at the same place, with the same access right. -/
+def SameSpot (g g' : MemRegion) : Prop := g'.vaddr = g.vaddr ∧ g'.data.size = g.data.size ∧ g'.writable = g.writable
+
+/-- Two guests with the same regions, whatever is in them. -/
+structure SameShape (m m' : GuestMem) : Prop where
+  flat  : ∀ rid, SameSpot (getRegion m rid) (getRegion m' rid)
+  count : m'.extRegions.size = m.extRegions.size
+  ext   : ∀ i, i < m.extRegions.size → SameSpot (m.extRegions[i]!) (m'.extRegions[i]!)
+
+/-- The guest semantics accepts a `width`-byte store at `vaddr` into one of its ext regions. -/
+def GuestExtStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
+  ∃ i, i < m.extRegions.size ∧ (m.extRegions[i]!).writable = true ∧
+    (m.extRegions[i]!).vaddr.toNat ≤ vaddr.toNat ∧
+    vaddr.toNat - (m.extRegions[i]!).vaddr.toNat + width ≤ (m.extRegions[i]!).data.size
+
+/-- The guest semantics accepts a `width`-byte store at `vaddr`. -/
+def GuestStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
+  (∃ rid, rid ≠ .rodata ∧ (getRegion m rid).writable = true ∧ (getRegion m rid).vaddr.toNat ≤ vaddr.toNat ∧
+    vaddr.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) ∨
+  GuestExtStoreOk m vaddr width
+
+/-- The `width` bytes at `vaddr` lie in the open part of a flat region. -/
+def HostLayout.Open (L : HostLayout) (vaddr : UInt64) (width : Nat) : Prop :=
+  ∃ rid, rid ≠ .rodata ∧ (flatBase rid).toNat ≤ vaddr.toNat ∧ vaddr.toNat - (flatBase rid).toNat + width ≤ L.opened rid
+
+/-- The physical table facts used by both load helpers, independently of how
+a host records the remaining readable extent. -/
+class ReadableTable (P : HostLayout → GuestMem → Prop) : Prop where
+  home : ∀ {L m}, P L m → ∀ k, k < L.count →
+    (L.home k).Valid m ∧ L.home k ≠ .table ∧ L.home k ≠ .flat .rodata
+  piece : ∀ {L m}, P L m → ∀ k, k < L.count →
+    Piece (regionOf m (L.home k)) (L.base (L.home k)) (L.ext k)
+  mono : ∀ {L m}, P L m → ∀ j k, j ≤ k → k < L.count →
+    (L.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat
+  covers : ∀ {L m}, P L m → ∀ i, i < m.extRegions.size → ∀ (a : UInt64) (n : Nat), 1 ≤ n → n ≤ 8 →
+    (m.extRegions[i]!).vaddr.toNat ≤ a.toNat →
+    a.toNat + n ≤ (m.extRegions[i]!).vaddr.toNat + (m.extRegions[i]!).data.size →
+    ∃ k, Candidate L a k ∧ L.home k = .ext i ∧
+      (a.toNat + n ≤ (L.ext k).vmAddr.toNat + (L.ext k).len.toNat ∨ (L.ext k).flags &&& 8 ≠ 0)
+
+instance : ReadableTable TableOk where
+  home h := h.home
+  piece h := h.piece
+  mono h := h.mono
+  covers h i hi a n h1 h8 lo stop :=
+    let ⟨k, c, e, b⟩ := h.covers i hi a n h1 h8 lo stop
+    ⟨k, c, e, .inl b⟩
+
+/-- **A table policy native code can run under.** Besides what the load helpers use of the rows (`ReadableTable`): nothing is open
+    that the guest may not write; a store the guest may do and that is not open finds an entry that takes it, or one that asks the
+    host (copy-on-write, or short of the bytes and copy-on-write or growable); and the policy reads the shape of guest memory only.
+    `TableOk` is the policy of a table that shows every byte. A table that shows some accounts in part is another
+    (`SkewTableOk`). -/
+class TablePolicy (P : HostLayout → GuestMem → Prop) : Prop extends ReadableTable P where
+  opened : ∀ {L m}, P L m → ∀ rid, L.opened rid ≤ if (getRegion m rid).writable then (getRegion m rid).data.size else 0
+  store  : ∀ {L m}, P L m → Regions m → ∀ {a : UInt64} {n : Nat}, 1 ≤ n → n ≤ 8 → GuestStoreOk m a n → ¬ L.Open a n →
+    ∃ k, Candidate L a k ∧
+      ((a.toNat - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat ∧
+        ((L.ext k).flags &&& 3 = 1 ∨ (L.ext k).flags &&& 3 = 2)) ∨
+       (¬ a.toNat - (L.ext k).vmAddr.toNat + n ≤ (L.ext k).len.toNat ∧ (L.ext k).flags &&& 6 ≠ 0))
+  congr  : ∀ {L m m'}, P L m → SameShape m m' → P L m'
+
+open Lean in
+/-- The table policy of the place of use: a local `policy`, and `TableOk` where there is none. A file of the simulation that
+    declares `variable {policy : HostLayout → GuestMem → Prop}` states its theorems for every table policy; a definition with a
+    parameter of that name passes it on. -/
+macro "table_policy" : tactic => do
+  let p := mkIdent `policy
+  `(tactic| first | exact $p | exact Trjitt.Backend.X64HostOracle.TableOk)
+
 /-- The bytes of host memory that `GuestMapped` reads: the owned spans, and the region fields
     (`+0x68 .. +0xF8`) and ext-table fields (`+0x108 .. +0x118`) of the context. -/
 def MappedBytes (env : HostEnv) (L : HostLayout) (m : GuestMem) (a : Addr) : Prop :=
@@ -286,7 +384,7 @@ def MappedBytes (env : HostEnv) (L : HostLayout) (m : GuestMem) (a : Addr) : Pro
     lies below the stack, heap and input regions. -/
 structure GuestMapped (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (s : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   flat_vaddr    : ∀ rid, rid ≠ .rodata → (getRegion m rid).vaddr = flatBase rid
   flat_size     : ∀ rid, rid ≠ .rodata → (getRegion m rid).data.size ≤ 2 ^ 32
   rodata_vaddr  : if ver.lowerRodataVaddr then m.rodata.vaddr = 0
@@ -331,6 +429,8 @@ structure GuestMapped (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
                     sp.disjoint env.ctxSpan ∧ sp.disjoint env.stack ∧ sp.disjoint env.code
   owned_nonnull : ∀ sp, L.Owns m sp → sp.len ≠ 0 → sp.base ≠ 0
   apart         : Apart L m
+  /-- The policy is one native code can run under. A proof about that code takes what it needs of the table from here. -/
+  policy_ok     : TablePolicy tables := by infer_instance
 
 theorem spanPerm_frame {feat : Features} {s s' : State} {sp : HostSpan} {acc : Access}
     (hpk : s'.cpu.pkru = s.cpu.pkru)
@@ -406,6 +506,7 @@ theorem GuestMapped.frame {tables : HostLayout → GuestMem → Prop} {ver : Ver
       ext_ptr_ne := h.ext_ptr_ne
       ext_at := ?_
       ext_ok := h.ext_ok
+      policy_ok := h.policy_ok
       ext_write := fun k hk hw => spanPerm_frame hpk hchk (h.ext_write k hk hw)
       ext_sync := fun i hi k hk => (ho _ (.ext i hi) k hk).trans (h.ext_sync i hi k hk)
       ext_sorted := h.ext_sorted
@@ -486,22 +587,6 @@ structure SysVReturn (feat : Features) (env : HostEnv) (s t : State) : Prop wher
              t.proc.mm.mem.readByte a = s.proc.mm.mem.readByte a
   env_ok : EnvOk feat env s → EnvOk feat env t
   tramp  : TrampOk feat env s.proc.mm.mem → TrampOk feat env t.proc.mm.mem
-
-/-- The guest semantics accepts a `width`-byte store at `vaddr` into one of its ext regions. -/
-def GuestExtStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
-  ∃ i, i < m.extRegions.size ∧ (m.extRegions[i]!).writable = true ∧
-    (m.extRegions[i]!).vaddr.toNat ≤ vaddr.toNat ∧
-    vaddr.toNat - (m.extRegions[i]!).vaddr.toNat + width ≤ (m.extRegions[i]!).data.size
-
-/-- The guest semantics accepts a `width`-byte store at `vaddr`. -/
-def GuestStoreOk (m : GuestMem) (vaddr : UInt64) (width : Nat) : Prop :=
-  (∃ rid, rid ≠ .rodata ∧ (getRegion m rid).writable = true ∧ (getRegion m rid).vaddr.toNat ≤ vaddr.toNat ∧
-    vaddr.toNat - (getRegion m rid).vaddr.toNat + width ≤ (getRegion m rid).data.size) ∨
-  GuestExtStoreOk m vaddr width
-
-/-- The `width` bytes at `vaddr` lie in the open part of a flat region. -/
-def HostLayout.Open (L : HostLayout) (vaddr : UInt64) (width : Nat) : Prop :=
-  ∃ rid, rid ≠ .rodata ∧ (flatBase rid).toNat ≤ vaddr.toNat ∧ vaddr.toNat - (flatBase rid).toNat + width ≤ L.opened rid
 
 /-- The native store path translates the `width` bytes at `vaddr` without asking the host: they are open, or the entry
     the search finds for `vaddr` holds them and is writable and not `COW`. -/
@@ -612,7 +697,7 @@ theorem TableOk.loadHit {m : GuestMem} {L : HostLayout} (T : TableOk L m)
     at `vaddr`, with `cu` the compute meter the emitted code wrote to `ctx.cu`. -/
 structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   abi    : CallAbi env s
   env_ok : EnvOk feat env s
   kind   : env.faultKind s.proc.mm.mem = 2
@@ -636,7 +721,7 @@ structure FaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Host
     memory for every entry still pending after it. -/
 structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   cu    : env.cu t.proc.mm.mem = cu
   regs  : RegsKept env s.proc.mm.mem t.proc.mm.mem
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L' m t tables ∧
@@ -651,7 +736,7 @@ structure FaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : Hos
     belong to the separate dispatch condition `LoadNeedsHost`. -/
 structure LoadFaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   abi       : CallAbi env s
   env_ok    : EnvOk feat env s
   kind      : env.faultKind s.proc.mm.mem = 1
@@ -672,13 +757,13 @@ structure LoadFaultEntry (ver : Version) (feat : Features) (env : HostEnv) (L : 
     `TRJITT_EXT_REGION_LAZY_READ` off the entry without opening it would make a load fail that the guest may do. -/
 structure LoadFaultResult (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (m : GuestMem) (vaddr : UInt64) (width : Nat) (cu : BitVec 64) (s t : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   cu    : env.cu t.proc.mm.mem = cu
   regs  : RegsKept env s.proc.mm.mem t.proc.mm.mem
   remap : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver feat env L' m t tables ∧
             (L.Servable feat env m s → L'.Servable feat env m t) ∧
             (env.exitCode t.proc.mm.mem = 0 →
-              L'.LoadHit m vaddr width ∧
+              L'.LoadHit m vaddr width ∧ L.Wider L' ∧
               env.faultVaddr t.proc.mm.mem = 0 ∧
               env.faultLen t.proc.mm.mem = 0 ∧ env.faultKind t.proc.mm.mem = 0) ∧
             (env.exitCode t.proc.mm.mem ≠ 0 →
@@ -696,7 +781,7 @@ def CtxHolds (env : HostEnv) (vm : VmState) (mem : ZellicX86.Memory) : Prop :=
     `room` gives the host the spare memory to privatize an account it writes. -/
 structure SyscallEntry (ver : Version) (feat : Features) (env : HostEnv) (L : HostLayout)
     (vm : VmState) (hash : UInt32) (s : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   abi    : CallAbi env s
   env_ok : EnvOk feat env s
   kind   : env.faultKind s.proc.mm.mem = 0
@@ -721,7 +806,7 @@ structure SyscallEntry (ver : Version) (feat : Features) (env : HostEnv) (L : Ho
     it. -/
 def SyscallResult (ver : Version) (feat : Features) (env : HostEnv) (sys : SyscallHandler)
     (L : HostLayout) (vm : VmState) (hash : UInt32) (s t : State)
-    (tables : HostLayout → GuestMem → Prop := TableOk) : Prop :=
+    (tables : HostLayout → GuestMem → Prop := by table_policy) : Prop :=
   match sys hash vm with
   | .cont vm' =>
     env.exitCode t.proc.mm.mem = 0 ∧ CtxHolds env vm' t.proc.mm.mem ∧
@@ -757,7 +842,7 @@ def SideResult (sys : SyscallHandler) (vm : VmState) (hash : UInt32) (g' : HostS
     state and host side at the callee's first instruction to those after its `ret`. -/
 structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
     (sys : SyscallHandler)
-    (tables : HostLayout → GuestMem → Prop := TableOk) where
+    (tables : HostLayout → GuestMem → Prop := by table_policy) where
   /-- The call relation. -/
   call : State → HostSide → State → HostSide → Prop
   /-- Fault states the host promises to serve (it has the memory to privatize or grow). -/
@@ -789,18 +874,20 @@ structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
      (∃ L vm hash, SyscallEntry ver prof.feat env L vm hash s tables ∧ g = .of vm)) →
     ∃ t g', call s g t g'
 
-/-- The callback may repack the whole table. The retry is in its returned layout. -/
+/-- On a successful load-fault callback (`ctx.exit_code = 0`), the table widens in place (`L.Wider L'`:
+    row count, `vmAddr`, `hostPtr`, and `flags` stay fixed while row lengths grow monotonically) and
+    the retried load hits in the returned layout `L'`. -/
 theorem HostCallContract.load_open {ver : Version} {prof : Profile} {env : HostEnv}
     {sys : SyscallHandler} {tables : HostLayout → GuestMem → Prop}
     (H : HostCallContract ver prof env sys tables)
     {s g t g' L m v n cu} (hc : H.call s g t g')
     (he : LoadFaultEntry ver prof.feat env L m v n cu s tables) (ok : GuestLoadOk m v n) :
     g' = g ∧ env.exitCode t.proc.mm.mem = 0 ∧ ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧
-      GuestMapped ver prof.feat env L' m t tables ∧ L'.LoadHit m v n := by
+      GuestMapped ver prof.feat env L' m t tables ∧ L'.LoadHit m v n ∧ L.Wider L' := by
   obtain ⟨hr, hg⟩ := H.load_sound hc he
   obtain ⟨L', hf, hm, _, served, _⟩ := hr.remap
   have live := H.load_live hc he ok
-  exact ⟨hg, live, L', hf, hm, (served live).1⟩
+  exact ⟨hg, live, L', hf, hm, (served live).1, (served live).2.1⟩
 
 #trjitt_verify_axioms HostCallContract.load_open
 

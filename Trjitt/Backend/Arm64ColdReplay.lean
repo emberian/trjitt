@@ -10,6 +10,7 @@ words, `replay_back` the return to the stub with the guest in its registers.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -68,19 +69,21 @@ theorem owe_run (C : CoreAt base img T n P) {z : Sy} (h : On base img (T (lid n 
 
 /-- Where a replay is after its words: at its return, or at a trap label. The host's meter `mc` and what is owed make the guest's meter. -/
 def Replayed (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout)
-    (mc : BitVec 64) : PackedStepOutcome → ArmState → Prop
-  | .cont st', t => ∃ HL' rf rd, HL'.flatPtr = HL.flatPtr ∧ mc + rf = st'.vm.cu.toBitVec ∧
+    (mc : BitVec 64) (o : PackedStepOutcome) (t : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  match o with
+  | .cont st' => ∃ HL' rf rd, HL'.flatPtr = HL.flatPtr ∧ mc + rf = st'.vm.cu.toBitVec ∧
       Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc 1#64 rf mc rd (T (lid n 9)) t
-  | .halt code vm, t => ∃ HL' m' rf rd j, HaltLabel code j ∧ code ≠ .outOfCompute ∧ mc + rf = vm.cu.toBitVec ∧
+  | .halt code vm => ∃ HL' m' rf rd j, HaltLabel code j ∧ code ≠ .outOfCompute ∧ mc + rf = vm.cu.toBitVec ∧
       Cold ver env sp fb lr dep E base img HL' m' (regOf vm) vm.pc 1#64 rf mc rd (T (lid n j)) t
-  | _, _ => False
+  | _ => False
 
 /-- **The run over the words of a slice** the guest has paid for. -/
 theorem replay_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {toks : List Token} {rp : Nat} (hS : StreamAt img (4 * T P.pool) toks rp) :
     ∀ {st : PackedIrState} {HL : HostLayout} {t : ArmState} {rf : BitVec 64}, (∀ t ∈ toks, ColdTok ver t) → 11 ≤ st.vm.regs.size → (toks.length : Int) ≤ st.vm.cu.toInt → mc + rf = st.vm.cu.toBitVec →
     Cold ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc 1#64 rf mc (base + BitVec.ofNat 64 rp) (T (lid n 0)) t →
-    OGo H g t (Replayed ver env sp fb lr dep E base img T n HL mc (runToks prog sys toks st)) := by
+    OGo H g t (fun u => Replayed ver env sp fb lr dep E base img T n HL mc (runToks prog sys toks st) u) := by
   induction hS with
   | @stop rp rp' hr h0 =>
     intro st HL t rf _ _ _ hinv h

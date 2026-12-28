@@ -25,6 +25,7 @@ and the 7-word refusal tail (`emitMemCallRefuseTail`) into `memCall_slot_linked`
 -/
 
 namespace Trjitt.Backend.Arm64MemCallSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -779,7 +780,8 @@ theorem stub_refused {ir : PackedIrProg} {arena : NativeArena} {env : HostEnv} {
 /-- **What a site with a shared routine does.** (1) The routine answers and returns behind the site's trailing `LDP x30, xzr, [SP], #16`, and the guest has
     run its callee; (2) the routine refuses, and both are at the callee; or (3) the call is too deep, and the host is at the depth stub. -/
 def SiteOutcome (base : BitVec 64) (im : ByteArray) (offs : Array UInt32) (ir : PackedIrProg) (sys : SyscallHandler) (arena : NativeArena) (env : HostEnv)
-    (fixed : Bool) (fb : BitVec 64) (ret : Stk) (i : Nat) (tgt depthStub calleeBlk : UInt32) (st : PackedIrState) (s : ArmState) : Prop :=
+    (fixed : Bool) (fb : BitVec 64) (ret : Stk) (i : Nat) (tgt depthStub calleeBlk : UInt32) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
     (∃ (n' steps : Nat) (st1 stF : PackedIrState) (t : ArmState),
         Took ir sys 1 st st1 ∧
         GPath ir sys n' st1 stF ∧
@@ -792,14 +794,14 @@ def SiteOutcome (base : BitVec 64) (im : ByteArray) (offs : Array UInt32) (ir : 
         stF.coldMidBlock = false ∧
         Boundary t stF 0 ∧
         AtWord base im (i + depthWords ir.cfg + 3) t ∧
-        MemInv ir.version arena env fixed true fb ret stF t ∧
+        MemInv ir.version arena env fixed true fb ret stF t policy ∧
         ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat →
           x.toNat < env.stack.base.toNat + env.stack.len → t.mem x = s.mem x) ∨
     (stepPackedIr ir sys st = .cont (called ir st tgt.toNat) ∧
       ∃ steps t, StepN arm64HostMachine steps s t ∧
         Boundary t (called ir st tgt.toNat) 0 ∧
         AtWord base im (wordOf offs calleeBlk) t ∧
-        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t ∧
+        MemInv ir.version arena env fixed true fb ret (called ir st tgt.toNat) t policy ∧
         ∀ x : BitVec 64, (r (.GPR 31#5) s).toNat ≤ x.toNat → t.mem x = s.mem x) ∨
     TrapStep base im ir sys st s .callDepthExceeded
       { st.vm with cu := st.vm.cu - 1 } 0 (wordOf offs depthStub)

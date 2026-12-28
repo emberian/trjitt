@@ -11,6 +11,7 @@ include one copy-on-write host callback, so it is a run of `oracleMachine`.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -205,7 +206,7 @@ def OSlotStep (H : HostCallContract ver env sys) (E : Effect) (base : BitVec 64)
 /-- What a store does besides the boundary: guest memory keeps its layout, frames and `r10` stay, and the
     host maps the new guest memory, possibly with moved ext regions. -/
 structure StoreEff (ver : Version) (env : HostEnv) (L : HostLayout) (T : Nat) (st : PackedIrState) (s : ArmState)
-    (st' : PackedIrState) (t : ArmState) : Prop where
+    (st' : PackedIrState) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   kept   : StoreKept env T s t
   frames : st'.vm.frames = st.vm.frames
   r10    : st'.vm.getReg 10 = st.vm.getReg 10

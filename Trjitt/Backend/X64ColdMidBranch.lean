@@ -9,6 +9,7 @@ instruction, up to the C caller. `trap_mid` is the way out all traps of a block-
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -132,7 +133,8 @@ variable {arch : X64Arch} {ver : Version} {a : X64Abi} {sys : SyscallHandler}
 /-- The host inside a block-ending word: at `k` with registers `g`, the frame and the guest registers known. -/
 structure Tracked (arch : X64Arch) (ver : Version) (cfg : AgaveConfig) (a : X64Abi) (img : ByteArray) (vmE : VmState) (bias : Nat)
     (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (st : PackedIrState) (E s0 : State) (HL HL' : HostLayout) (q : Nat)
-    (st0 : PackedIrState) (rd : BitVec 64) (k0 : Nat) : Prop where
+    (st0 : PackedIrState) (rd : BitVec 64) (k0 : Nat)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   start  : Start arch.profile ver cfg a img vmE bias ret thunk HL q st0 E
   size   : 11 ≤ st0.vm.regs.size
   kept   : Kept st0 st
@@ -152,7 +154,7 @@ theorem land_mid (M : MidCode img off n bias pool mc j hh) {E s0 : State} {HL HL
     (hpc : st'.vm.pc = if taken then jumpTargetPc st.vm.pc f.off else st.vm.pc + 1) (hcu : st'.vm.cu = st.vm.cu - 1)
     (hregs : st'.vm.regs = st.vm.regs) (hmem : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames)
     (h : CS a 0 (q + 16 + 40) true s0 (off (lid n (if taken then 18 else 19))) g (coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) s) :
-    ExecReach arch.profile s (InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st') := by
+    ExecReach arch.profile s (fun s' => InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st' s') := by
   have P := T.start.place
   have z := P.runIn T.cold.env
   have hR : regOf st'.vm = regOf st.vm := by funext i; unfold regOf; rw [hregs]
@@ -336,7 +338,7 @@ theorem jcc_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict
     (hpc : st'.vm.pc = if evalJcc w32 c x y then jumpTargetPc st.vm.pc d else st.vm.pc + 1) (hcu' : st'.vm.cu = st.vm.cu - 1)
     (hregs : st'.vm.regs = st.vm.regs) (hmem : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames)
     (h : AtWord arch.profile ver cfg a img vmE bias ret thunk (off (lid n 26)) w st s) :
-    ExecReach arch.profile s (InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st') := by
+    ExecReach arch.profile s (fun s' => InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st' s') := by
   have ho := hw.opc
   refine ExecReach.trans (to_case I hMC hm hcu hW (by rw [ho]; cases w32 <;> decide) (by rw [ho]; cases w32 <;> decide) hw.dst hw.src h) fun s1 h1 => ?_
   obtain ⟨E, HL, HL', q, st0, rd, g, k, T, La, h10, lat, room, h18, hc⟩ := h1
@@ -355,7 +357,7 @@ theorem jcc_mid (I : ColdImage arch H cfg img off n core pool tl ts epi mid dict
   have body : ∀ {k' m : Nat} {t : State}, CS a 0 (q + 16 + 40) true s k' (decoded g (regOf st.vm) f)
         (coldF HL' (frameG a q 1#64 (wordAt a E q)) (regOf st.vm)) t →
       LAt img off n k' (jccL n m w32 (lid n 18) (lid n 19)) → k' + codeLen (jccL n m w32 (lid n 18) (lid n 19)) < img.size →
-      ExecReach arch.profile t (InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st') := fun {k' m t} hc hl hr => by
+      ExecReach arch.profile t (fun s' => InMid arch.profile ver cfg a img vmE bias ret thunk (off (lid n 17)) st' s') := fun {k' m t} hc hl hr => by
     refine ExecReach.trans (jccL_run z hw rfl h10 hc hl hr h18 h19) fun s4 ⟨v, h4⟩ => ?_
     refine land_mid (f := f) (taken := evalJcc w32 c x y) M T (g := { decoded g (regOf st.vm) f with rax := v })
       ⟨⟨La.1.rbx, La.1.rsp, La.1.rsi, La.1.r8, La.1.r9, La.1.r15, La.1.rdi⟩, La.2⟩ (by rw [hw.off]; exact hin) (by rw [hw.off]; exact hpc) hcu' hregs hmem hfr ?_

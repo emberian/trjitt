@@ -8,6 +8,7 @@ import Trjitt.Backend.X64StoreFaultGuest
 -/
 
 namespace Trjitt.Backend.X64StoreFaultGuest
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64HostOracle

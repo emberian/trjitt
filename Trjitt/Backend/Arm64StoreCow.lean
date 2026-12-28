@@ -12,6 +12,7 @@ table entry that takes the store directly.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -92,7 +93,7 @@ structure CowKept (env : HostEnv) (s : ArmState) (S F : Nat) (v : UInt64) (t : A
 
 /-- The block's two results. -/
 inductive CowResult (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (base : BitVec 64) (i : Nat)
-    (s : ArmState) (S F : Nat) (v : UInt64) (width : Nat) (t : ArmState) : Prop
+    (s : ArmState) (S F : Nat) (v : UInt64) (width : Nat) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   /-- The host refused: at the failure exit. -/
   | refused (kept : CowKept env s S F v t) (pc : r .PC t = wordAddr base (i - 11))
       (code : env.exitCode t ≠ 0)

@@ -9,6 +9,7 @@ at the program's entry (`planned_entry`).
 -/
 
 namespace Trjitt.Backend.Arm64CoverCheck
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64Driver Trjitt.Backend.Arm64Relocation Trjitt.Backend.PlanFlow

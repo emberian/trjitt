@@ -9,6 +9,7 @@ descriptor behind a block's out-of-compute stub is that block's.
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 

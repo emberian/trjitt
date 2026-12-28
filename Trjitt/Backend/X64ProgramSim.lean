@@ -21,6 +21,7 @@ memory, so the placement `a` of a state may differ from the one the program was 
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64ProgramMem (HostReads)
 
@@ -59,7 +60,7 @@ abbrev Edges : Type := X64Abi → Nat → VmState → Int → PackedIrState → 
 variable {E : Edges}
 
 /-- **Inside the program**, in placement `a`: in front of the head of a block, or in the program's text. -/
-inductive Here (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (E : Edges) (vmE : VmState) (st : PackedIrState) (s : State) : Prop
+inductive Here (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (E : Edges) (vmE : VmState) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   | block (i : Nat) (S : Stood arch a ir plan (E a) i vmE 0 st s)
   /-- An indirect call went to a slot in the middle of a block, and the guest runs the program's text. -/
   | mid (hcr : CallxLive ir plan) (cold : st.coldMidBlock = true) (at_ : AtMid arch a ir plan vmE st s)
@@ -848,6 +849,7 @@ theorem no_call_ooc (ir : PackedIrProg) (sys : SyscallHandler) (M : HostMachine 
 end Trjitt.Backend.X64Safe
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.X64HostOracle (HostCallContract HostSide)

@@ -9,6 +9,7 @@ registers, to the overrun entry, or to the out-of-compute label.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -95,7 +96,8 @@ theorem jcc_ge (a b : BitVec 64) : evalJcc64 .ge (.ofBitVec a) (.ofBitVec b) = d
 
 /-- Where the jump to slot `pc` ends. -/
 inductive Jumped (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (P : Par) (mc : Arm64ColdMidConfig)
-    (ent : Nat → BitVec 32) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (pc : Nat) (rf : BitVec 64) (v : Int64) (rd : BitVec 64) (u : ArmState) : Prop
+    (ent : Nat → BitVec 32) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (pc : Nat) (rf : BitVec 64) (v : Int64) (rd : BitVec 64) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   /-- At the slot's word. -/
   | word (hlt : pc < mc.numSlots) (he : (ent pc).msb = true)
       (h : AtWordLabel ver env sp fb lr dep E base img HL m R pc 2#64 rf v.toBitVec rd (4 * T P.pool + 8 * (ent pc &&& 0x7FFFFFFF#32).toNat) (T (lid n 25)) u)
@@ -109,7 +111,7 @@ inductive Jumped (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E :
 theorem jump_run (M : MidAt base img T n P mc) (g0 : Ground env sp fb) {jc : Nat} {ent : Nat → BitVec 32} (K : Look env base img T mc.helperResolvePc mc.numSlots ent jc)
     (hN : mc.numSlots < 2 ^ 62) (hpc : pc < 2 ^ 63) (hent : ∀ q, q < mc.numSlots → (ent q).msb = false → ∃ j, (ent q).toNat = 4 * j) {v : Int64}
     (h : Cold ver env sp fb lr dep E base img HL m R pc 2#64 rf v.toBitVec rd (T (lid n 15)) t) :
-    OGo H g t (Jumped ver env sp fb lr dep E base img T n P mc ent HL m R pc rf v rd) := by
+    OGo H g t (fun u => Jumped ver env sp fb lr dep E base img T n P mc ent HL m R pc rf v rd u) := by
   have C := M.jump
   unfold jumpL at C
   simp only [lat_append, len_append, ws_len, len, L.len, List.length_cons, List.length_nil, Nat.zero_add, Nat.add_zero, Nat.reduceAdd, Nat.add_assoc, _root_.and_assoc] at C

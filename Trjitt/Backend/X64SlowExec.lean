@@ -12,6 +12,7 @@ translation helper, with everything the helper theorems ask for (`AtHelper`). `s
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64SlowExec
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -76,7 +77,7 @@ def guestAddr (st : PackedIrState) (src : Sbpf.Reg) (disp : Int32) : UInt64 :=
 structure AtHelper (feat : Features) (ver : Version) (env : HostEnv) (HL : HostLayout)
     (m : GuestMem) (hi T ret : Nat) (w : MemWidth) (va : UInt64) (img : ByteArray)
     (s s1 : State)
-    (policy : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   entry  : Entry feat env s1 (hi - 16) w.bytes.toNat
   rip    : s1.cpu.rip = Addr.add env.code.base T
   raxV   : s1.cpu.gpr.get rax = va.toBitVec
@@ -289,7 +290,7 @@ theorem site_call {policy : HostLayout → GuestMem → Prop} {w : MemWidth} {sr
 structure Back (feat : Features) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
     (HL' : HostLayout) (L : X64Site) (top hi off' : Nat) (st : PackedIrState) (img : ByteArray)
     (va : UInt64) (res : BitVec 64) (s s' : State)
-    (policy : HostLayout → GuestMem → Prop := TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   is     : Is s.cpu.pkru false s' ⟨Addr.add env.code.base off', s'.cpu.gpr, s'.proc.mm.mem,
              s'.cpu.vec, s'.cpu.rflags.cf, s'.cpu.rflags.zf⟩
   raxV   : s'.cpu.gpr.get rax = res

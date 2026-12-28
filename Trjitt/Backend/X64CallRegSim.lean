@@ -20,6 +20,7 @@ is one guest step there, for every instruction `wordB` admits: arithmetic, memor
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64ReturnSites
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -70,12 +71,12 @@ variable {ir : PackedIrProg} {plan : MachPlan} {arch : X64Arch} {a : X64Abi} {vm
   {H : HostCallContract ir.version arch.profile (oracleEnv a) sys}
 
 /-- **At a word of the program's own text**, in the middle of a block. -/
-abbrev AtMid (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) : Prop :=
+abbrev AtMid (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   AtSlot arch a ir (compileX64 ir plan).code (land ir plan) (coreN ir plan) (ir.numSlots + 17).toUInt32 (midCfg ir plan) vmE
     (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) st s
 
 /-- Out of the middle of a block. -/
-abbrev LeftMid (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) : Prop :=
+abbrev LeftMid (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Left arch a ir (compileX64 ir plan).code (land ir plan) (midCfg ir plan) vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase)
     (ThunkAt ir plan a.codeBase) (fun pc => finalAt ir plan (tableValue ir plan pc).toNat) st s
 
@@ -106,7 +107,7 @@ theorem compiled_disp (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) :
   exact disp_of_listed (midConfig_eq hcr) P Q
 
 /-- **In the callee** of an indirect call: at the block that starts at slot `tgt`, or at its word. -/
-def Called (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE vm : VmState) (tgt : Nat) (t : State) : Prop :=
+def Called (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE vm : VmState) (tgt : Nat) (t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (ir.isLeader tgt = true ∧ LiveIn arch a ir plan vmE (finalAt ir plan (tableValue ir plan tgt).toNat) { vm := vm } 0 t) ∨
   (ir.isLeader tgt = false ∧ AtMid arch a ir plan vmE { vm := vm, coldMidBlock := true } t)
 
@@ -121,7 +122,7 @@ theorem landing (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (X : Ste
           (e.msb = false ∧ LiveIn arch a ir plan vmE (land ir plan (ir.numSlots + 19).toUInt32) { vm := vm } 0 t ∧
             load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = ((e &&& 0x3FFFFFFF#32).setWidth 64) <<< 3 ∧
             load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 24) = BitVec.ofNat 64 tgt)) →
-        ExecReach arch.profile t (Called arch a ir plan vmE vm tgt) := by
+        ExecReach arch.profile t (fun s => Called arch a ir plan vmE vm tgt s) := by
   cases hl : ir.isLeader tgt with
   | true =>
     obtain ⟨e, h1, h2, h3, h4⟩ := X.table.hot tgt hhi hl
@@ -263,7 +264,7 @@ theorem mid_return (h : DriverFits ir plan) (X : Stepper arch ir plan H) (hwf : 
     (hL : LiveIn arch a ir plan vmE (midPop ir plan + (popTail .mid).flatten.length) st 0 t)
     (h16 : load64 t.proc.mm.mem (Addr.add (t.cpu.gpr.get rsp) 16) = BitVec.ofNat 64 st.vm.pc)
     (hle : st.vm.pc ≤ ir.numSlots) (hl : st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true) :
-    ExecReach arch.profile t (LeftMid arch a ir plan vmE st) := by
+    ExecReach arch.profile t (fun s => LeftMid arch a ir plan vmE st s) := by
   obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr
   refine ExecReach.trans (X64ColdSim.back_in (pc := st.vm.pc) hwf hroom himg hL D.reload h16) fun u hu => ?_
   have hu1 := hu.1
@@ -281,7 +282,7 @@ theorem call_out_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
     (hdepth : ¬ st.vm.frames.size + 1 ≥ ir.cfg.maxCallDepth)
     (ho : OutAt arch ir.version ir.cfg a (compileX64 ir plan).code (land ir plan) (coreN ir plan) vmE (x64FrameBias ir plan.cfg)
       (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase) st tgt t) :
-    ExecReach arch.profile t (Called arch a ir plan vmE (calledVm ir st tgt) tgt) := by
+    ExecReach arch.profile t (fun s => Called arch a ir plan vmE (calledVm ir st tgt) tgt s) := by
   obtain ⟨c0, c1, c2, D⟩ := compiled_disp h hcr.1
   obtain ⟨e, h1, h2, h3⟩ := landing (vmE := vmE) h hcr.1 X himg hhi
   have e19 : land ir plan (ir.numSlots + 19).toUInt32 = finalAt ir plan (ir.numSlots + 19) := land_fixed h (by decide)
@@ -406,7 +407,7 @@ theorem easy_of {i : Insn} {pc : Nat} (hw : wordB ir plan (certsAt ir plan) pc i
 
 /-- **Where the host stands after a step in the text**: at the next word, out of the middle of a block, or behind the block of a
     caller in compiled code. -/
-def Lands (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) : Prop :=
+def Lands (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (vmE : VmState) (st : PackedIrState) (t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   AtMid arch a ir plan vmE st t ∨ LeftMid arch a ir plan vmE st t ∨
   ∃ e, ReturnsTo ir plan st.vm.pc e ∧ (st.vm.pc < ir.numSlots → ir.isLeader st.vm.pc = true) ∧
     certsAt ir plan st.vm.pc = [] ∧ LiveIn arch a ir plan vmE (offAt ir plan e) st 0 t
@@ -420,7 +421,8 @@ theorem Called.lands {vm : VmState} {tgt : Nat} {t : State} (hhi : tgt < ir.numS
 
 /-- What the host has done for the guest's step `st → st'`. After a syscall guest memory may lie elsewhere. -/
 def Followed (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler) (vmE : VmState)
-    (st st' : PackedIrState) (t : State) : Prop :=
+    (st st' : PackedIrState) (t : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Lands arch a ir plan vmE st' t ∨
   ∃ hash HL', sys hash (syscallVm st) = .cont st'.vm ∧ AbiWf (movedAbi a HL') ∧ Lands arch (movedAbi a HL') ir plan st'.vm st' t
 

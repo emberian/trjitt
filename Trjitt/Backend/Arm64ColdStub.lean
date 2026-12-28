@@ -11,6 +11,7 @@ behind the stub, with the guest in its registers. Both hold for a run that meter
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -106,7 +107,8 @@ theorem Fits.deoptEntry (F : Fits ir plan) (h : (cold ir plan).deoptN > 0) : Pla
   exact I.next (keeps_put (.refl _ _) _ (emitArm64ColdDeoptEntry · _ _) (n 23)) (Nat.lt_of_le_of_lt (Nat.le_trans (k24 _ (n 24) _).buf.le big.le) F.code)
 
 /-- What the host has set aside when it is in the stepper on behalf of a stub: the link, on the native stack. -/
-structure Entered (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) (HL : HostLayout) (E : Memory) : Prop where
+structure Entered (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) (HL : HostLayout) (E : Memory)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   root   : Root ir plan env base sp ra fb HL st.vm.frames (r (.GPR 31#5) s) (r (.GPR 30#5) s) (r (.GPR xCallDepth) s) E
   ground : Ground env (r (.GPR 31#5) s - 16#64) fb
   low    : env.stack.base.toNat + 192 ≤ (r (.GPR 31#5) s).toNat

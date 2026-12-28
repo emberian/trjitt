@@ -15,6 +15,7 @@ Proves:
 -/
 
 namespace Trjitt.Backend.X64MemCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf
 open Trjitt.Emit.X64Encoder

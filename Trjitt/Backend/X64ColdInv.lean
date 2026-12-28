@@ -11,6 +11,7 @@ from it and `Cold.of_cs` ends one.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -32,7 +33,7 @@ abbrev topOff (a : X64Abi) : Nat := a.stackDepth - 264
 /-- Guest memory `m`, held by the host under layout `HL`, with what the store helper asks. -/
 structure ColdMem (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (HL : HostLayout) (m : GuestMem)
     (s : State)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   mapped : GuestMapped ver prof.feat (oracleEnv a) HL m s policy
   serv   : HL.Servable prof.feat (oracleEnv a) m s
   tables : TablesHold ver cfg (oracleEnv a) (topOff a) s.proc.mm.mem
@@ -51,7 +52,7 @@ def StackFacts (p : Nat) (G : List Fact) : Prop := ∀ f ∈ G, ∃ o v, f = .w6
 structure Cold (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (img : ByteArray) (p : Nat)
     (G : List Fact) (E : State) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (pc : Nat) (md rf cu rd : BitVec 64)
     (k : Nat) (s : State)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   env   : HostEnv prof a img s
   codeR : X86SpanPerm prof.feat s a.codeSpan .read
   df    : s.cpu.rflags.df = false

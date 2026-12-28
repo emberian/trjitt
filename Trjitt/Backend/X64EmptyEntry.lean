@@ -9,6 +9,7 @@ matters: `emptyEntry_adequate` is `AdequateFor` for every program of this kind.
 -/
 
 namespace Trjitt.Backend.X64EmptyEntry
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -179,7 +180,7 @@ structure EmptyWf (ir : PackedIrProg) (plan : MachPlan) : Prop where
   empty : (ir.getSlot ir.entryPc == .empty) = true
 
 /-- **The C caller has just called the image.** No other state is reached before the return. -/
-structure Called (s : Site) (ir : PackedIrProg) (plan : MachPlan) (st : PackedIrState) (m : HostedState) : Prop where
+structure Called (s : Site) (ir : PackedIrProg) (plan : MachPlan) (st : PackedIrState) (m : HostedState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc     : st.vm.pc = ir.entryPc
   regs   : 11 ≤ st.vm.regs.size
   frames : st.vm.frames = #[]

@@ -10,6 +10,7 @@ and the trampoline, with both resolvers and the `translateLoad` helper in the im
 -/
 
 namespace Trjitt.Backend.X64OpSimCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend Trjitt.Backend.X64CodeBuf Trjitt.Backend.X64EmitOps Trjitt.Backend.X64Emit
@@ -39,7 +40,7 @@ theorem compiled_frontAt (h : DriverFits ir plan) (hsys : plan.hasSyscalls = tru
       (ir.numSlots + 10).toUInt32 (ir.numSlots + 11).toUInt32 (ir.numSlots + 1).toUInt32 := by
   have hgapP : plan.cfg.enableStackFrameGaps = false := hcfg ▸ hgap
   obtain ⟨h1, h2⟩ := compiled_front h hsys hgapP
-  have R := fun wr => resolver_ok h arch.profile (env := oracleEnv a) himg (front_flags hsys hgapP wr)
+  have R := fun wr => resolver_ok (policy := policy) h arch.profile (env := oracleEnv a) himg (front_flags hsys hgapP wr)
   have e : ∀ wr : Bool, (if wr = true then (ir.numSlots + 11).toUInt32 else (ir.numSlots + 10).toUInt32) =
       resolverId (drvTargets ir (drvInp plan)) wr := fun wr => by cases wr <;> rfl
   have hsz : (compileX64 ir plan).code.size < 2 ^ 31 :=

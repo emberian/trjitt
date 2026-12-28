@@ -144,15 +144,17 @@ variable {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s : Ar
 theorem GuestMapped.regions {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) : Regions m :=
   ⟨hm.flat_vaddr, hm.flat_size, hm.ext_sorted, hm.ext_nowrap, hm.ext_flat_disj⟩
 
-theorem piece_size {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {k : Nat} (hk : k < L.count) : (pieceRegion L m k).data.size = (L.ext k).len.toNat := by
+theorem piece_size {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {k : Nat} (hk : k < L.count) : (pieceRegion L m k).data.size = (L.ext k).len.toNat := by
+  haveI := hm.policy_ok
   have p := (X64HostOracle.ReadableTable.piece hm.ext_ok) k hk
   have h1 := p.lo
   have h2 := p.hi
   show ((regionOf m (L.home k)).data.extract _ _).size = _
   rw [ByteArray.size_extract]; omega
 
-theorem piece_get {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) {k : Nat} (hk : k < L.count) {i : Nat} (hi : i < (L.ext k).len.toNat) :
+theorem piece_get {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) {k : Nat} (hk : k < L.count) {i : Nat} (hi : i < (L.ext k).len.toNat) :
     (pieceRegion L m k).data.get! i = (regionOf m (L.home k)).data.get! ((L.ext k).vmAddr.toNat - (regionOf m (L.home k)).vaddr.toNat + i) := by
+  haveI := hm.policy_ok
   have hz := piece_size hm hk
   have p := (X64HostOracle.ReadableTable.piece hm.ext_ok) k hk
   have h1 := p.lo
@@ -184,8 +186,9 @@ theorem region_nowrap {P : HostLayout → GuestMem → Prop} (hm : GuestMapped v
   | table => show (0 : UInt64).toNat + 0 ≤ _; decide
   | ext i => exact hm.ext_nowrap i ho
 
-theorem placed_sized {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) :
+theorem placed_sized {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) :
     ∀ p ∈ placed L m, Sized p.1 := by
+  haveI := hm.policy_ok
   have f1 := hm.flat_vaddr .stack (by decide)
   have f2 := hm.flat_vaddr .input (by decide)
   have f3 := hm.flat_vaddr .heap (by decide)
@@ -218,9 +221,10 @@ theorem placed_sized {P : HostLayout → GuestMem → Prop} [X64HostOracle.Reada
     omega
 
 /-- Every placed region is byte-synced at its host address. -/
-theorem placed_synced {P : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable P] (hm : GuestMapped ver env L m s P) :
+theorem placed_synced {P : HostLayout → GuestMem → Prop} (hm : GuestMapped ver env L m s P) :
     ∀ p ∈ placed L m, ∀ i, i < p.1.data.size →
       s.mem (p.2 + BitVec.ofNat 64 i) = (p.1.data.get! i).toBitVec := by
+  haveI := hm.policy_ok
   intro p hp
   simp only [placed, List.mem_cons, List.mem_map, List.mem_range] at hp
   rcases hp with rfl | rfl | rfl | rfl | ⟨j, hj, rfl⟩

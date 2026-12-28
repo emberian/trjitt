@@ -18,6 +18,7 @@ variable-length (`X64MemCallWhole`) routine components into a single top-level t
 -/
 
 namespace Trjitt.Backend.X64MemCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -40,7 +41,7 @@ open Trjitt.Backend.X64OpSimMem (WinPtr step_mov32mi)
 /-- Outcome of executing a shared memory-wrapper routine from `J` (right after `CALL stub`). -/
 inductive MemOutcome (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout)
     (m : GuestMem) (k : Key) (pro : UInt32) (off : UInt32 → Nat)
-    (hp dep maxD : Nat) (r10 : UInt64) (s0 : State) (s' : State) : Prop
+    (hp dep maxD : Nat) (r10 : UInt64) (s0 : State) (s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
   /-- Refused and jumped to `off pro`. `rcx` is untouched whenever `dep + 1 ≥ maxD`. -/
   | refused (g' : Gprs) (mem' : ZellicX86.Memory) (vec' : VecRegs) (cf' zf' : Bool)
       (is : Is s0.cpu.pkru s0.cpu.rflags.df s' ⟨Addr.add env.code.base (off pro), g', mem', vec', cf', zf'⟩)
@@ -457,7 +458,7 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {H
     and validity of any static sides/bounds encoded in `k`. -/
 structure MemCallEntry (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv)
     (HL : HostLayout) (m : GuestMem) (k : Key) (deepest : UInt8) (bias hp top dep maxD : Nat)
-    (r10 : UInt64) (s0 : State) : Prop where
+    (r10 : UInt64) (s0 : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   probe   : ProbeEntry ver cfg prof.feat env HL m s0 hp top
   hp96    : 96 ≤ hp
   hp56    : hp + 56 ≤ env.stack.len

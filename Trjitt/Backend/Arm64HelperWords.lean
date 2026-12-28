@@ -12,6 +12,7 @@ and `Fits.storeHelper` that they are where the driver's calls go.
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64BranchFrames

@@ -15,6 +15,7 @@ Compositional x86-64 proofs for `X64MemCall.wholeCode` (`k.len = 0`, runtime len
 -/
 
 namespace Trjitt.Backend.X64MemCall
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec

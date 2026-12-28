@@ -9,6 +9,7 @@ cannot tell from theirs. The guest may halt in the middle of a macro.
 -/
 
 namespace Trjitt.Backend.X64ColdMacro
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.ColdOp Trjitt.Backend.X64ColdSim Trjitt.Backend.X64BlockRun

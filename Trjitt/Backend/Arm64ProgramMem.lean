@@ -12,6 +12,7 @@ read through its new pointer, the one the table holds now.
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -21,7 +22,7 @@ open Trjitt.Backend.Arm64Walk Trjitt.Backend.Arm64Call Trjitt.Backend.Arm64Drive
 open Trjitt.Backend.X64HostOracle (HostLayout HostSide ExtEntry flatPtrOff flatLenOff AccountsAt bytes_ext)
 
 /-- **The host holds the guest memory `m`** where the context of `env` says. -/
-structure HostReads (env : HostEnv) (m : GuestMem) (t : ArmState) : Prop where
+structure HostReads (env : HostEnv) (m : GuestMem) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   size    : ∀ rid, env.field64 t (flatLenOff rid) = BitVec.ofNat 64 (getRegion m rid).data.size
   bytes   : ∀ rid i, i < (getRegion m rid).data.size →
               t.mem (env.field64 t (flatPtrOff rid) + BitVec.ofNat 64 i) = ((getRegion m rid).data.get! i).toBitVec
@@ -29,9 +30,11 @@ structure HostReads (env : HostEnv) (m : GuestMem) (t : ArmState) : Prop where
   fit     : ∀ rid, (getRegion m rid).data.size < 2 ^ 64
   /-- The accounts, by the entries of the table: guest address, length, host pointer. -/
   accounts : ∃ L : HostLayout, AccountsAt (fun k e => EntryAt e t (env.field64 t 0x108 + BitVec.ofNat 64 (32 * k))) t.mem (env.field64 t 0x110) m L
+  /-- The context still holds a nonnull host trampoline word. -/
+  tramp   : env.tramp t ≠ 0#64
 
 /-- A host state holds one guest memory: the same regions, up to what the context does not say about flat ones, and the same accounts. -/
-theorem HostReads.unique {env : HostEnv} {m m' : GuestMem} {t : ArmState} (h : HostReads env m t) (h' : HostReads env m' t) :
+theorem HostReads.unique {env : HostEnv} {m m' : GuestMem} {t : ArmState} (h : HostReads env m t X64HostOracle.TableOk) (h' : HostReads env m' t X64HostOracle.TableOk) :
     (∀ rid, (getRegion m' rid).data = (getRegion m rid).data) ∧ m'.extRegions = m.extRegions := by
   have hs : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size := fun rid => by
     have e := congrArg BitVec.toNat ((h'.size rid).symm.trans (h.size rid))
@@ -47,11 +50,11 @@ theorem HostReads.unique {env : HostEnv} {m m' : GuestMem} {t : ArmState} (h : H
 
 /-- What the C caller reads after a run: exit code, meter, halt pc, and after `ok` the result, the guest's memory and, on the host's own
     side, the return data. -/
-def ObservedMem (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (m : ArmState × HostSide) : Prop :=
+def ObservedMem (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (m : ArmState × HostSide) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Observed env.ctx sp ra code vm m.1 ∧ (code = .ok → HostReads env vm.mem m.1 ∧ m.2 = .of vm)
 
 /-- The context and the memory, including the guest bytes on every successful return. -/
-def ObservedAs (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) : Prop :=
+def ObservedAs (env : HostEnv) (sp ra : BitVec 64) (code : ExitCode) (vm : VmState) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   Observed env.ctx sp ra code vm t ∧ (code = .ok → HostReads env vm.mem t)
 
 /-- What is observed of a guest state is observed of any with the same halt, meter, memory and result. -/
@@ -75,7 +78,7 @@ theorem EndKept.byte {ctx : BitVec 64} {M : Memory} {t : ArmState} (h : EndKept 
 
 /-- **At an `exit` of the outermost activation the host still holds the guest's memory.** -/
 theorem hostReads_of_mapped {ver : Version} {env : HostEnv} {L : HostLayout} {m : GuestMem} {s t : ArmState} (hwf : EnvWf env)
-    (h : GuestMapped ver env L m s) (kept : EndKept env.ctx s.mem t) : HostReads env m t := by
+    (h : GuestMapped ver env L m s) (htr : env.tramp s ≠ 0#64) (kept : EndKept env.ctx s.mem t) : HostReads env m t := by
   have hctx := hwf.ctx_canon
   unfold HostSpan.canonicalLa48 la48UserLimit HostEnv.ctxSpan at hctx
   dsimp only at hctx
@@ -111,8 +114,9 @@ theorem hostReads_of_mapped {ver : Version} {env : HostEnv} {L : HostLayout} {m 
     dsimp only at hc
     omega
   refine ⟨fun rid => (field _ (by cases rid <;> decide) (by cases rid <;> decide) (by cases rid <;> decide)).trans (h.flat_len rid), fun rid i hi => ?_, fit,
-    L, (field _ (by decide) (by decide) (by decide)).trans h.ext_count, small, fun i hi => ?_, h.ext_ok,
-    ⟨h.flat_vaddr, h.flat_size, h.ext_sorted, h.ext_nowrap, h.ext_flat_disj⟩, fun i hi k hk => ?_⟩
+    ⟨L, (field _ (by decide) (by decide) (by decide)).trans h.ext_count, small, fun i hi => ?_, h.ext_ok,
+    ⟨h.flat_vaddr, h.flat_size, h.ext_sorted, h.ext_nowrap, h.ext_flat_disj⟩, fun i hi k hk => ?_⟩,
+    by unfold HostEnv.tramp; rw [field 0xB0 (by decide) (by decide) (by decide)]; exact htr⟩
   · rw [field _ (by cases rid <;> decide) (by cases rid <;> decide) (by cases rid <;> decide), h.flat_ptr rid]
     exact (byte _ (.flat rid) i hi).trans (h.flat_sync rid i hi)
   · rw [field _ (by decide) (by decide) (by decide), h.ext_ptr]
@@ -134,7 +138,7 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 theorem endsMem : Ends (ObservedMem env sp ra) ir plan env sys base sp ra fb where
   observed := fun h => h.1
   failed := fun hc ho => ⟨ho, fun e => absurd e hc⟩
-  exit := fun hwf hm kept ho => ⟨ho, fun _ => ⟨hostReads_of_mapped hwf hm.mapped kept, rfl⟩⟩
+  exit := fun hwf hm kept ho => ⟨ho, fun _ => ⟨hostReads_of_mapped hwf hm.mapped hm.ready.nonnull kept, rfl⟩⟩
 
 /-- **Whole runs, with the final memory.** -/
 theorem covered_run_mem {H : HostCallContract ir.version env sys} (X : Setting ir plan H base fb)

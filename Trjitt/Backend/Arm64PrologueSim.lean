@@ -14,6 +14,7 @@ library's exec entry points before they call the image.
 -/
 
 namespace Trjitt.Backend.Arm64Call
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -80,7 +81,7 @@ theorem prologueWords_emitted (b : CodeBuf) (ver : Version) (cfg : AgaveConfig) 
 /-! ## What the caller owes -/
 
 /-- **The C call of an image on guest state `vm`.** `fb` is where the prologue puts its frame. -/
-structure AbiCall (ver : Version) (env : HostEnv) (fb ra : BitVec 64) (vm : VmState) (s : ArmState) : Prop where
+structure AbiCall (ver : Version) (env : HostEnv) (fb ra : BitVec 64) (vm : VmState) (s : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   err    : r .ERR s = .None
   ctx    : r (.GPR xCtx) s = env.ctx
   link   : r (.GPR 30#5) s = ra

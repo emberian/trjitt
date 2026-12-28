@@ -17,6 +17,7 @@ does not write their base register. Nothing in it can halt. `body_run` (`X64Cert
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64OpSimRegMacro
 open Trjitt.Backend.X64QuotSlot (QuotSlot quot_took quot_host)
@@ -322,7 +323,7 @@ structure Holds (HL : HostLayout) (w0 w1 : Bool) (g : WindowGuardPlan) (st : Pac
 
 /-- What an operation does to the window registers. -/
 def WinRegs (op : IrOpView) (w0 w1 : Bool) (s t : State) : Prop :=
-  t.cpu.vec = s.cpu.vec ∧ ((opClobbersWinRegs op).1 = false → t.cpu.gpr.get rdx = s.cpu.gpr.get rdx) ∧
+  (∀ i : Fin 16, xmmLo t i = xmmLo s i) ∧ ((opClobbersWinRegs op).1 = false → t.cpu.gpr.get rdx = s.cpu.gpr.get rdx) ∧
   ((opClobbersWinRegs op).2 = false → t.cpu.gpr.get rcx = s.cpu.gpr.get rcx) ∧
   (w0 = true → s.cpu.gpr.get rdx = xmmLo s 5 → t.cpu.gpr.get rdx = xmmLo t 5) ∧
   (w1 = true → s.cpu.gpr.get rcx = xmmLo s 6 → t.cpu.gpr.get rcx = xmmLo t 6)
@@ -330,7 +331,12 @@ def WinRegs (op : IrOpView) (w0 w1 : Bool) (s t : State) : Prop :=
 theorem winRegs_keep {op : IrOpView} {w0 w1 : Bool} {s t : State} {rs : List X64Reg} (hv : t.cpu.vec = s.cpu.vec)
     (hk : X64StoreFault.Keep rs s.cpu.gpr t.cpu.gpr) (h1 : rdx ∉ rs) (h2 : rcx ∉ rs) : WinRegs op w0 w1 s t := by
   have hx : ∀ i, xmmLo t i = xmmLo s i := fun i => by unfold xmmLo; rw [hv]
-  exact ⟨hv, fun _ => hk _ h1, fun _ => hk _ h2, fun _ h => by rw [hk _ h1, hx]; exact h, fun _ h => by rw [hk _ h2, hx]; exact h⟩
+  exact ⟨hx, fun _ => hk _ h1, fun _ => hk _ h2, fun _ h => by rw [hk _ h1, hx]; exact h, fun _ h => by rw [hk _ h2, hx]; exact h⟩
+
+/-- A held window survives widening of the host layout. -/
+theorem Holds.wider {HL HL' : HostLayout} {w0 w1 : Bool} {g : WindowGuardPlan} {st : PackedIrState} {s : State}
+    (h : Holds HL w0 w1 g st s) (hw : HL.Wider HL') : Holds HL' w0 w1 g st s :=
+  ⟨⟨h.ptr.1, h.ptr.2.wider hw⟩, h.home⟩
 
 /-- A held window stays held over an operation that leaves its base register alone. -/
 theorem Holds.step {HL : HostLayout} {w0 w1 : Bool} {g : WindowGuardPlan} {st st' : PackedIrState} {s t : State} {op : IrOpView}
@@ -338,8 +344,7 @@ theorem Holds.step {HL : HostLayout} {w0 w1 : Bool} {g : WindowGuardPlan} {st st
     (hr : WinRegs op w0 w1 s t) (hl : Spares op st st') (hb : op.defRegMask &&& IrOpView.regBit g.baseReg = 0) :
     Holds HL w0 w1 g st' t := by
   obtain ⟨hp, hh⟩ := h
-  obtain ⟨rv, r0, r1, m0, m1⟩ := hr
-  have hx : ∀ i, xmmLo t i = xmmLo s i := fun i => by unfold xmmLo; rw [rv]
+  obtain ⟨hx, r0, r1, m0, m1⟩ := hr
   have key : t.cpu.gpr.get (winHostReg g.winSlot) = s.cpu.gpr.get (winHostReg g.winSlot) := by
     rcases hslot with e | e <;> simp only [scratches, spillOf, e, winHostReg, mirror] at hsc hh ⊢
     · by_cases hc : (opClobbersWinRegs op).1 = true
@@ -401,7 +406,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     obtain ⟨e1, e2⟩ := hE _ _ g9
     refine ⟨1, st', mt, k, .inl ⟨g1, rfl⟩, g6, g2, g5, ?_, g7, g8, e1, e2⟩
     rw [g3, h1]; exact Int.le_of_eq (cu_pred_toInt (by omega)).symm
-  have mem : ∀ {rs : List X64Reg}, rdx ∉ rs → rcx ∉ rs → ∀ st' t, MemEff ir.version ir.cfg a.profile.feat env HL L top rs st ms.1 st' t →
+  have mem : ∀ {rs : List X64Reg}, rdx ∉ rs → rcx ∉ rs → ∀ st' t, MemEff ir.version ir.cfg a.profile.feat env HL L top rs policy st ms.1 st' t →
       MemInv ir.version ir.cfg a.profile.feat env HL L top st' t ∧ WinRegs op w0 w1 ms.1 t := fun h1 h2 st' t e =>
     ⟨e.1, winRegs_keep e.2.2 e.2.1 h1 h2⟩
   have nd : ∀ d : Fin 10, rdx ∉ [hostReg d] ∧ rcx ∉ [hostReg d] := by decide
@@ -411,13 +416,13 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     have h1 : opCuMax op = 1 := by cases h <;> rfl
     rw [h1] at hrel
     exact one h1 (.inr rfl) (alu_emitX64Op a env.code.base (sys := sys) h hcu hpc hcold hopv (fun src he => srcOk_of hM (hs src he))
-      hrel hw wf ext hat) fun st' t e => ⟨memInv_quiet e.quiet hM, e.quiet.vec, e.2.1, e.2.2.1, e.2.2.2.1, e.2.2.2.2⟩
+      hrel hw wf ext hat) fun st' t e => ⟨memInv_quiet e.quiet hM, fun i => xmmLo_of_vec e.quiet.vec i, e.2.1, e.2.2.1, e.2.2.2.1, e.2.2.2.2⟩
   | fusedOp h =>
     rw [← hopv] at h ext hfund hrel
     obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9, g10, g11⟩ := macro_emitX64Op a env.code.base (sys := sys) (b := b) (tk := tk) h hcu hpc hcold
       (srcOk_of hM (by decide)) (by omega) hrel hw wf ext hat
     rw [hopv] at g1 g2 g3 g8 hfund
-    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, g9.vec, fun _ => g10, fun _ => g11, fun _ h => ?_, fun _ h => ?_⟩
+    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, fun i => xmmLo_of_vec g9.vec i, fun _ => g10, fun _ => g11, fun _ h => ?_, fun _ h => ?_⟩
     · rw [g3]; exact Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm
     · rw [g10, h]; unfold xmmLo; rw [g9.vec]
     · rw [g11, h]; unfold xmmLo; rw [g9.vec]
@@ -426,7 +431,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     obtain ⟨c, hc, st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9, g10, g11⟩ := fork_emitX64Op a env.code.base (sys := sys) (b := b) (tk := tk) h hcu hpc
       hcold (by omega) hrel hw wf ext hat
     rw [hopv] at g2 g8 hfund hc
-    refine ⟨c, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, g9.vec, fun _ => g10, fun _ => g11, fun _ h => ?_, fun _ h => ?_⟩
+    refine ⟨c, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, fun i => xmmLo_of_vec g9.vec i, fun _ => g10, fun _ => g11, fun _ h => ?_, fun _ h => ?_⟩
     · rw [g3, int64_sub_nat_toInt_exact _ _ (by omega)]; omega
     · rw [g10, h]; unfold xmmLo; rw [g9.vec]
     · rw [g11, h]; unfold xmmLo; rw [g9.vec]
@@ -435,7 +440,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     obtain ⟨st', mt, k, g1, g2, g3, -, g5, g6, g7, g8, g9, g10, g11⟩ := quot_host a env.code.base (sys := sys) (b := b) (tk := tk) h hcu hpc hcold
       (srcOk_of hM (by decide)) (by omega) hrel hw wf ext hat
     rw [hopv] at g1 g2 g3 g8 hfund h
-    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, g9.vec, fun hc => ?_, fun _ => g10, fun hw0 h => ?_, fun _ h => ?_⟩
+    refine ⟨_, st', mt, k, g1, g6, g2, g5, ?_, g7, g8, memInv_quiet g9 hM, fun i => xmmLo_of_vec g9.vec i, fun hc => ?_, fun _ => g10, fun hw0 h => ?_, fun _ h => ?_⟩
     · rw [g3]; exact Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm
     · cases h <;> cases hc
     · have e : xmmLo mt.1 5 = xmmLo ms.1 5 := by unfold xmmLo; rw [g9.vec]
@@ -487,7 +492,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     rw [← hguest] at hstep
     have hp := hM.inv.proc
     refine ⟨_, _, ms, 0, hstep, .zero _, rfl, rfl, Int.le_of_eq (int64_sub_nat_toInt_exact _ _ (by omega)).symm, ⟨x64SimRel_of_regs hrel.1 rfl, ?_⟩, hat,
-      hM.sameMem rfl rfl rfl rfl hp.ac hM.df hp.shstk rfl rfl rfl, rfl, fun _ => rfl, fun _ => rfl, fun _ h => h, fun _ h => h⟩
+      hM.sameMem rfl rfl rfl rfl hp.ac hM.df hp.shstk rfl rfl rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ h => h, fun _ h => h⟩
     rw [hrel.2]
     exact cu_debit_steps st.vm.cu n (Nat.max 1 c.toNat)
   | window ws wr base mo span hws =>
@@ -495,7 +500,7 @@ theorem guarded_host {tk : EmitTasks} {b : CodeBuf} (hop : GuardedOp ir fast F x
     rw [h1] at hrel
     exact one h1 (.inl rfl) (sim_checkedWindow (sys := sys) hws hopv hcu hpc hcold hM hrel hat) fun st' t e => by
       obtain ⟨⟨e1, rfl, -⟩, -⟩ := e
-      exact ⟨e1, rfl, fun _ => rfl, fun _ => rfl, fun _ h => h, fun _ h => h⟩
+      exact ⟨e1, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ h => h, fun _ h => h⟩
   | frameLoad w d off hf hfit hx =>
     have e : (emitX64Op ir plan ⟨tk, b⟩ st.vm.pc (.fastFrameLoad w d.val.toUInt8 off) paid cuB w0 w1 false none).cb =
         emitX64FastFrameLoad b w d.val.toUInt8 (x64FrameDisp L.bias off) := by rw [← hbias]; rfl

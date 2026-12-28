@@ -9,6 +9,7 @@ a division, or an access violation.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -73,7 +74,7 @@ theorem word_fields {tok : Token} (ht : ColdTok ver tok) : (unpackColdWord tok.1
 
 /-- The host at the word label, with the word's address in `x15`. -/
 def AtWordLabel (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64)
-    (pc : Nat) (md rf cu rd : BitVec 64) (q k : Nat) (t : ArmState) : Prop :=
+    (pc : Nat) (md rf cu rd : BitVec 64) (q k : Nat) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ G, On base img k ⟨G, noF, t.mem⟩ t ∧ Loop env sp fb dep pc md rf cu G ∧ G 1#5 = rd ∧ G 15#5 = base + BitVec.ofNat 64 q ∧ Held ver env sp fb lr HL m R E t
 
 /-- **One decoded word**, whatever the host's meter `mc`. -/
@@ -81,7 +82,7 @@ theorem op_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt en
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {tok : Token} (ht : ColdTok ver tok) {st : PackedIrState} (hsz : 11 ≤ st.vm.regs.size) {mc : BitVec 64}
     {q : Nat} (hT : TokAt img q tok) (hpos : ¬ st.vm.cu ≤ 0) (cold : Bool)
     (A : AtOp ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf mc rd q (unpackColdWord tok.1) (T (lid n 5) + 1) G t) :
-    OGo H g t (SteppedAt ver env sp fb lr dep E base img T n HL md rf mc rd st (stepToken prog sys tok st cold)) := by
+    OGo H g t (fun u => SteppedAt ver env sp fb lr dep E base img T n HL md rf mc rd st (stepToken prog sys tok st cold) u) := by
   have hstep : stepToken prog sys tok st cold = stepOpView prog sys (decodeCold tok) { st with coldMidBlock := cold } cold := by simp only [stepToken, hpos, ↓reduceIte]
   rw [hstep]
   cases ht with
@@ -109,7 +110,7 @@ theorem word_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt 
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {tok : Token} (ht : ColdTok ver tok) {st : PackedIrState} (hsz : 11 ≤ st.vm.regs.size) (hmd : md ≠ 1#64)
     {q : Nat} (hT : TokAt img q tok) (hpos : ¬ st.vm.cu ≤ 0) (cold : Bool)
     (h : AtWordLabel ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc md rf st.vm.cu.toBitVec rd q (T (lid n 25)) t) :
-    OGo H g t (Stepped ver env sp fb lr dep E base img T n HL md rf rd st (stepToken prog sys tok st cold)) := by
+    OGo H g t (fun u => Stepped ver env sp fb lr dep E base img T n HL md rf rd st (stepToken prog sys tok st cold) u) := by
   obtain ⟨G, on, L, h1, h15, Hd⟩ := h
   obtain ⟨hd, hr⟩ := word_fields ht
   refine OGo.trans (to_decode C I g0 on L h1 Hd hmd hpos h15 hT.word ht.opc_ne hd hr).lift fun u ⟨G', A⟩ => ?_
@@ -121,7 +122,7 @@ def HaltLabel (code : ExitCode) (j : Nat) : Prop := code = .outOfCompute ∧ j =
 /-- From the loop head to the word label. -/
 theorem to_word (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) {rp rp' i : Nat} (hr : RefAt img rp i rp')
     (h : Cold ver env sp fb lr dep E base img HL m R pc md rf cu (base + BitVec.ofNat 64 rp) (T (lid n 0)) t) :
-    Go t (AtWordLabel ver env sp fb lr dep E base img HL m R pc md rf cu (base + BitVec.ofNat 64 rp') (4 * T P.pool + 8 * i) (T (lid n 25))) := by
+    Go t (fun u => AtWordLabel ver env sp fb lr dep E base img HL m R pc md rf cu (base + BitVec.ofNat 64 rp') (4 * T P.pool + 8 * i) (T (lid n 25)) u) := by
   obtain ⟨G, on, L, h1, Hd⟩ := h
   refine (fetch_run I g0.wf Hd.image C.fetch C.word hr on h1).mono fun u ⟨G', hu, e1, e15, hs⟩ => ?_
   exact ⟨G', hu.weak (fun _ => rfl) hu.mem.symm (fun _ _ h => h), L.same hs (by decide), e1, e15, Hd.congr g0 hu.mem⟩
@@ -155,18 +156,20 @@ theorem end_loop (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Gr
   exact ⟨G1, hu.weak (fun _ => rfl) hu.mem.symm (fun _ _ h => h), L.same hs (by decide), (hs _ (by decide)).trans h1, Hd.congr g0 hu.mem⟩
 
 /-- Where a metered run over the words of a block is behind them: back at its caller if units are left, or at the guest's halt. -/
-def Metered (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout) (rf : BitVec 64) :
-    PackedStepOutcome → ArmState → Prop
-  | .cont st', t => ∃ HL' rd', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc 0#64 rf st'.vm.cu.toBitVec rd' (T (lid n (if st'.vm.cu ≤ 0 then 10 else 9))) t
-  | .halt code vm, t => ∃ HL' m' rd' j, HaltLabel code j ∧ Cold ver env sp fb lr dep E base img HL' m' (regOf vm) vm.pc 0#64 rf vm.cu.toBitVec rd' (T (lid n j)) t
-  | _, _ => False
+def Metered (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (T : UInt32 → Nat) (n : Nat) (HL : HostLayout) (rf : BitVec 64)
+    (o : PackedStepOutcome) (t : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
+  match o with
+  | .cont st' => ∃ HL' rd', HL'.flatPtr = HL.flatPtr ∧ Cold ver env sp fb lr dep E base img HL' st'.vm.mem (regOf st'.vm) st'.vm.pc 0#64 rf st'.vm.cu.toBitVec rd' (T (lid n (if st'.vm.cu ≤ 0 then 10 else 9))) t
+  | .halt code vm => ∃ HL' m' rd' j, HaltLabel code j ∧ Cold ver env sp fb lr dep E base img HL' m' (regOf vm) vm.pc 0#64 rf vm.cu.toBitVec rd' (T (lid n j)) t
+  | _ => False
 
 /-- **A cold run** of a block's words: it ends where the guest's run over them does. -/
 theorem cold_run (hs : ServesFaults H) (C : CoreAt base img T n P) (I : ImageAt env base img) (g0 : Ground env sp fb) (Hp : Helps ver base img (T P.tl) (T P.ts)) {prog : PackedIrProg}
     (hver : prog.version = ver) (hgap : prog.cfg.enableStackFrameGaps = false) {toks : List Token} {rp : Nat} (hS : StreamAt img (4 * T P.pool) toks rp) :
     ∀ {st : PackedIrState} {HL : HostLayout} {t : ArmState}, (∀ t ∈ toks, ColdTok ver t) → 11 ≤ st.vm.regs.size →
     Cold ver env sp fb lr dep E base img HL st.vm.mem (regOf st.vm) st.vm.pc 0#64 rf st.vm.cu.toBitVec (base + BitVec.ofNat 64 rp) (T (lid n 0)) t →
-    OGo H g t (Metered ver env sp fb lr dep E base img T n HL rf (runToks prog sys toks st)) := by
+    OGo H g t (fun u => Metered ver env sp fb lr dep E base img T n HL rf (runToks prog sys toks st) u) := by
   induction hS with
   | @stop rp rp' hr h0 =>
     intro st HL t _ _ h

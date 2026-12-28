@@ -15,6 +15,7 @@ An `Arm64Site` is a placement, because `VerifiedTarget` reads the exit code and 
 -/
 
 namespace Trjitt.Backend.Arm64AdequacyBundle
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -51,7 +52,7 @@ structure Arm64SiteWf (s : Arm64Site) : Prop where
 theorem siteWf_inhabited (ra : BitVec 64) : Arm64SiteWf ⟨codeAt, ctxAt, frameBase (2 ^ 31 - 1), ra⟩ := ⟨rfl, rfl, rfl⟩
 
 /-- **A host** for the image `art` of a version `ver` program compiled for `cfg`: what its callbacks do, and that the placement has room. -/
-structure Arm64Host (s : Arm64Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (sys : SyscallHandler) where
+structure Arm64Host (s : Arm64Site) (art : CompiledArtifact) (ver : Version) (cfg : AgaveConfig) (sys : SyscallHandler) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) where
   env    : HostEnv
   call   : HostCallContract ver env sys
   serves : ServesFaults call
@@ -107,10 +108,10 @@ variable {ir : PackedIrProg} {plan : MachPlan} {env : HostEnv} {sys : SyscallHan
 
 /-- The simulation relation, at states with the image loaded. -/
 def Linked (ir : PackedIrProg) (plan : MachPlan) (H : HostCallContract ir.version env sys) (base sp ra fb : BitVec 64) (st : PackedIrState) (m : ArmHostedState) : Prop :=
-  Rel (ObservedMem env sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m ∧ CodeBuf.LoadedArm64 m.1 base (image ir plan)
+  Rel (ObservedMem env sp ra) ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st m ∧ CodeBuf.LoadedArm64 m.1 base (image ir plan)
 
 /-- The image is loaded at every state of the relation, or the host is on its way to the guest's halt. -/
-theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m : ArmHostedState} (h : Rel (ObservedMem env sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb) st m) :
+theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m : ArmHostedState} (h : Rel (ObservedMem env sp ra) ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st m) :
     CodeBuf.LoadedArm64 m.1 base (image ir plan) ∨ ∃ code vm, Fated ir sys code vm st ∧ ∃ k t, 1 ≤ k ∧ StepN (oracleMachine H) k m t ∧ ObservedMem env sp ra code vm t := by
   induction h with
   | start vm hst he hz hg hF hsp hat C => exact .inl hat.1
@@ -124,7 +125,7 @@ theorem _root_.Trjitt.Backend.Arm64ProgramSim.Rel.loaded {st : PackedIrState} {m
   | broke code vm hd k t hk run ho => exact .inr ⟨code, vm, hd, k, t, hk, run, ho⟩
 
 /-- One guest step matched by the host, with the image loaded behind the match. A host on its way to the guest's halt waits. -/
-theorem linked_match (X : Setting ir plan H base fb) (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb (InText ir plan env base sp ra fb)) {st : PackedIrState} {m : ArmHostedState}
+theorem linked_match (X : Setting ir plan H base fb) (hcold : ColdTo (ObservedMem env sp ra) ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s)) {st : PackedIrState} {m : ArmHostedState}
     (h : Linked ir plan H base sp ra fb st m) :
     (∃ c st' k m', Took ir sys c st st' ∧ StepN (oracleMachine H) k m m' ∧ Linked ir plan H base sp ra fb st' m') ∨
     ∃ code vm' k m', X64ColdMacro.HaltsAt ir sys code vm' st ∧ 1 ≤ k ∧ StepN (oracleMachine H) k m m' ∧ ObservedMem env sp ra code vm' m' := by
@@ -173,7 +174,7 @@ def simOf {ir : PackedIrProg} {sys : SyscallHandler} {M : HostMachine ArmHostedS
 /-! ## 3. The bundle, for one program -/
 
 /-- **An adequate simulation of one program**: the fields of `TargetAdequacyBundle` that speak of a program, at `ir` and `plan`. -/
-structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) : Type where
+structure AdequateFor (ir : PackedIrProg) (plan : MachPlan) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Type where
   sim : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys), TargetSyscallWf sys →
     PackedSegmentSimSpec host.machine packedSemantics ir sys
   units : ∀ (s : Arm64Site) {sys : SyscallHandler} (host : Arm64Host s (compileArm64 ir plan) ir.version ir.cfg sys) (hsys : TargetSyscallWf sys) (pc : Nat),
@@ -195,7 +196,7 @@ theorem host_entered {s : Arm64Site} (hs : Arm64SiteWf s) {art : CompiledArtifac
     (hm : vm.mem = canonicalStackGuestMem ver (cfg.maxCallDepth * cfg.stackFrameSize)) (hr : vm.getReg 10 = 0x200000000 + cfg.stackFrameSize.toUInt64)
     (hG : cfg.enableStackFrameGaps = false) (hD : 0 < cfg.maxCallDepth) (hL : cfg.maxCallDepth < 2 ^ 31)
     (hF : cfg.stackFrameSize < 2 ^ 31) (hS : cfg.maxCallDepth * cfg.stackFrameSize ≤ 2 ^ 20) :
-    ∃ (host : Arm64Host s art ver cfg sys) (m : ArmHostedState), Entered host vm m := by
+    ∃ (host : Arm64Host s art ver cfg sys X64HostOracle.TableOk) (m : ArmHostedState), Entered host vm m := by
   obtain ⟨base, ctx, fb, ra⟩ := s
   obtain ⟨h1, h2, h3⟩ := hs
   dsimp only at h1 h2 h3

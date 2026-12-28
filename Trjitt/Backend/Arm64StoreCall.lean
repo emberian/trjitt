@@ -10,6 +10,7 @@ guest refuses the store. A pending copy-on-write entry goes through one host cal
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -36,7 +37,7 @@ structure StoreKept (env : HostEnv) (T : Nat) (s t : ArmState) : Prop where
               x.toNat < env.stack.base.toNat + env.stack.len → (x.toNat < T ∨ T + 160 ≤ x.toNat) → t.mem x = s.mem x
 
 /-- The host side of the memory invariant for guest memory `m`. -/
-structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+structure HostMem (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (T : Nat) (t : ArmState) (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   mapped : GuestMapped ver env L m t P
   tables : RegionTables ver L m T t
   ready  : HostReady env t
@@ -56,7 +57,7 @@ inductive StoreAnswer (L : HostLayout) (m : GuestMem) (v : UInt64) (w : MemWidth
 /-- The state after one call entered at `s`. The host may have moved ext regions, so the layout may
     be another one; the flat regions stay. -/
 structure StoreOut (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMem) (F : Nat) (v : UInt64)
-    (w : MemWidth) (s t : ArmState) : Prop where
+    (w : MemWidth) (s t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   ret    : StoreReturned env F s t
   ready  : HostReady env t
   mapped : ∃ L' : HostLayout, L'.flatPtr = L.flatPtr ∧ GuestMapped ver env L' m t ∧
@@ -64,7 +65,7 @@ structure StoreOut (ver : Version) (env : HostEnv) (L : HostLayout) (m : GuestMe
 
 /-- What the helper maintains between its pushes and its pops. -/
 structure Live (ver : Version) (env : HostEnv) (L L' : HostLayout) (m : GuestMem) (F : Nat) (v : UInt64)
-    (s u : ArmState) (P : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (s u : ArmState) (P : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   inside : InStore env F s u
   flat   : L'.flatPtr = L.flatPtr
   mapped : GuestMapped ver env L' m u P

@@ -16,6 +16,7 @@ LNSym keeps instructions apart from data memory. The dispatcher reads its table 
 -/
 
 namespace Trjitt.Backend.Arm64FaultPath
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

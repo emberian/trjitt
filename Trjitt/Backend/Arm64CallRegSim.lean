@@ -9,6 +9,7 @@ bad target go to their stubs, and `callReg_halt` takes them to the C caller.
 -/
 
 namespace Trjitt.Backend.Arm64Call
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

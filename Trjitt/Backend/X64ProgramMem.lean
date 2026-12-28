@@ -14,6 +14,7 @@ the results in the context (`EndKept`).
 -/
 
 namespace Trjitt.Backend.X64ProgramMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -21,7 +22,7 @@ open Trjitt.Emit.MemAndCallSim
 open Trjitt.Backend.X64Adequacy Trjitt.Backend.X64HostOracle Trjitt.Backend.X64OpSimCall
 
 /-- **The host holds the guest memory `m`** where the context of `a` says. -/
-structure HostReads (a : X64Abi) (m : GuestMem) (t : State) : Prop where
+structure HostReads (a : X64Abi) (m : GuestMem) (t : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   size    : ∀ rid, (oracleEnv a).field64 t.proc.mm.mem (flatLenOff rid) = BitVec.ofNat 64 (getRegion m rid).data.size
   bytes   : ∀ rid i, i < (getRegion m rid).data.size →
               t.proc.mm.mem.readByte (Addr.add ((oracleEnv a).field64 t.proc.mm.mem (flatPtrOff rid)) i) = ((getRegion m rid).data.get! i).toBitVec
@@ -32,7 +33,7 @@ structure HostReads (a : X64Abi) (m : GuestMem) (t : State) : Prop where
               t.proc.mm.mem.readByte ((oracleEnv a).field64 t.proc.mm.mem 0x110) m L
 
 /-- A host state holds one guest memory: the same regions, up to what the context does not say about flat ones, and the same accounts. -/
-theorem HostReads.unique {a : X64Abi} {m m' : GuestMem} {t : State} (h : HostReads a m t) (h' : HostReads a m' t) :
+theorem HostReads.unique {a : X64Abi} {m m' : GuestMem} {t : State} (h : HostReads a m t TableOk) (h' : HostReads a m' t TableOk) :
     (∀ rid, (getRegion m' rid).data = (getRegion m rid).data) ∧ m'.extRegions = m.extRegions := by
   have hs : ∀ rid, (getRegion m' rid).data.size = (getRegion m rid).data.size := fun rid => by
     have e := congrArg BitVec.toNat ((h'.size rid).symm.trans (h.size rid))

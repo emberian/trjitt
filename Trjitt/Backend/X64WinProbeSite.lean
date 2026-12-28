@@ -10,6 +10,7 @@ the sibling window register survive both ways.
 -/
 
 namespace Trjitt.Backend.X64WinProbeSite
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -83,8 +84,8 @@ theorem winPtr_nowrap {m : GuestMem} {va span : Nat} {wr : Bool} {p : Addr}
         rw [hm.flat_vaddr rid hr]; cases rid <;> decide
       omega
   | ext i hi lo hb _ _ =>
-    have h1 := X64StoreFaultGuest.region_nowrap hm (hm.ext_ok.home i hi).1
-    have h2 := (hm.ext_ok.piece i hi).hi
+    have h1 := X64StoreFaultGuest.region_nowrap hm (hm.policy_ok.home hm.ext_ok i hi).1
+    have h2 := (hm.policy_ok.piece hm.ext_ok i hi).hi
     omega
 
 /-- A run that writes only below `rsp` and the remembered ext index keeps the block invariant. -/
@@ -131,7 +132,8 @@ variable {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {HL : HostLayout} {
 
 /-- The stub `tid` names is the probe of `g`, emitted at `bs`, and its resolver is at `res`. -/
 structure ProbeBound (prof : Profile) (ver : Version) (env : HostEnv) (cb bs : CodeBuf)
-    (offs : Array UInt32) (ptid tid miss res : UInt32) (g : WindowGuardPlan) : Prop where
+    (offs : Array UInt32) (ptid tid miss res : UInt32) (g : WindowGuardPlan)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   ext   : X64Ext (probeStub bs (winHostReg g.winSlot) (sib g.winSlot) (tblOf g.writable) g.span miss
             res g.writable) cb
   wf    : CodeBufFixupsWf bs
@@ -145,7 +147,7 @@ structure ProbeBound (prof : Profile) (ver : Version) (env : HostEnv) (cb bs : C
   resLe : offs[res.toNat]!.toNat ≤ cb.bytes.size
   resIn : x64RemapOff cb offs offs[res.toNat]!.toNat < (finalizeX64CodeBuf cb offs ptid).1.size
   code  : ResolvesAt prof ver env (finalizeX64CodeBuf cb offs ptid).1
-            (x64RemapOff cb offs offs[res.toNat]!.toNat) g.writable
+            (x64RemapOff cb offs offs[res.toNat]!.toNat) g.writable policy
 
 theorem missCode_imp {P Q : Nat → List Byte → Prop} {w o : X64Reg} {span : UInt32} {T M : Nat}
     (hi : ∀ k bs, P k bs → Q k bs) (c : MissCode P w o span T M) : MissCode Q w o span T M where
@@ -204,7 +206,7 @@ theorem codeK_at {feat : Features} {s : State} {hp k : Nat} {img : ByteArray} {b
 /-- The code at image offset `T`, called with a window's guest address in `w`, returns its host pointer
     or 0 there with `ZF` telling which, and keeps the sibling. -/
 def StubAt (prof : Profile) (ver : Version) (cfg : AgaveConfig) (env : HostEnv) (img : ByteArray) (T : Nat)
-    (w : X64Reg) (span : Nat) (wr : Bool) : Prop :=
+    (w : X64Reg) (span : Nat) (wr : Bool) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hp top : Nat) (va : UInt64),
     ProbeEntry ver cfg prof.feat env HL m s hp top → CodeBuf.LoadedX64 prof.feat s env.code.base img →
     s.cpu.rip = Addr.add env.code.base T → s.cpu.gpr.get w = va.toBitVec →

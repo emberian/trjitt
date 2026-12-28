@@ -12,6 +12,7 @@ indirect call (`Covered.text`). No part of it is a check.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim
@@ -76,7 +77,7 @@ theorem _root_.Trjitt.Backend.Arm64ProgramSim.Headed.mono {O' : ExitCode → VmS
   · exact ⟨n, u, run, .inr (.inr (.inr ⟨code, vm, hd, n', v, h1, h2, hO h3⟩))⟩
 
 /-- **A covered program gets all it asks of the cold paths.** -/
-theorem cold_served (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) : ColdTo O ir plan H base sp ra fb (InText ir plan env base sp ra fb) :=
+theorem cold_served (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) : ColdTo O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) :=
   cold_of X hO (fun i hi => (failed_block X hi).mono fun h => hO.failed h.1 h.2) (fun G A hc => (headed X G A hc).mono fun h => hO.failed h.1 h.2) X.cov.text
 
 #trjitt_verify_axioms Trjitt.Backend.Arm64ProgramSim.Covered.text

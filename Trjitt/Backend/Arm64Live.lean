@@ -12,6 +12,7 @@ slot's stub. `Stopped.halts` runs stub, dispatcher and epilogue back to the C ca
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -77,10 +78,11 @@ theorem Stopped.halts {vm : VmState} {n q : Nat} {t : ArmState} (h : Stopped ir 
 /-! ## Between slots -/
 
 /-- **The host between two slots.** -/
-structure Live (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (n i : Nat) (s : ArmState) : Prop where
+structure Live (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (n i : Nat) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   rel    : Boundary s st n
   at'    : AtWord base (image ir plan) i s
-  inv    : ∃ arena o, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s ∧ FramesOk ir plan o st.vm.frames
+  inv    : ∃ arena o, MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s policy ∧ FramesOk ir plan o st.vm.frames
   caller : Caller env.ctx sp ra fb s.mem
   size   : 11 ≤ st.vm.regs.size
   cold   : st.coldMidBlock = false
@@ -154,6 +156,28 @@ theorem Live.loaded {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState} {
     (hc : st'.coldMidBlock = false) : Live ir plan env base sp ra fb st' n' j t := by
   obtain ⟨a, o, I, F⟩ := h.inv
   exact ⟨hb, ha, ⟨a, o, memInv_slowLoaded hd hq I, by rw [hq.2.2.1]; exact F⟩, Caller.congr h.caller (fun x h1 h2 => hq.1.mem x (h.above64 h1 h2).1 (h.above64 h1 h2).2),
+    Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
+
+/-- A slow load or key loop that may have opened lazy-read rows and refreshed `[fb, fb+160)`. -/
+theorem Live.afterOracle {st st' : PackedIrState} {n n' i j : Nat} {s t : ArmState}
+    {arena : NativeArena} {o : Nat → Bool} {L L' : HostLayout}
+    (h : Live ir plan env base sp ra fb st n i s)
+    (I : MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st s)
+    (F : FramesOk ir plan o st.vm.frames)
+    (hroom : fb.toNat + 192 ≤ env.stack.base.toNat + env.stack.len)
+    (hL : ∀ rid, L.flatPtr rid = arena.regionPtr rid) (hp : L'.flatPtr = L.flatPtr)
+    (hm : st'.vm.mem = st.vm.mem) (hfr : st'.vm.frames = st.vm.frames) (h10 : st'.vm.getReg 10 = st.vm.getReg 10)
+    (reg : ∀ rn : BitVec 5, rn ∈ ([0#5, 29#5, 30#5, 31#5, Arm64IsaLemmas.xCallDepth, Arm64IsaLemmas.xFrameTop] : List (BitVec 5)) →
+      r (.GPR rn) t = r (.GPR rn) s)
+    (above : ∀ a : BitVec 64, (r (.GPR 31#5) s).toNat ≤ a.toNat → a.toNat < env.stack.base.toNat + env.stack.len →
+      (a.toNat < fb.toNat ∨ fb.toNat + 160 ≤ a.toNat) → t.mem a = s.mem a)
+    (hm' : HostMem ir.version env L' st.vm.mem fb.toNat t)
+    (hb : Boundary t st' n') (ha : AtWord base (image ir plan) j t)
+    (hz : st'.vm.regs.size = st.vm.regs.size) (hc : st'.coldMidBlock = false) :
+    Live ir plan env base sp ra fb st' n' j t := by
+  have hr := I.stackRoom
+  exact ⟨hb, ha, ⟨arena, o, memInv_oracle hL hp hm hfr h10 reg above hm' I, by rw [hfr]; exact F⟩,
+    Caller.congr h.caller (fun x h1 h2 => above x (by omega) (by omega) (by omega)),
     Nat.le_trans h.size (Nat.le_of_eq hz.symm), hc⟩
 
 /-- A slow store. -/

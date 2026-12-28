@@ -14,6 +14,7 @@ the x86-64 proof.
 -/
 
 namespace Trjitt.Backend.Arm64OpSimDiv
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf

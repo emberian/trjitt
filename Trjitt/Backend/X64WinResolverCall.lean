@@ -12,6 +12,7 @@ returns 0 or the host pointer of that window (`WinPtr`) and keeps every register
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
@@ -24,7 +25,7 @@ open Trjitt.Backend.X64OpSimMem
 
 /-- The code at image offset `T` resolves a window that lies in one ext region. -/
 def ResolvesAt (prof : Profile) (ver : Version) (env : HostEnv) (img : ByteArray) (T : Nat)
-    (w : Bool) : Prop :=
+    (w : Bool) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∀ (HL : HostLayout) (m : GuestMem) (s : State) (hi span : Nat) (addr : UInt64),
     FastEntry prof.feat env s hi span true → s.cpu.rip = Addr.add env.code.base T →
     s.cpu.gpr.get rax = addr.toBitVec → CodeBuf.LoadedX64 prof.feat s env.code.base img →
@@ -66,6 +67,7 @@ theorem winPtr_ext {i : Nat} {w : Bool} (hi : i < HL.count)
 theorem resolvesAt {img : ByteArray} {T : Nat} {w : Bool} (hlen : img.size ≤ env.code.len)
     (hat : WinResolverAt w img T) : ResolvesAt prof ver env img T w := by
   intro HL m s hi span addr hE hrip hrax hload hm
+  haveI := hm.policy_ok
   refine ExecReach.trans (ext_fast_loaded prof ver env HL m s img T hi span addr w hload hlen hat.1 hE
     hrip hrax hm) ?_
   rintro s1 (⟨i, hi', hle, hb, hfl, hx⟩ | ⟨hfall, hE1, hm1⟩)

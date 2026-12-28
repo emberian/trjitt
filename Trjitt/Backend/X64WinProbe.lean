@@ -11,6 +11,7 @@ probes before the resolver path. This outcome gives no trace of a resolver visit
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
@@ -34,7 +35,7 @@ theorem low32_toNat (x : BitVec 64) : (x.setWidth 32).toNat = x.toNat % 2 ^ 32 :
 
 /-- Both kinds of probe test the exclusive end of the window. A miss leaves the
     sibling saved. A hit restores it and leaves the pointer and its zero flag. -/
-theorem probe_lookup_run {policy : HostLayout → GuestMem → Prop} [X64OpSimWinGuard.WindowBounds policy]
+theorem probe_lookup_run {policy : HostLayout → GuestMem → Prop}
     {w o : X64Reg} {d : Int32} {span : UInt32} {A B D F M : Nat} {va : UInt64} {wr : Bool} (hwo : Pair w o)
     (hd : d = if wr then frameOffWrWinTbl else frameOffRoWinTbl)
     (hE : ProbeEntry ver cfg prof.feat env HL m s hp top policy)

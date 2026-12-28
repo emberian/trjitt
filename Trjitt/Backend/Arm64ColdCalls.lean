@@ -9,6 +9,7 @@ the program's own `exit`.
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -89,14 +90,15 @@ theorem depth_run {cfg : AgaveConfig} {trap : UInt32} {d : Nat} (hmax : cfg.maxC
 
 /-- **At the call sequence**, with the guest in its registers, about to call slot `tgt` and to go on at slot `next`. -/
 def CallAt (ver : Version) (env : HostEnv) (sp fb lr dep : BitVec 64) (E : Memory) (base : BitVec 64) (img : ByteArray) (HL : HostLayout) (m : GuestMem) (R : Nat → UInt64) (cu : BitVec 64) (f : Bool)
-    (next tgt k : Nat) (u : ArmState) : Prop :=
+    (next tgt k : Nat) (u : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ G, On base img k ⟨G, noF, u.mem⟩ u ∧ Outside ver env sp fb lr dep E HL m R cu G u ∧ G 20#5 = topOf HL f (R 10) ∧ G 16#5 = BitVec.ofNat 64 next ∧ G 17#5 = BitVec.ofNat 64 tgt
 
 /-- What both call words end with: `x16` is the slot behind the call, `x17` the callee. -/
 theorem park_run (g0 : Ground env sp fb) {r : BitVec 5} (hr : (17#5 : BitVec 5) ≠ 31#5 ∧ r ≠ 31#5) (hr16 : r ≠ 16#5) {f : Bool} {tgt : Nat} {F : BitVec 4 → Option Bool}
     (C : LAt base img T n k (ws ([addI 16#5 2#5 1#12, movR 17#5 r hr, popZ 30#5] ++ reload) ++ (refresh f ++ [bTo (lid n 18)]))) (h : On base img k ⟨G, F, t.mem⟩ t)
     (L : Loop env sp fb dep pc md rf cu G) (Hd : Held ver env sp fb lr HL m R E t) (htgt : G r = BitVec.ofNat 64 tgt) :
-    Go t (CallAt ver env sp fb lr dep E base img HL m R cu f (pc + 1) tgt (T (lid n 18))) := by
+    Go t (fun u => CallAt ver env sp fb lr dep E base img HL m R cu f (pc + 1) tgt (T (lid n 18)) u) := by
   rw [show ws ([addI 16#5 2#5 1#12, movR 17#5 r hr, popZ 30#5] ++ reload) = ws [addI 16#5 2#5 1#12, movR 17#5 r hr] ++ ws (popZ 30#5 :: reload) from rfl, List.append_assoc] at C
   obtain ⟨c1, C⟩ := lat_append.mp C
   obtain ⟨c2, C⟩ := lat_append.mp C

@@ -195,7 +195,7 @@ theorem served_result (hwf : EnvWf env) {v : UInt64} {width c : Nat} {cu : BitVe
     (cells.get (lo := L.extPtr.toNat + 32*c + 8) (List.mem_cons_self ..)) mem
   have exit := (field 4 0x60 (by decide)).trans he.exit0
   refine ⟨⟨(field 8 0x58 (by decide)).trans he.cu, fun x h1 h2 => mem x (by unfold ServedArea; omega),
-    L.openRow C c, rfl, hmap, fun _ => ⟨ht.hit m, ?_, ?_, ?_⟩, fun ne => (ne exit).elim⟩, exit⟩
+    L.openRow C c, rfl, hmap, fun _ => ⟨ht.hit m, L.openRow_wider C c, ?_, ?_, ?_⟩, fun ne => (ne exit).elim⟩, exit⟩
   · show read_mem_bytes 8 _ t = _
     rw [ctxAt]; exact cells.get (lo := env.ctx.toNat + 0xF8) (by simp)
   · show read_mem_bytes 4 _ t = _

@@ -14,6 +14,7 @@ three outcomes as a memory wrapper: answered with the guest behind its callee, r
 
 set_option autoImplicit false
 namespace Trjitt.Backend.Arm64FundedStub
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 open BitVec Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
 open Trjitt.Emit.Arm64Encoder Trjitt.Emit.Arm64Stepper Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.MemAndCallSim
 open Arm64Cold hiding Regs

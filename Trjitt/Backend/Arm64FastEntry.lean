@@ -11,6 +11,7 @@ See `Fits.loadHelper` and `lazyLoadHelperAt` for that call target.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -79,7 +80,7 @@ theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat}
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hn64] at b
     have e2 : v.toBitVec.toNat = v.toNat := rfl
     rw [e2] at a b
-    have p := hm.ext_ok.piece k hk
+    have p := hm.policy_ok.piece hm.ext_ok k hk
     have h1 := p.lo
     have h2 := p.hi
     refine ⟨Eq.trans ?_ (p.at_ a), by omega, by omega⟩
@@ -105,7 +106,7 @@ theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat}
       have hb : Has (getRegion m rid) v.toNat := ⟨b1, by omega⟩
       have hr : rid ≠ .rodata := by
         rintro rfl
-        have hh := hm.ext_ok.home i hi
+        have hh := hm.policy_ok.home hm.ext_ok i hi
         cases e : L.home i with
         | table => exact hh.2.1 e
         | ext j =>
@@ -126,7 +127,7 @@ theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat}
           have h2 : 2 * 2 ^ 32 ≤ (X64HostOracle.flatBase r).toNat := by cases r <;> first | exact absurd rfl hr | decide
           have c4 : v.toNat < m.rodata.vaddr.toNat + m.rodata.data.size := hb.2
           omega
-      have e := hR.unique (o := .flat rid) (o' := L.home i) ⟨trivial, by simp, by simpa using hr⟩ (hm.ext_ok.home i hi) hb bi
+      have e := hR.unique (o := .flat rid) (o' := L.home i) ⟨trivial, by simp, by simpa using hr⟩ (hm.policy_ok.home hm.ext_ok i hi) hb bi
       rw [ai, ← e]
       show L.flatPtr rid + (v.toBitVec - (getRegion m rid).vaddr.toBitVec) = L.flatPtr rid + BitVec.ofNat 64 (v.toNat - (getRegion m rid).vaddr.toNat)
       refine congrArg (L.flatPtr rid + ·) (BitVec.eq_of_toNat_eq ?_)
@@ -148,7 +149,7 @@ theorem serve_ext {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat}
           rw [piece_size hm hj, BitVec.ofNat_toNat, BitVec.setWidth_eq]
         rw [e] at hpin; exact hpin
       obtain ⟨aj, bj⟩ := addr j hj hj'
-      have e := hR.unique (hm.ext_ok.home j hj) (hm.ext_ok.home i hi) bj bi
+      have e := hR.unique (hm.policy_ok.home hm.ext_ok j hj) (hm.policy_ok.home hm.ext_ok i hi) bj bi
       show (L.ext j).hostPtr + (v.toBitVec - (L.ext j).vmAddr) = _
       rw [aj, ai, e]
 
@@ -158,8 +159,8 @@ theorem no_wrap {s : ArmState} (hm : GuestMapped ver env L m s) {i : Nat} (hi : 
     ¬ 2 ^ 64 ≤ v.toNat + (n - 1) := by
   obtain ⟨h1, h2⟩ := inRegion_nat.mp hin
   rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hn64] at h2
-  have := region_nowrap hm (hm.ext_ok.home i hi).1
-  have := (hm.ext_ok.piece i hi).hi
+  have := region_nowrap hm (hm.policy_ok.home hm.ext_ok i hi).1
+  have := (hm.policy_ok.piece hm.ext_ok i hi).hi
   omega
 
 /-! ## The load helper -/

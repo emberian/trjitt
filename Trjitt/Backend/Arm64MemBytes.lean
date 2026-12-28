@@ -9,6 +9,7 @@ the run on either side keeps the form (`Done.above`, `Done.below`). Copies and f
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Backend.Arm64HostOracle (add_toNat)

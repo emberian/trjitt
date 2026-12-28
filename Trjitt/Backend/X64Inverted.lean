@@ -10,6 +10,7 @@ offsets are in the final image. This includes fused ALU traps at the first debit
 -/
 
 namespace Trjitt.Backend.X64Inverted
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf

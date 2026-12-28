@@ -10,6 +10,7 @@ native frame, every register but `rax` and `ctx.regs`. `Cold.back` rebuilds the 
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -50,7 +51,7 @@ theorem coldAddr_bv (R : Nat → UInt64) (b : Nat) (o : Int16) :
 /-- At the helper's first instruction, one return address below the mode word. -/
 structure AtCall (ver : Version) (cfg : AgaveConfig) (prof : Profile) (a : X64Abi) (img : ByteArray) (p : Nat)
     (E : State) (HL : HostLayout) (m : GuestMem) (kr : Nat) (w : MemWidth) (va : UInt64) (s1 : State)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   entry  : Entry prof.feat (oracleEnv a) s1 (p - 16) w.bytes.toNat
   ready  : CallbackReady prof.feat (oracleEnv a) (p - 16) (topOff a) s1
   raxV   : s1.cpu.gpr.get rax = va.toBitVec
@@ -348,7 +349,7 @@ theorem load_step {policy : HostLayout → GuestMem → Prop} {arch : X64Arch} {
   have A := h.atCall (w := w) (va := coldAddr R b.toNat o) P hE hGc h8 (fun _ hf _ => hf) hkin L8.rsp hrax8 hrcx8
   refine X64Arch.OReach.trans (hT.scalar HL m s8 (p - 16) (topOff a) w _ (by omega)
     A.entry A.ready h8.rip A.raxV A.loaded A.mem.mapped A.mem.serv) ?_
-  rintro s9 ⟨HL', res, hr, -, hflat, hserv', hm', htab', hout⟩
+  rintro s9 ⟨HL', res, hr, -, -, hflat, hserv', hm', htab', hout⟩
   have hm9 : ColdMem ver cfg arch.profile a HL' m s9 policy :=
     ⟨hm', hserv', htab' A.mem.tables, hr.tramp A.mem.tramp⟩
   obtain ⟨h9, hrax, hk⟩ := h.back (HL' := HL') P hG h8 (fun f hf hx => List.mem_cons_of_mem _ hf)

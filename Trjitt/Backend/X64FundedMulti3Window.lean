@@ -6,6 +6,7 @@ import Trjitt.Backend.X64FundedMulti3Guards
 
 set_option autoImplicit false
 namespace Trjitt.Backend.X64FundedMulti3.Native
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Decompile Trjitt.Decompile.Summary
 open Trjitt.Emit.MemAndCallSim Trjitt.Backend.FrameGuest
 open Trjitt.Backend.X64Rel Trjitt.Backend.X64OpSimMem Trjitt.Backend.X64Adequacy

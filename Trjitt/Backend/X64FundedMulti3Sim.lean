@@ -8,6 +8,7 @@ import Trjitt.Backend.X64MemCopy
 
 set_option autoImplicit false
 namespace Trjitt.Backend.X64FundedMulti3.Native
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Decompile Trjitt.Decompile.Summary
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -145,13 +146,14 @@ private theorem resume_boundary (m : GuestMem) (h : X64Boundary s st (β + 1))
 /-- Exactly the fast-return case consumed by the block handover. -/
 def Returned (p : Profile) (a : X64Abi) (img : ByteArray) (ir : PackedIrProg)
     (vmE : VmState) (bias : Nat) (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop)
-    (sys : SyscallHandler) (st : PackedIrState) (β : Int) (l : Nat) (s : State) : Prop :=
+    (sys : SyscallHandler) (st : PackedIrState) (β : Int) (l : Nat) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ steps vm', 1 ≤ steps ∧ GPath ir sys steps st (PackedIrState.clearWins vm') ∧
     vm'.pc = st.vm.pc + 1 ∧ vm'.frames = st.vm.frames ∧ HostSide.of vm' = HostSide.of st.vm ∧
     vm'.mem.stack.data.size = st.vm.mem.stack.data.size ∧
     vm'.mem.stack.writable = st.vm.mem.stack.writable ∧
     (∃ u : Nat, 1 ≤ u ∧ u ≤ 1024 ∧ vm'.cu = st.vm.cu - Int64.ofInt (u : Int)) ∧
-    Live p a img ir.version ir.cfg vmE bias ret thunk l {vm := vm'} β s
+    Live p a img ir.version ir.cfg vmE bias ret thunk l {vm := vm'} β s policy
 
 private theorem jump_live
     (hc : CodeBuf.SliceAt img k ((jmpRel8 10).map byteToU8)) (hi : k + 2 + 10 < img.size)

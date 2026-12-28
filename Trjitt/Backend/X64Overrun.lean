@@ -8,6 +8,7 @@ guest's next step does, `outOfCompute` when the meter is used up and `executionO
 -/
 
 namespace Trjitt.Backend.X64CallKit
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -20,6 +21,7 @@ open Trjitt.Backend.X64StoreFault
 open Trjitt.Backend.X64Adequacy
 
 namespace KY
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 variable {prof : Profile} {pk : BitVec 32} {df : Bool} {s : State} {e : Addr} {k : Nat}
   {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}
@@ -106,6 +108,7 @@ theorem CS.testJg8 (z : RunIn prof a img hi s0) (h : CS a lo hi c s0 k g F s) (r
 end Trjitt.Backend.X64CallKit
 
 namespace Trjitt.Backend.X64ReturnSites
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

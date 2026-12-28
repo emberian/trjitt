@@ -10,6 +10,7 @@ import Trjitt.Backend.Arm64ColdSys
 -/
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -89,7 +90,8 @@ theorem Setting.text_exit (X : Setting ir plan H base fb) (hcr : CallxLive ir pl
 /-! ## The stepper's frame and the invariant of compiled code -/
 
 /-- **What the stepper's frame rests on**: the invariant of compiled code held when the host came in, with the native stack `E`. -/
-structure Root (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (HL : HostLayout) (frames : Array CallFrame) (sps lr dep : BitVec 64) (E : Memory) : Prop where
+structure Root (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (HL : HostLayout) (frames : Array CallFrame) (sps lr dep : BitVec 64) (E : Memory)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   inv    : ∃ (arena : NativeArena) (o : Nat → Bool) (st0 : PackedIrState) (v : ArmState),
     MemInv ir.version arena env (fixedFrame4K plan.version plan.cfg) plan.hasInternalCalls fb (stk ir plan base o) st0 v ∧ FramesOk ir plan o frames ∧ st0.vm.frames = frames ∧
     v.mem = E ∧ r (.GPR 31#5) v = sps ∧ r (.GPR 30#5) v = lr ∧ r (.GPR xCallDepth) v = dep ∧ arena.stackPtr = HL.flatPtr .stack
@@ -144,7 +146,8 @@ end
 /-! ## In the text -/
 
 /-- **The host in front of the word of slot `st.vm.pc`** of the program's text, in the middle of a block. -/
-structure InText (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState) : Prop where
+structure InText (ir : PackedIrProg) (plan : MachPlan) (env : HostEnv) (base sp ra fb : BitVec 64) (st : PackedIrState) (s : ArmState)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   at'    : ∃ HL sps lr dep E rf rd q, Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E ∧
     AtWordLabel ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc 2#64 rf st.vm.cu.toBitVec rd q (Tf ir plan (lid (coreN ir plan) 25)) s ∧
     TokAt (image ir plan) q (textTok ir st.vm.pc)
@@ -183,7 +186,7 @@ theorem atBlock_of (X : Setting ir plan H base fb) (hcr : CallxLive ir plan) {st
 theorem jumped_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {st : PackedIrState} (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E)
     (hz : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = !ir.isLeader st.vm.pc) (hle : st.vm.pc ≤ ir.numSlots) {u : ArmState} (g : HostSide)
     (h : Jumped ir.version env sps fb lr dep E base (image ir plan) (Tf ir plan) (coreN ir plan) (drvPar ir plan) (theMc ir plan) (entOf ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc rf st.vm.cu rd u) :
-    Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (u, g) := by
+    Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st (u, g) := by
   have g0 := Rt.ground X
   cases h with
   | word hlt he h =>
@@ -221,7 +224,7 @@ theorem jumped_stands (X : Setting ir plan H base fb) (hO : Ends O ir plan env s
 theorem go_on (X : Setting ir plan H base fb) (hO : Ends O ir plan env sys base sp ra fb) (hcr : CallxLive ir plan) (TT : TableText ir plan) {st : PackedIrState} (Rt : Root ir plan env base sp ra fb HL st.vm.frames sps lr dep E)
     (hz : 11 ≤ st.vm.regs.size) (hcold : st.coldMidBlock = !ir.isLeader st.vm.pc) (hle : st.vm.pc ≤ ir.numSlots) {s : ArmState} (g : HostSide)
     (h : Cold ir.version env sps fb lr dep E base (image ir plan) HL st.vm.mem (regOf st.vm) st.vm.pc 2#64 rf st.vm.cu.toBitVec rd (Tf ir plan (lid (coreN ir plan) 15)) s) :
-    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (InText ir plan env base sp ra fb) st (t, g) := by
+    ∃ k t, StepN (oracleMachine H) k (s, g) (t, g) ∧ Stands O ir plan H base sp ra fb (fun st s => InText ir plan env base sp ra fb st s) st (t, g) := by
   have hs := TT.small
   obtain ⟨k, t, run, j⟩ := jump_run (H := H) (g := g) (Setting.mid X hcr) (Rt.ground X) (Setting.look X hcr) (by show ir.numSlots < _; omega) (by omega) (fun q hq hm => by
     cases hl : ir.isLeader q with

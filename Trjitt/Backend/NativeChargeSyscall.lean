@@ -66,7 +66,7 @@ variable {arch : X64Arch} {a : X64Abi} {fast : Bool}
 assumed. The starting point can be at a door or on a shared window edge. -/
 theorem reaches_syscall (X : Setting arch a ir p fast H)
     (G : Guest ir p fast sys vm vmE st m.2)
-    (start : Stood arch a ir p (edges arch ir p a) i vmE 0 st m.1.1)
+    (start : Stood arch a ir p ((edges arch ir p) a) i vmE 0 st m.1.1)
     (units : UnitsOk st.vm)
     (funds : (((drvInp p).block i).blockMaxCu.toNat : Int) ≤ st.vm.cu.toInt)
     {ret : Nat} (ends : (Meter.scanOf ir (drvInp p).headers[i]!).1 = .host ret)

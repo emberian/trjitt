@@ -9,6 +9,7 @@ The result specifies neither an exact guest step count nor a particular stub cal
 -/
 
 namespace Trjitt.Backend.X64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -205,10 +206,10 @@ theorem ride_lone (X : Setting arch a ir plan fast H) {E : Nat → VmState → I
         | true => rw [hwr, ite_eq_left rfl] at c3; cases c3
         | false =>
           rw [hwr, ite_eq_right (by decide)] at c3
-          obtain ⟨rfl, v1⟩ := gK hwr
+          obtain ⟨hwid, v1⟩ := gK hwr
           simp only [Bool.and_eq_true, bne_iff_ne, ne_eq] at c5
           have r := (hA c (by rw [hpc]; exact c3)).range
-          refine (hA c (by rw [hpc]; exact c3)).step c2 (v1 _ (fun e => ?_) fun _ e => c5.1 (xreg_inj r.2 h.save0 e)) hl
+          refine ((hA c (by rw [hpc]; exact c3)).wider hwid).step c2 (v1 _ (fun e => ?_) fun _ e => c5.1 (xreg_inj r.2 h.save0 e)) hl
           have := congrArg Fin.val e
           rw [show (xreg c.reg).val = c.reg.toNat from Nat.mod_eq_of_lt r.2] at this
           have : c.reg.toNat = 6 := this

@@ -10,6 +10,7 @@ cold replay of the slice. The guest does not move, and the other window stays he
 -/
 
 namespace Trjitt.Backend.Arm64ProgramSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -247,8 +248,8 @@ theorem winPtr_nowrap {L : HostLayout} {m : GuestMem} {t : ArmState} {va span : 
       have h2 : (getRegion m rid).vaddr.toNat ≤ 4 * 2 ^ 32 := by rw [hm.flat_vaddr rid hr]; cases rid <;> first | exact absurd rfl hr | decide
       omega
   | ext i hi lo hb hwr hp =>
-    have := (hm.ext_ok.piece i hi).hi
-    have := region_nowrap hm (hm.ext_ok.home i hi).1
+    have := (hm.policy_ok.piece hm.ext_ok i hi).hi
+    have := region_nowrap hm (hm.policy_ok.home hm.ext_ok i hi).1
     omega
 
 set_option maxHeartbeats 400000 in

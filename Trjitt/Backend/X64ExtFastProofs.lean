@@ -17,6 +17,7 @@ The return and search results leave the new packed guesses unspecified.
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
@@ -818,6 +819,7 @@ theorem decode_sub64rm (feat : Features) (fetch : Nat → Option Byte) (dst base
   simp [hreg, hmlen, reg_recombine_prop]
 
 namespace K
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 variable {prof : Profile} {pk : BitVec 32} {df : Bool} {s : State} {e : Addr} {k : Nat}
   {g : Gprs} {mem : ZellicX86.Memory} {vec : VecRegs} {cf zf : Bool}

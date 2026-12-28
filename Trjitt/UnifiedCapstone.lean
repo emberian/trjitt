@@ -115,11 +115,12 @@ structure Target extends Native where
       (∃ k m', 1 ≤ k ∧ StepN (machine host) k m m' ∧ Returned s m' ∧ Reads (exit s m') (units s m') (haltPc s m') (r0 s m') code v ∧
         (code = .ok → Finds host v.mem m' ∧ side m' = .of v)) ∨ (code = .outOfCompute ∧ ¬ v.cu ≤ 0)
 
-/-- x86-64 on Zellic's model, and the host of `X64AdequacyBundle`. -/
-def x64Native : Native where
+/-- x86-64 on Zellic's model, parameterized by any external-account table policy `policy`
+    (including lazy-read policies such as `SkewTableOk C` and `LazyReader.ReadMap C`). -/
+def x64NativePolicy (policy : Backend.X64HostOracle.HostLayout → GuestMem → Prop) : Native where
   Site := X64AdequacyBundle.Site
   State := X64AdequacyBundle.HostedState
-  Host := X64AdequacyBundle.Host
+  Host := fun s art ver cfg sys => X64AdequacyBundle.Host s art ver cfg sys policy
   machine host := host.machine
   Entered host := X64AdequacyBundle.Entered host
   Returned s m := X64Adequacy.atCleanReturn s.abi m.1.1
@@ -127,14 +128,18 @@ def x64Native : Native where
   units s m := X64Adequacy.readRemCu s.abi m.1.1
   haltPc s m := X64Adequacy.readHaltPc s.abi m.1.1
   r0 s m := X64Adequacy.readRetR0 s.abi m.1.1
-  Finds := @fun s _ _ _ _ _ mem m => X64ProgramMem.HostReads s.abi mem m.1.1
+  Finds := @fun s _ _ _ _ _ mem m => X64ProgramMem.HostReads s.abi mem m.1.1 policy
   side m := m.2
 
-/-- ARMv8-A on LNSym's model, and the host of `Arm64AdequacyBundle`. -/
-def arm64Native : Native where
+/-- x86-64 on Zellic's model, and the host of `X64AdequacyBundle`. -/
+def x64Native : Native := x64NativePolicy Backend.X64HostOracle.TableOk
+
+/-- ARMv8-A on LNSym's model, parameterized by any external-account table policy `policy`
+    (including lazy-read policies such as `SkewTableOk C`). -/
+def arm64NativePolicy (policy : Backend.X64HostOracle.HostLayout → GuestMem → Prop) : Native where
   Site := Arm64AdequacyBundle.Arm64Site
   State := Arm64AdequacyBundle.ArmHostedState
-  Host := Arm64AdequacyBundle.Arm64Host
+  Host := fun s art ver cfg sys => Arm64AdequacyBundle.Arm64Host s art ver cfg sys policy
   machine host := host.machine
   Entered host := Arm64AdequacyBundle.Entered host
   Returned := Arm64AdequacyBundle.atCleanReturn
@@ -142,8 +147,11 @@ def arm64Native : Native where
   units := Arm64AdequacyBundle.readRemCu
   haltPc := Arm64AdequacyBundle.readHaltPc
   r0 := Arm64AdequacyBundle.readRetR0
-  Finds host mem m := Arm64ProgramSim.HostReads host.env mem m.1
+  Finds host mem m := Arm64ProgramSim.HostReads host.env mem m.1 policy
   side m := m.2
+
+/-- ARMv8-A on LNSym's model, and the host of `Arm64AdequacyBundle`. -/
+def arm64Native : Native := arm64NativePolicy Backend.X64HostOracle.TableOk
 
 /-- RV64IM with its `ecall` services (`Rv64.service`). The guest state is the host's, so what the host finds is that state. -/
 def rv64Native : Native where
@@ -160,31 +168,49 @@ def rv64Native : Native where
   Finds _ mem m := m.host.vm.mem = mem
   side m := .of m.host.vm
 
-/-- **x86-64**, on Zellic's model. `order` is any layout hint and `workers` any number of planner threads. -/
-def x64 (order : Array UInt32 := #[]) (workers : Nat := 1) : Target where
-  toNative := x64Native
+/-- **x86-64** under any external-account table policy `policy`, on Zellic's model. -/
+def x64Policy (policy : Backend.X64HostOracle.HostLayout → GuestMem → Prop)
+    (order : Array UInt32 := #[]) (workers : Nat := 1) : Target where
+  toNative := x64NativePolicy policy
   compile q := compileFor 2 order q (VerifiedFrontend.plan workers q)
   Fits art := 3 * art.code.size < 2 ^ 31
   ends := by
     intro q wf fit s sys hsys host n vm v code m he hm hv
-    have A := X64Safe.safeImage order wf (VerifiedFrontend.canonical workers wf) fit
+    have A := X64Safe.safeImage (policy := policy) order wf (VerifiedFrontend.canonical workers wf) fit
     rcases packedSegmentSim_whole_run (A.sim s host hsys) n vm m (A.accepts s host hsys he hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
     · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
       exact .inl ⟨k, m', hk, hs, r1, ⟨r2, r3, r4, r5, r6⟩, fun e => by subst e; exact A.final s host hsys hh⟩
     · exact .inr ⟨hc, hn⟩
 
-/-- **ARMv8-A**, on LNSym's model. The compiler gives no image where a branch would not reach. -/
-def arm64 (order : Array UInt32 := #[]) (workers : Nat := 1) : Target where
-  toNative := arm64Native
+/-- **x86-64** with lazy-read external account tables (`X64ServingHost.LazyReader.ReadMap C`). -/
+def x64SkewLazy (C : Backend.X64HostOracle.Capacity) (order : Array UInt32 := #[]) (workers : Nat := 1) : Target :=
+  x64Policy (Backend.X64ServingHost.LazyReader.ReadMap C) order workers
+
+/-- **x86-64**, on Zellic's model. `order` is any layout hint and `workers` any number of planner threads. -/
+def x64 (order : Array UInt32 := #[]) (workers : Nat := 1) : Target :=
+  x64Policy Backend.X64HostOracle.TableOk order workers
+
+/-- **ARMv8-A** under any external-account table policy `policy`, on LNSym's model. -/
+def arm64Policy (policy : Backend.X64HostOracle.HostLayout → GuestMem → Prop)
+    (order : Array UInt32 := #[]) (workers : Nat := 1) : Target where
+  toNative := arm64NativePolicy policy
   compile q := compileFor 1 order q (VerifiedFrontend.plan workers q)
   Fits art := art.code.size ≠ 0
   ends := by
     intro q wf fit s sys hsys host n vm v code m he hm hv
-    have A := Arm64TargetCompile.targetAdequate wf (Arm64Safe.laidIn order wf (VerifiedFrontend.canonical workers wf)) fit
+    have A := Arm64TargetCompile.targetAdequate (policy := policy) wf (Arm64Safe.laidIn order wf (VerifiedFrontend.canonical workers wf)) fit
     rcases packedSegmentSim_whole_run (A.sim s host hsys) n vm m (A.accepts s host hsys he hm) hv with ⟨k, m', hk, hs, hh⟩ | ⟨hc, hn⟩
     · obtain ⟨r1, r2, r3, r4, r5, r6⟩ := A.observes s host hsys hh
       exact .inl ⟨k, m', hk, hs, r1, ⟨r2, r3, r4, fun _ => r5, r6⟩, fun e => by subst e; exact A.final s host hsys hh⟩
     · exact .inr ⟨hc, hn⟩
+
+/-- **ARMv8-A** with lazy-read external account tables (`SkewTableOk C`). -/
+def arm64SkewLazy (C : Backend.X64HostOracle.Capacity) (order : Array UInt32 := #[]) (workers : Nat := 1) : Target :=
+  arm64Policy (Backend.X64HostOracle.SkewTableOk C) order workers
+
+/-- **ARMv8-A**, on LNSym's model. The compiler gives no image where a branch would not reach. -/
+def arm64 (order : Array UInt32 := #[]) (workers : Nat := 1) : Target :=
+  arm64Policy Backend.X64HostOracle.TableOk order workers
 
 /-- **RV64IM**, hosted: the image computes and branches, and asks its host for memory, frames and system calls by `ecall`
     (`Rv64.service`). The guest state is the host's, so what the host finds is that state itself. -/
@@ -293,11 +319,11 @@ end
     (`ExportsProved.registries_export`). -/
 theorem preset_x64 (o : OptPreset) (order : Array UInt32) (workers : Nat) (X : ExportsProved.Text) :
     image (.preset o) (x64 order workers) (lifted X) = compileFor 2 order (X.ir o) (ExportsProved.planFor (X.ir o)) := by
-  simp only [image, x64, VerifiedFrontend.plan_eq, ExportsProved.Text.ir, Pipeline.preset]
+  simp only [image, x64, x64Policy, VerifiedFrontend.plan_eq, ExportsProved.Text.ir, Pipeline.preset]
 
 theorem preset_arm64 (o : OptPreset) (order : Array UInt32) (workers : Nat) (X : ExportsProved.Text) :
     image (.preset o) (arm64 order workers) (lifted X) = compileFor 1 order (X.ir o) (ExportsProved.planFor (X.ir o)) := by
-  simp only [image, arm64, VerifiedFrontend.plan_eq, ExportsProved.Text.ir, Pipeline.preset]
+  simp only [image, arm64, arm64Policy, VerifiedFrontend.plan_eq, ExportsProved.Text.ir, Pipeline.preset]
 
 /-! ## 5. A program whose code is replaced while it is in use
 
@@ -593,10 +619,16 @@ theorem burn_c_deployed {elf : ByteArray} (c : Cert elf) {env : Env} {P : FastLa
 
 end Kernel
 
+#trjitt_verify_axioms x64NativePolicy
 #trjitt_verify_axioms x64Native
+#trjitt_verify_axioms arm64NativePolicy
 #trjitt_verify_axioms arm64Native
 #trjitt_verify_axioms rv64Native
+#trjitt_verify_axioms x64Policy
+#trjitt_verify_axioms x64SkewLazy
 #trjitt_verify_axioms x64
+#trjitt_verify_axioms arm64Policy
+#trjitt_verify_axioms arm64SkewLazy
 #trjitt_verify_axioms arm64
 #trjitt_verify_axioms rv64
 #trjitt_verify_axioms ends

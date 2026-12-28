@@ -16,6 +16,7 @@ the code: `site` admits only plans that `select_sound` speaks of, and that check
 
 set_option autoImplicit false
 namespace Trjitt.Backend.X64FundedDiv64
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Decompile Trjitt.Decompile.Summary Trjitt.Decompile.Udiv128
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec

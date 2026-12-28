@@ -16,6 +16,7 @@ registers, so a halt goes on to the caller (`X64MemBetween.runHalt_haltRel`).
 -/
 
 namespace Trjitt.Backend.X64RunSlots
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -38,7 +39,7 @@ open Trjitt.Backend.X64DriverTotal (TasksLe)
 /-- What every straight-line slot keeps: the memory invariant under some layout, and, in a program
     with unchecked frame accesses, `r10` at least one frame of size `F` inside a writable stack. -/
 structure RunInv (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site)
-    (top : Nat) (fast : Bool) (F : Nat) (st : PackedIrState) (s : State) : Prop where
+    (top : Nat) (fast : Bool) (F : Nat) (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   mem   : ∃ HL, MemInv ver cfg feat env HL L top st s
   frame : fast = true → FramePos F st
 
@@ -205,7 +206,7 @@ variable {a : X64Arch} {sys : SyscallHandler} {H : HostCallContract ver a.profil
 
 /-- The effect of a run on the invariant. -/
 def Keeps (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (L : X64Site) (top : Nat)
-    (fast : Bool) (F : Nat) : Effect := fun _ _ st' t => RunInv ver cfg feat env L top fast F st' t
+    (fast : Bool) (F : Nat) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Effect := fun _ _ st' t => RunInv ver cfg feat env L top fast F st' t
 
 /-- `RunInv` from the memory invariant after the step and `r10` unchanged. -/
 theorem keeps_of {E : Effect} {next off' : Nat} {img : ByteArray} (hwf : OperandWf ir)
@@ -374,7 +375,7 @@ theorem run_slot (P : ImageOk a H ir.cfg cb offs tid tk.targets B N) (hwf : Oper
           refine TasksLe.trans ?_ hE; exact .of_eq rfl rfl rfl rfl⟩
     rw [emitX64Op_ldx] at ext ⊢
     rcases sim_ldx (H := H) (g := g) (w0 := w0) (w1 := w1) hopv hs hcu hpc hcold hM hrel' hw wf ext (T rfl P.loadId) hat P.loads with h | h
-    · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => ⟨HL, e.1.1⟩) h)
+    · exact .inl (keeps_of hwf hcold hm' hI (fun _ _ e => let ⟨HL', _, hI'⟩ := e.1.1; ⟨HL', hI'⟩) h)
     · exact .inr (.inl (halt_of_mem (hn ▸ tr) hn30 h hpc ⟨rfl, rfl, rfl⟩))
   | stx w dst src off hd hs =>
     subst hn

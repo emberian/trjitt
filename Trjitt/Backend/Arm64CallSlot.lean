@@ -10,6 +10,7 @@ Both keep `MemInv`, so they compose with every other slot at every call depth.
 -/
 
 namespace Trjitt.Backend.Arm64Call
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim

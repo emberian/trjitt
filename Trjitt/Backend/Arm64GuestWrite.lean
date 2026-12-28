@@ -9,6 +9,7 @@ after the guest's own store is mapped again, under the same layout.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim
@@ -126,7 +127,8 @@ theorem mapped_of_write {o₀ : Owner} (hm : GuestMapped ver env L m s) (hwf : E
       ext_ptr := (hf _ (by decide)).trans hm.ext_ptr
       ext_ptr_ne := hm.ext_ptr_ne
       ext_at := ?_
-      ext_ok := hm.ext_ok.congr ⟨hflatL, hextSz, hextL⟩
+      ext_ok := hm.policy_ok.congr hm.ext_ok ⟨hflatL, hextSz, hextL⟩
+      policy_ok := hm.policy_ok
       ext_sync := ?_
       ext_sorted := ?_
       ext_nowrap := ?_
@@ -207,7 +209,7 @@ theorem synced_write {p : BitVec 64} {data : ByteArray} {N off : Nat} (w : MemWi
 
 /-- What a completed guest store leaves: the new guest memory is mapped, and the host bytes
     written lie in one span the guest memory owns. -/
-structure Stored (ver : Version) (env : HostEnv) (L : HostLayout) (m m' : GuestMem) (s t : ArmState) : Prop where
+structure Stored (ver : Version) (env : HostEnv) (L : HostLayout) (m m' : GuestMem) (s t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   mapped : GuestMapped ver env L m' t
   layout : ExtMemLayoutEq m m'
   mem    : ∀ x : BitVec 64, (∀ sp, L.Owns m sp → x.toNat < sp.base.toNat ∨ sp.base.toNat + sp.len ≤ x.toNat) →

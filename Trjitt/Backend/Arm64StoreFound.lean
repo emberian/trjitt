@@ -10,6 +10,7 @@ guest performs, at its host address, and a refusal is a store the guest refuses.
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Emit.MemAndCallSim Trjitt.Backend.Arm64IsaLemmas
@@ -28,7 +29,7 @@ theorem inView_iff (hm : GuestMapped ver env L m s) {rid : MemRegionId} (hr : ri
     {v : UInt64} {n : BitVec 64} :
     InRegion (viewOf L m rid).vm (viewOf L m rid).len v.toBitVec n ↔
       (getRegion m rid).vaddr.toNat ≤ v.toNat ∧ v.toNat - (getRegion m rid).vaddr.toNat + n.toNat ≤ L.opened rid := by
-  have hs := Nat.le_trans (hm.ext_ok.opened_le rid) (hm.flat_size rid hr)
+  have hs := Nat.le_trans (hm.policy_ok.opened_le hm.ext_ok rid) (hm.flat_size rid hr)
   have e1 : (getRegion m rid).vaddr.toBitVec.toNat = (getRegion m rid).vaddr.toNat := rfl
   have e2 : v.toBitVec.toNat = v.toNat := rfl
   rw [inRegion_nat]
@@ -41,8 +42,8 @@ theorem inView_within (hm : GuestMapped ver env L m s) {rid : MemRegionId} (hr :
     {v : UInt64} {n : BitVec 64} (hn : 1 ≤ n.toNat) (h : InRegion (viewOf L m rid).vm (viewOf L m rid).len v.toBitVec n) :
     (getRegion m rid).writable = true ∧ Within (getRegion m rid) v n.toNat := by
   obtain ⟨h1, h2⟩ := (inView_iff hm hr).mp h
-  have h3 := hm.ext_ok.opened_le rid
-  exact ⟨hm.ext_ok.opened_rw (by omega), h1, by omega⟩
+  have h3 := hm.policy_ok.opened_le hm.ext_ok rid
+  exact ⟨hm.policy_ok.opened_rw hm.ext_ok (by omega), h1, by omega⟩
 
 /-- An open store is in a view. -/
 theorem view_of_open (hm : GuestMapped ver env L m s) {v : UInt64} {n : BitVec 64} (h : L.Open v n.toNat) :
@@ -70,8 +71,8 @@ theorem WritesTo.entry (hm : GuestMapped ver env L m s) {k : Nat} (hk : k < L.co
     (hle : (L.ext k).vmAddr.toNat ≤ v.toNat) (hb : v.toNat - (L.ext k).vmAddr.toNat + w.bytes.toNat ≤ (L.ext k).len.toNat) :
     WritesTo L m v w ((L.ext k).hostPtr + (v.toBitVec - (L.ext k).vmAddr)) := by
   have hg := GuestMapped.regions hm
-  have p := hm.ext_ok.piece k hk
-  have hh := hm.ext_ok.home k hk
+  have p := hm.policy_ok.piece hm.ext_ok k hk
+  have hh := hm.policy_ok.home hm.ext_ok k hk
   have h1 := p.lo
   have h2 := p.hi
   have hw := p.writable_iff.mpr (.inl hfl)

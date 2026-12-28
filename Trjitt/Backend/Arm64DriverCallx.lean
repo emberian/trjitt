@@ -8,6 +8,7 @@ table is from the start of the image, and the table holds `pcWord` for every slo
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Emit.Arm64BranchFrames Trjitt.Emit.Arm64Encoder

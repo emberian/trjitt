@@ -8,6 +8,7 @@ memory like ordinary ones: they are simulated as the access they stand for, in a
 -/
 
 namespace Trjitt.Backend.X64Native
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Backend.X64OpSimRegMacro
 open Trjitt.Backend.X64OpSimMacro (udiv64Clob sliceOp_macro sim_emitX64Op_constUdiv64)
@@ -160,7 +161,8 @@ variable {arch : X64Arch} {a : X64Abi} {ir : PackedIrProg} {plan : MachPlan} {fa
 
 /-- The host at offset `off` for the guest state `st` with `n` units outstanding. -/
 abbrev Host (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (fast : Bool) (vmE : VmState) (off : Nat) (n : Int)
-    (st : PackedIrState) (s : State) : Prop :=
+    (st : PackedIrState) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   HostAt ir.version ir.cfg arch.profile.feat (oracleEnv a)
     (a.site vmE (x64FrameBias ir plan.cfg) (RetAt ir plan a.codeBase) (ThunkAt ir plan a.codeBase)) (entryTop a) fast
     ir.cfg.stackFrameSize (compileX64 ir plan).code off n st s

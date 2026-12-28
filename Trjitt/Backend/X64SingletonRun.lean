@@ -14,6 +14,7 @@ The helper is a parameter (`HelperAt`), so loads and stores share the proof; a s
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64StoreFault
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 ZellicX86.Decode
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.ZellicX86Sim Trjitt.Emit.MemAndCallSim Trjitt.Tactics.FrameSpec
@@ -47,7 +48,7 @@ def HelperAt (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler
     Reach a H s (fun s' => ∃ HL' res, Returned a.profile.feat env hi top s res s' ∧
       HL'.flatPtr = HL.flatPtr ∧ HL'.Servable a.profile.feat env m s' ∧
       GuestMapped ver a.profile.feat env HL' m s' policy ∧ TablesHold ver cfg env top s'.proc.mm.mem ∧
-      (res ≠ 0 → vk → s'.cpu.vec = s.cpu.vec ∧ HL' = HL) ∧
+      (res ≠ 0 → vk → (∀ y : Fin 16, xmmLo s' y = xmmLo s y) ∧ HL.Wider HL') ∧
       (Q HL' m va res s' ∨ res = 0 ∧ (s.cpu.gpr.get x64Cu).toInt < 0))
 
 section Helper
@@ -63,7 +64,7 @@ theorem helper_load_oracle {policy : HostLayout → GuestMem → Prop}
       (fun HL' m va res s' => LoadTranslated ver a.profile.feat cfg env HL' m w va res s' policy) := by
   intro HL m s hi top va room E C rip ax load hm sv tab
   refine X64Arch.OReach.mono (h.scalar HL m s hi top w va room E C rip ax load hm sv) ?_
-  rintro u ⟨L, res, ret, _, flat, srv, mapped, refresh, out⟩
+  rintro u ⟨L, res, ret, _, _, flat, srv, mapped, refresh, out⟩
   exact ⟨L, res, ret, flat, srv, mapped, refresh tab, fun _ => False.elim, out⟩
 
 #trjitt_verify_axioms helper_load_oracle
@@ -72,27 +73,9 @@ theorem helper_load (h : LoadsAt a H cfg img T) (w : MemWidth) :
     HelperAt a H cfg img T w.bytes.toNat True
       (fun HL' m va res s' => LoadTranslated ver a.profile.feat cfg env HL' m w va res s') := by
   intro HL m s hi top va h232 hE hC hrip hax hload hm hsv htab
-  have hbel := hC.below
-  have htop := hC.room
-  cases hl : m.loadWithCfg cfg w va with
-  | some v =>
-    refine oreach_of_exec ((h.hit HL m s hi env.stack.len w va v hl hE (by have := hE.top; omega)
-      hrip hax hload hm).mono ?_)
-    rintro s' ⟨res, R, hvec, hchk, LT⟩
-    refine ⟨HL, res, returned_anyTop R, rfl, hsv.frame R.pkru hchk (fun _ => rfl) rfl, LT.mapped,
-      ?_, fun _ _ => ⟨hvec, rfl⟩, .inl LT⟩
-    exact TablesHold.of_bytes hE.env htop hm LT.mapped rfl rfl (fun x hx => by
-      unfold TableBytes at hx
-      exact R.frames x (by omega) (by omega) (by unfold TableBytes; omega)) htab
-  | none =>
-    refine X64Arch.OReach.mono (h.run HL m s hi top w.bytes.toNat va h232 hE hC hrip hax hload hm
-      hsv) ?_
-    rintro s' ⟨HL', res, R, -, hflat, hsv', hm', htab', hout | ⟨h0, hlow⟩⟩
-    rotate_left
-    · exact ⟨HL', res, R, hflat, hsv', hm', htab' htab, fun hne => absurd h0 hne, .inr ⟨h0, hlow⟩⟩
-    have LT := loadTranslated_of_out hm' h.gaps hout
-    have h0 := LT.fault hl
-    exact ⟨HL', res, R, hflat, hsv', hm', htab' htab, fun hne => absurd h0 hne, .inl LT⟩
+  refine X64Arch.OReach.mono (h.translated HL m s hi top w va h232 hE hC hrip hax hload hm hsv) ?_
+  rintro u ⟨L, res, ret, xmm, wid, flat, srv, mapped, refresh, out⟩
+  exact ⟨L, res, ret, flat, srv, mapped, refresh htab, fun _ _ => ⟨xmm, wid⟩, .inl out⟩
 
 theorem helper_store (h : StoresAt a H cfg img T) (w : MemWidth) (v : UInt64) :
     HelperAt a H cfg img T w.bytes.toNat False
@@ -149,7 +132,7 @@ structure LoneCode (img : ByteArray) (off : UInt32 → Nat) (d : Int32) (wr : Bo
 /-- What the stub keeps, from its first instruction in `s` to `t`, whether or not the host was called. -/
 structure After (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL HL' : HostLayout)
     (m : GuestMem) (hp top : Nat) (img : ByteArray) (vk : Prop) (s t : State)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   tf     : t.cpu.rflags.tf = false
   ac     : t.cpu.rflags.ac = false
   df     : t.cpu.rflags.df = false
@@ -166,8 +149,8 @@ structure After (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : Hos
   loaded : CodeBuf.LoadedX64 feat t env.code.base img
   frames : ∀ x : Addr, env.stack.base.toNat + hp ≤ x.toNat → x.toNat < env.stack.base.toNat + top + 272 →
              ¬ TableBytes env top x → t.proc.mm.mem.readByte x = s.proc.mm.mem.readByte x
-  /-- Under `vk` nothing moved, and the vector registers are kept. -/
-  vec    : vk → HL' = HL ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y
+  /-- Under `vk` the layout only widens, and the low 64 bits of the vector registers (except `xmm6`) are kept. -/
+  vec    : vk → HL.Wider HL' ∧ ∀ y : Fin 16, y ≠ 6 → xmmLo t y = xmmLo s y
 
 /-- The block refund in the packed argument, which holds `low` more. -/
 def packedRefund (low : UInt32) (pk : BitVec 64) : BitVec 64 :=
@@ -190,7 +173,7 @@ variable {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
 inductive LoneEnd (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout)
     (m : GuestMem) (hp top : Nat) (img : ByteArray) (low : UInt32) (span : Nat) (wr : Bool) (N : Nat) (va : UInt64) (vk : Prop)
     (Q : HostLayout → GuestMem → UInt64 → BitVec 64 → State → Prop) (s t : State)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop
   /-- Back at the call site with the window's pointer. -/
   | hit (h : After ver cfg feat env HL HL m hp top img vk s t policy)
       (rip : t.cpu.rip = rd64 s.proc.mm.mem (Addr.add env.stack.base hp))
@@ -244,7 +227,7 @@ theorem after_of_fast {hi : Nat} {t : State} (hE : ProbeEntry ver cfg a.profile.
       codeR := spanPerm_frame hpk hf.check
       loaded := loaded_of_frame henv (by omega) hlen hpk hf hload
       frames := fun x h1 h2 _ => hf.read x (by unfold FastW StackBelow; omega)
-      vec := fun _ => ⟨rfl, fun y _ => by unfold xmmLo; rw [hv]⟩ }
+      vec := fun _ => ⟨HostLayout.Wider.refl HL, fun y _ => by unfold xmmLo; rw [hv]⟩ }
 
 /-- The same behind the helper, which returned in `u`: `t` has the memory of `u`. -/
 theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
@@ -258,7 +241,8 @@ theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
     (htf : t.cpu.rflags.tf = false) (hac : t.cpu.rflags.ac = false)
     (hdf : t.cpu.rflags.df = false) (hss : t.thread.shstk = none)
     (hsp : t.cpu.gpr.get rsp = Addr.add env.stack.base (hp + 8)) (hpk : t.cpu.pkru = u.cpu.pkru)
-    (hmem : t.proc.mm.mem = u.proc.mm.mem) (hv : t.cpu.vec = u.cpu.vec) (hvu : vk → u.cpu.vec = s5.cpu.vec ∧ HL' = HL)
+    (hmem : t.proc.mm.mem = u.proc.mm.mem) (hv : t.cpu.vec = u.cpu.vec)
+    (hvu : vk → (∀ y : Fin 16, xmmLo u y = xmmLo s5 y) ∧ HL.Wider HL')
     (hv5 : s5.cpu.vec = vecSetXmmLo s.cpu.vec 6 (s.cpu.gpr.get rcx)) :
     After ver cfg a.profile.feat env HL HL' m hp top img vk s t policy := by
   have henv := hE.env_ok
@@ -299,9 +283,10 @@ theorem after_of_returned {HL' : HostLayout} {res : BitVec 64} {s5 u t : State}
         rw [hmem]
         exact (R.frames x (by omega) (by omega) h3).trans (hf.read x (by unfold FastW StackBelow; omega))
       vec := fun h => ⟨(hvu h).2, fun y hy => by
+        have ht : xmmLo t y = xmmLo u y := by unfold xmmLo; rw [hv]
+        refine ht.trans (((hvu h).1 y).trans ?_)
         unfold xmmLo
-        rw [hv, (hvu h).1, hv5]
-        rw [vecSetXmmLo_ne _ hy]⟩ }
+        rw [hv5, vecSetXmmLo_ne _ hy]⟩ }
 
 /-- Behind the refund. -/
 def headEnd (M : Nat) : Nat :=
@@ -640,7 +625,7 @@ theorem miss_run {q sp : Nat} {wr : Bool} {va : UInt64} {ov av : BitVec 64} {mem
       exact gk r (by simp [n1, n2, n3, n4, n5])
 
 /-- **The stub.** Called with the guest address in `rdx`, it ends in one of the three ways of `LoneEnd`. -/
-theorem lone_run [X64OpSimWinGuard.WindowBounds policy] {wr : Bool} {va : UInt64}
+theorem lone_run {wr : Bool} {va : UInt64}
     (hd : d = if wr then frameOffWrWinTbl else frameOffRoWinTbl)
     (hE : ProbeEntry ver cfg a.profile.feat env HL m s hp top policy)
     (hhp : 240 ≤ hp) (hal : (env.stack.base.toNat + (hp - 8)) % 16 = 0)

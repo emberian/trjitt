@@ -13,6 +13,7 @@ slice up in pure ISA, `lazyCall_run` upgrades a read slice through the embedded 
 -/
 
 namespace Trjitt.Backend.Arm64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -55,7 +56,7 @@ abbrev inClob : List (BitVec 5) := [13#5, 14#5, 15#5, 16#5, 17#5, 18#5, 30#5, 31
 
 /-- Inside the routine, entered with `z0` under layout `L0` and currently under layout `L`. -/
 structure In (ver : Version) (env : HostEnv) (L0 L : HostLayout) (m : GuestMem) (F : Nat) (z0 z : Sy) (t : ArmState)
-    (policy : HostLayout → GuestMem → Prop := X64HostOracle.TableOk) : Prop where
+    (policy : HostLayout → GuestMem → Prop := by table_policy) : Prop where
   ready : Ready ver env L m F z t policy
   flat  : L.flatPtr = L0.flatPtr
   room  : env.stack.base.toNat + 160 ≤ (z0.G 31#5).toNat
@@ -204,7 +205,7 @@ theorem find_run {k n : Nat} (wr : Bool) {rv : BitVec 5} (o : At base k z t)
   findTo_run wr o I hrv hrv' h1 h2 h3 ⟨hk, by decide⟩ hv hn h0 hlt cfg hg
 
 /-- **Cold `TRJITT_EXT_REGION_LAZY_READ` slice lookup via `lLoadSlow` (`498`).** -/
-theorem lazyCall_run {policy : HostLayout → GuestMem → Prop} [X64HostOracle.ReadableTable policy]
+theorem lazyCall_run {policy : HostLayout → GuestMem → Prop}
     (H : HostCallContract ver env sys policy) (g : HostSide) (hver : base.ver = ver)
     {k n : Nat} {rv : BitVec 5} (o : At base k z t) (I : In ver env L0 L m F z0 z t policy)
     (hrv : rv ≠ 31#5) (hrv' : rv ∉ inClob)
@@ -216,6 +217,7 @@ theorem lazyCall_run {policy : HostLayout → GuestMem → Prop} [X64HostOracle.
     {va : UInt64} (hv : z0.G rv = va.toBitVec) (hn : z0.G 4#5 = BitVec.ofNat 64 n) (h0 : 1 ≤ n) (hlt : n < 4096) :
     OGo H g t (fun u => ∃ L' z', In ver env L0 L' m F z0 z' u policy ∧
       (At base 238 z' u ∨ (At base (k + 6) z' u ∧ WinPtr L' m va.toNat n false (z'.G 13#5)))) := by
+  haveI := I.ready.mapped.policy_ok
   have hr := I.ready.room
   have hroom := I.room
   have hbel := I.below
@@ -294,7 +296,7 @@ theorem lazyCall_run {policy : HostLayout → GuestMem → Prop} [X64HostOracle.
   obtain ⟨kh, t3, r3, out⟩ := lazyLoadHelper H base.B (base.J + 498) F t2 g o2.at'.2 o2.err hsp2 hslow
     I.ready.wf hm_t2 htr_t2 htab_t2 hx_t2 hF_t2 (by rw [r31_t2]; exact hroom) (by rw [r31_t2]; exact hbel) hr.2.2
     va h0 (by omega) ((o2.gpr 13#5).trans g13) ((o2.gpr 14#5).trans g14)
-  obtain ⟨ret, htr3, _, _, L', hflat', hm3, htab3, hout3⟩ := out
+  obtain ⟨ret, htr3, _, _, L', hflat', hm3, htab3, hout3, _⟩ := out
   refine OGo.trans ⟨kh, t3, r3, rfl⟩ fun u' eu => ?_
   subst eu
   have a3 : AtWord base.B base.img (base.J + (k + 4)) t3 :=
@@ -396,7 +398,7 @@ theorem pop_run {k : Nat} (o : At base k z t) (hc : Sub k [(pop' 30#5 13#5 2#7).
 /-- The routine refused: the host stands at `memEnd ver` (behind `lLoadSlow`) with all guest registers,
     `x30`, `x13` (hash), `sp`, and a valid mapped layout `L` (`L.flatPtr = L0.flatPtr`). -/
 structure Refused (ver : Version) (env : HostEnv) (L0 : HostLayout) (m : GuestMem) (F : Nat)
-    (base : Site) (z0 : Sy) (u : ArmState) : Prop where
+    (base : Site) (z0 : Sy) (u : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   atEnd  : ∃ z', At base (memEnd ver) z' u ∧ Same [14#5, 15#5, 16#5, 17#5, 18#5] z0.G z'.G
   layout : ∃ L : HostLayout, L.flatPtr = L0.flatPtr ∧ GuestMapped ver env L m u ∧ RegionTables ver L m F u
   ready  : HostReady env u
@@ -431,7 +433,7 @@ theorem miss_run (hver : base.ver = ver) (o : At base 238 z t) (I : In ver env L
 /-- The routine answered: the guest memory is `m'`, `r0` and the exit code are 0, ten units are paid,
     and the host is back at the call site under a layout `L` (`L.flatPtr = L0.flatPtr`). -/
 structure Served (ver : Version) (env : HostEnv) (L0 : HostLayout) (m m' : GuestMem) (F : Nat)
-    (base : Site) (z0 : Sy) (u : ArmState) : Prop where
+    (base : Site) (z0 : Sy) (u : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc     : r .PC u = z0.G 30#5
   err    : r .ERR u = .None
   loaded : CodeBuf.LoadedArm64 u base.B base.img

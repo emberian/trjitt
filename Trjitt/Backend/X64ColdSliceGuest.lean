@@ -12,6 +12,7 @@ that halt.
 -/
 
 namespace Trjitt.Backend.X64ColdSlice
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -283,7 +284,8 @@ theorem rejoined_congr {n : Int} {st t : PackedIrState} {s : State} (e : st.vm =
 /-- How a replay ends, for a guest that was at the slice's first slot in `t` with `β` units more than the meter: at the rejoin label,
     in the C caller with the guest's halt, or there because the units ran out in the slice. -/
 def SliceEnd (arch : X64Arch) (a : X64Abi) (ir : PackedIrProg) (plan : MachPlan) (sys : SyscallHandler) (vmE : VmState)
-    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (β : Int) (t : PackedIrState) (s : State) : Prop :=
+    (ret : Nat → Addr → Prop) (thunk : CallKind → Addr → Prop) (d : ColdDeoptTask) (β : Int) (t : PackedIrState) (s : State)
+    (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   (∃ n t1, n ≤ blockCuSum ir d.startPc.toNat d.endPc.toNat ∧ PPath ir sys n t t1 ∧ Within ir sys d.endPc.toNat t t1 ∧ t1.coldMidBlock = false ∧
     Rejoined arch a ir plan vmE ret thunk d t1 (owed d + β - blockCuSum ir d.startPc.toNat d.endPc.toNat) s) ∨
   (∃ n t1 code vm vm', PPath ir sys n t t1 ∧ Plain ir t1 ∧ HaltsAt ir sys code vm' t1 ∧ Alike code vm vm' ∧ code ≠ .ok ∧ code ≠ .syscallAbort ∧
@@ -299,7 +301,7 @@ theorem slice_steps (h : DriverFits ir plan) (hS : ServesFaults H) (hcfg : plan.
     {β : Int} (hfund : (blockCuSum ir d.startPc.toNat d.endPc.toNat : Int) ≤ t.vm.cu.toInt) (hrng : -2 ^ 62 < t.vm.cu.toInt - blockCuSum ir d.startPc.toNat d.endPc.toNat - β ∧ t.vm.cu.toInt - β < 2 ^ 62)
     (hF : (hintOf ir plan d).repair ≠ [] → ∀ t1, Within ir sys d.endPc.toNat t t1 → FramePos F t1)
     (hL : LiveC arch a ir plan vmE ret thunk (finalAt ir plan d.targetId.toNat) t (owed d + β) s) :
-    X64Arch.OReach arch H s (SliceEnd arch a ir plan sys vmE ret thunk d β t) := by
+    X64Arch.OReach arch H s (fun s' => SliceEnd arch a ir plan sys vmE ret thunk d β t s') := by
   have hov := fun toks (hr : RunOver ir d.endPc.toNat d.startPc.toNat toks) =>
     over_of_run sys hop hgap _ (Nat.le_refl _) hr hu (s := t) ⟨rfl, hcold, hcold⟩ hpc hL.1.1.2.1 hv hca
   obtain ⟨toks, hrun, htoks, hr⟩ := slice_replay h hS hcfg hgap hop hsw hwf himg hl R hpc

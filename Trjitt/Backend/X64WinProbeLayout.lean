@@ -11,6 +11,7 @@ of the stub is where `ProbeCode` says, whichever widths relaxation gave its bran
 -/
 
 namespace Trjitt.Backend.X64WinProbeLayout
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir

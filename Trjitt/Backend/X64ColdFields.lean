@@ -8,6 +8,7 @@ use: the tag, the two form bits, the registers and the immediate.
 -/
 
 namespace Trjitt.Backend.X64ColdSim
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend.ColdOp
 

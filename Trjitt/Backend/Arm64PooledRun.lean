@@ -13,6 +13,7 @@ going over the operations (`Whole`). Nothing about a run is left for the compile
 set_option autoImplicit false
 
 namespace Trjitt.Backend.Arm64Cold
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.ColdOp Trjitt.Backend.Arm64Emit

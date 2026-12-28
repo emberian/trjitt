@@ -10,6 +10,7 @@ block behind its checks takes at most 16), so blocks `lo` to `hi` of one island 
 -/
 
 namespace Trjitt.Backend.Arm64Driver
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec
 open Trjitt.Backend.Arm64Emit Trjitt.Backend.Arm64MemCall Trjitt.Backend.TargetCfgSim

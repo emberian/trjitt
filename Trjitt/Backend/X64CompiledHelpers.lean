@@ -17,6 +17,7 @@ of the image.
 set_option maxRecDepth 100000
 
 namespace Trjitt.Backend.X64CompiledHelpers
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86 Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -260,7 +261,7 @@ theorem callbackReady_of_fall {feat : Features} {env : HostEnv} {hi top off' wid
 
 /-- **The `translateLoad` label** wherever its code and the refresh helper lie. -/
 theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler}
-    {P : HostLayout → GuestMem → Prop} [ReadableTable P]
+    {P : HostLayout → GuestMem → Prop}
     {H : HostCallContract ver a.profile env sys P} {cfg : AgaveConfig} {img : ByteArray} {T R : Nat}
     {bRef : CodeBuf} (hcfg : cfg.enableStackFrameGaps = false) (hlen : img.size ≤ env.code.len)
     (hsz : img.size < 2 ^ 31)
@@ -276,13 +277,14 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
     rintro s' ⟨res, h1, h2, h3, h4⟩
     exact ⟨res, h1 top, h2, h3, h4⟩
   · intro HL m s hi top width addr h232 hE hC hrip hrax hload hm hserv
+    haveI := hm.policy_ok.toReadableTable
     unfold HelperRun
     refine ExecReach.trans (load_prefix a.profile ver env HL m s img T hi
       width addr hload hlen hat.1 hE hrip hrax hm) ?_
     rintro s1 (⟨res, h1, hvec, hchk, hm', ⟨i, hlt, lo, bound, rfl⟩⟩ | ⟨hf, hE1, hm1, hload1, hpk, hchk⟩)
     · have hret := h1 top
       refine ExecReach.refl (.inl ⟨.inl (.inl ⟨i, hlt, lo, bound⟩), ?_⟩)
-      refine ⟨HL, _, hret, fun x => xmmLo_of_vec hvec x, rfl,
+      refine ⟨HL, _, hret, fun x => xmmLo_of_vec hvec x, HostLayout.Wider.refl HL, rfl,
         hserv.frame hret.pkru hchk (fun _ => rfl) rfl, hm', fun htab =>
           TablesHold.of_bytes hE.env hC.room hm hm' rfl rfl (fun x hx => ?_) htab, ⟨.inr (.inl ⟨i, hlt, lo, bound, rfl⟩),
             fun w e => by subst width; exact loadTranslated_ext hm' hcfg hlt lo bound⟩⟩
@@ -311,9 +313,9 @@ theorem loadsAt_of_placed {a : X64Arch} {ver : Version} {env : HostEnv} {sys : S
         (callbackReady_of_fall hf hE hC) hf.rip (by rw [hf.gpr]; exact hrax) hm1 hserv1
       rw [hf.gpr] at helper
       refine HelperRun.afterPrefix helper _ ?_
-      rintro s' ⟨HL', res, r1, rxmm, rflat, rserv, rm, rtab, rout⟩
+      rintro s' ⟨HL', res, r1, rxmm, rwid, rflat, rserv, rm, rtab, rout⟩
       exact ⟨HL', res, returned_of_fall hf hE r1,
-        fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rflat, rserv, rm,
+        fun x => (rxmm x).trans (xmmLo_of_vec hf.vec x), rwid, rflat, rserv, rm,
         fun htab => rtab (htab1 htab), by
           obtain ⟨hout, quiet⟩ := rout
           exact ⟨hout, fun w e => by
@@ -422,7 +424,7 @@ theorem compiled_refresh_emitted (h : DriverFits ir plan) :
     `r15`. A successful retry has valid tables and a load hit. The retry
     predicate leaves the instruction sequence used to refresh the tables open. -/
 theorem compiled_loadsAt (h : DriverFits ir plan) {a : X64Arch} {sys : SyscallHandler}
-    {P : HostLayout → GuestMem → Prop} [ReadableTable P]
+    {P : HostLayout → GuestMem → Prop}
     {H : HostCallContract ir.version a.profile env sys P}
     (hgap : plan.cfg.enableStackFrameGaps = false)
     (hlen : (compileX64 ir plan).code.size ≤ env.code.len)

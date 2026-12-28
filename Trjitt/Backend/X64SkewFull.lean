@@ -48,14 +48,16 @@ def StoreReply (C : Capacity) (ver : Version) (feat : Features) (env : HostEnv) 
     FaultResult ver feat env L m v n cu s t (ReadMap C)
 
 theorem store_returns (e : FaultEntry ver feat env L m v n cu s (ReadMap C)) :
-    ∃ t, SysVReturn feat env s t ∧ StoreReply C ver feat env s t := by
+    ∃ t, SysVReturn feat env s t ∧ StoreReply C ver feat env s t ∧
+      t.proc.mm.mem.map = s.proc.mm.mem.map ∧ t.proc.sighand = s.proc.sighand ∧
+      t.proc.signal = s.proc.signal ∧ t.thread.pending = s.thread.pending := by
   by_cases r : Ready C ver feat env s
   · obtain ⟨L0,m0,v0,n0,cu0,h,sp,ok⟩ := r
     obtain ⟨q, -, room⟩ := prepare h.mapped h.env_ok
-    obtain ⟨u,ret,live,out⟩ := serve_fault_with (P := ReadMap C) (Q := Complete C)
+    obtain ⟨u,ret,live,out,hm1,hm2,hm3,hm4⟩ := serve_fault_with (P := ReadMap C) (Q := Complete C)
       (fun f tbl => ⟨f.skew tbl, fun k _ _ => congrArg ExtEntry.len (f k)⟩)
       complete_move (fun f _ _ => f) (store_pre h) (room sp) ok
-    refine ⟨u, sysv_of_quiet h.env_ok h.abi q ret, fun _ => live, ?_⟩
+    refine ⟨u, sysv_of_quiet h.env_ok h.abi q ret, ⟨fun _ => live, ?_⟩, hm1.trans q.same.map, hm2, hm3, hm4⟩
     intro K M a w x he
     have eq := unique h.mapped he.mapped
     have e' := store_pre he
@@ -64,7 +66,8 @@ theorem store_returns (e : FaultEntry ver feat env L m v n cu s (ReadMap C)) :
     obtain ⟨K', flat, mp, room', hit, fail⟩ := f.remap
     exact ⟨f.cu, fun i hi => (f.regs i hi).trans ((fields q h.env_ok).1 _ (by omega)),
       K', flat, mp, fun sv => room' (eq ▸ (prepare he.mapped he.env_ok).2.2 sv), hit, fail⟩
-  · refine ⟨_, refuseState_sysv e.env_ok e.abi, fun hc => (r hc).elim, ?_⟩
+  · refine ⟨_, refuseState_sysv e.env_ok e.abi, ⟨fun hc => (r hc).elim, ?_⟩,
+      ((SameMap.refl e.env_ok.noalias).write _ _).map, rfl, rfl, rfl⟩
     intro K M a w x he
     have h := he.env_ok
     exact ⟨(refuseState_field64 h 0x58 (by decide)).trans he.cu,
@@ -78,7 +81,9 @@ def SysReply (C : Capacity) (ver : Version) (feat : Features) (env : HostEnv) (s
     SyscallResult ver feat env sys L vm hash s t (ReadMap C) ∧ SideResult sys vm hash g'
 
 theorem sys_returns (hsys : MemorySyscalls sys) (e : SyscallEntry ver feat env L vm hash s (ReadMap C)) :
-    ∃ t g', SysVReturn feat env s t ∧ SysReply C ver feat env sys s (.of vm) t g' := by
+    ∃ t g', SysVReturn feat env s t ∧ SysReply C ver feat env sys s (.of vm) t g' ∧
+      t.proc.mm.mem.map = s.proc.mm.mem.map ∧ t.proc.sighand = s.proc.sighand ∧
+      t.proc.signal = s.proc.signal ∧ t.thread.pending = s.thread.pending := by
   have e0 := sys_pre e
   have q := (prepare e.mapped e.env_ok).1
   have same : ∀ {K u id}, SyscallEntry ver feat env K u id s (ReadMap C) → HostSide.of vm = .of u →
@@ -95,9 +100,9 @@ theorem sys_returns (hsys : MemorySyscalls sys) (e : SyscallEntry ver feat env L
   cases ho : sys hash vm with
   | cont vm' =>
     rw [ho] at writes
-    obtain ⟨u, K, ret, ex, holds, kind, flat, map, room, full⟩ :=
+    obtain ⟨u, K, ret, ex, holds, kind, flat, map, room, full, hm1, hm2, hm3, hm4⟩ :=
       answer_exists_with (complete_reveal L C) complete_move e0 (vm' := vm') writes 0
-    refine ⟨u, .of vm', sysv_of_quiet e.env_ok e.abi q ret, ?_⟩
+    refine ⟨u, .of vm', sysv_of_quiet e.env_ok e.abi q ret, ?_, hm1.trans q.same.map, hm2, hm3, hm4⟩
     intro A z id h hg
     obtain ⟨hs, hp⟩ := same h hg
     rw [ho] at hs
@@ -121,9 +126,9 @@ theorem sys_returns (hsys : MemorySyscalls sys) (e : SyscallEntry ver feat env L
   | halt c vm' =>
     rw [ho] at writes
     obtain ⟨hne, writes⟩ := writes
-    obtain ⟨u, K, ret, ex, holds, -, -, map, -, full⟩ :=
+    obtain ⟨u, K, ret, ex, holds, -, -, map, -, full, hm1, hm2, hm3, hm4⟩ :=
       answer_exists_with (complete_reveal L C) complete_move e0 (vm' := vm') writes c.toUInt32.toBitVec
-    refine ⟨u, .of vm, sysv_of_quiet e.env_ok e.abi q ret, ?_⟩
+    refine ⟨u, .of vm, sysv_of_quiet e.env_ok e.abi q ret, ?_, hm1.trans q.same.map, hm2, hm3, hm4⟩
     intro A z id h hg
     obtain ⟨hs, -⟩ := same h hg
     rw [ho] at hs
@@ -190,13 +195,13 @@ def full (C : Capacity) (ver : Version) (prof : Profile) (env : HostEnv)
         fun h0 => absurd ((refuseState_exitCode a).symm.trans h0) (by decide), fun _ => ⟨rfl,rfl,rfl⟩⟩, hg⟩
   returns := by
     rintro s g ((⟨_, _, _, _, _, e⟩ | ⟨_, _, _, _, _, e⟩) | ⟨_, _, _, e, rfl⟩)
-    · obtain ⟨t, ret, r⟩ := store_returns e
+    · obtain ⟨t, ret, r, -⟩ := store_returns e
       exact ⟨t, g, ret, fun k => absurd (k.symm.trans e.kind) (by decide), fun _ => ⟨r, rfl⟩,
         fun k => absurd (k.symm.trans e.kind) (by decide)⟩
     · obtain ⟨t, ret, r⟩ := read_returns e
       exact ⟨t, g, ret, fun _ => ⟨r, rfl⟩, fun k => absurd (k.symm.trans e.kind) (by decide),
         fun k => absurd (k.symm.trans e.kind) (by decide)⟩
-    · obtain ⟨t, g', ret, r⟩ := sys_returns hsys e
+    · obtain ⟨t, g', ret, r, -⟩ := sys_returns hsys e
       exact ⟨t, g', ret, fun k => absurd (k.symm.trans e.kind) (by decide),
         fun k => absurd (k.symm.trans e.kind) (by decide), fun _ => r⟩
 

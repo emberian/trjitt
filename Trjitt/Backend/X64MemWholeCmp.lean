@@ -5,6 +5,7 @@ import Trjitt.Backend.X64MemWhole
 -/
 
 namespace Trjitt.Backend.X64MemRoutine
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec ZellicX86 ZellicX86.Decode Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Tactics Trjitt.Tactics.ZellicX86Sim Trjitt.Tactics.FrameSpec
@@ -22,7 +23,7 @@ variable {prof : Profile} {ver : Version} {cfg : AgaveConfig} {env : HostEnv} {H
 
 /-- `sol_memcmp_`: what an answer says. The result goes to the stack, at a guest address that is a
     multiple of 4. -/
-def Differed (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b c : UInt64) (n : Nat) (s' : State) : Prop :=
+def Differed (prof : Profile) (ver : Version) (env : HostEnv) (HL : HostLayout) (m : GuestMem) (s0 : State) (hp : Nat) (a b c : UInt64) (n : Nat) (s' : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop :=
   ∃ sC A B D r, GuestMapped ver prof.feat env HL m sC ∧ EnvOk prof.feat env sC ∧ WinPtr HL m a.toNat n false A ∧ WinPtr HL m b.toNat n false B ∧
     WinPtr HL m c.toNat 4 true D ∧ c.toNat / 2 ^ 32 = 2 ∧ c.toNat % 2 ^ 32 + 4 ≤ m.stack.data.size ∧ c.toNat % 4 = 0 ∧
     0 < n ∧ n < 2750 ∧ 10 ≤ (s0.cpu.gpr.get r15).toNat ∧
@@ -72,7 +73,7 @@ theorem stack_len (hE : ProbeEntry ver cfg prof.feat env HL m s0 hp top) :
   split
   · exact Nat.zero_le _
   · rw [show env.field64 s0.proc.mm.mem 0xD0 = _ from hw]
-    exact Nat.le_trans (X64OpSimWinGuard.effLen_le _) (hE.mapped.ext_ok.opened_le .stack)
+    exact Nat.le_trans (X64OpSimWinGuard.effLen_le _) (hE.mapped.policy_ok.opened_le hE.mapped.ext_ok .stack)
 
 /-- The instructions of `stackRecheck` from `kr` on (`20` bytes). -/
 structure StackRecheckAt (kr : Nat) : Prop where

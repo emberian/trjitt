@@ -11,6 +11,7 @@ import Trjitt.Backend.X64PubkeyCold
 -/
 
 namespace Trjitt.Backend.X64CoverCheck
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open Trjitt.Sbpf Trjitt.Ir
 open Trjitt.Backend Trjitt.Backend.TargetCfgSim Trjitt.Backend.X64SliceSim Trjitt.Backend.X64DriverTotal

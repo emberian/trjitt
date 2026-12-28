@@ -14,6 +14,7 @@ halts at a load or a division on the way (`StopsIn`).
 set_option linter.unusedSimpArgs false
 
 namespace Trjitt.Backend.X64BlockRun
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open ZellicX86
 open Trjitt.Sbpf Trjitt.Ir
@@ -35,7 +36,7 @@ open Trjitt.Backend.X64StoreFault (Is Keep)
 /-- Between two operations behind the guards `gs`, with the certificates `cs`, at slot `pc` and image offset `off`, with `n` units outstanding and funded. -/
 structure InGuard (ver : Version) (cfg : AgaveConfig) (feat : Features) (env : HostEnv) (HL : HostLayout) (L : X64Site)
     (top : Nat) (fast : Bool) (F : Nat) (w0 w1 : Bool) (gs : List WindowGuardPlan) (cs : List Cert) (img : ByteArray) (off : Nat) (d : Int) (c pc : Nat)
-    (st : PackedIrState) (s : State) : Prop where
+    (st : PackedIrState) (s : State) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop where
   pc    : st.vm.pc = pc
   cold  : st.coldMidBlock = false
   valid : PackedIrStateValid st
@@ -82,20 +83,20 @@ inductive Body (ir : PackedIrProg) (plan : MachPlan) (paid : Int) (w0 w1 fast : 
       Body ir plan paid w0 w1 fast F xmm gs K E s pc cu e cuE
 
 /-- The guest gets from `st` to an operation it halts at, with more than `r` units, and the host to that operation's stub. -/
-def StopsIn (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} (H : HostCallContract ver a.profile env sys) (HL : HostLayout)
+def StopsIn (a : X64Arch) {ver : Version} {env : HostEnv} {sys : SyscallHandler} (H : HostCallContract ver a.profile env sys)
     (L : X64Site) (top : Nat) (E : EmitState) (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) (ir : PackedIrProg) (β : Int) (r : Nat) (st : PackedIrState)
     (ms : X64Arch.MachineState) (g : HostSide) : Prop :=
-  ∃ (n k off' : Nat) (n' : Int) (st1 : PackedIrState) (mt : X64Arch.MachineState), X64ProgramSim.PPath ir sys n st st1 ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
+  ∃ (n k off' : Nat) (n' : Int) (st1 : PackedIrState) (mt : X64Arch.MachineState) (HL' : HostLayout), X64ProgramSim.PPath ir sys n st st1 ∧ StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧
     st1.coldMidBlock = false ∧ (r : Int) < st1.vm.cu.toInt ∧ TrapOp (ir.getSlot st1.vm.pc) ∧ X64Boundary mt.1 st1 n' ∧
-    X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 off' mt.1 ∧ MemInv ver ir.cfg a.profile.feat env HL L top st1 mt.1 ∧
+    X64At a.profile.feat env.code.base (finalizeX64CodeBuf cb offs tid).1 off' mt.1 ∧ MemInv ver ir.cfg a.profile.feat env HL' L top st1 mt.1 ∧
     RunHalt a H ir.cfg L top E cb offs tid ir β st1 mt g
 
 theorem StopsIn.before {a : X64Arch} {ver : Version} {env : HostEnv} {sys : SyscallHandler} {H : HostCallContract ver a.profile env sys}
-    {HL : HostLayout} {L : X64Site} {top c k : Nat} {E : EmitState} {cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {ir : PackedIrProg} {β : Int} {q : Nat}
+    {L : X64Site} {top c k : Nat} {E : EmitState} {cb : CodeBuf} {offs : Array UInt32} {tid : UInt32} {ir : PackedIrProg} {β : Int} {q : Nat}
     {st st' : PackedIrState} {ms mt : X64Arch.MachineState} {g : HostSide} (p : X64ProgramSim.Plain ir st) (l : X64ProgramSim.Local (ir.getSlot st.vm.pc)) (t : Took ir sys c st st') (r : StepN (a.oracleMachine H) k (ms, g) (mt, g))
-    (h : StopsIn a H HL L top E cb offs tid ir β q st' mt g) : StopsIn a H HL L top E cb offs tid ir β q st ms g := by
-  obtain ⟨n, k', off', n', st1, mu, h1, h2, h3⟩ := h
-  exact ⟨_, _, off', n', st1, mu, .step p l t h1, r.trans h2, h3⟩
+    (h : StopsIn a H L top E cb offs tid ir β q st' mt g) : StopsIn a H L top E cb offs tid ir β q st ms g := by
+  obtain ⟨n, k', off', n', st1, mu, HL', h1, h2, h3⟩ := h
+  exact ⟨_, _, off', n', st1, mu, HL', .step p l t h1, r.trans h2, h3⟩
 
 /-- Operations of a guarded slice stay in their activation and call no host. -/
 theorem guarded_local {ir : PackedIrProg} {fast : Bool} {F : Nat} {xmm : X64Xmm.Plan} {gs : List WindowGuardPlan} {pc : Nat} {op : IrOpView}
@@ -205,34 +206,35 @@ variable {ver : Version} {env : HostEnv} {a : X64Arch} {sys : SyscallHandler} {c
   {tid : UInt32} {L : X64Site} {top : Nat} {HL : HostLayout} {H : HostCallContract ver a.profile env sys} {g : HostSide} {S1 : EmitState} {β : Int} {rest : Nat}
 
 /-- One step in front of the rest of a body. -/
-theorem step_on {img : ByteArray} {st st' : PackedIrState} {ms mt : X64Arch.MachineState} {s1 e : EmitState} {pc span cu cuE c k : Nat}
+theorem step_on {img : ByteArray} {HL' : HostLayout} {st st' : PackedIrState} {ms mt : X64Arch.MachineState} {s1 e : EmitState} {pc span cu cuE c k : Nat}
+    (hwid : HL.Wider HL')
     (hr : Body ir plan paid w0 w1 fast F xmm gs K E s1 (pc + span) cu e cuE)
     (hlt : st.vm.pc < E) (p : X64ProgramSim.Plain ir st) (l : X64ProgramSim.Local (ir.getSlot st.vm.pc)) (t1 : Took ir sys c st st') (t2 : StepN (a.oracleMachine H) k (ms, g) (mt, g)) {mask : UInt16}
     (B' : ∀ gs' : List WindowGuardPlan, (∀ g ∈ gs', g ∈ gs ∧ mask &&& IrOpView.regBit g.baseReg = 0) →
-      InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs' (K (pc + span)) img (x64RemapOff cb offs s1.cb.bytes.size)
+      InGuard ver ir.cfg a.profile.feat env HL' L top fast F w0 w1 gs' (K (pc + span)) img (x64RemapOff cb offs s1.cb.bytes.size)
         (paid - cu + β) (rest + (cuE - cu)) (pc + span) st' mt.1)
     (hbase : ∀ g ∈ gs, pc + span < E → mask &&& IrOpView.regBit g.baseReg = 0) {ks : List WindowGuardPlan}
     (hkeep : ∀ g ∈ ks, g ∈ gs ∧ mask &&& IrOpView.regBit g.baseReg = 0)
-    (ih : InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs (K (pc + span)) img (x64RemapOff cb offs s1.cb.bytes.size)
+    (ih : InGuard ver ir.cfg a.profile.feat env HL' L top fast F w0 w1 gs (K (pc + span)) img (x64RemapOff cb offs s1.cb.bytes.size)
         (paid - cu + β) (rest + (cuE - cu)) (pc + span) st' mt.1 → pc + span < E →
-      (∃ (st'' : PackedIrState) (mt' : X64Arch.MachineState) (k : Nat), Within ir sys E st' st'' ∧
-        StepN (a.oracleMachine H) k (mt, g) (mt', g) ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (K E) img
-          (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st'' mt'.1) ∨ StopsIn a H HL L top S1 cb offs tid ir β rest st' mt g) :
-    (∃ (st'' : PackedIrState) (mt' : X64Arch.MachineState) (k : Nat), Within ir sys E st st'' ∧
-      StepN (a.oracleMachine H) k (ms, g) (mt', g) ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (K E) img
-        (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st'' mt'.1) ∨ StopsIn a H HL L top S1 cb offs tid ir β rest st ms g := by
+      (∃ (HL'' : HostLayout) (st'' : PackedIrState) (mt' : X64Arch.MachineState) (k : Nat), HL'.Wider HL'' ∧ Within ir sys E st' st'' ∧
+        StepN (a.oracleMachine H) k (mt, g) (mt', g) ∧ InGuard ver ir.cfg a.profile.feat env HL'' L top fast F w0 w1 ks (K E) img
+          (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st'' mt'.1) ∨ StopsIn a H L top S1 cb offs tid ir β rest st' mt g) :
+    (∃ (HL'' : HostLayout) (st'' : PackedIrState) (mt' : X64Arch.MachineState) (k : Nat), HL.Wider HL'' ∧ Within ir sys E st st'' ∧
+      StepN (a.oracleMachine H) k (ms, g) (mt', g) ∧ InGuard ver ir.cfg a.profile.feat env HL'' L top fast F w0 w1 ks (K E) img
+        (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st'' mt'.1) ∨ StopsIn a H L top S1 cb offs tid ir β rest st ms g := by
   generalize hq : pc + span = q at *
-  have fin : q < E → (∃ (st'' : PackedIrState) (mt' : X64Arch.MachineState) (k : Nat), Within ir sys E st st'' ∧
-      StepN (a.oracleMachine H) k (ms, g) (mt', g) ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (K E) img
-        (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st'' mt'.1) ∨ StopsIn a H HL L top S1 cb offs tid ir β rest st ms g := fun hq => by
-    rcases ih (B' gs fun g hg => ⟨hg, hbase g hg hq⟩) hq with ⟨st'', mt', k', u1, u3, u4⟩ | u
-    · exact .inl ⟨st'', mt', _, .step hlt t1 u1, t2.trans u3, u4⟩
+  have fin : q < E → (∃ (HL'' : HostLayout) (st'' : PackedIrState) (mt' : X64Arch.MachineState) (k : Nat), HL.Wider HL'' ∧ Within ir sys E st st'' ∧
+      StepN (a.oracleMachine H) k (ms, g) (mt', g) ∧ InGuard ver ir.cfg a.profile.feat env HL'' L top fast F w0 w1 ks (K E) img
+        (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st'' mt'.1) ∨ StopsIn a H L top S1 cb offs tid ir β rest st ms g := fun hq => by
+    rcases ih (B' gs fun g hg => ⟨hg, hbase g hg hq⟩) hq with ⟨HL'', st'', mt', k', hw2, u1, u3, u4⟩ | u
+    · exact .inl ⟨HL'', st'', mt', _, hwid.trans hw2, .step hlt t1 u1, t2.trans u3, u4⟩
     · exact .inr (u.before p l t1 t2)
   cases hr with
   | nil =>
     have B := B' ks hkeep
     rw [Nat.sub_self, Nat.add_zero] at B
-    exact .inl ⟨st', mt, k, .step hlt t1 (.stop B.pc), t2, B⟩
+    exact .inl ⟨HL', st', mt, k, hwid, .step hlt t1 (.stop B.pc), t2, B⟩
   | op h => exact fin h
   | mirror h => exact fin h
   | trap h => exact fin h
@@ -249,18 +251,18 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 : EmitState} (P : Placed cb 
       (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
     (∀ q, Strides ir pc q → q < E → ∀ g ∈ ks, (ir.getSlot q).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
     (∀ q, Strides ir pc q → q < E → Passes xmm q (ir.getSlot q) (K q) (K (q + (ir.getSlot q).slotStride))) →
-    ∀ (st : PackedIrState) (ms : X64Arch.MachineState), X64ColdMacro.Cacheless ir st →
+    ∀ {HL : HostLayout} (st : PackedIrState) (ms : X64Arch.MachineState), X64ColdMacro.Cacheless ir st →
     InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs (K pc) (finalizeX64CodeBuf cb offs tid).1
       (x64RemapOff cb offs s.cb.bytes.size) (paid - cu + β) (rest + (cuE - cu)) pc st ms.1 → pc < E →
-    (∃ (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), Within ir sys E st st' ∧
-      StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 ks (K E) (finalizeX64CodeBuf cb offs tid).1
-        (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st' mt.1) ∨ StopsIn a H HL L top S1 cb offs tid ir β rest st ms g := by
+    (∃ (HL' : HostLayout) (st' : PackedIrState) (mt : X64Arch.MachineState) (k : Nat), HL.Wider HL' ∧ Within ir sys E st st' ∧
+      StepN (a.oracleMachine H) k (ms, g) (mt, g) ∧ InGuard ver ir.cfg a.profile.feat env HL' L top fast F w0 w1 ks (K E) (finalizeX64CodeBuf cb offs tid).1
+        (x64RemapOff cb offs e.cb.bytes.size) (paid - cuE + β) rest E st' mt.1) ∨ StopsIn a H L top S1 cb offs tid ir β rest st ms g := by
   have wf := I.wf
   have hlen := I.len
   induction h with
-  | nil => intro _ _ _ _ _ _ _ _ _ _ hlt; omega
+  | nil => intro _ _ _ _ _ _ _ _ _ _ _ hlt; omega
   | @op s e pc cu cuE hqE hop hlt hr ih =>
-    intro h0 h1 hsc hbase hkeep hpass st ms hca A _
+    intro h0 h1 hsc hbase hkeep hpass HL st ms hca A _
     have hle := hr.cu_le
     have ws : Walk B s (slotOut ir plan paid w0 w1 pc cu s) := inferInstance
     have wr := (hr.walk B).trans h1
@@ -284,7 +286,7 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 : EmitState} (P : Placed cb 
     have hl := leaves_took (sys := sys) hop X.gaps A.valid hcu0 hlt A.cold t1
     have cert : AllHold ir.cfg HL (K (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan)) st' mt.1 := by
       rw [← m1]
-      exact (hpass _ (.refl _) hqE).over (guarded_made hop) A.certs (fun c _ => by unfold xmmLo; rw [t9.1]) hl
+      exact (hpass _ (.refl _) hqE).over (guarded_made hop) A.certs (fun c _ => t9.1 (xreg c.reg)) hl
     have B' : ∀ gs' : List WindowGuardPlan, (∀ g ∈ gs', g ∈ gs ∧ (ir.getSlot st.vm.pc).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
         InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs' (K (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan))
           (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs (slotOut ir plan paid w0 w1 st.vm.pc cu s).cb.bytes.size)
@@ -294,12 +296,12 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 : EmitState} (P : Placed cb 
         fun g hg => (A.wins g (h' g hg).1).step (hslot g (h' g hg).1) (hsc _ (.refl _) hqE g (h' g hg).1) t9 hl.1 (h' g hg).2, cert⟩
     have more : ∀ {q : Nat}, Strides ir (st.vm.pc + (ir.getSlot st.vm.pc).slotSpan) q → Strides ir st.vm.pc q := fun h =>
       .step (by rw [m1]; exact h)
-    exact step_on (K := K) hr hqE ⟨hlt, A.cold, (guarded_local hop).2.1⟩ (guarded_local hop) t1 (X64Arch.stepN_oracle_of_machine a H g t2) B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
+    exact step_on (K := K) (HostLayout.Wider.refl HL) hr hqE ⟨hlt, A.cold, (guarded_local hop).2.1⟩ (guarded_local hop) t1 (X64Arch.stepN_oracle_of_machine a H g t2) B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
       (fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩)
       (fun h => ih hE (h0.trans ws) h1 (fun q hq => hsc q (more hq)) (fun q hq => hbase q (more hq)) (fun q hq => hkeep q (more hq))
         (fun q hq => hpass q (more hq)) st' mt (hca.took t1) h)
   | @mirror s e pc cu cuE hqE hop hlt hr ih =>
-    intro h0 h1 hsc hbase hkeep hpass st ms hca A _
+    intro h0 h1 hsc hbase hkeep hpass HL st ms hca A _
     have hle := hr.cu_le
     have ws : Walk B s (mirrorOut xmm pc (ir.getSlot pc) s) := inferInstance
     have wr := (hr.walk B).trans h1
@@ -338,12 +340,12 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 : EmitState} (P : Placed cb 
         fun g hg => (A.wins g (h' g hg).1).keep (by rcases hslot g (h' g hg).1 with h | h <;> rw [h] <;> assumption) (xs g (h' g hg).1)
           hl.1 (h' g hg).2, cert⟩
     have more : ∀ {q : Nat}, Strides ir (st.vm.pc + 1) q → Strides ir st.vm.pc q := fun h => .step (by rw [m1]; exact h)
-    exact step_on (K := K) hr hqE ⟨hlt, A.cold, (guarded_local hop').2.1⟩ (guarded_local hop') T1 (X64Arch.stepN_oracle_of_machine a H g t2) B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
+    exact step_on (K := K) (HostLayout.Wider.refl HL) hr hqE ⟨hlt, A.cold, (guarded_local hop').2.1⟩ (guarded_local hop') T1 (X64Arch.stepN_oracle_of_machine a H g t2) B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
       (fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩)
       (fun h => ih hE (h0.trans ws) h1 (fun q hq => hsc q (more hq)) (fun q hq => hbase q (more hq)) (fun q hq => hkeep q (more hq))
         (fun q hq => hpass q (more hq)) st' mt (hca.took T1) h)
   | @trap s e pc cu cuE hqE hop hlt hr ih =>
-    intro h0 h1 hsc hbase hkeep hpass st ms hca A _
+    intro h0 h1 hsc hbase hkeep hpass HL st ms hca A _
     have hle := hr.cu_le
     have ws : Walk B s (slotOut ir plan paid w0 w1 pc cu s) := inferInstance
     have wr := (hr.walk B).trans h1
@@ -352,24 +354,24 @@ theorem body_run {T : FixedTargets} {B N : Nat} {S0 : EmitState} (P : Placed cb 
     obtain ⟨m1, m2, m3, -⟩ := hop.meta
     have hcu0 : ¬ st.vm.cu ≤ 0 := by have := A.fund; rw [Int64.le_iff_toInt_le]; show ¬ st.vm.cu.toInt ≤ 0; omega
     rcases trap_step (H := H) (g := g) (sys := sys) X I P h0 wr hop hlt (by omega) A.cold (by have := A.fund; omega) A.rel A.mem A.at_ with
-      ⟨st', mt, k, t1, t2, t3, t4, t5, t6, t7, t8, t9⟩ | h
+      ⟨st', mt, k, t1, t2, t3, t4, t5, t6, t7, ⟨HL', hwid, t8⟩, t9⟩ | h
     · have hl := trap_leaves (sys := sys) hop hcu0 hlt A.cold t1
-      have cert : AllHold ir.cfg HL (K (st.vm.pc + 1)) st' mt.1 := by
+      have cert : AllHold ir.cfg HL' (K (st.vm.pc + 1)) st' mt.1 := by
         rw [← m1]
-        exact (hpass _ (.refl _) hqE).over (trap_made hop) A.certs (fun c _ => by unfold xmmLo; rw [t9.1]) hl
+        exact (hpass _ (.refl _) hqE).over (trap_made hop) (A.certs.wider hwid) (fun c _ => t9.1 (xreg c.reg)) hl
       have B' : ∀ gs' : List WindowGuardPlan, (∀ g ∈ gs', g ∈ gs ∧ (ir.getSlot st.vm.pc).defRegMask &&& IrOpView.regBit g.baseReg = 0) →
-          InGuard ver ir.cfg a.profile.feat env HL L top fast F w0 w1 gs' (K (st.vm.pc + 1))
+          InGuard ver ir.cfg a.profile.feat env HL' L top fast F w0 w1 gs' (K (st.vm.pc + 1))
             (finalizeX64CodeBuf cb offs tid).1 (x64RemapOff cb offs (slotOut ir plan paid w0 w1 st.vm.pc cu s).cb.bytes.size)
             (paid - ((cu + 1 : Nat) : Int) + β) (rest + (cuE - (cu + 1))) (st.vm.pc + 1) st' mt.1 := fun gs' h' =>
         ⟨t3, t4, valid_took A.valid t1, by have := A.fund; omega, t6, t7, t8,
           fun hq => framePos_of A.mem t8 (stepPackedIr_r10 X.wf A.cold (hop.run (fast := fast) (F := F)).r10 (cont_of_took t1)) (A.frame hq),
-          fun g hg => (A.wins g (h' g hg).1).step (hslot g (h' g hg).1) (hsc _ (.refl _) hqE g (h' g hg).1) t9 hl.1 (h' g hg).2, cert⟩
+          fun g hg => ((A.wins g (h' g hg).1).wider hwid).step (hslot g (h' g hg).1) (hsc _ (.refl _) hqE g (h' g hg).1) t9 hl.1 (h' g hg).2, cert⟩
       have more : ∀ {q : Nat}, Strides ir (st.vm.pc + 1) q → Strides ir st.vm.pc q := fun h => .step (by rw [m1]; exact h)
-      exact step_on (K := K) hr hqE ⟨hlt, A.cold, (trap_local hop).2.1⟩ (trap_local hop) t1 t2 B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
+      exact step_on (K := K) hwid hr hqE ⟨hlt, A.cold, (trap_local hop).2.1⟩ (trap_local hop) t1 t2 B' (fun g hg hlt' => hbase _ (.refl _) (by rw [m1]; exact hlt') g hg)
         (fun g hg => ⟨hks g hg, hkeep _ (.refl _) hqE g hg⟩)
         (fun h => ih hE (h0.trans ws) h1 (fun q hq => hsc q (more hq)) (fun q hq => hbase q (more hq)) (fun q hq => hkeep q (more hq))
           (fun q hq => hpass q (more hq)) st' mt (hca.took t1) h)
-    · exact .inr ⟨0, 0, _, _, st, ms, .refl _, .zero _, A.cold, by have := A.fund; omega, hop, A.rel, A.at_, A.mem, h⟩
+    · exact .inr ⟨0, 0, _, _, st, ms, HL, .refl _, .zero _, A.cold, by have := A.fund; omega, hop, A.rel, A.at_, A.mem, h⟩
 
 end Body
 

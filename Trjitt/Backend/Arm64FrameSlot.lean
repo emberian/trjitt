@@ -11,6 +11,7 @@ keep `MemInv`: the region tables, the ext regions and the C caller's side of the
 -/
 
 namespace Trjitt.Backend.Arm64SlowMem
+variable {policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop}
 
 open BitVec
 open Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Tactics.LnsymSim
@@ -68,7 +69,7 @@ theorem frameLoad_slot {mw : MemWidth} {dst : Reg} {off : Int16} (hop : ir.getSl
   exact h.2 (o + k) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hk o) hb)
 
 /-- A store straight to its host address: a store's effect, and the description `L` of the host's memory still fits. -/
-structure DirectEff (ver : Version) (env : HostEnv) (L : HostLayout) (T : Nat) (st : PackedIrState) (s : ArmState) (st' : PackedIrState) (t : ArmState) : Prop
+structure DirectEff (ver : Version) (env : HostEnv) (L : HostLayout) (T : Nat) (st : PackedIrState) (s : ArmState) (st' : PackedIrState) (t : ArmState) (policy : Trjitt.Backend.X64HostOracle.HostLayout → Trjitt.Sbpf.GuestMem → Prop := by table_policy) : Prop
     extends StoreEff ver env L T st s st' t where
   same : HostMem ver env L st'.vm.mem T t
 

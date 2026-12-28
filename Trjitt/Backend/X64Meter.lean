@@ -603,14 +603,19 @@ structure Tables where
   let (run, level) := walk n pos order T fn calls size depth m 0 0 test run (ElfReloc.zeroByteArray m)
   ⟨Forest.propose T one (heaviest level m) n, run, fn, size, calls⟩
 
-/-- The tables, whatever order the blocks are in. Not a part of `proposed`: inside of a function that waits for its own `callee` nothing is specialized. -/
-def tablesOf (ir : PackedIrProg) (recs idx T : ByteArray) (n : UInt32) : Tables :=
+/-- Use the identity positions for ordered records. Keep the two specializations outside the loop over ends. -/
+def tablesFor (ir : PackedIrProg) (idx T : ByteArray) (n : UInt32) (ordered : Bool) : Tables :=
   let m := n.toNat
-  if ascending recs m 0 0 then tables T n (fun i => i) (fun k => k)
+  if ordered then tables T n (fun i => i) (fun k => k)
   else
     let ((order, pos), _) := scratch (4 * m) (4 * m + 4) 0
     let (order, pos) := inOrder idx ir.numSlots 0 0 order pos
     tables T n (get pos) (get order)
+
+/-- The tables, whatever order the blocks are in. -/
+def tablesOf (ir : PackedIrProg) (recs idx T : ByteArray) (n : UInt32) : Tables :=
+  let m := n.toNat
+  tablesFor ir idx T n (ascending recs m 0 0)
 
 end Plan
 
@@ -688,6 +693,104 @@ def finish (T : ByteArray) (P : Tables) (n cap : UInt32) : Nat → UInt32 → Ar
   if T.size == 0 then #[] else
   let P := Plan.tablesOf ir recs idx T n
   finish T P n (255 * ir.numSlots).toUInt32 m 0 (Array.mkEmpty m)
+
+/-! ### Reusing the words of the check
+
+The specification reads the tables in both `rightAt` and `planned`. Keep the
+three words and the function and potential fields across the decision.
+Only a successful check builds an `At`. -/
+
+private def finishRows (T : ByteArray) (P : Tables) (n cap : UInt32) : Nat → UInt32 → Array At → Array At
+  | 0, _, out => out
+  | k + 1, i, out =>
+    let h := how T i
+    let w := ways T i
+    let u := units T i
+    let a := IrOpView.word0 w
+    let flags := IrOpView.word1 h
+    let e := flags &&& 7
+    let phi := get P.phi i
+    let r := get P.run i
+    let f := get P.fn i
+    let size := get P.size f
+    let calls := P.calls.get! f.toNat
+    let c := IrOpView.word1 u
+    let behind := if e < 2 && a < n then get P.phi a else 0
+    if rightW P n cap c behind a (IrOpView.word1 w) (IrOpView.word0 h) e phi r f size
+        ((if looks ≤ r then 0 else r) + c) (calls != 0) (flags &&& 32 != 0) (flags &&& 8 != 0) (flags &&& 16 != 0) then
+      let m : At := {
+        phi := (Int32.ofUInt32 phi).toInt, charge := (Int32.ofUInt32 (phi - behind + c)).toInt,
+        test := looks ≤ r, sure := (IrOpView.word0 u).toNat, run := (r &&& 0x7fffffff).toNat,
+        out := size.toNat, leaf := calls == 0 }
+      finishRows T P n cap k (i + 1) (out.push m)
+    else #[]
+
+private theorem finishRows_eq (T : ByteArray) (P : Tables) (n cap : UInt32) :
+    ∀ k i out, finishRows T P n cap k i out = finish T P n cap k i out
+  | 0, _, _ => rfl
+  | k + 1, i, out => by
+    rw [finishRows, finish]
+    dsimp only
+    rw [finishRows_eq T P n cap k]
+    rfl
+
+/-- Complete the proposal once the table of ends and its order are known.
+    The empty table includes the failure case of an out-of-range record. -/
+private def complete (ir : PackedIrProg) (idx : ByteArray) (n : UInt32) (T : ByteArray) (ordered : Bool) : Array At :=
+  if T.size == 0 then #[] else
+  let P := Plan.tablesFor ir idx T n ordered
+  finishRows T P n (255 * ir.numSlots).toUInt32 n.toNat 0 (Array.mkEmpty n.toNat)
+
+/-- The start word read to make each end also determines whether the
+    blocks are in order. Keep one bit for the prefix, so the same loop
+    handles both orders and every prefix still checks the record bounds. -/
+@[specialize callee] private def gather (ir : PackedIrProg) (recs : ByteArray) (callee : Nat → Bool)
+    (idx : ByteArray) (n entryPc : UInt32) : Nat → UInt32 → UInt32 → Bool → ByteArray → Array At
+  | 0, _, _, ordered, T => complete ir idx n T ordered
+  | k + 1, i, last, ordered, T =>
+    let r := at8 recs (4 * i)
+    let s := IrOpView.word0 r
+    let e := IrOpView.word1 r
+    let ordered := ordered && decide (last ≤ s)
+    if s < 0x800000 && e < 0x800000 then
+      let l := at8 recs (4 * i + 2)
+      let head := startOf (callee s.toNat) (s == entryPc) (look idx n s == i)
+      let T := push (endAt ir idx T n (IrOpView.word1 l) e head)
+        (IrOpView.packHi (IrOpView.word0 l) (IrOpView.word0 (at8 recs (4 * i + 1))))
+      gather ir recs callee idx n entryPc k (i + 1) (s + 1) ordered T
+    else #[]
+
+private theorem gather_eq (ir : PackedIrProg) (recs : ByteArray) (callee : Nat → Bool) (idx : ByteArray) (n entryPc : UInt32) :
+    ∀ k i last ordered T, gather ir recs callee idx n entryPc k i last ordered T =
+      complete ir idx n (ends ir recs callee idx n entryPc k i T) (ordered && ascending recs k i last)
+  | 0, _, _, _, _ => by rw [gather, ends, ascending, Bool.and_true]
+  | k + 1, i, last, ordered, T => by
+    rw [gather, ends, ascending]
+    dsimp only
+    split
+    · rw [gather_eq ir recs callee idx n entryPc k]
+      split <;> simp [*]
+    · rfl
+
+@[specialize callee] private def proposedRows (ir : PackedIrProg) (hs : Array X64Stream.Header)
+    (recs : ByteArray) (callee : Nat → Bool) : Array At :=
+  if hs.size == 0 || ir.numSlots ≥ 0x800000 || hs.size ≥ 0x800000 || ir.slots.size % 16 != 0 then #[] else
+  gather ir recs callee (Table.starts ir hs) hs.size.toUInt32 ir.entryPc.toUInt32 hs.size 0 0 true (ByteArray.emptyWithCapacity (24 * hs.size))
+
+@[csimp] theorem proposed_eq_rows : @proposed = @proposedRows := by
+  funext ir hs recs callee
+  unfold proposed proposedRows
+  split
+  · rfl
+  · rename_i h
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_le] at h
+    have hn : hs.size.toUInt32.toNat = hs.size := Nat.mod_eq_of_lt (by omega)
+    rw [gather_eq, Bool.true_and]
+    unfold complete Plan.tablesOf
+    dsimp only
+    rw [finishRows_eq, hn]
+
+#trjitt_verify_axioms proposed_eq_rows
 
 /-- A proposal for the meter checker. -/
 @[irreducible] def make (ir : PackedIrProg) (hs : Array X64Stream.Header) (callee : Nat → Bool) (_ends : Array (End × Nat)) : Array At :=

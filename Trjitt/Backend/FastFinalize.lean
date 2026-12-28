@@ -1513,57 +1513,182 @@ private theorem slice_word (out src : ByteArray) {p e : Nat} (hp : p + 4 ≤ e) 
     (ckEnd ck j).toNat - ((ckSaved ck j - prev).toNat + 2)
   else size
 
-/-- The output already includes the run through `stop`. The long case just
-    stores the displacement. No input byte is overwritten, so the reference
-    stream is still available for overlapping or malformed layouts. -/
-private def streamRuns (fx src flags ck hints : ByteArray) (offs : Array UInt32)
+/-! #### Scanning without a flag array
+
+The bytes-only stream already needs the old destination, position and kind.
+Use them for the short-branch test before translation. Only checkpoints
+cross the boundary between the scan and the stream. -/
+
+@[inline] private def relaxable (kind : UInt8) : Bool :=
+  kind == fixupKindJmpRelax || kind == fixupKindJccRelax
+
+@[inline] private def inRange (pos dst : UInt32) : Bool :=
+  dst.toUInt64 + 124 ≥ pos.toUInt64 && dst.toUInt64 ≤ pos.toUInt64 + 131
+
+private def scanEnds (fx : ByteArray) (offs : Array UInt32) :
+    Nat → UInt32 → ByteArray → UInt32 → ByteArray
+  | 0, _, ck, _ => ck
+  | k + 1, at_, ck, saved =>
+    let kind := fx.get! (at_ + 8).toNat
+    if relaxable kind then
+      let pair := FastByteSlab.baReadU64LE fx at_.toNat
+      let pos := pair.toUInt32
+      let dst := lookup offs (pair >>> 32).toUInt32.toNat
+      if inRange pos dst then
+        let total := saved + if kind == fixupKindJmpRelax then 3 else 4
+        scanEnds fx offs k (at_ + 9) (ckPush ck (pos + 4) total) total
+      else scanEnds fx offs k (at_ + 9) ck saved
+    else scanEnds fx offs k (at_ + 9) ck saved
+
+private theorem pair_fields (fx : ByteArray) (at_ : Nat) (h : at_ + 8 ≤ fx.size) :
+    let pair := FastByteSlab.baReadU64LE fx at_
+    pair.toUInt32 = FastByteSlab.baReadU32LE fx at_ ∧
+    (pair >>> 32).toUInt32 = FastByteSlab.baReadU32LE fx (at_ + 4) := by
+  simp only [FastByteSlab.baReadU64LE, h, ↓reduceIte]
+  constructor <;> apply UInt32.eq_of_toBitVec_eq <;> apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
+    simp (disch := omega) [BitVec.getLsbD_of_ge]
+
+private theorem field_indices (i : Nat) (h : i * 9 + 9 ≤ 2^32) :
+    (i * 9).toUInt32.toNat = i * 9 ∧ ((i * 9).toUInt32 + 8).toNat = i * 9 + 8 ∧
+    (i * 9).toUInt32 + 9 = ((i + 1) * 9).toUInt32 := by
+  have add (k : Nat) : (i * 9 + k).toUInt32 = (i * 9).toUInt32 + k.toUInt32 := UInt32.ofNat_add _ _
+  rw [show (i + 1) * 9 = i * 9 + 9 by omega, add 9,
+      show (i * 9).toUInt32 + 8 = (i * 9 + 8).toUInt32 from (add 8).symm]
+  simp only [Nat.toUInt32, UInt32.toNat_ofNat']
+  exact ⟨Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), rfl⟩
+
+private def choiceAt (fx : ByteArray) (offs : Array UInt32) (j : Nat) : Bool :=
+  relaxable (fx.get! (j * 9 + 8)) &&
+    inRange (FastByteSlab.baReadU32LE fx (j * 9))
+      (lookup offs (FastByteSlab.baReadU32LE fx (j * 9 + 4)).toNat)
+
+private def Choices (fx : ByteArray) (offs : Array UInt32) (i : Nat) (flags : ByteArray) : Prop :=
+  flags.size = i ∧ ∀ j, j < i → (flags.get! j != 0) = choiceAt fx offs j
+
+private theorem Choices.push {fx flags : ByteArray} {offs : Array UInt32} {i : Nat}
+    (h : Choices fx offs i flags) (v : UInt8) (hv : (v != 0) = choiceAt fx offs i) :
+    Choices fx offs (i + 1) (flags.push v) := by
+  refine ⟨by rw [ByteArray.size_push, h.1], fun j hj => ?_⟩
+  rw [get!_push, h.1]
+  by_cases he : j < i
+  · rw [ite_eq_left he]; exact h.2 j he
+  · have : j = i := by omega
+    subst j
+    simpa using hv
+
+private theorem scanEnds_eq (fx : ByteArray) (offs : Array UInt32) (bound : fx.size ≤ 2^32) :
+    ∀ (k i : Nat) (flags ck : ByteArray) (saved : UInt32),
+      (i + k) * 9 ≤ fx.size → Choices fx offs i flags →
+      let r := scanSlab fx offs k (i * 9) flags ck saved
+      scanEnds fx offs k (i * 9).toUInt32 ck saved = r.2 ∧ Choices fx offs (i + k) r.1
+  | 0, _, _, _, _, _, h => ⟨rfl, h⟩
+  | k + 1, i, flags, ck, saved, room, h => by
+    obtain ⟨atEq, kindEq, adv⟩ := field_indices i (by omega)
+    obtain ⟨posEq, idEq⟩ := pair_fields fx (i * 9) (by omega)
+    have go (v : UInt8) (b : ByteArray) (s : UInt32) (hv : (v != 0) = choiceAt fx offs i) :=
+      scanEnds_eq fx offs bound k (i + 1) (flags.push v) b s (by omega) (h.push v hv)
+    dsimp only
+    rw [scanEnds, scanSlab]
+    dsimp only
+    rw [kindEq, atEq, adv, posEq, idEq, show i * 9 + 9 = (i + 1) * 9 by omega,
+        show i + (k + 1) = i + 1 + k by omega]
+    unfold choiceAt relaxable inRange lookup at go
+    unfold relaxable inRange lookup
+    generalize (if (FastByteSlab.baReadU32LE fx (i * 9 + 4)).toNat < offs.size then
+      offs[(FastByteSlab.baReadU32LE fx (i * 9 + 4)).toNat]! else 0) = dst at go ⊢
+    split
+    · rename_i hk
+      split
+      · rename_i hd
+        exact go 1 _ _ (by rw [hk, hd]; rfl)
+      · rename_i hd
+        exact go 0 _ _ (by rw [hk, Bool.eq_false_iff.mpr hd]; rfl)
+    · rename_i hk
+      exact go 0 _ _ (by simp [hk])
+
+/-- The long case only updates a field in the copied run. The bytes removed
+    before this run stay constant through all its long patches. Check the
+    complete field in widened arithmetic before subtracting that displacement. -/
+private def streamRuns (fx src ck hints : ByteArray) (offs : Array UInt32)
     (m : Nat) (last saved base : UInt32) :
-    Nat → Nat → Nat → Nat → Nat → Nat → ByteArray → Option ByteArray
-  | 0, _, _, _, _, stop, out => if stop = src.size then some out else none
-  | k + 1, i, at_, j, cursor, stop, out =>
-    let pos := (FastByteSlab.baReadU32LE fx at_).toNat
-    let id := (FastByteSlab.baReadU32LE fx (at_ + 4)).toNat
-    let kind := fx.get! (at_ + 8)
-    let dst := destination offs ck hints m last saved id
-    if flags.get! i != 0 then
+    Nat → UInt32 → Nat → UInt32 → UInt32 → UInt32 → ByteArray → Option ByteArray
+  | 0, _, _, _, stop, _, out => if stop.toNat = src.size then some out else none
+  | k + 1, at_, j, cursor, stop, removed, out =>
+    let pair := FastByteSlab.baReadU64LE fx at_.toNat
+    let pos := pair.toUInt32
+    let kind := fx.get! (at_ + 8).toNat
+    let off := lookup offs (pair >>> 32).toUInt32.toNat
+    let dst := translated ck hints m last saved off
+    if relaxable kind && inRange pos off then
       let jump := kind == fixupKindJmpRelax
       let next := runEnd ck m src.size (j + 1)
-      if stop = pos - (if jump then 1 else 2) ∧ pos + 4 ≤ next ∧ next ≤ src.size then
-        let opcode := if jump then 0xEB else src.get! (pos - 1) - 0x10
+      let start := pos.toNat + 4
+      if stop.toNat = pos.toNat - (if jump then 1 else 2) ∧ start ≤ next ∧ next ≤ src.size then
+        let opcode := if jump then 0xEB else src.get! (pos.toNat - 1) - 0x10
         let out := CodeBuf.pushPair out opcode (dst - (out.size.toUInt32 + 2)).toUInt8
-        streamRuns fx src flags ck hints offs m last saved base k (i + 1) (at_ + 9) (j + 1)
-          (pos + 4) next (appendByteSlice out src (pos + 4) next)
+        streamRuns fx src ck hints offs m last saved base k (at_ + 9) (j + 1)
+          start.toUInt32 next.toUInt32 (start - out.size).toUInt32 (appendByteSlice out src start next)
       else none
-    else if cursor ≤ pos ∧ pos + 4 ≤ stop then
-      let atOut := out.size - (stop - pos)
-      let word := if kind == fixupKindPcTableEntry then dst - base else dst - (atOut.toUInt32 + 4)
-      streamRuns fx src flags ck hints offs m last saved base k (i + 1) (at_ + 9) j
-        (pos + 4) stop (FastByteSlab.baWriteU32LE out atOut word)
+    else if cursor ≤ pos ∧ pos.toUInt64 + 4 ≤ stop.toUInt64 then
+      let atOut := pos - removed
+      let word := if kind == fixupKindPcTableEntry then dst - base else dst - (atOut + 4)
+      streamRuns fx src ck hints offs m last saved base k (at_ + 9) j
+        (pos + 4) stop removed (FastByteSlab.baWriteU32LE out atOut.toNat word)
     else none
+
+private theorem field_fits (pos : UInt32) (cursor stop : Nat) (hc : cursor ≤ stop) (hs : stop < 2^32) :
+    (cursor.toUInt32 ≤ pos ∧ pos.toUInt64 + 4 ≤ stop.toUInt32.toUInt64) ↔
+      cursor ≤ pos.toNat ∧ pos.toNat + 4 ≤ stop := by
+  rw [UInt32.le_iff_toNat_le, UInt64.le_iff_toNat_le, UInt64.toNat_add, UInt32.toNat_toUInt64,
+      UInt32.toNat_toUInt64, show (4 : UInt64).toNat = 4 from rfl]
+  have := pos.toNat_lt
+  simp only [Nat.toUInt32, UInt32.toNat_ofNat']
+  omega
+
+private theorem translated_lookup (offs : Array UInt32) (ck hints : ByteArray) (m : Nat)
+    (last saved : UInt32) (i : Nat) :
+    translated ck hints m last saved (lookup offs i) = destination offs ck hints m last saved i := by
+  unfold lookup destination
+  split
+  · rfl
+  · simp [translated]
 
 private theorem streamRuns_eq (fx src flags ck hints : ByteArray) (offs targets : Array UInt32)
     (m : Nat) (last saved base : UInt32)
-    (hd : destination offs ck hints m last saved = lookup targets) :
-    ∀ (k i at_ j cursor stop : Nat) (out result : ByteArray),
-      cursor ≤ stop → stop ≤ src.size →
-      streamRuns fx src flags ck hints offs m last saved base k i at_ j cursor stop
+    (hd : destination offs ck hints m last saved = lookup targets)
+    (hb : fx.size ≤ 2^32) (hsz : src.size < 2^32) :
+    ∀ (k i j cursor stop : Nat) (out result : ByteArray),
+      (i + k) * 9 ≤ fx.size → Choices fx offs (i + k) flags →
+      out.size ≤ cursor → cursor ≤ stop → stop ≤ src.size →
+      streamRuns fx src ck hints offs m last saved base k (i * 9).toUInt32 j
+        cursor.toUInt32 stop.toUInt32 (cursor - out.size).toUInt32
         (appendByteSlice out src cursor stop) = some result →
-      let r := streamSlab fx src flags targets base k i at_ out cursor
+      let r := streamSlab fx src flags targets base k i (i * 9) out cursor
       result = appendByteSlice r.1 src r.2 src.size
-  | 0, _, _, _, _, _, _, _, _, _, h => by
-    rw [streamRuns] at h
+  | 0, _, _, _, stop, _, _, _, _, _, _, hs, h => by
+    have small : stop.toUInt32.toNat = stop := Nat.mod_eq_of_lt (by omega)
+    rw [streamRuns, small] at h
     split at h
-    · rename_i hs
-      rw [hs] at h
+    · rename_i he
+      rw [he] at h
       exact (Option.some.inj h).symm
     · contradiction
-  | k + 1, i, at_, j, cursor, stop, out, result, hc, hs, h => by
-    rw [streamRuns, hd] at h
-    rw [streamSlab]
+  | k + 1, i, j, cursor, stop, out, result, room, choices, ho, hc, hs, h => by
+    obtain ⟨atEq, kindEq, adv⟩ := field_indices i (by omega)
+    obtain ⟨posEq, idEq⟩ := pair_fields fx (i * 9) (by omega)
+    have flag := choices.2 i (by omega)
+    unfold choiceAt at flag
+    have small : stop.toUInt32.toNat = stop := Nat.mod_eq_of_lt (by omega)
+    rw [show i + (k + 1) = i + 1 + k by omega] at choices room
+    have ih := streamRuns_eq fx src flags ck hints offs targets m last saved base hd hb hsz k (i + 1)
+    rw [streamRuns] at h
+    dsimp only at h
+    rw [atEq, kindEq, adv, posEq, idEq, translated_lookup, hd, small, ← flag] at h
+    rw [streamSlab, show i * 9 + 9 = (i + 1) * 9 by omega]
     dsimp only [lookup] at h ⊢
-    generalize (FastByteSlab.baReadU32LE fx at_).toNat = pos at h ⊢
-    generalize fx.get! (at_ + 8) = kind at h ⊢
-    generalize (FastByteSlab.baReadU32LE fx (at_ + 4)).toNat = id at h ⊢
+    generalize FastByteSlab.baReadU32LE fx (i * 9) = pos at h ⊢
+    generalize fx.get! (i * 9 + 8) = kind at h ⊢
+    generalize (FastByteSlab.baReadU32LE fx (i * 9 + 4)).toNat = id at h ⊢
     generalize (if id < targets.size then targets[id]! else (0 : UInt32)) = dst at h ⊢
     split at h
     · rename_i hf
@@ -1575,24 +1700,42 @@ private theorem streamRuns_eq (fx src flags ck hints : ByteArray) (offs targets 
         · rename_i good
           obtain ⟨eq, hnext, hsize⟩ := good
           subst stop
-          exact streamRuns_eq fx src flags ck hints offs targets m last saved base hd
-            k (i + 1) (at_ + 9) (j + 1) _ _ _ _ hnext hsize h
+          apply ih (j + 1) _ _ _ _ room choices _ hnext hsize h
+          simp only [CodeBuf.pushPair, ByteArray.size_push]
+          rw [slice_size _ _ hc hs]
+          omega
         · contradiction
     · rename_i hf
       rw [ite_eq_right hf]
+      simp only [field_fits pos cursor stop hc (by omega)] at h
       split at h
       · rename_i good
         obtain ⟨hp, he⟩ := good
-        have sz : (appendByteSlice out src cursor stop).size - (stop - pos) =
-            (appendByteSlice out src cursor pos).size := by
-          rw [slice_size _ _ hc hs, slice_size _ _ hp (by omega)]; omega
-        rw [sz, ← slice_join out src hp (by omega) hs, slice_word _ _ he hs] at h
-        exact streamRuns_eq fx src flags ck hints offs targets m last saved base hd
-          k (i + 1) (at_ + 9) j _ _ _ _ he hs h
+        have sz : (pos - (cursor - out.size).toUInt32).toNat =
+            (appendByteSlice out src cursor pos.toNat).size := by
+          have le : (cursor - out.size).toUInt32.toNat = cursor - out.size := Nat.mod_eq_of_lt (by omega)
+          rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (by omega)), le,
+              slice_size _ _ hp (by omega)]
+          omega
+        have start : pos + 4 = (pos.toNat + 4).toUInt32 := by
+          have a : (pos.toNat + 4).toUInt32 = pos.toNat.toUInt32 + 4 := UInt32.ofNat_add _ _
+          rw [a, show pos.toNat.toUInt32 = pos from UInt32.ofNat_toNat]
+        have word (v : UInt32) : v = v.toNat.toUInt32 := UInt32.ofNat_toNat.symm
+        rw [start, sz, word (pos - (cursor - out.size).toUInt32), sz,
+            ← slice_join out src hp (by omega) hs, slice_word _ _ he hs] at h
+        have size : (CodeBuf.pushWord (appendByteSlice out src cursor pos.toNat)
+              (if kind == fixupKindPcTableEntry then dst - base
+               else dst - ((appendByteSlice out src cursor pos.toNat).size.toUInt32 + 4))).size =
+              out.size + (pos.toNat - cursor) + 4 := by
+          rw [pushWord_size, slice_size _ _ hp (by omega)]
+        apply ih j _ _ _ _ room choices _ he hs
+        · rw [size, show pos.toNat + 4 - (out.size + (pos.toNat - cursor) + 4) = cursor - out.size by omega]
+          exact h
+        · rw [size]; omega
       · contradiction
 
 private def tryRuns (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
-    (flags ck : ByteArray) : Option ByteArray :=
+    (ck : ByteArray) : Option ByteArray :=
   let m := ck.size / 8
   let last := ckEnd ck (m - 1)
   let saved := ckSaved ck (m - 1)
@@ -1604,8 +1747,8 @@ private def tryRuns (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
       let base := destination offs ck hints m last saved tid.toNat
       let stop := runEnd ck m cb.bytes.size 0
       let out := ByteArray.emptyWithCapacity (cb.bytes.size - saved.toNat)
-      streamRuns cb.fixupData.data cb.bytes flags ck hints offs m last saved base cb.fixupData.size
-        0 0 0 0 stop (appendByteSlice out cb.bytes 0 stop)
+      streamRuns cb.fixupData.data cb.bytes ck hints offs m last saved base cb.fixupData.size
+        0 0 0 stop.toUInt32 0 (appendByteSlice out cb.bytes 0 stop)
   else none
 
 private def finishSlab (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
@@ -1618,7 +1761,9 @@ private def finishSlab (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
 
 private theorem tryRuns_eq (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
     (flags ck result : ByteArray) (h8 : ck.size % 8 = 0) (hm : 0 < ck.size / 8)
-    (h : tryRuns cb offs tid flags ck = some result) :
+    (hb : cb.fixupData.data.size ≤ 2^32) (hsz : cb.bytes.size < 2^32)
+    (choices : Choices cb.fixupData.data offs cb.fixupData.size flags)
+    (h : tryRuns cb offs tid ck = some result) :
     result = finishSlab cb offs tid flags ck := by
   unfold tryRuns at h
   dsimp only at h
@@ -1638,37 +1783,55 @@ private theorem tryRuns_eq (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32)
         rw [absCk_get ck h8, absCk_get ck h8] at le
         exact Nat.le_trans (Nat.sub_le ..) (Nat.le_trans le hl)
       rw [destination_eq offs ck _ h8 hm ha hc] at h
-      exact streamRuns_eq _ _ _ _ _ _ _ _ _ _ _ (destination_eq offs ck _ h8 hm ha hc)
-        _ _ _ _ _ _ _ _ (Nat.zero_le _) hs h
+      have room : (0 + cb.fixupData.size) * 9 ≤ cb.fixupData.data.size := by
+        unfold FixupSlab.size; omega
+      exact streamRuns_eq cb.fixupData.data cb.bytes flags ck hints offs (remapSlab ck offs)
+        _ _ _ _ (destination_eq offs ck _ h8 hm ha hc) hb hsz cb.fixupData.size 0 0 0 _
+        (ByteArray.emptyWithCapacity _) result room (by rwa [Nat.zero_add])
+        (Nat.le_refl 0) (Nat.zero_le _) hs h
   · contradiction
 
 def finalizeX64BytesFast (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) : ByteArray :=
-  let n := cb.fixupData.size
-  let (flags, ck) := scanSlab cb.fixupData.data offs n 0
-    (ByteArray.emptyWithCapacity n) (ByteArray.emptyWithCapacity (4 * n)) 0
-  if ck.size / 8 == 0 then applyX64Rel32FixupsFast cb offs tid
-  else
-    match tryRuns cb offs tid flags ck with
-    | some bytes => bytes
-    | none => finishSlab cb offs tid flags ck
+  if cb.fixupData.data.size ≤ 2^32 ∧ cb.bytes.size < 2^32 then
+    let n := cb.fixupData.size
+    let ck := scanEnds cb.fixupData.data offs n 0 (ByteArray.emptyWithCapacity (4 * n)) 0
+    if ck.size / 8 == 0 then applyX64Rel32FixupsFast cb offs tid
+    else
+      match tryRuns cb offs tid ck with
+      | some bytes => bytes
+      | none => (relaxSlab cb offs tid).1
+  else (relaxSlab cb offs tid).1
 
 private theorem bytes_eq_slab (cb : CodeBuf) (offs : Array UInt32) (tid : UInt32) :
     finalizeX64BytesFast cb offs tid = (relaxSlab cb offs tid).1 := by
-  have h8 := (relaxSlab_eq cb offs tid).2
   unfold finalizeX64BytesFast
-  unfold relaxSlab at h8 ⊢
-  dsimp only at h8 ⊢
-  generalize scanSlab cb.fixupData.data offs cb.fixupData.size 0 (ByteArray.emptyWithCapacity cb.fixupData.size)
-    (ByteArray.emptyWithCapacity (4 * cb.fixupData.size)) 0 = r at *
-  obtain ⟨flags, ck⟩ := r
-  dsimp only at h8 ⊢
   split
+  · rename_i bounds
+    obtain ⟨hb, hsz⟩ := bounds
+    have room : (0 + cb.fixupData.size) * 9 ≤ cb.fixupData.data.size := by
+      unfold FixupSlab.size; omega
+    have scan := scanEnds_eq cb.fixupData.data offs hb cb.fixupData.size 0
+      (ByteArray.emptyWithCapacity cb.fixupData.size) (ByteArray.emptyWithCapacity (4 * cb.fixupData.size))
+      0 room ⟨rfl, fun j hj => by omega⟩
+    have h8 := (relaxSlab_eq cb offs tid).2
+    unfold relaxSlab at h8 ⊢
+    simp only [Nat.zero_add, Nat.zero_mul, show Nat.toUInt32 0 = 0 by rfl] at scan h8 ⊢
+    generalize scanSlab cb.fixupData.data offs cb.fixupData.size 0
+      (ByteArray.emptyWithCapacity cb.fixupData.size)
+      (ByteArray.emptyWithCapacity (4 * cb.fixupData.size)) 0 = r at *
+    obtain ⟨flags, ck⟩ := r
+    dsimp only at scan h8 ⊢
+    rw [scan.1]
+    split
+    · rfl
+    · rename_i hm
+      rw [ite_eq_right hm] at h8
+      cases h : tryRuns cb offs tid ck with
+      | some result =>
+        exact tryRuns_eq cb offs tid flags ck result h8 (Nat.pos_of_ne_zero (by simpa using hm))
+          hb hsz scan.2 h
+      | none => rfl
   · rfl
-  · rename_i hm
-    rw [ite_eq_right hm] at h8
-    cases h : tryRuns cb offs tid flags ck with
-    | some result => exact tryRuns_eq cb offs tid flags ck result h8 (Nat.pos_of_ne_zero (by simpa using hm)) h
-    | none => rfl
 
 #trjitt_verify_axioms bytes_eq_slab
 

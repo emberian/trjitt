@@ -264,6 +264,7 @@ import Trjitt.Backend.X64EntryExit
 import Trjitt.Backend.X64ExitPaths
 import Trjitt.Backend.X64FusedTest
 import Trjitt.Backend.X64HostOracle
+import Trjitt.Backend.HostRowJoin
 import Trjitt.Backend.X64IrWf
 import Trjitt.Backend.X64LayoutProofs
 import Trjitt.Backend.X64OpSim

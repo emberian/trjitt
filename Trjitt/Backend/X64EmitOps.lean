@@ -223,28 +223,40 @@ private def anyFrameAccess (slots : ByteArray) : Nat → UInt64 → Bool
   | n + 1, off =>
     if (Trjitt.FastByteSlab.baReadU64LE slots off.toNat).toUInt8 - 21 < 3 then true else anyFrameAccess slots n (off + 16)
 
+/-- The count of offset `i`, and none for an `i` that is not below 4096. -/
+@[inline] private def frameCount (hist : ByteArray) (i : UInt32) : UInt32 := Trjitt.FastByteSlab.baReadU32LE hist (i.toUInt64 <<< 2).toNat
+
+/-- The first offset in use, or the one before it. -/
+private def firstFrameOffset (hist : ByteArray) : Nat → UInt32 → UInt32
+  | 0, i => i
+  | n + 1, i => if Trjitt.FastByteSlab.baReadU64LE hist (i.toUInt64 <<< 2).toNat == 0 then firstFrameOffset hist n (i + 2) else i
+
+/-- The accesses at the offsets from `i` on, for `n` offsets. -/
+private def frameTail (hist : ByteArray) : Nat → UInt32 → UInt32 → UInt32
+  | 0, _, sum => sum
+  | n + 1, i, sum => frameTail hist n (i + 1) (sum + frameCount hist i)
+
+/-- `cur` counts the accesses in the 256 bytes that end in front of `i`. `i - 256` wraps to an offset with no count for the first ones. -/
+private def slideFrame (hist : ByteArray) : Nat → UInt32 → UInt32 → UInt32 → UInt32 → UInt32
+  | 0, _, _, _, bias => bias
+  | n + 1, i, cur, best, bias =>
+    let cur := cur + frameCount hist i - frameCount hist (i - 256)
+    if cur > best && i ≥ 255 then slideFrame hist n (i + 1) cur cur (4096 + 127 - i)
+    else slideFrame hist n (i + 1) cur best bias
+
 /-- Pick the densest 256-byte interval of a fixed frame. The packed
     fast-frame tags 21..23 all carry the original offset in bytes 4..5.
     This scan only chooses a layout, so even unreachable slots are safe
     to count. Keep rbp unbiased unless the savings cover setup. -/
-@[irreducible] private def bestFrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat := Id.run do
-  if !fixedFrame4K ir.version cfg || ir.slots.size != 16 * ir.numSlots || ir.numSlots ≥ 2 ^ 32 then return 0
+@[irreducible] private def bestFrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat :=
+  if !fixedFrame4K ir.version cfg || ir.slots.size != 16 * ir.numSlots || ir.numSlots ≥ 2 ^ 32 then 0
   -- Nothing to count. The kernel, too, comes through here with its small programs, and the table is large for it.
-  if !anyFrameAccess ir.slots ir.numSlots 0 then return 0
-  let hist := frameOffsets ir.slots ir.numSlots.toUInt32 0 (Trjitt.ElfReloc.zeroByteArray 16384)
-  let at_ (i : Nat) : Nat := (Trjitt.FastByteSlab.baReadU32LE hist (4 * i)).toNat
-  -- The accesses that reach without a bias, and one pair of instructions to set it up.
-  let mut best := 2
-  for i in [3968:4096] do best := best + at_ i
-  let mut bias := 0
-  let mut cur := 0
-  for i in [:4096] do
-    cur := cur + at_ i
-    if i ≥ 256 then cur := cur - at_ (i-256)
-    if i ≥ 255 && cur > best then
-      best := cur
-      bias := 4096 + 127 - i
-  return bias
+  else if !anyFrameAccess ir.slots ir.numSlots 0 then 0
+  else
+    let hist := frameOffsets ir.slots ir.numSlots.toUInt32 0 (Trjitt.ElfReloc.zeroByteArray 16384)
+    let first := firstFrameOffset hist 2048 0
+    -- The accesses that reach without a bias, and one pair of instructions to set it up.
+    (slideFrame hist (4096 - first.toNat) first 0 (frameTail hist 128 3968 2) 0).toNat
 
 @[inline] def x64FrameBias (ir : PackedIrProg) (cfg : AgaveConfig) : Nat :=
   min (bestFrameBias ir cfg) 3968

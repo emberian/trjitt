@@ -355,6 +355,32 @@ theorem door_lt_table (hcr : plan.hasCallReg = true) (hs : StartsWf ir (drvInp p
     dsimp only; rw [hv]
     exact ⟨L.lt, hlt_db, L.inside, finalAt_lt_table_of_fault h hcr (by have := hs.lt id hid; omega) L g⟩
 
+theorem doorBound_lt (hn : ir.numSlots + 2 * plan.blocks.size + 21 < 2 ^ 30) : doorBound ir (drvInp plan) < 2 ^ 30 := by
+  have hhd_sz : (drvInp plan).headers.size = plan.blocks.size := MachPlanSliceProofs.ofPlan_headers_size plan
+  have hpro_le : (drvPro ir (drvInp plan)).2 ≤ (drvInp plan).headers.size :=
+    Nat.le_trans (X64DirectPro.buildDirectProMap_count_le ir (drvInp plan).headers (fixedIds ir (drvInp plan)) (by unfold fixedIds; omega))
+      (countProIds_le _ _ _)
+  unfold doorBound proBound fixedIds
+  omega
+
+/-- The table's word for a block is its label: labels have fewer than 30 bits, so the mask keeps them. -/
+theorem tableValue_leader (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan) (hs : StartsWf ir (drvInp plan))
+    (hn : ir.numSlots + 2 * plan.blocks.size + 21 < 2 ^ 30) {id pc : Nat} (hid : id < (drvInp plan).headers.size) (hpc : pc < ir.numSlots)
+    (ht : (drvInp plan).targets[pc]! = id + 1) (hb : id + 1 < X64Stream.midBase)
+    (hhd : (drvInp plan).headers[id]!.startPc.toNat = ((drvInp plan).block id).startPc.toNat) :
+    tableValue ir plan pc = (sDoors ir (drvInp plan)).2[id]! := by
+  have hltD := (door_lt_table h hcr hs hid hhd).2.1
+  have hD := doorBound_lt h hn
+  have small : (sDoors ir (drvInp plan)).2[id]!.toNat < 2 ^ 30 := Nat.lt_trans hltD hD
+  unfold tableValue pcValue
+  have e0 : ((id + 1 == 0) = false) := beq_eq_false_iff_ne.mpr (by omega)
+  have en : (if pc < (drvInp plan).targets.size then (drvInp plan).targets[pc]! else 0) = id + 1 := by
+    rw [ite_eq_left (by rw [T.size]; exact hpc), ht]
+  dsimp only
+  rw [en, e0, ite_eq_right (by decide), ite_eq_left hb, Nat.add_sub_cancel, ite_eq_left hid]
+  apply UInt32.toNat_inj.mp
+  rw [UInt32.toNat_and, show (0x3fffffff : UInt32).toNat = 2 ^ 30 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt small]
+
 /-- **The pc table and the pool of a compiled program.** Each leader slot points to its reserved door (its own label when `phi = 0`),
     with every door id structurally `< 2 ^ 30` from `ir.numSlots + 2 * plan.blocks.size + 21 < 2 ^ 30`. -/
 theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan) (hs : StartsWf ir (drvInp plan))
@@ -362,12 +388,7 @@ theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
     MidTable ir (compileX64 ir plan).code (finalAt ir plan (ir.numSlots + 17)) (finalAt ir plan (ir.numSlots + 7)) base
       (fun pc => finalAt ir plan (tableValue ir plan pc).toNat) := by
   have hhd_sz : (drvInp plan).headers.size = plan.blocks.size := MachPlanSliceProofs.ofPlan_headers_size plan
-  have hdb_lt : doorBound ir (drvInp plan) < 2 ^ 30 := by
-    have hpro_le : (drvPro ir (drvInp plan)).2 ≤ (drvInp plan).headers.size :=
-      Nat.le_trans (X64DirectPro.buildDirectProMap_count_le ir (drvInp plan).headers (fixedIds ir (drvInp plan)) (by unfold fixedIds; omega))
-        (countProIds_le _ _ _)
-    unfold doorBound proBound fixedIds
-    omega
+  have hdb_lt := doorBound_lt h hn
   obtain ⟨m1, m2⟩ := mid_state (ir := ir) hcr
   have hle := mid_pool h
   have hsmall := pool_small h
@@ -420,14 +441,8 @@ theorem compiled_midTable (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
       exact tokAt_of_slice ((pool_sits h).1.slice (slice_mono hsl hle.words))
   · intro pc hpc hl
     obtain ⟨id, hid, ht, hb, hst, hhd⟩ := T.leader pc hpc hl
-    have ev : tableValue ir plan pc = (sDoors ir (drvInp plan)).2[id]! := by
-      unfold tableValue pcValue
-      have e0 : ((id + 1 == 0) = false) := beq_eq_false_iff_ne.mpr (by omega)
-      have en : (if pc < (drvInp plan).targets.size then (drvInp plan).targets[pc]! else 0) = id + 1 := by
-        rw [ite_eq_left (by rw [T.size]; exact hpc), ht]
-      dsimp only
-      rw [en, e0, ite_eq_right (by decide), ite_eq_left hb, Nat.add_sub_cancel, ite_eq_left hid]
     obtain ⟨hsz, hltD, hins, hF⟩ := door_lt_table h hcr hs hid (hhd.trans hst.symm)
+    have ev := tableValue_leader h hcr T hs hn hid hpc ht hb (hhd.trans hst.symm)
     have hv : ¬ tableValue ir plan pc ≥ 0x40000000 := by
       rw [ev, ge_iff_le, UInt32.le_iff_toNat_le]; show ¬ 2 ^ 30 ≤ _; omega
     have Q := compiled_pcTable h hcr (by omega)

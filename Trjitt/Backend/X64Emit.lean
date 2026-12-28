@@ -18,6 +18,7 @@ import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64MemRoutine
 import Trjitt.Backend.X64EmitOps
 import Trjitt.Backend.ColdOp
+import Trjitt.Backend.X64MidTable
 import Trjitt.Backend.X64Replay
 import Trjitt.Backend.X64ColdStepper
 import Trjitt.Backend.X64Meter
@@ -66,10 +67,6 @@ open Trjitt.Backend.X64ColdStepper
 
 /-! ## 1. Fixup Kinds, Integer Target-ID Table & Emitter State (`0` `String` Labels!) -/
 
-abbrev fixupKindJmpRelax     : UInt8 := 2
-abbrev fixupKindJccRelax     : UInt8 := 3
-abbrev fixupKindPcTableEntry : UInt8 := 4
-
 @[inline] def emitJmpRelaxFixup (b : CodeBuf) (targetId : UInt32) : CodeBuf :=
   (b.emitU8 0xE9).emitRel32Fixup targetId fixupKindJmpRelax
 
@@ -86,158 +83,6 @@ abbrev fixupKindPcTableEntry : UInt8 := 4
 
 #trjitt_verify_axioms emitJmpRelaxFixup_eq_fast
 #trjitt_verify_axioms emitJccRelaxFixup_eq_fast
-
-@[inline] def emitPcTableFixup (b : CodeBuf) (targetId : UInt32) : CodeBuf :=
-  b.emitRel32Fixup targetId fixupKindPcTableEntry
-
-/-- Word selected before choosing the short encoding or the long-entry tail. -/
-@[inline] private abbrev pcCellWord (n : Nat) (doors : Array UInt32) (emptyOff : UInt32)
-    (mids : Array UInt32) (pc entry : Nat) : UInt32 :=
-  if entry == 0 then 0x40000000 ||| emptyOff
-  else if entry < X64Stream.midBase then
-    let id := entry - 1
-    if id < n then doors[id]! else pc.toUInt32
-  else
-    let p := entry - X64Stream.midBase
-    0x40000000 ||| (if p < mids.size then mids[p]! else emptyOff)
-
-/-- The stream records an interior slot as midBase + pc. Reuse the cursor
-    directly for that lookup. A supplied table can also name a different slot. -/
-@[inline] private def pcCellWordFast (n : Nat) (doors : Array UInt32) (emptyOff : UInt32)
-    (mids : Array UInt32) (pc entry : Nat) : UInt32 :=
-  if entry == X64Stream.midBase + pc then
-    0x40000000 ||| (if h : pc < mids.size then mids[pc] else emptyOff)
-  else pcCellWord n doors emptyOff mids pc entry
-
-@[local csimp] private theorem pcCellWord_eq_fast : pcCellWord = pcCellWordFast := by
-  funext n doors emptyOff mids pc entry
-  unfold pcCellWordFast
-  split
-  · rename_i h
-    rw [beq_iff_eq] at h
-    subst entry
-    have nz : (X64Stream.midBase + pc == 0) = false :=
-      beq_eq_false_iff_ne.mpr (by unfold X64Stream.midBase; omega)
-    have ge : ¬ X64Stream.midBase + pc < X64Stream.midBase := by omega
-    by_cases hpc : pc < mids.size
-    · simp [pcCellWord, nz, ge, hpc, getElem!_pos mids pc hpc]
-    · simp [pcCellWord, nz, ge, hpc]
-  · rfl
-
-#trjitt_verify_axioms pcCellWord_eq_fast
-
-/-- The cells of one indirect-call group, followed separately by the long entries. -/
-abbrev pcCells (val : Nat → UInt32) (group : Nat) (start : CodeBuf) : CodeBuf × Array UInt32 := Id.run do
-  let mut cb := start
-  let mut tail : Array UInt32 := #[]
-  for pc in [group*256 : group*256+256] do
-    let value := val pc
-    if value >= 0x40000000 && value < 0x4000ff00 then
-      cb := cb.emitU16LE value.toUInt16
-    else
-      cb := cb.emitU16LE (0xff00 + tail.size.toUInt16)
-      tail := tail.push value
-  return (cb, tail)
-
-/-- Keep both accumulators separate across short cells. Only the group's
-    final result needs a pair, and neither fixups nor labels change here. -/
-@[specialize] private def putCellsNat (val : Nat → UInt32) :
-    Nat → Nat → ByteArray → Array UInt32 → ByteArray × Array UInt32
-  | 0, _, bytes, tail => (bytes, tail)
-  | n+1, pc, bytes, tail =>
-    let v := val pc
-    let small := v >= 0x40000000 && v < 0x4000ff00
-    let u := if small then v.toUInt16 else 0xff00 + tail.size.toUInt16
-    putCellsNat val n (pc+1) (CodeBuf.pushPair bytes u.toUInt8 (u >>> 8).toUInt8)
-      (if small then tail else tail.push v)
-
-/-- Within a 256-cell group the absolute slot is also the loop counter.
-    Keep it unboxed and use the general loop if the exclusive end does not fit. -/
-@[specialize] private def putCells (val : Nat → UInt32) (stop pc : UInt32)
-    (bytes : ByteArray) (tail : Array UInt32) : ByteArray × Array UInt32 :=
-  if h : pc < stop then
-    let v := val pc.toNat
-    let small := v >= 0x40000000 && v < 0x4000ff00
-    let u := if small then v.toUInt16 else 0xff00 + tail.size.toUInt16
-    putCells val stop (pc + 1) (CodeBuf.pushPair bytes u.toUInt8 (u >>> 8).toUInt8)
-      (if small then tail else tail.push v)
-  else (bytes, tail)
-termination_by stop.toNat - pc.toNat
-decreasing_by
-  have hp := UInt32.lt_iff_toNat_lt.mp h
-  have hs := stop.toNat_lt
-  rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]
-  omega
-
-private theorem putCells_eq (val : Nat → UInt32) (stop : UInt32) :
-    ∀ (n : Nat) (pc : UInt32) (bytes : ByteArray) (tail : Array UInt32),
-      pc.toNat + n = stop.toNat →
-      putCells val stop pc bytes tail = putCellsNat val n pc.toNat bytes tail := by
-  intro n
-  induction n with
-  | zero =>
-    intro pc bytes tail eq
-    rw [putCells, dite_eq_right (show ¬ pc < stop from fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega), putCellsNat]
-  | succ n ih =>
-    intro pc bytes tail eq
-    have hs := stop.toNat_lt
-    have next : (pc + 1).toNat = pc.toNat + 1 := by
-      rw [UInt32.toNat_add, show (1 : UInt32).toNat = 1 from rfl]
-      omega
-    have lt : pc < stop := UInt32.lt_iff_toNat_lt.mpr (by omega)
-    rw [putCells, dite_eq_left lt, putCellsNat, ih (pc+1) _ _ (by omega), next]
-
-@[inline] private def putGroup (val : Nat → UInt32) (pc : Nat) (bytes : ByteArray) :
-    ByteArray × Array UInt32 :=
-  if pc + 256 < 2 ^ 32 then putCells val (pc + 256).toUInt32 pc.toUInt32 bytes #[]
-  else putCellsNat val 256 pc bytes #[]
-
-private theorem putGroup_eq (val : Nat → UInt32) (pc : Nat) (bytes : ByteArray) :
-    putGroup val pc bytes = putCellsNat val 256 pc bytes #[] := by
-  unfold putGroup
-  split
-  · rename_i h
-    have hp : pc.toUInt32.toNat = pc := Nat.mod_eq_of_lt (by show pc < 2^32; omega)
-    have hs : (pc + 256).toUInt32.toNat = pc + 256 := Nat.mod_eq_of_lt h
-    rw [putCells_eq val _ 256 _ _ _ (by omega), hp]
-  · rfl
-
-@[inline] private def pcCellsFast (val : Nat → UInt32) (group : Nat) (start : CodeBuf) :
-    CodeBuf × Array UInt32 :=
-  match start with
-  | ⟨bytes, pcs, fs⟩ =>
-    let (out, tail) := putGroup val (group*256) bytes
-    (⟨out, pcs, fs⟩, tail)
-
-@[csimp] theorem pcCells_eq_fast : pcCells = pcCellsFast := by
-  funext val group start
-  rcases start with ⟨bytes, pcs, fs⟩
-  let step := fun (pc : Nat) (r : CodeBuf × Array UInt32) =>
-    let v := val pc
-    if v >= 0x40000000 && v < 0x4000ff00 then
-      (pure (.yield (r.1.emitU16LE v.toUInt16, r.2)) : Id (ForInStep (CodeBuf × Array UInt32)))
-    else
-      pure (.yield (r.1.emitU16LE (0xff00 + r.2.size.toUInt16), r.2.push v))
-  have loop : ∀ n pc b tl,
-      (forIn (List.range' pc n) (CodeBuf.mk b pcs fs, tl) step : Id _).run =
-      let (out, tail) := putCellsNat val n pc b tl
-      (CodeBuf.mk out pcs fs, tail) := by
-    intro n
-    induction n with
-    | zero => intros; rfl
-    | succ n ih =>
-      intro pc b tl
-      rw [List.range'_succ, List.forIn_cons, putCellsNat]
-      dsimp only [step]
-      split <;> exact ih _ _ _
-  unfold pcCells pcCellsFast
-  simp only [Id.run_bind, Id.run_pure, putGroup_eq, Std.Legacy.Range.forIn_eq_forIn_range']
-  have h := loop 256 (group*256) bytes #[]
-  simp [Std.Legacy.Range.size, step] at h ⊢
-  rw [h]
-  exact ⟨rfl, rfl⟩
-
-#trjitt_verify_axioms pcCells_eq_fast
 
 /-- Fixed target IDs allocated in `targetOffs : Array UInt32` right after `[0 .. numSlots)`. -/
 structure FixedTargets where
@@ -400,6 +245,24 @@ namespace EmitState
     else
       ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
        coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩
+
+/-- `setTargetOff` with one result: both records are written in place, and only the table changes. -/
+@[inline] def setTargetOffFast (st : EmitState) (tid : UInt32) (off : Nat) : EmitState :=
+  match st with
+  | ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩ =>
+    let idx := targetIndex targets tid.toNat
+    let targetOffs := if idx < targetOffs.size then targetOffs.set! idx off.toUInt32 else targetOffs
+    ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
+      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, cb⟩
+
+@[csimp] theorem setTargetOff_eq_fast : @setTargetOff = @setTargetOffFast := by
+  funext st tid off
+  unfold setTargetOff setTargetOffFast
+  dsimp only
+  split <;> rfl
+
+#trjitt_verify_axioms setTargetOff_eq_fast
 
 @[inline] def markTargetHere (st : EmitState) (tid : UInt32) : EmitState :=
   let off := st.cb.bytes.size
@@ -1190,8 +1053,97 @@ private def shiftLoop (st : EmitState) (t : FixedTargets) (callReg : Bool) (star
         else shiftLoop st t callReg start k (at_ + 9) saved gap
     else shiftLoop st t callReg start k (at_ + 9) saved gap
 
+/-- `shiftLoop` for labels without a gap: one read gives the position and the label, and the distances are words. -/
+private def shiftWords (fx : ByteArray) (offs : Array UInt32) (ooc overrun : UInt32) (n start : Nat) (callReg : Bool) :
+    Nat → UInt64 → Nat → Nat → Nat × Nat
+  | 0, _, saved, gap => (saved, gap)
+  | k + 1, at_, saved, gap =>
+    let kind := fx.get! (at_ + 8).toNat
+    if kind == fixupKindJmpRelax || kind == fixupKindJccRelax then
+      let pair := FastByteSlab.baReadU64LE fx at_.toNat
+      let next := pair.toUInt32.toUInt64 + 4
+      let id := (pair >>> 32).toUInt32
+      if id == ooc then shiftWords fx offs ooc overrun n start callReg k (at_ + 9) saved (max gap (85 - (start - next.toNat)))
+      else
+        let off := if h : id.toNat < offs.size then offs[id.toNat] else 0
+        let dest := if id == overrun || (off == 0 && !callReg && id.toNat < n) then start.toUInt64 else off.toUInt64
+        if next ≤ dest + 128 && dest ≤ next + 127 then
+          shiftWords fx offs ooc overrun n start callReg k (at_ + 9) (saved + (if kind == fixupKindJmpRelax then 3 else 4)) gap
+        else shiftWords fx offs ooc overrun n start callReg k (at_ + 9) saved gap
+    else shiftWords fx offs ooc overrun n start callReg k (at_ + 9) saved gap
+
+private theorem fixup_pair (fx : ByteArray) (at_ : Nat) (h : at_ + 8 ≤ fx.size) :
+    (FastByteSlab.baReadU64LE fx at_).toUInt32 = FastByteSlab.baReadU32LE fx at_ ∧
+    (FastByteSlab.baReadU64LE fx at_ >>> 32).toUInt32 = FastByteSlab.baReadU32LE fx (at_ + 4) := by
+  simp only [FastByteSlab.baReadU64LE, h, ↓reduceIte]
+  constructor <;> apply UInt32.eq_of_toBitVec_eq <;> apply BitVec.eq_of_getLsbD_eq <;> intro i hi <;>
+    simp (disch := omega) [BitVec.getLsbD_of_ge]
+
+private theorem shiftWords_eq (st : EmitState) (t : FixedTargets) (callReg : Bool) (start : Nat)
+    (hs : st.targets.skip = 0) (hb : start < 2 ^ 32) (hf : st.cb.fixupData.data.size < 2 ^ 32) :
+    ∀ (k i saved gap : Nat), (i + k) * 9 ≤ st.cb.fixupData.data.size →
+      shiftWords st.cb.fixupData.data st.targetOffs t.oocPureShared t.overrunStub t.numSlots start callReg k (i * 9).toUInt64 saved gap =
+        shiftLoop st t callReg start k (i * 9) saved gap
+  | 0, _, _, _, _ => rfl
+  | k + 1, i, saved, gap, room => by
+    have e0 : (i * 9).toUInt64.toNat = i * 9 := Nat.mod_eq_of_lt (by omega)
+    have e8 : ((i * 9).toUInt64 + 8).toNat = i * 9 + 8 := by
+      rw [UInt64.toNat_add, e0]; exact Nat.mod_eq_of_lt (by show i * 9 + 8 < _; omega)
+    have e9 : (i * 9).toUInt64 + 9 = ((i + 1) * 9).toUInt64 := by
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_add, e0, show ((i + 1) * 9).toUInt64.toNat = (i + 1) * 9 from Nat.mod_eq_of_lt (by omega)]
+      rw [Nat.mod_eq_of_lt (by show i * 9 + 9 < _; omega)]; show i * 9 + 9 = _; omega
+    obtain ⟨p1, p2⟩ := fixup_pair st.cb.fixupData.data (i * 9) (by omega)
+    have ih := fun s g => shiftWords_eq st t callReg start hs hb hf k (i + 1) s g (by omega)
+    rw [shiftWords, shiftLoop]
+    dsimp only
+    rw [e8, e0, e9, p1, p2, show i * 9 + 9 = (i + 1) * 9 by omega]
+    simp only [ih]
+    generalize FastByteSlab.baReadU32LE st.cb.fixupData.data (i * 9) = pos
+    generalize FastByteSlab.baReadU32LE st.cb.fixupData.data (i * 9 + 4) = id
+    have en : (pos.toUInt64 + 4).toNat = pos.toNat + 4 := by
+      have := pos.toNat_lt
+      rw [UInt64.toNat_add, UInt32.toNat_toUInt64]; exact Nat.mod_eq_of_lt (by show pos.toNat + 4 < _; omega)
+    have eo : boundOffset st id = if h : id.toNat < st.targetOffs.size then st.targetOffs[id.toNat] else 0 := by
+      unfold boundOffset targetIndex
+      simp only [hs, beq_self_eq_true, ↓reduceIte]
+    rw [en, ← eo]
+    generalize boundOffset st id = off
+    have ez : (off == 0) = (off.toNat == 0) := by
+      rw [Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq]; exact UInt32.toNat_inj.symm
+    have ed : (if id == t.overrunStub || (off == 0 && !callReg && decide (id.toNat < t.numSlots)) then start.toUInt64 else off.toUInt64).toNat =
+        if id == t.overrunStub || (!callReg && decide (id.toNat < t.numSlots) && off.toNat == 0) then start else off.toNat := by
+      rw [show (off == 0 && !callReg && decide (id.toNat < t.numSlots)) = (!callReg && decide (id.toNat < t.numSlots) && off.toNat == 0) by
+        rw [ez, Bool.and_assoc, Bool.and_comm]]
+      split
+      · exact Nat.mod_eq_of_lt (by omega)
+      · exact UInt32.toNat_toUInt64 off
+    have db : (if id == t.overrunStub || (!callReg && decide (id.toNat < t.numSlots) && off.toNat == 0) then start else off.toNat) < 2 ^ 32 := by
+      have := off.toNat_lt; split <;> omega
+    generalize (if id == t.overrunStub || (off == 0 && !callReg && decide (id.toNat < t.numSlots)) then start.toUInt64 else off.toUInt64) = d at ed
+    rw [← ed] at db ⊢
+    have := pos.toNat_lt
+    have c1 : (pos.toUInt64 + 4 ≤ d + 128) = (pos.toNat + 4 ≤ d.toNat + 128) := by
+      rw [UInt64.le_iff_toNat_le, en, UInt64.toNat_add, Nat.mod_eq_of_lt (by show d.toNat + 128 < _; omega)]; rfl
+    have c2 : (d ≤ pos.toUInt64 + 4 + 127) = (d.toNat ≤ pos.toNat + 4 + 127) := by
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_add, en, Nat.mod_eq_of_lt (by show pos.toNat + 4 + 127 < _; omega)]; rfl
+    simp only [c1, c2]
+
 private def runtimeShiftFast (st : EmitState) (t : FixedTargets) (callReg : Bool) : Nat × Nat :=
-  shiftLoop st t callReg st.cb.bytes.size st.cb.fixupData.size 0 0 0
+  if st.targets.skip == 0 && st.cb.bytes.size < 0x100000000 && st.cb.fixupData.data.size < 0x100000000 then
+    shiftWords st.cb.fixupData.data st.targetOffs t.oocPureShared t.overrunStub t.numSlots st.cb.bytes.size callReg st.cb.fixupData.size 0 0 0
+  else shiftLoop st t callReg st.cb.bytes.size st.cb.fixupData.size 0 0 0
+
+private theorem runtimeShiftFast_loop (st : EmitState) (t : FixedTargets) (callReg : Bool) :
+    runtimeShiftFast st t callReg = shiftLoop st t callReg st.cb.bytes.size st.cb.fixupData.size 0 0 0 := by
+  unfold runtimeShiftFast
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    have := shiftWords_eq st t callReg st.cb.bytes.size h.1.1 h.1.2 h.2 st.cb.fixupData.size 0 0 0
+      (by unfold FixupSlab.size; omega)
+    rw [Nat.zero_mul] at this; exact this
+  · rfl
 
 private def shiftStep (st : EmitState) (t : FixedTargets) (callReg : Bool) (start : Nat) (acc : Nat × Nat) :
     FixupSlab.Entry → Nat × Nat
@@ -1211,8 +1163,8 @@ private def shiftStep (st : EmitState) (t : FixedTargets) (callReg : Bool) (star
 @[csimp] theorem runtimeShift_eq_fast : runtimeShift = runtimeShiftFast := by
   funext st t callReg
   have named : runtimeShift st t callReg = st.cb.foldFixups (shiftStep st t callReg st.cb.bytes.size) (0, 0) := rfl
-  rw [named, CodeBuf.foldFixups_eq]
-  unfold CodeBuf.foldPacked runtimeShiftFast
+  rw [named, CodeBuf.foldFixups_eq, runtimeShiftFast_loop]
+  unfold CodeBuf.foldPacked
   have loop : ∀ k i a g, Fin.foldl k (fun acc (j : Fin k) =>
         shiftStep st t callReg st.cb.bytes.size acc (st.cb.fixupData.read (i + j.val))) (a, g) =
       shiftLoop st t callReg st.cb.bytes.size k (i * 9) a g := by
@@ -2787,6 +2739,59 @@ def streamEdges (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat →
       child := none
   return out
 
+/-- `streamEdges` from the last block down. The block behind is `c` where `has` says that there is one, so nothing is wrapped for it. -/
+private def edgesLoop (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat → MachBlock) :
+    Nat → Bool → MachBlock → Array WindowEdges.Entry → Array WindowEdges.Entry
+  | 0, _, _, out => out
+  | i + 1, has, c, out =>
+    let off := 16 * hs[i]!.startPc.toNat
+    if off + 16 ≤ ir.slots.size && ir.slots.get! off >= 24 then
+      let b := get i
+      match (if has then WindowEdges.edge? ir b c out[i+1]!.kind else none) with
+      | some k => edgesLoop ir hs get i true b (out.set! i ⟨k, true⟩)
+      | none => edgesLoop ir hs get i true b (out.set! i ⟨WindowEdges.firstKind b, false⟩)
+    else edgesLoop ir hs get i false c out
+
+private def streamEdgesFast (ir : PackedIrProg) (hs : Array X64Stream.Header) (get : Nat → MachBlock) : Array WindowEdges.Entry :=
+  edgesLoop ir hs get hs.size false default (Array.replicate hs.size ⟨.plain, false⟩)
+
+@[csimp] theorem streamEdges_eq_fast : @streamEdges = @streamEdgesFast := by
+  funext ir hs get
+  unfold streamEdges streamEdgesFast
+  let step := fun (j : Nat) (r : Array WindowEdges.Entry × Option MachBlock) =>
+    let i := hs.size - 1 - j
+    let off := 16 * hs[i]!.startPc.toNat
+    if off + 16 ≤ ir.slots.size && ir.slots.get! off >= 24 then
+      let b := get i
+      let next := r.2.bind fun c => WindowEdges.edge? ir b c r.1[i+1]!.kind
+      (pure (.yield (r.1.set! i ⟨next.getD (WindowEdges.firstKind b), next.isSome⟩, some b)) : Id (ForInStep (Array WindowEdges.Entry × Option MachBlock)))
+    else pure (.yield (r.1, none))
+  have loop : ∀ k j has c out, j + k = hs.size →
+      (forIn (List.range' j k) (out, if has then some c else none) step : Id _).run.1 = edgesLoop ir hs get k has c out := by
+    intro k
+    induction k with
+    | zero => intros; rfl
+    | succ k ih =>
+      intro j has c out e
+      have ei : hs.size - 1 - j = k := by omega
+      rw [List.range'_succ, List.forIn_cons, edgesLoop]
+      dsimp only [step]
+      rw [ei]
+      split
+      · have bind_ : (if has = true then some c else none).bind (fun c => WindowEdges.edge? ir (get k) c out[k + 1]!.kind) =
+            if has = true then WindowEdges.edge? ir (get k) c out[k + 1]!.kind else none := by cases has <;> rfl
+        rw [bind_]
+        generalize (if has = true then WindowEdges.edge? ir (get k) c out[k + 1]!.kind else none) = next
+        cases next with
+        | some x => exact ih (j + 1) true (get k) _ (by omega)
+        | none => exact ih (j + 1) true (get k) _ (by omega)
+      · exact ih (j + 1) false c out (by omega)
+  have h := loop hs.size 0 false default (Array.replicate hs.size ⟨.plain, false⟩) (by omega)
+  simp only [Std.Legacy.Range.forIn_eq_forIn_range', Std.Legacy.Range.size, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one, Id.run_bind, Id.run_pure]
+  exact h
+
+#trjitt_verify_axioms streamEdges_eq_fast
+
 /-- The blocks of a range, in layout order. A block whose conditional fallthrough goes into the next
     block's body passes that body's private label on. -/
 abbrev hotBlocks (ir : PackedIrProg) (plan : MachPlan) (n : Nat) (headers : Array X64Stream.Header)
@@ -2821,22 +2826,22 @@ private theorem nextPc?_eq (cond : Bool) (p : UInt32) :
   have hp : p.toNat < 2^32 := p.toNat_lt
   cases cond <;> simp [nextPc?, hp]
 
-/-- Only the offset array changes. Keep its update separate from the block
-    dispatch so the caller can hand over exclusive ownership of the record. -/
-@[noinline] private def bindOffset (t : EmitTasks) (i : Nat) (off : UInt32) : EmitTasks :=
-  if i < t.targetOffs.size then { t with targetOffs := t.targetOffs.set! i off } else t
-
-/-- Keep the state intact across the target lookup. Inlining into the loop
-    drops the state before the lookup and rebuilds it on every iteration. -/
+/-- The label of slot `pc` and its entry in the map, in both records in place. -/
 @[noinline] private def bindStart (st : EmitState) (pc : UInt32) : EmitState :=
-  let i := targetIndex st.targets pc.toNat
-  let tasks := bindOffset st.toEmitTasks i st.cb.bytes.size.toUInt32
-  ⟨tasks, st.cb.markPc pc.toNat⟩
+  match st with
+  | ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
+     coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, ⟨bytes, pcOffs, fixups⟩⟩ =>
+    let off := bytes.size.toUInt32
+    let idx := targetIndex targets pc.toNat
+    let targetOffs := if idx < targetOffs.size then targetOffs.set! idx off else targetOffs
+    let pcOffs := if pc.toNat < pcOffs.size then pcOffs.set! pc.toNat off else pcOffs.push off
+    ⟨⟨targets, targetOffs, faultDescs, faultStubs, exitStubs,
+      coldDeopts, sharedStubs, coldRawPool, hasWinExtLoad, hasWinExtStore⟩, ⟨bytes, pcOffs, fixups⟩⟩
 
 private theorem bindStart_eq (st : EmitState) (pc : UInt32) :
     bindStart st pc = (st.markTargetHere pc).withCb (fun b => b.markPc pc.toNat) := by
-  obtain ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, cb⟩ := st
-  simp only [bindStart, bindOffset, EmitState.markTargetHere, EmitState.setTargetOff, EmitState.withCb]
+  obtain ⟨⟨_, _, _, _, _, _, _, _, _, _⟩, ⟨_, _, _⟩⟩ := st
+  simp only [bindStart, EmitState.markTargetHere, EmitState.setTargetOff, EmitState.withCb, CodeBuf.markPc]
   split <;> rfl
 
 /-- Bind the public entry even when the previous block falls through. Only the
@@ -3118,11 +3123,20 @@ private def fundedTargets (ir : PackedIrProg) :=
 #trjitt_verify_axioms fundedScan_eq
 #trjitt_verify_axioms fundedTargets_eq_fast
 
+/-- The slots inside blocks go into the cold pool. Behind it, what writes the table once the labels are known. -/
+@[inline] def midStage (callReg : Bool) (mid : MidTable) (st : EmitState) : EmitState × (Array UInt32 → CodeBuf → CodeBuf) :=
+  if callReg then
+    match st with
+    | ⟨⟨tgts, toffs, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cb⟩ =>
+      let (poolFin, write) := mid crp
+      (⟨⟨tgts, toffs, fds, fss, ess, cds, wms, poolFin, hwl, hws⟩, cb⟩, write)
+  else (st, fun _ b => b)
+
 /-- The layout with the meter's plan that `meterOf` makes, once it is known which slots have a prologue of their own.
     The resume directory consumes the same checked meter and frame bias as the body. Return them with the layout so it need not plan twice. -/
-def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (meterOf : FixedTargets → Array Meter.At) (invertNext : Bool := true) :
+def layoutWith (workers : Nat) (ir : PackedIrProg) (plan : MachPlan) (headers : Array X64Stream.Header) (getBlock : Nat → MachBlock) (mid : MidTable)
+    (meterOf : FixedTargets → Array Meter.At) (invertNext : Bool := true) :
     ((CodeBuf × Array UInt32) × UInt32) × Array Meter.At × Nat :=
-  let ⟨plan, headers, callx, getBlock⟩ := input
   let n := headers.size
   let numSlots := ir.numSlots
   let proBase := numSlots + 21
@@ -3202,16 +3216,7 @@ def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (m
     return s
   -- 4. Encode cold mid-block `callx` runs & shared `.empty` descriptor into `.cold_raw_pool`
   --    (ZERO interior native machine code, ZERO per-slot OOC fault stubs, ZERO interior fixups!).
-  let (st, emptyWordOff, midSlotWordOffs) : EmitState × UInt32 × Array UInt32 :=
-    if plan.hasCallReg then
-      match st with
-      | ⟨⟨tgts, toffs, fds, fss, ess, cds, wms, crp, hwl, hws⟩, cb⟩ =>
-        let (poolFin, emptyOff, midOffs) := crp.addMidEntriesBy ir callx.size
-              (fun pc => callx[pc]! >= X64Stream.midBase)
-        (⟨⟨tgts, toffs, fds, fss, ess, cds, wms, poolFin, hwl, hws⟩, cb⟩,
-         emptyOff, midOffs)
-    else
-      (st, 0, #[])
+  let (st, writeTable) := midStage plan.hasCallReg mid st
   -- An indirect call comes with the true meter: where a block wants another, its door is a cold `add; jmp`.
   let (st, doors) : EmitState × Array UInt32 := if !plan.hasCallReg then (st, #[]) else emitDoors headers meter doorBase n st
   -- The shared guard bodies, then the depth fault: RCX holds the pc of the call, and only its return address
@@ -3353,26 +3358,16 @@ def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (m
   let st := st.markTargetHere targets.pcTable
   let st :=
     if plan.hasCallReg then
-      st.withCb fun b => Id.run do
-        let groups := (numSlots + 255) / 256
-        let base := b.bytes.size
-        let mut cb := b.emitByteArray (Trjitt.ElfReloc.zeroByteArray (4 * groups))
-        for group in [:groups] do
-          let offset := (cb.bytes.size - base).toUInt32
-          cb := cb.withBytes fun bytes =>
-            Trjitt.FastByteSlab.baWriteU32LE bytes (base + 4 * group) offset
-          let (out, tail) := pcCells (fun pc =>
-            let entry := if pc < callx.size then callx[pc]! else 0
-            pcCellWord n doors emptyWordOff midSlotWordOffs pc entry) group cb
-          cb := out
-          for value in tail do
-            cb := if value >= 0x40000000 then cb.emitU32LE value else emitPcTableFixup cb value
-        return cb
+      st.withCb (writeTable doors)
     else st
   -- No guest block starts at byte zero (the prologue). A cold stub can
   -- still contain a fixup to a dead lexical successor after a terminator.
   let offs := if plan.hasCallReg then st.targetOffs else fillUnbound st.targetOffs numSlots st.targetOffs[targets.overrunStub.toNat]!
   (((st.cb, offs), hotEnd), meter, targets.frameBias)
+
+def layoutGiven (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (meterOf : FixedTargets → Array Meter.At) (invertNext : Bool := true) :
+    ((CodeBuf × Array UInt32) × UInt32) × Array Meter.At × Nat :=
+  layoutWith workers ir input.info input.headers input.block (midTable ir input.headers.size input.targets) meterOf invertNext
 
 def layoutWithMeter (workers : Nat) (ir : PackedIrProg) (input : X64Stream.Input) (invertNext : Bool := true) :
     ((CodeBuf × Array UInt32) × UInt32) × Array Meter.At × Nat :=

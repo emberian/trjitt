@@ -1,5 +1,8 @@
 /- SPDX-License-Identifier: Apache-2.0 -/
-import Trjitt.Backend.Reach
+import Trjitt.AxiomGate
+import Trjitt.Ir.PackedCodec
+import Trjitt.Ir.OpMeta
+import Trjitt.Ir.SlabCursor
 
 /-!
 # Slots and tables by machine words
@@ -75,11 +78,91 @@ theorem tag_all {p : UInt8 → Prop} (h : ∀ i : Fin 256, p (UInt8.ofNat i.val)
   have := h ⟨t.toNat, t.toNat_lt⟩
   rwa [show UInt8.ofNat t.toNat = t from UInt8.ofNat_toNat] at this
 
+private theorem high_byte (x : UInt8) (s : UInt32) (h1 : 8 ≤ s.toNat) (h2 : s.toNat < 32) : (x.toUInt32 <<< s).toUInt8 = 0 := by
+  apply UInt8.toNat_inj.mp
+  rw [UInt32.toNat_toUInt8, UInt32.toNat_shiftLeft, UInt8.toNat_toUInt32, Nat.shiftLeft_eq, Nat.mod_eq_of_lt h2]
+  obtain ⟨k, hk⟩ : ∃ k, s.toNat = k + 8 := ⟨s.toNat - 8, by omega⟩
+  rw [hk, Nat.pow_add, ← Nat.mul_assoc, Nat.mod_mod_of_dvd _ (by decide : 2 ^ 8 ∣ 2 ^ 32)]
+  exact Nat.mul_mod_left _ _
+
+private theorem high_half (x : UInt32) : (x.toUInt64 <<< 32).toUInt8 = 0 := by
+  apply UInt8.toNat_inj.mp
+  rw [UInt64.toNat_toUInt8, UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64, Nat.shiftLeft_eq, show (32 : UInt64).toNat % 64 = 32 from rfl]
+  show x.toNat * 2 ^ 32 % 2 ^ 64 % 2 ^ 8 = 0
+  omega
+
+/-- The lowest byte of a word that is there. -/
+theorem low_byte (b : ByteArray) (o : Nat) (h : o + 8 ≤ b.size) : (baReadU64LE b o).toUInt8 = b.get! o := by
+  unfold baReadU64LE baReadU32LE
+  rw [ite_eq_left h, ite_eq_left (by omega : o + 4 ≤ b.size)]
+  rw [UInt64.toUInt8_or, high_half, UInt8.or_zero, UInt32.toUInt8_toUInt64, UInt32.toUInt8_or, UInt32.toUInt8_or, UInt32.toUInt8_or,
+    high_byte _ 8 (by decide) (by decide), high_byte _ 16 (by decide) (by decide), high_byte _ 24 (by decide) (by decide)]
+  simp
+
+/-- And its lower half. -/
+theorem low_word (b : ByteArray) (o : Nat) (h : o + 8 ≤ b.size) : (baReadU64LE b o).toUInt32 = baReadU32LE b o := by
+  unfold baReadU64LE
+  rw [ite_eq_left h]
+  apply UInt32.toNat_inj.mp
+  rw [UInt64.toNat_toUInt32, UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64, UInt32.toNat_toUInt64, Nat.shiftLeft_eq, show (32 : UInt64).toNat % 64 = 32 from rfl]
+  have a := (baReadU32LE b o).toNat_lt
+  rw [Nat.or_mod_two_pow, Nat.mod_eq_of_lt a, show (baReadU32LE b (o + 4)).toNat * 2 ^ 32 % 2 ^ 64 % 2 ^ 32 = 0 by omega, Nat.or_zero]
+
 /-- The next slot of the text from `pc` on, before slot `n`, whose instruction is a call. -/
 def nextCall (text : ByteArray) (n : UInt32) : Nat → UInt32 → UInt32
   | 0, pc => pc
   | k + 1, pc => if pc < n && (baReadU64LE text (off 3 pc)).toUInt8 != 0x85 then nextCall text n k (pc + 1) else pc
 
+/-! `nextCall` without fuel: the slot counts, and its byte is known to be there. -/
+
+private theorem op_lt {text : ByteArray} {n pc : UInt32} (h : pc < n) (hn : n.toNat < 2 ^ 27 ∧ 8 * n.toNat ≤ text.size) : (pc <<< 3).toUSize.toNat < text.size := by
+  have := UInt32.lt_iff_toNat_lt.mp h
+  rw [SlabCursor.u32_toUSize_toNat, UInt32.toNat_shiftLeft, show (3 : UInt32).toNat % 32 = 3 from rfl, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+private def callFrom (text : ByteArray) (n : UInt32) (hn : n.toNat < 2 ^ 27 ∧ 8 * n.toNat ≤ text.size) (pc : UInt32) : UInt32 :=
+  if h : pc < n then if text.uget (pc <<< 3).toUSize (op_lt h hn) != 0x85 then callFrom text n hn (pc + 1) else pc else pc
+termination_by n.toNat - pc.toNat
+decreasing_by exact SlabCursor.next_lt h
+
+private def nextCallSlow (text : ByteArray) (n : UInt32) : Nat → UInt32 → UInt32
+  | 0, pc => pc
+  | k + 1, pc => if pc < n && (baReadU64LE text (off 3 pc)).toUInt8 != 0x85 then nextCallSlow text n k (pc + 1) else pc
+
+@[inline] private def nextCallFast (text : ByteArray) (n : UInt32) (k : Nat) (pc : UInt32) : UInt32 :=
+  if hn : n.toNat < 2 ^ 27 ∧ 8 * n.toNat ≤ text.size then if n.toNat ≤ k then callFrom text n hn pc else nextCallSlow text n k pc
+  else nextCallSlow text n k pc
+
+private theorem slow_eq (text : ByteArray) (n : UInt32) : ∀ k pc, nextCallSlow text n k pc = nextCall text n k pc
+  | 0, _ => rfl
+  | k + 1, pc => by rw [nextCallSlow, nextCall, slow_eq text n k]
+
+private theorem callFrom_eq (text : ByteArray) (n : UInt32) (hn : n.toNat < 2 ^ 27 ∧ 8 * n.toNat ≤ text.size) :
+    ∀ (k : Nat) (pc : UInt32), n.toNat - pc.toNat ≤ k → callFrom text n hn pc = nextCall text n k pc
+  | 0, pc, hk => by
+    rw [callFrom, dite_eq_right (fun h => by have := UInt32.lt_iff_toNat_lt.mp h; omega)]; rfl
+  | k + 1, pc, hk => by
+    rw [callFrom, nextCall]
+    by_cases h : pc < n
+    · have lt := UInt32.lt_iff_toNat_lt.mp h
+      have next : (pc + 1).toNat = pc.toNat + 1 := SlabCursor.u32_add_toNat (by show pc.toNat + 1 < 2 ^ 32; omega)
+      have e : (baReadU64LE text (off 3 pc)).toUInt8 = text.uget (pc <<< 3).toUSize (op_lt h hn) := by
+        rw [SlabCursor.uget_eq_get!, SlabCursor.u32_toUSize_toNat, UInt32.toNat_shiftLeft, show (3 : UInt32).toNat % 32 = 3 from rfl, Nat.shiftLeft_eq,
+          Nat.mod_eq_of_lt (by omega), off_eq (by decide), show 2 ^ (3 : UInt64).toNat * pc.toNat = pc.toNat * 2 ^ 3 from Nat.mul_comm _ _]
+        exact low_byte text _ (by omega)
+      rw [dite_eq_left h, e, callFrom_eq text n hn k (pc + 1) (by omega), decide_eq_true h, Bool.true_and]
+    · rw [dite_eq_right h, decide_eq_false h, Bool.false_and]; rfl
+
+@[csimp] theorem nextCall_eq_fast : @nextCall = @nextCallFast := by
+  funext text n k pc
+  unfold nextCallFast
+  split
+  · split
+    · exact (callFrom_eq text n _ k pc (by omega)).symm
+    · exact (slow_eq text n k pc).symm
+  · exact (slow_eq text n k pc).symm
+
+#trjitt_verify_axioms nextCall_eq_fast
 #trjitt_verify_axioms off_eq
 #trjitt_verify_axioms jump_eq
 

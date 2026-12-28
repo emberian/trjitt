@@ -332,7 +332,7 @@ def pcTablePhase (doors : Array UInt32) (emptyWordOff : UInt32) (midSlotWordOffs
           let value := if entry == 0 then 0x40000000 ||| emptyWordOff
             else if entry < X64Stream.midBase then
               let id := entry-1
-              if id < n then doors[id]! else pc.toUInt32
+              (if id < n then doors[id]! else pc.toUInt32) &&& 0x3fffffff
             else
               let p := entry - X64Stream.midBase
               0x40000000 ||| (if p < midSlotWordOffs.size then midSlotWordOffs[p]! else emptyWordOff)
@@ -422,6 +422,24 @@ theorem forIn_hashMap_foldl {α β γ : Type} [BEq α] [Hashable α] (g : γ →
     (forIn m init f : Id γ).run = m.toList.foldl g init := by
   rw [Std.HashMap.forIn_eq_forIn_toList]
   exact forIn_list_foldl g f hs _ _
+
+/-- The table phase with the writer that the layout keeps. -/
+def writePhase (ir : PackedIrProg) (inp : X64Stream.Input) (write : Array UInt32 → CodeBuf → CodeBuf) (doors : Array UInt32) (st : EmitState) : EmitState :=
+  let st := st.markTargetHere (drvTargets ir inp).pcTable
+  if inp.info.hasCallReg then st.withCb (write doors) else st
+
+theorem midStage_fst (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) :
+    (midStage inp.info.hasCallReg (midTable ir inp.headers.size inp.targets) st).1 = (midPhase ir inp st).1 := by
+  unfold midStage midPhase
+  split <;> rfl
+
+theorem midStage_write (ir : PackedIrProg) (inp : X64Stream.Input) (st : EmitState) (doors : Array UInt32) :
+    writePhase ir inp (midStage inp.info.hasCallReg (midTable ir inp.headers.size inp.targets) st).2 doors =
+      pcTablePhase ir inp doors (midPhase ir inp st).2.1 (midPhase ir inp st).2.2 := by
+  funext s
+  unfold writePhase pcTablePhase midStage midPhase
+  dsimp only
+  split <;> rfl
 
 /-- **The phases compose to `layout 1`.** -/
 theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
@@ -607,7 +625,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
     unfold exitPhase
     rw [← e1]
     rfl
-  let tail (stH stF : EmitState) (doors : Array UInt32) (ew : UInt32) (mw : Array UInt32) :
+  let tail (stH stF : EmitState) (last : EmitState → EmitState) :
       (CodeBuf × Array UInt32) × UInt32 :=
     let s1 := overrunPhase ir inp stF
     let s2 := testedPhase ir inp s1
@@ -625,7 +643,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
     let s14 := corePhase ir inp (hasRuns s11) s13
     let s15 := faultTablePhase ir inp s14
     let s16 := poolPhase ir inp s15
-    let st := pcTablePhase ir inp doors ew mw s16
+    let st := last s16
     ((st.cb, finalOffs ir inp st), stH.cb.bytes.size.toUInt32)
   have hL : layout 1 ir inp =
       let stH := (Id.run do
@@ -672,7 +690,7 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
             s := repairReplay s (X64Xmm.hint (drvXmm ir inp) sp)
             s := s.withCb fun b => emitJmpRelaxFixup b t.rejoinTgt
         return s)
-      let pMid := midPhase ir inp stD
+      let pMid := midStage plan.hasCallReg (midTable ir headers.size callx) stD
       let pDoors := (if !plan.hasCallReg then (pMid.1, #[]) else Id.run do
         let mut s := pMid.1
         let mut doors := Array.emptyWithCapacity headers.size
@@ -730,9 +748,13 @@ theorem layout_phases (ir : PackedIrProg) (inp : X64Stream.Input) :
             let b := emitMov32ri b rax fs.faultIdx
             emitJmpFixup b (drvTargets ir inp).faultShared
         return s)
-      tail stH stF pDoors.2 pMid.2.1 pMid.2.2 := rfl
+      tail stH stF (writePhase ir inp pMid.2 pDoors.2) := rfl
+  have hMid := fun st => midStage_fst ir inp st
+  have hWrite := fun st doors => midStage_write ir inp st doors
   rw [hL]
-  simp only [hHot, hDeopt, hDoors, hShared, hFault]
+  simp only [hHot, hDeopt, show ∀ st, (midStage plan.hasCallReg (midTable ir headers.size callx) st).1 = (midPhase ir inp st).1 from hMid,
+    show ∀ st doors, writePhase ir inp (midStage plan.hasCallReg (midTable ir headers.size callx) st).2 doors =
+      pcTablePhase ir inp doors (midPhase ir inp st).2.1 (midPhase ir inp st).2.2 from hWrite, hDoors, hShared, hFault]
   rfl
 
 #trjitt_verify_axioms layout_phases

@@ -65,13 +65,13 @@ emitter an atomic operation at every count. -/
 
 /-- The image of the plan for `(ir, cfg)`. -/
 def x64Bytes (ir : PackedIrProg) (cfg : CfgSummary) : ByteArray :=
-  let (cb, offs) := (X64Laid.laid ir cfg).2.1.1
+  let (cb, offs) := (X64Laid.code ir cfg).1.1
   FastFinalize.finalizeX64BytesFast cb offs (X64Emit.mkFixedTargets ir.numSlots).pcTable
 
 theorem x64Bytes_eq (ir : PackedIrProg) (cfg : CfgSummary) :
     x64Bytes ir cfg = FastFinalize.compileX64BytesFast ir (buildMachPlan ir cfg) := by
   unfold x64Bytes
-  rw [X64Laid.laid_eq, X64Stream.build_eq]
+  rw [X64Laid.code_eq, X64Stream.build_eq]
   rfl
 
 /-- The x86-64 planner cuts the blocks itself and reads the flags and the order alone. -/
@@ -88,7 +88,7 @@ theorem x64Bytes_flags (ir : PackedIrProg) (order : Array UInt32) :
     x64Bytes ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order } =
       x64Bytes ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order } := by
   unfold x64Bytes
-  rw [X64Laid.laid_eq, X64Laid.laid_eq, X64Stream.build_flags]
+  rw [X64Laid.code_eq, X64Laid.code_eq, X64Stream.build_flags]
 
 /-- `imageOf`, with the plan made by `workers` threads. -/
 def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :

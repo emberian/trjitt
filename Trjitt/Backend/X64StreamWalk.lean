@@ -944,6 +944,15 @@ theorem survey_eq (ir : PackedIrProg) (hz : ir.slots.size % 16 = 0) (hN : ir.num
     callxTable := #[] }
   ⟨info, hs, (if cfg.hasCallReg then targets ir hs else #[]), fun i => bs[i]?.getD default⟩
 
+/-- `inputOf` without the table of indirect calls: what the plan says of the whole program, the headers and the blocks. -/
+@[inline] def partsOf (ir : PackedIrProg) (cfg : CfgSummary) (r : (Array Header × Array Header) × Array MachBlock) : MachPlan × Array Header × (Nat → MachBlock) :=
+  let ((hs, os), bs) := r
+  ({ version := ir.version, cfg := ir.cfg, entryPc := ir.entryPc.toUInt32, entryBlockId := 0,
+     numSlots := ir.numSlots.toUInt32, hasInternalCalls := cfg.hasInternalCalls,
+     hasSyscalls := cfg.hasSyscalls, hasCallReg := cfg.hasCallReg,
+     blocks := #[], coldOocDescs := os, faultDescs := #[],
+     callxTable := #[] }, hs, fun i => bs[i]?.getD default)
+
 /-- Allocate at most one header and one block slot per candidate. In physical
     order the sentinel closes the last block, even when there are no leaders. -/
 private def records (hot : PackedIrProg) (cfg : CfgSummary) (live : Option BitSet) :=
@@ -1033,6 +1042,17 @@ theorem buildRecs_eq (ir : PackedIrProg) (cfg : CfgSummary) :
       (min (directBounds (Reach.directView ir) cfg).blockStart.size (directBounds (Reach.directView ir) cfg).blockEnd.size) 0 #[] #[]
     rw [Array.map_empty] at this
     exact ⟨(congrArg (inputOf ir cfg) this).trans (key _ rfl), fun h => absurd rfl h⟩
+
+/-- `buildRecs` without the table. -/
+def buildParts (ir : PackedIrProg) (cfg : CfgSummary) : (MachPlan × Array Header × (Nat → MachBlock)) × ByteArray :=
+  let hot := Reach.directView ir
+  let (r, recs) := records hot cfg (ReachWords.mask ir cfg)
+  (partsOf ir cfg r, recs)
+
+theorem buildParts_eq (ir : PackedIrProg) (cfg : CfgSummary) :
+    buildParts ir cfg = (((buildRecs ir cfg).1.info, (buildRecs ir cfg).1.headers, (buildRecs ir cfg).1.block), (buildRecs ir cfg).2) := rfl
+
+theorem build_targets (ir : PackedIrProg) (cfg : CfgSummary) : (build ir cfg).targets = if cfg.hasCallReg then table ir (build ir cfg).headers else #[] := rfl
 
 /-- The input alone. -/
 @[inline] def buildStored (ir : PackedIrProg) (cfg : CfgSummary) : Input := (buildRecs ir cfg).1

@@ -240,10 +240,14 @@ def audit_optimizer(rel: pathlib.Path, name: str, body: str, errors: list[str]) 
     if name.endswith("_X64Emit_clobberLoop"):
         if body.count("lean_alloc_ctor(") > 2 or "_opClobbersWinRegs(" in body:
             fail("window spill scan boxes intermediate views or clobber flags")
-    if ("_putCells___at_" in name or "_putCellsNat___at_" in name) and re.search(r"_X64Emit_layout(?:WithMeter|Given)_", name):
-        if ("lean_apply_" in body or "lean_alloc_closure(" in body or
-                body.count("lean_alloc_ctor(") > 1 or "trjitt_ba_push_pair(" not in body):
-            fail("indirect-call cell loop boxes its accumulators or calls through a closure")
+    if name.endswith("_X64Emit_midRun"):
+        # The walk asks its closure only where a direct call leads. Built inside the loop, that closure is made at every slot.
+        if "lean_alloc_closure(" in body or body.count("lean_apply_") > 2:
+            fail("indirect-call walk makes a closure or asks one at every slot")
+        if "trjitt_ba_push_pair(" not in body:
+            fail("indirect-call walk does not write its cells at once")
+        if "_rawMidWord(" not in body or "DHashMap" in body or "lean_uint64_mod(" in body:
+            fail("indirect-call walk decodes every new instruction, or uses a map node or a division")
     if name.endswith("_X64Xmm_Live_falls") and "_returnsToFast(" not in body:
         fail("fallthrough fully decodes a predecessor before checking the opcode")
     if name.endswith("_X64Xmm_returnsToFast") and ("lean_alloc_ctor(" in body or
@@ -298,22 +302,24 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                 for word in (r"uint32_t v_endPc_", r"uint32_t v_pc_", r"uint64_t v_cu_"):
                     if word not in head:
                         errors.append(f"C-IR {rel}: the cursor of the packed slot loop is boxed, expected {word[:-1]}")
-            # Check the actual specializations, not generic workers or boxed wrappers.
-            for loop in ("putCells", "ColdPool_midCursor"):
-                heads = re.findall(rf"_{loop}___at_\w+_X64Emit_layout(?:WithMeter|Given)_spec__\d+"
-                                   r"\(([^;{}]*)\)\s*\{", c_src)
-                if not heads:
-                    errors.append(f"C-IR {rel}: missing specialized indirect-call loop {loop}")
-                for head in heads:
-                    if "uint32_t v_pc_" not in head or "uint32_t v_stop_" not in head:
-                        errors.append(f"C-IR {rel}: boxed indirect-call cursor in {loop}")
+
+        if rel == pathlib.Path("Trjitt/Backend/X64MidTable.c"):
+            heads = re.findall(r"_X64Emit_midRun\(([^;{}]*)\)\s*\{", c_src)
+            if not heads:
+                errors.append(f"C-IR {rel}: the indirect-call walk is gone, its checks watch nothing")
+            for head in heads:
+                if "uint32_t v_pc_" not in head or "uint32_t v_stop_" not in head:
+                    errors.append(f"C-IR {rel}: boxed cursor in the indirect-call walk")
+
+        if rel == pathlib.Path("Trjitt/Backend/X64Laid.c") and "_X64Emit_midOf" not in c_src and "_X64Emit_midFast" not in c_src:
+            errors.append(f"C-IR {rel}: the layout does not use the indirect-call walk")
 
         audit_walks(rel, c_src, errors)
 
         # 2. Hot inner loops must not allocate heap closures
         for fname, body in extract_c_functions(c_src):
             if rel.stem in {"FusedPipeline", "DeadStoreAndCopyDce", "DomWindowHoist",
-                             "X64Meter", "X64Emit", "X64Xmm", "X64XmmFast", "FrameSaves", "Reach", "Partition", "SlotWord", "FlatSlab",
+                             "X64Meter", "X64Emit", "X64MidTable", "X64Xmm", "X64XmmFast", "FrameSaves", "Reach", "Partition", "SlotWord", "FlatSlab",
                              "X64PlanDefs", "CAbiExports"}:
                 audit_optimizer(rel, fname, body, errors)
             # Each register enters this encoder as a Fin 16. Narrow once,

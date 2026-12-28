@@ -1311,7 +1311,7 @@ private theorem rawLddw_spec (ver : Version) (text : ByteArray) (pc : Nat) (perm
 #trjitt_verify_axioms rawLddw_spec
 
 /-- The raw word of a slot, with the offset on machine words. -/
-@[inline] private def textAt (b : ByteArray) (pc : Nat) : UInt64 :=
+@[inline] def textAt (b : ByteArray) (pc : Nat) : UInt64 :=
   if pc < 0x100000000 then Trjitt.FastByteSlab.baReadU64LE b (8 * pc.toUInt64).toNat else Trjitt.FastByteSlab.baReadU64LE b (pc * 8)
 
 private theorem textAt_eq (b : ByteArray) (pc : Nat) : textAt b pc = Trjitt.FastByteSlab.baReadU64LE b (pc * 8) := by
@@ -1338,15 +1338,15 @@ private theorem memo_off (h mask : UInt64) :
   exact ⟨h2, by rw [UInt64.toNat_add, h2]; exact Nat.mod_eq_of_lt (by show _ * 12 + 8 < _; omega)⟩
 
 /-- One indirect entry, shared by the natural and machine-word walks.
-    The continuation carries the pool and both arrays without a tuple per PC. -/
-@[inline] private def midStep (ir : PackedIrProg) (empty : UInt32) (isEmpty : Nat → Bool)
-    (mask : UInt64) (pc : Nat) (raw : UInt64) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray)
-    (next : ColdPool → Array UInt32 → ByteArray → ColdPool × Array UInt32) : ColdPool × Array UInt32 :=
+    The continuation takes the pool, the index of the entry and the memo without a tuple per PC. -/
+@[inline] def midStep {α : Type} (ir : PackedIrProg) (empty : UInt32) (isEmpty : Nat → Bool)
+    (mask : UInt64) (pc : Nat) (raw : UInt64) (p : ColdPool) (memo : ByteArray)
+    (next : ColdPool → UInt32 → ByteArray → α) : α :=
   let cacheable := raw != 0 && raw.toUInt8 != 0x18 && raw.toUInt8 != 0x85
   let pos := (hashWord raw &&& mask) * 12
   if cacheable && Trjitt.FastByteSlab.baReadU64LE memo pos.toNat == raw then
     let i := Trjitt.FastByteSlab.baReadU32LE memo (pos + 8).toNat
-    next p (offs.push i) memo
+    next p i memo
   else
     let w := if cacheable then rawMidWord ir.version raw
       else if raw.toUInt8 == 0x85 then rawCallWord (ir.rawText.size / 8) ir.numSlots isEmpty pc raw else 0
@@ -1356,14 +1356,14 @@ private theorem memo_off (h mask : UInt64) :
           let m := Trjitt.FastByteSlab.baWriteU64LE memo pos.toNat raw
           Trjitt.FastByteSlab.baWriteU32LE m (pos + 8).toNat i
         else memo
-      next p (offs.push i) memo
+      next p i memo
     else if raw.toUInt8 == 0x18 && !ir.version.disableLddw && pc * 8 + 16 ≤ ir.rawText.size && (textAt ir.rawText (pc + 1)).toUInt8 == 0 then
       let (p, i) := p.intern (packColdWord coldOpcLddw ((raw.toUInt32 >>> 8).toUInt8 &&& 15) 0 0 0)
         (some ((raw >>> 32).toUInt32.toUInt64 ||| ((textAt ir.rawText (pc + 1) >>> 32).toUInt32.toUInt64 <<< 32)))
-      next p (offs.push i) memo
+      next p i memo
     else
     match decodeAtWithMode ir.version ir.rawText pc ir.version.staticSyscalls with
-    | .error _ => next p (offs.push empty) memo
+    | .error _ => next p empty memo
     | .ok insn =>
       let (w, lit) := inline (encodeColdMidInsn ir.version ir.numSlots isEmpty insn)
       let (p, i) := p.intern w lit
@@ -1371,7 +1371,7 @@ private theorem memo_off (h mask : UInt64) :
           let m := Trjitt.FastByteSlab.baWriteU64LE memo pos.toNat raw
           Trjitt.FastByteSlab.baWriteU32LE m (pos + 8).toNat i
         else memo
-      next p (offs.push i) memo
+      next p i memo
 
 /-- For a table that fits in a word, the distance to the end is already the
     fuel. Fetch text only for a middle entry. The byte offset fits in 35 bits. -/
@@ -1381,8 +1381,8 @@ private theorem memo_off (h mask : UInt64) :
   if h : pc < stop then
     if mid pc.toNat then
       let raw := Trjitt.FastByteSlab.baReadU64LE ir.rawText (8 * pc.toUInt64).toNat
-      midStep ir empty isEmpty mask pc.toNat raw p offs memo
-        (fun q os m => midCursor ir stop mid empty isEmpty mask (pc + 1) q os m)
+      midStep ir empty isEmpty mask pc.toNat raw p memo
+        (fun q i m => midCursor ir stop mid empty isEmpty mask (pc + 1) q (offs.push i) m)
     else midCursor ir stop mid empty isEmpty mask (pc + 1) p (offs.push empty) memo
   else (p, offs)
 termination_by stop.toNat - pc.toNat
@@ -1394,7 +1394,7 @@ decreasing_by
     omega
 
 /-- `addMidEntriesBy` with `rawMidWord` in front of the decoder. -/
-@[inline] private def addMidEntriesByFast (pool : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) :
+@[inline] def addMidEntriesByFast (pool : ColdPool) (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) :
     ColdPool × UInt32 × Array UInt32 :=
   let (p, empty) := pool.intern (packColdWord coldOpcEmpty 0 0 0 0) none
   let isEmpty (pc : Nat) := pc < ir.numSlots && ir.getSlot pc == .empty
@@ -1407,8 +1407,8 @@ decreasing_by
       if pc ≥ count then (p, offs)
       else
         if mid pc then
-          midStep ir empty isEmpty mask pc (textAt ir.rawText pc) p offs memo
-            (fun q os m => go (pc + 1) fuel' q os m)
+          midStep ir empty isEmpty mask pc (textAt ir.rawText pc) p memo
+            (fun q i m => go (pc + 1) fuel' q (offs.push i) m)
         else go (pc + 1) fuel' p (offs.push empty) memo
   let start := Array.emptyWithCapacity count
   let memo := zeroByteArray (12 * (mask.toNat + 1))
@@ -1417,7 +1417,7 @@ decreasing_by
     else go 0 count p start memo
   (p', empty, offs)
 
-private theorem addMid_go_eq (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (isEmpty : Nat → Bool) (mask : UInt64) :
+theorem addMid_go_eq (ir : PackedIrProg) (count : Nat) (mid : Nat → Bool) (empty : UInt32) (isEmpty : Nat → Bool) (mask : UInt64) :
     ∀ (fuel pc : Nat) (p : ColdPool) (offs : Array UInt32) (memo : ByteArray),
       addMidEntriesBy.go ir count mid empty isEmpty mask pc fuel p offs memo =
         addMidEntriesByFast.go ir count mid empty isEmpty mask pc fuel p offs memo := by
@@ -1509,7 +1509,7 @@ private theorem midCursor_eq (ir : PackedIrProg) (stop : UInt32) (mid : Nat → 
     rw [midCursor, dite_eq_left h, addMidEntriesByFast.go, ite_eq_right lt]
     simp only [raw, step]
 
-@[csimp] private theorem addMidEntriesBy_eq_fast : addMidEntriesBy = addMidEntriesByFast := by
+@[csimp] theorem addMidEntriesBy_eq_fast : addMidEntriesBy = addMidEntriesByFast := by
   funext pool ir count mid
   unfold addMidEntriesBy addMidEntriesByFast
   dsimp only

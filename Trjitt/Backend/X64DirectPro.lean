@@ -1,5 +1,6 @@
 /- SPDX-License-Identifier: Apache-2.0 -/
 import Trjitt.Backend.MachPlan
+import Trjitt.Backend.SlotWord
 
 /-!
 # The prologues of direct callees
@@ -36,6 +37,14 @@ def collectDirectCallees (ir : PackedIrProg) : Nat → ByteArray → ByteArray
   if base + 16 ≤ ir.slots.size then (FastByteSlab.baReadU64LE ir.slots base).toUInt8 != 0
   else false
 
+private theorem prev_lt {n pc : UInt32} (hn : n.toNat < 2 ^ 27) (hp : pc ≤ n) (h : ¬ pc = 0) :
+    pc - 1 ≤ n ∧ (pc - 1).toNat < pc.toNat ∧ ∀ {b : ByteArray}, 16 * n.toNat ≤ b.size → ((pc - 1) <<< 4).toUSize.toNat < b.size := by
+  have h0 : pc.toNat ≠ 0 := fun e => h (UInt32.toNat_inj.mp e)
+  have hl := UInt32.le_iff_toNat_le.mp hp
+  have e : (pc - 1).toNat = pc.toNat - 1 := by rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (by show 1 ≤ _; omega))]; rfl
+  refine ⟨UInt32.le_iff_toNat_le.mpr (by omega), by omega, fun hb => ?_⟩
+  rw [SlabCursor.u32_toUSize_toNat, SlabCursor.u32_shl4_toNat (by omega), e]; omega
+
 /-- Scan the packed slots backwards, reading just the tag of non-calls.
     The builder still checks the destination, including incomplete slots. -/
 private def scanCalls (ir : PackedIrProg) (endOff : Nat) (flags : ByteArray) : ByteArray :=
@@ -49,6 +58,45 @@ private def scanCalls (ir : PackedIrProg) (endOff : Nat) (flags : ByteArray) : B
         else flags
       else flags
     scanCalls ir pos flags
+
+/-- `scanCalls` in front of slot `pc`, where every slot is there. -/
+private def scanSlots (ir : PackedIrProg) (n : UInt32) (hn : n.toNat < 2 ^ 27 ∧ 16 * n.toNat ≤ ir.slots.size) (pc : UInt32) (hp : pc ≤ n) (flags : ByteArray) : ByteArray :=
+  if h : pc = 0 then flags else
+    have hq := prev_lt hn.1 hp h
+    if ir.slots.uget ((pc - 1) <<< 4).toUSize (hq.2.2 hn.2) != 15 then scanSlots ir n hn (pc - 1) hq.1 flags
+    else
+      let t := SlotWord.get ir.slots (4 * (pc - 1) + 2) |>.toNat
+      scanSlots ir n hn (pc - 1) hq.1 (if t < flags.size && t < ir.numSlots && nonemptyAt ir t then flags.set! t 1 else flags)
+termination_by pc.toNat
+decreasing_by all_goals exact hq.2.1
+
+private theorem scanSlots_eq (ir : PackedIrProg) (n : UInt32) (hn : n.toNat < 2 ^ 27 ∧ 16 * n.toNat ≤ ir.slots.size) :
+    ∀ (k : Nat) (pc : UInt32) (hp : pc ≤ n) (flags : ByteArray), pc.toNat = k → scanSlots ir n hn pc hp flags = scanCalls ir (16 * k) flags
+  | 0, pc, hp, flags, hk => by
+    rw [scanSlots, dite_eq_left (UInt32.toNat_inj.mp hk), scanCalls, ite_eq_left (by omega)]
+  | k + 1, pc, hp, flags, hk => by
+    have h : pc ≠ 0 := fun e => by rw [e] at hk; have : (0 : UInt32).toNat = 0 := rfl; omega
+    have hq := prev_lt hn.1 hp h
+    have e : (pc - 1).toNat = k := by
+      rw [UInt32.toNat_sub_of_le _ _ (UInt32.le_iff_toNat_le.mpr (by show 1 ≤ _; omega)), hk]; rfl
+    have hl := UInt32.le_iff_toNat_le.mp hp
+    have ih := fun f => scanSlots_eq ir n hn k (pc - 1) hq.1 f e
+    have tag : ir.slots.uget ((pc - 1) <<< 4).toUSize (hq.2.2 hn.2) = (FastByteSlab.baReadU64LE ir.slots (16 * k)).toUInt8 := by
+      rw [SlabCursor.uget_eq_get!, SlabCursor.u32_toUSize_toNat, SlabCursor.u32_shl4_toNat (by omega), e]
+      exact (SlotWord.low_byte _ _ (by omega)).symm
+    rw [scanCalls, ite_eq_right (by omega), show 16 * (k + 1) - 16 = 16 * k by omega, scanSlots, dite_eq_right h]
+    dsimp only
+    rw [tag]
+    by_cases t : (FastByteSlab.baReadU64LE ir.slots (16 * k)).toUInt8 = 15
+    · have word : (SlotWord.get ir.slots (4 * (pc - 1) + 2)) = (FastByteSlab.baReadU64LE ir.slots (16 * k + 8)).toUInt32 := by
+        unfold SlotWord.get
+        rw [SlotWord.off_eq (by decide), show 2 ^ (2 : UInt64).toNat * (4 * (pc - 1) + 2).toNat = 16 * k + 8 by
+          rw [UInt32.toNat_add, UInt32.toNat_mul, e, show (4 : UInt32).toNat = 4 from rfl, show (2 : UInt32).toNat = 2 from rfl, show 2 ^ (2 : UInt64).toNat = 4 from rfl]; omega]
+        exact (SlotWord.low_word _ _ (by omega)).symm
+      rw [t, ite_eq_right (by decide), word]
+      exact ih _
+    · rw [ite_eq_left (bne_iff_ne.mpr t), ite_eq_right (by rwa [beq_iff_eq])]
+      exact ih _
 
 private theorem slot_empty (ir : PackedIrProg) (pc : Nat) :
     ((ir.getSlot pc == .empty) == false) = nonemptyAt ir pc := by
@@ -69,14 +117,12 @@ private theorem slot_empty (ir : PackedIrProg) (pc : Nat) :
 /-- Check the input length once. Even for a truncated slot slab the
     compiled collector has exactly the semantics of the reference loop. -/
 private def collectFast (ir : PackedIrProg) (k : Nat) (flags : ByteArray) : ByteArray :=
-  if 16 * k ≤ ir.slots.size then scanCalls ir (16 * k) flags
+  if h : k.toUInt32.toNat < 2 ^ 27 ∧ 16 * k.toUInt32.toNat ≤ ir.slots.size then
+    if k.toUInt32.toNat = k then scanSlots ir k.toUInt32 h k.toUInt32 (UInt32.le_refl _) flags else collectDirectCallees ir k flags
+  else if 16 * k ≤ ir.slots.size then scanCalls ir (16 * k) flags
   else collectDirectCallees ir k flags
 
-@[csimp] private theorem collect_eq : collectDirectCallees = collectFast := by
-  funext ir k flags
-  unfold collectFast
-  split
-  · rename_i h
+private theorem collect_scan (ir : PackedIrProg) (k : Nat) (flags : ByteArray) (h : 16 * k ≤ ir.slots.size) : collectDirectCallees ir k flags = scanCalls ir (16 * k) flags := by
     induction k generalizing flags with
     | zero => rw [collectDirectCallees, scanCalls]; rfl
     | succ k ih =>
@@ -98,7 +144,19 @@ private def collectFast (ir : PackedIrProg) (k : Nat) (flags : ByteArray) : Byte
         · rename_i _ _ heq
           split at heq <;> contradiction
         · rfl
-  · rfl
+
+@[csimp] private theorem collect_eq : collectDirectCallees = collectFast := by
+  funext ir k flags
+  unfold collectFast
+  split
+  · rename_i h
+    split
+    · rename_i e
+      rw [scanSlots_eq ir _ h k _ _ flags e]; exact collect_scan ir k flags (by omega)
+    · rfl
+  · split
+    · rename_i h; exact collect_scan ir k flags h
+    · rfl
 
 #trjitt_verify_axioms collect_eq
 

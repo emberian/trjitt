@@ -317,7 +317,7 @@ theorem table_arrive (X : Setting arch a ir plan fast H) (hcr : CallxLive ir pla
   obtain ⟨id, h1, h2, h3, h4, h5⟩ := (X.cov.mid hcr).targets.leader _ hlt hl
   have hid : id < plan.blocks.size := by rwa [ofPlan_headers_size] at h1
   have hphi := (X.small hid).phi
-  obtain ⟨k, mt, r, hL'⟩ := door_enter X.cov.fits hcr.1 (X.cov.mid hcr).targets X.starts h1 hlt h2 h3 h4 h5 (by omega) hL
+  obtain ⟨k, mt, r, hL'⟩ := door_enter X.cov.fits hcr.1 (X.cov.mid hcr).targets X.starts (X.cov.mid hcr).small h1 hlt h2 h3 h4 h5 (by omega) hL
   obtain ⟨eS, -, -⟩ := X.start_eq hid
   obtain ⟨k', mt', r', hD, hK⟩ := X.to_door hid (by rw [eS]; exact h4.symm) (by rw [eS, h4]; exact hL')
   exact ⟨id, _, mt', r.trans r', h4, hid, h4.symm, hcold, .inl ⟨by rw [show -(meterAt ir plan id).phi + β = β - (meterAt ir plan id).phi by omega]; exact hD, hK⟩⟩

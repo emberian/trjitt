@@ -62,18 +62,18 @@ theorem recs_meter {ir : PackedIrProg} {hs : Array X64Stream.Header} {recs : Byt
     rw [e, scan_direct] at r0 r1
     rw [show (2 : UInt32) * 2 = 4 from rfl, r0, UInt32.add_assoc, show (4 : UInt32) + 1 = 5 from rfl, r1]; rfl
 
-/-- The blocks for `(ir, cfg)`, and their layout. -/
-def laid (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool := true) : X64Stream.Input × Laid :=
+/-- `laid` with the table of indirect calls as the definition makes it. -/
+private def laidRef (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool) : X64Stream.Input × Laid :=
   let (inp, recs) := buildRecs ir cfg
   let hs := inp.headers
   (inp, layoutGiven 1 ir inp (fun targets =>
     if recs.size == 0 || hs.size ≥ 0x800000 then checked ir hs (fun pc => targets.directProFor pc != 0xFFFFFFFF)
     else checkedFrom ir hs recs (fun pc => targets.directProFor pc != 0xFFFFFFFF)) invertNext)
 
-theorem laid_eq (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool) :
-    laid ir cfg invertNext = (X64Stream.build ir cfg, layoutWithMeter 1 ir (X64Stream.build ir cfg) invertNext) := by
+private theorem laidRef_eq (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool) :
+    laidRef ir cfg invertNext = (X64Stream.build ir cfg, layoutWithMeter 1 ir (X64Stream.build ir cfg) invertNext) := by
   obtain ⟨h1, h2⟩ := buildRecs_eq ir cfg
-  unfold laid layoutWithMeter
+  unfold laidRef layoutWithMeter
   generalize buildRecs ir cfg = r at h1 h2
   obtain ⟨inp, recs⟩ := r
   dsimp only at h1 h2 ⊢
@@ -86,6 +86,48 @@ theorem laid_eq (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool) :
     simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or, Nat.not_le] at h
     exact (checked_eq _ fun hn => recs_meter hn (h2 h.1).1 (h2 h.1).2).symm
 
+/-- The table of indirect calls, in one walk where there is one. -/
+@[inline] private def tableOf (ir : PackedIrProg) (cfg : CfgSummary) (hs : Array X64Stream.Header) : MidTable :=
+  if cfg.hasCallReg then midOf ir hs else midTable ir hs.size #[]
+
+private theorem tableOf_eq (ir : PackedIrProg) (cfg : CfgSummary) :
+    tableOf ir cfg (buildRecs ir cfg).1.headers = midTable ir (buildRecs ir cfg).1.headers.size (buildRecs ir cfg).1.targets := by
+  unfold tableOf
+  rw [(buildRecs_eq ir cfg).1, build_targets]
+  split
+  · exact midOf_eq ir _
+  · rfl
+
+/-- The blocks for `(ir, cfg)`, and their layout. -/
+def laid (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool := true) : X64Stream.Input × Laid :=
+  let (inp, recs) := buildRecs ir cfg
+  let hs := inp.headers
+  (inp, layoutWith 1 ir inp.info hs inp.block (tableOf ir cfg hs) (fun targets =>
+    if recs.size == 0 || hs.size ≥ 0x800000 then checked ir hs (fun pc => targets.directProFor pc != 0xFFFFFFFF)
+    else checkedFrom ir hs recs (fun pc => targets.directProFor pc != 0xFFFFFFFF)) invertNext)
+
+attribute [local irreducible] layoutWith in
+theorem laid_eq (ir : PackedIrProg) (cfg : CfgSummary) (invertNext : Bool) :
+    laid ir cfg invertNext = (X64Stream.build ir cfg, layoutWithMeter 1 ir (X64Stream.build ir cfg) invertNext) := by
+  refine Eq.trans ?_ (laidRef_eq ir cfg invertNext)
+  unfold laid laidRef layoutGiven
+  dsimp only
+  rw [tableOf_eq]
+
 #trjitt_verify_axioms laid_eq
+
+/-- The code of `laid` and its labels, for those who do not ask for the blocks. -/
+def code (ir : PackedIrProg) (cfg : CfgSummary) : Laid :=
+  let ((plan, hs, block), recs) := buildParts ir cfg
+  layoutWith 1 ir plan hs block (tableOf ir cfg hs) (fun targets =>
+    if recs.size == 0 || hs.size ≥ 0x800000 then checked ir hs (fun pc => targets.directProFor pc != 0xFFFFFFFF)
+    else checkedFrom ir hs recs (fun pc => targets.directProFor pc != 0xFFFFFFFF)) true
+
+theorem code_eq (ir : PackedIrProg) (cfg : CfgSummary) : code ir cfg = layoutWithMeter 1 ir (X64Stream.build ir cfg) true := by
+  refine Eq.trans ?_ (congrArg Prod.snd (laid_eq ir cfg true))
+  unfold code laid
+  rw [buildParts_eq]
+
+#trjitt_verify_axioms code_eq
 
 end Trjitt.Backend.X64Laid

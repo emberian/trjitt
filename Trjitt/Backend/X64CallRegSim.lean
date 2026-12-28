@@ -641,7 +641,7 @@ theorem mid_step_run (h : DriverFits ir plan) (hcr : CallxLive ir plan) (hcfg : 
 /-- Entering through a zero-potential table entry takes zero machine steps
     and leaves the state unchanged. Otherwise the add and jump take two steps. -/
 theorem door_enter_exact (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
-    (hs : StartsWf ir (drvInp plan)) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
+    (hs : StartsWf ir (drvInp plan)) (hn : ir.numSlots + 2 * plan.blocks.size + 21 < 2 ^ 30) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
     (htlt : tgt < ir.numSlots)
     (htgt : (drvInp plan).targets[tgt]! = id + 1) (hb : id + 1 < X64Stream.midBase)
     (hpc : ((drvInp plan).block id).startPc.toNat = tgt) (hhd : (drvInp plan).headers[id]!.startPc.toNat = tgt)
@@ -652,13 +652,7 @@ theorem door_enter_exact (h : DriverFits ir plan) (hcr : plan.hasCallReg = true)
       (((meterAt ir plan id).phi = 0 ∧ k = 0 ∧ mt = ms) ∨
        ((meterAt ir plan id).phi ≠ 0 ∧ k = 2)) ∧
       StepN arch.machine k ms mt ∧ LiveIn arch a ir plan vmE (finalAt ir plan tgt) st (d - (meterAt ir plan id).phi) mt.1 := by
-  have ev : tableValue ir plan tgt = (sDoors ir (drvInp plan)).2[id]! := by
-    unfold tableValue pcValue
-    have e0 : ((id + 1 == 0) = false) := beq_eq_false_iff_ne.mpr (by omega)
-    have en : (if tgt < (drvInp plan).targets.size then (drvInp plan).targets[tgt]! else 0) = id + 1 := by
-      rw [ite_eq_left (by rw [T.size]; exact htlt), htgt]
-    dsimp only
-    rw [en, e0, ite_eq_right (by decide), ite_eq_left hb, Nat.add_sub_cancel, ite_eq_left hid]
+  have ev := tableValue_leader h hcr T hs hn hid htlt htgt hb (hhd.trans hpc.symm)
   rw [ev] at hL
   cases hphi0 : ((drvMeter ir (drvInp plan))[id]!.phi == 0) with
   | true =>
@@ -711,7 +705,7 @@ theorem door_enter_exact (h : DriverFits ir plan) (hcr : plan.hasCallReg = true)
 /-- Reach the block label with the adjusted debit, forgetting the step count
     given by `door_enter_exact`. -/
 theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : TargetsOk ir plan)
-    (hs : StartsWf ir (drvInp plan)) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
+    (hs : StartsWf ir (drvInp plan)) (hn : ir.numSlots + 2 * plan.blocks.size + 21 < 2 ^ 30) {id tgt : Nat} (hid : id < (drvInp plan).headers.size)
     (htlt : tgt < ir.numSlots)
     (htgt : (drvInp plan).targets[tgt]! = id + 1) (hb : id + 1 < X64Stream.midBase)
     (hpc : ((drvInp plan).block id).startPc.toNat = tgt) (hhd : (drvInp plan).headers[id]!.startPc.toNat = tgt)
@@ -720,7 +714,7 @@ theorem door_enter (h : DriverFits ir plan) (hcr : plan.hasCallReg = true) (T : 
     (hL : LiveIn arch a ir plan vmE (finalAt ir plan (tableValue ir plan tgt).toNat) st d ms.1) :
     ∃ k mt, StepN arch.machine k ms mt ∧ LiveIn arch a ir plan vmE (finalAt ir plan tgt) st (d - (meterAt ir plan id).phi) mt.1 := by
   obtain ⟨k, mt, -, steps, live⟩ :=
-    door_enter_exact h hcr T hs hid htlt htgt hb hpc hhd hphi hL
+    door_enter_exact h hcr T hs hn hid htlt htgt hb hpc hhd hphi hL
   exact ⟨k, mt, steps, live⟩
 
 /-- **An indirect call at the end of its block**, at every call depth and for every target, for a guest with `β` units more than the meter. -/

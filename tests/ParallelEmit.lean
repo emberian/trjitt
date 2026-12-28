@@ -53,7 +53,7 @@ def main (paths : List String) : IO Unit := do
       IO.println s!"{path} {repr preset} {plan.blocks.size} blocks, both layouts and images identical"
     let .ok irLazy := X64Lazy.verify ver { textVaddr := rel.textVaddr } rel.text rel.entryPc
       | throw <| IO.userError s!"{path} X64Lazy.verify failed"
-    let c1 := X64Lazy.compact irLazy 0x10000 0x20000 0x30000
+    let c1 := X64Lazy.compactWithWorkers 1 irLazy 0x10000 0x20000 0x30000
     for workers in [3, 8, 16] do
       let cw := X64Lazy.compactWithWorkers workers irLazy 0x10000 0x20000 0x30000
       unless c1.1 == cw.1 && c1.2 == cw.2 do

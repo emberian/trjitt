@@ -1,6 +1,7 @@
 import Trjitt.AxiomGate
 import Trjitt.Ir.PackedCodec
 import Trjitt.Ir.OpMeta
+import Trjitt.Backend.SlotWord
 
 /-! Direct control flow for machine planning. See ReachProofs for semantic closure. -/
 
@@ -307,19 +308,7 @@ private theorem markBytes_eq (p : PackedIrProg) : ∀ n pc (bs : BitSet), markDi
              cases kind <;> first | exact ih _ _ | (rw [ih]; simp only [set_eq]))
       · exact ih _ _
 
-/-! Most slots mark nothing. The scan over them keeps the slot in a register. -/
-
-/-- The tags with a mark: 10 to 18, 28, and the macros. -/
-@[inline] private def loud (t : UInt8) : Bool := t ≥ 28 || (t ≥ 10 && t ≤ 18)
-
-/-- The next slot from `pc` on with a mark, before slot `n`. -/
-private def hush (slots : ByteArray) (n : UInt32) : Nat → UInt32 → UInt32
-  | 0, pc => pc
-  | k + 1, pc =>
-    if pc < n then
-      let t := IrOpView.byte0 (FastByteSlab.baReadU64LE slots (pc.toUInt64 <<< 4).toNat)
-      if loud t then pc else hush slots n k (if t == 6 then pc + 2 else pc + 1)
-    else pc
+/-! Most slots mark nothing, and most marks are there already. -/
 
 /-- How far the operation in `lo` goes. -/
 @[inline] private def paces (lo : UInt64) : Nat :=
@@ -351,19 +340,19 @@ private def markAt (p : PackedIrProg) (pc : Nat) (bs : ByteArray) : ByteArray :=
     | _ => bs
   else bs
 
-/-- `markBytes` from mark to mark. -/
-private def markGo (p : PackedIrProg) (n : UInt32) : Nat → UInt32 → ByteArray → ByteArray
-  | 0, _, bs => bs
-  | k + 1, pc, bs =>
-    let q := hush p.slots n p.numSlots pc
-    if q < n then markGo p n k (q + (paces (FastByteSlab.baReadU64LE p.slots (q.toUInt64 <<< 4).toNat)).toUInt32) (markAt p q.toNat bs) else bs
+/-- `setBit` by a word. Most marks are there already, and then nothing is written. -/
+@[inline] private def setWord (b : ByteArray) (i : UInt32) : ByteArray :=
+  let k := (i >>> 3).toUInt64.toNat
+  if k < b.size then
+    let old := b.get! k
+    let new := old ||| ((1 : UInt8) <<< (i.toUInt8 &&& 7))
+    if new == old then b else b.set! k new
+  else b
 
-private def markFast (p : PackedIrProg) (n pc : Nat) (bs : ByteArray) : ByteArray :=
-  if p.numSlots < 2 ^ 31 && p.slots.size % 16 == 0 && n == p.numSlots && pc == 0 then markGo p p.numSlots.toUInt32 n 0 bs else markBytes p n pc bs
-
-private theorem u8_all {q : UInt8 → Prop} (h : ∀ i : Fin 256, q (UInt8.ofNat i.val)) (t : UInt8) : q t := by
-  have := h ⟨t.toNat, t.toNat_lt⟩
-  rwa [show UInt8.ofNat t.toNat = t from UInt8.ofNat_toNat] at this
+private theorem on_lt {n pc q : UInt32} (h : pc < n) (hn : n.toNat < 2 ^ 30) (d : Nat) (h1 : 1 ≤ d) (h2 : d ≤ 255) (hq : q = pc + d.toUInt32) :
+    n.toNat - q.toNat < n.toNat - pc.toNat := by
+  have := UInt32.lt_iff_toNat_lt.mp h
+  rw [hq, UInt32.toNat_add, show d.toUInt32.toNat = d from Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
 
 private theorem paces_pos (lo : UInt64) : 1 ≤ paces lo ∧ paces lo ≤ 255 := by
   have := (IrOpView.byte2 lo).toNat_lt
@@ -377,6 +366,32 @@ private theorem paces_pos (lo : UInt64) : 1 ≤ paces lo ∧ paces lo ≤ 255 :=
       · omega
       · rename_i h; have : (IrOpView.byte2 lo).toNat ≠ 0 := by simpa using h
         omega
+
+/-- `markBytes` with the slot in a register, which counts, and the common branches on words. -/
+private def markWords (p : PackedIrProg) (n : UInt32) (hn : n.toNat < 2 ^ 30) (pc : UInt32) (bs : ByteArray) : ByteArray :=
+    if h : pc < n then
+      let lo := SlotWord.lo p pc
+      let t := IrOpView.byte0 lo
+      if SlotWord.among 0x0ff803bf t then markWords p n hn (pc + 1) bs
+      else if t == 6 then markWords p n hn (pc + 2) bs
+      else if t - 10 < 5 then markWords p n hn (pc + 1) (setWord (setWord bs (pc + 1)) (SlotWord.jump pc (IrOpView.half2 lo)))
+      else if t == 28 then markWords p n hn (pc + 2) (setWord (setWord bs (pc + 2)) (SlotWord.jump (pc + 1) (IrOpView.half2 lo)))
+      else markWords p n hn (pc + (paces lo).toUInt32) (markAt p pc.toNat bs)
+    else bs
+termination_by n.toNat - pc.toNat
+decreasing_by all_goals first
+  | exact on_lt h hn 1 (by decide) (by decide) rfl
+  | exact on_lt h hn 2 (by decide) (by decide) rfl
+  | exact on_lt h hn _ (paces_pos _).1 (paces_pos _).2 rfl
+
+private def markFast (p : PackedIrProg) (n pc : Nat) (bs : ByteArray) : ByteArray :=
+  if h : p.numSlots.toUInt32.toNat < 2 ^ 30 then
+    if p.numSlots < 2 ^ 30 && p.slots.size % 16 == 0 && n == p.numSlots && pc == 0 then markWords p p.numSlots.toUInt32 h 0 bs else markBytes p n pc bs
+  else markBytes p n pc bs
+
+private theorem u8_all {q : UInt8 → Prop} (h : ∀ i : Fin 256, q (UInt8.ofNat i.val)) (t : UInt8) : q t := by
+  have := h ⟨t.toNat, t.toNat_lt⟩
+  rwa [show UInt8.ofNat t.toNat = t from UInt8.ofNat_toNat] at this
 
 private theorem mark_step (p : PackedIrProg) (hz : p.slots.size % 16 = 0) (k pc : Nat) (bs : ByteArray) (h : pc < p.numSlots) :
     markBytes p (k + 1) pc bs = markBytes p k (pc + paces (FastByteSlab.baReadU64LE p.slots (16 * pc))) (markAt p pc bs) := by
@@ -423,79 +438,143 @@ private theorem mark_fuel (p : PackedIrProg) (hz : p.slots.size % 16 = 0) : ∀ 
       exact mark_fuel p hz k k' _ _ (by omega) (by omega)
     · rw [mark_end p _ pc bs (by omega), mark_end p _ pc bs (by omega)]
 
-private theorem word_off (pc : UInt32) : (pc.toUInt64 <<< 4).toNat = 16 * pc.toNat := by
-  have := pc.toNat_lt
-  rw [UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64, show (4 : UInt64).toNat % 64 = 4 from rfl, Nat.shiftLeft_eq]
-  omega
+/-- Bit `a` is set, or there is no such bit. -/
+private def Full (b : ByteArray) (a : Nat) : Prop := a / 8 < b.size → b.get! (a / 8) ||| ((1 : UInt8) <<< (a % 8).toUInt8) = b.get! (a / 8)
 
-private theorem hush_spec (p : PackedIrProg) (hn : p.numSlots < 2 ^ 31) (hz : p.slots.size % 16 = 0) (bs : ByteArray) : ∀ (k : Nat) (pc : UInt32), p.numSlots - pc.toNat ≤ k →
-    pc.toNat ≤ (hush p.slots p.numSlots.toUInt32 k pc).toNat ∧
-    markBytes p p.numSlots pc.toNat bs = markBytes p p.numSlots (hush p.slots p.numSlots.toUInt32 k pc).toNat bs
-  | 0, pc, _ => ⟨Nat.le_refl _, rfl⟩
-  | k + 1, pc, h => by
-    have en : p.numSlots.toUInt32.toNat = p.numSlots := Nat.mod_eq_of_lt (by omega)
-    unfold hush
+private theorem set_same (b : ByteArray) (i : Nat) (h : i < b.size) : b.set! i (b.get! i) = b := by
+  obtain ⟨a⟩ := b
+  have hi : i < a.size := h
+  show ByteArray.mk (a.set! i a[i]!) = ⟨a⟩
+  rw [Array.set!_eq_setIfInBounds, getElem!_pos a i hi, Array.setIfInBounds_def, dite_eq_left hi, Array.set_getElem_self]
+
+private theorem get_set (b : ByteArray) (i j : Nat) (v : UInt8) (h : i < b.size) : (b.set! i v).get! j = if i = j then v else b.get! j := by
+  obtain ⟨a⟩ := b
+  have hi : i < a.size := h
+  show (a.set! i v)[j]! = if i = j then v else a[j]!
+  rw [Array.set!_eq_setIfInBounds]
+  split
+  · subst j; rw [getElem!_pos _ _ (by rw [Array.size_setIfInBounds]; exact hi), Array.getElem_setIfInBounds_self]
+  · rename_i ne
+    by_cases hj : j < a.size
+    · rw [getElem!_pos _ _ (by rw [Array.size_setIfInBounds]; exact hj), getElem!_pos a j hj, Array.getElem_setIfInBounds_ne _ ne]
+    · rw [getElem!_neg _ _ (by rw [Array.size_setIfInBounds]; exact hj), getElem!_neg a j hj]
+
+private theorem setBit_size (b : ByteArray) (i : Nat) : (setBit b i).size = b.size := by
+  unfold setBit
+  dsimp only
+  split
+  · obtain ⟨a⟩ := b; show (a.set! _ _).size = a.size; rw [Array.set!_eq_setIfInBounds, Array.size_setIfInBounds]
+  · rfl
+
+private theorem Full.skip {b : ByteArray} {a : Nat} (h : Full b a) : setBit b a = b := by
+  unfold setBit
+  dsimp only
+  split
+  · rename_i hs; rw [h hs, set_same _ _ hs]
+  · rfl
+
+private theorem full_set (b : ByteArray) (a : Nat) : Full (setBit b a) a := fun h => by
+  rw [setBit_size] at h
+  unfold setBit
+  dsimp only
+  rw [ite_eq_left h, get_set _ _ _ _ h, ite_eq_left rfl, UInt8.or_assoc, UInt8.or_self]
+
+private theorem Full.set {b : ByteArray} {a : Nat} (h : Full b a) (t : Nat) : Full (setBit b t) a := fun hs => by
+  rw [setBit_size] at hs
+  unfold setBit
+  dsimp only
+  split
+  · rename_i ht
+    rw [get_set _ _ _ _ ht]
     split
-    · rename_i hlt
-      have hlt := UInt32.lt_iff_toNat_lt.mp hlt
-      rw [en] at hlt
-      dsimp only
-      split
-      · exact ⟨Nat.le_refl _, rfl⟩
-      · rename_i hl
-        rw [word_off] at hl ⊢
-        have step : ∀ q : UInt32, q.toNat = pc.toNat + paces (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat)) → pc.toNat ≤ (hush p.slots p.numSlots.toUInt32 k q).toNat ∧
-            markBytes p p.numSlots pc.toNat bs = markBytes p p.numSlots (hush p.slots p.numSlots.toUInt32 k q).toNat bs := fun q hq => by
-          have pp := paces_pos (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat))
-          obtain ⟨h1, h2⟩ := hush_spec p hn hz bs k q (by omega)
-          refine ⟨by omega, ?_⟩
-          rw [← h2, hq]
-          obtain ⟨m, hm⟩ : ∃ m, p.numSlots = m + 1 := ⟨p.numSlots - 1, by omega⟩
-          have e : markAt p pc.toNat bs = bs := by
-            unfold markAt
-            dsimp only
-            generalize IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat)) = t at hl
-            have q := u8_all (q := fun t => ¬ loud t = true → (t == 11 || t == 12 || t == 13 || t == 14) = false ∧ (t == 10) = false ∧ (t == 15) = false ∧ (t == 16) = false ∧
-              (t == 17 || t == 18) = false ∧ (t == 28) = false ∧ ¬ t ≥ 29) (by decide +kernel) t hl
-            obtain ⟨q1, q2, q3, q4, q5, q6, q7⟩ := q
-            simp only [q1, q2, q3, q4, q5, q6, q7, Bool.false_eq_true, ↓reduceIte]
-          rw [mark_fuel p hz p.numSlots (m + 1) _ _ (by omega) (by omega), mark_step p hz m _ _ hlt, e]
-          exact mark_fuel p hz _ _ _ _ (by omega) (by omega)
-        have pc2 : (pc + 2).toNat = pc.toNat + 2 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change pc.toNat + 2 < _; omega)
-        have pc1 : (pc + 1).toNat = pc.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change pc.toNat + 1 < _; omega)
-        have pv : paces (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat)) = if IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat)) == 6 then 2 else 1 := by
-          unfold paces
-          dsimp only
-          generalize IrOpView.byte0 (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat)) = t at hl
-          have q := u8_all (q := fun t => ¬ loud t = true → (t == 28) = false ∧ t < 29) (by decide +kernel) t hl
-          rw [q.1, Bool.or_false, ite_eq_left q.2]
-        split
-        · rename_i h6; exact step _ (by rw [pc2, pv, ite_eq_left h6])
-        · rename_i h6; exact step _ (by rw [pc1, pv, ite_eq_right h6])
-    · exact ⟨Nat.le_refl _, rfl⟩
+    · rename_i e
+      rw [e, UInt8.or_assoc, UInt8.or_comm ((1 : UInt8) <<< (t % 8).toUInt8), ← UInt8.or_assoc, h hs]
+    · exact h hs
+  · exact h hs
 
-private theorem markGo_eq (p : PackedIrProg) (hn : p.numSlots < 2 ^ 31) (hz : p.slots.size % 16 = 0) : ∀ (k : Nat) (pc : UInt32) (bs : ByteArray), p.numSlots - pc.toNat ≤ k →
-    markGo p p.numSlots.toUInt32 k pc bs = markBytes p p.numSlots pc.toNat bs
-  | 0, pc, bs, h => (mark_end p _ _ _ (by omega)).symm
+private theorem setWord_eq (b : ByteArray) (i : UInt32) : setWord b i = setBit b i.toNat := by
+  have hk : (i >>> 3).toUInt64.toNat = i.toNat / 8 := by
+    rw [UInt32.toNat_toUInt64, UInt32.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; rfl
+  have hb : i.toUInt8 &&& 7 = (i.toNat % 8).toUInt8 := by
+    apply UInt8.toNat_inj.mp
+    rw [UInt8.toNat_and, UInt32.toNat_toUInt8, show (7 : UInt8).toNat = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+    show _ = i.toNat % 8 % 256
+    omega
+  unfold setWord setBit
+  dsimp only
+  rw [hk, hb]
+  split
+  · rename_i h
+    split
+    · rename_i e; rw [beq_iff_eq.mp e, set_same _ _ h]
+    · rfl
+  · rfl
+
+private theorem markWords_eq (p : PackedIrProg) (hu : p.numSlots.toUInt32.toNat < 2 ^ 30) (hn : p.numSlots < 2 ^ 30) (hz : p.slots.size % 16 = 0) : ∀ (k : Nat) (pc : UInt32) (bs : ByteArray), p.numSlots - pc.toNat ≤ k →
+    markWords p p.numSlots.toUInt32 hu pc bs = markBytes p p.numSlots pc.toNat bs
+  | 0, pc, bs, h => by
+    have en : p.numSlots.toUInt32.toNat = p.numSlots := Nat.mod_eq_of_lt (by omega)
+    rw [markWords, dite_eq_right (fun g => by have := UInt32.lt_iff_toNat_lt.mp g; omega)]
+    exact (mark_end p _ _ _ (by omega)).symm
   | k + 1, pc, bs, h => by
     have en : p.numSlots.toUInt32.toNat = p.numSlots := Nat.mod_eq_of_lt (by omega)
-    obtain ⟨h1, h2⟩ := hush_spec p hn hz bs p.numSlots pc (by omega)
-    rw [h2]
-    unfold markGo
-    dsimp only
-    generalize hush p.slots p.numSlots.toUInt32 p.numSlots pc = q at h1
+    unfold markWords
     split
     · rename_i hlt
       have hlt := UInt32.lt_iff_toNat_lt.mp hlt
       rw [en] at hlt
-      rw [word_off]
-      have pp := paces_pos (FastByteSlab.baReadU64LE p.slots (16 * q.toNat))
-      have eq : (q + (paces (FastByteSlab.baReadU64LE p.slots (16 * q.toNat))).toUInt32).toNat = q.toNat + paces (FastByteSlab.baReadU64LE p.slots (16 * q.toNat)) := by
-        rw [UInt32.toNat_add, show (paces (FastByteSlab.baReadU64LE p.slots (16 * q.toNat))).toUInt32.toNat = _ from Nat.mod_eq_of_lt (by omega)]; exact Nat.mod_eq_of_lt (by omega)
-      rw [markGo_eq p hn hz k _ _ (by rw [eq]; omega), eq]
-      obtain ⟨m, hm⟩ : ∃ m, p.numSlots = m + 1 := ⟨p.numSlots - 1, by omega⟩
-      rw [mark_fuel p hz p.numSlots (m + 1) q.toNat bs (by omega) (by omega), mark_step p hz m _ _ hlt]
-      exact mark_fuel p hz _ _ _ _ (by omega) (by omega)
+      have one : (pc + 1).toNat = pc.toNat + 1 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change pc.toNat + 1 < _; omega)
+      have two : (pc + 2).toNat = pc.toNat + 2 := by rw [UInt32.toNat_add]; exact Nat.mod_eq_of_lt (by change pc.toNat + 2 < _; omega)
+      have pp := paces_pos (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat))
+      have step : ∀ (q : UInt32) (cs : ByteArray), q.toNat = pc.toNat + paces (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat)) → cs = markAt p pc.toNat bs →
+          markWords p p.numSlots.toUInt32 hu q cs = markBytes p p.numSlots pc.toNat bs := fun q cs hq hc => by
+        rw [markWords_eq p hu hn hz k q cs (by omega), hq, hc]
+        obtain ⟨m, hm⟩ : ∃ m, p.numSlots = m + 1 := ⟨p.numSlots - 1, by omega⟩
+        rw [mark_fuel p hz p.numSlots (m + 1) pc.toNat bs (by omega) (by omega), mark_step p hz m _ _ hlt]
+        exact mark_fuel p hz _ _ _ _ (by omega) (by omega)
+      dsimp only
+      rw [SlotWord.lo_eq]
+      split
+      · rename_i ht
+        have q := u8_all (q := fun t => SlotWord.among 0x0ff803bf t = true → (t == 11 || t == 12 || t == 13 || t == 14) = false ∧ (t == 10) = false ∧ (t == 15) = false ∧
+          (t == 16) = false ∧ (t == 17 || t == 18) = false ∧ (t == 28) = false ∧ ¬ t ≥ 29 ∧ (t == 6) = false ∧ t < 29) (by decide +kernel) _ ht
+        obtain ⟨q1, q2, q3, q4, q5, q6, q7, q8, q9⟩ := q
+        apply step
+        · unfold paces; simp only [q6, q8, q9, one, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+        · unfold markAt; simp only [q1, q2, q3, q4, q5, q6, q7, Bool.false_eq_true, ↓reduceIte]
+      split
+      · rename_i _ ht
+        have ht := beq_iff_eq.mp ht
+        apply step
+        · unfold paces; rw [ht]; exact two
+        · unfold markAt; dsimp only; rw [ht]; rfl
+      split
+      · rename_i _ _ ht
+        have q := u8_all (q := fun t => t - 10 < 5 → ((t == 11 || t == 12 || t == 13 || t == 14) = true ∨ t = 10) ∧ (t == 28) = false ∧ (t == 6) = false ∧ t < 29)
+          (by decide +kernel) _ ht
+        obtain ⟨q1, q2, q3, q4⟩ := q
+        apply step
+        · unfold paces; simp only [q2, q3, q4, one, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+        · rw [setWord_eq, setWord_eq, one, SlotWord.jump_eq (by omega)]
+          unfold markAt
+          dsimp only
+          rcases q1 with q1 | q1
+          · rw [ite_eq_left q1]
+            exact (((full_set bs _).set _).skip).symm
+          · rw [q1]; rfl
+      split
+      · rename_i _ _ _ ht
+        have ht := beq_iff_eq.mp ht
+        apply step
+        · unfold paces; rw [ht]; exact two
+        · rw [setWord_eq, setWord_eq, two, SlotWord.jump_eq (by omega), one]
+          unfold markAt
+          dsimp only
+          rw [ht]
+          exact (((full_set bs _).set _).skip).symm
+      · apply step _ _ _ rfl
+        rw [UInt32.toNat_add, show (paces (FastByteSlab.baReadU64LE p.slots (16 * pc.toNat))).toUInt32.toNat = _ from Nat.mod_eq_of_lt (by omega)]
+        exact Nat.mod_eq_of_lt (by omega)
     · rename_i hge
       exact (mark_end p _ _ _ (by rw [← en]; exact Nat.not_lt.mp fun h => hge (UInt32.lt_iff_toNat_lt.mpr h))).symm
 
@@ -503,10 +582,13 @@ private theorem markGo_eq (p : PackedIrProg) (hn : p.numSlots < 2 ^ 31) (hz : p.
   funext p n pc bs
   unfold markFast
   split
-  · rename_i h
-    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-    obtain ⟨⟨⟨h1, h2⟩, rfl⟩, rfl⟩ := h
-    exact (markGo_eq p h1 h2 _ 0 bs (by omega)).symm
+  · rename_i hu
+    split
+    · rename_i h
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+      obtain ⟨⟨⟨h1, h2⟩, rfl⟩, rfl⟩ := h
+      exact (markWords_eq p hu h1 h2 _ 0 bs (Nat.le_refl _)).symm
+    · rfl
   · rfl
 
 #trjitt_verify_axioms markBytes_eq_fast

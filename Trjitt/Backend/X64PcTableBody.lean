@@ -377,7 +377,7 @@ def pcValue (ir : PackedIrProg) (inp : X64Stream.Input) (doors : Array UInt32) (
   if entry == 0 then 0x40000000 ||| emptyOff
   else if entry < X64Stream.midBase then
     let id := entry-1
-    if id < inp.headers.size then doors[id]! else pc.toUInt32
+    (if id < inp.headers.size then doors[id]! else pc.toUInt32) &&& 0x3fffffff
   else
     let p := entry - X64Stream.midBase
     0x40000000 ||| (if p < mids.size then mids[p]! else emptyOff)

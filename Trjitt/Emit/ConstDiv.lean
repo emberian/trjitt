@@ -206,6 +206,156 @@ def chooseUdiv64Magic (d : UInt64) : Option Udiv64Magic :=
           some (.mulAddShift (UInt64.ofNat mLow) sh)
         else none
 
+/-- Both forms tried by their checks. -/
+private def tryMagics (dn k : Nat) : Option Udiv64Magic :=
+  let m1 := (2 ^ (64 + k) + dn - 1) / dn
+  if checkUdiv64Magic dn m1 k then some (.mulShift (UInt64.ofNat m1) k)
+  else
+    let mLow := (2 ^ (64 + (k + 1)) + dn - 1) / dn - 2 ^ 64
+    if checkUdiv64MagicAdd dn mLow (k + 1) then some (.mulAddShift (UInt64.ofNat mLow) (k + 1)) else none
+
+/-- `chooseUdiv64Magic` with one division of `2 ^ (64 + k)`. How far the multiple of `d` lies above that power is `d` less the remainder; the first form
+    holds when that is at most `2 ^ k`, and the second one always. -/
+def chooseUdiv64MagicFast (d : UInt64) : Option Udiv64Magic :=
+  let dn := d.toNat
+  if dn == 0 then none
+  else if dn == 1 then some .one
+  else
+    let k := Nat.log2 dn
+    let one := 2 ^ k
+    if dn == one && decide (1 ≤ k ∧ k < 64) then some (.pow2 k)
+    else
+      let p := 2 ^ (64 + k)
+      let q := p / dn
+      let r := p % dn
+      if r == 0 || dn == one then tryMagics dn k
+      else if dn ≤ one + r then some (.mulShift (UInt64.ofNat (q + 1)) k)
+      else some (.mulAddShift (UInt64.ofNat (2 * q + (if dn < 2 * r then 2 else 1) - 2 ^ 64)) (k + 1))
+
+private theorem magic_arith {P K d q r : Nat} (hP : 1 < P) (hKP : 2 * K ≤ P) (h1 : K < d) (h2 : d < 2 * K) (hr : r < d) (hr0 : 0 < r) (e : d * q + r = P * K) :
+    (P * K + d - 1) / d = q + 1 ∧ (d ≤ K + r ↔ (q + 1 < P ∧ (P - 1) * (d * (q + 1) - P * K) < P * K)) ∧ d * (q + 1) = P * K + (d - r) := by
+  have hd : 0 < d := by omega
+  have m : d * (q + 1) = P * K + (d - r) := by rw [Nat.mul_add, Nat.mul_one]; omega
+  refine ⟨?_, ?_, m⟩
+  · rw [← e, show d * q + r + d - 1 = d * (q + 1) + (r - 1) by rw [Nat.mul_add]; omega, Nat.mul_add_div hd, Nat.div_eq_of_lt (by omega)]
+  · rw [m, show P * K + (d - r) - P * K = d - r by omega]
+    generalize hx : d - r = x at m ⊢
+    have xpos : 0 < x := by omega
+    have split : (P - 1) * x + x = P * x := by rw [← Nat.succ_mul]; congr 1; omega
+    constructor
+    · intro h
+      have hxk : x ≤ K := by omega
+      refine ⟨?_, ?_⟩
+      · refine Nat.lt_of_not_le fun hq => ?_
+        have g1 : d * P ≤ d * (q + 1) := Nat.mul_le_mul_left d hq
+        have g2 : (K + 1) * P ≤ d * P := Nat.mul_le_mul_right P h1
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm K P] at g2
+        omega
+      · have : P * x ≤ P * K := Nat.mul_le_mul_left P hxk
+        omega
+    · rintro ⟨-, h⟩
+      refine Nat.le_of_not_lt fun hlt => ?_
+      have hxk : K + 1 ≤ x := by omega
+      have : P * (K + 1) ≤ P * x := Nat.mul_le_mul_left P hxk
+      rw [Nat.mul_add, Nat.mul_one] at this
+      omega
+
+private theorem second_arith {P K d q r : Nat} (hP : 1 < P) (hKP : 2 * K ≤ P) (h1 : K < d) (h2 : d < 2 * K) (hr : r < d) (hr0 : 0 < r) (e : d * q + r = P * K) :
+    let m := 2 * q + (if d < 2 * r then 2 else 1)
+    (P * (2 * K) + d - 1) / d = m ∧ P < m ∧ m < 2 * P ∧ P * (2 * K) ≤ d * m ∧ (P - 1) * (d * m - P * (2 * K)) < P * (2 * K) := by
+  have hd : 0 < d := by omega
+  have e' : d * (2 * q) + 2 * r = P * (2 * K) := by rw [Nat.mul_left_comm, Nat.mul_left_comm P]; omega
+  have key : ∀ t x : Nat, 0 < t → d * t = 2 * r + x → x < d →
+      (P * (2 * K) + d - 1) / d = 2 * q + t ∧ P < 2 * q + t ∧ 2 * q + t < 2 * P ∧ P * (2 * K) ≤ d * (2 * q + t) ∧ (P - 1) * (d * (2 * q + t) - P * (2 * K)) < P * (2 * K) := by
+    intro t x ht hx hxd
+    have m : d * (2 * q + t) = P * (2 * K) + x := by rw [Nat.mul_add]; omega
+    refine ⟨?_, ?_, ?_, by omega, ?_⟩
+    · rw [show P * (2 * K) + d - 1 = d * (2 * q + t) + (d - 1 - x) by omega, Nat.mul_add_div hd, Nat.div_eq_of_lt (by omega)]; rfl
+    · refine Nat.lt_of_not_le fun h => ?_
+      have g1 := Nat.mul_le_mul_left d h
+      have g2 : (d + 1) * P ≤ 2 * K * P := Nat.mul_le_mul_right P h2
+      rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (2 * K) P] at g2
+      omega
+    · refine Nat.lt_of_not_le fun h => ?_
+      have g1 := Nat.mul_le_mul_left d h
+      have g2 : (K + 1) * (2 * P) ≤ d * (2 * P) := Nat.mul_le_mul_right (2 * P) h1
+      rw [Nat.add_mul, Nat.one_mul, show K * (2 * P) = P * (2 * K) by rw [Nat.mul_left_comm, Nat.mul_left_comm P, Nat.mul_comm K P]] at g2
+      omega
+    · rw [m, Nat.add_sub_cancel_left]
+      have a : P * (x + 1) ≤ P * (2 * K) := Nat.mul_le_mul_left P (by omega)
+      have b : (P - 1) * x + x = P * x := by rw [← Nat.succ_mul]; congr 1; omega
+      rw [Nat.mul_add, Nat.mul_one] at a
+      omega
+  dsimp only
+  split
+  · exact key 2 (2 * d - 2 * r) (by decide) (by omega) (by omega)
+  · exact key 1 (d - 2 * r) (by decide) (by omega) (by omega)
+
+@[csimp] theorem chooseUdiv64Magic_eq_fast : @chooseUdiv64Magic = @chooseUdiv64MagicFast := by
+  funext d
+  unfold chooseUdiv64Magic chooseUdiv64MagicFast
+  dsimp only
+  have hlt : d.toNat < 2 ^ 64 := d.toNat_lt
+  generalize d.toNat = n at hlt
+  split
+  · rfl
+  rename_i n0
+  split
+  · rfl
+  rename_i n1
+  simp only [beq_iff_eq] at n0 n1
+  generalize hk : Nat.log2 n = k
+  have h1 : 2 ^ k ≤ n := by rw [← hk]; exact Nat.log2_self_le n0
+  have h2 : n < 2 ^ (k + 1) := by rw [← hk]; exact Nat.lt_log2_self
+  have k64 : k < 64 := by
+    refine Nat.lt_of_not_le fun h => ?_
+    have := Nat.pow_le_pow_right (n := 2) (by decide) h
+    omega
+  have k1 : 1 ≤ k := by
+    refine Nat.pos_of_ne_zero fun h => ?_
+    subst h; omega
+  split
+  · rfl
+  rename_i np
+  by_cases c : (2 ^ (64 + k) % n == 0 || n == 2 ^ k) = true
+  · rw [ite_eq_left c]; rfl
+  rw [ite_eq_right c]
+  simp only [Bool.or_eq_true, beq_iff_eq, _root_.not_or] at c
+  obtain ⟨c0, hp⟩ := c
+  have dbl : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+  have half : 2 * 2 ^ k ≤ 2 ^ 64 := by rw [← dbl]; exact Nat.pow_le_pow_right (by decide) (by omega)
+  have e1 : 2 ^ (64 + k) = 2 ^ 64 * 2 ^ k := Nat.pow_add ..
+  have e2 : 2 ^ (64 + (k + 1)) = 2 ^ 64 * 2 ^ (k + 1) := Nat.pow_add ..
+  have hK : 0 < 2 ^ k := Nat.two_pow_pos k
+  rw [dbl] at h2
+  have dm := Nat.div_add_mod (2 ^ (64 + k)) n
+  have hr := Nat.mod_lt (2 ^ (64 + k)) (Nat.pos_of_ne_zero n0)
+  have r0 : 0 < 2 ^ (64 + k) % n := Nat.pos_of_ne_zero c0
+  generalize 2 ^ (64 + k) / n = q at dm ⊢
+  generalize 2 ^ (64 + k) % n = r at dm hr r0 ⊢
+  rw [e1] at dm
+  obtain ⟨m1, m2, m3⟩ := magic_arith (P := 2 ^ 64) (K := 2 ^ k) (by decide) half (by omega) h2 hr r0 dm
+  rw [e1, m1]
+  have c1 : checkUdiv64Magic n (q + 1) k = decide (n ≤ 2 ^ k + r) := by
+    unfold checkUdiv64Magic
+    rw [e1]
+    refine decide_eq_decide.mpr ⟨fun h => m2.mpr ⟨h.2.1, h.2.2.2.2⟩, fun h => ?_⟩
+    obtain ⟨g1, g2⟩ := m2.mp h
+    exact ⟨by omega, g1, k64, by omega, g2⟩
+  rw [c1]
+  simp only [decide_eq_true_eq]
+  split
+  · rfl
+  obtain ⟨g1, g2, g3⟩ := second_arith (P := 2 ^ 64) (K := 2 ^ k) (by decide) half (by omega) h2 hr r0 dm
+  rw [e2, dbl, g1]
+  have c2 : checkUdiv64MagicAdd n (2 * q + (if n < 2 * r then 2 else 1) - 2 ^ 64) (k + 1) = true := by
+    unfold checkUdiv64MagicAdd
+    rw [e2, dbl, Nat.add_sub_cancel' (Nat.le_of_lt g2)]
+    exact decide_eq_true ⟨by omega, by omega, by omega, by omega, g3.2.1, g3.2.2⟩
+  rw [ite_eq_left c2]
+
+#trjitt_verify_axioms chooseUdiv64Magic_eq_fast
+
 /-- Pure total compile-time magic synthesizer for 32-bit unsigned divisors. -/
 def chooseUdiv32Magic (d : UInt32) : Option Udiv32Magic :=
   let dn := d.toNat

@@ -316,6 +316,11 @@ def audit_c_ir(ir_root: pathlib.Path, errors: list[str]) -> int:
                              "X64Meter", "X64Emit", "X64Xmm", "X64XmmFast", "FrameSaves", "Reach", "Partition", "SlotWord", "FlatSlab",
                              "X64PlanDefs", "CAbiExports"}:
                 audit_optimizer(rel, fname, body, errors)
+            # Each register enters this encoder as a Fin 16. Narrow once,
+            # then use the same byte for the high bit, ModRM and SIB tests.
+            if rel.stem == "X64Packed" and fname.endswith(("_X64CodeBuf_mem64Bytes", "_X64CodeBuf_mem32Bytes")):
+                if "lean_nat_mod(" in body or "lean_nat_dec_le(" in body or body.count("lean_uint8_of_nat(") > 2:
+                    errors.append(f"C-IR {rel}:{fname}: repeated natural-number work in memory encoding")
             if any(tag in fname for tag in HOT_C_NO_CLOSURE_LOOPS) and not fname.endswith("_boxed"):
                 if "lean_alloc_closure(" in body:
                     errors.append(f"C-IR {rel}:{fname}: unexpected `lean_alloc_closure` inside hot inner loop")

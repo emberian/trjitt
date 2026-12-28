@@ -1966,7 +1966,7 @@ theorem lazyLoadHelper {P : HostLayout → GuestMem → Prop} [X64HostOracle.Rea
            fun q hq hqn => by rw [← hext2]; exact hi.last q hq (by rw [hcnt2]; exact hqn)⟩
         rw [hiL.unique hc, hext2]
         exact hnotb
-      obtain ⟨k, t', hk, out⟩ := exitLoadMiss l2 ⟨hp2, hcnt2, fun k _ => by rw [hext2]; exact ⟨rfl, rfl, rfl, Nat.le_refl _⟩⟩ pc hout2 invalid
+      obtain ⟨k, t', hk, out⟩ := exitLoadMiss l2 (.of_rows hp2 hcnt2 (fun k _ => by rw [hext2]; exact ⟨rfl, rfl, rfl, Nat.le_refl _⟩)) pc hout2 invalid
       exact ⟨_, t', run2.trans (stepN_oracle H g hk), out⟩
     | served kept pc len count mapped tables =>
       obtain ⟨L2, hp2, hm2, hpost, wide2⟩ := mapped

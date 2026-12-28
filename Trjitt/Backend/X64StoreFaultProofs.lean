@@ -1951,9 +1951,12 @@ theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.wider {HL K : HostLayout} {m : 
   cases h with
   | flat rid lo hi hwr hp => exact .flat rid lo hi hwr (by rw [w.flatPtr]; exact hp)
   | ext i hi lo hb hwr hp =>
-    obtain ⟨e1, e2, e3, e4⟩ := w.row i hi
-    exact .ext i (by rw [w.count]; exact hi) (by rw [e1]; exact lo) (by rw [e1]; omega) (by rw [e3]; exact hwr)
-      (by rw [e2, e1]; exact hp)
+    obtain ⟨j, hj, e1, e2, e3, e4⟩ := w.row i hi
+    refine .ext j hj (by omega) (by omega) (fun e => e4 (hwr e)) ?_
+    rw [hp, e3]
+    unfold Addr.add
+    rw [BitVec.add_assoc, ← BitVec.ofNat_add,
+      show (HL.ext i).vmAddr.toNat - (K.ext j).vmAddr.toNat + (va - (HL.ext i).vmAddr.toNat) = va - (K.ext j).vmAddr.toNat by omega]
 
 /-- A window lies in one region, and its pointer is where the region has these bytes. -/
 theorem _root_.Trjitt.Backend.X64OpSimMem.WinPtr.region {P : HostLayout → GuestMem → Prop} [ReadableTable P]

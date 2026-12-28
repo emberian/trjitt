@@ -768,7 +768,7 @@ theorem front_run {H : HostCallContract ver arch.profile (oracleEnv a) sys}
           cu := by rw [hReb.cpu]; exact A.cu
           rsp := by rw [hReb.cpu]; exact A.rsp }
       exact X64Arch.OReachSide.refl (syscallDone_rebased hwf hp1 hsvB hsp hsp hkeepB
-        (served_done hwf hroom himg hkeeps hBetB hHL' hgmB htrB hsp hp1 A'
+        (served_done hwf hroom himg hkeeps hBetB hHL' htrB hsp hp1 A'
           (hsys hash h5.1 (syscallVm st)) h5))
   · rw [ite_eq_right hon] at h4
     exact goBase h rfl hHL hgm hsv htr hT hX (h4.env z) (h4.wrote.mono fun _ => zone_sysW)

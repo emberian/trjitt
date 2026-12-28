@@ -2409,7 +2409,7 @@ theorem load_helper_host {P : HostLayout → GuestMem → Prop} [X64HostOracle.R
         subst hic
         rw [hext]
         exact hnotb
-      have hwid : L.Wider L' := ⟨hflat, hcnt, fun k _ => ⟨by rw [hext], by rw [hext], by rw [hext], by rw [hext]; exact Nat.le_refl _⟩⟩
+      have hwid : L.Wider L' := .of_rows hflat hcnt fun k _ => ⟨by rw [hext], by rw [hext], by rw [hext], by rw [hext]; exact Nat.le_refl _⟩
       refine ⟨hret.rax, ?_⟩
       exact ⟨L', 0, hret, hxmms, hwid, hflat, hservt.frame hpk5 hf5.check (fun _ => rfl) rfl, hm5,
         fun hT => hT.of_bytes henv hroom hm hm5 hflat hopen hbytes, ⟨hout, fun ok => (hec (live ok)).elim⟩⟩

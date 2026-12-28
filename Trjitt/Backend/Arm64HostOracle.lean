@@ -436,9 +436,9 @@ structure HostCallContract (ver : Version) (env : HostEnv) (sys : SyscallHandler
       (∃ L m vaddr width cu, LoadFaultEntry ver env L m vaddr width cu s tables)) ∨
      (∃ L vm hash, SyscallEntry ver env L vm hash s tables ∧ g = .of vm)) → ∃ t g', call s g t g'
 
-/-- On a successful load-fault callback (`ctx.exit_code = 0`), the table widens in place (`L.Wider L'`:
-    row count, `vmAddr`, `hostPtr`, and `flags` stay fixed while row lengths grow monotonically) and
-    the retried load hits in the returned layout `L'`. -/
+/-- On a successful load-fault callback (`ctx.exit_code = 0`), the table shows at least what it showed
+    (`L.Wider L'`: the same bytes at the same host addresses with at least the same rights, in rows that may be longer, joined or
+    renumbered) and the retried load hits in the returned layout `L'`. -/
 theorem HostCallContract.load_open {ver : Version} {env : HostEnv}
     {sys : SyscallHandler} {tables : HostLayout → GuestMem → Prop}
     (H : HostCallContract ver env sys tables)

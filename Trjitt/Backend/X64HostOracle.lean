@@ -163,23 +163,55 @@ structure HostLayout where
   ext     : Nat → ExtEntry
   home    : Nat → Owner
 
-/-- `K` has every row of `L` at the same place, with the same rights and at least as many of its bytes, and the flat regions where `L`
-    has them. A pointer into guest memory that is good under `L` is good under `K` (`WinPtr.wider`): native code may keep it over
-    a call that leaves the layout wider. -/
+/-- What `L` shows, `K` shows at the same host address and with at least the same rights: the flat regions are where they were, and
+    each row of `L` lies inside a row of `K`. The host may open more of a row, split off or join rows, and renumber them. A pointer
+    into guest memory that is good under `L` is good under `K` (`WinPtr.wider`): native code may keep it over a call that leaves the
+    layout wider. -/
 structure HostLayout.Wider (L K : HostLayout) : Prop where
   flatPtr : K.flatPtr = L.flatPtr
-  count   : K.count = L.count
-  row     : ∀ k, k < L.count → (K.ext k).vmAddr = (L.ext k).vmAddr ∧ (K.ext k).hostPtr = (L.ext k).hostPtr ∧
-              (K.ext k).flags = (L.ext k).flags ∧ (L.ext k).len.toNat ≤ (K.ext k).len.toNat
+  row     : ∀ k, k < L.count → ∃ j, j < K.count ∧ (K.ext j).vmAddr.toNat ≤ (L.ext k).vmAddr.toNat ∧
+              (L.ext k).vmAddr.toNat + (L.ext k).len.toNat ≤ (K.ext j).vmAddr.toNat + (K.ext j).len.toNat ∧
+              (L.ext k).hostPtr = Addr.add (K.ext j).hostPtr ((L.ext k).vmAddr.toNat - (K.ext j).vmAddr.toNat) ∧
+              ((L.ext k).flags &&& 3 = 1 → (K.ext j).flags &&& 3 = 1)
+
+/-- A layout whose rows keep their numbers and places, and get no shorter, is wider. -/
+theorem HostLayout.Wider.of_rows {L K : HostLayout} (flat : K.flatPtr = L.flatPtr) (count : K.count = L.count)
+    (row : ∀ k, k < L.count → (K.ext k).vmAddr = (L.ext k).vmAddr ∧ (K.ext k).hostPtr = (L.ext k).hostPtr ∧
+      (K.ext k).flags = (L.ext k).flags ∧ (L.ext k).len.toNat ≤ (K.ext k).len.toNat) : L.Wider K :=
+  ⟨flat, fun k hk => by
+    obtain ⟨a, b, c, d⟩ := row k hk
+    refine ⟨k, by rw [count]; exact hk, by rw [a]; exact Nat.le_refl _, by rw [a]; exact Nat.add_le_add_left d _, ?_, by rw [c]; exact id⟩
+    rw [a, b, Nat.sub_self]
+    exact (BitVec.add_zero _).symm⟩
 
 theorem HostLayout.Wider.refl (L : HostLayout) : L.Wider L :=
-  ⟨rfl, rfl, fun _ _ => ⟨rfl, rfl, rfl, Nat.le_refl _⟩⟩
+  .of_rows rfl rfl fun _ _ => ⟨rfl, rfl, rfl, Nat.le_refl _⟩
 
 theorem HostLayout.Wider.trans {L K M : HostLayout} (h : L.Wider K) (k : K.Wider M) : L.Wider M :=
-  ⟨k.flatPtr.trans h.flatPtr, k.count.trans h.count, fun i hi =>
-    have a := h.row i hi
-    have b := k.row i (by rw [h.count]; exact hi)
-    ⟨b.1.trans a.1, b.2.1.trans a.2.1, b.2.2.1.trans a.2.2.1, Nat.le_trans a.2.2.2 b.2.2.2⟩⟩
+  ⟨k.flatPtr.trans h.flatPtr, fun i hi => by
+    obtain ⟨j, hj, a1, a2, a3, a4⟩ := h.row i hi
+    obtain ⟨n, hn, b1, b2, b3, b4⟩ := k.row j hj
+    refine ⟨n, hn, Nat.le_trans b1 a1, Nat.le_trans a2 b2, ?_, fun e => b4 (a4 e)⟩
+    rw [a3, b3]
+    unfold Addr.add
+    rw [BitVec.add_assoc, ← BitVec.ofNat_add,
+      show (K.ext j).vmAddr.toNat - (M.ext n).vmAddr.toNat + ((L.ext i).vmAddr.toNat - (K.ext j).vmAddr.toNat) =
+        (L.ext i).vmAddr.toNat - (M.ext n).vmAddr.toNat by omega]⟩
+
+/-- **Rows may be joined.** Two rows that stand around a hidden span, and the one row a host shows once that span is open: the layout
+    is wider, although it has one row less. -/
+theorem HostLayout.Wider.of_join {L K : HostLayout} {n gap : Nat} (flat : K.flatPtr = L.flatPtr) (two : L.count = 2) (one : K.count = 1)
+    (first : (K.ext 0).vmAddr = (L.ext 0).vmAddr ∧ (K.ext 0).hostPtr = (L.ext 0).hostPtr)
+    (rights : ∀ k, k < 2 → (K.ext 0).flags &&& 3 = (L.ext k).flags &&& 3) (len : (L.ext 0).len.toNat = n)
+    (next : (L.ext 1).vmAddr.toNat = (L.ext 0).vmAddr.toNat + n + gap ∧ (L.ext 1).hostPtr = Addr.add (L.ext 0).hostPtr (n + gap))
+    (whole : (K.ext 0).len.toNat = n + gap + (L.ext 1).len.toNat) : L.Wider K :=
+  ⟨flat, fun k hk => by
+    refine ⟨0, by omega, ?_⟩
+    rw [rights k (by omega), first.1, first.2]
+    match k, hk with
+    | 0, _ => exact ⟨Nat.le_refl _, by omega, by rw [Nat.sub_self]; exact (BitVec.add_zero _).symm, id⟩
+    | 1, _ => exact ⟨by omega, by omega, by rw [next.2, next.1]; congr 1; omega, id⟩
+    | k + 2, h => omega⟩
 
 /-- The guest region of an owner. The table is none. -/
 def regionOf (m : GuestMem) : Owner → MemRegion
@@ -874,9 +906,9 @@ structure HostCallContract (ver : Version) (prof : Profile) (env : HostEnv)
      (∃ L vm hash, SyscallEntry ver prof.feat env L vm hash s tables ∧ g = .of vm)) →
     ∃ t g', call s g t g'
 
-/-- On a successful load-fault callback (`ctx.exit_code = 0`), the table widens in place (`L.Wider L'`:
-    row count, `vmAddr`, `hostPtr`, and `flags` stay fixed while row lengths grow monotonically) and
-    the retried load hits in the returned layout `L'`. -/
+/-- On a successful load-fault callback (`ctx.exit_code = 0`), the table shows at least what it showed
+    (`L.Wider L'`: the same bytes at the same host addresses with at least the same rights, in rows that may be longer, joined or
+    renumbered) and the retried load hits in the returned layout `L'`. -/
 theorem HostCallContract.load_open {ver : Version} {prof : Profile} {env : HostEnv}
     {sys : SyscallHandler} {tables : HostLayout → GuestMem → Prop}
     (H : HostCallContract ver prof env sys tables)
@@ -890,6 +922,8 @@ theorem HostCallContract.load_open {ver : Version} {prof : Profile} {env : HostE
   exact ⟨hg, live, L', hf, hm, (served live).1, (served live).2.1⟩
 
 #trjitt_verify_axioms HostCallContract.load_open
+#trjitt_verify_axioms HostLayout.Wider.trans
+#trjitt_verify_axioms HostLayout.Wider.of_join
 
 /-! ## 5. A host that returns from every call -/
 

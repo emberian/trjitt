@@ -116,7 +116,6 @@ def CallW (a : X64Abi) (q : Nat) (D : Addr) (n : Nat) (x : Addr) : Prop :=
 theorem served_done {c : SyscallCfg} {refund : Int} (hwf : AbiWf a) (hroom : StackRoom a cfg) (himg : img.size ≤ a.codeLen)
     (hkeeps : SyscallKeeps sys)
     (h : Between arch.profile a img ver cfg vmE bias ret thunk kS st (refund + 1) s0) (hHL : LayoutOf a HL)
-    (hgm : GuestMapped ver arch.profile.feat (oracleEnv a) HL st.vm.mem s0)
     (htr : TrampOk arch.profile.feat (oracleEnv a) s0.proc.mm.mem)
     (hsp : s0.cpu.gpr.get rsp = a.stackBase.add (q + 24)) (hP : q + 24 + 264 ≤ a.stackDepth) {k : Nat} (A : Arrived a hash st q k kR s0 sT)
     (hsys : ∀ vm', solanaBuiltinSyscallHandler c hash (syscallVm st) = .cont vm' → sys hash (syscallVm st) = .cont vm')

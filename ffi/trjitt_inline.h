@@ -41,6 +41,24 @@ TRJITT_INLINE_SLAB(32, uint32_t)
 TRJITT_INLINE_SLAB(64, uint64_t)
 #undef TRJITT_INLINE_SLAB
 
+/* The words of Trjitt/ByteBounds.lean: the caller has proved that they lie inside the array. */
+#define TRJITT_INLINE_BOUNDED(BITS, TYPE)                                                                                     \
+    static inline __attribute__((unused)) TYPE trjitt_inl_get_u##BITS(b_lean_obj_arg ba, size_t off) {                        \
+        assert(off <= lean_sarray_size(ba) && lean_sarray_size(ba) - off >= sizeof(TYPE));                                    \
+        TYPE v;                                                                                                               \
+        __builtin_memcpy(&v, lean_sarray_cptr(ba) + off, sizeof v);                                                           \
+        return v;                                                                                                             \
+    }                                                                                                                         \
+    static inline __attribute__((unused)) lean_obj_res trjitt_inl_set_u##BITS(lean_obj_arg ba, size_t off, TYPE v) {          \
+        assert(off <= lean_sarray_size(ba) && lean_sarray_size(ba) - off >= sizeof(TYPE));                                    \
+        lean_object *out = LEAN_LIKELY(lean_is_exclusive(ba)) ? ba : lean_sarray_ensure_exclusive(ba);                        \
+        __builtin_memcpy(lean_sarray_cptr(out) + off, &v, sizeof v);                                                          \
+        return out;                                                                                                           \
+    }
+TRJITT_INLINE_BOUNDED(32, uint32_t)
+TRJITT_INLINE_BOUNDED(64, uint64_t)
+#undef TRJITT_INLINE_BOUNDED
+
 static inline __attribute__((unused)) lean_obj_res trjitt_inl_byte_array_push(lean_obj_arg ba, uint8_t b) {
     size_t n = lean_sarray_size(ba);
     if (LEAN_LIKELY(lean_is_exclusive(ba) && n < lean_sarray_capacity(ba))) {
@@ -139,6 +157,10 @@ static __attribute__((unused, noinline)) lean_obj_res trjitt_inl_push_packed(lea
 #define trjitt_ba_write_u16_le trjitt_inl_write_u16
 #define trjitt_ba_write_u32_le trjitt_inl_write_u32
 #define trjitt_ba_write_u64_le trjitt_inl_write_u64
+#define trjitt_ba_get_u32_le   trjitt_inl_get_u32
+#define trjitt_ba_get_u64_le   trjitt_inl_get_u64
+#define trjitt_ba_set_u32_le   trjitt_inl_set_u32
+#define trjitt_ba_set_u64_le   trjitt_inl_set_u64
 #define trjitt_ba_push_pair    trjitt_inl_push_pair
 #define trjitt_ba_push_triple  trjitt_inl_push_triple
 #define trjitt_ba_push_u32_le  trjitt_inl_push_u32_le

@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64Packed
+import Trjitt.ByteBounds
 import Trjitt.FastByteSlab
 import Trjitt.NativeExec
 
@@ -254,6 +255,60 @@ theorem write64_eq (s : Slab) (big : Bool) (p off : Nat) (v : UInt64) :
   rw [store_eq]
   simp only [UInt64.toUInt8_and, show (255 : UInt64).toUInt8 = -1 by rfl, UInt8.and_neg_one]
   rfl
+
+/-! The words of `Trjitt.ByteBounds`: the offset is a machine word and nothing is tested, so the address is right only by the proof (`bounded_safe`). -/
+
+theorem bounded_safe (s : Slab) (off : USize) (width : Nat) (h : off.toNat + width ≤ s.bytes.size) :
+    s.base + off.toNat + width ≤ s.base + s.bytes.size ∧ s.base + off.toNat + width ≤ sizeMax := by
+  have := s.fits
+  have := s.extent
+  omega
+
+def get32 (s : Slab) (big : Bool) (off : USize) : UInt32 :=
+  match transfer big (loadBytes s.bytes off.toNat 4) with
+  | [a,b,c,d] => decode32 a b c d
+  | _ => 0
+
+def get64 (s : Slab) (big : Bool) (off : USize) : UInt64 :=
+  match transfer big (loadBytes s.bytes off.toNat 8) with
+  | [a,b,c,d,e,f,g,h] =>
+    (decode32 a b c d).toUInt64 ||| ((decode32 e f g h).toUInt64 <<< 32)
+  | _ => 0
+
+def set32 (s : Slab) (big : Bool) (off : USize) (v : UInt32) : Result s :=
+  modify s fun b => storeBytes b off.toNat (transfer big (bytes32 v))
+def set64 (s : Slab) (big : Bool) (off : USize) (v : UInt64) : Result s :=
+  modify s fun b => storeBytes b off.toNat (transfer big (bytes64 v))
+
+theorem get32_eq (s : Slab) (big : Bool) (off : USize) (h : off.toNat + 4 ≤ s.bytes.size) :
+    get32 s big off = baGetU32LE s.bytes off h := by
+  rw [baGetU32LE_eq, ← read32_eq s big 0]
+  unfold get32 read32
+  rw [load_eq, ite_eq_left h, transfer_eq]
+
+theorem get64_eq (s : Slab) (big : Bool) (off : USize) (h : off.toNat + 8 ≤ s.bytes.size) :
+    get64 s big off = baGetU64LE s.bytes off h := by
+  rw [baGetU64LE_eq, ← read64_eq s big 0]
+  unfold get64 read64
+  rw [load_eq, ite_eq_left h, transfer_eq]
+
+theorem set32_eq (s : Slab) (big : Bool) (off : USize) (v : UInt32) (h : off.toNat + 4 ≤ s.bytes.size) :
+    (set32 s big off v).bytes = baSetU32LE s.bytes off v h := by
+  rw [baSetU32LE_eq, ← write32_eq s big 0]
+  unfold set32 write32
+  rw [store_eq, ite_eq_left (show off.toNat + (bytes32 v).length ≤ s.bytes.size from h), modify_bytes, transfer_eq]
+
+theorem set64_eq (s : Slab) (big : Bool) (off : USize) (v : UInt64) (h : off.toNat + 8 ≤ s.bytes.size) :
+    (set64 s big off v).bytes = baSetU64LE s.bytes off v h := by
+  rw [baSetU64LE_eq, ← write64_eq s big 0]
+  unfold set64 write64
+  rw [store_eq, ite_eq_left (show off.toNat + (bytes64 v).length ≤ s.bytes.size from h), modify_bytes, transfer_eq]
+
+/-- A write changes the array in place exactly when nobody else holds it. -/
+theorem set_path (s : Slab) (big : Bool) (off : USize) (v : UInt32) (w : UInt64) :
+    (set32 s big off v).path = (if s.rc = 1 then Path.inPlace else Path.copy) ∧
+      (set64 s big off w).path = (if s.rc = 1 then Path.inPlace else Path.copy) :=
+  ⟨modify_path .., modify_path ..⟩
 
 /-- Bulk append writes into the reserved suffix. The fallback calls
     `lean_byte_array_push` in sequence, allowing the runtime to grow. -/
@@ -523,6 +578,12 @@ theorem nativeZero_eq : zeroPayload NativeExec.RawExecBuf.byteSize =
 #trjitt_verify_axioms write16_eq
 #trjitt_verify_axioms write32_eq
 #trjitt_verify_axioms write64_eq
+#trjitt_verify_axioms bounded_safe
+#trjitt_verify_axioms get32_eq
+#trjitt_verify_axioms get64_eq
+#trjitt_verify_axioms set32_eq
+#trjitt_verify_axioms set64_eq
+#trjitt_verify_axioms set_path
 #trjitt_verify_axioms append_safe
 #trjitt_verify_axioms pushPair_eq
 #trjitt_verify_axioms pushTriple_eq

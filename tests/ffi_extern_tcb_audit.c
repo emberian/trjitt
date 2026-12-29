@@ -117,6 +117,9 @@ static void check_access(void) {
         CHECK(trjitt_ba_read_u16_le(b, off) == l_Body_get16(b, off));
         CHECK(trjitt_ba_read_u32_le(b, off) == l_Body_get32(b, off));
         CHECK(trjitt_ba_read_u64_le(b, off) == l_Body_get64(b, off));
+        operation = "get";
+        if (oi + 4 <= size) { CHECK(trjitt_ba_get_u32_le(b, oi) == l_Body_get32(b, off)); ++comparisons; }
+        if (oi + 8 <= size) { CHECK(trjitt_ba_get_u64_le(b, oi) == l_Body_get64(b, off)); ++comparisons; }
         CHECK(lean_internal_get_rc(b) == 1 + shared);
         if (shared) lean_dec_ref(b);
         lean_dec_ref(b);
@@ -133,6 +136,17 @@ static void check_access(void) {
             WRITE(16);
             WRITE(32);
             WRITE(64);
+#define SET(bits) do { \
+    operation = "set" #bits; \
+    if (oi + (bits)/8 > size) break; \
+    Obj *dst = input(); \
+    Obj *ref = l_Body_set##bits(sample(size, 0), off, (uint##bits##_t)v); \
+    Obj *out = trjitt_ba_set_u##bits##_le(dst, oi, (uint##bits##_t)v); \
+    compare(dst, out, ref, 1); \
+} while (0)
+            SET(32);
+            SET(64);
+#undef SET
 #undef WRITE
         }
         for (li = 0; li < COUNT(args); ++li) {

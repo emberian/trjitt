@@ -3,6 +3,7 @@
 #include "../include/trjitt_wx_internal.h"
 #include "fast_mem.h"
 
+#include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2308,6 +2309,39 @@ LEAN_EXPORT lean_obj_res trjitt_ba_write_u64_le(lean_obj_arg ba, b_lean_obj_arg 
     size_t off = lean_unbox(off_obj);
     size_t sz  = lean_sarray_size(ba);
     if (LEAN_UNLIKELY(off > sz || sz - off < 8U)) return ba;
+    lean_object *out = lean_sarray_ensure_exclusive(ba);
+    if (trjitt_slab_big_endian()) v = __builtin_bswap64(v);
+    memcpy(lean_sarray_cptr(out) + off, &v, 8U);
+    return out;
+}
+
+/* Trjitt/ByteBounds.lean: the caller has proved that the word lies inside the array. */
+LEAN_EXPORT uint32_t trjitt_ba_get_u32_le(b_lean_obj_arg ba, size_t off) {
+    assert(off <= lean_sarray_size(ba) && lean_sarray_size(ba) - off >= 4U);
+    uint32_t v = 0;
+    memcpy(&v, lean_sarray_cptr(ba) + off, 4U);
+    if (trjitt_slab_big_endian()) v = __builtin_bswap32(v);
+    return v;
+}
+
+LEAN_EXPORT lean_obj_res trjitt_ba_set_u32_le(lean_obj_arg ba, size_t off, uint32_t v) {
+    assert(off <= lean_sarray_size(ba) && lean_sarray_size(ba) - off >= 4U);
+    lean_object *out = lean_sarray_ensure_exclusive(ba);
+    if (trjitt_slab_big_endian()) v = __builtin_bswap32(v);
+    memcpy(lean_sarray_cptr(out) + off, &v, 4U);
+    return out;
+}
+
+LEAN_EXPORT uint64_t trjitt_ba_get_u64_le(b_lean_obj_arg ba, size_t off) {
+    assert(off <= lean_sarray_size(ba) && lean_sarray_size(ba) - off >= 8U);
+    uint64_t v = 0;
+    memcpy(&v, lean_sarray_cptr(ba) + off, 8U);
+    if (trjitt_slab_big_endian()) v = __builtin_bswap64(v);
+    return v;
+}
+
+LEAN_EXPORT lean_obj_res trjitt_ba_set_u64_le(lean_obj_arg ba, size_t off, uint64_t v) {
+    assert(off <= lean_sarray_size(ba) && lean_sarray_size(ba) - off >= 8U);
     lean_object *out = lean_sarray_ensure_exclusive(ba);
     if (trjitt_slab_big_endian()) v = __builtin_bswap64(v);
     memcpy(lean_sarray_cptr(out) + off, &v, 8U);

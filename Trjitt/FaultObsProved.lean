@@ -77,7 +77,7 @@ theorem registries_export_x64_size
     (h : (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer 2 textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs order).1 = 0) :
     let b := (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer 2 textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs order).2
     b.size ≠ 0 ∧ 3 * b.size < 2 ^ 31 := by
-  unfold compileCodeWithRegistriesCAbiPresetWorkers at h ⊢
+  rw [compileCodeWithRegistriesCAbiPresetWorkers_def] at h ⊢
   cases hv : Version.ofFlags sbpfVer with
   | none => rw [hv] at h; exact absurd (show (-2 : Int64).toUInt64 = 0 from h) (by decide)
   | some ver => rw [hv] at h; exact config_x64_size h

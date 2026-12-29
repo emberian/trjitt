@@ -331,6 +331,19 @@ def verifyAndCompilePackedWithWorkers (workers : Nat) (order : Array UInt32) (pr
     (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray :=
   imageFor (if code.size < 2048 * 8 then 1 else workers) arch order preset ver cfg code entryPc
 
+/-- The same for a text whose calls the host's two tables name. -/
+def verifyAndCompileCalls (workers : Nat) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (syscallKeys funcKeysAndPcs code : ByteArray)
+    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray :=
+  imageForCalls (if code.size < 2048 * 8 then 1 else workers) arch order preset ver cfg (some (syscallKeys, funcKeysAndPcs)) code entryPc
+
+/-- It is the compile of the text with its calls resolved. -/
+theorem verifyAndCompileCalls_eq (workers : Nat) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (syscallKeys funcKeysAndPcs code : ByteArray)
+    (entryPc : Nat) (arch : UInt32) :
+    verifyAndCompileCalls workers order preset ver cfg syscallKeys funcKeysAndPcs code entryPc arch =
+      verifyAndCompilePackedWithWorkers workers order preset ver cfg (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) entryPc arch := by
+  unfold verifyAndCompileCalls verifyAndCompilePackedWithWorkers
+  rw [imageForCalls_eq, imageFor_eq]; rfl
+
 theorem verifyAndCompilePackedWithPreset_eq (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
     verifyAndCompilePackedWithPreset preset ver cfg code entryPc arch = imageOf (compileFor arch #[]) preset ver cfg code entryPc := rfl
 
@@ -377,9 +390,26 @@ def compileCodeWithRegistriesCAbiPresetWorkers (workers : UInt32) (preset : OptP
   match Version.ofFlags sbpfVer with
   | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
   | some ver =>
-    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-    compileCodeWithConfigCAbiPresetWorkers workers preset resolved startPc sbpfVer arch
-      textVaddr maxCallDepth stackFrameSize enableStackFrameGaps order
+    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
+    match verifyAndCompileCalls workers.toNat (orderOf order) preset ver cfg syscallKeys funcKeysAndPcs code startPc.toNat arch with
+    | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
+    | .ok bytes =>
+      if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
+      else (0, bytes)
+
+/-- The export resolves the calls and compiles as the export for a resolved text does. -/
+theorem compileCodeWithRegistriesCAbiPresetWorkers_def (workers : UInt32) (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
+    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) (syscallKeys funcKeysAndPcs order : ByteArray) :
+    compileCodeWithRegistriesCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs order =
+      match Version.ofFlags sbpfVer with
+      | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
+      | some ver =>
+        let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
+        compileCodeWithConfigCAbiPresetWorkers workers preset resolved startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps order := by
+  unfold compileCodeWithRegistriesCAbiPresetWorkers compileCodeWithConfigCAbiPresetWorkers
+  cases hv : Version.ofFlags sbpfVer with
+  | none => rfl
+  | some ver => dsimp only; rw [verifyAndCompileCalls_eq]
 
 /-- What `Lazy` and `Compact` start from: the text `text`, whose calls are resolved, verified under the host's configuration. -/
 def prepareLazyText (ver : Version) (text : ByteArray) (startPc textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
@@ -433,7 +463,8 @@ theorem compileCodeWithRegistriesCAbiPresetWorkers_eq (workers : UInt32) (preset
     compileCodeWithRegistriesCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs
         ByteArray.empty =
       compileCodeWithRegistriesCAbiPreset preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs := by
-  unfold compileCodeWithRegistriesCAbiPresetWorkers compileCodeWithRegistriesCAbiPreset
+  rw [compileCodeWithRegistriesCAbiPresetWorkers_def]
+  unfold compileCodeWithRegistriesCAbiPreset
   simp only [compileCodeWithConfigCAbiPresetWorkers_eq]
 
 /-- **What a status of 0 means, with any layout hint**: the text verifies, and the bytes are the image `compileFor` makes with that hint of the
@@ -1191,18 +1222,13 @@ private def resumableX64 (ir : PackedIrProg) (made : X64Stream.Input × X64Laid.
     out := pushU32LE out (Int32.ofInt meter[idx[pc]!]!.phi).toUInt32
   return out
 
-/-- The resume directory uses the same stream as ordinary x86-64 code.
-    Preserve the requested order, but let the stream cut its own blocks. -/
-private def resumeStream (ir : PackedIrProg) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
-  let inp := X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }
-  (inp, X64Emit.layoutWithMeter 1 ir inp)
+/-- The resume directory uses the same stream as ordinary x86-64 code. `flags` are those of `ir`; the stream cuts its own blocks. -/
+private def resumeStream (ir : PackedIrProg) (flags : CfgSummary) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
+  X64Laid.laid ir { flags with rpoOrder := order }
 
-private def resumeStreamFast (ir : PackedIrProg) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
-  X64Laid.laid ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order }
-
-@[csimp] private theorem resumeStream_eq : resumeStream = resumeStreamFast := by
-  funext ir order
-  unfold resumeStream resumeStreamFast
+private theorem resumeStream_eq (ir : PackedIrProg) (order : Array UInt32) : resumeStream ir (FastFrontend.buildCallFlagsCfg ir) order =
+    (let inp := X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }; (inp, X64Emit.layoutWithMeter 1 ir inp)) := by
+  unfold resumeStream
   rw [X64Laid.laid_eq, X64Stream.build_flags]
 
 #trjitt_verify_axioms resumeStream_eq
@@ -1216,15 +1242,48 @@ def compileResumable (workers : UInt32) (preset : OptPreset)
   | none => (((-2 : Int64)).toUInt64, .empty)
   | some ver =>
     let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-    match FastFrontend.verifyAndLiftPacked ver cfg resolved startPc.toNat with
+    let lifted := match preset with
+      | .quick => QuickFront.front ver cfg (some (syscallKeys, funcKeysAndPcs)) code startPc.toNat
+      | .full => do
+        let ir := OptPreset.full.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat)
+        return (ir, FastFrontend.buildCallFlagsCfg ir)
+    match lifted with
     | .error e => ((verifyErrorToCode e).toUInt64, .empty)
-    | .ok ir =>
-      let ir := preset.pass.run ir
-      let bytes := if arch == 2 then
-          resumableX64 ir (resumeStream ir (orderOf order))
-        else .empty
+    | .ok (ir, flags) =>
+      let bytes := if arch == 2 then resumableX64 ir (resumeStream ir flags (orderOf order)) else .empty
       if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes)
+
+/-- What it compiles is the verified text with its calls resolved, behind the passes of the preset. -/
+theorem compileResumable_eq (workers : UInt32) (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32) (textVaddr : UInt64)
+    (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) (syscallKeys funcKeysAndPcs order : ByteArray) :
+    compileResumable workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs order =
+      match Version.ofFlags sbpfVer with
+      | none => (((-2 : Int64)).toUInt64, .empty)
+      | some ver =>
+        match FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
+            (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat with
+        | .error e => ((verifyErrorToCode e).toUInt64, .empty)
+        | .ok p =>
+          let ir := preset.pass.run p
+          let bytes := if arch == 2 then resumableX64 ir (resumeStream ir (FastFrontend.buildCallFlagsCfg ir) (orderOf order)) else .empty
+          if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes) := by
+  unfold compileResumable
+  cases Version.ofFlags sbpfVer with
+  | none => rfl
+  | some ver =>
+    dsimp only
+    cases preset with
+    | quick =>
+      dsimp only
+      rw [QuickFront.front_eq, show QuickFront.callsOf ver (some (syscallKeys, funcKeysAndPcs)) code = Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code from rfl]
+      cases FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
+        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat <;> rfl
+    | full =>
+      dsimp only
+      cases FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
+        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat <;> rfl
+
+#trjitt_verify_axioms compileResumable_eq
 
 @[inline] private def srcLocTag : Trjitt.Ir.SlotSpecFast.SrcLoc → UInt32
   | .input   => 0xFFFF_FFFF

@@ -285,7 +285,7 @@ theorem registries_export (hdepth : 0 < maxCallDepth.toNat) (hdepth' : maxCallDe
       (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize 0 syscallKeys funcKeysAndPcs order).2 =
         (compileFor arch (orderOf order) (T.ir o) (planFor (T.ir o))).code ∧
       (compileFor arch (orderOf order) (T.ir o) (planFor (T.ir o))).code.size ≠ 0 := by
-  unfold compileCodeWithRegistriesCAbiPresetWorkers at hOk ⊢
+  rw [compileCodeWithRegistriesCAbiPresetWorkers_def] at hOk ⊢
   cases hv : Version.ofFlags sbpfVer with
   | none => rw [hv] at hOk; exact absurd (show (-2 : Int64).toUInt64 = 0 from hOk) (by decide)
   | some ver =>

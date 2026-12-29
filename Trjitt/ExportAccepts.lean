@@ -63,7 +63,7 @@ theorem registries_answers :
         verifyProgramWithConfig ver (LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat
           (mkAgaveConfig textVaddr maxCallDepth stackFrameSize gaps) = .ok prog ∧
         rejectImage arch (imageOfText arch o order prog (LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)) = false := by
-  unfold compileCodeWithRegistriesCAbiPresetWorkers
+  rw [compileCodeWithRegistriesCAbiPresetWorkers_def]
   cases hv : Version.ofFlags sbpfVer with
   | none => exact ⟨fun h => absurd (show (-2 : Int64).toUInt64 = 0 from h) (by decide), fun ⟨_, _, h, _⟩ => nomatch h⟩
   | some ver =>

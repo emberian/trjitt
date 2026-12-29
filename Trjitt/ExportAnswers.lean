@@ -28,7 +28,7 @@ variable {workers : UInt32} {o : OptPreset} {code : ByteArray} {startPc : UInt64
 theorem registries_refused
     (h : (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs order).1 ≠ 0) :
     (compileCodeWithRegistriesCAbiPresetWorkers workers o code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs order).2 = .empty := by
-  unfold compileCodeWithRegistriesCAbiPresetWorkers at h ⊢
+  rw [compileCodeWithRegistriesCAbiPresetWorkers_def] at h ⊢
   split at h
   · rfl
   dsimp only at h ⊢

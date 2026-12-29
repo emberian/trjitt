@@ -1,4 +1,5 @@
 import Trjitt.Ir.FrontWalk
+import Trjitt.Ir.QuickFrontProof
 import Trjitt.Backend.X64Cover
 import Trjitt.Backend.X64Laid
 import Trjitt.Backend.Arm64CoverFast
@@ -90,27 +91,53 @@ theorem x64Bytes_flags (ir : PackedIrProg) (order : Array UInt32) :
   unfold x64Bytes
   rw [X64Laid.code_eq, X64Laid.code_eq, X64Stream.build_flags]
 
-/-- `imageOf`, with the plan made by `workers` threads. -/
-def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
-    Except VerifyError ByteArray := do
-  let ir := preset.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg code entryPc)
-  if arch == 2 then return x64Bytes ir { FastFrontend.buildCallFlagsCfg ir with rpoOrder := order }
-  if arch == 1 then
+/-- The image of a program behind the optimizer, with the plan made by `workers` threads. `flags` are those of `ir`. -/
+@[inline] def imageBytes (workers : Nat) (arch : UInt32) (order : Array UInt32) (ir : PackedIrProg) (flags : CfgSummary) : ByteArray :=
+  if arch == 2 then x64Bytes ir { flags with rpoOrder := order }
+  else if arch == 1 then
     let bounds := { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }
     let plan := if workers ≤ 1 then buildMachPlan ir bounds else buildMachPlanWithWorkers workers ir bounds
-    return Arm64TargetCompile.targetBytes ir plan
-  return ByteArray.empty
+    Arm64TargetCompile.targetBytes ir plan
+  else ByteArray.empty
 
-/-- **What a host gets is the image the target theorems speak of**, for every number of threads. -/
-theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
-    imageFor workers arch order preset ver cfg code entryPc = imageOf (compileFor arch order) preset ver cfg code entryPc := by
-  unfold imageFor imageOf
+/-- `imageOf` for a text whose calls the host's two tables name (`none`: they are resolved). Quick goes from the text to the lowered slots in two walks
+(`QuickFront.front`), Full by the verifier, the lift and its passes. -/
+def imageForCalls (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (calls : Option (ByteArray × ByteArray))
+    (code : ByteArray) (entryPc : Nat) : Except VerifyError ByteArray :=
+  match preset with
+  | .quick => do
+    let (ir, flags) ← QuickFront.front ver cfg calls code entryPc
+    return imageBytes workers arch order ir flags
+  | .full => do
+    let ir := OptPreset.full.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg (QuickFront.callsOf ver calls code) entryPc)
+    return imageBytes workers arch order ir (FastFrontend.buildCallFlagsCfg ir)
+
+/-- `imageOf`, with the plan made by `workers` threads. -/
+def imageFor (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
+    Except VerifyError ByteArray := imageForCalls workers arch order preset ver cfg none code entryPc
+
+theorem imageForCalls_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (calls : Option (ByteArray × ByteArray))
+    (code : ByteArray) (entryPc : Nat) :
+    imageForCalls workers arch order preset ver cfg calls code entryPc = imageOf (compileFor arch order) preset ver cfg (QuickFront.callsOf ver calls code) entryPc := by
+  have pass : imageForCalls workers arch order preset ver cfg calls code entryPc = (do
+      let ir := preset.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg (QuickFront.callsOf ver calls code) entryPc)
+      return imageBytes workers arch order ir (FastFrontend.buildCallFlagsCfg ir)) := by
+    unfold imageForCalls
+    cases preset with
+    | full => rfl
+    | quick =>
+      dsimp only
+      rw [QuickFront.front_eq]
+      cases FastFrontend.verifyAndLiftPacked ver cfg (QuickFront.callsOf ver calls code) entryPc <;> rfl
+  rw [pass]
+  unfold imageBytes imageOf
+  generalize QuickFront.callsOf ver calls code = code
   simp only [buildMachPlanWithWorkers_eq, ite_self, x64Bytes_flags]
   simp only [x64Bytes_eq]
   cases FastFrontend.verifyAndLiftPacked ver cfg code entryPc with
   | error e => rfl
   | ok p =>
-    show (if arch == 2 then _ else if arch == 1 then _ else _) = _
+    show Except.ok (if arch == 2 then _ else if arch == 1 then _ else _) = _
     split
     · rename_i h
       obtain rfl : arch = 2 := by simpa using h
@@ -123,11 +150,16 @@ theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (pres
       show _ = Except.ok (compileFor arch order _ _).code
       unfold compileFor
       rw [ite_eq_right h1, ite_eq_right h2]
-      rfl
+
+/-- **What a host gets is the image the target theorems speak of**, for every number of threads. -/
+theorem imageFor_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) :
+    imageFor workers arch order preset ver cfg code entryPc = imageOf (compileFor arch order) preset ver cfg code entryPc :=
+  imageForCalls_eq workers arch order preset ver cfg none code entryPc
 
 #trjitt_verify_axioms codeFor_eq_fast
 #trjitt_verify_axioms X64Stream.build_flags
 #trjitt_verify_axioms x64Bytes_eq
+#trjitt_verify_axioms imageForCalls_eq
 #trjitt_verify_axioms imageFor_eq
 
 end Trjitt.Backend

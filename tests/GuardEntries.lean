@@ -7,7 +7,7 @@ open Trjitt.Sbpf Trjitt.Ir Trjitt.Backend Trjitt.Tactics.FrameSpec
 private def compileText (text : ByteArray) : IO (PackedIrProg × MachPlan) := do
   let .ok p := FastFrontend.verifyAndLiftPacked .v3 {} text
     | throw <| IO.userError "verification failed"
-  let q := FusedPipeline.optimizePackedFusedFull.run p
+  let q := Trjitt.Ir.FlatOptimizer.full.run p
   return (q, buildMachPlan q (FastFrontend.buildBlockBoundsCfg q))
 
 /-- Conditional entry followed by callx and an exit. The test body starts
@@ -127,7 +127,7 @@ private def counts (file : String) : IO Unit := do
   let .ok l := parseElf (← IO.FS.readBinFile file) | throw <| IO.userError file
   let .ok p := FastFrontend.verifyAndLiftPacked l.version { textVaddr := l.textVaddr } l.text l.entryPc
     | throw <| IO.userError file
-  let q := FusedPipeline.optimizePackedFusedFull.run p
+  let q := Trjitt.Ir.FlatOptimizer.full.run p
   let pl := buildMachPlan q (FastFrontend.buildBlockBoundsCfg q)
   let edges := WindowEdges.plan q pl.blocks
   let mut sites := 0

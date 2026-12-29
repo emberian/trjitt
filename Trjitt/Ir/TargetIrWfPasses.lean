@@ -2,7 +2,7 @@ import Trjitt.Ir.MacroTails
 import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWf
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.FusedPipeline
 import Trjitt.Ir.MacroTails
 import Trjitt.VerifierPasses
 
@@ -380,21 +380,6 @@ theorem optimizePackedFusedFull_targetIrWf (p : PackedIrProg) (h : TargetIrWf p)
     (by rw [optimizePackedFusedFull.entryPc_eq]; exact optimizePackedFusedFull_empty p h.toPackedIrWf h.entryLt)
     (optimizePackedFusedFull_heads p h.toPackedIrWf h.numSlots_lt)
 
-/-- **What a host can choose is `TargetIrWf`**, for a program with nothing fused. -/
-theorem optPreset_targetIrWf (o : OptPreset) (p : PackedIrProg) (h : TargetIrWf p) (hn : Fresh p) : TargetIrWf (o.pass.run p) := by
-  cases o with
-  | full => exact optimizePackedFusedFull_targetIrWf p h hn
-  | quick => exact optimizePackedQuick_targetIrWf _ (splitBlocks_targetIrWf p h) fun q hq => hn q hq
-
-/-- Either pipeline keeps the header. -/
-theorem OptPreset.header (o : OptPreset) (p : PackedIrProg) : SameHeader (o.pass.run p) p ∧ (o.pass.run p).entryPc = p.entryPc := by
-  refine ⟨?_, o.pass.entryPc_eq p⟩
-  cases o with
-  | full => exact optimizePackedFusedFull_header p
-  | quick =>
-    have hh := SameHeader.of_hdr (optimizePackedQuick_hdr (DirectEntries.splitBlocks.run p))
-    exact ⟨hh.1, hh.2.1, hh.2.2.1, hh.2.2.2⟩
-
 /-! ## 4. Lifted verified programs -/
 
 /-- **A verified program of at most 64 MiB lifts to `TargetIrWf` (`verifyProgramWithConfig`).** -/
@@ -455,7 +440,6 @@ theorem verifyProgram_targetIrWf (ver : Version) (text : ByteArray) (entryPc : N
 
 #trjitt_verify_axioms optimizePackedQuick_calls
 #trjitt_verify_axioms optimizePackedFusedFull_calls
-#trjitt_verify_axioms optPreset_targetIrWf
 #trjitt_verify_axioms verifyProgramWithConfig_targetIrWf
 #trjitt_verify_axioms verifyProgram_targetIrWf
 

@@ -385,7 +385,7 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   | none => pure ()
   progress s!"[slot-spec] {tag}: semantic parity done"
   -- Native code.
-  let fullPass := FusedPipeline.optimizePackedFusedFull
+  let fullPass := Trjitt.Ir.FlatOptimizer.full
   match hostCompiler arch with
   | none => out := out.push s!"{tag}: no native backend on this host"
   | some (bName, compile) =>

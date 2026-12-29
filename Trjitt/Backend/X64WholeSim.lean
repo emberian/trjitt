@@ -181,7 +181,7 @@ theorem sbpf_compileX64_e2e_sound
 theorem cabi_image_operandWf (ver : Version) (cfg : AgaveConfig) (text : ByteArray) (entryPc : Nat)
     (prog : VerifiedProgram) (hver : verifyProgramWithConfig ver text entryPc cfg = .ok prog) :
     OperandWf (cabiOptPass.run (liftVerifiedProgramWithRaw prog text)) :=
-  verifyProgramWithConfig_optimized_operandWf ver text entryPc cfg prog hver
+  FlatOptimizer.full_operandWf _ (verifyProgramWithConfig_liftWithRaw_operandWf ver text entryPc cfg prog hver)
 
 #trjitt_verify_axioms cabi_image_operandWf
 #trjitt_verify_axioms Observed.of_haltRel

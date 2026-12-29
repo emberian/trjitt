@@ -117,7 +117,7 @@ def hotOk (s : EmitState) : Bool :=
     (decide (s.coldDeopts.toList.length ≤ 2 ^ 10) && decide (taskSpan s.coldDeopts.toList ≤ 2 ^ 14)))))))
 
 theorem wf : TargetIrWf ir :=
-  optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified
+  Trjitt.Ir.OptPreset.full_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v0) _ verified
     (by decide +kernel)) (fresh_lifted _ _)
 
 /-- A fresh stub. -/

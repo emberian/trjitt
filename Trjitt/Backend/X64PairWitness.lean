@@ -45,7 +45,7 @@ theorem verified : verifyProgramWithConfig .v0 text 0 (.forVersion .v0) = .ok pr
     | error e => cases h
   exact key _ accepted
 
-def ir : PackedIrProg := FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)
+def ir : PackedIrProg := Trjitt.Ir.FlatOptimizer.full.run (liftVerifiedProgramWithRaw prog text)
 def plan : MachPlan := buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir)
 
 /-- The two stores are one macro. -/
@@ -132,7 +132,7 @@ def text2 : ByteArray := ByteArray.mk #[
 theorem accepted2 : (verifyProgramWithConfig .v0 text2 0 (.forVersion .v0)).toOption.isSome = true := by decide +kernel
 
 def ir2 : PackedIrProg :=
-  FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw ((verifyProgramWithConfig .v0 text2 0 (.forVersion .v0)).toOption.get accepted2) text2)
+  Trjitt.Ir.FlatOptimizer.full.run (liftVerifiedProgramWithRaw ((verifyProgramWithConfig .v0 text2 0 (.forVersion .v0)).toOption.get accepted2) text2)
 
 /-- Neither the slice `[0, 4)` nor its block has words, so the emitter writes both out. -/
 theorem unguarded : ir2.getSlot 0 = .macroOp .winStorePair64 2 2 2 0 2 3 0 0 0 ∧ runTakes ir2 0 4 0 = false ∧ runTakes ir2 0 4 4 = false := by decide +kernel

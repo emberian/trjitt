@@ -70,6 +70,24 @@ theorem verifyProgramWithConfig_entryPc_eq (ver : Version) (text : ByteArray) (e
     | ok leaders =>
       rw [hmk] at h; injection h with hp; subst hp; rfl
 
+/-- `Full` on a program that the frontend returned: nobody need ask whether its slots are the text's. -/
+theorem _root_.Trjitt.Ir.FlatOptimizer.run_lifted {ver : Version} {cfg : AgaveConfig} {code : ByteArray} {e : Nat} {p : PackedIrProg}
+    (h : FastFrontend.verifyAndLiftPacked ver cfg code e = .ok p) : FlatOptimizer.run p = OptPreset.full.pass.run p := by
+  unfold FastFrontend.verifyAndLiftPacked at h
+  cases hp : verifyProgramWithConfig ver code e cfg with
+  | error _ => rw [hp] at h; cases h
+  | ok prog => rw [hp] at h; injection h with h; rw [← h]; exact (FlatOptimizer.full_lifted hp).symm
+
+/-- The same for whatever is made of the optimized program: nothing has to look at the two optimizers to see it. -/
+theorem _root_.Trjitt.Ir.FlatOptimizer.bind_run {α : Type} (f : PackedIrProg → α) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (e : Nat) :
+    (FastFrontend.verifyAndLiftPacked ver cfg code e >>= fun p => pure (f (FlatOptimizer.run p)) : Except VerifyError α) =
+      FastFrontend.verifyAndLiftPacked ver cfg code e >>= fun p => pure (f (OptPreset.full.pass.run p)) := by
+  cases h : FastFrontend.verifyAndLiftPacked ver cfg code e with
+  | error _ => rfl
+  | ok p => exact congrArg (fun q => Except.ok (f q)) (FlatOptimizer.run_lifted h)
+
+#trjitt_verify_axioms Trjitt.Ir.FlatOptimizer.run_lifted
+#trjitt_verify_axioms Trjitt.Ir.FlatOptimizer.bind_run
 #trjitt_verify_axioms imageOf_of_verified
 #trjitt_verify_axioms verifyProgramWithConfig_numSlots_eq
 #trjitt_verify_axioms verifyProgramWithConfig_entryPc_eq

@@ -101,7 +101,7 @@ theorem x64Bytes_flags (ir : PackedIrProg) (order : Array UInt32) :
   else ByteArray.empty
 
 /-- `imageOf` for a text whose calls the host's two tables name (`none`: they are resolved). Quick goes from the text to the lowered slots in two walks
-(`QuickFront.front`), Full by the verifier, the lift and its passes. -/
+(`QuickFront.front`), Full by the verifier, the lift and its optimizer. -/
 def imageForCalls (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (calls : Option (ByteArray × ByteArray))
     (code : ByteArray) (entryPc : Nat) : Except VerifyError ByteArray :=
   match preset with
@@ -109,7 +109,7 @@ def imageForCalls (workers : Nat) (arch : UInt32) (order : Array UInt32) (preset
     let (ir, flags) ← QuickFront.front ver cfg calls code entryPc
     return imageBytes workers arch order ir flags
   | .full => do
-    let ir := OptPreset.full.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg (QuickFront.callsOf ver calls code) entryPc)
+    let ir := FlatOptimizer.run (← FastFrontend.verifyAndLiftPacked ver cfg (QuickFront.callsOf ver calls code) entryPc)
     return imageBytes workers arch order ir (FastFrontend.buildCallFlagsCfg ir)
 
 /-- `imageOf`, with the plan made by `workers` threads. -/
@@ -124,7 +124,7 @@ theorem imageForCalls_eq (workers : Nat) (arch : UInt32) (order : Array UInt32) 
       return imageBytes workers arch order ir (FastFrontend.buildCallFlagsCfg ir)) := by
     unfold imageForCalls
     cases preset with
-    | full => rfl
+    | full => exact FlatOptimizer.bind_run (fun ir => imageBytes workers arch order ir (FastFrontend.buildCallFlagsCfg ir)) ver cfg (QuickFront.callsOf ver calls code) entryPc
     | quick =>
       dsimp only
       rw [QuickFront.front_eq]

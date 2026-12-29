@@ -43,7 +43,7 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.Ir.runPackedIrFuel_lift_eq_sbpf
 #trjitt_verify_axioms Trjitt.Ir.verifyProgram_liftWithRaw_eq_sbpf
 #trjitt_verify_axioms Trjitt.Ir.FusedPipeline.optimizePackedQuick
-#trjitt_verify_axioms Trjitt.Ir.FusedPipeline.optimizePackedFusedFull
+#trjitt_verify_axioms Trjitt.Ir.FlatOptimizer.full
 #trjitt_verify_axioms Trjitt.Ir.FastLiveness.livenessFixpoint_eq_sparseWorklist
 #trjitt_verify_axioms Trjitt.Backend.buildMachPlan_wf
 #trjitt_verify_axioms Trjitt.Backend.Arm64MemCallProofs.arm64_guestMem_writeRegion
@@ -90,7 +90,7 @@ open Trjitt.Bench
 
 /-- Active verified `PackedIr` optimization pass wired into the CLI. -/
 private abbrev cliOptPass : VerifiedPackedPass packedSemantics.runFuel :=
-  Trjitt.Ir.FusedPipeline.optimizePackedFusedFull
+  Trjitt.Ir.FlatOptimizer.full
 
 /-- Assemble little-endian 32-bit words into a `ByteArray`. -/
 private def wordsToBytes (ws : Array UInt32) : ByteArray := Id.run do

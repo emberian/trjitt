@@ -349,7 +349,7 @@ theorem optimizedQuick_frameSafe {ver : Version} {text : ByteArray} {entryPc : N
     {cfg : AgaveConfig} {prog : VerifiedProgram}
     (h : verifyProgramWithConfig ver text entryPc cfg = .ok prog)
     (hver : ver.manualStackFrameBump = false) :
-    FrameSafe (OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)) :=
+    FrameSafe ((VerifiedPackedPass.compose DirectEntries.splitBlocks FusedPipeline.optimizePackedQuick).run (liftVerifiedProgramWithRaw prog text)) :=
   have hh := SameHeader.of_hdr (optimizePackedQuick_hdr (DirectEntries.splitBlocks.run (liftVerifiedProgramWithRaw prog text)))
   frameSafe_of_header h hver ⟨hh.1, hh.2.1, hh.2.2.1, hh.2.2.2⟩
     (verifyProgramWithConfig_quick_operandWf ver text entryPc cfg prog h)
@@ -364,8 +364,8 @@ theorem optimized_manualFrames_checked {ver : Version} {text : ByteArray} {entry
     (hver : ver.manualStackFrameBump = true) (q : Nat) (hq : q < prog.numSlots) :
     (((optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)).getSlot q).isFrameOp = false ∨
       ∃ d, (optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)).getSlot q = .frameBump d) ∧
-    (((OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)).getSlot q).isFrameOp = false ∨
-      ∃ d, (OptPreset.quick.pass.run (liftVerifiedProgramWithRaw prog text)).getSlot q = .frameBump d) := by
+    ((((VerifiedPackedPass.compose DirectEntries.splitBlocks FusedPipeline.optimizePackedQuick).run (liftVerifiedProgramWithRaw prog text)).getSlot q).isFrameOp = false ∨
+      ∃ d, ((VerifiedPackedPass.compose DirectEntries.splitBlocks FusedPipeline.optimizePackedQuick).run (liftVerifiedProgramWithRaw prog text)).getSlot q = .frameBump d) := by
   have hm : prog.version.manualStackFrameBump = true := by
     rw [(verifyProgramWithConfig_raw_operandOk h).1]; exact hver
   have hl := liftVerifiedProgramWithRaw_frameOps prog text q hq

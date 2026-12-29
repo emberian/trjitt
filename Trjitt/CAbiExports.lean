@@ -1245,7 +1245,7 @@ def compileResumable (workers : UInt32) (preset : OptPreset)
     let lifted := match preset with
       | .quick => QuickFront.front ver cfg (some (syscallKeys, funcKeysAndPcs)) code startPc.toNat
       | .full => do
-        let ir := OptPreset.full.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat)
+        let ir := FlatOptimizer.run (← FastFrontend.verifyAndLiftPacked ver cfg (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat)
         return (ir, FastFrontend.buildCallFlagsCfg ir)
     match lifted with
     | .error e => ((verifyErrorToCode e).toUInt64, .empty)
@@ -1279,7 +1279,12 @@ theorem compileResumable_eq (workers : UInt32) (preset : OptPreset) (code : Byte
       cases FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
         (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat <;> rfl
     | full =>
-      dsimp only
+      refine (congrArg (fun r : Except VerifyError (PackedIrProg × CfgSummary) => match r with
+        | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
+        | .ok (ir, flags) =>
+          let bytes := if arch == 2 then resumableX64 ir (resumeStream ir flags (orderOf order)) else .empty
+          if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes))
+        (FlatOptimizer.bind_run (fun ir => (ir, FastFrontend.buildCallFlagsCfg ir)) ver _ _ _)).trans ?_
       cases FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
         (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat <;> rfl
 

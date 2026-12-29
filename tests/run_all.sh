@@ -249,6 +249,7 @@ only "$corpus && $oleans" "$nocorpus, or $nooleans" l IntrinsicScan corpus/mainn
 only "$oleans && [ $OS = Linux ]" "needs Linux, with the compiled Lean library" add Arm64FundedIntrinsics "" bash tests/run-arm64-funded.sh
 only "$oleans" "$nooleans" add Arm64SearchInterval "" "${LEANC[@]}" tests/Arm64SearchInterval.lean
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l ParallelEmit corpus/mainnet/spl_token.so
+only "$corpus && $oleans" "$nocorpus, or $nooleans" l FullAgainstPasses corpus/mainnet/spl_token.so
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenCertificate
 only "$oleans" "$nooleans" add X64AllocatedDescriptor "" "${LEANC[@]}" tests/X64AllocatedDescriptor.lean
 only "$corpus && $oleans" "$nocorpus, or $nooleans" l TokenMintBurnBytecode

@@ -16,7 +16,7 @@ import Trjitt.Backend.X64Emit
 Concrete, non-vacuous `Sbpf.VerifiedProgram` workloads modeling production Solana programs,
 certifying BOTH:
 1. Exact Solana consensus preservation across `Sbpf.runFuel` ↔ `liftVerifiedProgram` ↔ any
-   `VerifiedPackedPass packedSemantics.runFuel` (including `FusedPipeline.optimizePackedFusedFull`) with concrete
+   `VerifiedPackedPass packedSemantics.runFuel` (including `Trjitt.Ir.FlatOptimizer.full`) with concrete
    kernel-checked execution witnesses for happy paths, error/abort paths, overflow guards,
    dual-window fee settlement, and exact CU metering.
 2. Dual-target native codegen telemetry (`Arm64Emit.compileArm64` and `X64Emit.compileX64`)

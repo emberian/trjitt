@@ -1,4 +1,4 @@
-import Trjitt.Ir.FusedPipeline
+import Trjitt.Ir.OptPreset
 import Trjitt.Ir.FastFrontend
 import Trjitt.Backend.Arm64Emit
 
@@ -12,7 +12,7 @@ private def optimize (ops : List IrOpView) (leaders : List Nat := [0]) : PackedI
     version := .v3, cfg := {}, entryPc := 0, numSlots := n
     slots := zeroByteArray (16*n), rawText := zeroByteArray (8*n)
     leaders := leaders.foldl (fun b pc => b.set pc) (BitSet.empty n) }
-  FusedPipeline.optimizePackedFusedFull.run
+  Trjitt.Ir.FlatOptimizer.full.run
     (ops.zipIdx.foldl (fun p (op, pc) => p.setSlot pc op) p)
 
 private def firstSlice (p : PackedIrProg) : MachSlice :=

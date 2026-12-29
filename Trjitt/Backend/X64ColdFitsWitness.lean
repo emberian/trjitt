@@ -65,7 +65,7 @@ theorem fits : DriverFits ir plan := fits_of_cold front
 /-! ## The program is covered -/
 
 theorem targetWf : TargetIrWf ir :=
-  optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _
+  Trjitt.Ir.OptPreset.full_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _
     (targetConfigWf_forVersion .v3) _ verified (by decide +kernel)) (fresh_lifted _ _)
 
 /-- **Covered**, with a block that divides. -/

@@ -100,15 +100,15 @@ theorem quick_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry c
     final guest memory. For `outOfCompute` with positive units, the step bound may have expired
     and no machine return is required. -/
 theorem full_tx_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
+    (hir : ir = Trjitt.Ir.FlatOptimizer.full.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) {sys : SyscallHandler} (hsys : MemorySyscalls sys) (hwf : TargetSyscallWf sys)
     {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → X64OpSimCall.AnswersMem sys cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen)
     (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat) (hrun : Sbpf.runFuel prog sys fuel vm = .halt code vmF) :
     TxRunsMemAt arch P ver (compileX64 ir (planIn order ir)).code hsys vm code vmF pos := by
-  have h1 := optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) (fresh_lifted prog text)
-  have h2 := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
-  generalize FusedPipeline.optimizePackedFusedFull = opt at *
+  have h1 := Trjitt.Ir.OptPreset.full_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ hcfg _ verified hsz) (fresh_lifted prog text)
+  have h2 := Trjitt.Ir.OptPreset.full_header (liftVerifiedProgramWithRaw prog text)
+  generalize Trjitt.Ir.FlatOptimizer.full = opt at *
   subst hir
   exact pass_tx_run_mem_at opt verified hsz h1 h2 order hcode arch hsys hwf fuel hP hmem hsize S pos hrun
 
@@ -131,7 +131,7 @@ theorem quick_solana_run_mem_at (verified : verifyProgramWithConfig ver text ent
     final guest memory. For `outOfCompute` with positive units, the step bound may have expired
     and no machine return is required. -/
 theorem full_solana_run_mem_at (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
+    (hir : ir = Trjitt.Ir.FlatOptimizer.full.run (liftVerifiedProgramWithRaw prog text)) (order : Array UInt32) (hcode : 3 * (compileX64 ir (planIn order ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) {P : TxPlacement} (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (hP : P.Wf cfg vm.mem)
     (hmem : P.answers = true → c.vm = cfg) (hsize : (compileX64 ir (planIn order ir)).code.size < P.codeLen) (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
@@ -183,12 +183,12 @@ theorem quick_solana_run_mem (verified : verifyProgramWithConfig ver text entry 
     final guest memory. For `outOfCompute` with positive units, the step bound may have expired
     and no machine return is required. -/
 theorem full_solana_run_mem (verified : verifyProgramWithConfig ver text entry cfg = .ok prog) (hcfg : TargetConfigWf cfg) (hsz : text.size / 8 < 2 ^ 23) {ir : PackedIrProg}
-    (hir : ir = FusedPipeline.optimizePackedFusedFull.run (liftVerifiedProgramWithRaw prog text)) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
+    (hir : ir = Trjitt.Ir.FlatOptimizer.full.run (liftVerifiedProgramWithRaw prog text)) (hcode : 3 * (compileX64 ir (planOf ir)).code.size < 2 ^ 31)
     (arch : X64Arch) (c : SyscallCfg) (cow : Nat → Bool) (fuel : Nat) {vm vmF : VmState} {code : ExitCode} (S : TxStarts (liftVerifiedProgramWithRaw prog text) vm) (pos : Nat)
     (hrun : Sbpf.runFuel prog (solanaBuiltinSyscallHandler c) fuel vm = .halt code vmF) :
     TxRunsMem arch ir (planOf ir) (solanaBuiltin_memorySyscalls c) cow vm code vmF pos := by
   obtain ⟨h1, h2, -⟩ := verifyProgramWithConfig_raw_operandOk verified
-  have hh := optimizePackedFusedFull_header (liftVerifiedProgramWithRaw prog text)
+  have hh := Trjitt.Ir.OptPreset.full_header (liftVerifiedProgramWithRaw prog text)
   rw [← hir] at hh
   have e1 : ir.version = ver := hh.1.trans h1
   have e2 : ir.cfg = cfg := hh.2.1.trans h2

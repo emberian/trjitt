@@ -126,7 +126,7 @@ namespace Small
 open Trjitt.Backend.X64DriverTotal.Covered (ir plan cfg fits verified shape front)
 
 theorem wf : TargetIrWf ir :=
-  optimizePackedFusedFull_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v3) _
+  Trjitt.Ir.OptPreset.full_targetIrWf _ (verifyProgramWithConfig_targetIrWf _ _ _ _ (targetConfigWf_forVersion .v3) _
     verified (by decide +kernel)) (fresh_lifted _ _)
 
 theorem canon : CanonicalPlanWf packedSemantics ir plan := buildMachPlan_canonicalWf ir wf.toPackedIrWf wf.numSlots_lt

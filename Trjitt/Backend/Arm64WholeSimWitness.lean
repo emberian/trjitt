@@ -42,6 +42,14 @@ open Trjitt.Backend.TargetCfgSim
 open Trjitt.EndToEnd
 open Trjitt.Ir
 
+/-- Two programs are equal if their parts are. -/
+private theorem program_eq {p q : PackedIrProg}
+    (h : (p.version, p.cfg, p.entryPc, p.numSlots) = (q.version, q.cfg, q.entryPc, q.numSlots))
+    (k : (p.slots.data, p.leaders.numBits, p.leaders.bytes.data, p.rawText.data) = (q.slots.data, q.leaders.numBits, q.leaders.bytes.data, q.rawText.data)) : p = q := by
+  cases p with | mk _ _ _ _ s l t => cases q with | mk _ _ _ _ s' l' t' =>
+    cases s; cases s'; cases t; cases t'
+    cases l with | mk _ b => cases l' with | mk _ b' => cases b; cases b'; simp only [Prod.mk.injEq] at h k; obtain ⟨rfl, rfl, rfl, rfl⟩ := h; obtain ⟨rfl, rfl, rfl, rfl⟩ := k; rfl
+
 /-! ## 1. End-to-End Multi-Block Backward Loop + Stack Frame Load/Store (`Arm64CfgSim`) -/
 
 namespace LoopFrameCfg
@@ -81,7 +89,20 @@ theorem loop_accepted :
     verifyProgramWithConfig .v3 loopText 0 (.forVersion .v3) = .ok loopProg := by
   rfl'
 
-def loopIr : PackedIrProg := cabiOptPass.run (liftVerifiedProgramWithRaw loopProg loopText)
+/-- What `Full` makes of `loopText` (`loopIr_eq`), written out: the kernel runs the optimizer once and not in every evaluation below. -/
+def loopIr : PackedIrProg :=
+  { version := .v3, cfg := .forVersion .v3, entryPc := 0, numSlots := 11, rawText := loopText, leaders := ⟨11, ⟨#[57, 2]⟩⟩
+    slots := ⟨#[19, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 11, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22, 3, 0, 0, 248,
+    255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 3, 0, 0, 248, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 250, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 3, 0, 0, 248, 255, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]⟩ }
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 8000000 in
+theorem loopIr_eq : cabiOptPass.run (liftVerifiedProgramWithRaw loopProg loopText) = loopIr := by
+  rw [show cabiOptPass.run (liftVerifiedProgramWithRaw loopProg loopText) = FlatOptimizer.run (liftVerifiedProgramWithRaw loopProg loopText) from FlatOptimizer.full_lifted loop_accepted]
+  exact program_eq (by decide +kernel) (by decide +kernel)
+
 def loopPlan : MachPlan := buildMachPlan loopIr (FastFrontend.buildBlockBoundsCfg loopIr)
 def loopBytes : ByteArray := (compileArm64 loopIr loopPlan).code
 
@@ -115,7 +136,7 @@ theorem loop_supported_and_multiblock :
     SupportedArm64Ir loopIr = true ∧
     1 < loopPlan.blocks.size ∧
     imageOf compileArm64 .full .v3 (.forVersion .v3) loopText 0 = .ok loopBytes := by
-  exact ⟨by decide +kernel, by decide +kernel, imageOf_of_verified loop_accepted⟩
+  exact ⟨by decide +kernel, by decide +kernel, (imageOf_of_verified loop_accepted).trans (by rw [show OptPreset.full.pass.run _ = loopIr from loopIr_eq]; rfl)⟩
 
 /-- Compute total native steps to reach `r .PC s = 0x80000#64` (caller return address). -/
 def stepsToReturn (fuel : Nat) (s : ArmState) : Nat :=
@@ -190,12 +211,9 @@ theorem compileArm64_multiblock_loop_frame_e2e_sound :
   have hsbpf := loop_sbpf_run
   have hopt := loop_packed_run
   have hwf0 := verifyProgramWithConfig_liftWithRaw_wf .v3 loopText 0 (.forVersion .v3) loopProg loop_accepted
-  have hwfOpt : PackedIrWf loopIr := cabiOptPass.wf _ hwf0
+  have hwfOpt : PackedIrWf loopIr := loopIr_eq ▸ cabiOptPass.wf _ hwf0
   have hcanon : CanonicalPlanWf packedSemantics loopIr loopPlan := by
     apply buildMachPlan_canonicalWf loopIr hwfOpt
-    unfold loopIr; rw [cabiOptPass_numSlots_eq]
-    change loopProg.numSlots < 2 ^ 32
-    rw [verifyProgramWithConfig_numSlots_eq .v3 loopText 0 (.forVersion .v3) loopProg loop_accepted]
     decide
   have hlift : packedSemantics.runFuel (liftVerifiedProgramWithRaw loopProg loopText)
       defaultSyscallHandler 64 loopVm0 = .halt .ok loopFinalVm := by
@@ -207,7 +225,7 @@ theorem compileArm64_multiblock_loop_frame_e2e_sound :
   have hobs : OutcomeObsEq (packedSemantics.runFuel loopIr defaultSyscallHandler 64 loopVm0)
       (packedSemantics.runFuel (liftVerifiedProgramWithRaw loopProg loopText)
         defaultSyscallHandler 64 loopVm0) :=
-    cabiOptPass.sound _ defaultSyscallHandler defaultSyscallHandler_pcWf 64 loopVm0 hentry0
+    loopIr_eq ▸ cabiOptPass.sound _ defaultSyscallHandler defaultSyscallHandler_pcWf 64 loopVm0 hentry0
   rw [hlift, hopt] at hobs
   rcases hobs with ⟨_, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
   exact ⟨loop_accepted, hcomp, hsup, hmb, hcanon,
@@ -252,7 +270,19 @@ theorem call_accepted :
     verifyProgramWithConfig .v3 callText 0 (.forVersion .v3) = .ok callProg := by
   rfl'
 
-def callIr : PackedIrProg := cabiOptPass.run (liftVerifiedProgramWithRaw callProg callText)
+/-- What `Full` makes of `callText` (`callIr_eq`), written out: the kernel runs the optimizer once and not in every evaluation below. -/
+def callIr : PackedIrProg :=
+  { version := .v3, cfg := .forVersion .v3, entryPc := 0, numSlots := 10, rawText := callText, leaders := ⟨10, ⟨#[89, 0]⟩⟩
+    slots := ⟨#[1, 11, 6, 0, 0, 0, 0, 0, 77, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0,
+    0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 19, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 11, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]⟩ }
+
+set_option maxRecDepth 65536 in
+set_option maxHeartbeats 8000000 in
+theorem callIr_eq : cabiOptPass.run (liftVerifiedProgramWithRaw callProg callText) = callIr := by
+  rw [show cabiOptPass.run (liftVerifiedProgramWithRaw callProg callText) = FlatOptimizer.run (liftVerifiedProgramWithRaw callProg callText) from FlatOptimizer.full_lifted call_accepted]
+  exact program_eq (by decide +kernel) (by decide +kernel)
+
 def callPlan : MachPlan := buildMachPlan callIr (FastFrontend.buildBlockBoundsCfg callIr)
 def callBytes : ByteArray := (compileArm64 callIr callPlan).code
 def callSteps : Nat := LoopFrameCfg.stepsToReturn 300 (entry callBytes)
@@ -320,14 +350,11 @@ theorem compileArm64_internal_call_calleeSave_e2e_sound :
   obtain ⟨hsz, hpos, hhasCalls, hsup, hr0, hr6, hcu, hhalt⟩ := call_sbpf_and_arm64_exec
   have hsbpf := call_sbpf_run
   have hopt := call_packed_run
-  have hcomp : imageOf compileArm64 .full .v3 (.forVersion .v3) callText 0 = .ok callBytes := imageOf_of_verified call_accepted
+  have hcomp : imageOf compileArm64 .full .v3 (.forVersion .v3) callText 0 = .ok callBytes := (imageOf_of_verified call_accepted).trans (by rw [show OptPreset.full.pass.run _ = callIr from callIr_eq]; rfl)
   have hwf0 := verifyProgramWithConfig_liftWithRaw_wf .v3 callText 0 (.forVersion .v3) callProg call_accepted
-  have hwfOpt : PackedIrWf callIr := cabiOptPass.wf _ hwf0
+  have hwfOpt : PackedIrWf callIr := callIr_eq ▸ cabiOptPass.wf _ hwf0
   have hcanon : CanonicalPlanWf packedSemantics callIr callPlan := by
     apply buildMachPlan_canonicalWf callIr hwfOpt
-    unfold callIr; rw [cabiOptPass_numSlots_eq]
-    change callProg.numSlots < 2 ^ 32
-    rw [verifyProgramWithConfig_numSlots_eq .v3 callText 0 (.forVersion .v3) callProg call_accepted]
     decide
   have hlift : packedSemantics.runFuel (liftVerifiedProgramWithRaw callProg callText)
       defaultSyscallHandler 32 nonVacSbpfVm0 = .halt .ok callFinalVm := by
@@ -339,7 +366,7 @@ theorem compileArm64_internal_call_calleeSave_e2e_sound :
   have hobs : OutcomeObsEq (packedSemantics.runFuel callIr defaultSyscallHandler 32 nonVacSbpfVm0)
       (packedSemantics.runFuel (liftVerifiedProgramWithRaw callProg callText)
         defaultSyscallHandler 32 nonVacSbpfVm0) :=
-    cabiOptPass.sound _ defaultSyscallHandler defaultSyscallHandler_pcWf 32 nonVacSbpfVm0 hentry0
+    callIr_eq ▸ cabiOptPass.sound _ defaultSyscallHandler defaultSyscallHandler_pcWf 32 nonVacSbpfVm0 hentry0
   rw [hlift, hopt] at hobs
   rcases hobs with ⟨_, hpcEq, hcuEq, hfrEq, hmemEq, hr0Eq⟩
   exact ⟨call_accepted, hcomp, hsup, hhasCalls, hcanon,

@@ -1316,13 +1316,13 @@ theorem cabi_compileElfCAbi_verifiedTarget_e2e_sound
   have hrelSz := hslots rel hrel
   have hcfg : TargetConfigWf { textVaddr := rel.textVaddr } :=
     ⟨rfl, show 0 < (64 : Nat) by decide, show (64 : Nat) < 2 ^ 31 by decide, show (4096 : Nat) < 2 ^ 31 by decide⟩
-  have hirOpt := optimizePackedFusedFull_targetIrWf _
+  have hirOpt := Trjitt.Ir.OptPreset.full_targetIrWf _
     (verifyProgramWithConfig_targetIrWf ver rel.text rel.entryPc _ hcfg prog hp hrelSz) (fresh_lifted _ _)
   refine ⟨rel, ver, prog, hrel, hv, hp, hbytes, hirOpt,
     buildMachPlan_canonicalWf _ hirOpt.toPackedIrWf hirOpt.numSlots_lt, ?_⟩
   intro sys hsys host hfit fuel vm0 ms0 ec vmSbpf hregs hpc0 hfr0 hsbpf spec hentryHost
   exact sbpf_compileWithConfig_verifiedTarget_e2e_sound_with_pass
-    cabiOptPass optimizePackedFusedFull_targetIrWf arch
+    cabiOptPass Trjitt.Ir.OptPreset.full_targetIrWf arch
     ver rel.text rel.entryPc { textVaddr := rel.textVaddr }
     hcfg prog hp (hslots rel hrel) sys hsys fuel vm0 ms0 hregs hpc0 hfr0 hsbpf host hfit hentryHost
 

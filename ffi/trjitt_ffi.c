@@ -2249,6 +2249,11 @@ LEAN_EXPORT lean_obj_res trjitt_ba_push_packed(lean_obj_arg ba, uint64_t w, uint
     return ba;
 }
 
+/* The same function under the name that trjitt_inline.h compiles in place (X64Word.pushHere). */
+LEAN_EXPORT lean_obj_res trjitt_ba_push_packed_here(lean_obj_arg ba, uint64_t w, uint8_t n) {
+    return trjitt_ba_push_packed(ba, w, n);
+}
+
 LEAN_EXPORT uint16_t trjitt_ba_read_u16_le(b_lean_obj_arg ba, b_lean_obj_arg off_obj) {
     if (LEAN_UNLIKELY(!lean_is_scalar(off_obj))) return 0U;
     size_t off = lean_unbox(off_obj);

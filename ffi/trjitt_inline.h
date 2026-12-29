@@ -151,6 +151,17 @@ static __attribute__((unused, noinline)) lean_obj_res trjitt_inl_push_packed(lea
     return trjitt_ba_push_packed(ba, w, n);
 }
 
+/* The same in the loops that emit the hot code, where the call would cost more than the store. */
+static inline __attribute__((unused)) lean_obj_res trjitt_inl_push_packed_here(lean_obj_arg ba, uint64_t w, uint8_t n) {
+    size_t size = lean_sarray_size(ba);
+    if (LEAN_LIKELY(n <= 8U && lean_is_exclusive(ba) && lean_sarray_capacity(ba) - size >= 8U)) {
+        __builtin_memcpy(lean_sarray_cptr(ba) + size, &w, 8U);
+        lean_sarray_set_size(ba, size + n);
+        return ba;
+    }
+    return trjitt_ba_push_packed(ba, w, n);
+}
+
 #define trjitt_ba_read_u16_le  trjitt_inl_read_u16
 #define trjitt_ba_read_u32_le  trjitt_inl_read_u32
 #define trjitt_ba_read_u64_le  trjitt_inl_read_u64
@@ -166,6 +177,7 @@ static __attribute__((unused, noinline)) lean_obj_res trjitt_inl_push_packed(lea
 #define trjitt_ba_push_u32_le  trjitt_inl_push_u32_le
 #define trjitt_ba_push_u64_le  trjitt_inl_push_u64_le
 #define trjitt_ba_push_packed  trjitt_inl_push_packed
+#define trjitt_ba_push_packed_here trjitt_inl_push_packed_here
 #define trjitt_ba_push_fixup   trjitt_inl_push_fixup
 #define lean_byte_array_push   trjitt_inl_byte_array_push
 #define lean_array_push        trjitt_inl_array_push

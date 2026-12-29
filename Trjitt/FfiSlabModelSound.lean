@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.X64CodeBuf
 import Trjitt.Backend.X64Packed
+import Trjitt.Backend.X64Word
 import Trjitt.ByteBounds
 import Trjitt.FastByteSlab
 import Trjitt.NativeExec
@@ -445,6 +446,10 @@ theorem pushPacked_eq (s : Slab) (big : Bool) (w : UInt64) (n : UInt8) :
     rw [transfer_eq, lowBytes_take w _ h.1, bulk_eq, pushes_lowBytes]
   · exact pushes_lowBytes _ _ _
 
+theorem pushHere_eq (s : Slab) (big : Bool) (w : UInt64) (n : UInt8) :
+    (pushPacked s big w n).bytes = Backend.X64Word.pushHere s.bytes w n :=
+  pushPacked_eq s big w n
+
 /-- A boxed length is saturated before clipping. A boxed offset is
     always outside the slab, regardless of the address of the mpz. -/
 def fillCount (s : Slab) (p q off len : Nat) : Nat :=
@@ -592,6 +597,7 @@ theorem nativeZero_eq : zeroPayload NativeExec.RawExecBuf.byteSize =
 #trjitt_verify_axioms pushFixup_eq
 #trjitt_verify_axioms pushPacked_safe
 #trjitt_verify_axioms pushPacked_eq
+#trjitt_verify_axioms pushHere_eq
 #trjitt_verify_axioms fill_safe
 #trjitt_verify_axioms fill_eq
 #trjitt_verify_axioms zeroPayload_eq

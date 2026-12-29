@@ -182,7 +182,10 @@ static void check_push(void) {
         PUSH(8, u64_le, quad, word);
         PUSH(9, fixup, fixup, pos, tgt, 0xe7);
         static const uint8_t lens[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255};
-        for (size_t k = 0; k < COUNT(lens); ++k) APPEND(lens[k] != 0, lens[k], packed, packed, word, lens[k]);
+        for (size_t k = 0; k < COUNT(lens); ++k) {
+            APPEND(lens[k] != 0, lens[k], packed, packed, word, lens[k]);
+            APPEND(lens[k] != 0, lens[k], packed_here, packed, word, lens[k]);
+        }
 #undef PUSH
 #undef APPEND
     }

@@ -310,6 +310,58 @@ def select (ir : PackedIrProg) (f : Nat) (byReg : Bool) : Option Cases :=
           | none => none
           | some ft => some ⟨tt, tf, ft, ff⟩
 
+private def prepDomain : PrepFacts := prepFacts domain
+private def prepLeafTT : PrepFacts := prepFacts (leaf true true)
+private def prepLeafTF : PrepFacts := prepFacts (leaf true false)
+private def prepLeafFT : PrepFacts := prepFacts (leaf false true)
+private def prepLeafFF : PrepFacts := prepFacts (leaf false false)
+
+@[inline] private def prepLeaf (equal c : Bool) : PrepFacts :=
+  match equal, c with
+  | true, true => prepLeafTT
+  | true, false => prepLeafTF
+  | false, true => prepLeafFT
+  | false, false => prepLeafFF
+
+private theorem prepLeaf_eq (equal c : Bool) : prepLeaf equal c = prepFacts (leaf equal c) := by
+  cases equal <;> cases c <;> rfl
+
+private def caseFast? (ir : PackedIrProg) (byReg equal c : Bool) (k : Nat) (u : Cur) (old : List Op) : Option Case :=
+  match runPrep ir (prepLeaf equal c) 500 u with
+  | none => none
+  | some (n, e) =>
+    if k + n ≤ 1000 then
+      let ok ops := check (leaf equal c) (host byReg c) (plain equal c) ops e
+      if ok old then some ⟨k + n, old⟩ else
+      match propose byReg c (plain equal c) e with
+      | none => none
+      | some ops => if ok ops then some ⟨k + n, ops⟩ else none
+    else none
+
+private def selectFast (ir : PackedIrProg) (f : Nat) (byReg : Bool) : Option Cases :=
+  match prePrep ir prepDomain 500 0 (start byReg f) with
+  | (k, u) =>
+    if k < 40 then none else
+    match caseFast? ir byReg true false k u [] with
+    | none => none
+    | some tf => match caseFast? ir byReg false false k u tf.ops with
+      | none => none
+      | some ff => match caseFast? ir byReg true true k u tf.ops with
+        | none => none
+        | some tt => match caseFast? ir byReg false true k u tt.ops with
+          | none => none
+          | some ft => some ⟨tt, tf, ft, ff⟩
+
+@[csimp] theorem select_eq_fast : @select = @selectFast := by
+  funext ir f byReg
+  have hc : ∀ eq c k u old, case? ir byReg eq c k u old = caseFast? ir byReg eq c k u old := fun eq c k u old => by
+    unfold case? caseFast?; rw [run_eq_runPrep, prepLeaf_eq]
+  unfold select selectFast prepDomain
+  rw [pre_eq_prePrep]
+  simp only [hc]
+
+#trjitt_verify_axioms select_eq_fast
+
 theorem select_sound {ir : PackedIrProg} {f : Nat} {byReg : Bool} {w : Cases} (h : select ir f byReg = some w) : w.Valid ir f byReg := by
   unfold select at h
   split at h
@@ -387,73 +439,220 @@ def bytes : List Byte :=
   guarded (alu64ri32 .cmp (nHigh b) 0) .le (guarded (alu64ri32 .cmp r15 (Int32.ofInt w.bound)) .l
     (mov64rm rax rsp 48 ++ guarded (alu64ri32 .cmp rax 61) .ae ptr))
 
-/-! ### The same bytes, written once into the buffer -/
+/-! ### The same bytes, written once into the buffer (`0` closures, `0` `List Byte`) -/
 
-open Trjitt.Backend (StubCode)
-open Trjitt.Backend.X64FundedMulti3.Native (guardCode)
+@[inline] def carrySize (b : Bool) : Nat := StubCode.movI32Size (dHigh b) + 7
 
-def pickCode (equal : Bool) : StubCode :=
-  let first := partCode b false (w.of equal false) bias d
-  .list (opsBytes 0 0 (carryOps b) ++ alu64rr .cmp rax (dHigh b)) +> .list (guardJcc .b first.size) +> first +> partCode b false (w.of equal true) bias d
+@[inline] def carryWrite (b : Bool) (buf : ByteArray) : ByteArray :=
+  StubCode.mulRR (StubCode.aluRR (StubCode.movI32 buf (dHigh b) 0xFFFFFFFF) .and (dHigh b) (dReg b)) (dHigh b) rcx
 
-theorem pickCode_is (equal : Bool) : (pickCode b w bias d equal).Is (pick b w bias d equal) := by
-  have h1 := partCode_is b false (w.of equal false) bias d
-  unfold pickCode
-  dsimp only
-  rw [h1.size]
-  refine .of_eq ((StubCode.Is.list _).app ((StubCode.Is.list _).app (h1.app (partCode_is b false (w.of equal true) bias d)))) ?_
-  simp only [pick, part, List.append_assoc]
+theorem carry_writes (b : Bool) : StubCode.Writes (carrySize b) (carryWrite b) (opsBytes 0 0 (carryOps b)) := by
+  have h := (StubCode.Writes.movI32 (dHigh b) 0xFFFFFFFF).seq
+    ((StubCode.Writes.aluRR .and (dHigh b) (dReg b)).seq (StubCode.Writes.mulRR (dHigh b) rcx))
+  refine ⟨by cases b <;> decide,
+    fun buf => by simpa [carryWrite, carryOps, opsBytes, Op.bytes, immBytes, hostOp, List.append_assoc] using h.write buf⟩
 
-def judgeCode : StubCode :=
-  let borrow := guardCode (alu64rr .cmp (nHigh b) rdx) .be (pickCode b w bias d false)
-  let same := pickCode b w bias d true
-  let equal := .list (alu64rr .cmp (nHigh b) rdx) +> .list (guardJcc .ne (same.size + borrow.size)) +> same
-  .list (alu64rr .cmp (nReg b) rax) +> .list (guardJcc .b equal.size) +> equal +> borrow
+@[inline] def pickSize (equal : Bool) : Nat :=
+  let firstSz := partSize b false (w.of equal false) bias d
+  let secSz := partSize b false (w.of equal true) bias d
+  carrySize b + 3 + StubCode.guardJccSize firstSz + firstSz + secSz
 
-theorem judgeCode_is : (judgeCode b w bias d).Is (judge b w bias d) := by
-  have hb : (guardCode (alu64rr .cmp (nHigh b) rdx) .be (pickCode b w bias d false)).Is (onBorrow b w bias d) := guardCode_is (pickCode_is b w bias d false)
-  have hs := pickCode_is b w bias d true
-  have he := (StubCode.Is.list (alu64rr .cmp (nHigh b) rdx)).app ((StubCode.Is.list (guardJcc .ne (pick b w bias d true ++ onBorrow b w bias d).length)).app hs)
-  unfold judgeCode
-  dsimp only
-  rw [hs.size, hb.size, ← List.length_append, he.size]
-  exact (StubCode.Is.list _).app ((StubCode.Is.list _).app (he.app hb))
+def pickWrite (equal : Bool) (buf : ByteArray) : ByteArray :=
+  let firstSz := partSize b false (w.of equal false) bias d
+  let buf := carryWrite b buf
+  let buf := StubCode.aluRR buf .cmp rax (dHigh b)
+  let buf := StubCode.guardJccW buf .b firstSz
+  let buf := partWrite b false (w.of equal false) bias d buf
+  partWrite b false (w.of equal true) bias d buf
 
-def coreCode : StubCode :=
-  let rest := .list (middle b) +> judgeCode b w bias d
-  .list (opsBytes 0 0 (frontOps b) ++ alu64ri32 .cmp rdx 0) +> .list (guardJcc .e rest.size) +> rest +> .list (restore b)
+theorem pick_writes (equal : Bool) :
+    StubCode.Writes (pickSize b w bias d equal) (pickWrite b w bias d equal) (pick b w bias d equal) := by
+  have h1 := part_writes b false (w.of equal false) bias d
+  have h2 := part_writes b false (w.of equal true) bias d
+  have hj : StubCode.Writes (StubCode.guardJccSize (partSize b false (w.of equal false) bias d))
+      (fun buf => StubCode.guardJccW buf .b (partSize b false (w.of equal false) bias d))
+      (guardJcc .b (part b w bias d equal false).length) := by
+    unfold part; rw [← h1.size]; exact StubCode.Writes.guardJcc .b _
+  have hall := (carry_writes b).seq ((StubCode.Writes.aluRR .cmp rax (dHigh b)).seq (hj.seq (h1.seq h2)))
+  refine ⟨?_, ?_⟩
+  · simpa [pickSize, pick, part, List.length_append, Nat.add_assoc] using hall.size
+  · intro buf
+    simpa [pickWrite, pick, part, List.append_assoc] using hall.write buf
 
-theorem coreCode_is : (coreCode b w bias d).Is (core b w bias d) := by
-  have hr := (StubCode.Is.list (middle b)).app (judgeCode_is b w bias d)
-  unfold coreCode
-  dsimp only
-  rw [hr.size]
-  refine .of_eq ((StubCode.Is.list _).app ((StubCode.Is.list _).app (hr.app (StubCode.Is.list _)))) ?_
-  simp only [core, List.append_assoc]
+@[inline] def judgeSize : Nat :=
+  let sameSz := pickSize b w bias d true
+  let borrowSz := guardSize 3 (pickSize b w bias d false)
+  let equalSz := 3 + StubCode.guardJccSize (sameSz + borrowSz) + sameSz
+  3 + StubCode.guardJccSize equalSz + equalSz + borrowSz
 
-def bytesCode : StubCode :=
-  let args := guardCode (alu64ri32 .cmp (dHigh b) 0) .ne (coreCode b w bias d)
-  let ptr := if b then args else .list (mov64rm rax rsp 40) +> .list (alu64ri32 .add rax d) +> guardCode (alu64rr .cmp rax rdi) .ne args
-  guardCode (alu64ri32 .cmp (nHigh b) 0) .le (guardCode (alu64ri32 .cmp r15 (Int32.ofInt w.bound)) .l
-    (.list (mov64rm rax rsp 48) +> guardCode (alu64ri32 .cmp rax 61) .ae ptr))
+def judgeWrite (buf : ByteArray) : ByteArray :=
+  let sTF := partSize b false (w.of true false) bias d
+  let sTT := partSize b false (w.of true true) bias d
+  let sFF := partSize b false (w.of false false) bias d
+  let sFT := partSize b false (w.of false true) bias d
+  let cSz := carrySize b + 3
+  let sameSz := cSz + StubCode.guardJccSize sTF + sTF + sTT
+  let pickFalseSz := cSz + StubCode.guardJccSize sFF + sFF + sFT
+  let borrowSz := guardSize 3 pickFalseSz
+  let equalSz := 3 + StubCode.guardJccSize (sameSz + borrowSz) + sameSz
+  let buf := StubCode.aluRR buf .cmp (nReg b) rax
+  let buf := StubCode.guardJccW buf .b equalSz
+  let buf := StubCode.aluRR buf .cmp (nHigh b) rdx
+  let buf := StubCode.guardJccW buf .ne (sameSz + borrowSz)
+  let buf := carryWrite b buf
+  let buf := StubCode.aluRR buf .cmp rax (dHigh b)
+  let buf := StubCode.guardJccW buf .b sTF
+  let buf := partWrite b false (w.of true false) bias d buf
+  let buf := partWrite b false (w.of true true) bias d buf
+  let buf := StubCode.aluRR buf .cmp (nHigh b) rdx
+  let buf := StubCode.guardJccW buf .be pickFalseSz
+  let buf := carryWrite b buf
+  let buf := StubCode.aluRR buf .cmp rax (dHigh b)
+  let buf := StubCode.guardJccW buf .b sFF
+  let buf := partWrite b false (w.of false false) bias d buf
+  partWrite b false (w.of false true) bias d buf
 
-theorem bytesCode_is : (bytesCode b w bias d).Is (bytes b w bias d) := by
-  unfold bytesCode bytes
-  refine guardCode_is (guardCode_is ((StubCode.Is.list _).app (guardCode_is ?_)))
-  have h := guardCode_is (test := alu64ri32 .cmp (dHigh b) 0) (cc := .ne) (coreCode_is b w bias d)
-  split
-  · exact h
-  · exact (StubCode.Is.list _).app ((StubCode.Is.list _).app (guardCode_is h))
+theorem judge_writes :
+    StubCode.Writes (judgeSize b w bias d) (judgeWrite b w bias d) (judge b w bias d) := by
+  have hb : StubCode.Writes (guardSize 3 (pickSize b w bias d false))
+      (fun buf => pickWrite b w bias d false (StubCode.guardJccW (StubCode.aluRR buf .cmp (nHigh b) rdx) .be (pickSize b w bias d false)))
+      (onBorrow b w bias d) :=
+    guard_writes (cc := .be) (StubCode.Writes.aluRR .cmp (nHigh b) rdx) (pick_writes b w bias d false)
+  have hs := pick_writes b w bias d true
+  have hjEq : StubCode.Writes (StubCode.guardJccSize (pickSize b w bias d true + guardSize 3 (pickSize b w bias d false)))
+      (fun buf => StubCode.guardJccW buf .ne (pickSize b w bias d true + guardSize 3 (pickSize b w bias d false)))
+      (guardJcc .ne (pick b w bias d true ++ onBorrow b w bias d).length) := by
+    rw [List.length_append, ← hs.size, ← hb.size]
+    exact StubCode.Writes.guardJcc .ne _
+  have he : StubCode.Writes
+      (3 + StubCode.guardJccSize (pickSize b w bias d true + guardSize 3 (pickSize b w bias d false)) + pickSize b w bias d true)
+      (fun buf => pickWrite b w bias d true
+        (StubCode.guardJccW (StubCode.aluRR buf .cmp (nHigh b) rdx) .ne
+          (pickSize b w bias d true + guardSize 3 (pickSize b w bias d false))))
+      (onEqual b w bias d) := by
+    have h := (StubCode.Writes.aluRR .cmp (nHigh b) rdx).seq (hjEq.seq hs)
+    exact ⟨by simpa [onEqual, Nat.add_assoc] using h.size, fun buf => by simpa [onEqual, List.append_assoc] using h.write buf⟩
+  have hjTop : StubCode.Writes
+      (StubCode.guardJccSize (3 + StubCode.guardJccSize (pickSize b w bias d true + guardSize 3 (pickSize b w bias d false)) + pickSize b w bias d true))
+      (fun buf => StubCode.guardJccW buf .b (3 + StubCode.guardJccSize (pickSize b w bias d true + guardSize 3 (pickSize b w bias d false)) + pickSize b w bias d true))
+      (guardJcc .b (onEqual b w bias d).length) := by
+    rw [← he.size]; exact StubCode.Writes.guardJcc .b _
+  have hall := (StubCode.Writes.aluRR .cmp (nReg b) rax).seq (hjTop.seq (he.seq hb))
+  refine ⟨?_, ?_⟩
+  · simpa [judgeSize, judge, List.length_append, Nat.add_assoc] using hall.size
+  · intro buf
+    simpa [judgeWrite, pickWrite, pickSize, judge, Nat.add_assoc, List.append_assoc] using hall.write buf
 
-#trjitt_verify_axioms bytesCode_is
+@[inline] def middleWrite (b : Bool) (buf : ByteArray) : ByteArray :=
+  StubCode.mulOne (StubCode.movRR (StubCode.divOne (StubCode.movI32 buf rdx 0) rcx) rcx rax) (dReg b)
+
+theorem middle_writes (b : Bool) : StubCode.Writes 14 (middleWrite b) (middle b) := by
+  have h := (StubCode.Writes.movI32 rdx 0).seq
+    ((StubCode.Writes.divOne rcx).seq ((StubCode.Writes.movRR rcx rax).seq (StubCode.Writes.mulOne (dReg b))))
+  refine ⟨by cases b <;> decide,
+    fun buf => by simpa [middleWrite, middle, List.append_assoc] using h.write buf⟩
+
+@[inline] def restoreSize (b : Bool) : Nat := 3 + StubCode.movI32Size (dHigh b)
+
+@[inline] def restoreWrite (b : Bool) (buf : ByteArray) : ByteArray :=
+  StubCode.movI32 (StubCode.movRR buf rcx (dHigh b)) (dHigh b) 0
+
+theorem restore_writes (b : Bool) : StubCode.Writes (restoreSize b) (restoreWrite b) (restore b) := by
+  have h := (StubCode.Writes.movRR rcx (dHigh b)).seq (StubCode.Writes.movI32 (dHigh b) 0)
+  exact ⟨by simpa [restoreSize, restore] using h.size,
+    fun buf => by simpa [restoreWrite, restore] using h.write buf⟩
+
+def coreSize : Nat :=
+  let restSz := 14 + judgeSize b w bias d
+  opsSize 0 0 (frontOps b) 0 + StubCode.aluRISize 0 + StubCode.guardJccSize restSz + restSz + restoreSize b
+
+def coreWrite (buf : ByteArray) : ByteArray :=
+  let restSz := 14 + judgeSize b w bias d
+  let buf := opsWrite 0 0 (frontOps b) buf
+  let buf := StubCode.aluRI buf .cmp rdx 0
+  let buf := StubCode.guardJccW buf .e restSz
+  let buf := middleWrite b buf
+  let buf := judgeWrite b w bias d buf
+  restoreWrite b buf
+
+theorem core_writes : StubCode.Writes (coreSize b w bias d) (coreWrite b w bias d) (core b w bias d) := by
+  have hfr := ops_writes 0 0 (frontOps b)
+  have hrest := (middle_writes b).seq (judge_writes b w bias d)
+  have hj : StubCode.Writes (StubCode.guardJccSize (14 + judgeSize b w bias d))
+      (fun buf => StubCode.guardJccW buf .e (14 + judgeSize b w bias d))
+      (guardJcc .e (middle b ++ judge b w bias d).length) := by
+    rw [← hrest.size]; exact StubCode.Writes.guardJcc .e _
+  have hall := hfr.seq ((StubCode.Writes.aluRI .cmp rdx 0).seq (hj.seq (hrest.seq (restore_writes b))))
+  refine ⟨?_, ?_⟩
+  · simpa [coreSize, core, List.length_append, Nat.add_assoc] using hall.size
+  · intro buf
+    simpa [coreWrite, core, List.append_assoc] using hall.write buf
+
+@[inline] def bytesSizeFrom (b : Bool) (bound : Nat) (d : Int32) (cSz : Nat) : Nat :=
+  let argsSz := guardSize (StubCode.aluRISize 0) cSz
+  let ptrSz := if b then argsSz else 5 + (StubCode.aluRISize d + guardSize 3 argsSz)
+  let depSz := 5 + guardSize (StubCode.aluRISize 61) ptrSz
+  let cuSz := guardSize (StubCode.aluRISize (Int32.ofInt bound)) depSz
+  guardSize (StubCode.aluRISize 0) cuSz
+
+@[inline] def bytesWriteFrom (b : Bool) (bound : Nat) (d : Int32)
+    (cSz : Nat) (cW : ByteArray → ByteArray) (buf : ByteArray) : ByteArray :=
+  let argsSz := guardSize (StubCode.aluRISize 0) cSz
+  let ptrSz := if b then argsSz else 5 + (StubCode.aluRISize d + guardSize 3 argsSz)
+  let depSz := 5 + guardSize (StubCode.aluRISize 61) ptrSz
+  let cuSz := guardSize (StubCode.aluRISize (Int32.ofInt bound)) depSz
+  let buf := StubCode.guardJccW (StubCode.aluRI buf .cmp (nHigh b) 0) .le cuSz
+  let buf := StubCode.guardJccW (StubCode.aluRI buf .cmp r15 (Int32.ofInt bound)) .l depSz
+  let buf := StubCode.load buf rax rsp 48
+  let buf := StubCode.guardJccW (StubCode.aluRI buf .cmp rax 61) .ae ptrSz
+  let buf := if b then buf else
+    let buf := StubCode.load buf rax rsp 40
+    let buf := StubCode.aluRI buf .add rax d
+    StubCode.guardJccW (StubCode.aluRR buf .cmp rax rdi) .ne argsSz
+  let buf := StubCode.guardJccW (StubCode.aluRI buf .cmp (dHigh b) 0) .ne cSz
+  cW buf
+
+def bytesFrom (b : Bool) (bound : Nat) (d : Int32) (cL : List Byte) : List Byte :=
+  let args := guarded (alu64ri32 .cmp (dHigh b) 0) .ne cL
+  let ptr := if b then args else mov64rm rax rsp 40 ++ (alu64ri32 .add rax d ++ guarded (alu64rr .cmp rax rdi) .ne args)
+  guarded (alu64ri32 .cmp (nHigh b) 0) .le (guarded (alu64ri32 .cmp r15 (Int32.ofInt bound)) .l
+    (mov64rm rax rsp 48 ++ guarded (alu64ri32 .cmp rax 61) .ae ptr))
+
+theorem bytes_writes_from (b : Bool) (bound : Nat) (d : Int32)
+    {cSz : Nat} {cW : ByteArray → ByteArray} {cL : List Byte}
+    (hc : StubCode.Writes cSz cW cL) :
+    StubCode.Writes (bytesSizeFrom b bound d cSz) (bytesWriteFrom b bound d cSz cW) (bytesFrom b bound d cL) := by
+  cases b
+  · have hargs := guard_writes (cc := .ne) (StubCode.Writes.aluRI .cmp (dHigh false) 0) hc
+    have hptr := (StubCode.Writes.loadRsp8 rax 40 (by decide)).seq
+      ((StubCode.Writes.aluRI .add rax d).seq
+        (guard_writes (cc := .ne) (StubCode.Writes.aluRR .cmp rax rdi) hargs))
+    have hdep := (StubCode.Writes.loadRsp8 rax 48 (by decide)).seq
+      (guard_writes (cc := .ae) (StubCode.Writes.aluRI .cmp rax 61) hptr)
+    have hcu := guard_writes (cc := .l) (StubCode.Writes.aluRI .cmp r15 (Int32.ofInt bound)) hdep
+    exact guard_writes (cc := .le) (StubCode.Writes.aluRI .cmp (nHigh false) 0) hcu
+  · have hargs := guard_writes (cc := .ne) (StubCode.Writes.aluRI .cmp (dHigh true) 0) hc
+    have hdep := (StubCode.Writes.loadRsp8 rax 48 (by decide)).seq
+      (guard_writes (cc := .ae) (StubCode.Writes.aluRI .cmp rax 61) hargs)
+    have hcu := guard_writes (cc := .l) (StubCode.Writes.aluRI .cmp r15 (Int32.ofInt bound)) hdep
+    exact guard_writes (cc := .le) (StubCode.Writes.aluRI .cmp (nHigh true) 0) hcu
+
+def bytesSize : Nat := bytesSizeFrom b w.bound d (coreSize b w bias d)
+
+def bytesWrite (buf : ByteArray) : ByteArray :=
+  bytesWriteFrom b w.bound d (coreSize b w bias d) (coreWrite b w bias d) buf
+
+theorem bytes_writes : StubCode.Writes (bytesSize b w bias d) (bytesWrite b w bias d) (bytes b w bias d) :=
+  bytes_writes_from b w.bound d (core_writes b w bias d)
+
+#trjitt_verify_axioms bytes_writes
 
 end Trjitt.Backend.X64FundedDiv64.Wide
 
 /-! # Both cases in one stub -/
 
 namespace Trjitt.Backend.X64FundedWide
-open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Tactics.FrameSpec Trjitt.Backend.X64FundedDiv64 Trjitt.Backend.X64CodeBuf
-open Trjitt.Backend (StubCode)
+open ZellicX86 Trjitt.Sbpf Trjitt.Ir Trjitt.Emit.X64Encoder Trjitt.Tactics.FrameSpec Trjitt.Backend.X64FundedDiv64 Trjitt.Backend.X64CodeBuf
 
 structure Plan where
   base : X64FundedDiv64.Plan
@@ -492,26 +691,38 @@ def stubBytes (q : Plan) (bias disp : Int32) : List Byte :=
     let front := Wide.bytes q.base.byReg w bias disp
     if front.length + old.length ≤ 1800 then front ++ old else old
 
-def stubCode (q : Plan) (bias disp : Int32) : StubCode :=
-  let old := X64FundedDiv64.stubCode q.base bias disp
+def stubWrite (q : Plan) (bias disp : Int32) (b : ByteArray) : ByteArray :=
+  let splitSz := X64FundedDiv64.splitSize q.base bias disp
+  let oldSz := X64FundedDiv64.stubSizeFrom q.base.byReg q.base.bound disp splitSz
   match q.wide with
-  | none => old
+  | none => X64FundedDiv64.stubWriteFrom q.base.byReg q.base.bound disp splitSz (X64FundedDiv64.splitWrite q.base bias disp) b
   | some w =>
-    let front := Wide.bytesCode q.base.byReg w bias disp
-    if front.size + old.size ≤ 1800 then front +> old else old
+    let cSz := Wide.coreSize q.base.byReg w bias disp
+    let frontSz := Wide.bytesSizeFrom q.base.byReg w.bound disp cSz
+    let b := if frontSz + oldSz ≤ 1800 then Wide.bytesWriteFrom q.base.byReg w.bound disp cSz (Wide.coreWrite q.base.byReg w bias disp) b else b
+    X64FundedDiv64.stubWriteFrom q.base.byReg q.base.bound disp splitSz (X64FundedDiv64.splitWrite q.base bias disp) b
 
-theorem stubCode_is (q : Plan) (bias disp : Int32) : (stubCode q bias disp).Is (stubBytes q bias disp) := by
-  have ho := X64FundedDiv64.stubCode_is q.base bias disp
-  unfold stubCode stubBytes
+theorem stubWrite_eq (q : Plan) (bias disp : Int32) (b : ByteArray) :
+    stubWrite q bias disp b = pushByteList b (stubBytes q bias disp) := by
+  have ho := X64FundedDiv64.stub_writes q.base bias disp
+  unfold stubWrite stubBytes
   dsimp only
-  split
-  · exact ho
-  · rename_i w _
-    have hf := Wide.bytesCode_is q.base.byReg w bias disp
-    rw [hf.size, ho.size]
-    split
-    · exact hf.app ho
-    · exact ho
+  cases q.wide with
+  | none => exact ho.write b
+  | some w =>
+    have hf := Wide.bytes_writes q.base.byReg w bias disp
+    try dsimp only
+    rw [← hf.size, ← ho.size]
+    unfold Wide.bytesSize at hf ⊢
+    unfold Wide.bytesWrite at hf
+    unfold X64FundedDiv64.stubSize at ho ⊢
+    unfold X64FundedDiv64.stubWrite at ho
+    by_cases hle : Wide.bytesSizeFrom q.base.byReg w.bound disp (Wide.coreSize q.base.byReg w bias disp) +
+        X64FundedDiv64.stubSizeFrom q.base.byReg q.base.bound disp (X64FundedDiv64.splitSize q.base bias disp) ≤ 1800
+    · simp only [hle, ↓reduceIte]
+      exact (hf.seq ho).write b
+    · simp only [hle, ↓reduceIte]
+      exact ho.write b
 
 def shared (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32) : List Byte :=
   match ts.lookup f with
@@ -524,7 +735,7 @@ def emitShared (b : CodeBuf) (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32
 def emitSharedFast (b : CodeBuf) (ts : List (Nat × Plan)) (bias f : Nat) (d : Int32) : CodeBuf :=
   match ts.lookup f with
   | none => b
-  | some q => if q.base.opCount ≤ 160 then b.withBytes (stubCode q (Int32.ofInt bias) d).write else b
+  | some q => if q.base.opCount ≤ 160 then b.withBytes (stubWrite q (Int32.ofInt bias) d) else b
 
 @[csimp] theorem emitShared_eq_fast : @emitShared = @emitSharedFast := by
   funext b ts bias f d
@@ -533,7 +744,7 @@ def emitSharedFast (b : CodeBuf) (ts : List (Nat × Plan)) (bias f : Nat) (d : I
   split
   · exact nil
   · split
-    · exact congrArg b.withBytes (funext fun bytes => ((stubCode_is _ _ _).write bytes).symm)
+    · exact congrArg b.withBytes (funext fun bytes => (stubWrite_eq _ _ _ bytes).symm)
     · exact nil
 
 #trjitt_verify_axioms emitShared_eq_fast

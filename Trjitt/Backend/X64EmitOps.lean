@@ -2657,4 +2657,1015 @@ def emitX64SlowStoreImm (b : CodeBuf) (w : MemWidth) (dst : Reg) (off : Int16) (
 
 #trjitt_verify_axioms invertCond_invert
 
+/-! ## 8. Pre-Baked Runtime Helper `ByteArray` Templates (`0` per-compile instruction encoding!) -/
+
+section RuntimeTemplates
+
+instance shifted_emitAdd64rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (d base : X64Reg) (disp : Int32) [ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (emitAdd64rm be d base disp) (emitAdd64rm bf d base disp) := by
+  x64_shift_pure emitAdd64rm
+
+instance shifted_emitAdd64rmSib {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (d base idx : X64Reg) (sc : Fin 4) (disp : Int32) [ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (emitAdd64rmSib be d base idx sc disp) (emitAdd64rmSib bf d base idx sc disp) := by
+  x64_shift_pure emitAdd64rmSib
+
+instance shifted_emitCmp64rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (d base : X64Reg) (disp : Int32) [ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (emitCmp64rm be d base disp) (emitCmp64rm bf d base disp) := by
+  x64_shift_pure emitCmp64rm
+
+instance shifted_emitSub64rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (d base : X64Reg) (disp : Int32) [ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (emitSub64rm be d base disp) (emitSub64rm bf d base disp) := by
+  x64_shift_pure emitSub64rm
+
+instance shifted_emitGuessSlot {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (dst src ctx : X64Reg) [ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (emitGuessSlot be dst src ctx) (emitGuessSlot bf dst src ctx) := by
+  unfold emitGuessSlot; infer_instance
+
+instance nofx_emitAdd64rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] :
+    NoFixups (emitAdd64rm b d base disp) := by x64_nofx emitAdd64rm
+instance nofx_emitCmp64rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] :
+    NoFixups (emitCmp64rm b d base disp) := by x64_nofx emitCmp64rm
+instance nofx_emitSub64rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] :
+    NoFixups (emitSub64rm b d base disp) := by x64_nofx emitSub64rm
+instance nofx_emitGuessSlot (b : CodeBuf) (dst src ctx : X64Reg) [NoFixups b] :
+    NoFixups (emitGuessSlot b dst src ctx) := by unfold emitGuessSlot; infer_instance
+
+instance BytesShift.of_patchRel8At {b₀ : CodeBuf} {m : UInt32 → UInt32} {ye yf : ByteArray}
+    (Xe Xf Te Tf : CodeBuf) [BytesShift b₀ m ye yf]
+    [ShiftedFx b₀ m Xe Xf] [ShiftedFx b₀ m Te Tf] :
+    BytesShift b₀ m (patchRel8At ye Xe.bytes.size Te.bytes.size)
+                    (patchRel8At yf Xf.bytes.size Tf.bytes.size) := by
+  unfold Trjitt.Backend.X64EmitOps.patchRel8At; infer_instance
+
+instance BytesShift.of_patchRel32At {b₀ : CodeBuf} {m : UInt32 → UInt32} {ye yf : ByteArray}
+    (Xe Xf Te Tf : CodeBuf) (k : Nat) [BytesShift b₀ m ye yf]
+    [ShiftedFx b₀ m Xe Xf] [ShiftedFx b₀ m Te Tf] :
+    BytesShift b₀ m (patchRel32At ye (Xe.bytes.size + k) Te.bytes.size)
+                    (patchRel32At yf (Xf.bytes.size + k) Tf.bytes.size) := by
+  unfold Trjitt.Backend.X64EmitOps.patchRel32At; infer_instance
+
+instance BytesShift.of_patchRel32At_empty {b₀ : CodeBuf} {m : UInt32 → UInt32} {ye yf : ByteArray}
+    (Xe Xf : CodeBuf) (k : Nat) [BytesShift b₀ m ye yf]
+    [ShiftedFx b₀ m Xe Xf] :
+    BytesShift b₀ m (patchRel32At ye (Xe.bytes.size + k) ByteArray.empty.size)
+                    (patchRel32At yf (Xf.bytes.size + k) b₀.bytes.size) :=
+  BytesShift.of_patchRel32At (b₀ := b₀) (m := m) Xe Xf emptyCodeBuf b₀ k
+
+instance BytesShift.of_patchRel32At_zero {b₀ : CodeBuf} {m : UInt32 → UInt32} {ye yf : ByteArray}
+    (Xe Xf : CodeBuf) (k : Nat) [BytesShift b₀ m ye yf]
+    [ShiftedFx b₀ m Xe Xf] :
+    BytesShift b₀ m (patchRel32At ye (Xe.bytes.size + k) 0)
+                    (patchRel32At yf (Xf.bytes.size + k) b₀.bytes.size) :=
+  BytesShift.of_patchRel32At (b₀ := b₀) (m := m) Xe Xf emptyCodeBuf b₀ k
+
+/-! ### 8.1 Pre-baked `emitX64InitRegionTables` (4 constant `ByteArray`s, 0 fixups) -/
+
+instance nofx_emitX64InitRegionSlot (b : CodeBuf) (tblOff : Int32) (tag : Nat)
+    (ctxBase : X64Reg) (pOff lOff : Int32) (chk : Bool) (tblBase : X64Reg) [NoFixups b] :
+    NoFixups (emitX64InitRegionSlot b tblOff tag ctxBase pOff lOff chk tblBase) := by
+  unfold emitX64InitRegionSlot; infer_instance
+
+instance shifted_emitX64InitRegionSlot {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (tblOff : Int32) (tag : Nat) (ctxBase : X64Reg) (pOff lOff : Int32) (chk : Bool) (tblBase : X64Reg)
+    [ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (emitX64InitRegionSlot be tblOff tag ctxBase pOff lOff chk tblBase)
+                   (emitX64InitRegionSlot bf tblOff tag ctxBase pOff lOff chk tblBase) := by
+  unfold emitX64InitRegionSlot
+  cases chk <;> by_cases ht : (tag == 0) = true <;>
+    simp only [ht, Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+
+private theorem initRegionTables_shifted (ver : Version) (cfg : AgaveConfig) (b : CodeBuf) :
+    let vTmpl : Version := if ver.lowerRodataVaddr then .v3 else .v2
+    let cTmpl : AgaveConfig := { AgaveConfig.forVersion vTmpl with enableStackFrameGaps := cfg.enableStackFrameGaps }
+    emitX64InitRegionTables ver cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi =
+      b.emitByteArray (emitX64InitRegionTables vTmpl cTmpl emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi).bytes := by
+  dsimp only
+  have hS : ShiftedFx b id
+      (emitX64InitRegionTables (if ver.lowerRodataVaddr then .v3 else .v2)
+        { AgaveConfig.forVersion (if ver.lowerRodataVaddr then .v3 else .v2) with enableStackFrameGaps := cfg.enableStackFrameGaps }
+        emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi)
+      (emitX64InitRegionTables ver cfg b rdi frameOffRoWinTbl frameOffWrWinTbl rsi) := by
+    unfold emitX64InitRegionTables rodataTagOf
+    cases h1 : ver.lowerRodataVaddr <;> cases h2 : cfg.enableStackFrameGaps <;>
+      simp only [h1, h2, Version.lowerRodataVaddr, Bool.false_eq_true, ↓reduceIte, Bool.not_true, Bool.not_false] <;>
+      infer_instance
+  have hfx : NoFixups (emitX64InitRegionTables (if ver.lowerRodataVaddr then .v3 else .v2)
+      { AgaveConfig.forVersion (if ver.lowerRodataVaddr then .v3 else .v2) with enableStackFrameGaps := cfg.enableStackFrameGaps }
+      emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi) := by
+    unfold emitX64InitRegionTables
+    infer_instance
+  exact hS.to_emitByteArray hfx.eq
+
+private def initRegTbl00 : ByteArray :=
+  (emitX64InitRegionTables .v2 { AgaveConfig.forVersion .v2 with enableStackFrameGaps := false } emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi).bytes
+private def initRegTbl01 : ByteArray :=
+  (emitX64InitRegionTables .v2 { AgaveConfig.forVersion .v2 with enableStackFrameGaps := true } emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi).bytes
+private def initRegTbl10 : ByteArray :=
+  (emitX64InitRegionTables .v3 { AgaveConfig.forVersion .v3 with enableStackFrameGaps := false } emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi).bytes
+private def initRegTbl11 : ByteArray :=
+  (emitX64InitRegionTables .v3 { AgaveConfig.forVersion .v3 with enableStackFrameGaps := true } emptyCodeBuf rdi frameOffRoWinTbl frameOffWrWinTbl rsi).bytes
+
+private def emitX64InitRegionTablesSlow (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
+    (ctxBase : X64Reg) (roTblOff wrTblOff : Int32) (tblBase : X64Reg) : CodeBuf :=
+  let roTag := rodataTagOf ver
+  let b := emitAlu32rr b .xor rax rax
+  let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((1 - roTag : Nat) * 16)) rax
+  let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((1 - roTag : Nat) * 16) + 8) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((0 : Nat) * 16)) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((0 : Nat) * 16) + 8) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((1 : Nat) * 16)) rax
+  let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((1 : Nat) * 16) + 8) rax
+  let b := if cfg.enableStackFrameGaps then
+      let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((2 : Nat) * 16)) rax
+      let b := emitMov64mr b tblBase (roTblOff + Int32.ofInt ((2 : Nat) * 16) + 8) rax
+      let b := emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((2 : Nat) * 16)) rax
+      emitMov64mr b tblBase (wrTblOff + Int32.ofInt ((2 : Nat) * 16) + 8) rax
+    else b
+  let b := emitX64InitRegionSlot b roTblOff roTag ctxBase ctxOffRodataPtr ctxOffRodataLen
+    (checkRoVaddr := !ver.lowerRodataVaddr) (tblBase := tblBase)
+  let b := if cfg.enableStackFrameGaps then b
+           else emitX64InitRegionSlot b roTblOff 2 ctxBase ctxOffStackPtr ctxOffStackLen (tblBase := tblBase)
+  let b := emitX64InitRegionSlot b roTblOff 3 ctxBase ctxOffHeapPtr ctxOffHeapLen (tblBase := tblBase)
+  let b := emitX64InitRegionSlot b roTblOff 4 ctxBase ctxOffInputPtr ctxOffInputLen (tblBase := tblBase)
+  let b := if cfg.enableStackFrameGaps then b
+           else emitX64InitRegionSlot b wrTblOff 2 ctxBase ctxOffStackWptr ctxOffStackWlen (tblBase := tblBase)
+  let b := emitX64InitRegionSlot b wrTblOff 3 ctxBase ctxOffHeapWptr ctxOffHeapWlen (tblBase := tblBase)
+  emitX64InitRegionSlot b wrTblOff 4 ctxBase ctxOffInputWptr ctxOffInputWlen (tblBase := tblBase)
+
+private def emitX64InitRegionTablesFast (ver : Version) (cfg : AgaveConfig) (b : CodeBuf)
+    (ctxBase : X64Reg) (roTblOff wrTblOff : Int32) (tblBase : X64Reg) : CodeBuf :=
+  if ctxBase == rdi && roTblOff == frameOffRoWinTbl && wrTblOff == frameOffWrWinTbl && tblBase == rsi then
+    let tmpl :=
+      if ver.lowerRodataVaddr then
+        if cfg.enableStackFrameGaps then initRegTbl11 else initRegTbl10
+      else
+        if cfg.enableStackFrameGaps then initRegTbl01 else initRegTbl00
+    b.emitByteArray tmpl
+  else emitX64InitRegionTablesSlow ver cfg b ctxBase roTblOff wrTblOff tblBase
+
+@[csimp] theorem emitX64InitRegionTables_eq_fast :
+    @emitX64InitRegionTables = @emitX64InitRegionTablesFast := by
+  funext ver cfg b ctxBase roOff wrOff tblBase
+  unfold emitX64InitRegionTablesFast
+  by_cases hc : (ctxBase == rdi && roOff == frameOffRoWinTbl && wrOff == frameOffWrWinTbl && tblBase == rsi) = true
+  · simp only [hc, ↓reduceIte]
+    simp only [Bool.and_eq_true, beq_iff_eq] at hc
+    rcases hc with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
+    subst h1; subst h2; subst h3; subst h4
+    rw [initRegionTables_shifted ver cfg b]
+    cases hv : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;>
+      simp [hv, hg, initRegTbl00, initRegTbl01, initRegTbl10, initRegTbl11]
+  · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+    rfl
+
+#trjitt_verify_axioms emitX64InitRegionTables_eq_fast
+
+/-! ### 8.2 Pre-baked `emitX64ExtFast` (4 constant `ByteArray`s, 0 fixups) -/
+
+private def extFastBytes00 : ByteArray := (emitX64ExtFast false emptyCodeBuf (frameOffCtx + 16)).bytes
+private def extFastBytes01 : ByteArray := (emitX64ExtFast false emptyCodeBuf (frameOffCtx + 24)).bytes
+private def extFastBytes10 : ByteArray := (emitX64ExtFast true emptyCodeBuf (frameOffCtx + 16)).bytes
+private def extFastBytes11 : ByteArray := (emitX64ExtFast true emptyCodeBuf (frameOffCtx + 24)).bytes
+
+set_option maxRecDepth 4096 in
+set_option synthInstance.maxSize 4000000 in
+set_option synthInstance.maxHeartbeats 8000000 in
+set_option maxHeartbeats 8000000 in
+private theorem extFast_shifted (writable : Bool) (b : CodeBuf) (ctxOff : Int32) :
+    emitX64ExtFast writable b ctxOff =
+      b.emitByteArray (emitX64ExtFast writable emptyCodeBuf ctxOff).bytes := by
+  have hS : ShiftedFx b id (emitX64ExtFast writable emptyCodeBuf ctxOff)
+      (emitX64ExtFast writable b ctxOff) := by
+    unfold emitX64ExtFast
+    cases writable <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+  have hfx : NoFixups (emitX64ExtFast writable emptyCodeBuf ctxOff) := by
+    unfold emitX64ExtFast
+    cases writable <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> infer_instance
+  exact hS.to_emitByteArray hfx.eq
+
+private def emitX64ExtFastSlow (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
+  let b := emitPush64 b r11
+  let b := emitPush64 b r10
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
+  let b := emitGuessSlot b r10 rax r11
+  let b := emitMovzx16rm b r10 r10 ctxOffRegionGuess
+  let b := emitCmp64rm b r10 r11 ctxOffExtRegionsCount
+  let miss1 := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitShift64imm b .shl r10 5
+  let b := emitAdd64rm b r10 r11 ctxOffExtRegionsPtr
+  let b := emitMov64rr b r11 rax
+  let b := emitSub64rm b r11 r10 0
+  let miss2 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitAlu64rr b .add r11 rcx
+  let miss3 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitCmp64rm b r11 r10 8
+  let miss4 := b.bytes.size
+  let b := emitJccRel8 b .a 0
+  let (b, miss5?) :=
+    if writable then
+      let b := emitMov32rm b r11 r10 24
+      let b := emitAlu32ri32 b .and r11 3
+      let b := emitAlu32ri32 b .cmp r11 1
+      let miss5 := b.bytes.size
+      (emitJccRel8 b .ne 0, some miss5)
+    else (b, none)
+  let b := emitSub64rm b rax r10 0
+  let b := emitAdd64rm b rax r10 16
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitRet b
+  let way1Off := b.bytes.size
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
+  let b := emitGuessSlot b r10 rax r11
+  let b := emitMovzx16rm b r10 r10 ctxOffRegionGuessHi
+  let b := emitCmp64rm b r10 r11 ctxOffExtRegionsCount
+  let w1miss1 := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitShift64imm b .shl r10 5
+  let b := emitAdd64rm b r10 r11 ctxOffExtRegionsPtr
+  let b := emitMov64rr b r11 rax
+  let b := emitSub64rm b r11 r10 0
+  let w1miss2 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitAlu64rr b .add r11 rcx
+  let w1miss3 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitCmp64rm b r11 r10 8
+  let w1miss4 := b.bytes.size
+  let b := emitJccRel8 b .a 0
+  let (b, w1miss5?) :=
+    if writable then
+      let b := emitMov32rm b r11 r10 24
+      let b := emitAlu32ri32 b .and r11 3
+      let b := emitAlu32ri32 b .cmp r11 1
+      let w1miss5 := b.bytes.size
+      (emitJccRel8 b .ne 0, some w1miss5)
+    else (b, none)
+  let b := emitMov64rr b r11 rax
+  let b := emitSub64rm b rax r10 0
+  let b := emitAdd64rm b rax r10 16
+  let b := emitShift64imm b .shr r11 guessShift
+  let b := emitAlu32ri32 b .and r11 guessMask
+  let b := emitAdd64rm b r11 rsp (ctxOff + 16)
+  let b := emitMov32rm b r10 r11 ctxOffRegionGuess
+  let b := emitRor32ri8 b r10 16
+  let b := emitMov32mr b r11 ctxOffRegionGuess r10
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitRet b
+  let slowOff := b.bytes.size
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsCount
+  let b := emitTest64rr b r11 r11
+  let none1 := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitMov64rm b r11 rsp (ctxOff + 16)
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr
+  let b := emitTest64rr b r11 r11
+  let none2 := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitCmp64rm b rax r11 0
+  let none3 := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitPush64 b r12
+  let b := emitPush64 b r13
+  let b := emitPush64 b r14
+  let b := emitMov64rm b r12 rsp (ctxOff + 40)
+  let b := emitMov64rm b r12 r12 ctxOffExtRegionsCount
+  let b := emitAlu32rr b .xor r13 r13
+  let loopOff := b.bytes.size
+  let b := emitAlu64rr b .cmp r13 r12
+  let doneJcc := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitMov64rr b r14 r12
+  let b := emitAlu64rr b .sub r14 r13
+  let b := emitShift64imm b .shr r14 1
+  let b := emitAlu64rr b .add r14 r13
+  let b := emitMov64rr b r10 r14
+  let b := emitShift64imm b .shl r10 5
+  let b := emitAlu64rr b .add r10 r11
+  let b := emitMov64rm b r10 r10 0
+  let b := emitAlu64rr b .cmp rax r10
+  let b := emitCmovcc64rr b .b r12 r14
+  let b := emitLea64Disp b r14 r14 1
+  let b := emitCmovcc64rr b .ae r13 r14
+  let backJmp := b.bytes.size
+  let b := emitJmpRel8 b 0
+  let doneOff := b.bytes.size
+  let b := emitTest64rr b r13 r13
+  let out0 := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitAlu64ri32 b .sub r13 1
+  let b := emitMov64rr b r12 r13
+  let b := emitShift64imm b .shl r13 5
+  let b := emitAlu64rr b .add r13 r11
+  let b := emitMov64rr b r10 rax
+  let b := emitMov64rm b r14 r13 0
+  let b := emitAlu64rr b .sub r10 r14
+  let out1 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitMov64rm b r14 r13 8
+  let b := emitAlu64rr b .sub r14 rcx
+  let out2 := b.bytes.size
+  let b := emitJccRel8 b .b 0
+  let b := emitAlu64rr b .cmp r10 r14
+  let out3 := b.bytes.size
+  let b := emitJccRel8 b .a 0
+  let b := emitAlu64ri32 b .cmp r12 0x10000
+  let skipRem := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitMov64rm b r11 rsp (ctxOff + 40)
+  let b := emitGuessSlot b r14 rax r11
+  let b := emitMov32rm b r11 r14 ctxOffRegionGuess
+  let b := emitShift32imm b .shl r11 16
+  let b := emitAlu32rr b .or r11 r12
+  let b := emitMov32mr b r14 ctxOffRegionGuess r11
+  let afterRem := b.bytes.size
+  let (b, deny?) :=
+    if writable then
+      let b := emitMov32rm b r14 r13 24
+      let b := emitAlu32ri32 b .and r14 3
+      let b := emitAlu32ri32 b .cmp r14 1
+      let deny := b.bytes.size
+      (emitJccRel8 b .ne 0, some deny)
+    else (b, none)
+  let b := emitMov64rm b rax r13 16
+  let b := emitAlu64rr b .add rax r10
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitRet b
+  let out5Off := b.bytes.size
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let out2Off := b.bytes.size
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  b.withBytes fun bytes0 =>
+    let bytes := patchRel8At bytes0 miss1 way1Off
+    let bytes := patchRel8At bytes miss2 way1Off
+    let bytes := patchRel8At bytes miss3 way1Off
+    let bytes := patchRel8At bytes miss4 way1Off
+    let bytes := match miss5? with
+      | some miss5 => patchRel8At bytes miss5 way1Off
+      | none => bytes
+    let bytes := patchRel8At bytes w1miss1 slowOff
+    let bytes := patchRel8At bytes w1miss2 slowOff
+    let bytes := patchRel8At bytes w1miss3 slowOff
+    let bytes := patchRel8At bytes w1miss4 slowOff
+    let bytes := match w1miss5? with
+      | some w1miss5 => patchRel8At bytes w1miss5 slowOff
+      | none => bytes
+    let bytes := patchRel32At bytes none1 out2Off
+    let bytes := patchRel32At bytes none2 out2Off
+    let bytes := patchRel32At bytes none3 out2Off
+    let bytes := patchRel8At bytes doneJcc doneOff
+    let bytes := patchRel8At bytes backJmp loopOff
+    let bytes := patchRel32At bytes out0 out5Off
+    let bytes := patchRel8At bytes out1 out5Off
+    let bytes := patchRel8At bytes out2 out5Off
+    let bytes := patchRel8At bytes out3 out5Off
+    let bytes := patchRel8At bytes skipRem afterRem
+    match deny? with
+    | some deny => patchRel8At bytes deny out5Off
+    | none => bytes
+
+private def emitX64ExtFastFast (writable : Bool) (b : CodeBuf) (ctxOff : Int32) : CodeBuf :=
+  if ctxOff == frameOffCtx + 16 then
+    b.emitByteArray (if writable then extFastBytes10 else extFastBytes00)
+  else if ctxOff == frameOffCtx + 24 then
+    b.emitByteArray (if writable then extFastBytes11 else extFastBytes01)
+  else emitX64ExtFastSlow writable b ctxOff
+
+@[csimp] theorem emitX64ExtFast_eq_fast : @emitX64ExtFast = @emitX64ExtFastFast := by
+  funext writable b ctxOff
+  unfold emitX64ExtFastFast
+  by_cases h16 : (ctxOff == frameOffCtx + 16) = true
+  · simp only [h16, ↓reduceIte]
+    have hc : ctxOff = frameOffCtx + 16 := beq_iff_eq.mp h16
+    subst hc
+    rw [extFast_shifted]
+    cases writable <;> rfl
+  · simp only [h16, Bool.false_eq_true, ↓reduceIte]
+    by_cases h24 : (ctxOff == frameOffCtx + 24) = true
+    · simp only [h24, ↓reduceIte]
+      have hc : ctxOff = frameOffCtx + 24 := beq_iff_eq.mp h24
+      subst hc
+      rw [extFast_shifted]
+      cases writable <;> rfl
+    · simp only [h24, Bool.false_eq_true, ↓reduceIte]
+      rfl
+
+#trjitt_verify_axioms emitX64ExtFast_eq_fast
+
+/-! ### 8.3 Pre-baked `emitX64TranslateHelper` (8 constant `(ByteArray × Array Entry)` pairs) -/
+
+private def trCfg (ver : Version) (gaps : Bool) : AgaveConfig :=
+  { AgaveConfig.forVersion ver with enableStackFrameGaps := gaps }
+
+private def mkTrTmpl (ver : Version) (gaps writable : Bool) : ByteArray × Array Trjitt.Tactics.FrameSpec.FixupSlab.Entry :=
+  let c := emitX64TranslateHelper ver (trCfg ver gaps) writable emptyCodeBuf (some 0)
+  (c.bytes, c.fixups)
+
+private def trTmpl000 := mkTrTmpl .v2 false false
+private def trTmpl001 := mkTrTmpl .v2 false true
+private def trTmpl010 := mkTrTmpl .v2 true  false
+private def trTmpl011 := mkTrTmpl .v2 true  true
+private def trTmpl100 := mkTrTmpl .v3 false false
+private def trTmpl101 := mkTrTmpl .v3 false true
+private def trTmpl110 := mkTrTmpl .v3 true  false
+private def trTmpl111 := mkTrTmpl .v3 true  true
+
+instance shifted_emitCallFixup_zero {b₀ : CodeBuf} (refTgt : UInt32) (be bf : CodeBuf)
+    [h : ShiftedFx b₀ (fun _ => refTgt) be bf] :
+    ShiftedFx b₀ (fun _ => refTgt) (emitCallFixup be 0) (emitCallFixup bf refTgt) :=
+  shifted_emitCallFixup (b₀ := b₀) (m := fun _ => refTgt) be bf 0
+
+set_option maxRecDepth 16384 in
+set_option synthInstance.maxSize 16000000 in
+set_option synthInstance.maxHeartbeats 0 in
+set_option maxHeartbeats 0 in
+private theorem translateHelper_store_shifted (ver : Version) (cfg : AgaveConfig)
+    (b : CodeBuf) (refTgt : UInt32) :
+    ShiftedFx b (fun _ => refTgt)
+      (emitX64TranslateHelper ver cfg true emptyCodeBuf (some 0))
+      (emitX64TranslateHelper ver cfg true b (some refTgt)) := by
+  unfold emitX64TranslateHelper
+  cases hg : cfg.enableStackFrameGaps
+  · simp only [eq_self, Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+      (by decide : ((2 : Int32) == 0) = false),
+      (by decide : ((4 : Int32) == 0) = false),
+      (by decide : ((3 : Int32) == 0) = false),
+      (by decide : ((0 : Int32) == 0) = true)]
+    infer_instance
+  · by_cases hs : cfg.stackFrameSize > 0 <;>
+      simp only [hs, eq_self, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false,
+        decide_true, decide_false, Bool.false_eq_true, ↓reduceIte,
+        (by decide : ((2 : Int32) == 0) = false),
+        (by decide : ((4 : Int32) == 0) = false),
+        (by decide : ((3 : Int32) == 0) = false),
+        (by decide : ((0 : Int32) == 0) = true)] <;>
+      infer_instance
+
+set_option maxRecDepth 16384 in
+set_option synthInstance.maxSize 16000000 in
+set_option synthInstance.maxHeartbeats 0 in
+set_option maxHeartbeats 0 in
+private theorem translateHelper_load_shifted_v2 (ver : Version) (cfg : AgaveConfig)
+    (b : CodeBuf) (refTgt : UInt32) (hv : ver.lowerRodataVaddr = false) :
+    ShiftedFx b (fun _ => refTgt)
+      (emitX64TranslateHelper ver cfg false emptyCodeBuf (some 0))
+      (emitX64TranslateHelper ver cfg false b (some refTgt)) := by
+  unfold emitX64TranslateHelper
+  cases hg : cfg.enableStackFrameGaps
+  · simp only [hv, eq_self, Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+      (by decide : ((2 : Int32) == 0) = false),
+      (by decide : ((4 : Int32) == 0) = false),
+      (by decide : ((3 : Int32) == 0) = false),
+      (by decide : ((0 : Int32) == 0) = true)]
+    infer_instance
+  · by_cases hs : cfg.stackFrameSize > 0 <;>
+      simp only [hv, hs, eq_self, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false,
+        decide_true, decide_false, Bool.false_eq_true, ↓reduceIte,
+        (by decide : ((2 : Int32) == 0) = false),
+        (by decide : ((4 : Int32) == 0) = false),
+        (by decide : ((3 : Int32) == 0) = false),
+        (by decide : ((0 : Int32) == 0) = true)] <;>
+      infer_instance
+
+set_option maxRecDepth 16384 in
+set_option synthInstance.maxSize 16000000 in
+set_option synthInstance.maxHeartbeats 0 in
+set_option maxHeartbeats 0 in
+private theorem translateHelper_load_shifted_v3 (ver : Version) (cfg : AgaveConfig)
+    (b : CodeBuf) (refTgt : UInt32) (hv : ver.lowerRodataVaddr = true) :
+    ShiftedFx b (fun _ => refTgt)
+      (emitX64TranslateHelper ver cfg false emptyCodeBuf (some 0))
+      (emitX64TranslateHelper ver cfg false b (some refTgt)) := by
+  unfold emitX64TranslateHelper
+  cases hg : cfg.enableStackFrameGaps
+  · simp only [hv, eq_self, Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+      (by decide : ((2 : Int32) == 0) = false),
+      (by decide : ((4 : Int32) == 0) = false),
+      (by decide : ((3 : Int32) == 0) = false),
+      (by decide : ((0 : Int32) == 0) = true)]
+    infer_instance
+  · by_cases hs : cfg.stackFrameSize > 0 <;>
+      simp only [hv, hs, eq_self, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false,
+        decide_true, decide_false, Bool.false_eq_true, ↓reduceIte,
+        (by decide : ((2 : Int32) == 0) = false),
+        (by decide : ((4 : Int32) == 0) = false),
+        (by decide : ((3 : Int32) == 0) = false),
+        (by decide : ((0 : Int32) == 0) = true)] <;>
+      infer_instance
+
+set_option maxRecDepth 16384 in
+set_option maxHeartbeats 4000000 in
+private theorem translateHelper_cfg_norm (ver : Version) (cfg : AgaveConfig) (writable : Bool)
+    (hstd : cfg.enableStackFrameGaps = false ∨ (cfg.stackFrameSize > 0 ∧ Nat.log2 cfg.stackFrameSize = 12)) :
+    let vTmpl : Version := if ver.lowerRodataVaddr then .v3 else .v2
+    emitX64TranslateHelper ver cfg writable emptyCodeBuf (some 0) =
+      emitX64TranslateHelper vTmpl (trCfg vTmpl cfg.enableStackFrameGaps) writable emptyCodeBuf (some 0) := by
+  dsimp only
+  have h4096_pos : (4096 : Nat) > 0 := by decide
+  have h4096_log : Nat.log2 4096 = 12 := by decide
+  unfold emitX64TranslateHelper trCfg
+  rcases hstd with hg0 | ⟨hpos, hlog⟩
+  · cases hv : ver.lowerRodataVaddr <;> cases writable <;>
+      simp only [hg0, hv, Version.lowerRodataVaddr, AgaveConfig.forVersion,
+        Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+  · cases hg : cfg.enableStackFrameGaps
+    · cases hv : ver.lowerRodataVaddr <;> cases writable <;>
+        simp only [hg, hv, Version.lowerRodataVaddr, AgaveConfig.forVersion,
+          Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+    · cases hv : ver.lowerRodataVaddr <;> cases writable <;>
+        simp only [hg, hv, hpos, hlog, h4096_pos, h4096_log,
+          Version.lowerRodataVaddr, AgaveConfig.forVersion,
+          decide_true, Bool.and_true, Bool.true_and, Bool.false_eq_true, ↓reduceIte]
+
+private theorem translateHelper_shifted (ver : Version) (cfg : AgaveConfig)
+    (writable : Bool) (b : CodeBuf) (refTgt : UInt32)
+    (hstd : cfg.enableStackFrameGaps = false ∨ (cfg.stackFrameSize > 0 ∧ Nat.log2 cfg.stackFrameSize = 12)) :
+    let vTmpl : Version := if ver.lowerRodataVaddr then .v3 else .v2
+    let tmpl := mkTrTmpl vTmpl cfg.enableStackFrameGaps writable
+    emitX64TranslateHelper ver cfg writable b (some refTgt) =
+      ⟨b.bytes ++ tmpl.1, b.pcOffs,
+       replayFixups b.bytes.size.toUInt32 (fun _ => refTgt) tmpl.2 b.fixupData⟩ := by
+  dsimp only [mkTrTmpl]
+  rw [← translateHelper_cfg_norm ver cfg writable hstd]
+  cases writable
+  · cases hv : ver.lowerRodataVaddr
+    · exact (translateHelper_load_shifted_v2 ver cfg b refTgt hv).to_template
+    · exact (translateHelper_load_shifted_v3 ver cfg b refTgt hv).to_template
+  · exact (translateHelper_store_shifted ver cfg b refTgt).to_template
+
+@[noinline] private def emitX64TranslateHelperSlow (ver : Version) (cfg : AgaveConfig)
+    (writable : Bool) (b : CodeBuf) (refreshWinTablesTgt? : Option UInt32) : CodeBuf :=
+  let retryTopOff := b.bytes.size
+  let helperCtxOff : Int32 := frameOffCtx + 24
+  let b := emitPush64 b r11
+  let b := emitTest64rr b rcx rcx
+  let wrapSkipOff := b.bytes.size
+  let b := emitJccRel8 b .e 0
+  let b := emitLea64Disp b r11 rcx (-1)
+  let b := emitAlu64rr b .add r11 rax
+  let wrapOkOff := b.bytes.size
+  let b := emitJccRel8 b .ae 0
+  let b := emitPop64 b r11
+  let b := emitAlu32rr b .xor rax rax
+  let b := emitRet b
+  let wrapDoneOff := b.bytes.size
+  let b :=
+    let d1 : Int := (wrapDoneOff : Int) - ((wrapSkipOff + 2 : Nat) : Int)
+    let d2 : Int := (wrapDoneOff : Int) - ((wrapOkOff + 2 : Nat) : Int)
+    b.withBytes fun bytes0 =>
+      let bs := bytes0.set! (wrapSkipOff + 1) (Int8.ofInt d1).toUInt8
+      bs.set! (wrapOkOff + 1) (Int8.ofInt d2).toUInt8
+  let b := emitMov64rm b r11 rsp helperCtxOff
+  let emitRegionTry (b : CodeBuf) (tag : Int32) (ptrOff lenOff : Int32) (checkStackGap : Bool) : CodeBuf :=
+    let b := emitPush64 b rax
+    let b := emitShift64imm b .shr rax 32
+    let b := if tag == 0 then emitTest64rr b rax rax else emitAlu64ri32 b .cmp rax tag
+    let b := emitPop64 b rax
+    let skipOff := b.bytes.size
+    let b := emitJccRel8 b .ne 0
+    let b := emitPush64 b rax
+    let b := emitMov32rr b rax rax
+    let b := emitMov64rm b r11 rsp (helperCtxOff + 8)
+    let b := emitMov64rm b r11 r11 lenOff
+    let b := emitAlu64rr b .sub r11 rcx
+    let miss1Off := b.bytes.size
+    let b := emitJccRel8 b .b 0
+    let b := emitAlu64rr b .cmp rax r11
+    let miss2Off := b.bytes.size
+    let b := emitJccRel8 b .a 0
+    let (b, gapMissOff?) :=
+      if checkStackGap && cfg.stackFrameSize > 0 then
+        let b := emitPush64 b rax
+        let sh := Nat.log2 cfg.stackFrameSize
+        let b := emitShift64imm b .shr rax sh.toUInt8
+        let b := emitTest64ri32 b rax 1
+        let b := emitPop64 b rax
+        let goff := b.bytes.size
+        let b := emitJccRel8 b .ne 0
+        (b, some goff)
+      else (b, none)
+    let b := emitMov64rm b r11 rsp (helperCtxOff + 8)
+    let b := emitMov64rm b r11 r11 ptrOff
+    let b := emitAlu64rr b .add rax r11
+    let b := emitAlu64ri32 b .add rsp 8
+    let b := emitPop64 b r11
+    let b := emitRet b
+    let missLandOff := b.bytes.size
+    let b := emitPop64 b rax
+    let b := emitMov64rm b r11 rsp helperCtxOff
+    let afterOff := b.bytes.size
+    let patchRel8 (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
+      let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
+      buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
+    b.withBytes fun bytes0 =>
+      let bytes := patchRel8 bytes0 skipOff afterOff
+      let bytes := patchRel8 bytes miss1Off missLandOff
+      let bytes := patchRel8 bytes miss2Off missLandOff
+      match gapMissOff? with
+      | some goff => patchRel8 bytes goff missLandOff
+      | none => bytes
+  let inpPtr := if writable then ctxOffInputWptr else ctxOffInputPtr
+  let inpLen := if writable then ctxOffInputWlen else ctxOffInputLen
+  let hpPtr  := if writable then ctxOffHeapWptr  else ctxOffHeapPtr
+  let hpLen  := if writable then ctxOffHeapWlen  else ctxOffHeapLen
+  let stPtr  := if writable then ctxOffStackWptr else ctxOffStackPtr
+  let stLen  := if writable then ctxOffStackWlen else ctxOffStackLen
+  let b := emitRegionTry b 2 stPtr stLen cfg.enableStackFrameGaps
+  let b := emitRegionTry b 4 inpPtr inpLen false
+  let b := emitRegionTry b 3 hpPtr hpLen false
+  let b :=
+    if writable then b
+    else if ver.lowerRodataVaddr then
+      emitRegionTry b 0 ctxOffRodataPtr ctxOffRodataLen false
+    else
+      let b := emitPush64 b rax
+      let b := emitMov64rm b r11 rsp (helperCtxOff + 8)
+      let b := emitMov64rm b r11 r11 ctxOffRodataVaddr
+      let b := emitAlu64rr b .sub rax r11
+      let miss1Off := b.bytes.size
+      let b := emitJccRel8 b .b 0
+      let b := emitMov64rm b r11 rsp (helperCtxOff + 8)
+      let b := emitMov64rm b r11 r11 ctxOffRodataLen
+      let b := emitAlu64rr b .sub r11 rcx
+      let miss2Off := b.bytes.size
+      let b := emitJccRel8 b .b 0
+      let b := emitAlu64rr b .cmp rax r11
+      let miss3Off := b.bytes.size
+      let b := emitJccRel8 b .a 0
+      let b := emitMov64rm b r11 rsp (helperCtxOff + 8)
+      let b := emitMov64rm b r11 r11 ctxOffRodataPtr
+      let b := emitAlu64rr b .add rax r11
+      let b := emitAlu64ri32 b .add rsp 8
+      let b := emitPop64 b r11
+      let b := emitRet b
+      let missLandOff := b.bytes.size
+      let b := emitPop64 b rax
+      let b := emitMov64rm b r11 rsp helperCtxOff
+      let patchRel8 (buf : ByteArray) (jmpOff tgtOff : Nat) : ByteArray :=
+        let delta : Int := (tgtOff : Int) - ((jmpOff + 2 : Nat) : Int)
+        buf.set! (jmpOff + 1) (Int8.ofInt delta).toUInt8
+      b.withBytes fun bytes0 =>
+        let bytes := patchRel8 bytes0 miss1Off missLandOff
+        let bytes := patchRel8 bytes miss2Off missLandOff
+        patchRel8 bytes miss3Off missLandOff
+  let extCtxOff : Int32 := helperCtxOff + 32
+  let extEntryRspOff : Int32 := frameOffEntryRsp + 56
+  let b := emitPush64 b r10
+  let b := emitPush64 b r12
+  let b := emitPush64 b r13
+  let b := emitPush64 b r14
+  let b := emitMov64rm b r11 rsp extCtxOff
+  let b := emitMov64rm b r12 r11 ctxOffExtRegionsCount
+  let b := emitTest64rr b r12 r12
+  let skipExtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitMov64rm b r11 r11 ctxOffExtRegionsPtr
+  let b := emitTest64rr b r11 r11
+  let nullExtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitAlu32rr b .xor r13 r13
+  let bsLoopOff := b.bytes.size
+  let b := emitAlu64rr b .cmp r13 r12
+  let bsDonePatch := b.bytes.size + 2
+  let b := emitJccRel32 b .ae 0
+  let b := emitMov64rr b r14 r12
+  let b := emitAlu64rr b .sub r14 r13
+  let b := emitShift64imm b .shr r14 1
+  let b := emitAlu64rr b .add r14 r13
+  let b := emitMov64rr b r10 r14
+  let b := emitShift64imm b .shl r10 5
+  let b := emitAlu64rr b .add r10 r11
+  let b := emitMov64rm b r10 r10 0
+  let b := emitAlu64rr b .cmp rax r10
+  let b := emitCmovcc64rr b .b r12 r14
+  let b := emitLea64Disp b r14 r14 1
+  let b := emitCmovcc64rr b .ae r13 r14
+  let bsBackPatch := b.bytes.size + 1
+  let b := emitJmpRel32 b 0
+  let bsDoneOff := b.bytes.size
+  let b := emitTest64rr b r13 r13
+  let loZeroPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .e 0
+  let b := emitAlu64ri32 b .sub r13 1
+  let b := emitShift64imm b .shl r13 5
+  let b := emitAlu64rr b .add r11 r13
+  let b := emitMov64rr b r12 rax
+  let b := emitMov64rm b r13 r11 0
+  let b := emitAlu64rr b .sub r12 r13
+  let belowPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitMov64rm b r13 r11 8
+  let b := emitAlu64rr b .sub r13 rcx
+  let lenLtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .b 0
+  let b := emitAlu64rr b .cmp r12 r13
+  let offGtPatch := b.bytes.size + 2
+  let b := emitJccRel32 b .a 0
+  let (b, wrPatches?) :=
+    if writable then
+      let b := emitMov32rm b r13 r11 24
+      let b := emitAlu32ri32 b .and r13 3
+      let b := emitAlu32ri32 b .cmp r13 1
+      let hitP := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      let b := emitAlu32ri32 b .cmp r13 2
+      let cowP := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      let failP := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      (b, some (hitP, cowP, failP))
+    else (b, none)
+  let hitOff := b.bytes.size
+  let b := emitMov64rm b rax r11 16
+  let b := emitAlu64rr b .add rax r12
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitRet b
+  let failOff := b.bytes.size
+  let b := emitPop64 b r14
+  let b := emitPop64 b r13
+  let b := emitPop64 b r12
+  let b := emitPop64 b r10
+  let b := emitPop64 b r11
+  let b := emitAlu32rr b .xor rax rax
+  let b := emitRet b
+  let (b, cowInfo?) :=
+    if writable then
+      let cowOff := b.bytes.size
+      let b := emitMov64rm b r13 rsp extCtxOff
+      let b := emitMov64rm b r14 r13 ctxOffSyscallTramp
+      let b := emitAlu32rr (emitJccRel8 (emitTest64rr b x64Cu x64Cu) .ge 3) .xor r14 r14
+      let b := emitTest64rr b r14 r14
+      let cowNullPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      let b := emitPush64 b rax
+      let b := emitPush64 b rcx
+      let b := emitPush64 b rdx
+      let b := emitPush64 b rsi
+      let b := emitPush64 b rdi
+      let b := emitPush64 b r8
+      let b := emitPush64 b r9
+      let b := emitMov64rr b rdi r13
+      let b := emitMov64mr b rdi ctxOffCu x64Cu
+      let b := emitMov64mr b rdi ctxOffFaultVaddr rax
+      let b := emitMov32mr b rdi ctxOffFaultLen rcx
+      let b := emitMov32mi b rdi ctxOffFaultKind faultKindStoreAv.toUInt32
+      let b := emitMov32mi b rdi ctxOffExitCode 0
+      let b := emitPush64 (emitMovqGprFromXmm b rax 5) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 6) rax
+      let b := emitCallReg b r14
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 6 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 5 rax
+      let b := emitMov64rm b x64Cu r13 ctxOffCu
+      let b := emitMov32rm b rax r13 ctxOffExitCode
+      let b := emitTest32rr b rax rax
+      let cowErrPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      let b :=
+        match refreshWinTablesTgt? with
+        | some refTgt =>
+          let b := emitMov64rr b rdi r13
+          let b := emitMov64rm b rsi rsp (extEntryRspOff + 56)
+          emitCallFixup b refTgt
+        | none => b
+      let b := emitPop64 b r9
+      let b := emitPop64 b r8
+      let b := emitPop64 b rdi
+      let b := emitPop64 b rsi
+      let b := emitPop64 b rdx
+      let b := emitPop64 b rcx
+      let b := emitPop64 b rax
+      let b := emitPop64 b r14
+      let b := emitPop64 b r13
+      let b := emitPop64 b r12
+      let b := emitPop64 b r10
+      let b := emitPop64 b r11
+      let cowRetryPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      let cowFailPopOff := b.bytes.size
+      let b := emitPop64 b r9
+      let b := emitPop64 b r8
+      let b := emitPop64 b rdi
+      let b := emitPop64 b rsi
+      let b := emitPop64 b rdx
+      let b := emitPop64 b rcx
+      let b := emitPop64 b rax
+      let cowFailJmpPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      let growCheckOff := b.bytes.size
+      let b := emitMov32rm b r13 r11 24
+      let b := emitAlu32ri32 b .and r13 6
+      let growCowPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      let growFailPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      (b, some (cowOff, cowNullPatch, cowErrPatch, cowRetryPatch, cowFailPopOff, cowFailJmpPatch,
+                growCheckOff, growCowPatch, growFailPatch))
+    else
+      let cowOff := b.bytes.size
+      let b := emitMov64rm b r13 rsp extCtxOff
+      let b := emitMov64rm b r14 r13 ctxOffSyscallTramp
+      let b := emitTest64rr b r14 r14
+      let cowNullPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .e 0
+      let b := emitPush64 b rax
+      let b := emitPush64 b rcx
+      let b := emitPush64 b rdx
+      let b := emitPush64 b rsi
+      let b := emitPush64 b rdi
+      let b := emitPush64 b r8
+      let b := emitPush64 b r9
+      let b := emitMov64rr b rdi r13
+      let b := emitMov64mr b rdi ctxOffCu x64Cu
+      let b := emitMov64mr b rdi ctxOffFaultVaddr rax
+      let b := emitMov32mr b rdi ctxOffFaultLen rcx
+      let b := emitMov32mi b rdi ctxOffFaultKind faultKindLoadAv.toUInt32
+      let b := emitMov32mi b rdi ctxOffExitCode 0
+      let b := emitPush64 (emitMovqGprFromXmm b rax 0) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 1) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 2) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 3) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 4) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 5) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 6) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 7) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 8) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 9) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 10) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 11) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 12) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 13) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 14) rax
+      let b := emitPush64 (emitMovqGprFromXmm b rax 15) rax
+      let b := emitCallReg b r14
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 15 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 14 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 13 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 12 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 11 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 10 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 9 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 8 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 7 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 6 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 5 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 4 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 3 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 2 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 1 rax
+      let b := emitMovqXmmFromGpr (emitPop64 b rax) 0 rax
+      let b := emitMov64rm b x64Cu r13 ctxOffCu
+      let b := emitMov32rm b rax r13 ctxOffExitCode
+      let b := emitTest32rr b rax rax
+      let cowErrPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      let b :=
+        match refreshWinTablesTgt? with
+        | some refTgt =>
+          let b := emitMov64rr b rdi r13
+          let b := emitMov64rm b rsi rsp (extEntryRspOff + 56)
+          emitCallFixup b refTgt
+        | none => b
+      let b := emitPop64 b r9
+      let b := emitPop64 b r8
+      let b := emitPop64 b rdi
+      let b := emitPop64 b rsi
+      let b := emitPop64 b rdx
+      let b := emitPop64 b rcx
+      let b := emitPop64 b rax
+      let b := emitPop64 b r14
+      let b := emitPop64 b r13
+      let b := emitPop64 b r12
+      let b := emitPop64 b r10
+      let b := emitPop64 b r11
+      let cowRetryPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      let cowFailPopOff := b.bytes.size
+      let b := emitPop64 b r9
+      let b := emitPop64 b r8
+      let b := emitPop64 b rdi
+      let b := emitPop64 b rsi
+      let b := emitPop64 b rdx
+      let b := emitPop64 b rcx
+      let b := emitPop64 b rax
+      let cowFailJmpPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      let growCheckOff := b.bytes.size
+      let b := emitMov32rm b r13 r11 24
+      let b := emitAlu32ri32 b .and r13 8
+      let growCowPatch := b.bytes.size + 2
+      let b := emitJccRel32 b .ne 0
+      let growFailPatch := b.bytes.size + 1
+      let b := emitJmpRel32 b 0
+      (b, some (cowOff, cowNullPatch, cowErrPatch, cowRetryPatch, cowFailPopOff, cowFailJmpPatch,
+                growCheckOff, growCowPatch, growFailPatch))
+  b.withBytes fun bytes0 =>
+    let bytes := patchRel32At bytes0 skipExtPatch failOff
+    let bytes := patchRel32At bytes nullExtPatch failOff
+    let bytes := patchRel32At bytes bsDonePatch bsDoneOff
+    let bytes := patchRel32At bytes bsBackPatch bsLoopOff
+    let bytes := patchRel32At bytes loZeroPatch failOff
+    let bytes := patchRel32At bytes belowPatch failOff
+    let bytes := match wrPatches?, cowInfo? with
+      | some (hitP, cowP, failP),
+        some (cowOff, cowNullP, cowErrP, cowRetryP, cowFailPopOff, cowFailJmpP,
+              growCheckOff, growCowP, growFailP) =>
+        let bytes := patchRel32At bytes lenLtPatch growCheckOff
+        let bytes := patchRel32At bytes offGtPatch growCheckOff
+        let bytes := patchRel32At bytes growCowP cowOff
+        let bytes := patchRel32At bytes growFailP failOff
+        let bytes := patchRel32At bytes hitP hitOff
+        let bytes := patchRel32At bytes cowP cowOff
+        let bytes := patchRel32At bytes failP failOff
+        let bytes := patchRel32At bytes cowNullP failOff
+        let bytes := patchRel32At bytes cowErrP cowFailPopOff
+        let bytes := patchRel32At bytes cowRetryP retryTopOff
+        patchRel32At bytes cowFailJmpP failOff
+      | none,
+        some (cowOff, cowNullP, cowErrP, cowRetryP, cowFailPopOff, cowFailJmpP,
+              growCheckOff, growCowP, growFailP) =>
+        let bytes := patchRel32At bytes lenLtPatch growCheckOff
+        let bytes := patchRel32At bytes offGtPatch growCheckOff
+        let bytes := patchRel32At bytes growCowP cowOff
+        let bytes := patchRel32At bytes growFailP failOff
+        let bytes := patchRel32At bytes cowNullP failOff
+        let bytes := patchRel32At bytes cowErrP cowFailPopOff
+        let bytes := patchRel32At bytes cowRetryP retryTopOff
+        patchRel32At bytes cowFailJmpP failOff
+      | _, _ =>
+        let bytes := patchRel32At bytes lenLtPatch failOff
+        patchRel32At bytes offGtPatch failOff
+    bytes
+
+private def emitX64TranslateHelperFast (ver : Version) (cfg : AgaveConfig) (writable : Bool)
+    (b : CodeBuf) (refreshWinTablesTgt? : Option UInt32) : CodeBuf :=
+  match refreshWinTablesTgt? with
+  | some refTgt =>
+    if !cfg.enableStackFrameGaps || (decide (cfg.stackFrameSize > 0) && Nat.log2 cfg.stackFrameSize == 12) then
+      let tmpl :=
+        if ver.lowerRodataVaddr then
+          if cfg.enableStackFrameGaps then
+            if writable then trTmpl111 else trTmpl110
+          else
+            if writable then trTmpl101 else trTmpl100
+        else
+          if cfg.enableStackFrameGaps then
+            if writable then trTmpl011 else trTmpl010
+          else
+            if writable then trTmpl001 else trTmpl000
+      match b with
+      | ⟨bytes, pcOffs, fixups⟩ =>
+        let base := bytes.size.toUInt32
+        ⟨bytes ++ tmpl.1, pcOffs, replayFixups base (fun _ => refTgt) tmpl.2 fixups⟩
+    else emitX64TranslateHelperSlow ver cfg writable b (some refTgt)
+  | none => emitX64TranslateHelperSlow ver cfg writable b none
+
+@[csimp] theorem emitX64TranslateHelper_eq_fast :
+    @emitX64TranslateHelper = @emitX64TranslateHelperFast := by
+  funext ver cfg writable b refresh?
+  unfold emitX64TranslateHelperFast
+  cases refresh? with
+  | none => rfl
+  | some refTgt =>
+    dsimp only
+    by_cases hc : (!cfg.enableStackFrameGaps || (decide (cfg.stackFrameSize > 0) && Nat.log2 cfg.stackFrameSize == 12)) = true
+    · simp only [hc, ↓reduceIte]
+      have hstd : cfg.enableStackFrameGaps = false ∨ (cfg.stackFrameSize > 0 ∧ Nat.log2 cfg.stackFrameSize = 12) := by
+        rcases Bool.or_eq_true_iff.mp hc with h1 | h2
+        · left; simpa using h1
+        · right
+          rcases Bool.and_eq_true_iff.mp h2 with ⟨ha, hb⟩
+          exact ⟨of_decide_eq_true ha, beq_iff_eq.mp hb⟩
+      rw [translateHelper_shifted ver cfg writable b refTgt hstd]
+      cases b
+      cases hv : ver.lowerRodataVaddr <;> cases hg : cfg.enableStackFrameGaps <;> cases writable <;>
+        simp [hv, hg, trTmpl000, trTmpl001, trTmpl010, trTmpl011, trTmpl100, trTmpl101, trTmpl110, trTmpl111]
+    · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+      rfl
+
+#trjitt_verify_axioms emitX64TranslateHelper_eq_fast
+
+end RuntimeTemplates
+
 end Trjitt.Backend.X64EmitOps
+

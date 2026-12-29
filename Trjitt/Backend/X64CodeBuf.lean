@@ -1301,4 +1301,497 @@ end StepSpecLifters
 #trjitt_verify_axioms step_ret
 #trjitt_verify_axioms x64StepSpec_of_stateAt_reg
 
+/-! ## 6. Translation-Invariant Pre-Baked `CodeBuf` Template Algebra (`ShiftEmit`) -/
+
+section ShiftEmit
+
+abbrev emptyCodeBuf : CodeBuf := ⟨ByteArray.empty, #[], ⟨ByteArray.empty, rfl⟩⟩
+
+theorem ba_append_empty (a : ByteArray) : a ++ ByteArray.empty = a := by
+  apply ByteArray.ext; apply Array.ext'; simp
+
+theorem ba_empty_append (a : ByteArray) : ByteArray.empty ++ a = a := by
+  apply ByteArray.ext; apply Array.ext'; simp
+
+theorem ba_append_assoc (a b c : ByteArray) : (a ++ b) ++ c = a ++ (b ++ c) := by
+  apply ByteArray.ext; apply Array.ext'; simp [List.append_assoc]
+
+theorem ba_push_append (a b : ByteArray) (v : UInt8) : (a ++ b).push v = a ++ b.push v := by
+  apply ByteArray.ext; apply Array.ext'; simp
+
+theorem ba_pushPair_append (a b : ByteArray) (u v : UInt8) :
+    CodeBuf.pushPair (a ++ b) u v = a ++ CodeBuf.pushPair b u v := by
+  simp only [CodeBuf.pushPair, ba_push_append]
+
+theorem ba_pushTriple_append (a b : ByteArray) (u v w : UInt8) :
+    CodeBuf.pushTriple (a ++ b) u v w = a ++ CodeBuf.pushTriple b u v w := by
+  simp only [CodeBuf.pushTriple, ba_push_append]
+
+theorem ba_pushBytes_append (a b : ByteArray) (bs : List UInt8) :
+    CodeBuf.pushBytes (a ++ b) bs = a ++ CodeBuf.pushBytes b bs := by
+  induction bs generalizing b with
+  | nil => rfl
+  | cons x xs ih => simp only [CodeBuf.pushBytes, ba_push_append, ih]
+
+theorem ba_pushByteList_append (a b : ByteArray) (bs : List Byte) :
+    pushByteList (a ++ b) bs = a ++ pushByteList b bs := by
+  rw [pushByteList_eq_pushBytes, pushByteList_eq_pushBytes, ba_pushBytes_append]
+
+theorem ba_appendWord_append (a b : ByteArray) (v : UInt32) :
+    CodeBuf.appendWord (a ++ b) v = a ++ CodeBuf.appendWord b v := by
+  rw [CodeBuf.appendWord_eq_pushWord]
+  simp only [CodeBuf.pushWord, ba_push_append]
+
+theorem ba_pushLe32_append (a b : ByteArray) (v : UInt32) :
+    pushLe32 (a ++ b) v = a ++ pushLe32 b v := by
+  rw [pushLe32_eq, pushLe32_eq, ba_pushByteList_append]
+
+theorem ba_pushLe32i_append (a b : ByteArray) (v : Int32) :
+    pushLe32i (a ++ b) v = a ++ pushLe32i b v := by
+  rw [pushLe32i_eq, pushLe32i_eq, ba_pushByteList_append]
+
+theorem ba_pushLe64_append (a b : ByteArray) (v : UInt64) :
+    pushLe64 (a ++ b) v = a ++ pushLe64 b v := by
+  rw [pushLe64_eq, pushLe64_eq, ba_pushByteList_append]
+
+theorem ba_pushRexOpt_append (a b : ByteArray) (r xx bb : Bool) :
+    pushRexOpt (a ++ b) r xx bb = a ++ pushRexOpt b r xx bb := by
+  rw [pushRexOpt_eq, pushRexOpt_eq, ba_pushByteList_append]
+
+theorem ba_pushMemRM_append (a b : ByteArray) (f : Nat) (base : X64Reg) (disp : Int32) :
+    pushMemRM (a ++ b) f base disp = a ++ pushMemRM b f base disp := by
+  rw [pushMemRM_eq, pushMemRM_eq, ba_pushByteList_append]
+
+theorem ba_pushSibRM_append (a b : ByteArray) (f : Nat) (base idx : X64Reg) (sc : Fin 4) (disp : Int32) :
+    pushSibRM (a ++ b) f base idx sc disp = a ++ pushSibRM b f base idx sc disp := by
+  rw [pushSibRM_eq, pushSibRM_eq, ba_pushByteList_append]
+
+theorem ba_pushMovq_append (a b : ByteArray) (opc xmm : UInt8) (gpr : X64Reg) :
+    pushMovq (a ++ b) opc xmm gpr = a ++ pushMovq b opc xmm gpr := by
+  simp only [pushMovq, ba_push_append]
+
+private theorem list_set_append (xs ys : List UInt8) (k : Nat) (v : UInt8) :
+    (xs ++ ys).set (xs.length + k) v = xs ++ ys.set k v := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    have hidx : (x :: xs).length + k = (xs.length + k) + 1 := by simp [Nat.add_right_comm, Nat.add_assoc]
+    rw [List.cons_append, hidx, List.set_cons_succ, ih, List.cons_append]
+
+theorem ba_set_append (a b : ByteArray) (k : Nat) (v : UInt8) :
+    (a ++ b).set! (a.size + k) v = a ++ b.set! k v := by
+  apply ByteArray.ext
+  apply Array.ext'
+  have hd : ∀ (x : ByteArray) (i : Nat) (u : UInt8), (x.set! i u).data = x.data.setIfInBounds i u := by
+    intro ⟨xd⟩ i u; rfl
+  rw [hd, ByteArray.data_append, ByteArray.data_append, hd]
+  simp only [ByteArray.size, Array.toList_setIfInBounds, Array.toList_append, ← Array.length_toList]
+  exact list_set_append a.data.toList b.data.toList k v
+
+theorem ba_patchU32LE_append (a b : ByteArray) (k : Nat) (w : UInt32) :
+    CodeBuf.patchU32LE (a ++ b) (a.size + k) w = a ++ CodeBuf.patchU32LE b k w := by
+  unfold CodeBuf.patchU32LE
+  simp only [Nat.add_assoc, ba_set_append]
+
+theorem ba_patchI32LE_append (a b : ByteArray) (k : Nat) (d : Int32) :
+    CodeBuf.patchI32LE (a ++ b) (a.size + k) d = a ++ CodeBuf.patchI32LE b k d :=
+  ba_patchU32LE_append a b k d.toUInt32
+
+theorem nat_add_toUInt32 (a b : Nat) : (a + b).toUInt32 = a.toUInt32 + b.toUInt32 := by
+  apply UInt32.toNat_inj.mp
+  simp [Nat.toUInt32, UInt32.toNat_add, Nat.add_mod]
+
+/-- Replay pre-baked template fixups onto `fx₀` shifted by `base` and mapped through `mapTgt`. -/
+@[inline] def replayFixups (base : UInt32) (mapTgt : UInt32 → UInt32)
+    (arr : Array FixupSlab.Entry) (fx₀ : FixupSlab) : FixupSlab :=
+  arr.foldl (fun s (pos, sym, kind) =>
+    CodeBuf.pushFixup s (base + pos) (mapTgt sym) kind) fx₀
+
+theorem replayFixups_empty (base : UInt32) (mapTgt : UInt32 → UInt32) (fx₀ : FixupSlab) :
+    replayFixups base mapTgt #[] fx₀ = fx₀ := rfl
+
+theorem emptyCodeBuf_fixups : emptyCodeBuf.fixups = #[] := by
+  unfold emptyCodeBuf CodeBuf.fixups FixupSlab.toArray FixupSlab.size
+  have h0 : ByteArray.empty.size / 9 = 0 := rfl
+  simp [h0]
+
+theorem replayFixups_push (base : UInt32) (mapTgt : UInt32 → UInt32)
+    (arr : Array FixupSlab.Entry) (e : FixupSlab.Entry) (fx₀ : FixupSlab) :
+    replayFixups base mapTgt (arr.push e) fx₀ =
+      CodeBuf.pushFixup (replayFixups base mapTgt arr fx₀) (base + e.1) (mapTgt e.2.1) e.2.2 := by
+  unfold replayFixups
+  rw [Array.foldl_push]
+
+/-- Lockstep translation invariance: running an emitter from `b₀` appends the exact bytes of running
+    it from `emptyCodeBuf` and shifts all recorded fixups by `b₀.bytes.size.toUInt32`. -/
+class ShiftedFx (b₀ : CodeBuf) (mapTgt : UInt32 → UInt32) (be bf : CodeBuf) : Prop where
+  bytes_eq : bf.bytes = b₀.bytes ++ be.bytes
+  pcs_eq   : bf.pcOffs = b₀.pcOffs
+  fx_eq    : bf.fixupData = replayFixups b₀.bytes.size.toUInt32 mapTgt be.fixups b₀.fixupData
+
+theorem ShiftedFx.size_eq {b₀ : CodeBuf} {m : UInt32 → UInt32} {be bf : CodeBuf}
+    (h : ShiftedFx b₀ m be bf) : bf.bytes.size = b₀.bytes.size + be.bytes.size := by
+  rw [h.bytes_eq, ByteArray.size_append]
+
+theorem ShiftedFx.to_emitByteArray {b₀ : CodeBuf} {m : UInt32 → UInt32} {be bf : CodeBuf}
+    (h : ShiftedFx b₀ m be bf) (hfx : be.fixups = #[]) :
+    bf = b₀.emitByteArray be.bytes := by
+  cases bf; cases b₀
+  rcases h with ⟨hb, hp, hf⟩
+  rw [hfx, replayFixups_empty] at hf
+  dsimp only [CodeBuf.emitByteArray] at *
+  subst hb; subst hp; subst hf; rfl
+
+theorem ShiftedFx.to_template {b₀ : CodeBuf} {m : UInt32 → UInt32} {be bf : CodeBuf}
+    (h : ShiftedFx b₀ m be bf) :
+    bf = ⟨b₀.bytes ++ be.bytes, b₀.pcOffs,
+          replayFixups b₀.bytes.size.toUInt32 m be.fixups b₀.fixupData⟩ := by
+  cases bf
+  rcases h with ⟨hb, hp, hf⟩
+  dsimp only at *
+  subst hb; subst hp; subst hf; rfl
+
+instance ShiftedFx.base (b₀ : CodeBuf) (m : UInt32 → UInt32) :
+    ShiftedFx b₀ m emptyCodeBuf b₀ where
+  bytes_eq := (ba_append_empty b₀.bytes).symm
+  pcs_eq := rfl
+  fx_eq := by rw [emptyCodeBuf_fixups, replayFixups_empty]
+
+theorem ShiftedFx.of_withBytes {b₀ : CodeBuf} {m : UInt32 → UInt32} {be bf : CodeBuf}
+    {f : ByteArray → ByteArray}
+    (hf : ∀ x, f (b₀.bytes ++ x) = b₀.bytes ++ f x)
+    [h : ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (be.withBytes f) (bf.withBytes f) where
+  bytes_eq := by
+    have hb := h.bytes_eq
+    rcases be with ⟨eb, _, _⟩; rcases bf with ⟨fb, _, _⟩
+    dsimp only [CodeBuf.withBytes] at *
+    rw [hb, hf]
+  pcs_eq := by rcases bf with ⟨_, _, _⟩; exact h.pcs_eq
+  fx_eq := by
+    have hf := h.fx_eq
+    rcases be with ⟨_, _, _⟩; rcases bf with ⟨_, _, _⟩
+    exact hf
+
+macro "x64_shift_pure" fn:ident : tactic => `(tactic| (
+  unfold $fn
+  refine ShiftedFx.of_withBytes (fun _ => ?_)
+  try (split <;> simp only [ba_pushSibRM_append, ba_pushMovq_append, ba_pushMemRM_append,
+    ba_pushRexOpt_append, ba_pushLe32i_append, ba_pushLe32_append, ba_pushLe64_append,
+    ba_pushByteList_append, ba_pushBytes_append, ba_appendWord_append,
+    ba_pushTriple_append, ba_pushPair_append, ba_push_append, ba_append_assoc])
+  try simp only [ba_pushSibRM_append, ba_pushMovq_append, ba_pushMemRM_append,
+    ba_pushRexOpt_append, ba_pushLe32i_append, ba_pushLe32_append, ba_pushLe64_append,
+    ba_pushByteList_append, ba_pushBytes_append, ba_appendWord_append,
+    ba_pushTriple_append, ba_pushPair_append, ba_push_append, ba_append_assoc]))
+
+instance shifted_emitX64List {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (bs : List Byte)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitX64List be bs) (emitX64List bf bs) := by x64_shift_pure emitX64List
+instance shifted_emitMovqXmmFromGpr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (x : UInt8) (g : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovqXmmFromGpr be x g) (emitMovqXmmFromGpr bf x g) := by x64_shift_pure emitMovqXmmFromGpr
+instance shifted_emitMovqGprFromXmm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (g : X64Reg) (x : UInt8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovqGprFromXmm be g x) (emitMovqGprFromXmm bf g x) := by x64_shift_pure emitMovqGprFromXmm
+instance shifted_emitMov64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64rr be d s) (emitMov64rr bf d s) := by x64_shift_pure emitMov64rr
+instance shifted_emitMov32rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov32rr be d s) (emitMov32rr bf d s) := by x64_shift_pure emitMov32rr
+instance shifted_emitMov64ri {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (i : UInt64)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64ri be d i) (emitMov64ri bf d i) := by x64_shift_pure emitMov64ri
+instance shifted_emitMov64ri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (i : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64ri32 be d i) (emitMov64ri32 bf d i) := by x64_shift_pure emitMov64ri32
+instance shifted_emitMov32ri {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (i : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov32ri be d i) (emitMov32ri bf d i) := by x64_shift_pure emitMov32ri
+instance shifted_emitMovsxd {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovsxd be d s) (emitMovsxd bf d s) := by x64_shift_pure emitMovsxd
+instance shifted_emitMovzx8_64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovzx8_64 be d s) (emitMovzx8_64 bf d s) := by x64_shift_pure emitMovzx8_64
+instance shifted_emitMovzx16_64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovzx16_64 be d s) (emitMovzx16_64 bf d s) := by x64_shift_pure emitMovzx16_64
+instance shifted_emitMovsx8_64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovsx8_64 be d s) (emitMovsx8_64 bf d s) := by x64_shift_pure emitMovsx8_64
+instance shifted_emitMovsx16_64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovsx16_64 be d s) (emitMovsx16_64 bf d s) := by x64_shift_pure emitMovsx16_64
+instance shifted_emitSetcc8r {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (cc : X64Cond) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitSetcc8r be cc d) (emitSetcc8r bf cc d) := by x64_shift_pure emitSetcc8r
+instance shifted_emitMov64rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64rm be d base disp) (emitMov64rm bf d base disp) := by x64_shift_pure emitMov64rm
+instance shifted_emitMov32rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov32rm be d base disp) (emitMov32rm bf d base disp) := by x64_shift_pure emitMov32rm
+instance shifted_emitMovzx8rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovzx8rm be d base disp) (emitMovzx8rm bf d base disp) := by x64_shift_pure emitMovzx8rm
+instance shifted_emitMovzx16rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMovzx16rm be d base disp) (emitMovzx16rm bf d base disp) := by x64_shift_pure emitMovzx16rm
+instance shifted_emitMov64rmSib {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base idx : X64Reg) (sc : Fin 4) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64rmSib be d base idx sc disp) (emitMov64rmSib bf d base idx sc disp) := by x64_shift_pure emitMov64rmSib
+instance shifted_emitMov64mr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64mr be base disp s) (emitMov64mr bf base disp s) := by x64_shift_pure emitMov64mr
+instance shifted_emitMov32mr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov32mr be base disp s) (emitMov32mr bf base disp s) := by x64_shift_pure emitMov32mr
+instance shifted_emitMov16mr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov16mr be base disp s) (emitMov16mr bf base disp s) := by x64_shift_pure emitMov16mr
+instance shifted_emitMov8mr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov8mr be base disp s) (emitMov8mr bf base disp s) := by x64_shift_pure emitMov8mr
+instance shifted_emitMov64mi {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (base : X64Reg) (disp imm : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov64mi be base disp imm) (emitMov64mi bf base disp imm) := by x64_shift_pure emitMov64mi
+instance shifted_emitMov32mi {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (base : X64Reg) (disp : Int32) (imm : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMov32mi be base disp imm) (emitMov32mi bf base disp imm) := by x64_shift_pure emitMov32mi
+instance shifted_emitXor64rm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitXor64rm be d base disp) (emitXor64rm bf d base disp) := by x64_shift_pure emitXor64rm
+instance shifted_emitAlu64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64AluOp) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitAlu64rr be op d s) (emitAlu64rr bf op d s) := by x64_shift_pure emitAlu64rr
+instance shifted_emitAlu32rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64AluOp) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitAlu32rr be op d s) (emitAlu32rr bf op d s) := by x64_shift_pure emitAlu32rr
+instance shifted_emitAlu64ri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64AluOp) (d : X64Reg) (imm : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitAlu64ri32 be op d imm) (emitAlu64ri32 bf op d imm) := by x64_shift_pure emitAlu64ri32
+instance shifted_emitAlu32ri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64AluOp) (d : X64Reg) (imm : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitAlu32ri32 be op d imm) (emitAlu32ri32 bf op d imm) := by x64_shift_pure emitAlu32ri32
+instance shifted_emitAdc64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitAdc64rr be d s) (emitAdc64rr bf d s) := by x64_shift_pure emitAdc64rr
+instance shifted_emitSbb64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitSbb64rr be d s) (emitSbb64rr bf d s) := by x64_shift_pure emitSbb64rr
+instance shifted_emitCmovcc64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (cc : X64Cond) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitCmovcc64rr be cc d s) (emitCmovcc64rr bf cc d s) := by x64_shift_pure emitCmovcc64rr
+instance shifted_emitTest64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (x y : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitTest64rr be x y) (emitTest64rr bf x y) := by x64_shift_pure emitTest64rr
+instance shifted_emitTest32rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (x y : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitTest32rr be x y) (emitTest32rr bf x y) := by x64_shift_pure emitTest32rr
+instance shifted_emitTest64ri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (x : X64Reg) (imm : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitTest64ri32 be x imm) (emitTest64ri32 bf x imm) := by x64_shift_pure emitTest64ri32
+instance shifted_emitTest32ri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (x : X64Reg) (imm : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitTest32ri32 be x imm) (emitTest32ri32 bf x imm) := by x64_shift_pure emitTest32ri32
+instance shifted_emitNeg64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitNeg64 be d) (emitNeg64 bf d) := by x64_shift_pure emitNeg64
+instance shifted_emitNeg32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitNeg32 be d) (emitNeg32 bf d) := by x64_shift_pure emitNeg32
+instance shifted_emitImul64rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitImul64rr be d s) (emitImul64rr bf d s) := by x64_shift_pure emitImul64rr
+instance shifted_emitImul32rr {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitImul32rr be d s) (emitImul32rr bf d s) := by x64_shift_pure emitImul32rr
+instance shifted_emitImul64rri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg) (imm : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitImul64rri32 be d s imm) (emitImul64rri32 bf d s imm) := by x64_shift_pure emitImul64rri32
+instance shifted_emitImul32rri32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d s : X64Reg) (imm : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitImul32rri32 be d s imm) (emitImul32rri32 bf d s imm) := by x64_shift_pure emitImul32rri32
+instance shifted_emitMul64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitMul64 be s) (emitMul64 bf s) := by x64_shift_pure emitMul64
+instance shifted_emitImul64Wide {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitImul64Wide be s) (emitImul64Wide bf s) := by x64_shift_pure emitImul64Wide
+instance shifted_emitDiv64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitDiv64 be s) (emitDiv64 bf s) := by x64_shift_pure emitDiv64
+instance shifted_emitIdiv64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitIdiv64 be s) (emitIdiv64 bf s) := by x64_shift_pure emitIdiv64
+instance shifted_emitDiv32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitDiv32 be s) (emitDiv32 bf s) := by x64_shift_pure emitDiv32
+instance shifted_emitIdiv32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (s : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitIdiv32 be s) (emitIdiv32 bf s) := by x64_shift_pure emitIdiv32
+instance shifted_emitCqo {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitCqo be) (emitCqo bf) := by x64_shift_pure emitCqo
+instance shifted_emitCdq {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitCdq be) (emitCdq bf) := by x64_shift_pure emitCdq
+instance shifted_emitShift64cl {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64ShiftOp) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitShift64cl be op d) (emitShift64cl bf op d) := by x64_shift_pure emitShift64cl
+instance shifted_emitShift32cl {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64ShiftOp) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitShift32cl be op d) (emitShift32cl bf op d) := by x64_shift_pure emitShift32cl
+instance shifted_emitShift64imm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64ShiftOp) (d : X64Reg) (imm : UInt8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitShift64imm be op d imm) (emitShift64imm bf op d imm) := by x64_shift_pure emitShift64imm
+instance shifted_emitShift32imm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (op : X64ShiftOp) (d : X64Reg) (imm : UInt8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitShift32imm be op d imm) (emitShift32imm bf op d imm) := by x64_shift_pure emitShift32imm
+instance shifted_emitRor64ri8 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (imm : UInt8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitRor64ri8 be d imm) (emitRor64ri8 bf d imm) := by x64_shift_pure emitRor64ri8
+instance shifted_emitRor32ri8 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (imm : UInt8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitRor32ri8 be d imm) (emitRor32ri8 bf d imm) := by x64_shift_pure emitRor32ri8
+instance shifted_emitRor16imm {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (imm : UInt8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitRor16imm be d imm) (emitRor16imm bf d imm) := by x64_shift_pure emitRor16imm
+instance shifted_emitBswap64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitBswap64 be d) (emitBswap64 bf d) := by x64_shift_pure emitBswap64
+instance shifted_emitBswap32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitBswap32 be d) (emitBswap32 bf d) := by x64_shift_pure emitBswap32
+instance shifted_emitLeaRipRel {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitLeaRipRel be d disp) (emitLeaRipRel bf d disp) := by x64_shift_pure emitLeaRipRel
+instance shifted_emitLea64Disp {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base : X64Reg) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitLea64Disp be d base disp) (emitLea64Disp bf d base disp) := by x64_shift_pure emitLea64Disp
+instance shifted_emitLea64Sib {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (d base idx : X64Reg) (sc : Fin 4) (disp : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitLea64Sib be d base idx sc disp) (emitLea64Sib bf d base idx sc disp) := by x64_shift_pure emitLea64Sib
+instance shifted_emitJmpRel8 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (off : Int8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJmpRel8 be off) (emitJmpRel8 bf off) := by x64_shift_pure emitJmpRel8
+instance shifted_emitJmpRel32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (off : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJmpRel32 be off) (emitJmpRel32 bf off) := by x64_shift_pure emitJmpRel32
+instance shifted_emitJmpReg {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (t : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJmpReg be t) (emitJmpReg bf t) := by x64_shift_pure emitJmpReg
+instance shifted_emitJccRel8 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (cc : X64Cond) (off : Int8)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJccRel8 be cc off) (emitJccRel8 bf cc off) := by x64_shift_pure emitJccRel8
+instance shifted_emitJccRel32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (cc : X64Cond) (off : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJccRel32 be cc off) (emitJccRel32 bf cc off) := by x64_shift_pure emitJccRel32
+instance shifted_emitPush64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (r : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitPush64 be r) (emitPush64 bf r) := by x64_shift_pure emitPush64
+instance shifted_emitPop64 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (r : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitPop64 be r) (emitPop64 bf r) := by x64_shift_pure emitPop64
+instance shifted_emitCallRel32 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (off : Int32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitCallRel32 be off) (emitCallRel32 bf off) := by x64_shift_pure emitCallRel32
+instance shifted_emitCallReg {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (t : X64Reg)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitCallReg be t) (emitCallReg bf t) := by x64_shift_pure emitCallReg
+instance shifted_emitRet {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitRet be) (emitRet bf) := by x64_shift_pure emitRet
+instance shifted_emitNop {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitNop be) (emitNop bf) := by x64_shift_pure emitNop
+instance shifted_emitU8 {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (v : UInt8)
+    [h : ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (be.emitU8 v) (bf.emitU8 v) := by
+  exact ShiftedFx.of_withBytes (be := be) (bf := bf) (f := fun x => x.push v) (fun _ => ba_push_append _ _ _) (h := h)
+instance shifted_emitU16LE {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (v : UInt16)
+    [h : ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (be.emitU16LE v) (bf.emitU16LE v) := by
+  exact ShiftedFx.of_withBytes (be := be) (bf := bf) (f := fun x => CodeBuf.pushPair x v.toUInt8 (v >>> 8).toUInt8)
+    (fun _ => ba_pushPair_append _ _ _ _) (h := h)
+instance shifted_emitU32LE {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (v : UInt32)
+    [h : ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (be.emitU32LE v) (bf.emitU32LE v) := by
+  exact ShiftedFx.of_withBytes (be := be) (bf := bf) (f := fun x => CodeBuf.appendWord x v)
+    (fun _ => ba_appendWord_append _ _ _) (h := h)
+
+instance shifted_emitRel32Fixup {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (sym : UInt32) (kind : UInt8) [h : ShiftedFx b₀ m be bf] :
+    ShiftedFx b₀ m (be.emitRel32Fixup sym kind) (bf.emitRel32Fixup (m sym) kind) where
+  bytes_eq := by
+    have hb := h.bytes_eq
+    rcases be with ⟨eb, ep, ef⟩
+    rcases bf with ⟨fb, fp, ff⟩
+    dsimp only [CodeBuf.emitRel32Fixup, CodeBuf.emitU32LE] at *
+    rw [hb, ba_appendWord_append]
+  pcs_eq := by
+    rcases bf with ⟨fb, fp, ff⟩
+    exact h.pcs_eq
+  fx_eq := by
+    have hsz := h.size_eq
+    have hfx := h.fx_eq
+    rcases be with ⟨eb, ep, ef⟩
+    rcases bf with ⟨fb, fp, ff⟩
+    dsimp only [CodeBuf.emitRel32Fixup, CodeBuf.emitU32LE, CodeBuf.fixups] at *
+    rw [CodeBuf.toArray_pushFixup, replayFixups_push, hfx, hsz, nat_add_toUInt32]
+
+instance shifted_emitJmpFixup {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (sym : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJmpFixup be sym) (emitJmpFixup bf (m sym)) := by
+  unfold emitJmpFixup; infer_instance
+
+instance shifted_emitJccFixup {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (cc : X64Cond) (sym : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitJccFixup be cc sym) (emitJccFixup bf cc (m sym)) := by
+  unfold emitJccFixup; infer_instance
+
+instance shifted_emitCallFixup {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (sym : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitCallFixup be sym) (emitCallFixup bf (m sym)) := by
+  unfold emitCallFixup; infer_instance
+
+instance shifted_emitLeaRipFixup {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf) (dst : X64Reg) (sym : UInt32)
+    [ShiftedFx b₀ m be bf] : ShiftedFx b₀ m (emitLeaRipFixup be dst sym) (emitLeaRipFixup bf dst (m sym)) := by
+  unfold emitLeaRipFixup; infer_instance
+
+/-- Byte-buffer shift invariance across local displacement patching (`set!`, `patchI32LE`, `patchRel8At`, `patchRel32At`). -/
+class BytesShift (b₀ : CodeBuf) (m : UInt32 → UInt32) (ye yf : ByteArray) : Prop where
+  eq : yf = b₀.bytes ++ ye
+
+instance BytesShift.of_buf {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    [h : ShiftedFx b₀ m be bf] : BytesShift b₀ m be.bytes bf.bytes := ⟨h.bytes_eq⟩
+
+instance BytesShift.set_rel8 {b₀ : CodeBuf} {m : UInt32 → UInt32} {ye yf : ByteArray}
+    (Xe Xf Te Tf : CodeBuf) [hb : BytesShift b₀ m ye yf]
+    [hX : ShiftedFx b₀ m Xe Xf] [hT : ShiftedFx b₀ m Te Tf] :
+    BytesShift b₀ m
+      (ye.set! (Xe.bytes.size + 1) (Int8.ofInt ((Te.bytes.size : Int) - ((Xe.bytes.size + 2 : Nat) : Int))).toUInt8)
+      (yf.set! (Xf.bytes.size + 1) (Int8.ofInt ((Tf.bytes.size : Int) - ((Xf.bytes.size + 2 : Nat) : Int))).toUInt8) where
+  eq := by
+    have hd : ((Tf.bytes.size : Int) - ((Xf.bytes.size + 2 : Nat) : Int)) =
+        ((Te.bytes.size : Int) - ((Xe.bytes.size + 2 : Nat) : Int)) := by
+      rw [hT.size_eq, hX.size_eq]; omega
+    rw [hb.eq, hd, hX.size_eq, Nat.add_assoc, ba_set_append]
+
+instance BytesShift.patchI32_rel32 {b₀ : CodeBuf} {m : UInt32 → UInt32} {ye yf : ByteArray}
+    (Xe Xf Te Tf : CodeBuf) (k : Nat) [hb : BytesShift b₀ m ye yf]
+    [hX : ShiftedFx b₀ m Xe Xf] [hT : ShiftedFx b₀ m Te Tf] :
+    BytesShift b₀ m
+      (CodeBuf.patchI32LE ye (Xe.bytes.size + k) (Int32.ofInt ((Te.bytes.size : Int) - (((Xe.bytes.size + k) + 4 : Nat) : Int))))
+      (CodeBuf.patchI32LE yf (Xf.bytes.size + k) (Int32.ofInt ((Tf.bytes.size : Int) - (((Xf.bytes.size + k) + 4 : Nat) : Int)))) where
+  eq := by
+    have hd : ((Tf.bytes.size : Int) - (((Xf.bytes.size + k) + 4 : Nat) : Int)) =
+        ((Te.bytes.size : Int) - (((Xe.bytes.size + k) + 4 : Nat) : Int)) := by
+      rw [hT.size_eq, hX.size_eq]; omega
+    rw [hb.eq, hd, hX.size_eq, Nat.add_assoc, ba_patchI32LE_append]
+
+instance shifted_withBytes {b₀ : CodeBuf} {m : UInt32 → UInt32} (be bf : CodeBuf)
+    (fe ff : ByteArray → ByteArray) [h : ShiftedFx b₀ m be bf]
+    [hb : BytesShift b₀ m (fe be.bytes) (ff bf.bytes)] :
+    ShiftedFx b₀ m (be.withBytes fe) (bf.withBytes ff) where
+  bytes_eq := by rcases be with ⟨_, _, _⟩; rcases bf with ⟨_, _, _⟩; exact hb.eq
+  pcs_eq := by rcases bf with ⟨_, _, _⟩; exact h.pcs_eq
+  fx_eq := by
+    rcases be with ⟨_, _, _⟩; rcases bf with ⟨_, _, _⟩
+    exact h.fx_eq
+
+instance shifted_ite {b₀ : CodeBuf} {m : UInt32 → UInt32} {c : Prop} [Decidable c]
+    (xe xf ye yf : CodeBuf) [h1 : ShiftedFx b₀ m xe xf] [h2 : ShiftedFx b₀ m ye yf] :
+    ShiftedFx b₀ m (if c then xe else ye) (if c then xf else yf) := by
+  split <;> assumption
+
+instance BytesShift.ite {b₀ : CodeBuf} {m : UInt32 → UInt32} {c : Prop} [Decidable c]
+    (xe xf ye yf : ByteArray) [h1 : BytesShift b₀ m xe xf] [h2 : BytesShift b₀ m ye yf] :
+    BytesShift b₀ m (if c then xe else ye) (if c then xf else yf) := by
+  split <;> assumption
+
+class NoFixups (b : CodeBuf) : Prop where
+  eq : b.fixups = #[]
+
+instance NoFixups.empty : NoFixups emptyCodeBuf := ⟨emptyCodeBuf_fixups⟩
+
+theorem NoFixups.of_withBytes {b : CodeBuf} (f : ByteArray → ByteArray) [h : NoFixups b] :
+    NoFixups (b.withBytes f) := ⟨by rcases b with ⟨_, _, _⟩; exact h.eq⟩
+
+instance nofx_withBytes (b : CodeBuf) (f : ByteArray → ByteArray) [NoFixups b] :
+    NoFixups (b.withBytes f) := NoFixups.of_withBytes f
+
+macro "x64_nofx" fn:ident : tactic => `(tactic| (unfold $fn; exact NoFixups.of_withBytes _))
+
+instance nofx_emitX64List (b : CodeBuf) (bs : List Byte) [NoFixups b] : NoFixups (emitX64List b bs) := by x64_nofx emitX64List
+instance nofx_emitMovqXmmFromGpr (b : CodeBuf) (x : UInt8) (g : X64Reg) [NoFixups b] : NoFixups (emitMovqXmmFromGpr b x g) := by x64_nofx emitMovqXmmFromGpr
+instance nofx_emitMovqGprFromXmm (b : CodeBuf) (g : X64Reg) (x : UInt8) [NoFixups b] : NoFixups (emitMovqGprFromXmm b g x) := by x64_nofx emitMovqGprFromXmm
+instance nofx_emitMov64rr (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMov64rr b d s) := by x64_nofx emitMov64rr
+instance nofx_emitMov32rr (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMov32rr b d s) := by x64_nofx emitMov32rr
+instance nofx_emitMov64ri (b : CodeBuf) (d : X64Reg) (i : UInt64) [NoFixups b] : NoFixups (emitMov64ri b d i) := by x64_nofx emitMov64ri
+instance nofx_emitMov64ri32 (b : CodeBuf) (d : X64Reg) (i : Int32) [NoFixups b] : NoFixups (emitMov64ri32 b d i) := by x64_nofx emitMov64ri32
+instance nofx_emitMov32ri (b : CodeBuf) (d : X64Reg) (i : UInt32) [NoFixups b] : NoFixups (emitMov32ri b d i) := by x64_nofx emitMov32ri
+instance nofx_emitMovsxd (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMovsxd b d s) := by x64_nofx emitMovsxd
+instance nofx_emitMovzx8_64 (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMovzx8_64 b d s) := by x64_nofx emitMovzx8_64
+instance nofx_emitMovzx16_64 (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMovzx16_64 b d s) := by x64_nofx emitMovzx16_64
+instance nofx_emitMovsx8_64 (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMovsx8_64 b d s) := by x64_nofx emitMovsx8_64
+instance nofx_emitMovsx16_64 (b : CodeBuf) (d s : X64Reg) [NoFixups b] : NoFixups (emitMovsx16_64 b d s) := by x64_nofx emitMovsx16_64
+instance nofx_emitSetcc8r (b : CodeBuf) (cc : X64Cond) (d : X64Reg) [NoFixups b] : NoFixups (emitSetcc8r b cc d) := by x64_nofx emitSetcc8r
+instance nofx_emitMov64rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] : NoFixups (emitMov64rm b d base disp) := by x64_nofx emitMov64rm
+instance nofx_emitMov32rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] : NoFixups (emitMov32rm b d base disp) := by x64_nofx emitMov32rm
+instance nofx_emitMovzx8rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] : NoFixups (emitMovzx8rm b d base disp) := by x64_nofx emitMovzx8rm
+instance nofx_emitMovzx16rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] : NoFixups (emitMovzx16rm b d base disp) := by x64_nofx emitMovzx16rm
+instance nofx_emitMov64rmSib (b : CodeBuf) (d base idx : X64Reg) (sc : Fin 4) (disp : Int32) [NoFixups b] : NoFixups (emitMov64rmSib b d base idx sc disp) := by x64_nofx emitMov64rmSib
+instance nofx_emitMov64mr (b : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg) [NoFixups b] : NoFixups (emitMov64mr b base disp s) := by x64_nofx emitMov64mr
+instance nofx_emitMov32mr (b : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg) [NoFixups b] : NoFixups (emitMov32mr b base disp s) := by x64_nofx emitMov32mr
+instance nofx_emitMov16mr (b : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg) [NoFixups b] : NoFixups (emitMov16mr b base disp s) := by x64_nofx emitMov16mr
+instance nofx_emitMov8mr (b : CodeBuf) (base : X64Reg) (disp : Int32) (s : X64Reg) [NoFixups b] : NoFixups (emitMov8mr b base disp s) := by x64_nofx emitMov8mr
+instance nofx_emitMov64mi (b : CodeBuf) (base : X64Reg) (disp imm : Int32) [NoFixups b] : NoFixups (emitMov64mi b base disp imm) := by x64_nofx emitMov64mi
+instance nofx_emitMov32mi (b : CodeBuf) (base : X64Reg) (disp : Int32) (imm : UInt32) [NoFixups b] : NoFixups (emitMov32mi b base disp imm) := by x64_nofx emitMov32mi
+instance nofx_emitXor64rm (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] : NoFixups (emitXor64rm b d base disp) := by x64_nofx emitXor64rm
+instance nofx_emitAlu64rr (b : CodeBuf) (op : X64AluOp) (d s : X64Reg) [NoFixups b] : NoFixups (emitAlu64rr b op d s) := by x64_nofx emitAlu64rr
+instance nofx_emitAlu32rr (b : CodeBuf) (op : X64AluOp) (d s : X64Reg) [NoFixups b] : NoFixups (emitAlu32rr b op d s) := by x64_nofx emitAlu32rr
+instance nofx_emitAlu64ri32 (b : CodeBuf) (op : X64AluOp) (d : X64Reg) (imm : Int32) [NoFixups b] : NoFixups (emitAlu64ri32 b op d imm) := by x64_nofx emitAlu64ri32
+instance nofx_emitAlu32ri32 (b : CodeBuf) (op : X64AluOp) (d : X64Reg) (imm : Int32) [NoFixups b] : NoFixups (emitAlu32ri32 b op d imm) := by x64_nofx emitAlu32ri32
+instance nofx_emitCmovcc64rr (b : CodeBuf) (cc : X64Cond) (d s : X64Reg) [NoFixups b] : NoFixups (emitCmovcc64rr b cc d s) := by x64_nofx emitCmovcc64rr
+instance nofx_emitTest64rr (b : CodeBuf) (x y : X64Reg) [NoFixups b] : NoFixups (emitTest64rr b x y) := by x64_nofx emitTest64rr
+instance nofx_emitTest32rr (b : CodeBuf) (x y : X64Reg) [NoFixups b] : NoFixups (emitTest32rr b x y) := by x64_nofx emitTest32rr
+instance nofx_emitShift64imm (b : CodeBuf) (op : X64ShiftOp) (d : X64Reg) (imm : UInt8) [NoFixups b] : NoFixups (emitShift64imm b op d imm) := by x64_nofx emitShift64imm
+instance nofx_emitShift32imm (b : CodeBuf) (op : X64ShiftOp) (d : X64Reg) (imm : UInt8) [NoFixups b] : NoFixups (emitShift32imm b op d imm) := by x64_nofx emitShift32imm
+instance nofx_emitRor32ri8 (b : CodeBuf) (d : X64Reg) (imm : UInt8) [NoFixups b] : NoFixups (emitRor32ri8 b d imm) := by x64_nofx emitRor32ri8
+instance nofx_emitLea64Disp (b : CodeBuf) (d base : X64Reg) (disp : Int32) [NoFixups b] : NoFixups (emitLea64Disp b d base disp) := by x64_nofx emitLea64Disp
+instance nofx_emitJmpRel8 (b : CodeBuf) (off : Int8) [NoFixups b] : NoFixups (emitJmpRel8 b off) := by x64_nofx emitJmpRel8
+instance nofx_emitJmpRel32 (b : CodeBuf) (off : Int32) [NoFixups b] : NoFixups (emitJmpRel32 b off) := by x64_nofx emitJmpRel32
+instance nofx_emitJccRel8 (b : CodeBuf) (cc : X64Cond) (off : Int8) [NoFixups b] : NoFixups (emitJccRel8 b cc off) := by x64_nofx emitJccRel8
+instance nofx_emitJccRel32 (b : CodeBuf) (cc : X64Cond) (off : Int32) [NoFixups b] : NoFixups (emitJccRel32 b cc off) := by x64_nofx emitJccRel32
+instance nofx_emitPush64 (b : CodeBuf) (r : X64Reg) [NoFixups b] : NoFixups (emitPush64 b r) := by x64_nofx emitPush64
+instance nofx_emitPop64 (b : CodeBuf) (r : X64Reg) [NoFixups b] : NoFixups (emitPop64 b r) := by x64_nofx emitPop64
+instance nofx_emitRet (b : CodeBuf) [NoFixups b] : NoFixups (emitRet b) := by x64_nofx emitRet
+instance nofx_ite {c : Prop} [Decidable c] (a b : CodeBuf) [h1 : NoFixups a] [h2 : NoFixups b] :
+    NoFixups (if c then a else b) := by split <;> assumption
+
+end ShiftEmit
+
 end Trjitt.Backend.X64CodeBuf

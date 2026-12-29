@@ -589,6 +589,710 @@ def emitX64ColdJccDispatch (st : CodeBuf × Array UInt32) (is32 : Bool)
     b5.recordTarget o1 nextLbl) (b, o)
   (emitJmpFixup bFin lblNotTaken, oFin)
 
+
+/-! ## 4. Pre-Baked 75-Block Cold Stepper Case Tables (`Alu64`, `Alu32`, `MemAndEndian`, `JccDispatch`) -/
+
+section ColdCasesTemplate
+
+@[inline] private def lblMap (o₀ : Array UInt32) (mapExt : UInt32 → UInt32) (s : UInt32) : UInt32 :=
+  if s < 100 then o₀.size.toUInt32 + s else mapExt s
+
+private structure ShiftedLbl (b₀ : CodeBuf) (o₀ : Array UInt32) (mapExt : UInt32 → UInt32)
+    (pe pf : CodeBuf × Array UInt32) : Prop where
+  buf   : ShiftedFx b₀ (lblMap o₀ mapExt) pe.1 pf.1
+  offs  : pf.2 = o₀ ++ pe.2.map (b₀.bytes.size.toUInt32 + ·)
+  small : pe.2.size ≤ 90
+
+private theorem list_push_set_self : ∀ (xs : List UInt32) (z v : UInt32),
+    (xs ++ [z]).set xs.length v = xs ++ [v]
+  | [], _, _ => rfl
+  | x :: xs, z, v => congrArg (x :: ·) (list_push_set_self xs z v)
+
+private theorem list_push2_set : ∀ (xs : List UInt32) (z v0 v1 : UInt32),
+    ((xs ++ [z, z]).set (xs.length + 1) v1).set xs.length v0 = xs ++ [v0, v1]
+  | [], _, _, _ => rfl
+  | x :: xs, z, v0, v1 => by
+    show (x :: ((xs ++ [z, z]).set (xs.length + 1) v1)).set (xs.length + 1) v0 = x :: (xs ++ [v0, v1])
+    exact congrArg (x :: ·) (list_push2_set xs z v0 v1)
+
+private theorem array_push_set_self (a : Array UInt32) (z v : UInt32) :
+    (a.push z).set! a.size v = a.push v := by
+  apply Array.ext'
+  simp only [Array.set!_eq_setIfInBounds, Array.toList_setIfInBounds, Array.toList_push, ← Array.length_toList]
+  exact list_push_set_self a.toList z v
+
+private theorem array_push2_set (a : Array UInt32) (z v0 v1 : UInt32) :
+    (((a.push z).push z).set! (a.size + 1) v1).set! a.size v0 = (a.push v0).push v1 := by
+  apply Array.ext'
+  simp only [Array.set!_eq_setIfInBounds, Array.toList_setIfInBounds, Array.toList_push,
+    List.append_assoc, List.singleton_append, ← Array.length_toList]
+  exact list_push2_set a.toList z v0 v1
+
+private theorem foldl_push_eq_append_map (arr : Array UInt32) (base : UInt32) (o : Array UInt32) :
+    arr.foldl (fun acc x => acc.push (base + x)) o = o ++ arr.map (base + ·) := by
+  apply Array.ext'
+  rw [← Array.foldl_toList]
+  have h : ∀ (xs : List UInt32) (acc : Array UInt32),
+      (xs.foldl (fun a x => a.push (base + x)) acc).toList = acc.toList ++ xs.map (base + ·) := by
+    intro xs
+    induction xs with
+    | nil => intro acc; simp
+    | cons x xs ih => intro acc; simp [ih, List.append_assoc]
+  rw [h]; simp
+
+private theorem shiftedLbl_base (b₀ : CodeBuf) (o₀ : Array UInt32) (mapExt : UInt32 → UInt32) :
+    ShiftedLbl b₀ o₀ mapExt (emptyCodeBuf, #[]) (b₀, o₀) where
+  buf := ShiftedFx.base b₀ (lblMap o₀ mapExt)
+  offs := by simp
+  small := Nat.zero_le 90
+
+private theorem shiftedFx_callExt {b₀ : CodeBuf} {o₀ : Array UInt32} {mapExt : UInt32 → UInt32}
+    (be bf : CodeBuf) (k tgt : UInt32) (hk : ¬ (k < 100)) (ht : mapExt k = tgt)
+    [h : ShiftedFx b₀ (lblMap o₀ mapExt) be bf] :
+    ShiftedFx b₀ (lblMap o₀ mapExt) (emitCallFixup be k) (emitCallFixup bf tgt) := by
+  have hm : lblMap o₀ mapExt k = tgt := by unfold lblMap; rw [ite_eq_right hk, ht]
+  rw [← hm]
+  exact shifted_emitCallFixup (b₀ := b₀) (m := lblMap o₀ mapExt) be bf k
+
+private theorem shiftedFx_jccExt {b₀ : CodeBuf} {o₀ : Array UInt32} {mapExt : UInt32 → UInt32}
+    (be bf : CodeBuf) (cc : X64Cond) (k tgt : UInt32) (hk : ¬ (k < 100)) (ht : mapExt k = tgt)
+    [h : ShiftedFx b₀ (lblMap o₀ mapExt) be bf] :
+    ShiftedFx b₀ (lblMap o₀ mapExt) (emitJccFixup be cc k) (emitJccFixup bf cc tgt) := by
+  have hm : lblMap o₀ mapExt k = tgt := by unfold lblMap; rw [ite_eq_right hk, ht]
+  rw [← hm]
+  exact shifted_emitJccFixup (b₀ := b₀) (m := lblMap o₀ mapExt) be bf cc k
+
+private theorem shiftedFx_jmpExt {b₀ : CodeBuf} {o₀ : Array UInt32} {mapExt : UInt32 → UInt32}
+    (be bf : CodeBuf) (k tgt : UInt32) (hk : ¬ (k < 100)) (ht : mapExt k = tgt)
+    [h : ShiftedFx b₀ (lblMap o₀ mapExt) be bf] :
+    ShiftedFx b₀ (lblMap o₀ mapExt) (emitJmpFixup be k) (emitJmpFixup bf tgt) := by
+  have hm : lblMap o₀ mapExt k = tgt := by unfold lblMap; rw [ite_eq_right hk, ht]
+  rw [← hm]
+  exact shifted_emitJmpFixup (b₀ := b₀) (m := lblMap o₀ mapExt) be bf k
+
+private theorem coldCase_offs_size (st : CodeBuf × Array UInt32) (tag : UInt8)
+    (body : CodeBuf → CodeBuf) (done : UInt32) :
+    (emitX64ColdCase st tag body done).2.size = st.2.size + 1 := by
+  rcases st with ⟨b, o⟩
+  simp [emitX64ColdCase, allocLbl, CodeBuf.recordTarget_eq]
+
+private theorem shiftedLbl_coldCase {b₀ : CodeBuf} {o₀ : Array UInt32} {mapExt : UInt32 → UInt32}
+    (ho : o₀.size < 0x10000000)
+    {pe pf : CodeBuf × Array UInt32}
+    {tag : UInt8} {bodyE bodyF : CodeBuf → CodeBuf} {doneE doneF : UInt32}
+    (h : ShiftedLbl b₀ o₀ mapExt pe pf)
+    (hbody : ∀ xe xf, ShiftedFx b₀ (lblMap o₀ mapExt) xe xf →
+      ShiftedFx b₀ (lblMap o₀ mapExt) (bodyE xe) (bodyF xf))
+    (hdE : ¬ (doneE < 100)) (hdM : mapExt doneE = doneF)
+    (hsm : pe.2.size + 1 ≤ 90) :
+    ShiftedLbl b₀ o₀ mapExt
+      (emitX64ColdCase pe tag bodyE doneE)
+      (emitX64ColdCase pf tag bodyF doneF) := by
+  rcases pe with ⟨be, oe⟩
+  rcases pf with ⟨bf, of_⟩
+  rcases h with ⟨hbuf, hoffs, _⟩
+  try dsimp only at hbuf hoffs hsm
+  have hof_sz : of_.size = o₀.size + oe.size := by rw [hoffs, Array.size_append, Array.size_map]
+  have hoe_u : oe.size.toUInt32.toNat = oe.size := by
+    simp [Nat.toUInt32, Nat.mod_eq_of_lt (show oe.size < 2 ^ 32 by omega)]
+  have hof_u : of_.size.toUInt32.toNat = of_.size := by
+    simp [Nat.toUInt32, hof_sz, Nat.mod_eq_of_lt (show o₀.size + oe.size < 2 ^ 32 by omega)]
+  have hlt100 : oe.size.toUInt32 < 100 := by
+    rw [UInt32.lt_iff_toNat_lt, hoe_u]; change oe.size < 100; omega
+  have hm_next : lblMap o₀ mapExt oe.size.toUInt32 = of_.size.toUInt32 := by
+    unfold lblMap; rw [ite_eq_left hlt100, hof_sz, nat_add_toUInt32]
+  haveI : ShiftedFx b₀ (lblMap o₀ mapExt) be bf := hbuf
+  haveI h1 : ShiftedFx b₀ (lblMap o₀ mapExt)
+      (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat))
+      (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) := inferInstance
+  haveI h2 : ShiftedFx b₀ (lblMap o₀ mapExt)
+      (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32)
+      (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) := by
+    rw [← hm_next]; infer_instance
+  haveI h3 : ShiftedFx b₀ (lblMap o₀ mapExt)
+      (bodyE (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32))
+      (bodyF (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32)) :=
+    hbody _ _ h2
+  have h4 : ShiftedFx b₀ (lblMap o₀ mapExt)
+      (emitJmpFixup (bodyE (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32)) doneE)
+      (emitJmpFixup (bodyF (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32)) doneF) :=
+    shiftedFx_jmpExt _ _ doneE doneF hdE hdM (h := h3)
+  unfold emitX64ColdCase allocLbl
+  dsimp only
+  rw [CodeBuf.recordTarget_eq, CodeBuf.recordTarget_eq, hoe_u, hof_u, array_push_set_self, array_push_set_self]
+  refine ⟨h4, ?_, by rw [Array.size_push]; exact hsm⟩
+  dsimp only
+  rw [h4.size_eq, nat_add_toUInt32, hoffs]
+  apply Array.ext'; simp [List.append_assoc]
+
+@[inline] private def applyColdTmpl (b : CodeBuf) (o : Array UInt32)
+    (mapExt : UInt32 → UInt32)
+    (tmpl : ByteArray × Array Trjitt.Tactics.FrameSpec.FixupSlab.Entry × Array UInt32) :
+    CodeBuf × Array UInt32 :=
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ =>
+    let base := bytes.size.toUInt32
+    let m := lblMap o mapExt
+    (⟨bytes ++ tmpl.1, pcOffs, replayFixups base m tmpl.2.1 fixups⟩,
+     tmpl.2.2.foldl (fun acc x => acc.push (base + x)) o)
+
+private theorem ShiftedLbl.to_applyColdTmpl {b₀ : CodeBuf} {o₀ : Array UInt32} {mapExt : UInt32 → UInt32}
+    {pe pf : CodeBuf × Array UInt32} (h : ShiftedLbl b₀ o₀ mapExt pe pf) :
+    pf = applyColdTmpl b₀ o₀ mapExt (pe.1.bytes, pe.1.fixups, pe.2) := by
+  rcases pf with ⟨bf, of_⟩
+  rcases pe with ⟨be, oe⟩
+  rcases b₀ with ⟨bb, bp, bfx⟩
+  rcases h with ⟨hbuf, hoffs, _⟩
+  have hb := hbuf.to_template
+  dsimp only [applyColdTmpl] at hb hoffs ⊢
+  rw [foldl_push_eq_append_map, hb, hoffs]
+
+/-! ### 4.1 Pre-Baked `emitX64ColdMemAndEndianCases` (16 cases, 0 `sdiv`, 7 external targets) -/
+
+@[inline] private def memExtMap (lLoop lStore lNext lAvL lAvS tl ts : UInt32) (s : UInt32) : UInt32 :=
+  if s == 100 then lLoop
+  else if s == 101 then lStore
+  else if s == 102 then lNext
+  else if s == 103 then lAvL
+  else if s == 104 then lAvS
+  else if s == 105 then tl
+  else ts
+
+private def coldMemTmpl : ByteArray × Array Trjitt.Tactics.FrameSpec.FixupSlab.Entry × Array UInt32 :=
+  let (c, o) := emitX64ColdMemAndEndianCases (emptyCodeBuf, #[]) 100 101 102 103 104 105 106
+  (c.bytes, c.fixups, o)
+
+@[noinline] private def emitX64ColdMemAndEndianCasesSlow (st : CodeBuf × Array UInt32)
+    (lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore : UInt32) :
+    CodeBuf × Array UInt32 :=
+  let st := emitX64ColdCase st coldOpcNop (fun b => b) lblNext1
+  let st := emitX64ColdCase st coldOpcLddw (fun b =>
+    let b := emitMov64rm b r12 rdx 8
+    let b := emitLea64Sib b rdx rbx r11 ⟨3, by decide⟩ 0
+    let b := emitMov64mr b rdx 0 r12
+    emitAlu64ri32 b .add rsi 2) lblLoop
+  let st := emitX64ColdCase st coldOpcLe16 (fun b => emitMovzx16_64 b r12 r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcLe32 (fun b => emitMov32rr b r12 r12)    lblStoreNext1
+  let st := emitX64ColdCase st coldOpcLe64 (fun b => b)                        lblNext1
+  let st := emitX64ColdCase st coldOpcBe16 (fun b =>
+    let b := emitRor16imm b r12 8
+    emitMovzx16_64 b r12 r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcBe32 (fun b => emitBswap32 b r12)        lblStoreNext1
+  let st := emitX64ColdCase st coldOpcBe64 (fun b => emitBswap64 b r12)        lblStoreNext1
+  let emitLdx (s : CodeBuf × Array UInt32) (tag : UInt8) (w : MemWidth) :=
+    emitX64ColdCase s tag (fun b =>
+      let b := emitMov64rr b rax r13
+      let b := emitAlu64rr b .add rax rbp
+      let b := emitMov64rr b rdx rax
+      let b := emitMov32ri b rcx w.bytes.toUInt32
+      let b := emitMov32ri b r14 w.bytes.toUInt32
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePreOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .add x64Cu r9
+      let afterPreOff := b.bytes.size
+      let preDelta : Int := (afterPreOff : Int) - ((jbePreOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePreOff + 1) (Int8.ofInt preDelta).toUInt8
+      let b := emitCallFixup b translateLoad
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePostOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .sub x64Cu r9
+      let afterPostOff := b.bytes.size
+      let postDelta : Int := (afterPostOff : Int) - ((jbePostOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePostOff + 1) (Int8.ofInt postDelta).toUInt8
+      let b := emitTest64rr b rax rax
+      let b := emitJccFixup b .e lblTrapAvLoad
+      match w with
+      | .b1 => emitMovzx8rm b r12 rax 0
+      | .b2 => emitMovzx16rm b r12 rax 0
+      | .b4 => emitMov32rm b r12 rax 0
+      | .b8 => emitMov64rm b r12 rax 0) lblStoreNext1
+  let st := emitLdx st coldOpcLdx1 .b1
+  let st := emitLdx st coldOpcLdx2 .b2
+  let st := emitLdx st coldOpcLdx4 .b4
+  let st := emitLdx st coldOpcLdx8 .b8
+  let emitSt (s : CodeBuf × Array UInt32) (tag : UInt8) (w : MemWidth) :=
+    emitX64ColdCase s tag (fun b =>
+      let b := emitMov64rr b rax r12
+      let b := emitAlu64rr b .add rax rbp
+      let b := emitMov64rr b rdx rax
+      let b := emitMov32ri b rcx w.bytes.toUInt32
+      let b := emitMov32ri b r14 w.bytes.toUInt32
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePreOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .add x64Cu r9
+      let afterPreOff := b.bytes.size
+      let preDelta : Int := (afterPreOff : Int) - ((jbePreOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePreOff + 1) (Int8.ofInt preDelta).toUInt8
+      let b := emitCallFixup b translateStore
+      let b := emitAlu64ri32 b .cmp r8 1
+      let jbePostOff := b.bytes.size
+      let b := emitJccRel8 b .be 0
+      let b := emitAlu64rr b .sub x64Cu r9
+      let afterPostOff := b.bytes.size
+      let postDelta : Int := (afterPostOff : Int) - ((jbePostOff + 2 : Nat) : Int)
+      let b := b.withBytes fun bytes => bytes.set! (jbePostOff + 1) (Int8.ofInt postDelta).toUInt8
+      let b := emitTest64rr b rax rax
+      let b := emitJccFixup b .e lblTrapAvStore
+      match w with
+      | .b1 => emitMov8mr b rax 0 r13
+      | .b2 => emitMov16mr b rax 0 r13
+      | .b4 => emitMov32mr b rax 0 r13
+      | .b8 => emitMov64mr b rax 0 r13) lblNext1
+  let st := emitSt st coldOpcSt1 .b1
+  let st := emitSt st coldOpcSt2 .b2
+  let st := emitSt st coldOpcSt4 .b4
+  emitSt st coldOpcSt8 .b8
+
+private def emitX64ColdMemAndEndianCasesFast (st : CodeBuf × Array UInt32)
+    (lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore : UInt32) :
+    CodeBuf × Array UInt32 :=
+  if st.2.size < 0x10000000 then
+    applyColdTmpl st.1 st.2
+      (memExtMap lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore)
+      coldMemTmpl
+  else
+    emitX64ColdMemAndEndianCasesSlow st lblLoop lblStoreNext1 lblNext1 lblTrapAvLoad lblTrapAvStore translateLoad translateStore
+
+set_option synthInstance.maxSize 400000 in
+set_option synthInstance.maxHeartbeats 800000 in
+set_option maxHeartbeats 800000 in
+@[csimp] theorem emitX64ColdMemAndEndianCases_eq_fast :
+    @emitX64ColdMemAndEndianCases = @emitX64ColdMemAndEndianCasesFast := by
+  funext ⟨b₀, o₀⟩ l0 l1 l2 l3 l4 l5 l6
+  unfold emitX64ColdMemAndEndianCasesFast
+  dsimp only
+  by_cases ho : o₀.size < 0x10000000
+  · simp only [ho, ↓reduceIte]
+    haveI icall5 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) xe xf] :
+        ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) (emitCallFixup xe 105) (emitCallFixup xf l5) :=
+      shiftedFx_callExt xe xf 105 l5 (by decide) rfl
+    haveI icall6 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) xe xf] :
+        ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) (emitCallFixup xe 106) (emitCallFixup xf l6) :=
+      shiftedFx_callExt xe xf 106 l6 (by decide) rfl
+    haveI ijcc3 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) xe xf] :
+        ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) (emitJccFixup xe .e 103) (emitJccFixup xf .e l3) :=
+      shiftedFx_jccExt xe xf .e 103 l3 (by decide) rfl
+    haveI ijcc4 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) xe xf] :
+        ShiftedFx b₀ (lblMap o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)) (emitJccFixup xe .e 104) (emitJccFixup xf .e l4) :=
+      shiftedFx_jccExt xe xf .e 104 l4 (by decide) rfl
+    dsimp only [coldMemTmpl]
+    refine ShiftedLbl.to_applyColdTmpl (mapExt := memExtMap l0 l1 l2 l3 l4 l5 l6) ?_
+    unfold emitX64ColdMemAndEndianCases
+    dsimp only
+    iterate 16
+      refine shiftedLbl_coldCase ho ?_
+        (fun _ _ h => by haveI := h; infer_instance)
+        (by decide) rfl
+        (by simp only [coldCase_offs_size, List.size_toArray, List.length]; omega)
+    exact shiftedLbl_base b₀ o₀ (memExtMap l0 l1 l2 l3 l4 l5 l6)
+  · simp only [ho, ↓reduceIte]; rfl
+
+#trjitt_verify_axioms emitX64ColdMemAndEndianCases_eq_fast
+
+/-! ### 4.2 Pre-Baked `emitX64ColdAlu64Cases` (21 cases) & `emitX64ColdAlu32Cases` (16 cases) -/
+
+@[inline] private def aluExtMap (lDone lDivZ lDivOvf : UInt32) (s : UInt32) : UInt32 :=
+  if s == 100 then lDone
+  else if s == 101 then lDivZ
+  else lDivOvf
+
+private def sdiv64Step (st : CodeBuf × Array UInt32) (tag : UInt8) (isMod : Bool)
+    (lDone lDivZ lDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  let (bIn, oIn) := st
+  let (nextLbl, o1) := allocLbl oIn
+  let (doIdivLbl, o2) := allocLbl o1
+  let b := emitAlu32ri32 bIn .cmp rax (Int32.ofInt tag.toNat)
+  let b := emitJccFixup b .ne nextLbl
+  let b := emitTest64rr b r13 r13
+  let b := emitJccFixup b .e lDivZ
+  let b := emitAlu64ri32 b .cmp r13 (-1)
+  let b := emitJccFixup b .ne doIdivLbl
+  let b := emitMov64ri b rax 0x8000000000000000
+  let b := emitAlu64rr b .cmp r12 rax
+  let b := emitJccFixup b .e lDivOvf
+  let (b, o2) := b.recordTarget o2 doIdivLbl
+  let b := emitMov64rr b rax r12
+  let b := emitCqo b
+  let b := emitIdiv64 b r13
+  let b := emitMov64rr b r12 (if isMod then rdx else rax)
+  let b := emitJmpFixup b lDone
+  b.recordTarget o2 nextLbl
+
+private def sdiv32Step (st : CodeBuf × Array UInt32) (tag : UInt8) (isMod : Bool)
+    (lDone lDivZ lDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  let (bIn, oIn) := st
+  let (nextLbl, o1) := allocLbl oIn
+  let (doIdivLbl, o2) := allocLbl o1
+  let b := emitAlu32ri32 bIn .cmp rax (Int32.ofInt tag.toNat)
+  let b := emitJccFixup b .ne nextLbl
+  let b := emitTest32rr b r13 r13
+  let b := emitJccFixup b .e lDivZ
+  let b := emitAlu32ri32 b .cmp r13 (-1)
+  let b := emitJccFixup b .ne doIdivLbl
+  let b := emitAlu32ri32 b .cmp r12 (Int32.ofUInt32 0x80000000)
+  let b := emitJccFixup b .e lDivOvf
+  let (b, o2) := b.recordTarget o2 doIdivLbl
+  let b := emitMov32rr b rax r12
+  let b := emitCdq b
+  let b := emitIdiv32 b r13
+  let b := emitMov32rr b r12 (if isMod then rdx else rax)
+  let b := emitJmpFixup b lDone
+  b.recordTarget o2 nextLbl
+
+private theorem sdiv64_offs_size (st : CodeBuf × Array UInt32) (tag : UInt8) (isMod : Bool)
+    (l0 l1 l2 : UInt32) :
+    (sdiv64Step st tag isMod l0 l1 l2).2.size = st.2.size + 2 := by
+  rcases st with ⟨b, o⟩
+  simp [sdiv64Step, allocLbl, CodeBuf.recordTarget_eq]
+
+private theorem sdiv32_offs_size (st : CodeBuf × Array UInt32) (tag : UInt8) (isMod : Bool)
+    (l0 l1 l2 : UInt32) :
+    (sdiv32Step st tag isMod l0 l1 l2).2.size = st.2.size + 2 := by
+  rcases st with ⟨b, o⟩
+  simp [sdiv32Step, allocLbl, CodeBuf.recordTarget_eq]
+
+private theorem shiftedLbl_sdiv64 {b₀ : CodeBuf} {o₀ : Array UInt32}
+    {lDone lDivZ lDivOvf : UInt32} (ho : o₀.size < 0x10000000)
+    {pe pf : CodeBuf × Array UInt32} {tag : UInt8} {isMod : Bool}
+    (h : ShiftedLbl b₀ o₀ (aluExtMap lDone lDivZ lDivOvf) pe pf)
+    (hsm : pe.2.size + 2 ≤ 90) :
+    ShiftedLbl b₀ o₀ (aluExtMap lDone lDivZ lDivOvf)
+      (sdiv64Step pe tag isMod 100 101 102)
+      (sdiv64Step pf tag isMod lDone lDivZ lDivOvf) := by
+  let mp := aluExtMap lDone lDivZ lDivOvf
+  rcases pe with ⟨be, oe⟩
+  rcases pf with ⟨bf, of_⟩
+  rcases h with ⟨hbuf, hoffs, _⟩
+  try dsimp only at hbuf hoffs hsm
+  have hof_sz : of_.size = o₀.size + oe.size := by rw [hoffs, Array.size_append, Array.size_map]
+  have hoe_u0 : oe.size.toUInt32.toNat = oe.size := by
+    simp [Nat.toUInt32, Nat.mod_eq_of_lt (show oe.size < 2 ^ 32 by omega)]
+  have hoe_u1 : (oe.size + 1).toUInt32.toNat = oe.size + 1 := by
+    simp [Nat.toUInt32, Nat.mod_eq_of_lt (show oe.size + 1 < 2 ^ 32 by omega)]
+  have hof_u0 : of_.size.toUInt32.toNat = of_.size := by
+    simp [Nat.toUInt32, hof_sz, Nat.mod_eq_of_lt (show o₀.size + oe.size < 2 ^ 32 by omega)]
+  have hof_u1 : (of_.size + 1).toUInt32.toNat = of_.size + 1 := by
+    simp [Nat.toUInt32, hof_sz, Nat.mod_eq_of_lt (show o₀.size + oe.size + 1 < 2 ^ 32 by omega)]
+  have hm0 : lblMap o₀ mp oe.size.toUInt32 = of_.size.toUInt32 := by
+    have hlt : oe.size.toUInt32 < 100 := by rw [UInt32.lt_iff_toNat_lt, hoe_u0]; change oe.size < 100; omega
+    unfold lblMap; rw [ite_eq_left hlt, hof_sz, nat_add_toUInt32]
+  have hm1 : lblMap o₀ mp (oe.size + 1).toUInt32 = (of_.size + 1).toUInt32 := by
+    have hlt : (oe.size + 1).toUInt32 < 100 := by rw [UInt32.lt_iff_toNat_lt, hoe_u1]; change oe.size + 1 < 100; omega
+    unfold lblMap; rw [ite_eq_left hlt, hof_sz, Nat.add_assoc, ← nat_add_toUInt32]
+  haveI : ShiftedFx b₀ (lblMap o₀ mp) be bf := hbuf
+  haveI ij1 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+      ShiftedFx b₀ (lblMap o₀ mp) (emitJccFixup xe .e 101) (emitJccFixup xf .e lDivZ) :=
+    shiftedFx_jccExt xe xf .e 101 lDivZ (by decide) rfl
+  haveI ij2 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+      ShiftedFx b₀ (lblMap o₀ mp) (emitJccFixup xe .e 102) (emitJccFixup xf .e lDivOvf) :=
+    shiftedFx_jccExt xe xf .e 102 lDivOvf (by decide) rfl
+  haveI ijmp0 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+      ShiftedFx b₀ (lblMap o₀ mp) (emitJmpFixup xe 100) (emitJmpFixup xf lDone) :=
+    shiftedFx_jmpExt xe xf 100 lDone (by decide) rfl
+  haveI hnext : ShiftedFx b₀ (lblMap o₀ mp)
+      (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32)
+      (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) := by
+    rw [← hm0]; infer_instance
+  haveI hdoidiv : ShiftedFx b₀ (lblMap o₀ mp)
+      (emitJccFixup (emitAlu64ri32 (emitJccFixup (emitTest64rr (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32) r13 r13) .e 101) .cmp r13 (-1)) .ne (oe.size + 1).toUInt32)
+      (emitJccFixup (emitAlu64ri32 (emitJccFixup (emitTest64rr (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) r13 r13) .e lDivZ) .cmp r13 (-1)) .ne (of_.size + 1).toUInt32) := by
+    rw [← hm1]; infer_instance
+  unfold sdiv64Step allocLbl
+  dsimp only
+  rw [CodeBuf.recordTarget_eq, CodeBuf.recordTarget_eq]
+  dsimp only
+  rw [CodeBuf.recordTarget_eq, CodeBuf.recordTarget_eq]
+  simp only [Array.size_push]
+  rw [hoe_u1, hof_u1, hoe_u0, hof_u0, array_push2_set, array_push2_set]
+  let midE := emitJccFixup (emitAlu64rr (emitMov64ri (emitJccFixup (emitAlu64ri32 (emitJccFixup (emitTest64rr (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32) r13 r13) .e 101) .cmp r13 (-1)) .ne (oe.size + 1).toUInt32) rax 0x8000000000000000) .cmp r12 rax) .e 102
+  let midF := emitJccFixup (emitAlu64rr (emitMov64ri (emitJccFixup (emitAlu64ri32 (emitJccFixup (emitTest64rr (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) r13 r13) .e lDivZ) .cmp r13 (-1)) .ne (of_.size + 1).toUInt32) rax 0x8000000000000000) .cmp r12 rax) .e lDivOvf
+  haveI hmid : ShiftedFx b₀ (lblMap o₀ mp) midE midF := inferInstance
+  have hend : ShiftedFx b₀ (lblMap o₀ mp)
+      (emitJmpFixup (emitMov64rr (emitIdiv64 (emitCqo (emitMov64rr midE rax r12)) r13) r12 (if isMod then rdx else rax)) 100)
+      (emitJmpFixup (emitMov64rr (emitIdiv64 (emitCqo (emitMov64rr midF rax r12)) r13) r12 (if isMod then rdx else rax)) lDone) :=
+    inferInstance
+  refine ⟨hend, ?_, by simp only [Array.size_push]; exact hsm⟩
+  dsimp only [midE]
+  rw [hend.size_eq, hmid.size_eq, nat_add_toUInt32, nat_add_toUInt32, hoffs]
+  dsimp only [midE]
+  apply Array.ext'
+  simp [Array.toList_push, Array.toList_append, Array.toList_map, List.append_assoc]
+
+private theorem shiftedLbl_sdiv32 {b₀ : CodeBuf} {o₀ : Array UInt32}
+    {lDone lDivZ lDivOvf : UInt32} (ho : o₀.size < 0x10000000)
+    {pe pf : CodeBuf × Array UInt32} {tag : UInt8} {isMod : Bool}
+    (h : ShiftedLbl b₀ o₀ (aluExtMap lDone lDivZ lDivOvf) pe pf)
+    (hsm : pe.2.size + 2 ≤ 90) :
+    ShiftedLbl b₀ o₀ (aluExtMap lDone lDivZ lDivOvf)
+      (sdiv32Step pe tag isMod 100 101 102)
+      (sdiv32Step pf tag isMod lDone lDivZ lDivOvf) := by
+  let mp := aluExtMap lDone lDivZ lDivOvf
+  rcases pe with ⟨be, oe⟩
+  rcases pf with ⟨bf, of_⟩
+  rcases h with ⟨hbuf, hoffs, _⟩
+  try dsimp only at hbuf hoffs hsm
+  have hof_sz : of_.size = o₀.size + oe.size := by rw [hoffs, Array.size_append, Array.size_map]
+  have hoe_u0 : oe.size.toUInt32.toNat = oe.size := by
+    simp [Nat.toUInt32, Nat.mod_eq_of_lt (show oe.size < 2 ^ 32 by omega)]
+  have hoe_u1 : (oe.size + 1).toUInt32.toNat = oe.size + 1 := by
+    simp [Nat.toUInt32, Nat.mod_eq_of_lt (show oe.size + 1 < 2 ^ 32 by omega)]
+  have hof_u0 : of_.size.toUInt32.toNat = of_.size := by
+    simp [Nat.toUInt32, hof_sz, Nat.mod_eq_of_lt (show o₀.size + oe.size < 2 ^ 32 by omega)]
+  have hof_u1 : (of_.size + 1).toUInt32.toNat = of_.size + 1 := by
+    simp [Nat.toUInt32, hof_sz, Nat.mod_eq_of_lt (show o₀.size + oe.size + 1 < 2 ^ 32 by omega)]
+  have hm0 : lblMap o₀ mp oe.size.toUInt32 = of_.size.toUInt32 := by
+    have hlt : oe.size.toUInt32 < 100 := by rw [UInt32.lt_iff_toNat_lt, hoe_u0]; change oe.size < 100; omega
+    unfold lblMap; rw [ite_eq_left hlt, hof_sz, nat_add_toUInt32]
+  have hm1 : lblMap o₀ mp (oe.size + 1).toUInt32 = (of_.size + 1).toUInt32 := by
+    have hlt : (oe.size + 1).toUInt32 < 100 := by rw [UInt32.lt_iff_toNat_lt, hoe_u1]; change oe.size + 1 < 100; omega
+    unfold lblMap; rw [ite_eq_left hlt, hof_sz, Nat.add_assoc, ← nat_add_toUInt32]
+  haveI : ShiftedFx b₀ (lblMap o₀ mp) be bf := hbuf
+  haveI ij1 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+      ShiftedFx b₀ (lblMap o₀ mp) (emitJccFixup xe .e 101) (emitJccFixup xf .e lDivZ) :=
+    shiftedFx_jccExt xe xf .e 101 lDivZ (by decide) rfl
+  haveI ij2 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+      ShiftedFx b₀ (lblMap o₀ mp) (emitJccFixup xe .e 102) (emitJccFixup xf .e lDivOvf) :=
+    shiftedFx_jccExt xe xf .e 102 lDivOvf (by decide) rfl
+  haveI ijmp0 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+      ShiftedFx b₀ (lblMap o₀ mp) (emitJmpFixup xe 100) (emitJmpFixup xf lDone) :=
+    shiftedFx_jmpExt xe xf 100 lDone (by decide) rfl
+  haveI hnext : ShiftedFx b₀ (lblMap o₀ mp)
+      (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32)
+      (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) := by
+    rw [← hm0]; infer_instance
+  haveI hdoidiv : ShiftedFx b₀ (lblMap o₀ mp)
+      (emitJccFixup (emitAlu32ri32 (emitJccFixup (emitTest32rr (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32) r13 r13) .e 101) .cmp r13 (-1)) .ne (oe.size + 1).toUInt32)
+      (emitJccFixup (emitAlu32ri32 (emitJccFixup (emitTest32rr (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) r13 r13) .e lDivZ) .cmp r13 (-1)) .ne (of_.size + 1).toUInt32) := by
+    rw [← hm1]; infer_instance
+  unfold sdiv32Step allocLbl
+  dsimp only
+  rw [CodeBuf.recordTarget_eq, CodeBuf.recordTarget_eq]
+  dsimp only
+  rw [CodeBuf.recordTarget_eq, CodeBuf.recordTarget_eq]
+  simp only [Array.size_push]
+  rw [hoe_u1, hof_u1, hoe_u0, hof_u0, array_push2_set, array_push2_set]
+  let midE := emitJccFixup (emitAlu32ri32 (emitJccFixup (emitAlu32ri32 (emitJccFixup (emitTest32rr (emitJccFixup (emitAlu32ri32 be .cmp rax (Int32.ofInt tag.toNat)) .ne oe.size.toUInt32) r13 r13) .e 101) .cmp r13 (-1)) .ne (oe.size + 1).toUInt32) .cmp r12 (Int32.ofUInt32 0x80000000)) .e 102
+  let midF := emitJccFixup (emitAlu32ri32 (emitJccFixup (emitAlu32ri32 (emitJccFixup (emitTest32rr (emitJccFixup (emitAlu32ri32 bf .cmp rax (Int32.ofInt tag.toNat)) .ne of_.size.toUInt32) r13 r13) .e lDivZ) .cmp r13 (-1)) .ne (of_.size + 1).toUInt32) .cmp r12 (Int32.ofUInt32 0x80000000)) .e lDivOvf
+  haveI hmid : ShiftedFx b₀ (lblMap o₀ mp) midE midF := inferInstance
+  have hend : ShiftedFx b₀ (lblMap o₀ mp)
+      (emitJmpFixup (emitMov32rr (emitIdiv32 (emitCdq (emitMov32rr midE rax r12)) r13) r12 (if isMod then rdx else rax)) 100)
+      (emitJmpFixup (emitMov32rr (emitIdiv32 (emitCdq (emitMov32rr midF rax r12)) r13) r12 (if isMod then rdx else rax)) lDone) :=
+    inferInstance
+  refine ⟨hend, ?_, by simp only [Array.size_push]; exact hsm⟩
+  dsimp only [midE]
+  rw [hend.size_eq, hmid.size_eq, nat_add_toUInt32, nat_add_toUInt32, hoffs]
+  dsimp only [midE]
+  apply Array.ext'
+  simp [Array.toList_push, Array.toList_append, Array.toList_map, List.append_assoc]
+
+private def coldAlu64Tmpl : ByteArray × Array Trjitt.Tactics.FrameSpec.FixupSlab.Entry × Array UInt32 :=
+  let (c, o) := emitX64ColdAlu64Cases (emptyCodeBuf, #[]) 100 101 102
+  (c.bytes, c.fixups, o)
+
+@[noinline] private def emitX64ColdAlu64CasesSlow (st : CodeBuf × Array UInt32)
+    (lblStoreNext1 lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  let st := emitX64ColdCase st coldOpcAdd64    (fun b => emitAlu64rr b .add r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcSub64    (fun b => emitAlu64rr b .sub r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcSub64Rev (fun b =>
+    let b := emitMov64rr b rdx r13
+    let b := emitAlu64rr b .sub rdx r12
+    emitMov64rr b r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMul64    (fun b => emitImul64rr b r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcDiv64 (fun b =>
+    let b := emitTest64rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r13
+    emitMov64rr b r12 rax) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcDiv64Zext (fun b =>
+    let b := emitTest64rr b r14 r14
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r14
+    emitMov64rr b r12 rax) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcOr64     (fun b => emitAlu64rr b .or r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcAnd64    (fun b => emitAlu64rr b .and r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcLsh64 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift64cl b .shl r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcRsh64 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift64cl b .shr r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcNeg64    (fun b => emitNeg64 b r12) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMod64 (fun b =>
+    let b := emitTest64rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r13
+    emitMov64rr b r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMod64Zext (fun b =>
+    let b := emitTest64rr b r14 r14
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov64rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv64 b r14
+    emitMov64rr b r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcXor64    (fun b => emitAlu64rr b .xor r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcMov64    (fun b => emitMov64rr b r12 r13) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcArsh64 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift64cl b .sar r12) lblStoreNext1
+  let st := sdiv64Step st coldOpcSdiv64 false lblStoreNext1 lblTrapDivZ lblTrapDivOvf
+  let st := sdiv64Step st coldOpcSmod64 true  lblStoreNext1 lblTrapDivZ lblTrapDivOvf
+  let st := emitX64ColdCase st coldOpcHor64 (fun b =>
+    let b := emitMov64rr b rdx r14
+    let b := emitShift64imm b .shl rdx 32
+    emitAlu64rr b .or r12 rdx) lblStoreNext1
+  let st := emitX64ColdCase st coldOpcUhmul64 (fun b =>
+    let b := emitMov64rr b rax r12
+    let b := emitMov64rr b rcx r13
+    let b := emitTest32ri32 b r10 0x80
+    let b := emitCmovcc64rr b .e rcx r14
+    let b := emitMul64 b rcx
+    emitMov64rr b r12 rdx) lblStoreNext1
+  emitX64ColdCase st coldOpcShmul64 (fun b =>
+    let b := emitMov64rr b rax r12
+    let b := emitImul64Wide b r13
+    emitMov64rr b r12 rdx) lblStoreNext1
+
+private def emitX64ColdAlu64CasesFast (st : CodeBuf × Array UInt32)
+    (lblStoreNext1 lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  if st.2.size < 0x10000000 then
+    applyColdTmpl st.1 st.2 (aluExtMap lblStoreNext1 lblTrapDivZ lblTrapDivOvf) coldAlu64Tmpl
+  else
+    emitX64ColdAlu64CasesSlow st lblStoreNext1 lblTrapDivZ lblTrapDivOvf
+
+set_option synthInstance.maxSize 400000 in
+set_option synthInstance.maxHeartbeats 800000 in
+set_option maxHeartbeats 800000 in
+@[csimp] theorem emitX64ColdAlu64Cases_eq_fast :
+    @emitX64ColdAlu64Cases = @emitX64ColdAlu64CasesFast := by
+  funext ⟨b₀, o₀⟩ l0 l1 l2
+  unfold emitX64ColdAlu64CasesFast
+  dsimp only
+  by_cases ho : o₀.size < 0x10000000
+  · simp only [ho, ↓reduceIte]
+    let mp := aluExtMap l0 l1 l2
+    haveI ij1 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+        ShiftedFx b₀ (lblMap o₀ mp) (emitJccFixup xe .e 101) (emitJccFixup xf .e l1) :=
+      shiftedFx_jccExt xe xf .e 101 l1 (by decide) rfl
+    dsimp only [coldAlu64Tmpl]
+    refine ShiftedLbl.to_applyColdTmpl (mapExt := mp) ?_
+    change ShiftedLbl b₀ o₀ mp
+      (emitX64ColdAlu64CasesSlow (emptyCodeBuf, #[]) 100 101 102)
+      (emitX64ColdAlu64CasesSlow (b₀, o₀) l0 l1 l2)
+    unfold emitX64ColdAlu64CasesSlow
+    iterate 3
+      refine shiftedLbl_coldCase ho ?_
+        (fun _ _ h => by haveI := h; infer_instance)
+        (by decide) rfl
+        (by simp only [coldCase_offs_size, sdiv64_offs_size, List.size_toArray, List.length]; omega)
+    iterate 2
+      refine shiftedLbl_sdiv64 ho ?_
+        (by simp only [coldCase_offs_size, sdiv64_offs_size, List.size_toArray, List.length]; omega)
+    iterate 16
+      refine shiftedLbl_coldCase ho ?_
+        (fun _ _ h => by haveI := h; infer_instance)
+        (by decide) rfl
+        (by simp only [coldCase_offs_size, List.size_toArray, List.length]; omega)
+    exact shiftedLbl_base b₀ o₀ mp
+  · simp only [ho, ↓reduceIte]; rfl
+
+#trjitt_verify_axioms emitX64ColdAlu64Cases_eq_fast
+
+private def coldAlu32Tmpl : ByteArray × Array Trjitt.Tactics.FrameSpec.FixupSlab.Entry × Array UInt32 :=
+  let (c, o) := emitX64ColdAlu32Cases (emptyCodeBuf, #[]) 100 101 102
+  (c.bytes, c.fixups, o)
+
+@[noinline] private def emitX64ColdAlu32CasesSlow (st : CodeBuf × Array UInt32)
+    (lblAlu32Fin lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  let st := emitX64ColdCase st coldOpcAdd32    (fun b => emitAlu32rr b .add r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcSub32    (fun b => emitAlu32rr b .sub r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcSub32Rev (fun b =>
+    let b := emitMov32rr b rdx r13
+    let b := emitAlu32rr b .sub rdx r12
+    emitMov32rr b r12 rdx) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcMul32    (fun b => emitImul32rr b r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcDiv32 (fun b =>
+    let b := emitTest32rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov32rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv32 b r13
+    emitMov32rr b r12 rax) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcOr32     (fun b => emitAlu32rr b .or r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcAnd32    (fun b => emitAlu32rr b .and r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcLsh32 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift32cl b .shl r12) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcRsh32 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift32cl b .shr r12) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcNeg32    (fun b => emitNeg32 b r12) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcMod32 (fun b =>
+    let b := emitTest32rr b r13 r13
+    let b := emitJccFixup b .e lblTrapDivZ
+    let b := emitMov32rr b rax r12
+    let b := emitAlu32rr b .xor rdx rdx
+    let b := emitDiv32 b r13
+    emitMov32rr b r12 rdx) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcXor32    (fun b => emitAlu32rr b .xor r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcMov32    (fun b => emitMov32rr b r12 r13) lblAlu32Fin
+  let st := emitX64ColdCase st coldOpcArsh32 (fun b =>
+    let b := emitMov32rr b rcx r13
+    emitShift32cl b .sar r12) lblAlu32Fin
+  let st := sdiv32Step st coldOpcSdiv32 false lblAlu32Fin lblTrapDivZ lblTrapDivOvf
+  sdiv32Step st coldOpcSmod32 true lblAlu32Fin lblTrapDivZ lblTrapDivOvf
+
+private def emitX64ColdAlu32CasesFast (st : CodeBuf × Array UInt32)
+    (lblAlu32Fin lblTrapDivZ lblTrapDivOvf : UInt32) : CodeBuf × Array UInt32 :=
+  if st.2.size < 0x10000000 then
+    applyColdTmpl st.1 st.2 (aluExtMap lblAlu32Fin lblTrapDivZ lblTrapDivOvf) coldAlu32Tmpl
+  else
+    emitX64ColdAlu32CasesSlow st lblAlu32Fin lblTrapDivZ lblTrapDivOvf
+
+set_option synthInstance.maxSize 400000 in
+set_option synthInstance.maxHeartbeats 800000 in
+set_option maxHeartbeats 800000 in
+@[csimp] theorem emitX64ColdAlu32Cases_eq_fast :
+    @emitX64ColdAlu32Cases = @emitX64ColdAlu32CasesFast := by
+  funext ⟨b₀, o₀⟩ l0 l1 l2
+  unfold emitX64ColdAlu32CasesFast
+  dsimp only
+  by_cases ho : o₀.size < 0x10000000
+  · simp only [ho, ↓reduceIte]
+    let mp := aluExtMap l0 l1 l2
+    haveI ij1 (xe xf : CodeBuf) [ShiftedFx b₀ (lblMap o₀ mp) xe xf] :
+        ShiftedFx b₀ (lblMap o₀ mp) (emitJccFixup xe .e 101) (emitJccFixup xf .e l1) :=
+      shiftedFx_jccExt xe xf .e 101 l1 (by decide) rfl
+    dsimp only [coldAlu32Tmpl]
+    refine ShiftedLbl.to_applyColdTmpl (mapExt := mp) ?_
+    change ShiftedLbl b₀ o₀ mp
+      (emitX64ColdAlu32CasesSlow (emptyCodeBuf, #[]) 100 101 102)
+      (emitX64ColdAlu32CasesSlow (b₀, o₀) l0 l1 l2)
+    unfold emitX64ColdAlu32CasesSlow
+    iterate 2
+      refine shiftedLbl_sdiv32 ho ?_
+        (by simp only [coldCase_offs_size, sdiv32_offs_size, List.size_toArray, List.length]; omega)
+    iterate 14
+      refine shiftedLbl_coldCase ho ?_
+        (fun _ _ h => by haveI := h; infer_instance)
+        (by decide) rfl
+        (by simp only [coldCase_offs_size, List.size_toArray, List.length]; omega)
+    exact shiftedLbl_base b₀ o₀ mp
+  · simp only [ho, ↓reduceIte]; rfl
+
+#trjitt_verify_axioms emitX64ColdAlu32Cases_eq_fast
+
+end ColdCasesTemplate
+
+
 def emitX64ColdMidCases (bias : Nat) (st : CodeBuf × Array UInt32) (mc : X64ColdMidConfig)
     (lblMidTaken lblMidNotTaken lblMidDoCall lblHotDispatchPc lblMidExitTop
      lblTrapEmpty lblTrapCallDepth lblTrapInvalidCall : UInt32) : CodeBuf × Array UInt32 :=
@@ -988,5 +1692,56 @@ def emitX64ColdStepperCore (buf0 : CodeBuf) (targetOffs0 : Array UInt32)
     let buf := emitAlu64ri32 buf .add rsp 8
     let buf := emitJmpFixup buf epilogueCommon
     (buf, o)
+
+/-! ## 3. Pre-Baked Window Resolver Template (`0` per-compile instruction encoding!) -/
+
+section ResolverTemplate
+
+private def resolveWinExtFalseBytes : ByteArray :=
+  (emitX64ResolveWindowExtHelper false emptyCodeBuf).bytes
+
+private def resolveWinExtTrueBytes : ByteArray :=
+  (emitX64ResolveWindowExtHelper true emptyCodeBuf).bytes
+
+set_option maxRecDepth 8192 in
+set_option synthInstance.maxSize 400000 in
+set_option synthInstance.maxHeartbeats 800000 in
+set_option maxHeartbeats 800000 in
+private theorem resolveWinExt_shifted (writable : Bool) (b : CodeBuf) :
+    emitX64ResolveWindowExtHelper writable b =
+      b.emitByteArray (if writable then resolveWinExtTrueBytes else resolveWinExtFalseBytes) := by
+  cases writable
+  · have hS : ShiftedFx b id (emitX64ResolveWindowExtHelper false emptyCodeBuf)
+        (emitX64ResolveWindowExtHelper false b) := by
+      unfold emitX64ResolveWindowExtHelper
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      infer_instance
+    have hfx : NoFixups (emitX64ResolveWindowExtHelper false emptyCodeBuf) := by
+      unfold emitX64ResolveWindowExtHelper
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      infer_instance
+    exact hS.to_emitByteArray hfx.eq
+  · have hS : ShiftedFx b id (emitX64ResolveWindowExtHelper true emptyCodeBuf)
+        (emitX64ResolveWindowExtHelper true b) := by
+      unfold emitX64ResolveWindowExtHelper
+      simp only [eq_self, ↓reduceIte]
+      infer_instance
+    have hfx : NoFixups (emitX64ResolveWindowExtHelper true emptyCodeBuf) := by
+      unfold emitX64ResolveWindowExtHelper
+      simp only [eq_self, ↓reduceIte]
+      infer_instance
+    exact hS.to_emitByteArray hfx.eq
+
+private def emitX64ResolveWindowExtHelperFast (writable : Bool) (b : CodeBuf) : CodeBuf :=
+  b.emitByteArray (if writable then resolveWinExtTrueBytes else resolveWinExtFalseBytes)
+
+@[csimp] theorem emitX64ResolveWindowExtHelper_eq_fast :
+    @emitX64ResolveWindowExtHelper = @emitX64ResolveWindowExtHelperFast := by
+  funext writable b
+  exact resolveWinExt_shifted writable b
+
+#trjitt_verify_axioms emitX64ResolveWindowExtHelper_eq_fast
+
+end ResolverTemplate
 
 end Trjitt.Backend.X64ColdStepper

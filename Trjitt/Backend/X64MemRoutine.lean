@@ -358,4 +358,89 @@ def emitPiece3 (extLoad extStore translateLoad : UInt32) (b : CodeBuf) : Item �
 def emitX64MemFront (b : CodeBuf) (extLoad extStore translateLoad : UInt32) : CodeBuf :=
   frontCode.foldl (emitPiece3 extLoad extStore translateLoad) b
 
+/-! ### Pre-baked `frontCode` Template (`1` `ByteArray` copy + `9` fixup pushes) -/
+
+private def packItems : List Item → ByteArray × List (Nat × UInt32)
+  | [] => (ByteArray.empty, [])
+  | .ins bs :: cs =>
+    let head := pushByteList ByteArray.empty bs
+    let (tail, rels) := packItems cs
+    (head ++ tail, rels.map fun (off, t) => (head.size + off, t))
+  | .rel opc t :: cs =>
+    let pre := pushByteList ByteArray.empty opc
+    let head := CodeBuf.appendWord pre 0
+    let (tail, rels) := packItems cs
+    (head ++ tail, (pre.size, t) :: rels.map fun (off, u) => (head.size + off, u))
+
+private def applyFrontRels (e0 e1 e2 : UInt32) (base : Nat) :
+    List (Nat × UInt32) → Trjitt.Tactics.FrameSpec.FixupSlab → Trjitt.Tactics.FrameSpec.FixupSlab
+  | [], fx => fx
+  | (off, t) :: rs, fx =>
+    applyFrontRels e0 e1 e2 base rs
+      (CodeBuf.pushFixup fx (base + off).toUInt32 (aim3 e0 e1 e2 t) fixupKindRel32)
+
+private theorem applyFrontRels_map (e0 e1 e2 : UInt32) (base shift : Nat)
+    (rels : List (Nat × UInt32)) (fx : Trjitt.Tactics.FrameSpec.FixupSlab) :
+    applyFrontRels e0 e1 e2 base (rels.map fun (off, t) => (shift + off, t)) fx =
+      applyFrontRels e0 e1 e2 (base + shift) rels fx := by
+  induction rels generalizing fx with
+  | nil => rfl
+  | cons r rs ih =>
+    rcases r with ⟨off, t⟩
+    simp only [List.map_cons, applyFrontRels, Nat.add_assoc, ih]
+
+private theorem foldl_emitPiece3_eq_pack (e0 e1 e2 : UInt32) (cs : List Item) (b : CodeBuf) :
+    cs.foldl (emitPiece3 e0 e1 e2) b =
+      ⟨b.bytes ++ (packItems cs).1, b.pcOffs,
+       applyFrontRels e0 e1 e2 b.bytes.size (packItems cs).2 b.fixupData⟩ := by
+  induction cs generalizing b with
+  | nil =>
+    cases b
+    simp [packItems, applyFrontRels, ba_append_empty]
+  | cons item cs ih =>
+    cases item with
+    | ins bs =>
+      dsimp only [List.foldl, emitPiece3, packItems]
+      rw [ih]
+      rcases b with ⟨bytes, pcs, fx⟩
+      have hb : pushByteList bytes bs = bytes ++ pushByteList ByteArray.empty bs := by
+        simpa [ba_append_empty] using ba_pushByteList_append bytes ByteArray.empty bs
+      have hsz : (pushByteList bytes bs).size = bytes.size + (pushByteList ByteArray.empty bs).size := by
+        rw [hb, ByteArray.size_append]
+      dsimp only [emitX64List, CodeBuf.withBytes]
+      rw [hsz, ← applyFrontRels_map, hb, ba_append_assoc]
+    | rel opc t =>
+      dsimp only [List.foldl, emitPiece3, packItems]
+      rw [ih]
+      rcases b with ⟨bytes, pcs, fx⟩
+      have hb0 : pushByteList bytes opc = bytes ++ pushByteList ByteArray.empty opc := by
+        simpa [ba_append_empty] using ba_pushByteList_append bytes ByteArray.empty opc
+      have hsz0 : (pushByteList bytes opc).size = bytes.size + (pushByteList ByteArray.empty opc).size := by
+        rw [hb0, ByteArray.size_append]
+      have hb1 : CodeBuf.appendWord (pushByteList bytes opc) 0 =
+          bytes ++ CodeBuf.appendWord (pushByteList ByteArray.empty opc) 0 := by
+        rw [hb0, ba_appendWord_append]
+      have hsz1 : (CodeBuf.appendWord (pushByteList bytes opc) 0).size =
+          bytes.size + (CodeBuf.appendWord (pushByteList ByteArray.empty opc) 0).size := by
+        rw [hb1, ByteArray.size_append]
+      dsimp only [emitX64List, CodeBuf.withBytes, CodeBuf.emitRel32Fixup, CodeBuf.emitU32LE]
+      rw [hsz0, hsz1, ← applyFrontRels_map, hb1, ba_append_assoc]
+      rfl
+
+private def frontBytes : ByteArray := (packItems frontCode).1
+private def frontRels : List (Nat × UInt32) := (packItems frontCode).2
+
+private def emitX64MemFrontFast (b : CodeBuf) (extLoad extStore translateLoad : UInt32) : CodeBuf :=
+  match b with
+  | ⟨bytes, pcOffs, fixups⟩ =>
+    let sz := bytes.size
+    ⟨bytes ++ frontBytes, pcOffs, applyFrontRels extLoad extStore translateLoad sz frontRels fixups⟩
+
+@[csimp] theorem emitX64MemFront_eq_fast : @emitX64MemFront = @emitX64MemFrontFast := by
+  funext b e0 e1 e2
+  unfold emitX64MemFront emitX64MemFrontFast frontBytes frontRels
+  rw [foldl_emitPiece3_eq_pack]
+
+#trjitt_verify_axioms emitX64MemFront_eq_fast
+
 end Trjitt.Backend.X64MemRoutine

@@ -457,6 +457,29 @@ def emitX64EpilogueCommon (b : CodeBuf) : CodeBuf :=
   let b := emitPop64 b rbx
   emitRet b
 
+
+/-! ## 10. Pre-Baked Epilogue Template -/
+
+private def epilogueCommonBytes : ByteArray :=
+  (emitX64EpilogueCommon emptyCodeBuf).bytes
+
+private def emitX64EpilogueCommonFast (b : CodeBuf) : CodeBuf :=
+  b.emitByteArray epilogueCommonBytes
+
+@[csimp] theorem emitX64EpilogueCommon_eq_fast :
+    @emitX64EpilogueCommon = @emitX64EpilogueCommonFast := by
+  funext b
+  have hS : ShiftedFx b id (emitX64EpilogueCommon emptyCodeBuf) (emitX64EpilogueCommon b) := by
+    unfold emitX64EpilogueCommon
+    infer_instance
+  have hfx : NoFixups (emitX64EpilogueCommon emptyCodeBuf) := by
+    unfold emitX64EpilogueCommon
+    infer_instance
+  exact hS.to_emitByteArray hfx.eq
+
+#trjitt_verify_axioms emitX64EpilogueCommon_eq_fast
+
+
 /-- Emit shared cold fault dispatcher (`tgtFaultShared`):
     Entry: `eax = faultIdx` (`0 .. faultDescs.size - 1`).
     Reads 8-byte `FaultDesc` at `.fault_table + 8 * rax`, refunds `cuRefund` to `r15`,
@@ -3062,9 +3085,10 @@ private def fundedScan (ir : PackedIrProg) (n : UInt32) :
     let q := SlotWord.nextCall ir.rawText n n.toNat pc
     if q < n then
       let ms :=
-        let to := (SlotWord.raw ir q >>> 32).toUInt32 + q + 1
+        let w := SlotWord.raw ir q
+        let to := (w >>> 32).toUInt32 + q + 1
         let first := (SlotWord.raw ir to).toUInt8
-        if !ir.version.staticSyscalls && first != (if ir.version.moveMemClasses then 0x9f else 0x7b) then ms
+        if n < 0x80000000 && (((w >>> 12) &&& 0xF) != 1 || first != (if ir.version.moveMemClasses then 0x9f else 0x7b)) then ms
         else match X64FundedMulti3.raw ir.version ir.rawText q.toNat with
           | some (.callImm f) =>
             if !ms.contains f && (X64FundedMulti3.guess ir.version ir.rawText f).isSome then f :: ms else ms

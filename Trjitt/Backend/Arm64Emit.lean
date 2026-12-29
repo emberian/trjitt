@@ -677,10 +677,24 @@ theorem measureSlotRangeFrom_eq (ir : PackedIrProg) (env : EmitEnv) (pc endPc n 
 termination_by endPc - pc
 decreasing_by all_goals omega
 
+@[inline] private def slotLo (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+  if 16 * pc + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots (16 * pc) else 0
+
+@[inline] private def slotHi (ir : PackedIrProg) (pc : Nat) : UInt64 :=
+  if 16 * pc + 16 ≤ ir.slots.size then FastByteSlab.baReadU64LE ir.slots (16 * pc + 8) else 0
+
+private theorem slotLo_eq (ir : PackedIrProg) (pc : Nat) : slotLo ir pc = (ir.getSlotRaw pc).1 := by
+  rw [PackedIrProg.getSlotRaw_eq_fast]
+  by_cases h : 16 * pc + 16 ≤ ir.slots.size <;> simp [slotLo, PackedIrProg.getSlotRawFast, h]
+
+private theorem slotHi_eq (ir : PackedIrProg) (pc : Nat) : slotHi ir pc = (ir.getSlotRaw pc).2 := by
+  rw [PackedIrProg.getSlotRaw_eq_fast]
+  by_cases h : 16 * pc + 16 ≤ ir.slots.size <;> simp [slotHi, PackedIrProg.getSlotRawFast, h]
+
 open IrOpView in
 /-- Slots `pc` and `pc + 1` lie in the range and the second has the tag `tag`: only then can the two share a word. -/
 @[inline] def pairTag (ir : PackedIrProg) (pc stop : Nat) (tag : UInt8) : Bool :=
-  if pc + 1 < stop then byte0 (ir.getSlotRaw (pc + 1)).1 == tag else false
+  if pc + 1 < stop then byte0 (slotLo ir (pc + 1)) == tag else false
 
 open IrOpView in
 theorem tag_of_pair {lo hi : UInt64} :
@@ -706,7 +720,7 @@ theorem selectPair64_none {ir : PackedIrProg} {fixed : Bool} {pc stop : Nat} {op
   · rename_i hs
     have hs : pc + 1 < stop := by omega
     have hg : ir.getSlot (pc + 1) = decodeSlot (ir.getSlotRaw (pc + 1)).1 (ir.getSlotRaw (pc + 1)).2 := rfl
-    simp only [pairTag, hs, ite_true] at h
+    simp only [pairTag, slotLo_eq, hs, ite_true] at h
     have T := @tag_of_pair (ir.getSlotRaw (pc + 1)).1 (ir.getSlotRaw (pc + 1)).2
     rw [← hg] at T
     split
@@ -812,20 +826,22 @@ open IrOpView in
 /-- `measureSlotRangeFrom`, on the packed slots. -/
 def measureSlotsRaw (ir : PackedIrProg) (env : EmitEnv) (fixed : Bool) (pc endPc n : Nat) : Nat :=
   if h : pc < endPc then
-    let r := ir.getSlotRaw pc
-    if pairStart ir pc endPc r.1 && sharesWord ir fixed pc endPc r.1 r.2 then measureSlotsRaw ir env fixed (pc + 2) endPc (n + 1)
+    let lo := slotLo ir pc
+    let hi := slotHi ir pc
+    if pairStart ir pc endPc lo && sharesWord ir fixed pc endPc lo hi then measureSlotsRaw ir env fixed (pc + 2) endPc (n + 1)
     else
-      have : 0 < strideRaw r.1 := strideRaw_eq r.1 r.2 ▸ opSlotStride_pos _
-      measureSlotsRaw ir env fixed (pc + strideRaw r.1) endPc (n + measureOpRaw env fixed pc r.1 r.2)
+      have : 0 < strideRaw lo := strideRaw_eq lo hi ▸ opSlotStride_pos _
+      measureSlotsRaw ir env fixed (pc + strideRaw lo) endPc (n + measureOpRaw env fixed pc lo hi)
   else n
 termination_by endPc - pc
-decreasing_by all_goals simp only [r] at *; omega
+decreasing_by all_goals simp only [lo, hi] at *; omega
 
 theorem measureSlotsRaw_eq (ir : PackedIrProg) (env : EmitEnv) (pc endPc n : Nat) :
     measureSlotsRaw ir env (fixedFrame4K env.ver env.cfg) pc endPc n = measureSlotRangeFrom ir env pc endPc n := by
   rw [measureSlotsRaw, measureSlotRangeFrom]
   split
   · dsimp only
+    rw [slotLo_eq, slotHi_eq]
     have hg : ir.getSlot pc = IrOpView.decodeSlot (ir.getSlotRaw pc).1 (ir.getSlotRaw pc).2 := rfl
     have hp := opSlotStride_pos (ir.getSlot pc)
     rw [hg] at hp ⊢
@@ -1886,22 +1902,23 @@ def walkRaw (ir : PackedIrProg) (c : SliceCtx) (fixed : Bool) : Nat → Nat → 
   | 0, pc, cu, b, o, f, m, last, _ => ⟨b, o, f, m, last, pc, cu⟩
   | n + 1, pc, cu, b, o, f, m, last, here =>
     if pc < c.stop then
-      let r := ir.getSlotRaw pc
-      let k := if byte0 r.1 == 28 then 2 else 1
-      match rawClass ir pc c.stop r.1 with
+      let lo := slotLo ir pc
+      let hi := slotHi ir pc
+      let k := if byte0 lo == 28 then 2 else 1
+      match rawClass ir pc c.stop lo with
       | .plain =>
-        let b' := emitRaw b c.env fixed pc r.1 r.2 0
-        walkRaw ir c fixed n (pc + if byte0 r.1 == 6 then 2 else k) (cu + k) b' o f m here b'.bytes.size.toUInt32
+        let b' := emitRaw b c.env fixed pc lo hi 0
+        walkRaw ir c fixed n (pc + if byte0 lo == 6 then 2 else k) (cu + k) b' o f m here b'.bytes.size.toUInt32
       | .load =>
         let id := o.size.toUInt32
-        let b' := emitRaw b c.env fixed pc r.1 r.2 id
-        walkRaw ir c fixed n (pc + 1) (cu + 1) b' (o.push 0) (f.push (accessStub c id pc cu faultKindLoadAv r.1)) m here b'.bytes.size.toUInt32
+        let b' := emitRaw b c.env fixed pc lo hi id
+        walkRaw ir c fixed n (pc + 1) (cu + 1) b' (o.push 0) (f.push (accessStub c id pc cu faultKindLoadAv lo)) m here b'.bytes.size.toUInt32
       | .store =>
         let id := o.size.toUInt32
-        let b' := emitRaw b c.env fixed pc r.1 r.2 id
-        walkRaw ir c fixed n (pc + 1) (cu + 1) b' (o.push 0) (f.push (accessStub c id pc cu faultKindStoreAv r.1)) m here b'.bytes.size.toUInt32
+        let b' := emitRaw b c.env fixed pc lo hi id
+        walkRaw ir c fixed n (pc + 1) (cu + 1) b' (o.push 0) (f.push (accessStub c id pc cu faultKindStoreAv lo)) m here b'.bytes.size.toUInt32
       | .rare =>
-        match walkRare ir c r.1 r.2 ⟨b, o, f, m, last, pc, cu⟩ with
+        match walkRare ir c lo hi ⟨b, o, f, m, last, pc, cu⟩ with
         | ⟨b', o', f', m', last', pc', cu'⟩ => walkRaw ir c fixed n pc' cu' b' o' f' m' last' b'.bytes.size.toUInt32
     else ⟨b, o, f, m, last, pc, cu⟩
 
@@ -2007,7 +2024,7 @@ theorem walkRaw_eq (ir : PackedIrProg) (c : SliceCtx) : ∀ (n pc cu : Nat) (b :
     intro pc cu b o f m last
     rw [walkRaw]
     by_cases hp : pc < c.stop
-    · rw [walkSlots, ite_eq_left hp, ite_eq_left (show (SlotWalk.mk b o f m last pc cu).pc < c.stop from hp)]
+    · rw [walkSlots, ite_eq_left hp, ite_eq_left (show (SlotWalk.mk b o f m last pc cu).pc < c.stop from hp), slotLo_eq, slotHi_eq]
       show _ = walkSlots ir c n (walkOp ir c (decodeSlot (ir.getSlotRaw pc).1 (ir.getSlotRaw pc).2) ⟨b, o, f, m, last, pc, cu⟩)
       dsimp only
       split

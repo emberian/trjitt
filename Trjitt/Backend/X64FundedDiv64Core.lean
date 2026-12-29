@@ -388,6 +388,39 @@ def select (ir : PackedIrProg) (f : Nat) (byReg : Bool) : Option Plan :=
       | some a => some ⟨byReg, a, b⟩
   else none
 
+private def prepLess : PrepFacts := prepFacts less
+private def prepHalf : PrepFacts := prepFacts half
+
+private def casePrep? (ir : PackedIrProg) (f : Nat) (F : Facts) (P : PrepFacts) (byReg div : Bool) : Option Case :=
+  match runPrep ir P 400 (start byReg f) with
+  | none => none
+  | some (n, e) =>
+    if 40 ≤ n ∧ n ≤ 1000 then
+      match emitTerms F byReg div e with
+      | none => none
+      | some ops => if check F byReg div ops e then some ⟨n, ops⟩ else none
+    else none
+
+private def selectFast (ir : PackedIrProg) (f : Nat) (byReg : Bool) : Option Plan :=
+  if ir.version.swapSubImm = false ∧ ir.version.enablePqr = false then
+    match casePrep? ir f less prepLess byReg false with
+    | none => none
+    | some b => match casePrep? ir f half prepHalf byReg true with
+      | none => none
+      | some a => some ⟨byReg, a, b⟩
+  else none
+
+@[csimp] theorem select_eq_fast : @select = @selectFast := by
+  funext ir f byReg
+  have hcL : case? ir f less byReg false = casePrep? ir f less prepLess byReg false := by
+    unfold case? casePrep? prepLess; rw [run_eq_runPrep]
+  have hcH : case? ir f half byReg true = casePrep? ir f half prepHalf byReg true := by
+    unfold case? casePrep? prepHalf; rw [run_eq_runPrep]
+  unfold select selectFast
+  rw [hcL, hcH]
+
+#trjitt_verify_axioms select_eq_fast
+
 theorem select_sound {ir : PackedIrProg} {f : Nat} {byReg : Bool} {q : Plan} (h : select ir f byReg = some q) : q.Valid ir f := by
   unfold select at h
   split at h
@@ -473,6 +506,63 @@ def watermarkDepth : List Op → Nat
   | .put (.frame i) _ :: os => min 3 (max (i / 4096 + 1) (watermarkDepth os))
   | _ :: os => watermarkDepth os
 
+@[inline] private def frameDepth (i : Nat) : Nat :=
+  if i < 4096 then 1 else if i < 8192 then 2 else 3
+
+private theorem frameDepth_eq (i : Nat) : frameDepth i = min 3 (i / 4096 + 1) := by
+  unfold frameDepth
+  split
+  · omega
+  · split <;> omega
+
+private theorem watermarkDepth_le3 : ∀ (ops : List Op), watermarkDepth ops ≤ 3
+  | [] => Nat.zero_le 3
+  | .put (.frame _) _ :: _ => Nat.min_le_left 3 _
+  | .put (.out _) _ :: os => watermarkDepth_le3 os
+  | .mov _ _ :: os | .imm _ _ :: os | .alu _ _ _ :: os | .add _ _ :: os
+  | .shr _ _ :: os | .clz _ _ :: os | .neg _ :: os | .shift _ _ :: os => watermarkDepth_le3 os
+
+private def watermarkDepthGo : List Op → Nat → Nat
+  | [], acc => acc
+  | .put (.frame i) _ :: os, acc =>
+    let acc' := max acc (frameDepth i)
+    if acc' == 3 then 3 else watermarkDepthGo os acc'
+  | _ :: os, acc => watermarkDepthGo os acc
+
+private def watermarkDepthFast (ops : List Op) : Nat :=
+  watermarkDepthGo ops 0
+
+@[csimp] theorem watermarkDepth_eq_fast : @watermarkDepth = @watermarkDepthFast := by
+  funext ops
+  unfold watermarkDepthFast
+  suffices ∀ (l : List Op) (acc : Nat), acc ≤ 3 → watermarkDepthGo l acc = max acc (watermarkDepth l) by
+    simpa using (this ops 0 (Nat.zero_le 3)).symm
+  intro l
+  induction l with
+  | nil => intro acc _; unfold watermarkDepthGo watermarkDepth; omega
+  | cons o os ih =>
+    intro acc hacc
+    cases o with
+    | put c s =>
+      cases c with
+      | out _ => exact ih acc hacc
+      | frame i =>
+        unfold watermarkDepthGo watermarkDepth
+        dsimp only
+        have hfd : frameDepth i ≤ 3 := by rw [frameDepth_eq]; exact Nat.min_le_left 3 _
+        have hle : watermarkDepth os ≤ 3 := watermarkDepth_le3 os
+        by_cases h3 : (max acc (frameDepth i) == 3) = true
+        · simp only [h3, ↓reduceIte]
+          have hm3 : max acc (frameDepth i) = 3 := beq_iff_eq.mp h3
+          rw [frameDepth_eq] at hm3
+          omega
+        · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+          rw [ih _ (Nat.max_le.mpr ⟨hacc, hfd⟩), frameDepth_eq]
+          omega
+    | _ => exact ih acc hacc
+
+#trjitt_verify_axioms watermarkDepth_eq_fast
+
 /-- Native-stack offset below the caller's `rsp` where `watermark k` writes (`k ∈ 1..3`):
     `frameOffCtx` of callee frame `d + k` (`104`, `216`, `328`). -/
 def watermarkOff (k : Nat) : Nat := 112 * k - 8
@@ -518,13 +608,18 @@ def stubBytes (q : Plan) (bias disp : Int32) : List Byte :=
   let ptr := if q.byReg then args else mov64rm rax rsp 40 ++ (alu64ri32 .add rax disp ++ guarded (alu64rr .cmp rax rdi) .ne args)
   guarded (alu64ri32 .cmp r15 (Int32.ofInt q.bound)) .l (mov64rm rax rsp 48 ++ guarded (alu64ri32 .cmp rax 61) .ae ptr)
 
-/-! ### The same bytes, written once into the buffer -/
+/-! ### The same bytes, written once into the buffer (`0` closures, `0` `List Byte`) -/
 
-open Trjitt.Backend (StubCode)
-open Trjitt.Backend.X64FundedMulti3.Native (guardCode)
+@[inline] def guardSize (testSz restSz : Nat) : Nat := testSz + StubCode.guardJccSize restSz + restSz
 
-theorem guardCode_is {test rest : List Byte} {cc : X64Cond} {c : StubCode} (h : c.Is rest) : (guardCode test cc c).Is (guarded test cc rest) := by
-  unfold guardCode guarded; rw [h.size]; exact (StubCode.Is.list _).app ((StubCode.Is.list _).app h)
+theorem guard_writes {tSz rSz : Nat} {tW rW : ByteArray → ByteArray} {test rest : List Byte} {cc : X64Cond}
+    (ht : StubCode.Writes tSz tW test) (hr : StubCode.Writes rSz rW rest) :
+    StubCode.Writes (guardSize tSz rSz) (fun b => rW (StubCode.guardJccW (tW b) cc rSz)) (guarded test cc rest) := by
+  have hj : StubCode.Writes (StubCode.guardJccSize rSz) (fun b => StubCode.guardJccW b cc rSz) (guardJcc cc rest.length) := by
+    rw [← hr.size]; exact StubCode.Writes.guardJcc cc rSz
+  unfold guardSize guarded
+  have h := ht.seq (hj.seq hr)
+  exact ⟨by simpa [Nat.add_assoc] using h.size, h.write⟩
 
 def Op.size (bias disp : Int32) : Op → Nat
   | .imm d v => if v < 0x100000000 then (if d.val ≥ 8 then 6 else 5) else 10
@@ -556,14 +651,19 @@ theorem Op.size_eq (bias disp : Int32) (o : Op) : o.size bias disp = (o.bytes bi
   | .alu op d s => StubCode.aluRR b ((hostOp op).getD .add) d s
   | .add d v => StubCode.aluRI b .add d v
   | .shr d n => StubCode.shiftI b .shr d n
+  | .clz d s => StubCode.aluRI (StubCode.bsrRR b d s) .xor d 63
+  | .neg d => StubCode.negR b d
+  | .shift left d => StubCode.shiftCL b (if left then .shl else .shr) d
   | .put c s => StubCode.store b rbp (cellDisp bias disp c) s
-  | o => pushByteList b (o.bytes bias disp)
 
 theorem Op.write_eq (bias disp : Int32) (b : ByteArray) (o : Op) : o.write bias disp b = pushByteList b (o.bytes bias disp) := by
   cases o with
   | imm d v => simp only [Op.write, Op.bytes, immBytes]; split <;> simp only [StubCode.movI32_eq, StubCode.movI64_eq]
   | alu op d s => cases op <;> rfl
   | add d v => exact StubCode.aluRI_eq ..
+  | clz d s => simp only [Op.write, Op.bytes, StubCode.aluRI_eq, ← pushByteList_append]; rfl
+  | neg d => exact StubCode.negR_eq b d
+  | shift left d => exact StubCode.shiftCL_eq b (if left then .shl else .shr) d
   | put c s => exact StubCode.store_eq ..
   | _ => rfl
 
@@ -575,63 +675,192 @@ def opsWrite (bias disp : Int32) : List Op → ByteArray → ByteArray
   | [], b => b
   | o :: os, b => opsWrite bias disp os (o.write bias disp b)
 
-def opsCode (bias disp : Int32) (l : List Op) : StubCode := ⟨opsSize bias disp l 0, opsWrite bias disp l⟩
-
-theorem opsCode_is (bias disp : Int32) (l : List Op) : (opsCode bias disp l).Is (opsBytes bias disp l) := by
+theorem ops_writes (bias disp : Int32) (l : List Op) :
+    StubCode.Writes (opsSize bias disp l 0) (opsWrite bias disp l) (opsBytes bias disp l) := by
   have h : ∀ (l : List Op) (n : Nat), opsSize bias disp l n = n + (opsBytes bias disp l).length := by
     intro l
     induction l with
     | nil => intro n; rfl
     | cons o l ih => intro n; rw [opsSize, ih, Op.size_eq, Nat.add_assoc, ← List.length_append]; rfl
   refine ⟨(h l 0).trans (Nat.zero_add _), ?_⟩
-  change ∀ b, opsWrite bias disp l b = _
-  induction l with
-  | nil => intro b; rfl
-  | cons o l ih => intro b; rw [opsWrite, ih, Op.write_eq, ← pushByteList_append]; rfl
+  intro b
+  induction l generalizing b with
+  | nil => rfl
+  | cons o l ih => rw [opsWrite, ih, Op.write_eq, ← pushByteList_append]; rfl
 
-/-- One of the two cases, with its return. -/
-def partCode (byReg div : Bool) (c : Case) (bias disp : Int32) : StubCode :=
-  .list (fpBytes ++ ((if div then divBytes byReg else []) ++ alu64ri32 .sub r15 (Int32.ofInt c.cost))) +> opsCode bias disp c.ops +>
-    .list (watermark (watermarkDepth c.ops) ++ Trjitt.Emit.X64Encoder.ret)
+@[inline] def wmSize : Nat → Nat
+  | 0 => 0
+  | 1 => 5
+  | _ => 8
 
-theorem partCode_is (byReg div : Bool) (c : Case) (bias disp : Int32) :
-    (partCode byReg div c bias disp).Is (partBytes byReg div c bias disp ++ Trjitt.Emit.X64Encoder.ret) := by
-  refine .of_eq ((StubCode.Is.list _).app ((opsCode_is bias disp c.ops).app (StubCode.Is.list _))) ?_
-  simp only [partBytes, Case.bytes, List.append_assoc]
+@[inline] def wmWrite (b : ByteArray) : Nat → ByteArray
+  | 0 => b
+  | 1 => StubCode.store b rsp (-96) rsp
+  | 2 => StubCode.store b rsp (-208) rsp
+  | _ => StubCode.store b rsp (-320) rsp
 
-def splitCode (q : Plan) (bias disp : Int32) : StubCode :=
-  let small := partCode q.byReg false q.small bias disp
-  let big := .list (mov64rr rax (nReg q.byReg) ++ shift64imm .shr rax 1) +>
-    guardCode (alu64rr .cmp rax (dReg q.byReg)) .b (partCode q.byReg true q.div bias disp +> small)
-  .list (alu64rr .cmp (nReg q.byReg) (dReg q.byReg)) +> .list (guardJcc .b (big.size - small.size)) +> big
+theorem wm_writes (k : Nat) : StubCode.Writes (wmSize k) (fun b => wmWrite b k) (watermark k) := by
+  match k with
+  | 0 => exact ⟨rfl, fun _ => rfl⟩
+  | 1 => exact ⟨by decide, fun b => StubCode.store_eq b rsp (-96) rsp⟩
+  | 2 => exact ⟨by decide, fun b => StubCode.store_eq b rsp (-208) rsp⟩
+  | _ + 3 => exact ⟨by change 8 = (mov64mr rsp (-320) rsp).length; decide, fun b => StubCode.store_eq b rsp (-320) rsp⟩
 
-theorem splitCode_is (q : Plan) (bias disp : Int32) : (splitCode q bias disp).Is (splitPart q bias disp) := by
-  have hs := partCode_is q.byReg false q.small bias disp
-  have hb := (StubCode.Is.list (mov64rr rax (nReg q.byReg) ++ shift64imm .shr rax 1)).app
-    (guardCode_is (test := alu64rr .cmp rax (dReg q.byReg)) (cc := .b) ((partCode_is q.byReg true q.div bias disp).app hs))
-  unfold splitCode
-  dsimp only
-  rw [hb.size, hs.size]
-  refine .of_eq ((StubCode.Is.list _).app ((StubCode.Is.list _).app hb)) ?_
-  simp only [splitPart, divPart, smallPart, guarded, List.append_assoc]
+/-- Direct scalar size and writer of one leaf case (including its `ret`). -/
+@[inline] def partSize (byReg div : Bool) (c : Case) (bias disp : Int32) : Nat :=
+  let _ := byReg
+  5 + (if div then 11 else 0) + StubCode.aluRISize (Int32.ofInt c.cost) +
+    opsSize bias disp c.ops 0 + wmSize (watermarkDepth c.ops) + 1
 
-def stubCode (q : Plan) (bias disp : Int32) : StubCode :=
-  let zero (r : X64Reg) (cc : X64Cond) := guardCode (alu64ri32 .cmp r 0) cc
-  let args := zero (nHigh q.byReg) .ne (zero (dHigh q.byReg) .ne (zero (nReg q.byReg) .e (zero (dReg q.byReg) .e (splitCode q bias disp))))
-  let ptr := if q.byReg then args else .list (mov64rm rax rsp 40) +> .list (alu64ri32 .add rax disp) +> guardCode (alu64rr .cmp rax rdi) .ne args
-  guardCode (alu64ri32 .cmp r15 (Int32.ofInt q.bound)) .l (.list (mov64rm rax rsp 48) +> guardCode (alu64ri32 .cmp rax 61) .ae ptr)
+def partWrite (byReg div : Bool) (c : Case) (bias disp : Int32) (b : ByteArray) : ByteArray :=
+  let b := StubCode.load b rbx rsp 40
+  let b := if div then StubCode.divOne (StubCode.movI32 (StubCode.movRR b rax (nReg byReg)) rdx 0) (dReg byReg) else b
+  let b := StubCode.aluRI b .sub r15 (Int32.ofInt c.cost)
+  let b := opsWrite bias disp c.ops b
+  let b := wmWrite b (watermarkDepth c.ops)
+  StubCode.retW b
 
-theorem stubCode_is (q : Plan) (bias disp : Int32) : (stubCode q bias disp).Is (stubBytes q bias disp) := by
-  unfold stubCode stubBytes
-  refine guardCode_is ((StubCode.Is.list _).app (guardCode_is ?_))
-  have h := guardCode_is (test := alu64ri32 .cmp (nHigh q.byReg) 0) (cc := .ne) (guardCode_is (test := alu64ri32 .cmp (dHigh q.byReg) 0) (cc := .ne)
-    (guardCode_is (test := alu64ri32 .cmp (nReg q.byReg) 0) (cc := .e) (guardCode_is (test := alu64ri32 .cmp (dReg q.byReg) 0) (cc := .e)
-      (splitCode_is q bias disp))))
-  split
-  · exact h
-  · exact (StubCode.Is.list _).app ((StubCode.Is.list _).app (guardCode_is h))
+theorem part_writes (byReg div : Bool) (c : Case) (bias disp : Int32) :
+    StubCode.Writes (partSize byReg div c bias disp) (partWrite byReg div c bias disp)
+      (partBytes byReg div c bias disp ++ Trjitt.Emit.X64Encoder.ret) := by
+  have hfp : StubCode.Writes 5 (fun b => StubCode.load b rbx rsp 40) fpBytes :=
+    StubCode.Writes.loadRsp8 rbx 40 (by decide)
+  have hdiv : StubCode.Writes (if div then 11 else 0)
+      (fun b => if div then StubCode.divOne (StubCode.movI32 (StubCode.movRR b rax (nReg byReg)) rdx 0) (dReg byReg) else b)
+      (if div then divBytes byReg else []) := by
+    cases div
+    · exact ⟨rfl, fun _ => rfl⟩
+    · have h1 := (StubCode.Writes.movRR rax (nReg byReg)).seq ((StubCode.Writes.movI32 rdx 0).seq (StubCode.Writes.divOne (dReg byReg)))
+      refine ⟨by cases byReg <;> decide, fun b => by simpa [divBytes, List.append_assoc] using h1.write b⟩
+  have hcu := StubCode.Writes.aluRI .sub r15 (Int32.ofInt c.cost)
+  have hops := ops_writes bias disp c.ops
+  have hwm := wm_writes (watermarkDepth c.ops)
+  have hret := StubCode.Writes.ret
+  have hall := (((hfp.seq hdiv).seq hcu).seq hops).seq (hwm.seq hret)
+  refine ⟨?_, ?_⟩
+  · simpa [partSize, partBytes, Case.bytes, List.length_append, Nat.add_assoc] using hall.size
+  · intro b
+    simpa [partWrite, partBytes, Case.bytes, List.append_assoc] using hall.write b
 
-#trjitt_verify_axioms stubCode_is
+@[inline] def splitSize (q : Plan) (bias disp : Int32) : Nat :=
+  let smallSz := partSize q.byReg false q.small bias disp
+  let divSz := partSize q.byReg true q.div bias disp
+  let bothSz := divSz + smallSz
+  let bigSz := 7 + guardSize 3 bothSz
+  3 + StubCode.guardJccSize (bigSz - smallSz) + bigSz
+
+def splitWrite (q : Plan) (bias disp : Int32) (b : ByteArray) : ByteArray :=
+  let smallSz := partSize q.byReg false q.small bias disp
+  let divSz := partSize q.byReg true q.div bias disp
+  let bothSz := divSz + smallSz
+  let bigSz := 7 + guardSize 3 bothSz
+  let b := StubCode.aluRR b .cmp (nReg q.byReg) (dReg q.byReg)
+  let b := StubCode.guardJccW b .b (bigSz - smallSz)
+  let b := StubCode.shiftI (StubCode.movRR b rax (nReg q.byReg)) .shr rax 1
+  let b := StubCode.aluRR b .cmp rax (dReg q.byReg)
+  let b := StubCode.guardJccW b .b bothSz
+  let b := partWrite q.byReg true q.div bias disp b
+  partWrite q.byReg false q.small bias disp b
+
+theorem split_writes (q : Plan) (bias disp : Int32) :
+    StubCode.Writes (splitSize q bias disp) (splitWrite q bias disp) (splitPart q bias disp) := by
+  have hs := part_writes q.byReg false q.small bias disp
+  have hd := part_writes q.byReg true q.div bias disp
+  have hboth := hd.seq hs
+  have hbig0 := (StubCode.Writes.movRR rax (nReg q.byReg)).seq (StubCode.Writes.shiftI .shr rax 1)
+  have hg := guard_writes (cc := .b) (StubCode.Writes.aluRR .cmp rax (dReg q.byReg)) hboth
+  have hbig := hbig0.seq hg
+  have hbigEq : (mov64rr rax (nReg q.byReg) ++ (shift64imm .shr rax 1 ++
+      (alu64rr .cmp rax (dReg q.byReg) ++ (guardJcc .b (divPart q bias disp ++ smallPart q bias disp).length ++
+        (divPart q bias disp ++ smallPart q bias disp))))).length =
+      7 + guardSize 3 (partSize q.byReg true q.div bias disp + partSize q.byReg false q.small bias disp) := by
+    have := hbig.size
+    simpa [divPart, smallPart, guarded, List.length_append, Nat.add_assoc] using this.symm
+  have hjTop : StubCode.Writes
+      (StubCode.guardJccSize ((7 + guardSize 3 (partSize q.byReg true q.div bias disp + partSize q.byReg false q.small bias disp)) - partSize q.byReg false q.small bias disp))
+      (fun b => StubCode.guardJccW b .b ((7 + guardSize 3 (partSize q.byReg true q.div bias disp + partSize q.byReg false q.small bias disp)) - partSize q.byReg false q.small bias disp))
+      (guardJcc .b ((mov64rr rax (nReg q.byReg) ++ (shift64imm .shr rax 1 ++
+        (alu64rr .cmp rax (dReg q.byReg) ++ (guardJcc .b (divPart q bias disp ++ smallPart q bias disp).length ++
+          (divPart q bias disp ++ smallPart q bias disp))))).length - (smallPart q bias disp).length)) := by
+    rw [hbigEq]; unfold smallPart; rw [← hs.size]
+    exact StubCode.Writes.guardJcc .b _
+  have hall := (StubCode.Writes.aluRR .cmp (nReg q.byReg) (dReg q.byReg)).seq (hjTop.seq hbig)
+  refine ⟨?_, ?_⟩
+  · simpa [splitSize, splitPart, divPart, smallPart, guarded, List.length_append, Nat.add_assoc] using hall.size
+  · intro b
+    simpa [splitWrite, splitPart, divPart, smallPart, guarded, List.append_assoc] using hall.write b
+
+@[inline] def stubSizeFrom (byReg : Bool) (bound : Nat) (disp : Int32) (s0 : Nat) : Nat :=
+  let s1 := guardSize (StubCode.aluRISize 0) s0
+  let s2 := guardSize (StubCode.aluRISize 0) s1
+  let s3 := guardSize (StubCode.aluRISize 0) s2
+  let argsSz := guardSize (StubCode.aluRISize 0) s3
+  let ptrSz := if byReg then argsSz else 5 + (StubCode.aluRISize disp + guardSize 3 argsSz)
+  let depSz := 5 + guardSize (StubCode.aluRISize 61) ptrSz
+  guardSize (StubCode.aluRISize (Int32.ofInt bound)) depSz
+
+@[inline] def stubWriteFrom (byReg : Bool) (bound : Nat) (disp : Int32)
+    (s0 : Nat) (w0 : ByteArray → ByteArray) (b : ByteArray) : ByteArray :=
+  let s1 := guardSize (StubCode.aluRISize 0) s0
+  let s2 := guardSize (StubCode.aluRISize 0) s1
+  let s3 := guardSize (StubCode.aluRISize 0) s2
+  let argsSz := guardSize (StubCode.aluRISize 0) s3
+  let ptrSz := if byReg then argsSz else 5 + (StubCode.aluRISize disp + guardSize 3 argsSz)
+  let depSz := 5 + guardSize (StubCode.aluRISize 61) ptrSz
+  let b := StubCode.guardJccW (StubCode.aluRI b .cmp r15 (Int32.ofInt bound)) .l depSz
+  let b := StubCode.load b rax rsp 48
+  let b := StubCode.guardJccW (StubCode.aluRI b .cmp rax 61) .ae ptrSz
+  let b := if byReg then b else
+    let b := StubCode.load b rax rsp 40
+    let b := StubCode.aluRI b .add rax disp
+    StubCode.guardJccW (StubCode.aluRR b .cmp rax rdi) .ne argsSz
+  let b := StubCode.guardJccW (StubCode.aluRI b .cmp (nHigh byReg) 0) .ne s3
+  let b := StubCode.guardJccW (StubCode.aluRI b .cmp (dHigh byReg) 0) .ne s2
+  let b := StubCode.guardJccW (StubCode.aluRI b .cmp (nReg byReg) 0) .e s1
+  let b := StubCode.guardJccW (StubCode.aluRI b .cmp (dReg byReg) 0) .e s0
+  w0 b
+
+def stubBytesFrom (byReg : Bool) (bound : Nat) (disp : Int32) (l0 : List Byte) : List Byte :=
+  let zero (r : X64Reg) (cc : X64Cond) := guarded (alu64ri32 .cmp r 0) cc
+  let args := zero (nHigh byReg) .ne (zero (dHigh byReg) .ne (zero (nReg byReg) .e (zero (dReg byReg) .e l0)))
+  let ptr := if byReg then args else mov64rm rax rsp 40 ++ (alu64ri32 .add rax disp ++ guarded (alu64rr .cmp rax rdi) .ne args)
+  guarded (alu64ri32 .cmp r15 (Int32.ofInt bound)) .l (mov64rm rax rsp 48 ++ guarded (alu64ri32 .cmp rax 61) .ae ptr)
+
+theorem stub_writes_from (byReg : Bool) (bound : Nat) (disp : Int32)
+    {s0 : Nat} {w0 : ByteArray → ByteArray} {l0 : List Byte}
+    (h0 : StubCode.Writes s0 w0 l0) :
+    StubCode.Writes (stubSizeFrom byReg bound disp s0) (stubWriteFrom byReg bound disp s0 w0)
+      (stubBytesFrom byReg bound disp l0) := by
+  cases byReg
+  · have h1 := guard_writes (cc := .e) (StubCode.Writes.aluRI .cmp (dReg false) 0) h0
+    have h2 := guard_writes (cc := .e) (StubCode.Writes.aluRI .cmp (nReg false) 0) h1
+    have h3 := guard_writes (cc := .ne) (StubCode.Writes.aluRI .cmp (dHigh false) 0) h2
+    have hargs := guard_writes (cc := .ne) (StubCode.Writes.aluRI .cmp (nHigh false) 0) h3
+    have hptr := (StubCode.Writes.loadRsp8 rax 40 (by decide)).seq
+      ((StubCode.Writes.aluRI .add rax disp).seq
+        (guard_writes (cc := .ne) (StubCode.Writes.aluRR .cmp rax rdi) hargs))
+    have hdep := (StubCode.Writes.loadRsp8 rax 48 (by decide)).seq
+      (guard_writes (cc := .ae) (StubCode.Writes.aluRI .cmp rax 61) hptr)
+    exact guard_writes (cc := .l) (StubCode.Writes.aluRI .cmp r15 (Int32.ofInt bound)) hdep
+  · have h1 := guard_writes (cc := .e) (StubCode.Writes.aluRI .cmp (dReg true) 0) h0
+    have h2 := guard_writes (cc := .e) (StubCode.Writes.aluRI .cmp (nReg true) 0) h1
+    have h3 := guard_writes (cc := .ne) (StubCode.Writes.aluRI .cmp (dHigh true) 0) h2
+    have hargs := guard_writes (cc := .ne) (StubCode.Writes.aluRI .cmp (nHigh true) 0) h3
+    have hdep := (StubCode.Writes.loadRsp8 rax 48 (by decide)).seq
+      (guard_writes (cc := .ae) (StubCode.Writes.aluRI .cmp rax 61) hargs)
+    exact guard_writes (cc := .l) (StubCode.Writes.aluRI .cmp r15 (Int32.ofInt bound)) hdep
+
+def stubSize (q : Plan) (bias disp : Int32) : Nat :=
+  stubSizeFrom q.byReg q.bound disp (splitSize q bias disp)
+
+def stubWrite (q : Plan) (bias disp : Int32) (b : ByteArray) : ByteArray :=
+  stubWriteFrom q.byReg q.bound disp (splitSize q bias disp) (splitWrite q bias disp) b
+
+theorem stub_writes (q : Plan) (bias disp : Int32) :
+    StubCode.Writes (stubSize q bias disp) (stubWrite q bias disp) (stubBytes q bias disp) :=
+  stub_writes_from q.byReg q.bound disp (split_writes q bias disp)
+
+#trjitt_verify_axioms stub_writes
 
 def Plan.opCount (q : Plan) : Nat := q.div.ops.length + q.small.ops.length
 

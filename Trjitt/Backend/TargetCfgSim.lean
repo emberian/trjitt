@@ -8,7 +8,6 @@ import Trjitt.SbpfSem
 import Trjitt.Ir.PackedIr
 import Trjitt.Ir.PackedSem
 import Trjitt.Backend.MachPlan
-import Trjitt.Backend.HostSim
 import Trjitt.Backend.ColdOp
 import Trjitt.Tactics.FrameSpec
 

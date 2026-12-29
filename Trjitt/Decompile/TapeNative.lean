@@ -18,7 +18,7 @@ open Trjitt.Backend.X64PlannerCover (planOf)
 
 /-- `arch` as elsewhere: 1 is ARMv8-A, 2 is x86-64. What is too large for the theorems is refused. -/
 def nativeOf (o : OptPreset) (arch : UInt32) (prog : VerifiedProgram) (text : ByteArray) : Except String ByteArray :=
-  let ir := o.pass.run (liftVerifiedProgramWithRaw prog text)
+  let ir := o.runIr (liftVerifiedProgramWithRaw prog text)
   let code := codeFor arch #[] ir (planOf ir)
   if arch = 1 then if code.size ≠ 0 then .ok code else .error "an image whose branches do not reach"
   else if arch = 2 then if 3 * code.size < 2 ^ 31 then .ok code else .error "a large image"

@@ -14,7 +14,6 @@ import Trjitt.NativeExec
 import Trjitt.Ir.FusedPipeline
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.Arm64FastFinalize
-import Trjitt.Backend.Arm64FastFinalize
 import Trjitt.CAbiExports
 
 /-!
@@ -453,7 +452,7 @@ private structure Sections where
 private def measurePreset (preset : OptPreset) (l : LoadedElf) :
     Except VerifyError Sections := do
   let p ← FastFrontend.verifyAndLiftPacked l.version { textVaddr := l.textVaddr } l.text l.entryPc
-  let ir := preset.pass.run p
+  let ir := preset.runIr p
   let cfg := FastFrontend.buildBlockBoundsCfg ir
   let plan := buildMachPlan ir cfg
   let ((cb, offs), hotEnd) := X64Emit.compileX64Layout ir plan
@@ -551,7 +550,7 @@ def runBenchMainnetWith (corePass fullPass : VerifiedPackedPass packedSemantics.
         | .error _ => pure ()
         | .ok prog =>
           let ir0 := liftVerifiedProgramWithRaw prog loaded.text
-          let optIr := if opts.quick then OptPreset.quick.pass.run ir0
+          let optIr := if opts.quick then OptPreset.quick.runIr ir0
             else if opts.full then fullPass.run ir0 else corePass.run ir0
           if opts.full then
             let st := collectPackedIrStats optIr

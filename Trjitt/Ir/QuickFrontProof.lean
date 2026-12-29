@@ -1,4 +1,5 @@
 import Trjitt.Ir.QuickFrontMain
+import Trjitt.Ir.OptPresetProofs
 import Trjitt.Ir.QuickFrontCalls
 import Trjitt.Ir.QuickFrontCut
 import Trjitt.Ir.TargetIrWfPasses

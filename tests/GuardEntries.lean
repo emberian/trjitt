@@ -1,4 +1,4 @@
-import Trjitt.CAbiExports
+import Trjitt.CAbiExportsProofs
 
 /-! Exercise both entry maps and the emitters of a window check.
     Pass ELF paths to collect static full-pipeline counts. -/

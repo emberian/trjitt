@@ -1,4 +1,4 @@
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.OptPresetProofs
 import Trjitt.Tactics.OpenPrivate
 
 /-!

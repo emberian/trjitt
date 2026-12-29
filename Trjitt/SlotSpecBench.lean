@@ -385,12 +385,11 @@ def runEnvelope (file : String) (loaded : LoadedElf) (prog : VerifiedProgram) (i
   | none => pure ()
   progress s!"[slot-spec] {tag}: semantic parity done"
   -- Native code.
-  let fullPass := Trjitt.Ir.FlatOptimizer.full
   match hostCompiler arch with
   | none => out := out.push s!"{tag}: no native backend on this host"
   | some (bName, compile) =>
     let compileFull (p : PackedIrProg) : ByteArray :=
-      let o := fullPass.run p
+      let o := Trjitt.Ir.FlatOptimizer.optimize p
       compile o (buildMachPlan o (buildCfgSummary o))
     let (codeO, cNsO) ← bestOf 3 (fun _ => compileFull ir0) (·.size)
     let run (code : ByteArray) (st : VmState) (n : Nat) := execNativeSvmFull code 0 st.regs st.cu

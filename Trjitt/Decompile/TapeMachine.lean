@@ -48,6 +48,7 @@ theorem arm64_stamped_paths_run {assumed : List Fact} (H : CompiledAssuming Ps D
 theorem native_x64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 2 prog text = .ok b) :
     b = (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code ∧ 3 * (X64Emit.compileX64 (irOf o prog text) (planOf (irOf o prog text))).code.size < 2 ^ 31 := by
   unfold nativeOf at h
+  rw [OptPreset.runIr_eq] at h
   dsimp only at h
   change (if (2 : UInt32) = 1 then _ else if (2 : UInt32) = 2 then (if 3 * (codeFor 2 #[] (irOf o prog text) (planOf (irOf o prog text))).size < 2 ^ 31 then Except.ok (codeFor 2 #[] (irOf o prog text) (planOf (irOf o prog text))) else _) else _) = _ at h
   generalize irOf o prog text = ir at h ⊢
@@ -65,6 +66,7 @@ theorem native_x64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 2 prog text =
 theorem native_arm64 {o : OptPreset} {b : ByteArray} (h : nativeOf o 1 prog text = .ok b) :
     b = (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code ∧ (Arm64TargetCompile.compileArm64Target #[] (irOf o prog text) (planOf (irOf o prog text))).code.size ≠ 0 := by
   unfold nativeOf at h
+  rw [OptPreset.runIr_eq] at h
   dsimp only at h
   change (if (1 : UInt32) = 1 then (if (codeFor 1 #[] (irOf o prog text) (planOf (irOf o prog text))).size ≠ 0 then Except.ok (codeFor 1 #[] (irOf o prog text) (planOf (irOf o prog text))) else _) else _) = _ at h
   generalize irOf o prog text = ir at h ⊢

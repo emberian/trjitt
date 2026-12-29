@@ -1,6 +1,5 @@
 import Trjitt.Backend.Arm64PlanDefs
 import Trjitt.Backend.X64Cover
-import Trjitt.Backend.TextImage
 
 /-!
 # The ARM64 compiler

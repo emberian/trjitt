@@ -117,6 +117,8 @@ theorem resume_export {T : Text} {prog : PreppedSlotProg} (hp : prog.ir1 = ir1 T
       else (0, (compileFor arch #[] (resumeIr T o pc.toNat) (planFor (resumeIr T o pc.toNat))).code) := by
     unfold fastPrefixResumeCodeCAbi
     rw [hp, ite_eq_right hlt]
+    dsimp only
+    rw [OptPreset.runIr_eq]
     rfl
   rw [e] at h ⊢
   clear e

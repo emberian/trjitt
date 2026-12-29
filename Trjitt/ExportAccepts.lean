@@ -82,7 +82,7 @@ theorem elf_answers {elf : ByteArray} :
     rw [compileElfCAbiPresetWorkers_eq]
     generalize hr : compileElfCAbiPreset o elf arch = result
     conv at hr => lhs; whnf
-    simp only [i.relocated, i.version, verifyAndCompilePackedWithPreset_eq] at hr
+    simp only [i.relocated, i.version, verifyAndCompilePackedFast_eq, verifyAndCompilePackedWithPreset_eq] at hr
     rw [imageOf_of_verified i.verified] at hr
     dsimp only at hr
     split at hr

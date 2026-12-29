@@ -25,6 +25,8 @@ lean_lib «Specs» where
 lean_lib «Arm» where
 lean_lib «ZellicX86» where
 lean_lib «Trjitt» where
+lean_lib «TrjittExtras» where
+lean_lib «TrjittWitnesses» where
 
 @[default_target]
 lean_exe «trjitt» where

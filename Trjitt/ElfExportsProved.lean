@@ -85,7 +85,7 @@ theorem compileElfCAbiPresetWorkers_eq (workers : UInt32) (o : OptPreset) (elf :
   unfold compileElfCAbiPresetWorkers compileElfParallel
   split
   · rfl
-  · rw [verifyAndCompilePackedWithWorkers_eq]; rfl
+  · rw [verifyAndCompilePackedWithWorkers_eq, ← verifyAndCompilePackedFast_eq]; rfl
 
 /-- **The ELF export the host calls**, for either pipeline and any number of threads: invert every failure branch. The last
     one is the test of the image itself, so status 0 says that `rejectImage` let the bytes through. -/
@@ -112,7 +112,7 @@ theorem elf_export_tested {workers : UInt32} {o : OptPreset} (hok : (compileElfC
       rw [← he] at hok
       exact absurd (show (-2 : Int64).toUInt64 = 0 from hok) (by decide)
     | some ver =>
-      simp only [hv, verifyAndCompilePackedWithPreset_eq] at he
+      simp only [hv, verifyAndCompilePackedFast_eq, verifyAndCompilePackedWithPreset_eq] at he
       cases hp : verifyProgramWithConfig ver rel.text rel.entryPc { textVaddr := rel.textVaddr } with
       | error e =>
         simp only [imageOf, FastFrontend.verifyAndLiftPacked, hp, Functor.map, Except.map,

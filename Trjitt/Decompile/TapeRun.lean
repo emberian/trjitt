@@ -2,7 +2,7 @@
 import Trjitt.Decompile.TapeStamped
 import Trjitt.Decompile.FissionTapeSound
 import Trjitt.Backend.X64TxRunUniversal
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.OptPresetProofs
 
 /-!
 # A run of the code of kept paths

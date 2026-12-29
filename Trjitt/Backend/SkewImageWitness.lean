@@ -2,7 +2,7 @@
 import Trjitt.Backend.Arm64SkewFull
 import Trjitt.Backend.X64SkewFull
 import Trjitt.Backend.TextImage
-import Trjitt.Backend.TargetBytes
+import Trjitt.Backend.TargetBytesProofs
 import Trjitt.RunReads
 
 /-! The verified input used by tests/SkewImage.lean and tests/skew_image.py.

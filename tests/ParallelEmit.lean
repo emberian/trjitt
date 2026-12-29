@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.CAbiExports
+import Trjitt.CAbiExportsProofs
 
 /-! Cross-target differential tests. Comparing the unpatched buffer as well
 as the executable catches stale unused labels and changed relaxation kinds.

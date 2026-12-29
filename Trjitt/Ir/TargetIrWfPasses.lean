@@ -3,7 +3,6 @@ import Trjitt.Ir.FrameBoundsPasses
 import Trjitt.Ir.OpHeadsFusion
 import Trjitt.Ir.TargetIrWf
 import Trjitt.Ir.FusedPipeline
-import Trjitt.Ir.MacroTails
 import Trjitt.VerifierPasses
 
 /-!

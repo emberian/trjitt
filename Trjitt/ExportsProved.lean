@@ -1,4 +1,4 @@
-import Trjitt.CAbiExports
+import Trjitt.CAbiExportsProofs
 import Trjitt.EndToEnd
 import Trjitt.Backend.X64Inst
 import Trjitt.Backend.X64SkewHost

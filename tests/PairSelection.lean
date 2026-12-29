@@ -1,4 +1,4 @@
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.OptPresetProofs
 import Trjitt.Ir.FastFrontend
 import Trjitt.Backend.Arm64Emit
 

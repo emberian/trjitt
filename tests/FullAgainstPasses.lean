@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
-import Trjitt.CAbiExports
+import Trjitt.CAbiExportsProofs
 
 /-! `Full`'s optimizer against the passes it took the place of: the same slots and leaders on real programs, and on programs made from them by putting operations of the same program in other places.
 The optimizer is proved sound by itself; this says that it does no less than the passes did. `tests/run_lean.sh tests/FullAgainstPasses.lean ELF...` -/

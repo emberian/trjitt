@@ -640,7 +640,7 @@ def summary (fl : UInt32) : CfgSummary :=
 
 /-- The passes one after the other, over a text whose calls are resolved. -/
 @[noinline] def byPasses (ver : Version) (cfg : AgaveConfig) (text : ByteArray) (entryPc : Nat) : Except VerifyError (PackedIrProg × CfgSummary) := do
-  let ir := OptPreset.quick.pass.run (← FastFrontend.verifyAndLiftPacked ver cfg text entryPc)
+  let ir := OptPreset.quick.runIr (← FastFrontend.verifyAndLiftPacked ver cfg text entryPc)
   return (ir, FastFrontend.buildCallFlagsCfg ir)
 
 @[noinline] def configOf (ver : Version) (cfg : AgaveConfig) (hcr : Bool) : UInt64 :=

@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.TextImage
-import Trjitt.Backend.TargetBytes
+import Trjitt.Backend.TargetBytesProofs
 
 /-! Images for the meter cases of tests/skew_image.py: the lifted text without the optimizer,
 where a block's debit includes the instructions behind a load. -/

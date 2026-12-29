@@ -1,5 +1,4 @@
 import Trjitt.Backend.X64PlanDefs
-import Trjitt.Backend.TextImage
 import Trjitt.Backend.Arm64Emit
 
 /-!

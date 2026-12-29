@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.X64PlannerCover
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.OptPresetProofs
 
 /-! ARM64 images of programs that compare two keys at once (`pubkeyEqBranch`), and what the interpreter makes of each program's text, for `tests/arm64_pubkey.c`:
 `tests/run_lean.sh tests/Arm64Pubkey.lean out.bin`. -/

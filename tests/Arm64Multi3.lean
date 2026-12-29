@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import Trjitt.Backend.Arm64Cover
 import Trjitt.Backend.X64PlannerCover
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.OptPresetProofs
 
 /-! ARM64 images of programs that call `__multi3` twice, and what the interpreter makes of each program, for `tests/arm64_multi3.c`:
 `tests/run_lean.sh tests/Arm64Multi3.lean out.bin`. The bodies are eleven that programs on mainnet contain; the last returns its high word in `r2`. The second call multiplies the first result, so both sites have the same shared routine

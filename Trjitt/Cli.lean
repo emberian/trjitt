@@ -1,10 +1,20 @@
-import Trjitt
+-- SPDX-License-Identifier: Apache-2.0
+import Arm.Exec
+import ZellicX86.Spec.Step
 import Trjitt.MainnetBench
 import Trjitt.SlotSpecBench
 import Trjitt.TestIsaSemantics
 import Trjitt.Backend.FastFinalize
 import Trjitt.Backend.Arm64FastFinalize
-import Trjitt.Backend.Arm64FastFinalize
+import Trjitt.CAbiExportsProofs
+import Trjitt.EndToEnd
+import Trjitt.Examples.SolanaVault
+import Trjitt.DiffFuzz
+import Trjitt.Bench
+import Trjitt.ElfWrite
+import Trjitt.DiscreteExtRegions
+import Trjitt.CostedIsa
+import Trjitt.Backend.Arm64MemCallProofs
 
 open Trjitt.Sbpf
 open Trjitt.SvmSyscalls
@@ -38,7 +48,6 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.LegacyRegistry.resolveLegacyCalls_size
 #trjitt_verify_axioms Trjitt.ExecSemHost.prepareSemProgCAbi_ok_iff
 #trjitt_verify_axioms Trjitt.ExecSemHost.runFuel_chunk_continue
-#trjitt_verify_axioms Trjitt.Lcnf.ParallelMoves.schedule_spec
 #trjitt_verify_axioms Trjitt.Ir.IrOpView.decodeSlot_encodeSlot
 #trjitt_verify_axioms Trjitt.Ir.runPackedIrFuel_lift_eq_sbpf
 #trjitt_verify_axioms Trjitt.Ir.verifyProgram_liftWithRaw_eq_sbpf
@@ -79,14 +88,8 @@ open Trjitt.Bench
 #trjitt_verify_axioms Trjitt.CAbiExports.compileElfCAbi_ok_preserves_semantics
 #trjitt_verify_axioms Trjitt.EndToEnd.vprog_compile_verifiedTarget_e2e_sound_with_pass
 #trjitt_verify_axioms Trjitt.EndToEnd.sbpf_compile_verifiedTarget_e2e_sound_with_pass
-#trjitt_verify_axioms Trjitt.EndToEnd.lcnf_compile_verifiedTarget_e2e_sound_with_pass
-#trjitt_verify_axioms Trjitt.EndToEnd.cic_fun_compile_verifiedTarget_e2e_sound_with_pass
 #trjitt_verify_axioms Trjitt.EndToEnd.cabi_verifyAndCompilePacked_verifiedTarget_e2e_sound
 #trjitt_verify_axioms Trjitt.EndToEnd.cabi_compileElfCAbi_verifiedTarget_e2e_sound
-#trjitt_verify_axioms Trjitt.EndToEnd.wx_and_icache_safety_laws
-#trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_sbpf_e2e_witness
-#trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_lcnf_e2e_witness
-#trjitt_verify_axioms Trjitt.EndToEnd.nonvacuity_cic_vault_e2e_witness
 
 /-- Active verified `PackedIr` optimization pass wired into the CLI. -/
 private abbrev cliOptPass : VerifiedPackedPass packedSemantics.runFuel :=

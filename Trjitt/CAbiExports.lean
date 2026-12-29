@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: Apache-2.0
 import Trjitt.AxiomGate
 import Trjitt.ArenaSlabs
 import Trjitt.ElfReloc
@@ -105,11 +106,6 @@ def verifyErrorToCode : VerifyError → Int64
   | .callOutOfBounds _ _      => -6
   | .invalidElf _             => -2
 
-/-- Every `VerifyError` maps to a strictly negative signed 64-bit C ABI status code (`≠ 0`). -/
-theorem verifyErrorToCode_ne_zero (e : VerifyError) :
-    (verifyErrorToCode e).toUInt64 ≠ 0 := by
-  cases e <;> simp only [verifyErrorToCode] <;> decide
-
 /-- Classify an ELF loader error message into `lean_svm_jit_parse_elf`'s negative codes (`-1..-4`). -/
 def elfErrorMsgToCode (msg : String) : Int64 :=
   if msg == "ELF header < 64 bytes" then -1
@@ -130,24 +126,9 @@ def elfErrorMsgToCode (msg : String) : Int64 :=
 
 /-! ## 2. Single-Source `verifyProgramWithConfig` → `PackedIr` → `MachPlan` → Native Target Dispatch -/
 
-/-- Verify, run a pipeline, plan, and compile with the proved compiler of the host architecture (`compileFor`). -/
-def verifyAndCompilePackedWithPreset (preset : OptPreset)
-    (ver : Version) (cfg : AgaveConfig) (code : ByteArray)
-    (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray := do
-  let ir0 ← FastFrontend.verifyAndLiftPacked ver cfg code entryPc
-  let irOpt := preset.pass.run ir0
-  return codeFor arch #[] irOpt (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
-
-/-- The same image without the maps beside it, which none of the exports hands out. -/
+/-- Single-worker fast image compilation (`CAbiExportsProofs` proves equality to `verifyAndCompilePackedWithPreset`). -/
 def verifyAndCompilePackedFast (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
     Except VerifyError ByteArray := imageFor 1 arch #[] preset ver cfg code entryPc
-
-@[csimp] theorem verifyAndCompilePackedWithPreset_eq_fast : @verifyAndCompilePackedWithPreset = @verifyAndCompilePackedFast := by
-  funext preset ver cfg code entryPc arch
-  exact (imageFor_eq 1 arch #[] preset ver cfg code entryPc).symm
-
-def verifyAndCompilePacked := verifyAndCompilePackedWithPreset .full
-def verifyAndCompilePackedQuick := verifyAndCompilePackedWithPreset .quick
 
 /-! ## 3. `@[export trjitt_cabi_*]` Lean 4 FFI Entrypoints -/
 
@@ -199,17 +180,6 @@ def verifySbpfCAbi (code : ByteArray) (sbpfVer : UInt32) : UInt64 :=
 @[inline] def rejectImage (arch : UInt32) (bytes : ByteArray) : Bool :=
   bytes.isEmpty || (arch == 2 && decide (2 ^ 31 ≤ 3 * bytes.size))
 
-/-- What `rejectImage` lets through: some bytes, and on x86-64 room for every displacement. -/
-theorem rejectImage_false {arch : UInt32} {b : ByteArray} (h : rejectImage arch b = false) :
-    b.size ≠ 0 ∧ (arch = 2 → 3 * b.size < 2 ^ 31) := by
-  refine ⟨fun hz => ?_, fun ha => ?_⟩
-  · have he : b.isEmpty = true := by simp [ByteArray.isEmpty, hz]
-    simp [rejectImage, he] at h
-  · subst ha
-    have key : rejectImage 2 b = false ↔ b.size ≠ 0 ∧ 3 * b.size < 2 ^ 31 := by
-      simp [rejectImage, ByteArray.isEmpty, Nat.not_le]
-    exact (key.mp h).2
-
 /-- `lean_svm_jit_compile_code()` backing export.
     `arch = 1` → ARMv8-A, `arch = 2` → SysV x86-64 (`compileFor`).
     Returns `(status_u64, machine_code_bytes)`. -/
@@ -218,7 +188,7 @@ def compileCodeCAbiPreset (preset : OptPreset) (code : ByteArray) (startPc : UIn
   match Version.ofFlags sbpfVer with
   | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
   | some ver =>
-    match verifyAndCompilePackedWithPreset preset ver (AgaveConfig.forVersion ver) code startPc.toNat arch with
+    match verifyAndCompilePackedFast preset ver (AgaveConfig.forVersion ver) code startPc.toNat arch with
     | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
       if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
@@ -235,7 +205,7 @@ def compileCodeWithConfigCAbiPreset (preset : OptPreset)
   | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
   | some ver =>
     let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    match verifyAndCompilePackedWithPreset preset ver cfg code startPc.toNat arch with
+    match verifyAndCompilePackedFast preset ver cfg code startPc.toNat arch with
     | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
     | .ok bytes =>
       if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
@@ -286,7 +256,7 @@ def prepareLazy (bytes : ByteArray) (elf : UInt8) (entry : UInt64) (version : UI
       | some v => prepare rel.text rel.entryPc v { textVaddr := rel.textVaddr }
           rel.rodata (if v.lowerRodataVaddr then 0 else rel.rodataVaddr)
 
-private def compileElfUsing
+def compileElfUsing
     (compile : Version → AgaveConfig → ByteArray → Nat → UInt32 → Except VerifyError ByteArray)
     (elf : ByteArray) (arch : UInt32) : Array UInt64 × (ByteArray × ByteArray) :=
   match Trjitt.ElfReloc.loadRelocatedElf elf with
@@ -317,13 +287,11 @@ private def compileElfUsing
     code alongside relocated `.rodata` and metadata (`#[status, version, entry_pc, rodata_vaddr]`). -/
 def compileElfCAbiPreset (preset : OptPreset) (elf : ByteArray) (arch : UInt32) :
     Array UInt64 × (ByteArray × ByteArray) :=
-  compileElfUsing (verifyAndCompilePackedWithPreset preset) elf arch
+  compileElfUsing (verifyAndCompilePackedFast preset) elf arch
 
 /-- The slots of a layout hint from the C interface, 32-bit little-endian numbers. -/
 def orderOf (bytes : ByteArray) : Array UInt32 :=
   Array.ofFn (n := bytes.size / 4) fun i => Trjitt.FastByteSlab.baReadU32LE bytes (4 * i.val)
-
-theorem orderOf_empty : orderOf ByteArray.empty = #[] := rfl
 
 /-- The same with the plan made by `workers` threads, and the blocks that start at the slots `order` first in the image. -/
 def verifyAndCompilePackedWithWorkers (workers : Nat) (order : Array UInt32) (preset : OptPreset)
@@ -335,22 +303,6 @@ def verifyAndCompilePackedWithWorkers (workers : Nat) (order : Array UInt32) (pr
 def verifyAndCompileCalls (workers : Nat) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (syscallKeys funcKeysAndPcs code : ByteArray)
     (entryPc : Nat) (arch : UInt32) : Except VerifyError ByteArray :=
   imageForCalls (if code.size < 2048 * 8 then 1 else workers) arch order preset ver cfg (some (syscallKeys, funcKeysAndPcs)) code entryPc
-
-/-- It is the compile of the text with its calls resolved. -/
-theorem verifyAndCompileCalls_eq (workers : Nat) (order : Array UInt32) (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (syscallKeys funcKeysAndPcs code : ByteArray)
-    (entryPc : Nat) (arch : UInt32) :
-    verifyAndCompileCalls workers order preset ver cfg syscallKeys funcKeysAndPcs code entryPc arch =
-      verifyAndCompilePackedWithWorkers workers order preset ver cfg (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) entryPc arch := by
-  unfold verifyAndCompileCalls verifyAndCompilePackedWithWorkers
-  rw [imageForCalls_eq, imageFor_eq]; rfl
-
-theorem verifyAndCompilePackedWithPreset_eq (preset : OptPreset) (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32) :
-    verifyAndCompilePackedWithPreset preset ver cfg code entryPc arch = imageOf (compileFor arch #[]) preset ver cfg code entryPc := rfl
-
-/-- The number of threads does not show in the image. -/
-theorem verifyAndCompilePackedWithWorkers_eq (workers : Nat) : verifyAndCompilePackedWithWorkers workers #[] = verifyAndCompilePackedWithPreset := by
-  funext preset ver cfg code entryPc arch
-  exact imageFor_eq _ _ _ _ _ _ _ _
 
 @[export trjitt_cabi_compile_code_preset_workers]
 def compileCodeCAbiPresetWorkers (workers : UInt32) (preset : OptPreset)
@@ -397,20 +349,6 @@ def compileCodeWithRegistriesCAbiPresetWorkers (workers : UInt32) (preset : OptP
       if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
       else (0, bytes)
 
-/-- The export resolves the calls and compiles as the export for a resolved text does. -/
-theorem compileCodeWithRegistriesCAbiPresetWorkers_def (workers : UInt32) (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) (syscallKeys funcKeysAndPcs order : ByteArray) :
-    compileCodeWithRegistriesCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs order =
-      match Version.ofFlags sbpfVer with
-      | none => (((-2 : Int64)).toUInt64, ByteArray.empty)
-      | some ver =>
-        let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-        compileCodeWithConfigCAbiPresetWorkers workers preset resolved startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps order := by
-  unfold compileCodeWithRegistriesCAbiPresetWorkers compileCodeWithConfigCAbiPresetWorkers
-  cases hv : Version.ofFlags sbpfVer with
-  | none => rfl
-  | some ver => dsimp only; rw [verifyAndCompileCalls_eq]
-
 /-- What `Lazy` and `Compact` start from: the text `text`, whose calls are resolved, verified under the host's configuration. -/
 def prepareLazyText (ver : Version) (text : ByteArray) (startPc textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) :
     Array UInt64 × PackedIrProg × ByteArray :=
@@ -444,62 +382,6 @@ def prepareLazyHost
   | none => (#[((-2 : Int64)).toUInt64], default, ByteArray.empty)
   | some ver => prepareLazyText ver (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc
       textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-
-/-- **The exports the C interface calls are the ones the theorems below speak of**, for every number of threads. -/
-theorem compileCodeCAbiPresetWorkers_eq (workers : UInt32) : compileCodeCAbiPresetWorkers workers = compileCodeCAbiPreset := by
-  funext preset code startPc sbpfVer arch
-  unfold compileCodeCAbiPresetWorkers compileCodeCAbiPreset
-  rw [verifyAndCompilePackedWithWorkers_eq]
-
-theorem compileCodeWithConfigCAbiPresetWorkers_eq (workers : UInt32) (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (gaps : UInt8) :
-    compileCodeWithConfigCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps ByteArray.empty =
-      compileCodeWithConfigCAbiPreset preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps := by
-  unfold compileCodeWithConfigCAbiPresetWorkers compileCodeWithConfigCAbiPreset
-  rw [orderOf_empty, verifyAndCompilePackedWithWorkers_eq]
-
-theorem compileCodeWithRegistriesCAbiPresetWorkers_eq (workers : UInt32) (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (gaps : UInt8) (syscallKeys funcKeysAndPcs : ByteArray) :
-    compileCodeWithRegistriesCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs
-        ByteArray.empty =
-      compileCodeWithRegistriesCAbiPreset preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps syscallKeys funcKeysAndPcs := by
-  rw [compileCodeWithRegistriesCAbiPresetWorkers_def]
-  unfold compileCodeWithRegistriesCAbiPreset
-  simp only [compileCodeWithConfigCAbiPresetWorkers_eq]
-
-/-- **What a status of 0 means, with any layout hint**: the text verifies, and the bytes are the image `compileFor` makes with that hint of the
-    program a pipeline makes of it. -/
-theorem compileCodeWithConfigCAbiPresetWorkers_image {workers : UInt32} {preset : OptPreset} {code : ByteArray} {startPc : UInt64} {sbpfVer arch : UInt32}
-    {textVaddr : UInt64} {maxCallDepth stackFrameSize : UInt32} {gaps : UInt8} {order : ByteArray}
-    (hOk : (compileCodeWithConfigCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps order).1 = 0) :
-    ∃ ver prog, Version.ofFlags sbpfVer = some ver ∧
-      verifyProgramWithConfig ver code startPc.toNat (mkAgaveConfig textVaddr maxCallDepth stackFrameSize gaps) = .ok prog ∧
-      let ir := preset.pass.run (liftVerifiedProgramWithRaw prog code)
-      (compileCodeWithConfigCAbiPresetWorkers workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize gaps order).2 =
-        (compileFor arch (orderOf order) ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))).code ∧
-      (compileFor arch (orderOf order) ir (buildMachPlan ir (FastFrontend.buildBlockBoundsCfg ir))).code.size ≠ 0 := by
-  unfold compileCodeWithConfigCAbiPresetWorkers at hOk ⊢
-  cases hv : Version.ofFlags sbpfVer with
-  | none => simp [hv] at hOk; exact absurd hOk (by decide)
-  | some ver =>
-    simp only [hv, verifyAndCompilePackedWithWorkers, imageFor_eq] at hOk ⊢
-    cases hp : verifyProgramWithConfig ver code startPc.toNat (mkAgaveConfig textVaddr maxCallDepth stackFrameSize gaps) with
-    | error e =>
-      simp only [imageOf, FastFrontend.verifyAndLiftPacked, hp, Functor.map, Except.map, bind, Except.bind] at hOk
-      exact absurd hOk (verifyErrorToCode_ne_zero e)
-    | ok prog =>
-      rw [imageOf_of_verified hp] at hOk ⊢
-      dsimp only at hOk ⊢
-      refine ⟨ver, prog, rfl, hp, ?_⟩
-      split
-      · rename_i he; rw [ite_eq_left he] at hOk; exact absurd hOk (by decide)
-      · rename_i he; exact ⟨rfl, fun h => he (by simp [rejectImage, ByteArray.isEmpty, h])⟩
-
-#trjitt_verify_axioms rejectImage_false
-#trjitt_verify_axioms compileCodeCAbiPresetWorkers_eq
-#trjitt_verify_axioms compileCodeWithConfigCAbiPresetWorkers_eq
-#trjitt_verify_axioms compileCodeWithRegistriesCAbiPresetWorkers_eq
-#trjitt_verify_axioms compileCodeWithConfigCAbiPresetWorkers_image
 
 abbrev ElfResult := Array UInt64 × ByteArray × ByteArray
 abbrev CompileItem := ByteArray × OptPreset
@@ -536,51 +418,6 @@ def compileBatch (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat
     (ParallelEmit.orderedMap (fun (elf, preset) => compileElfParallel perItem preset elf arch)
       items.toList).toArray
 
-theorem compileElfParallel_eq (workers : Nat) : compileElfParallel workers = compileElfCAbiPreset := by
-  funext preset elf arch
-  unfold compileElfParallel
-  split
-  · rfl
-  · rw [verifyAndCompilePackedWithWorkers_eq]; rfl
-
-theorem compileBatch_eq (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat) :
-    compileBatch items arch totalWorkers =
-      items.map (fun (elf, preset) =>
-        compileElfParallel (batchPerItemWorkers items.size totalWorkers) preset elf arch) := by
-  unfold compileBatch
-  by_cases hw : totalWorkers ≤ 1
-  · simp only [hw, ↓reduceIte, batchPerItemWorkers, Bool.true_or]
-    rfl
-  · simp only [hw, ↓reduceIte]
-    by_cases h1 : items.size = 1
-    · simp only [h1, ↓reduceDIte]
-      have hbp : batchPerItemWorkers 1 totalWorkers = totalWorkers := by
-        unfold batchPerItemWorkers
-        have hle : ¬ (totalWorkers ≤ 1) := hw
-        simp only [hle, decide_false, Bool.false_or]
-        have hb0 : (1 == 0) = false := rfl
-        rw [hb0]
-        simp only [Bool.false_eq_true, ↓reduceIte, Nat.div_one]
-        omega
-      rw [hbp]
-      apply Array.ext
-      · simp [h1]
-      · intro i hi1 hi2
-        have hi0 : i = 0 := by simp at hi1; omega
-        subst hi0
-        simp
-    · simp only [h1, ↓reduceDIte, ParallelEmit.orderedMap_eq]
-      rw [← Array.toList_map, Array.toArray_toList]
-
-/-- A batch is the images one by one. -/
-theorem compileBatch_ordered (items : Array CompileItem) (arch : UInt32) (totalWorkers : Nat) :
-    compileBatch items arch totalWorkers = items.map (fun (elf, preset) => compileElfCAbiPreset preset elf arch) := by
-  rw [compileBatch_eq]
-  simp only [compileElfParallel_eq]
-
-#trjitt_verify_axioms compileBatch_eq
-#trjitt_verify_axioms compileBatch_ordered
-
 @[export trjitt_cabi_compile_batch_workers]
 def compileBatchCAbiWorkers (items : Array CompileItem) (arch : UInt32) (totalWorkers : UInt32) :
     Array ElfResult :=
@@ -589,361 +426,6 @@ def compileBatchCAbiWorkers (items : Array CompileItem) (arch : UInt32) (totalWo
 def compileElfCAbi (elf : ByteArray) (arch : UInt32) :
     Array UInt64 × (ByteArray × ByteArray) :=
   compileElfCAbiPreset .full elf arch
-
-/-! ## 4. Kernel-Verified C ABI Soundness & Contract Theorems -/
-
-/-- The exported ABI version constant matches `include/lean_svm_jit.h` (`0x0001_0000_0000_000F`). -/
-theorem abiVersion_exact (u : UInt32) :
-    abiVersion u = 0x000100000000000F := rfl
-
-/-- Every `VerifyError` maps to a negative `Int64` (`< 0`). -/
-theorem verifyErrorToCode_lt_zero (e : VerifyError) :
-    verifyErrorToCode e < 0 := by
-  cases e <;> simp only [verifyErrorToCode] <;> decide
-
-/-- `verifySbpfCAbi` returns `0` iff `sbpfVer` is a valid sBPF version (`0..3`) and
-    `Trjitt.Sbpf.verifyProgram` accepts `code` at entry PC `0`. -/
-theorem verifySbpfCAbi_zero_iff (code : ByteArray) (sbpfVer : UInt32) :
-    verifySbpfCAbi code sbpfVer = 0 ↔
-      ∃ ver prog, Version.ofFlags sbpfVer = some ver ∧ verifyProgram ver code 0 = .ok prog := by
-  unfold verifySbpfCAbi
-  cases hv : Version.ofFlags sbpfVer with
-  | none =>
-    simp only
-    constructor
-    · intro h; exact absurd h (by decide)
-    · rintro ⟨_, _, h, _⟩; cases h
-  | some ver =>
-    simp only
-    cases hp : verifyProgram ver code 0 with
-    | error e =>
-      simp only
-      constructor
-      · intro h; exact absurd h (verifyErrorToCode_ne_zero e)
-      · rintro ⟨ver', prog, h1, h2⟩
-        cases h1
-        rw [hp] at h2
-        cases h2
-    | ok prog =>
-      simp only
-      constructor
-      · intro _; exact ⟨ver, prog, rfl, hp⟩
-      · intro _; trivial
-
-/-- Successful compilation identifies the verified program, well-formed
-    optimized IR and machine plan, and exact bytes for the chosen policy.
-    The packed execution agrees with sBPF for every well-formed syscall
-    handler. Host-machine simulation is treated separately in EndToEnd. -/
-theorem verifyAndCompilePackedWithPreset_ok_preserves_sbpf (preset : OptPreset)
-    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32)
-    (bytes : ByteArray)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : verifyAndCompilePackedWithPreset preset ver cfg code entryPc arch = .ok bytes) :
-    ∃ prog,
-      verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := preset.pass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      bytes = codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) := by
-  unfold verifyAndCompilePackedWithPreset Trjitt.Ir.FastFrontend.verifyAndLiftPacked at hOk
-  cases hp : verifyProgramWithConfig ver code entryPc cfg with
-  | error e =>
-    simp only [hp, Functor.map, Except.map, bind, Except.bind] at hOk
-    cases hOk
-  | ok prog =>
-    simp only [hp, Functor.map, Except.map, bind, Except.bind, pure, Except.pure] at hOk
-    injection hOk with hbytes
-    let ir0 := liftVerifiedProgramWithRaw prog code
-    let irOpt := preset.pass.run ir0
-    have hwf0 : PackedIrWf ir0 := verifyProgramWithConfig_liftWithRaw_wf ver code entryPc cfg prog hp
-    have hwfOpt : PackedIrWf irOpt := preset.pass.wf ir0 hwf0
-    have hnumOpt : irOpt.numSlots < 2 ^ 32 := by
-      change (preset.pass.run ir0).numSlots < 2 ^ 32
-      rw [preset.numSlots_eq ir0]
-      change prog.numSlots < 2 ^ 32
-      rw [verifyProgramWithConfig_numSlots_eq ver code entryPc cfg prog hp]
-      omega
-    refine ⟨prog, rfl, hwfOpt,
-      buildMachPlan_wf irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt) hwfOpt hnumOpt,
-      hbytes.symm, ?_⟩
-    intro sys hsys fuel st hentry
-    have hopt := preset.pass.sound ir0 sys hsys fuel st hentry
-    have hlift := verifyProgramWithConfig_liftWithRaw_eq_sbpf ver code entryPc cfg prog hp hslots sys fuel st
-    rw [hlift] at hopt
-    exact hopt
-
-theorem verifyAndCompilePacked_ok_preserves_sbpf
-    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32)
-    (bytes : ByteArray)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : verifyAndCompilePacked ver cfg code entryPc arch = .ok bytes) :
-    ∃ prog,
-      verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      bytes = codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) :=
-  verifyAndCompilePackedWithPreset_ok_preserves_sbpf .full ver cfg code entryPc arch bytes hslots hOk
-
-theorem verifyAndCompilePackedQuick_ok_preserves_sbpf
-    (ver : Version) (cfg : AgaveConfig) (code : ByteArray) (entryPc : Nat) (arch : UInt32)
-    (bytes : ByteArray)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : verifyAndCompilePackedQuick ver cfg code entryPc arch = .ok bytes) :
-    ∃ prog,
-      verifyProgramWithConfig ver code entryPc cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := OptPreset.quick.pass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      bytes = codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) :=
-  verifyAndCompilePackedWithPreset_ok_preserves_sbpf .quick ver cfg code entryPc arch bytes hslots hOk
-
-/-- **C ABI Compilation & Consensus Semantics Bridge (`compileCodeCAbiPreset` → `Sbpf.runFuel`):** -/
-theorem compileCodeCAbiPreset_ok_preserves_semantics (preset : OptPreset)
-    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileCodeCAbiPreset preset code startPc sbpfVer arch).1 = 0) :
-    ∃ ver prog,
-      Version.ofFlags sbpfVer = some ver ∧
-      verifyProgramWithConfig ver code startPc.toNat (AgaveConfig.forVersion ver) = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := preset.pass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileCodeCAbiPreset preset code startPc sbpfVer arch).2 =
-        codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) := by
-  unfold compileCodeCAbiPreset at hOk ⊢
-  cases hv : Version.ofFlags sbpfVer with
-  | none =>
-    simp [hv] at hOk
-    exact absurd hOk (by decide)
-  | some ver =>
-    simp only [hv] at hOk ⊢
-    cases hc : verifyAndCompilePackedWithPreset preset ver (AgaveConfig.forVersion ver) code startPc.toNat arch with
-    | error e =>
-      simp only [hc] at hOk
-      exact absurd hOk (verifyErrorToCode_ne_zero e)
-    | ok bytes =>
-      simp only [hc] at hOk ⊢
-      have hne : rejectImage arch bytes = false := by
-        cases hem : rejectImage arch bytes with
-        | false => rfl
-        | true =>
-          simp only [hem, ↓reduceIte] at hOk
-          exact absurd hOk (by decide)
-      obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
-        verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver (AgaveConfig.forVersion ver) code startPc.toNat
-          arch bytes hslots hc
-      refine ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, ?_, hsound⟩
-      simp only [hne, Bool.false_eq_true, ↓reduceIte]
-      exact hbytes
-
-/-- **Host-Config C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithConfigCAbi` → `Sbpf.runFuel`):** -/
-theorem compileCodeWithConfigCAbiPreset_ok_preserves_semantics (preset : OptPreset)
-    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileCodeWithConfigCAbiPreset preset code startPc sbpfVer arch
-              textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).1 = 0) :
-    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    ∃ ver prog,
-      Version.ofFlags sbpfVer = some ver ∧
-      verifyProgramWithConfig ver code startPc.toNat cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog code
-      let irOpt := preset.pass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileCodeWithConfigCAbiPreset preset code startPc sbpfVer arch
-        textVaddr maxCallDepth stackFrameSize enableStackFrameGaps).2 =
-        codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) := by
-  intro cfg
-  unfold compileCodeWithConfigCAbiPreset at hOk ⊢
-  cases hv : Version.ofFlags sbpfVer with
-  | none =>
-    simp [hv] at hOk
-    exact absurd hOk (by decide)
-  | some ver =>
-    simp only [hv] at hOk ⊢
-    cases hc : verifyAndCompilePackedWithPreset preset ver
-        (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
-        code startPc.toNat arch with
-    | error e =>
-      simp only [hc] at hOk
-      exact absurd hOk (verifyErrorToCode_ne_zero e)
-    | ok bytes =>
-      simp only [hc] at hOk ⊢
-      have hne : rejectImage arch bytes = false := by
-        cases hem : rejectImage arch bytes with
-        | false => rfl
-        | true =>
-          simp only [hem, ↓reduceIte] at hOk
-          exact absurd hOk (by decide)
-      obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
-        verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver cfg code startPc.toNat arch bytes hslots hc
-      refine ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, ?_, hsound⟩
-      simp only [hne, Bool.false_eq_true, ↓reduceIte]
-      exact hbytes
-
-/-- **Dual-Registry C ABI Compilation & Consensus Semantics Bridge (`compileCodeWithRegistriesCAbiPreset` → `Sbpf.runFuel`):** -/
-theorem compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics (preset : OptPreset)
-    (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32)
-    (textVaddr : UInt64) (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8)
-    (syscallKeys funcKeysAndPcs : ByteArray)
-    (hslots : code.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileCodeWithRegistriesCAbiPreset preset code startPc sbpfVer arch
-              textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).1 = 0) :
-    let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    ∃ ver prog,
-      Version.ofFlags sbpfVer = some ver ∧
-      let resolved := Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code
-      verifyProgramWithConfig ver resolved startPc.toNat cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog resolved
-      let irOpt := preset.pass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileCodeWithRegistriesCAbiPreset preset code startPc sbpfVer arch
-        textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs).2 =
-        codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) := by
-  intro cfg
-  unfold compileCodeWithRegistriesCAbiPreset at hOk ⊢
-  cases hv : Version.ofFlags sbpfVer with
-  | none =>
-    simp [hv] at hOk
-    exact absurd hOk (by decide)
-  | some ver =>
-    simp only [hv] at hOk ⊢
-    have hsz : (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code).size / 8 + 1 < 2 ^ 32 := by
-      rw [Trjitt.LegacyRegistry.resolveLegacyCalls_size]
-      exact hslots
-    obtain ⟨ver', prog, hv', hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
-      compileCodeWithConfigCAbiPreset_ok_preserves_semantics preset
-        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code)
-        startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps hsz hOk
-    rw [hv] at hv'
-    injection hv' with hveq
-    subst hveq
-    exact ⟨ver, prog, rfl, hp, hwfOpt, hplanWf, hbytes, hsound⟩
-
-/-- **ELF64 `.so` C ABI Compilation & Consensus Semantics Bridge (`compileElfCAbi` → `Sbpf.runFuel`):** -/
-theorem compileElfCAbiPreset_ok_preserves_semantics (preset : OptPreset)
-    (elf : ByteArray) (arch : UInt32)
-    (hslots : ∀ rel, Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel → rel.text.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileElfCAbiPreset preset elf arch).1[0]! = 0) :
-    ∃ rel ver prog,
-      Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel ∧
-      Version.ofFlags rel.eFlags = some ver ∧
-      let cfg : AgaveConfig := { textVaddr := rel.textVaddr }
-      verifyProgramWithConfig ver rel.text rel.entryPc cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog rel.text
-      let irOpt := preset.pass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileElfCAbiPreset preset elf arch).2.1 = codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) := by
-  unfold compileElfCAbiPreset compileElfUsing at hOk ⊢
-  cases hrel : Trjitt.ElfReloc.loadRelocatedElf elf with
-  | error msg =>
-    simp only [hrel] at hOk
-    have hne : (elfErrorMsgToCode msg).toUInt64 ≠ 0 := by
-      unfold elfErrorMsgToCode
-      split <;> first | decide | (split <;> first | decide | (split <;> decide))
-    exact absurd hOk hne
-  | ok rel =>
-    simp only [hrel] at hOk ⊢
-    cases hv : Version.ofFlags rel.eFlags with
-    | none =>
-      simp only [hv] at hOk
-      exact absurd hOk (by decide)
-    | some ver =>
-      simp only [hv] at hOk ⊢
-      cases hc : verifyAndCompilePackedWithPreset preset ver
-          { textVaddr := rel.textVaddr }
-          rel.text rel.entryPc arch with
-      | error e =>
-        simp only [hc] at hOk
-        exact absurd hOk (verifyErrorToCode_ne_zero e)
-      | ok bytes =>
-        simp only [hc] at hOk ⊢
-        have hne : rejectImage arch bytes = false := by
-          cases hem : rejectImage arch bytes with
-          | false => rfl
-          | true =>
-            simp only [hem, ↓reduceIte] at hOk
-            exact absurd hOk (by decide)
-        obtain ⟨prog, hp, hwfOpt, hplanWf, hbytes, hsound⟩ :=
-          verifyAndCompilePackedWithPreset_ok_preserves_sbpf preset ver
-            { textVaddr := rel.textVaddr }
-            rel.text rel.entryPc arch bytes (hslots rel hrel) hc
-        refine ⟨rel, ver, prog, rfl, hv, hp, hwfOpt, hplanWf, ?_, hsound⟩
-        simp only [hne, Bool.false_eq_true, ↓reduceIte]
-        exact hbytes
-
-/-- An x86-64 image without room for every displacement is refused, whatever the ELF: status -7 and no bytes. -/
-theorem compileElfCAbiPreset_x64_oversize {preset : OptPreset} {elf : ByteArray} {rel : Trjitt.ElfReloc.RelocatedElf}
-    {ver : Version} {b : ByteArray} (hl : Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel)
-    (hv : Version.ofFlags rel.eFlags = some ver)
-    (hb : verifyAndCompilePackedWithPreset preset ver { textVaddr := rel.textVaddr } rel.text rel.entryPc 2 = .ok b)
-    (h : 2 ^ 31 ≤ 3 * b.size) :
-    compileElfCAbiPreset preset elf 2 = (#[((-7 : Int64)).toUInt64, 0, 0, 0], (ByteArray.empty, ByteArray.empty)) := by
-  simp [compileElfCAbiPreset, compileElfUsing, hl, hv, hb, rejectImage, h]
-
-theorem compileElfCAbi_ok_preserves_semantics
-    (elf : ByteArray) (arch : UInt32)
-    (hslots : ∀ rel, Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel → rel.text.size / 8 + 1 < 2 ^ 32)
-    (hOk : (compileElfCAbi elf arch).1[0]! = 0) :
-    ∃ rel ver prog,
-      Trjitt.ElfReloc.loadRelocatedElf elf = .ok rel ∧
-      Version.ofFlags rel.eFlags = some ver ∧
-      let cfg : AgaveConfig := { textVaddr := rel.textVaddr }
-      verifyProgramWithConfig ver rel.text rel.entryPc cfg = .ok prog ∧
-      let ir0 := liftVerifiedProgramWithRaw prog rel.text
-      let irOpt := cabiOptPass.run ir0
-      let plan := buildMachPlan irOpt (Trjitt.Ir.FastFrontend.buildBlockBoundsCfg irOpt)
-      PackedIrWf irOpt ∧
-      MachPlanWf irOpt plan ∧
-      (compileElfCAbi elf arch).2.1 = codeFor arch #[] irOpt plan ∧
-      (∀ (sys : SyscallHandler), SyscallPcWf sys →
-        ∀ (fuel : Nat) (st : VmState), EntryState ir0 st →
-          OutcomeObsEq (packedSemantics.runFuel irOpt sys fuel st)
-            (Sbpf.runFuel prog sys fuel st)) :=
-  compileElfCAbiPreset_ok_preserves_semantics .full elf arch hslots hOk
 
 /-! ## Per-slot partial evaluation (`trjitt_host_specialize_slot`) -/
 
@@ -1057,7 +539,7 @@ def specializeSlotCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32) 
         let ok := rs.ok && (spec.callxFree || flags &&& 4 != 0)
         let prog := if ok then spec.prog else ir1
         let snap := if ok then rs.state else template
-        let irOpt := OptPreset.full.pass.run prog
+        let irOpt := OptPreset.full.runIr prog
         let bytes := codeFor arch #[] irOpt
           (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
         let b (x : Bool) : UInt64 := if ok && x then 1 else 0
@@ -1146,7 +628,7 @@ def specializeSlotExtCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt3
           let ok := rs.ok && (spec.callxFree || flags &&& 4 != 0)
           let prog := if ok then spec.prog else ir1
           let snap := if ok then rs.state else template
-          let irOpt := OptPreset.full.pass.run prog
+          let irOpt := OptPreset.full.runIr prog
           let bytes := codeFor arch #[] irOpt
             (buildMachPlan irOpt (FastFrontend.buildBlockBoundsCfg irOpt))
           let b (x : Bool) : UInt64 := if ok && x then 1 else 0
@@ -1183,7 +665,7 @@ structure PreppedSlotProg where
     In particular a nonzero target offset is *not* a test for a leader:
     layout fills dead labels with the overrun stub when there is no CALLX. -/
 open X64Emit X64EmitOps X64CodeBuf Trjitt.Emit.X64Encoder in
-private def resumableX64 (ir : PackedIrProg) (made : X64Stream.Input × X64Laid.Laid) : ByteArray := Id.run do
+def resumableX64 (ir : PackedIrProg) (made : X64Stream.Input × X64Laid.Laid) : ByteArray := Id.run do
   let (inp, laid) := made
   let hs := inp.headers
   let targets := mkFixedTargets ir.numSlots
@@ -1223,15 +705,8 @@ private def resumableX64 (ir : PackedIrProg) (made : X64Stream.Input × X64Laid.
   return out
 
 /-- The resume directory uses the same stream as ordinary x86-64 code. `flags` are those of `ir`; the stream cuts its own blocks. -/
-private def resumeStream (ir : PackedIrProg) (flags : CfgSummary) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
+def resumeStream (ir : PackedIrProg) (flags : CfgSummary) (order : Array UInt32) : X64Stream.Input × X64Laid.Laid :=
   X64Laid.laid ir { flags with rpoOrder := order }
-
-private theorem resumeStream_eq (ir : PackedIrProg) (order : Array UInt32) : resumeStream ir (FastFrontend.buildCallFlagsCfg ir) order =
-    (let inp := X64Stream.build ir { FastFrontend.buildBlockBoundsCfg ir with rpoOrder := order }; (inp, X64Emit.layoutWithMeter 1 ir inp)) := by
-  unfold resumeStream
-  rw [X64Laid.laid_eq, X64Stream.build_flags]
-
-#trjitt_verify_axioms resumeStream_eq
 
 @[export trjitt_cabi_compile_resumable]
 def compileResumable (workers : UInt32) (preset : OptPreset)
@@ -1252,43 +727,6 @@ def compileResumable (workers : UInt32) (preset : OptPreset)
     | .ok (ir, flags) =>
       let bytes := if arch == 2 then resumableX64 ir (resumeStream ir flags (orderOf order)) else .empty
       if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes)
-
-/-- What it compiles is the verified text with its calls resolved, behind the passes of the preset. -/
-theorem compileResumable_eq (workers : UInt32) (preset : OptPreset) (code : ByteArray) (startPc : UInt64) (sbpfVer arch : UInt32) (textVaddr : UInt64)
-    (maxCallDepth stackFrameSize : UInt32) (enableStackFrameGaps : UInt8) (syscallKeys funcKeysAndPcs order : ByteArray) :
-    compileResumable workers preset code startPc sbpfVer arch textVaddr maxCallDepth stackFrameSize enableStackFrameGaps syscallKeys funcKeysAndPcs order =
-      match Version.ofFlags sbpfVer with
-      | none => (((-2 : Int64)).toUInt64, .empty)
-      | some ver =>
-        match FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
-            (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat with
-        | .error e => ((verifyErrorToCode e).toUInt64, .empty)
-        | .ok p =>
-          let ir := preset.pass.run p
-          let bytes := if arch == 2 then resumableX64 ir (resumeStream ir (FastFrontend.buildCallFlagsCfg ir) (orderOf order)) else .empty
-          if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes) := by
-  unfold compileResumable
-  cases Version.ofFlags sbpfVer with
-  | none => rfl
-  | some ver =>
-    dsimp only
-    cases preset with
-    | quick =>
-      dsimp only
-      rw [QuickFront.front_eq, show QuickFront.callsOf ver (some (syscallKeys, funcKeysAndPcs)) code = Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code from rfl]
-      cases FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
-        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat <;> rfl
-    | full =>
-      refine (congrArg (fun r : Except VerifyError (PackedIrProg × CfgSummary) => match r with
-        | .error e => ((verifyErrorToCode e).toUInt64, ByteArray.empty)
-        | .ok (ir, flags) =>
-          let bytes := if arch == 2 then resumableX64 ir (resumeStream ir flags (orderOf order)) else .empty
-          if bytes.isEmpty then (((-7 : Int64)).toUInt64, .empty) else (0, bytes))
-        (FlatOptimizer.bind_run (fun ir => (ir, FastFrontend.buildCallFlagsCfg ir)) ver _ _ _)).trans ?_
-      cases FastFrontend.verifyAndLiftPacked ver (mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps)
-        (Trjitt.LegacyRegistry.resolveLegacyCalls ver syscallKeys funcKeysAndPcs code) startPc.toNat <;> rfl
-
-#trjitt_verify_axioms compileResumable_eq
 
 @[inline] private def srcLocTag : Trjitt.Ir.SlotSpecFast.SrcLoc → UInt32
   | .input   => 0xFFFF_FFFF
@@ -1324,16 +762,15 @@ def prepareSlotProgCAbi (code : ByteArray) (startPc : UInt64) (sbpfVer : UInt32)
   | none => (((-2 : Int64)).toUInt64, none)
   | some ver =>
     let cfg := mkAgaveConfig textVaddr maxCallDepth stackFrameSize enableStackFrameGaps
-    match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat,
-          X64Lazy.verify ver cfg code startPc.toNat with
-    | .ok ir0, .ok lazyIr =>
+    match FastFrontend.verifyAndLiftPacked ver cfg code startPc.toNat with
+    | .ok ir0 =>
+      let lazyIr : PackedIrProg := { ir0 with slots := ByteArray.empty }
       if lazyIr.numSlots >= 0xffffff00 then (((-8 : Int64)).toUInt64, none)
       else
         let ir1 := DirectEntries.specialize.run ir0
         let fu := Trjitt.FrameUse.frameUse ver code
         (0, some ⟨ir1, Trjitt.Ir.SlotSpecFast.preparePrefix ir1, lazyIr, fu, sbpfVer⟩)
-    | .error e, _ => ((verifyErrorToCode e).toUInt64, none)
-    | _, .error e => ((verifyErrorToCode e).toUInt64, none)
+    | .error e => ((verifyErrorToCode e).toUInt64, none)
 
 /-- Registry-aware variant of `prepareSlotProgCAbi` resolving sBPF v0..v2 dual registries first. -/
 @[export trjitt_cabi_prepare_slot_prog_with_registries]
@@ -1364,7 +801,7 @@ def fastPrefixResumeCodeCAbi (prog : PreppedSlotProg) (resumePc : UInt64)
   if resumePc.toNat ≥ prog.ir1.numSlots then (((-1 : Int64)).toUInt64, ByteArray.empty) else
   let r0 := Trjitt.Ir.SlotSpecFast.pruneResumeBase prog.ir1 resumePc.toNat
   let preset : OptPreset := if quick != 0 then .quick else .full
-  let rOpt := preset.pass.run r0
+  let rOpt := preset.runIr r0
   let bytes := codeFor arch #[] rOpt (buildMachPlan rOpt (FastFrontend.buildBlockBoundsCfg rOpt))
   if rejectImage arch bytes then (((-7 : Int64)).toUInt64, ByteArray.empty)
   else (0, bytes)
@@ -1519,22 +956,5 @@ cost (`codeOf_sound`, `replay_intrinsic`). -/
 @[export trjitt_cabi_certify_intrinsic]
 def certifyIntrinsicCAbi (program : Trjitt.Decompile.FissionCert.Prog) (entry : UInt64) : ByteArray :=
   Trjitt.Decompile.Udiv128.intrinsicWords program.p entry
-
-#trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq
-#trjitt_verify_axioms verifyAndCompilePackedWithWorkers_eq
-#trjitt_verify_axioms verifyAndCompilePackedWithPreset_eq_fast
-#trjitt_verify_axioms verifyAndCompilePackedWithPreset_ok_preserves_sbpf
-#trjitt_verify_axioms verifyAndCompilePackedQuick_ok_preserves_sbpf
-#trjitt_verify_axioms compileCodeCAbiPreset_ok_preserves_semantics
-#trjitt_verify_axioms compileCodeWithConfigCAbiPreset_ok_preserves_semantics
-#trjitt_verify_axioms compileCodeWithRegistriesCAbiPreset_ok_preserves_semantics
-#trjitt_verify_axioms compileElfCAbiPreset_ok_preserves_semantics
-#trjitt_verify_axioms compileElfCAbiPreset_x64_oversize
-#trjitt_verify_axioms abiVersion_exact
-#trjitt_verify_axioms verifyErrorToCode_ne_zero
-#trjitt_verify_axioms verifyErrorToCode_lt_zero
-#trjitt_verify_axioms verifySbpfCAbi_zero_iff
-#trjitt_verify_axioms verifyAndCompilePacked_ok_preserves_sbpf
-#trjitt_verify_axioms compileElfCAbi_ok_preserves_semantics
 
 end Trjitt.CAbiExports

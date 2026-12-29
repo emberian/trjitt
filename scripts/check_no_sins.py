@@ -102,7 +102,10 @@ IMPORT = re.compile(r"^(?:public\s+)?import\s+(?:all\s+)?(Trjitt[\w.]*)", re.M)
 def modules_nobody_builds() -> list[pathlib.Path]:
     """Lean files under `Trjitt/` outside the import closure of `Trjitt.lean`, the executables and the tests."""
     files = {".".join(p.relative_to(REPO).with_suffix("").parts): p for p in (REPO / "Trjitt").rglob("*.lean")}
-    todo = IMPORT.findall((REPO / "Trjitt.lean").read_text())
+    todo = []
+    for umb in ("Trjitt.lean", "TrjittExtras.lean", "TrjittWitnesses.lean"):
+        if (REPO / umb).exists():
+            todo += IMPORT.findall((REPO / umb).read_text())
     todo += re.findall(r"root := `(Trjitt[\w.]*)", (REPO / "lakefile.lean").read_text())
     for test in (REPO / "tests").rglob("*.lean"):
         todo += IMPORT.findall(test.read_text(errors="replace"))
@@ -186,7 +189,8 @@ def main() -> int:
         # The umbrella module does not import every executable or test. Require a
         # current build of every source before trusting the compiled audit.
         modules = [".".join(p.relative_to(REPO).with_suffix("").parts) for p in sources]
-        build = subprocess.run(["lake", "build", "Trjitt", *modules, "trjitt-check-env"], cwd=REPO)
+        libs = [u[:-5] for u in ("Trjitt.lean", "TrjittExtras.lean", "TrjittWitnesses.lean") if (REPO / u).exists()]
+        build = subprocess.run(["lake", "build", *libs, *modules, "trjitt-check-env"], cwd=REPO)
         if build.returncode:
             return build.returncode
         audit = subprocess.run(["lake", "exe", "trjitt-check-env"], cwd=REPO)

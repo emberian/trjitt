@@ -1,5 +1,5 @@
 import Trjitt.Ir.FastFrontend
-import Trjitt.Ir.OptPreset
+import Trjitt.Ir.OptPresetProofs
 import Trjitt.Backend.MachPlan
 
 /-!
